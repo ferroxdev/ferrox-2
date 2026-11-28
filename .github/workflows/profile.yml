@@ -113,10 +113,6 @@ jobs:
               | /tmp/FlameGraph/stackcollapse-perf.pl --all > "$base.collapsed" || true
             /tmp/FlameGraph/flamegraph.pl --title "$(basename "$base")" \
               < "$base.collapsed" > "$base.svg" || true
-            top="$(awk '/^ +[0-9]+\.[0-9]+%/{sub(/^ +[0-9.]+% +\[.\] +/,""); print; exit}' \
-              "$base.symbols.txt" 2>/dev/null || true)"
-            [[ -n "$top" ]] && perf annotate --stdio -i "$data" -s "$top" \
-              > "$base.annotate.txt" 2>&1 || true
           done
           du -sh profile || true
       - uses: actions/upload-artifact@v4
