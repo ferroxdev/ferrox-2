@@ -788,7 +788,7 @@ mod tests {
         let got = take_msg_buf_from(&pool, 64);
         assert_eq!(got.as_ptr() as usize, base);
         assert_eq!(got.capacity(), capacity);
-        assert!(got.is_empty());
+        assert_eq!(got.len(), 0);
     }
 
     fn target() -> mux::Target<'static> {
