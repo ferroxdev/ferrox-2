@@ -5402,6 +5402,10 @@ impl crate::proxy::LaneWrite for QuicStream {
             Err(_) => crate::proxy::Push::Lost,
         }
     }
+
+    fn wait_room(&mut self, turn: Duration) {
+        std::thread::sleep(turn.min(SEND_POLL));
+    }
 }
 
 impl crate::proxy::Duplicate for QuicStream {
