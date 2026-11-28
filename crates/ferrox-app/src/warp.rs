@@ -2637,7 +2637,7 @@ fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Optio
                     .ok()?;
                 return Some(len);
             }
-            if *port == 0 {
+            if *port == 0 && host.parse::<std::net::IpAddr>().is_err() {
                 return None;
             }
             let trimmed = host.trim_end_matches('.');
@@ -7286,6 +7286,10 @@ mod tests {
                 0
             ))
             .is_none()
+        );
+        assert!(
+            connect_request(&crate::proxy::Destination::Name("127.0.0.1".to_owned(), 0)).is_some(),
+            "an address literal keeps the reference's port zero"
         );
     }
 
