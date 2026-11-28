@@ -2621,41 +2621,56 @@ impl Gateway {
     }
 }
 
-fn connect_authority(asked: &crate::proxy::Destination) -> Option<String> {
-    let authority = asked.authority();
-    if authority.parse::<SocketAddr>().is_ok() {
-        return Some(authority);
+fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Option<usize> {
+    let full = out.len();
+    let mut cursor = &mut *out;
+    match asked {
+        crate::proxy::Destination::Address(address) => {
+            write!(cursor, "{address}").ok()?;
+        }
+        crate::proxy::Destination::Name(host, port) => {
+            if host.contains(':') {
+                write!(cursor, "[{host}]:{port}").ok()?;
+                let len = full - cursor.len();
+                std::str::from_utf8(&out[..len])
+                    .ok()?
+                    .parse::<SocketAddr>()
+                    .ok()?;
+                return Some(len);
+            }
+            if *port == 0 && host.parse::<std::net::IpAddr>().is_err() {
+                return None;
+            }
+            let trimmed = host.trim_end_matches('.');
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= 253
+                && trimmed.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                });
+            if !valid {
+                return None;
+            }
+            write!(cursor, "{trimmed}:{port}").ok()?;
+        }
     }
-    let (host, port_text) = authority.rsplit_once(':')?;
-    let port = port_text.parse::<u16>().ok().filter(|port| *port != 0)?;
-    let trimmed = host.trim_end_matches('.');
-    let valid = !trimmed.is_empty()
-        && trimmed.len() <= 253
-        && trimmed.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        });
-    if !valid {
-        return None;
-    }
-    if trimmed.len() == host.len() && port_text.as_bytes().first() != Some(&b'0') {
-        return Some(authority);
-    }
-    Some(format!("{trimmed}:{port}"))
+    Some(full - cursor.len())
 }
 
 fn connect_request(asked: &crate::proxy::Destination) -> Option<Vec<u8>> {
-    let authority = connect_authority(asked)?;
-    let mut request = Vec::with_capacity(64 + authority.len() * 2 + REGISTER_AGENT.len());
+    let mut authority = [0u8; 300];
+    let len = connect_authority(asked, &mut authority)?;
+    let authority = &authority[..len];
+    let mut request = Vec::with_capacity(64 + len * 2 + REGISTER_AGENT.len());
     request.extend_from_slice(b"CONNECT ");
-    request.extend_from_slice(authority.as_bytes());
+    request.extend_from_slice(authority);
     request.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    request.extend_from_slice(authority.as_bytes());
+    request.extend_from_slice(authority);
     request.extend_from_slice(b"\r\nUser-Agent: ");
     request.extend_from_slice(REGISTER_AGENT.as_bytes());
     request.extend_from_slice(b"\r\n\r\n");
@@ -2731,36 +2746,58 @@ fn read_connect_head(
     stream: &crate::conn::Connection,
     deadline: Instant,
 ) -> std::io::Result<(bool, Vec<u8>)> {
-    let mut head = Vec::new();
+    let mut head = [0u8; 512];
+    let mut filled = 0usize;
+    let mut grown: Option<Vec<u8>> = None;
     let mut buf = [0u8; 512];
     loop {
-        if let Some(at) = connect_head_end(&head) {
-            if at > GATEWAY_MAX_HEAD {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the gateway sent a head larger than the limit",
-                ));
+        let parsed = {
+            let bytes = grown.as_deref().unwrap_or(&head[..filled]);
+            match connect_head_end(bytes) {
+                Some(at) => {
+                    if at > GATEWAY_MAX_HEAD {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the gateway sent a head larger than the limit",
+                        ));
+                    }
+                    let Some(status) = connect_status(&bytes[..at]) else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the gateway answered with an invalid CONNECT status",
+                        ));
+                    };
+                    if status == 101 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the gateway switched protocols instead of answering the CONNECT",
+                        ));
+                    }
+                    Some((at, status))
+                }
+                None => None,
             }
-            let Some(status) = connect_status(&head[..at]) else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the gateway answered with an invalid CONNECT status",
-                ));
-            };
-            if status == 101 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the gateway switched protocols instead of answering the CONNECT",
-                ));
-            }
+        };
+        if let Some((at, status)) = parsed {
             if (100..200).contains(&status) {
-                head.drain(..at);
+                let mut buffer = grown.take().unwrap_or_else(|| {
+                    let mut promoted = Vec::with_capacity(filled * 2);
+                    promoted.extend_from_slice(&head[..filled]);
+                    promoted
+                });
+                buffer.drain(..at);
+                grown = Some(buffer);
                 continue;
             }
-            let extra = head.split_off(at);
+            let extra = if let Some(mut buffer) = grown.take() {
+                buffer.split_off(at)
+            } else {
+                head[at..filled].to_vec()
+            };
             return Ok(((200..300).contains(&status), extra));
         }
-        if head.len() >= GATEWAY_MAX_HEAD {
+        let len = grown.as_ref().map_or(filled, Vec::len);
+        if len >= GATEWAY_MAX_HEAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "the gateway sent no complete head",
@@ -2782,7 +2819,17 @@ fn read_connect_head(
                 "the gateway closed before answering the CONNECT",
             ));
         }
-        head.extend_from_slice(&buf[..read]);
+        if let Some(buffer) = grown.as_mut() {
+            buffer.extend_from_slice(&buf[..read]);
+        } else if filled + read <= head.len() {
+            head[filled..filled + read].copy_from_slice(&buf[..read]);
+            filled += read;
+        } else {
+            let mut buffer = Vec::with_capacity((filled + read).max(head.len() * 2));
+            buffer.extend_from_slice(&head[..filled]);
+            buffer.extend_from_slice(&buf[..read]);
+            grown = Some(buffer);
+        }
     }
 }
 
@@ -3184,14 +3231,14 @@ impl WarpOut {
         asked: &crate::proxy::Destination,
         prefix: &[u8],
     ) {
-        let Some(request) = connect_request(asked) else {
-            self.serve_lane(client, asked, prefix);
-            return;
-        };
         if !self.has_masque_carrier() {
             self.serve_lane(client, asked, prefix);
             return;
         }
+        let Some(request) = connect_request(asked) else {
+            self.serve_lane(client, asked, prefix);
+            return;
+        };
         let deadline = Instant::now() + GATEWAY_PROBE_TIMEOUT;
         let Some((local, tunnel)) = crate::reverse::loopback_pair() else {
             self.serve_lane(client, asked, prefix);
@@ -7133,6 +7180,28 @@ mod tests {
     }
 
     #[test]
+    fn a_small_gateway_head_is_read_without_a_heap_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("head");
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let connection = crate::conn::Connection::from(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (head, counts) =
+            ferrox_core::alloc_count::measure(|| read_connect_head(&connection, deadline));
+        let (accepted, extra) = head.expect("the head reads");
+        assert!(accepted);
+        assert_eq!(extra.len(), 0, "the head carried a tail");
+        assert_eq!(counts.allocs, 0, "the small head allocated {counts:?}");
+        server.join().expect("server");
+    }
+
+    #[test]
     fn a_bare_lf_connect_head_ends_at_the_validated_boundary() {
         let head = b"HTTP/1.1 200 OK\nX-Test: yes\n\nnext";
         let end = head.len() - 4;
@@ -7159,29 +7228,28 @@ mod tests {
     }
 
     #[test]
-    fn a_canonical_connect_authority_is_not_rebuilt() {
+    fn a_canonical_connect_authority_is_written_without_a_heap_buffer() {
         let asked = crate::proxy::Destination::Name("example.com".to_owned(), 443);
-        let (authority, spelled) = ferrox_core::alloc_count::measure(|| asked.authority());
-        let (canonical, counts) = ferrox_core::alloc_count::measure(|| connect_authority(&asked));
-        assert_eq!(canonical.as_deref(), Some(authority.as_str()));
-        assert_eq!(counts.allocs, spelled.allocs);
-        assert_eq!(
-            connect_authority(&crate::proxy::Destination::Name(
-                "example.com.".to_owned(),
-                443
-            ))
-            .as_deref(),
-            Some("example.com:443")
-        );
+        let mut out = [0u8; 300];
+        let (len, counts) =
+            ferrox_core::alloc_count::measure(|| connect_authority(&asked, &mut out));
+        assert_eq!(&out[..len.expect("a canonical name")], b"example.com:443");
+        assert_eq!(counts.allocs, 0, "the canonical name allocated {counts:?}");
+        let mut dotted = [0u8; 300];
+        let len = connect_authority(
+            &crate::proxy::Destination::Name("example.com.".to_owned(), 443),
+            &mut dotted,
+        )
+        .expect("a dotted name");
+        assert_eq!(&dotted[..len], b"example.com:443");
     }
 
     #[test]
     fn the_connect_request_names_the_authority_and_the_agent() {
-        let request = connect_request(&crate::proxy::Destination::Name(
-            "example.com".to_owned(),
-            443,
-        ))
-        .expect("a valid authority");
+        let asked = crate::proxy::Destination::Name("example.com".to_owned(), 443);
+        let (request, counts) = ferrox_core::alloc_count::measure(|| connect_request(&asked));
+        let request = request.expect("a valid authority");
+        assert_eq!(counts.allocs, 1, "the request is the only allocation");
         let wire = String::from_utf8(request).expect("utf8");
         assert_eq!(
             wire,
@@ -7216,6 +7284,10 @@ mod tests {
                 0
             ))
             .is_none()
+        );
+        assert!(
+            connect_request(&crate::proxy::Destination::Name("127.0.0.1".to_owned(), 0)).is_some(),
+            "an address literal keeps the reference's port zero"
         );
     }
 

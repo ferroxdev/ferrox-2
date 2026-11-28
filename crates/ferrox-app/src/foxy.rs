@@ -850,6 +850,7 @@ pub(crate) fn open_udp_h1(
             park: None,
         },
         capsule_buf: Vec::new(),
+        capsule_at: 0,
         handed: 0,
     })
 }
@@ -970,6 +971,19 @@ fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8], out: &mut Vec<u8>)
     };
     out.extend_from_slice(&frame.header());
     out.extend_from_slice(payload);
+}
+
+/// Writes one control frame through the session's write scratch, so a flow's end or the connection's own answer takes no buffer of its own.
+fn write_scratch(
+    inner: &mut SessionInner,
+    build: impl FnOnce(&mut Vec<u8>),
+) -> std::io::Result<()> {
+    let mut out = std::mem::take(&mut inner.scratch);
+    out.clear();
+    build(&mut out);
+    let written = inner.tls.write_all(&out);
+    inner.scratch = out;
+    written
 }
 
 /// The credit a lane holds before it grants it back: the edge is granted a 16 MiB window to fill, so a held update cannot stall it, while a write per frame spends a record and a segment on 26 bytes the edge already owes us.
@@ -1135,15 +1149,9 @@ fn reset_stream(inner: &mut SessionInner, stream: u32) {
     if inner.streams.remove(&stream).is_none() {
         return;
     }
-    let mut reset = Vec::with_capacity(frames::H2_HEADER + 4);
-    h2_frame(
-        frames::RST_STREAM,
-        0,
-        stream,
-        &3u32.to_be_bytes(),
-        &mut reset,
-    );
-    let _ = inner.tls.write_all(&reset);
+    let _ = write_scratch(inner, |out| {
+        h2_frame(frames::RST_STREAM, 0, stream, &3u32.to_be_bytes(), out);
+    });
     let _ = inner.tls.flush();
 }
 
@@ -1712,9 +1720,10 @@ impl Tls2 {
         {
             return Ok(());
         }
-        let mut out = Vec::with_capacity(frames::H2_HEADER);
-        h2_frame(frames::DATA, frames::END_STREAM, self.stream, &[], &mut out);
-        inner.tls.write_all(&out).map_err(|_| Failure::Io)?;
+        write_scratch(&mut inner, |out| {
+            h2_frame(frames::DATA, frames::END_STREAM, self.stream, &[], out);
+        })
+        .map_err(|_| Failure::Io)?;
         inner.tls.flush().map_err(|_| Failure::Io)?;
         if let Some(stream) = inner.streams.get_mut(&self.stream) {
             stream.sent_end = true;
@@ -1818,30 +1827,24 @@ impl Tls2 {
                 ack: false,
                 payload: settings,
             } => {
-                let mut ack = Vec::with_capacity(frames::H2_HEADER);
-                h2_frame(frames::SETTINGS, 0x1, 0, &[], &mut ack);
-                let _ = inner.tls.write_all(&ack);
+                let _ = write_scratch(inner, |out| {
+                    h2_frame(frames::SETTINGS, 0x1, 0, &[], out);
+                });
                 apply_settings(inner, settings);
             }
             frames::H2Routed::Ping {
                 ack: false,
                 payload: ping,
             } => {
-                let mut echo = Vec::with_capacity(frames::H2_HEADER + ping.len());
-                h2_frame(frames::PING, 0x1, 0, ping, &mut echo);
-                let _ = inner.tls.write_all(&echo);
+                let _ = write_scratch(inner, |out| {
+                    h2_frame(frames::PING, 0x1, 0, ping, out);
+                });
             }
             // HTTP/2 8.2: a push is refused on the stream it promises, with `REFUSED_STREAM` — the only stream the lane answers that is not the one it opened.
             frames::H2Routed::Push { promised } => {
-                let mut reset = Vec::with_capacity(frames::H2_HEADER + 4);
-                h2_frame(
-                    frames::RST_STREAM,
-                    0,
-                    promised,
-                    &7u32.to_be_bytes(),
-                    &mut reset,
-                );
-                let _ = inner.tls.write_all(&reset);
+                let _ = write_scratch(inner, |out| {
+                    h2_frame(frames::RST_STREAM, 0, promised, &7u32.to_be_bytes(), out);
+                });
             }
             // RFC 9113 §6.1: a frame whose padding or priority prefix does not fit its length is a connection error, not an event to drop.
             frames::H2Routed::Malformed { .. } => {
@@ -1883,15 +1886,9 @@ impl Tls2 {
         if inner.gone || !inner.streams.contains_key(&self.stream) {
             return;
         }
-        let mut reset = Vec::with_capacity(frames::H2_HEADER + 4);
-        h2_frame(
-            frames::RST_STREAM,
-            0,
-            self.stream,
-            &8u32.to_be_bytes(),
-            &mut reset,
-        );
-        let _ = inner.tls.write_all(&reset);
+        let _ = write_scratch(&mut inner, |out| {
+            h2_frame(frames::RST_STREAM, 0, self.stream, &8u32.to_be_bytes(), out);
+        });
         let _ = inner.tls.flush();
         inner.streams.remove(&self.stream);
     }
@@ -3876,6 +3873,8 @@ pub(crate) struct H1Datagram {
     tls: Tls1,
     /// Capsule-stream bytes no whole DATAGRAM capsule has consumed yet: one capsule may span TLS records, so records accumulate only here.
     capsule_buf: Vec<u8>,
+    /// The first unread capsule in `capsule_buf`: capsules a caller consumed stay in place until the next record read moves the tail once, rather than once per capsule.
+    capsule_at: usize,
     /// Octets of the head DATAGRAM capsule already handed to a caller whose buffer was shorter than the datagram: the capsule stays staged until this reaches its length.
     handed: usize,
 }
@@ -3893,15 +3892,23 @@ impl H1Datagram {
 
     pub(crate) fn read_datagram(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            let capsule = match masque::datagram_split(&self.capsule_buf) {
+            if self.capsule_at == self.capsule_buf.len() {
+                self.capsule_buf.clear();
+                self.capsule_at = 0;
+            }
+            let capsule = match masque::datagram_split(&self.capsule_buf[self.capsule_at..]) {
                 Some((used, payload)) => {
                     let len = payload.len();
                     let at = self.handed;
                     let take = buf.len().min(len - at);
                     buf[..take].copy_from_slice(&payload[at..at + take]);
                     if at + take == len {
-                        self.capsule_buf.drain(..used);
+                        self.capsule_at += used;
                         self.handed = 0;
+                        if self.capsule_at == self.capsule_buf.len() {
+                            self.capsule_buf.clear();
+                            self.capsule_at = 0;
+                        }
                     } else {
                         self.handed = at + take;
                     }
@@ -3915,12 +3922,17 @@ impl H1Datagram {
                 }
                 return Ok(take);
             }
-            if self.capsule_buf.len() > DATAGRAM_BUF_MAX {
+            if self.capsule_buf.len() - self.capsule_at > DATAGRAM_BUF_MAX {
                 self.capsule_buf.clear();
+                self.capsule_at = 0;
                 self.handed = 0;
                 return Err(std::io::Error::other(
                     "foxy: a capsule stream that never parses",
                 ));
+            }
+            if self.capsule_at > 0 {
+                self.capsule_buf.drain(..self.capsule_at);
+                self.capsule_at = 0;
             }
             let mut window = [0u8; 8192];
             let read = self.tls.read(&mut window)?;
@@ -6624,6 +6636,50 @@ pub(crate) mod loopback {
         );
     }
 
+    /// A warm end writes its finish frame through the session's scratch, so a flow that ends after an open takes no buffer of its own.
+    #[test]
+    fn a_warm_h2_finish_reuses_the_session_scratch() {
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _edge = h2_session_edge(listener, server, accepts);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut first = Tunnel::open(&dial, "one.test:80", None).expect("opens");
+        let mut second = Tunnel::open(&dial, "two.test:80", None).expect("opens on the session");
+        let Tunnel::H2(lane) = &first else {
+            panic!("an h2 lane");
+        };
+        lane.test_inner().scratch = Vec::new();
+        first.finish().expect("ends the first request half");
+        let (base, capacity) = {
+            let Tunnel::H2(lane) = &first else {
+                panic!("an h2 lane");
+            };
+            let inner = lane.test_inner();
+            (inner.scratch.as_ptr(), inner.scratch.capacity())
+        };
+        assert!(
+            capacity >= frames::H2_HEADER,
+            "the finish frame did not use the session scratch"
+        );
+        second.finish().expect("ends the second request half");
+        let Tunnel::H2(lane) = &first else {
+            panic!("an h2 lane");
+        };
+        let inner = lane.test_inner();
+        assert_eq!(
+            inner.scratch.as_ptr(),
+            base,
+            "the second finish moved the session's write scratch"
+        );
+        assert_eq!(
+            inner.scratch.capacity(),
+            capacity,
+            "the second finish grew the session's write scratch"
+        );
+    }
+
     /// A grant is written through the session's write scratch, not through `out`: a read that stopped inside a frame leaves its arrived bytes in `out`, and a grant that cleared them would resume the frame at a corrupt offset.
     #[test]
     fn a_credit_grant_leaves_a_paused_frame_body_alone() {
@@ -6879,13 +6935,20 @@ pub(crate) mod loopback {
         };
         lane.set_read_quantum(Duration::from_millis(20))
             .expect("arms a quantum");
+        lane.test_inner().scratch = Vec::new();
         let mut peek = [0u8; 16];
         let _ = lane.read(&mut peek);
+        let inner = lane.test_inner();
         assert_eq!(
-            lane.test_inner().max_frame,
+            inner.max_frame,
             16 * 1024,
             "the ask that arrived after the status never moved the lane"
         );
+        assert!(
+            inner.scratch.capacity() >= frames::H2_HEADER,
+            "the SETTINGS answer did not use the session scratch"
+        );
+        drop(inner);
         lane.write_all(&vec![0xa5u8; BODY])
             .expect("writes the body");
         let mut sizes = Vec::new();

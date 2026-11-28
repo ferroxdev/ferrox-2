@@ -2775,12 +2775,12 @@ fn read_v4(client: &mut TcpStream) -> Option<Ask> {
     }
     let port = u16::from_be_bytes([head[1], head[2]]);
     let address = Ipv4Addr::new(head[3], head[4], head[5], head[6]);
-    let mut user = Vec::new();
+    let mut user = [0u8; 256];
     read_nul(client, &mut user)?;
     let host = if address.octets()[..3] == [0, 0, 0] && address.octets()[3] != 0 {
-        let mut name = Vec::new();
-        read_nul(client, &mut name)?;
-        String::from_utf8(name).ok()?
+        let mut name = [0u8; 256];
+        let len = read_nul(client, &mut name)?;
+        std::str::from_utf8(&name[..len]).ok()?.to_owned()
     } else {
         address.to_string()
     };
@@ -2790,8 +2790,9 @@ fn read_v4(client: &mut TcpStream) -> Option<Ask> {
 fn read_v5(client: &mut TcpStream, inner: &Inner) -> Option<Ask> {
     let mut count = [0u8; 1];
     client.read_exact(&mut count).ok()?;
-    let mut methods = vec![0u8; usize::from(count[0])];
-    client.read_exact(&mut methods).ok()?;
+    let mut methods = [0u8; 256];
+    let methods = &mut methods[..usize::from(count[0])];
+    client.read_exact(methods).ok()?;
     let auth = inner.settings.proxy_user.is_some();
     if auth {
         if !methods.contains(&2) {
@@ -2799,7 +2800,21 @@ fn read_v5(client: &mut TcpStream, inner: &Inner) -> Option<Ask> {
             return None;
         }
         client.write_all(&[5, 2]).ok()?;
-        read_auth(client, inner)?;
+        read_auth(
+            client,
+            inner
+                .settings
+                .proxy_user
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+            inner
+                .settings
+                .proxy_pass
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        )?;
     } else {
         if !methods.contains(&0) {
             client.write_all(&[5, 0xff]).ok()?;
@@ -2843,33 +2858,21 @@ fn read_v5(client: &mut TcpStream, inner: &Inner) -> Option<Ask> {
     }
 }
 
-fn read_auth(client: &mut TcpStream, inner: &Inner) -> Option<()> {
+fn read_auth(client: &mut TcpStream, expected_user: &[u8], expected_pass: &[u8]) -> Option<()> {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).ok()?;
     if head[0] != 1 {
         return None;
     }
-    let mut user = vec![0u8; usize::from(head[1])];
-    client.read_exact(&mut user).ok()?;
+    let mut user = [0u8; 255];
+    let user = &mut user[..usize::from(head[1])];
+    client.read_exact(user).ok()?;
     let mut plen = [0u8; 1];
     client.read_exact(&mut plen).ok()?;
-    let mut pass = vec![0u8; usize::from(plen[0])];
-    client.read_exact(&mut pass).ok()?;
-    let expected_user = inner
-        .settings
-        .proxy_user
-        .as_deref()
-        .unwrap_or("")
-        .as_bytes();
-    let expected_pass = inner
-        .settings
-        .proxy_pass
-        .as_deref()
-        .unwrap_or("")
-        .as_bytes();
-    let user_ok = constant_time_eq(&user, expected_user);
-    let pass_ok = constant_time_eq(&pass, expected_pass);
-    if user_ok && pass_ok {
+    let mut pass = [0u8; 255];
+    let pass = &mut pass[..usize::from(plen[0])];
+    client.read_exact(pass).ok()?;
+    if constant_time_eq(user, expected_user) && constant_time_eq(pass, expected_pass) {
         client.write_all(&[1, 0]).ok()?;
         Some(())
     } else {
@@ -2878,17 +2881,36 @@ fn read_auth(client: &mut TcpStream, inner: &Inner) -> Option<()> {
     }
 }
 
-fn read_nul(client: &mut TcpStream, out: &mut Vec<u8>) -> Option<()> {
+fn read_nul(client: &mut TcpStream, out: &mut [u8]) -> Option<usize> {
+    let limit = out.len().min(255);
+    let mut filled = 0usize;
+    let mut window = [0u8; 256];
     loop {
-        let mut byte = [0u8; 1];
-        client.read_exact(&mut byte).ok()?;
-        if byte[0] == 0 {
-            return Some(());
-        }
-        if out.len() >= 255 {
+        let peeked = client.peek(&mut window).ok()?;
+        if peeked == 0 {
             return None;
         }
-        out.push(byte[0]);
+        if let Some(nul) = window[..peeked].iter().position(|byte| *byte == 0) {
+            let take = nul + 1;
+            let mut consumed = [0u8; 256];
+            client.read_exact(&mut consumed[..take]).ok()?;
+            if filled + nul > limit {
+                return None;
+            }
+            out[filled..filled + nul].copy_from_slice(&consumed[..nul]);
+            return Some(filled + nul);
+        }
+        let room = limit.saturating_sub(filled);
+        if peeked > room {
+            let take = (room + 1).min(peeked);
+            let mut consumed = [0u8; 256];
+            client.read_exact(&mut consumed[..take]).ok()?;
+            return None;
+        }
+        let mut consumed = [0u8; 256];
+        client.read_exact(&mut consumed[..peeked]).ok()?;
+        out[filled..filled + peeked].copy_from_slice(&consumed[..peeked]);
+        filled += peeked;
     }
 }
 
@@ -3283,11 +3305,21 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 /// A `Proxy-Authorization: Basic` header carries the same `user:pass` the SOCKS front takes.
 fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
-    let mut expected = Vec::with_capacity(user.len() + pass.len() + 1);
-    expected.extend_from_slice(user.as_bytes());
-    expected.push(b':');
-    expected.extend_from_slice(pass.as_bytes());
-    let expected = ferrox_core::b64::encode(&expected);
+    let len =
+        ferrox_core::b64::encoded_len(user.len().saturating_add(pass.len()).saturating_add(1));
+    let mut stack = [0u8; 684];
+    let mut spill = Vec::new();
+    let expected = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        spill.resize(len, 0);
+        &mut spill[..]
+    };
+    if ferrox_core::b64::encode_parts_into(&[user.as_bytes(), &b":"[..], pass.as_bytes()], expected)
+        .is_err()
+    {
+        return false;
+    }
     head.split("\r\n").skip(1).any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
             if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
@@ -3297,7 +3329,7 @@ fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
                 return false;
             };
             scheme.eq_ignore_ascii_case("basic")
-                && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
+                && constant_time_eq(token.trim().as_bytes(), expected)
         })
     })
 }
@@ -18194,6 +18226,52 @@ mod tests {
     }
 
     #[test]
+    fn a_socks4_name_read_leaves_the_bytes_behind_its_nul() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).expect("connect");
+            sock.write_all(b"user\0GET / HTTP/1.1\r\n")
+                .expect("request");
+        });
+        let (mut server, _) = listener.accept().expect("accept");
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut name = [0u8; 256];
+        let (len, counts) = ferrox_core::alloc_count::measure(|| read_nul(&mut server, &mut name));
+        let len = len.expect("reads the name");
+        assert_eq!(&name[..len], b"user");
+        assert_eq!(counts.allocs, 0, "the name allocated {counts:?}");
+        let mut early = [0u8; 4];
+        server.read_exact(&mut early).expect("keeps the payload");
+        assert_eq!(&early, b"GET ");
+        client.join().expect("client");
+    }
+
+    #[test]
+    fn a_socks5_credential_costs_no_heap_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).expect("connect");
+            sock.write_all(b"\x01\x04user\x04pass").expect("auth");
+            let mut reply = [0u8; 2];
+            sock.read_exact(&mut reply).expect("reply");
+            assert_eq!(reply, [1, 0]);
+        });
+        let (mut server, _) = listener.accept().expect("accept");
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (accepted, counts) =
+            ferrox_core::alloc_count::measure(|| read_auth(&mut server, b"user", b"pass"));
+        assert_eq!(accepted, Some(()));
+        assert_eq!(counts.allocs, 0, "the credential allocated {counts:?}");
+        client.join().expect("client");
+    }
+
+    #[test]
     fn capitalised_proxy_credentials_match_the_platform_client() {
         let settings = Settings::from_json(Some(
             &json::parse(r#"{"LocalProxyUsername":"user","LocalProxyPassword":"pass"}"#)
@@ -18223,6 +18301,32 @@ mod tests {
             "CONNECT example.com:443 HTTP/1.1\r\nproxy-authorization: basic {token}\r\n\r\n"
         );
         assert!(http_authorized(&lower, "user", "pass"));
+    }
+
+    #[test]
+    fn an_http_basic_credential_costs_no_heap_buffer() {
+        let token = ferrox_core::b64::encode(b"user:pass");
+        let named = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+        );
+        let (authorized, counts) =
+            ferrox_core::alloc_count::measure(|| http_authorized(&named, "user", "pass"));
+        assert!(authorized);
+        assert_eq!(counts.allocs, 0, "the credential allocated {counts:?}");
+    }
+
+    #[test]
+    fn a_credential_too_wide_for_the_stack_falls_back_to_the_heap() {
+        let user = "u".repeat(300);
+        let pass = "p".repeat(300);
+        let token = ferrox_core::b64::encode(format!("{user}:{pass}").as_bytes());
+        let named = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+        );
+        let (authorized, counts) =
+            ferrox_core::alloc_count::measure(|| http_authorized(&named, &user, &pass));
+        assert!(authorized);
+        assert!(counts.allocs > 0, "a pair wider than the stack borrowed it");
     }
 
     #[test]
