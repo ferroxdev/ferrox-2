@@ -11388,6 +11388,43 @@ fn send_mux_end_after(previous: Option<&UdpMux>, wire: &MuxWire, staging: &mut V
 /// never drains.
 const MUX_PENDING: usize = 16;
 
+/// A server upload's payload leaves the session thread and returns from the flow's writer, so the
+/// same window is refilled for the next frame; the writer hands up to this many in one vectored call.
+const MUX_UPLOAD_BATCH: usize = 8;
+const MUX_UPLOAD_POOL_MAX: usize = 64;
+static MUX_UPLOAD_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn take_mux_upload(len: usize) -> Vec<u8> {
+    take_mux_upload_from(&MUX_UPLOAD_POOL, len)
+}
+
+fn take_mux_upload_from(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
+    if len <= ferrox_core::mux::CHUNK_MAX
+        && let Ok(mut pool) = pool.lock()
+        && let Some(mut buf) = pool.pop()
+    {
+        buf.clear();
+        return buf;
+    }
+    Vec::with_capacity(len)
+}
+
+fn give_mux_upload(buf: Vec<u8>) {
+    give_mux_upload_to(&MUX_UPLOAD_POOL, buf);
+}
+
+fn give_mux_upload_to(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > ferrox_core::mux::CHUNK_MAX {
+        return;
+    }
+    buf.clear();
+    if let Ok(mut pool) = pool.lock()
+        && pool.len() < MUX_UPLOAD_POOL_MAX
+    {
+        pool.push(buf);
+    }
+}
+
 /// One TCP flow's origin: `control` wakes both directions without waiting on a parked write, and `pending` is the only way the session reaches the socket.
 struct MuxFlow {
     control: Arc<MuxControl>,
@@ -12159,7 +12196,9 @@ fn handle_mux_frame(
                 return;
             };
             // A full queue is back-pressure, not a fault: the session parks on this flow until its writer drains, so the tunnel's window slows the client instead of a dropped flow ending a duplex download at zero bytes.
-            if flow.pending.send(data.to_vec()).is_err() {
+            let mut buf = take_mux_upload(data.len());
+            buf.extend_from_slice(data);
+            if flow.pending.send(buf).is_err() {
                 let removed = match table.lock() {
                     Ok(mut table) => table.flows.remove(&frame.id).is_some(),
                     Err(_) => false,
@@ -12234,7 +12273,9 @@ fn handle_mux_tcp_new(
     };
     let (pending, queued) = std::sync::mpsc::sync_channel(MUX_PENDING);
     if let Some(data) = frame.data {
-        let _ = pending.try_send(data.to_vec());
+        let mut buf = take_mux_upload(data.len());
+        buf.extend_from_slice(data);
+        let _ = pending.try_send(buf);
     }
     let control = Arc::new(MuxControl {
         stop: Mutex::new(None),
@@ -12307,10 +12348,29 @@ impl MuxTcpFlow {
         let _ = uplink.set_write_timeout(Some(budgets::relay_stall()));
         let _ = read_half.set_read_timeout(Some(RELAY_POLL));
         let writer = move || {
-            while let Ok(data) = queued.recv() {
-                if uplink.write_all(&data).is_err() {
+            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(MUX_UPLOAD_BATCH);
+            loop {
+                let Ok(first) = queued.recv() else {
+                    break;
+                };
+                batch.push(first);
+                while batch.len() < MUX_UPLOAD_BATCH {
+                    let Ok(next) = queued.try_recv() else {
+                        break;
+                    };
+                    batch.push(next);
+                }
+                let parts: [&[u8]; MUX_UPLOAD_BATCH] =
+                    std::array::from_fn(|at| batch.get(at).map_or(&[][..], |data| &data[..]));
+                if write_all_parts::<MUX_UPLOAD_BATCH>(&mut uplink, &parts[..batch.len()]).is_err() {
+                    for data in batch.drain(..) {
+                        give_mux_upload(data);
+                    }
                     let _ = uplink.shutdown(Shutdown::Both);
                     return;
+                }
+                for data in batch.drain(..) {
+                    give_mux_upload(data);
                 }
             }
             let _ = uplink.shutdown(Shutdown::Write);
@@ -72833,6 +72893,20 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_mux_upload_buffer_returns_to_the_pool() {
+        let pool = Mutex::new(Vec::new());
+        let mut buf = take_mux_upload_from(&pool, 1024);
+        buf.extend_from_slice(&[3u8; 1024]);
+        let base = buf.as_ptr() as usize;
+        let capacity = buf.capacity();
+        give_mux_upload_to(&pool, buf);
+        let got = take_mux_upload_from(&pool, 1024);
+        assert_eq!(got.as_ptr() as usize, base);
+        assert_eq!(got.capacity(), capacity);
+        assert!(got.is_empty());
     }
 
     /// The gate for `downlink-frames-per-write`: eight `Keep` payloads leave the downlink as one
