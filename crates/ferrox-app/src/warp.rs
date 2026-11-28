@@ -7192,8 +7192,9 @@ mod tests {
         let stream = TcpStream::connect(addr).expect("connect");
         let connection = crate::conn::Connection::from(stream);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let ((accepted, extra), counts) =
+        let (head, counts) =
             ferrox_core::alloc_count::measure(|| read_connect_head(&connection, deadline));
+        let (accepted, extra) = head.expect("the head reads");
         assert!(accepted);
         assert!(extra.is_empty());
         assert_eq!(counts.allocs, 0, "the small head allocated {counts:?}");
