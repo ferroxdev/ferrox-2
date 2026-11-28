@@ -7372,6 +7372,13 @@ impl PooledReplies {
             replies.settle(credit);
         }
     }
+
+    /// A Cool payload's window is the demux's pooled buffer, so it returns for the next frame.
+    fn recycle(&self, reply: PooledReply) {
+        if let Self::Cool(_) = self {
+            crate::muxpool::give_msg_buf(reply.data);
+        }
+    }
 }
 
 enum PooledUdpFlow {
@@ -24443,7 +24450,9 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
             for reply in &batch {
                 replies.settle(reply.credit);
             }
-            batch.clear();
+            for reply in batch.drain(..) {
+                replies.recycle(reply);
+            }
         }
         for credit in empty.drain(..) {
             replies.settle(credit);
