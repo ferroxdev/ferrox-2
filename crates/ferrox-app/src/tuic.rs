@@ -134,6 +134,7 @@ struct Lane {
     sinks: Mutex<HashMap<u16, Arc<UdpSink>>>,
     pending: Mutex<Vec<Pending>>,
     session: Arc<Mutex<Option<Vec<u8>>>>,
+    zero_rtt: bool,
     heartbeat: thread::Thread,
     auth: Auth,
     authed: AtomicBool,
@@ -222,7 +223,9 @@ impl Lane {
             }
         }
         quic::flush_egress(&mut conn, &self.sock);
-        remember_session(&conn, &self.session);
+        if self.zero_rtt {
+            remember_session(&conn, &self.session);
+        }
         self.authed.store(true, Ordering::Relaxed);
         true
     }
@@ -473,6 +476,7 @@ impl TuicOut {
             sinks: Mutex::new(HashMap::new()),
             pending: Mutex::new(Vec::new()),
             session: Arc::clone(&self.session),
+            zero_rtt: self.zero_rtt,
             heartbeat,
             auth: Auth {
                 uuid: self.uuid,
@@ -537,6 +541,9 @@ impl TuicOut {
         if wire::encode_connect(host.as_ref(), port, &mut header).is_err() {
             return;
         }
+        let single = self.lanes.lock().map_or(true, |lanes| {
+            lanes.values().map(Vec::len).sum::<usize>() <= 1
+        });
         let deadline = Instant::now() + crate::budgets::dial();
         let Ok(mut next) = lane.next_bidi.lock() else {
             return;
@@ -563,7 +570,8 @@ impl TuicOut {
             proxy::flow_outbound_meter().unwrap_or_default(),
         )
         .with_stop(Arc::clone(&lane.stop))
-        .with_blocking_send();
+        .with_blocking_send()
+        .with_lone_lane(single);
         if stream.write_all(&header).is_err() {
             stream.close();
             return;
@@ -1042,9 +1050,15 @@ fn reply_worker(weak: &std::sync::Weak<Lane>) -> SyncSender<Reply> {
 
 #[allow(clippy::too_many_lines)]
 fn drive_client(weak: &std::sync::Weak<Lane>) {
-    if weak.upgrade().is_none() {
+    let Some(lane) = weak.upgrade() else {
+        return;
+    };
+    if lane.sock.set_read_timeout(Some(POLL)).is_err() {
+        lane.stop.store(true, Ordering::Relaxed);
+        lane.heartbeat.unpark();
         return;
     }
+    drop(lane);
     let replies = reply_worker(weak);
     let mut buf = vec![0u8; 65535];
     let mut ids = Vec::new();
@@ -1053,9 +1067,6 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
     let mut batch = quic::Batch::new();
     while let Some(lane) = weak.upgrade() {
         if lane.stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if lane.sock.set_read_timeout(Some(POLL)).is_err() {
             break;
         }
         let alive = match quic::recv_batch(&lane.sock, &mut batch) {
@@ -1216,7 +1227,9 @@ fn client_turn(
     uni: &mut HashMap<u64, Vec<u8>>,
     ids: &mut Vec<u64>,
 ) -> bool {
-    remember_session(conn, &lane.session);
+    if lane.zero_rtt {
+        remember_session(conn, &lane.session);
+    }
     while let Ok(data) = conn.dgram_recv_buf() {
         let _ = replies.try_send(Reply::Whole(data));
     }
