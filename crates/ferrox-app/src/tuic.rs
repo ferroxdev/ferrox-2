@@ -541,6 +541,9 @@ impl TuicOut {
         if wire::encode_connect(host.as_ref(), port, &mut header).is_err() {
             return;
         }
+        let single = self.lanes.lock().map_or(true, |lanes| {
+            lanes.values().map(Vec::len).sum::<usize>() <= 1
+        });
         let deadline = Instant::now() + crate::budgets::dial();
         let Ok(mut next) = lane.next_bidi.lock() else {
             return;
@@ -567,7 +570,8 @@ impl TuicOut {
             proxy::flow_outbound_meter().unwrap_or_default(),
         )
         .with_stop(Arc::clone(&lane.stop))
-        .with_blocking_send();
+        .with_blocking_send()
+        .with_lone_lane(single);
         if stream.write_all(&header).is_err() {
             stream.close();
             return;
