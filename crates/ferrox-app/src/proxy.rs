@@ -36987,7 +36987,7 @@ fn copy_locked(
 }
 
 /// Writes all bytes through the shared lane, taking the lock per call so the other direction interleaves.
-fn write_full(
+pub(crate) fn write_full(
     tunnel: &std::sync::Arc<std::sync::Mutex<crate::foxy::Tunnel>>,
     peer_ended: &std::sync::atomic::AtomicBool,
     mut buf: &[u8],
@@ -37013,15 +37013,32 @@ fn write_full(
             {
                 true
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WriteZero => {
+                // The TLS queue, not the window, is full: flush it and retry the same frame, because a record that never entered the queue did not spend its credit.
+                let _ = lane.flush();
+                drop(lane);
+                std::thread::sleep(RELAY_IDLE);
+                continue;
+            }
             Err(_) => break,
         };
         if stalled {
+            // A write that found no credit can leave the record it just sealed in the TLS queue; flush it before the writer parks, or the edge never sees the frame that would reopen the window.
+            let _ = lane.flush();
+            let wait = lane.write_wait();
             drop(lane);
             // A closed window answers before the socket is touched, so the lane cannot report its own death here: the leg that carried the other way has to say so.
             if peer_ended.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            std::thread::sleep(RELAY_IDLE);
+            // The grant that reopens an h2 window arrives on the edge socket, so the writer parks there rather than sleeping a fixed tick; the yield lets the leg that reads it take the lane first. Every other carrier keeps the tick, because a stall with no socket to wait on must not become a spin.
+            if let Some((edge, park)) = wait {
+                census!("uplink-park", crate::census::handle(&edge), Some(park));
+                let _ = edge.wait_readable(park);
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(RELAY_IDLE);
+            }
         }
     }
     total - buf.len()
@@ -65077,6 +65094,12 @@ mod tests {
 
     #[test]
     fn an_xdrive_vmess_xudp_association_carries_a_datagram() {
+        // The lane needs a handshake and a reply inside the suite's parallel run; starved, it outlived the test's two-minute budget on macOS, so run it alone.
+        if !crate::conn::in_a_quiet_process(
+            "proxy::tests::an_xdrive_vmess_xudp_association_carries_a_datagram",
+        ) {
+            return;
+        }
         let _stats = crate::stats::test_lock();
         let (dir, settings) = xdrive_mux_settings("vmess-xudp");
         let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";

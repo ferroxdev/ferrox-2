@@ -56,6 +56,9 @@ fn order_kx_groups(provider: &mut rustls::crypto::CryptoProvider, order: &[u16])
     }
 }
 
+/// The plaintext a rustls connection accepts before it must flush: a frame is kept at or below this so a partial frame is never left in the queue.
+pub const PLAINTEXT_QUEUE: usize = 65_535;
+
 pub struct RustlsProvider<S: Stream> {
     conn: rustls::ClientConnection,
     io: S,
@@ -1096,10 +1099,9 @@ impl<S: Stream> RustlsProvider<S> {
         Ok(())
     }
 
-    /// Writes two slices as one TLS record: the fragmenter sees `head` and `tail`
-    /// in that order in one call, which is the record a concatenated write would
-    /// have produced, so the payload's staging copy is spent rather than the
-    /// record being split in two.
+    /// Writes two slices in one call: the fragmenter sees `head` and `tail`
+    /// in that order, which is the order a concatenated write would have produced,
+    /// so the payload's staging copy is spent rather than the caller copying it.
     pub fn write_parts(&mut self, head: &[u8], mut tail: &[u8]) -> std::io::Result<()> {
         self.drive()?;
         if let Some(layer) = &mut self.ktls {
@@ -1107,6 +1109,16 @@ impl<S: Stream> RustlsProvider<S> {
         }
         let mut head = head;
         let want = head.len() + tail.len();
+        if want > PLAINTEXT_QUEUE {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        // A frame only starts on an empty queue: a queued record that the socket did not take is the caller's to flush and retry, never a frame left half-written behind it.
+        if self.conn.wants_write() {
+            self.send_pending()?;
+            if self.conn.wants_write() {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+            }
+        }
         let mut written = 0usize;
         while written < want {
             let slices = [std::io::IoSlice::new(head), std::io::IoSlice::new(tail)];
@@ -6250,6 +6262,55 @@ mod tests {
             assert!(
                 !client.conn.wants_write(),
                 "the write left TLS records queued"
+            );
+        });
+    }
+
+    /// The plaintext queue is the frame's ceiling: a frame at it is accepted whole, and one that would cross it is refused before a byte of it is queued.
+    #[cfg_attr(
+        miri,
+        ignore = "needs a loopback socket, and ring's assembly behind it"
+    )]
+    #[test]
+    fn a_parts_write_that_crosses_the_plaintext_queue_is_refused_before_it_starts() {
+        let cert_pem = anchor_pem("CERTIFICATE", ANCHOR);
+        let key_pem = anchor_pem("PRIVATE KEY", ANCHOR_KEY);
+        let identity = crate::tls::parse_pem_identity(&cert_pem, &key_pem).expect("parses");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let head = [0u8; 9];
+        let payload = vec![0x5a; PLAINTEXT_QUEUE - head.len()];
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (stream, _) = listener.accept().expect("accepts");
+                let mut server = crate::tls::accept(&identity, stream).expect("accepts");
+                server.handshake().expect("handshakes");
+                let mut buf = [0u8; 16 * 1024];
+                while let Ok(read) = server.read(&mut buf) {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            });
+            let stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+            let mut client =
+                RustlsProvider::connect(&client("tls.test", &[]), stream).expect("configures");
+            client.handshake().expect("handshakes");
+            client
+                .write_parts(&head, &payload)
+                .expect("a frame at the queue");
+            assert!(
+                !client.conn.wants_write(),
+                "a frame at the queue left records queued"
+            );
+            let too_big = vec![0x5a; PLAINTEXT_QUEUE - head.len() + 1];
+            let error = client
+                .write_parts(&head, &too_big)
+                .expect_err("a frame over the queue is refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+            assert!(
+                !client.conn.wants_write(),
+                "a refused frame left bytes queued"
             );
         });
     }

@@ -985,7 +985,8 @@ pub fn decode_ech_keys(text: &str) -> Result<Vec<u8>, String> {
 mod legacy;
 mod rustls_backend;
 pub use rustls_backend::{
-    RustlsProvider, RustlsServerProvider, quic_server_context_builder, verify_cert_pinned,
+    PLAINTEXT_QUEUE, RustlsProvider, RustlsServerProvider, quic_server_context_builder,
+    verify_cert_pinned,
 };
 
 pub mod shaped;
