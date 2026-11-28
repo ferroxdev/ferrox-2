@@ -38641,8 +38641,13 @@ pub(crate) mod lane_pool {
         waiting: Mutex<Vec<std::sync::Arc<ReadySlot>>>,
         wake: Option<WakePipe>,
         reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
+        /// Set once a reaper owns `drained`: a pool whose lanes never park on a socket must not grow that vector.
+        reaping: std::sync::atomic::AtomicBool,
         /// Slots whose sibling ended, named so the reaper drops them without scanning the parked set.
         retired: Mutex<Vec<u64>>,
+        /// Descriptors a pump drained: a datagram read by the connection's own thread never reaches the
+        /// descriptor wait a lane armed on the same socket, so the reader names the wake instead.
+        drained: Mutex<Vec<WaitFd>>,
         next_slot: std::sync::atomic::AtomicU64,
         /// Which park branch a lane took: a readiness park is a descriptor wait, a timer park is the clock.
         #[cfg(test)]
@@ -38897,6 +38902,26 @@ pub(crate) mod lane_pool {
     /// shorter than the read clock it would otherwise hide behind.
     const LANE_STREAK: usize = 8;
 
+    /// The datagrams a pump just took are inside the connection, not on the socket: the lanes parked
+    /// on that socket are handed back here, since their descriptor will never report the read.
+    pub(crate) fn note_drained(key: WaitFd) {
+        for pool in [POOL.get(), DEMUX_POOL.get()].into_iter().flatten() {
+            if pool.wake.is_none()
+                || stopping(pool)
+                || !pool.reaping.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                continue;
+            }
+            pool.drained
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(key);
+            if let Some(wake) = pool.wake.as_ref() {
+                wake.post();
+            }
+        }
+    }
+
     fn pool() -> std::sync::Arc<Pool> {
         std::sync::Arc::clone(POOL.get_or_init(spawn_pool))
     }
@@ -38938,7 +38963,9 @@ pub(crate) mod lane_pool {
             waiting: Mutex::new(Vec::new()),
             wake: WakePipe::new(),
             reaper: Mutex::new(None),
+            reaping: std::sync::atomic::AtomicBool::new(false),
             retired: Mutex::new(Vec::new()),
+            drained: Mutex::new(Vec::new()),
             next_slot: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             ready_parks: std::sync::atomic::AtomicUsize::new(0),
@@ -39178,7 +39205,8 @@ pub(crate) mod lane_pool {
         if pool.wake.is_none() || stopping(pool) || !start_reaper(pool) {
             return Err(lane);
         }
-        let idle = crate::proxy::take_wait_idle().unwrap_or(crate::budgets::RELAY_RESPONSE_IDLE);
+        let noted = crate::proxy::take_wait_idle();
+        let idle = noted.unwrap_or(crate::budgets::RELAY_RESPONSE_IDLE);
         let slot = std::sync::Arc::new(ReadySlot {
             id: pool
                 .next_slot
@@ -39201,7 +39229,8 @@ pub(crate) mod lane_pool {
             (Some(Some(at)), false) => Some(at + idle),
             (_, true) => Some(stall),
             (None, false) => Some(now + idle),
-            (Some(None), false) => None,
+            // A reader that shares its socket with the pump asked for a clock: that pump can take the datagram this wait was armed for.
+            (Some(None), false) => noted.map(|wait| now + wait),
         };
         let _ = slot.due.set(due);
         #[cfg(test)]
@@ -39242,10 +39271,14 @@ pub(crate) mod lane_pool {
             return false;
         };
         let weak = std::sync::Arc::downgrade(pool);
+        pool.reaping
+            .store(true, std::sync::atomic::Ordering::Release);
         let Ok(handle) = thread::Builder::new()
             .name("ferrox-relay-ready".into())
             .spawn(move || reaper_loop(&weak, reactor))
         else {
+            pool.reaping
+                .store(false, std::sync::atomic::Ordering::Release);
             return false;
         };
         *slot = Some(handle);
@@ -39805,9 +39838,13 @@ pub(crate) mod lane_pool {
                 return;
             };
             if stopping(&pool) {
+                pool.reaping
+                    .store(false, std::sync::atomic::Ordering::Release);
                 return;
             }
             let Some(wake) = pool.wake.as_ref() else {
+                pool.reaping
+                    .store(false, std::sync::atomic::Ordering::Release);
                 return;
             };
             let retired =
@@ -39832,6 +39869,19 @@ pub(crate) mod lane_pool {
                     flow.unwatch_park(&slot);
                 }
                 ready.push(lane);
+            }
+            // After the fresh slots are in, so a datagram drained before its lane parked still names it.
+            let drained =
+                std::mem::take(&mut *pool.drained.lock().unwrap_or_else(PoisonError::into_inner));
+            for fd in drained {
+                reactor.wake(
+                    fd,
+                    Ready {
+                        read: true,
+                        write: true,
+                    },
+                    &mut ready,
+                );
             }
             let now = std::time::Instant::now();
             // Only a slot that has left is stale; a parked one keeps its deadline or the lane waits forever.

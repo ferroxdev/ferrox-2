@@ -223,6 +223,7 @@ impl PooledStream {
             activity: Arc::clone(&self.activity),
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
+            blocking_send: false,
             owner: None,
         }
     }
@@ -1693,6 +1694,9 @@ pub(crate) fn pump_once(
             Drain::Empty => {
                 conn.on_timeout();
                 flush_egress(conn, sock);
+                if taken > 0 {
+                    drained_lanes(sock);
+                }
                 return true;
             }
             Drain::Unbatchable => {}
@@ -1720,13 +1724,26 @@ pub(crate) fn pump_once(
             {
                 conn.on_timeout();
                 flush_egress(conn, sock);
+                if taken > 0 {
+                    drained_lanes(sock);
+                }
                 return true;
             }
             Err(_) => return false,
         }
     }
     flush_egress(conn, sock);
+    if taken > 0 {
+        drained_lanes(sock);
+    }
     true
+}
+
+/// A datagram this pump took cannot fire the descriptor wait a lane armed on the same socket.
+pub(crate) fn drained_lanes(sock: &Datagram) {
+    if let Some(here) = sock.waits_here() {
+        crate::proxy::lane_pool::note_drained(crate::proxy::wait_key(here));
+    }
 }
 
 pub(crate) fn drive_handshake(
@@ -3517,15 +3534,6 @@ impl Datagram {
         self.gso
     }
 
-    /// Keep the kernel from coalescing reads under a reader that takes one datagram per `recv_from`.
-    pub(crate) fn with_gro(mut self, gro: bool) -> Self {
-        if !gro {
-            clear_gro(&self.sock);
-        }
-        self.gro = gro;
-        self
-    }
-
     /// Stop coalescing writes when the config names `disableGSO`; a lane that no longer takes the
     /// batched read also stops GRO, so one wire datagram stays one read.
     pub(crate) fn with_gso(mut self, gso: bool) -> Self {
@@ -5241,6 +5249,8 @@ pub(crate) struct QuicStream {
     stop: Arc<AtomicBool>,
     /// A partial frame spent its send deadline: the next `write_all` retry fails instead of starting a second wait.
     stalled: Arc<AtomicBool>,
+    /// A client-side relay lane takes the connection lock instead of spinning off it: the driver's hold is one batch, and a lock answer is not a window.
+    blocking_send: bool,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
     owner: Option<Arc<ConnectionToken>>,
 }
@@ -5294,7 +5304,10 @@ impl Read for QuicStream {
                     if n > 0 {
                         self.peer_fin.store(fin, Ordering::Relaxed);
                         self.activity.touch();
-                        flush_egress(&mut conn, &self.sock);
+                        // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue.
+                        if !relayed || n < buf.len() {
+                            flush_egress(&mut conn, &self.sock);
+                        }
                         self.meter.read(n);
                         return Ok(n);
                     }
@@ -5310,7 +5323,13 @@ impl Read for QuicStream {
                     return Err(std::io::Error::other("quic connection lock poisoned"));
                 }
             }
-            if relayed || Instant::now() >= deadline {
+            if relayed {
+                self.note_datagram_wait();
+                // The pump thread reads this socket too and can take the datagram this wait arms for, so the park keeps a quantum behind the descriptor wake.
+                crate::proxy::note_wait_idle(STREAM_QUANTUM);
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            if Instant::now() >= deadline {
                 return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -5394,6 +5413,16 @@ impl crate::proxy::Duplicate for QuicStream {
 }
 
 impl QuicStream {
+    /// The descriptor a relay step's empty read waits on. A stream's own readiness is invisible to
+    /// the kernel, so a lane parked on the clock re-reads it once a poll grain and caps a flow at
+    /// `window / grain`; the lane parked on the lane's datagram socket is woken by the batch that
+    /// filled the stream, and a wake meant for another stream costs one `stream_recv` that says done.
+    fn note_datagram_wait(&self) {
+        if let Some(sock) = self.sock.waits_here() {
+            crate::proxy::note_wait_fd(crate::proxy::wait_key(sock));
+        }
+    }
+
     /// A stream handle built by a carrier that owns its own ids: the caller opens the stream first
     /// and keeps it live until both directions end.
     pub(crate) fn new(
@@ -5413,6 +5442,7 @@ impl QuicStream {
             activity: Arc::new(Activity::new()),
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
+            blocking_send: false,
             owner: None,
         }
     }
@@ -5421,6 +5451,13 @@ impl QuicStream {
     /// that owns the connection instead of holding the socket past it.
     pub(crate) fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
         self.stop = stop;
+        self
+    }
+
+    /// A client lane waits for the connection lock its driver holds for one batch instead of
+    /// treating the contention as a full window and sleeping a relay poll.
+    pub(crate) fn with_blocking_send(mut self) -> Self {
+        self.blocking_send = true;
         self
     }
 
@@ -5469,7 +5506,7 @@ impl QuicStream {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
         let mut rest = bytes::Bytes::copy_from_slice(buf);
-        let n = self.send_once(&mut rest, false)?;
+        let n = self.send_once(&mut rest, self.blocking_send)?;
         if n > 0 {
             self.meter.write(n);
             self.activity.touch();
@@ -6013,6 +6050,7 @@ fn route_batch(
 }
 
 /// New peer streams to sessions, finished ones out of the table, dead connections dropped. One lock per connection covers the closed, timer, source-id and readable questions, and the tables live across calls so a busy connection does not pay for them again on every visit.
+#[allow(clippy::too_many_lines)]
 fn reap(
     serve: &Serve,
     sock: &Arc<Datagram>,
@@ -6115,6 +6153,7 @@ fn reap(
             activity: Arc::new(Activity::new()),
             stop,
             stalled: Arc::new(AtomicBool::new(false)),
+            blocking_send: false,
             owner: Some(owner),
         };
         let serve = Arc::clone(serve);
@@ -8587,12 +8626,47 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
             owner: None,
         };
         let error = stream
             .read(&mut [0u8; 8])
             .expect_err("a reset is not a clean end");
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// An empty read inside a relay step parks the lane on the connection's datagram socket. The
+    /// stream's own readiness is invisible to the kernel, so a lane parked on the clock re-reads it
+    /// once a poll grain — a flow capped at `window / grain`; the socket wakes the lane with the
+    /// batch that filled the stream.
+    #[test]
+    fn an_empty_relay_read_waits_on_the_lane_socket() {
+        let (mut client, _server) = lane_pair();
+        client.conn.stream_send(0, b"", false).expect("opens");
+        let sock = std::sync::Arc::new(client.sock);
+        let waited = crate::proxy::wait_key(&*sock);
+        let mut stream = QuicStream {
+            conn: std::sync::Arc::new(std::sync::Mutex::new(client.conn)),
+            sock,
+            id: 0,
+            meter: crate::stats::Meter::default(),
+            peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            activity: std::sync::Arc::new(Activity::new()),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
+            owner: None,
+        };
+        let _step = crate::proxy::RelayStep::enter();
+        let error = stream.read(&mut [0u8; 64]).expect_err("nothing arrived");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            crate::proxy::take_wait_fd(),
+            Some(waited),
+            "the empty read left the lane on the clock instead of the socket"
+        );
     }
 
     /// A write on a connection the peer closed returns at once; waiting `SEND_WAIT` for a
@@ -8629,6 +8703,7 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
             owner: None,
         };
         let started = Instant::now();
@@ -8679,6 +8754,7 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
             owner: None,
         };
         let started = Instant::now();
@@ -8710,6 +8786,7 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
             owner: None,
         };
         let moved = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
