@@ -5404,7 +5404,12 @@ impl crate::proxy::LaneWrite for QuicStream {
     }
 
     fn wait_room(&mut self, turn: Duration) {
-        std::thread::sleep(turn.min(SEND_POLL));
+        let wait = if self.blocking_send {
+            turn.min(SEND_POLL)
+        } else {
+            turn
+        };
+        std::thread::sleep(wait);
     }
 }
 
