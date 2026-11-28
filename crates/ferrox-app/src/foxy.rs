@@ -1712,9 +1712,12 @@ impl Tls2 {
         {
             return Ok(());
         }
-        let mut out = Vec::with_capacity(frames::H2_HEADER);
+        let mut out = std::mem::take(&mut inner.scratch);
+        out.clear();
         h2_frame(frames::DATA, frames::END_STREAM, self.stream, &[], &mut out);
-        inner.tls.write_all(&out).map_err(|_| Failure::Io)?;
+        let written = inner.tls.write_all(&out);
+        inner.scratch = out;
+        written.map_err(|_| Failure::Io)?;
         inner.tls.flush().map_err(|_| Failure::Io)?;
         if let Some(stream) = inner.streams.get_mut(&self.stream) {
             stream.sent_end = true;
@@ -1883,7 +1886,8 @@ impl Tls2 {
         if inner.gone || !inner.streams.contains_key(&self.stream) {
             return;
         }
-        let mut reset = Vec::with_capacity(frames::H2_HEADER + 4);
+        let mut reset = std::mem::take(&mut inner.scratch);
+        reset.clear();
         h2_frame(
             frames::RST_STREAM,
             0,
@@ -1891,7 +1895,9 @@ impl Tls2 {
             &8u32.to_be_bytes(),
             &mut reset,
         );
-        let _ = inner.tls.write_all(&reset);
+        let written = inner.tls.write_all(&reset);
+        inner.scratch = reset;
+        let _ = written;
         let _ = inner.tls.flush();
         inner.streams.remove(&self.stream);
     }
@@ -6621,6 +6627,50 @@ pub(crate) mod loopback {
             inner.scratch.capacity(),
             capacity,
             "the second open grew the session's write scratch"
+        );
+    }
+
+    /// A warm end writes its finish frame through the session's scratch, so a flow that ends after an open takes no buffer of its own.
+    #[test]
+    fn a_warm_h2_finish_reuses_the_session_scratch() {
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _edge = h2_session_edge(listener, server, accepts);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut first = Tunnel::open(&dial, "one.test:80", None).expect("opens");
+        let mut second = Tunnel::open(&dial, "two.test:80", None).expect("opens on the session");
+        let Tunnel::H2(lane) = &first else {
+            panic!("an h2 lane");
+        };
+        lane.test_inner().scratch = Vec::new();
+        first.finish().expect("ends the first request half");
+        let (base, capacity) = {
+            let Tunnel::H2(lane) = &first else {
+                panic!("an h2 lane");
+            };
+            let inner = lane.test_inner();
+            (inner.scratch.as_ptr(), inner.scratch.capacity())
+        };
+        assert!(
+            capacity >= frames::H2_HEADER,
+            "the finish frame did not use the session scratch"
+        );
+        second.finish().expect("ends the second request half");
+        let Tunnel::H2(lane) = &first else {
+            panic!("an h2 lane");
+        };
+        let inner = lane.test_inner();
+        assert_eq!(
+            inner.scratch.as_ptr(),
+            base,
+            "the second finish moved the session's write scratch"
+        );
+        assert_eq!(
+            inner.scratch.capacity(),
+            capacity,
+            "the second finish grew the session's write scratch"
         );
     }
 
