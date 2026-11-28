@@ -2622,6 +2622,7 @@ impl Gateway {
 }
 
 fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Option<usize> {
+    let full = out.len();
     let mut cursor = &mut *out;
     match asked {
         crate::proxy::Destination::Address(address) => {
@@ -2630,7 +2631,7 @@ fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Optio
         crate::proxy::Destination::Name(host, port) => {
             if host.contains(':') {
                 write!(cursor, "[{host}]:{port}").ok()?;
-                let len = out.len() - cursor.len();
+                let len = full - cursor.len();
                 std::str::from_utf8(&out[..len])
                     .ok()?
                     .parse::<SocketAddr>()
@@ -2658,7 +2659,7 @@ fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Optio
             write!(cursor, "{trimmed}:{port}").ok()?;
         }
     }
-    Some(out.len() - cursor.len())
+    Some(full - cursor.len())
 }
 
 fn connect_request(asked: &crate::proxy::Destination) -> Option<Vec<u8>> {
