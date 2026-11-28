@@ -7202,6 +7202,62 @@ mod tests {
     }
 
     #[test]
+    fn a_small_gateway_head_keeps_the_tail_it_arrived_with() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nfirst")
+                .expect("head");
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let connection = crate::conn::Connection::from(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (accepted, extra) = read_connect_head(&connection, deadline).expect("the head reads");
+        assert!(accepted);
+        assert_eq!(&extra, b"first");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn an_interim_gateway_answer_keeps_the_final_tail() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nfirst")
+                .expect("head");
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let connection = crate::conn::Connection::from(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (accepted, extra) = read_connect_head(&connection, deadline).expect("the head reads");
+        assert!(accepted);
+        assert_eq!(&extra, b"first");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn a_gateway_head_past_the_stack_keeps_its_tail() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let head = format!("HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\nbody", "x".repeat(600));
+            stream.write_all(head.as_bytes()).expect("head");
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let connection = crate::conn::Connection::from(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (accepted, extra) = read_connect_head(&connection, deadline).expect("the head reads");
+        assert!(accepted);
+        assert_eq!(&extra, b"body");
+        server.join().expect("server");
+    }
+
+    #[test]
     fn a_bare_lf_connect_head_ends_at_the_validated_boundary() {
         let head = b"HTTP/1.1 200 OK\nX-Test: yes\n\nnext";
         let end = head.len() - 4;
