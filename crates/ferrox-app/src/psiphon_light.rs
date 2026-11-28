@@ -1371,6 +1371,12 @@ mod tests {
         let mut local = TcpStream::connect(listener.local_addr().expect("address")).expect("local");
         let (mut peer, _) = listener.accept().expect("accept");
         peer.set_nonblocking(true).expect("nonblocking");
+        socket2::SockRef::from(&peer)
+            .set_send_buffer_size(8 * 1024)
+            .expect("send buffer");
+        socket2::SockRef::from(&local)
+            .set_recv_buffer_size(8 * 1024)
+            .expect("receive buffer");
         let fill = vec![0u8; 4 << 20];
         let mut at = 0;
         let mut blocked = false;
