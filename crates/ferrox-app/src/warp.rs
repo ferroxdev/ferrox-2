@@ -2745,36 +2745,58 @@ fn read_connect_head(
     stream: &crate::conn::Connection,
     deadline: Instant,
 ) -> std::io::Result<(bool, Vec<u8>)> {
-    let mut head = Vec::new();
+    let mut head = [0u8; 512];
+    let mut filled = 0usize;
+    let mut grown: Option<Vec<u8>> = None;
     let mut buf = [0u8; 512];
     loop {
-        if let Some(at) = connect_head_end(&head) {
-            if at > GATEWAY_MAX_HEAD {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the gateway sent a head larger than the limit",
-                ));
+        let parsed = {
+            let bytes = grown.as_deref().unwrap_or(&head[..filled]);
+            match connect_head_end(bytes) {
+                Some(at) => {
+                    if at > GATEWAY_MAX_HEAD {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the gateway sent a head larger than the limit",
+                        ));
+                    }
+                    let Some(status) = connect_status(&bytes[..at]) else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the gateway answered with an invalid CONNECT status",
+                        ));
+                    };
+                    if status == 101 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the gateway switched protocols instead of answering the CONNECT",
+                        ));
+                    }
+                    Some((at, status))
+                }
+                None => None,
             }
-            let Some(status) = connect_status(&head[..at]) else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the gateway answered with an invalid CONNECT status",
-                ));
-            };
-            if status == 101 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "the gateway switched protocols instead of answering the CONNECT",
-                ));
-            }
+        };
+        if let Some((at, status)) = parsed {
             if (100..200).contains(&status) {
-                head.drain(..at);
+                let mut held = grown.take().unwrap_or_else(|| {
+                    let mut grown = Vec::with_capacity(filled * 2);
+                    grown.extend_from_slice(&head[..filled]);
+                    grown
+                });
+                held.drain(..at);
+                grown = Some(held);
                 continue;
             }
-            let extra = head.split_off(at);
+            let extra = if let Some(mut held) = grown.take() {
+                held.split_off(at)
+            } else {
+                head[at..filled].to_vec()
+            };
             return Ok(((200..300).contains(&status), extra));
         }
-        if head.len() >= GATEWAY_MAX_HEAD {
+        let len = grown.as_ref().map_or(filled, Vec::len);
+        if len >= GATEWAY_MAX_HEAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "the gateway sent no complete head",
@@ -2796,7 +2818,17 @@ fn read_connect_head(
                 "the gateway closed before answering the CONNECT",
             ));
         }
-        head.extend_from_slice(&buf[..read]);
+        if let Some(held) = grown.as_mut() {
+            held.extend_from_slice(&buf[..read]);
+        } else if filled + read <= head.len() {
+            head[filled..filled + read].copy_from_slice(&buf[..read]);
+            filled += read;
+        } else {
+            let mut held = Vec::with_capacity((filled + read).max(head.len() * 2));
+            held.extend_from_slice(&head[..filled]);
+            held.extend_from_slice(&buf[..read]);
+            grown = Some(held);
+        }
     }
 }
 
@@ -7144,6 +7176,27 @@ mod tests {
         assert_eq!(connect_status(b"HTTP/1.1 200 a\x01b\r\n\r\n"), None);
         assert_eq!(connect_status(b"HTTP/11.1 200 OK\r\n\r\n"), None);
         assert_eq!(connect_status(b"HTTP/1.11 200 OK\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn a_small_gateway_head_is_read_without_a_heap_buffer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("head");
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let connection = crate::conn::Connection::from(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ((accepted, extra), counts) =
+            ferrox_core::alloc_count::measure(|| read_connect_head(&connection, deadline));
+        assert!(accepted);
+        assert!(extra.is_empty());
+        assert_eq!(counts.allocs, 0, "the small head allocated {counts:?}");
+        server.join().expect("server");
     }
 
     #[test]
