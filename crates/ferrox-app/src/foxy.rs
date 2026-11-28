@@ -1686,7 +1686,7 @@ impl Tls2 {
         self.set_read_quantum(quantum.min(crate::budgets::SESSION_POLL))
     }
 
-    /// The socket to park on, when a socket read is the only thing that can move this lane: a staged frame's bytes and a TLS record's plaintext are both one read away from the caller, and waiting on the wire for them would park a leg that has work to hand over.
+    /// The socket to park on, when a socket read is the only thing that can move this lane: a staged payload is the caller's to take, so a leg with one does not park; everything else waits on the wire.
     pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
         let inner = self.session.inner.lock().ok()?;
         let park = inner.park?;
@@ -1695,10 +1695,8 @@ impl Tls2 {
         if stream.at < stream.carry.len() {
             return None;
         }
-        if !inner.tls.wants_read() {
-            return None;
-        }
-        Some((EdgeWait::Tcp(parked_socket(&inner.tls, &inner.wait)?), park))
+        let socket = parked_socket(&inner.tls, &inner.wait);
+        Some((EdgeWait::Tcp(socket?), park))
     }
 
     /// Ends this lane's half of its stream: an empty DATA with `END_STREAM`, so the edge closes the tunnel while the session stays open for the next stream.
@@ -2371,12 +2369,13 @@ impl Write for Tls2 {
         if closed {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
-        let max = inner.max_frame;
+        let max = inner
+            .max_frame
+            .min(ferrox_core::tls::PLAINTEXT_QUEUE - frames::H2_HEADER);
         let frame = foxy::flow::frame_size(buf.len(), max).min(stream_spend(&inner, self.stream));
         if frame == 0 {
             return Ok(0);
         }
-        charge_stream(&mut inner, self.stream, frame);
         let frame = frame as usize;
         // Header and payload in one write: two writes would be two TLS records, and the record boundary is on the wire.
         let header = frames::H2Frame {
@@ -2386,7 +2385,15 @@ impl Write for Tls2 {
             length: frame as u32,
         }
         .header();
-        inner.tls.write_parts(&header, &buf[..frame])?;
+        if let Err(error) = inner.tls.write_parts(&header, &buf[..frame]) {
+            // The queue has a record the socket did not take: nothing of this frame was written, so the caller parks and retries it whole.
+            if error.kind() == std::io::ErrorKind::WriteZero {
+                return Ok(0);
+            }
+            return Err(error);
+        }
+        // Charge only after the record is in the TLS queue: a writer with no room answers `WriteZero` without taking the frame, and spending the window on a frame that never left would stall the lane for good.
+        charge_stream(&mut inner, self.stream, frame as u32);
         Ok(frame)
     }
 
@@ -4077,7 +4084,9 @@ impl Tls2 {
             {
                 return Err(Failure::Stream);
             }
-            let max = inner.max_frame;
+            let max = inner
+                .max_frame
+                .min(ferrox_core::tls::PLAINTEXT_QUEUE - frames::H2_HEADER);
             let frame = foxy::flow::frame_size(request.len() - at, max)
                 .min(stream_spend(&inner, self.stream));
             if frame == 0 {
@@ -4116,7 +4125,6 @@ impl Tls2 {
                 }
                 continue;
             }
-            charge_stream(&mut inner, self.stream, frame);
             let frame = frame as usize;
             let header = frames::H2Frame {
                 kind: frames::DATA,
@@ -4125,10 +4133,16 @@ impl Tls2 {
                 length: frame as u32,
             }
             .header();
-            inner
-                .tls
-                .write_parts(&header, &request[at..at + frame])
-                .map_err(|_| Failure::Io)?;
+            match inner.tls.write_parts(&header, &request[at..at + frame]) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WriteZero => {
+                    drop(inner);
+                    std::thread::sleep(crate::budgets::RELAY_IDLE);
+                    continue;
+                }
+                Err(_) => return Err(Failure::Io),
+            }
+            charge_stream(&mut inner, self.stream, frame as u32);
             at += frame;
         }
         Ok(())
@@ -4484,7 +4498,7 @@ impl Tunnel {
         }
     }
 
-    /// The edge socket a stalled uplink waits on: only an `h2` send window closes on a writer, and it reopens on a frame the other leg reads, so the writer parks on that socket instead of sleeping a fixed tick.
+    /// The edge socket a stalled uplink waits on: only an `h2` send window closes on a writer, and it reopens on a frame the other leg reads, so the writer parks on that socket instead of sleeping a fixed tick. Every other carrier answers `None` and keeps the `RELAY_IDLE` fallback.
     pub(crate) fn write_wait(&self) -> Option<(EdgeWait, Duration)> {
         match self {
             Self::H2(lane) => lane.read_wait(),
@@ -7886,8 +7900,8 @@ pub(crate) mod loopback {
         let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
         let mut tunnel = Tunnel::open(&dial, "example.com:443", None).expect("opens");
         tunnel
-            .set_read_quantum(Duration::from_millis(5))
-            .expect("bounds one read");
+            .set_relay_quantum(Duration::from_millis(5))
+            .expect("bounds one wait");
         let lane = Arc::new(std::sync::Mutex::new(tunnel));
         let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let addr = front.local_addr().expect("addr");
@@ -7919,6 +7933,160 @@ pub(crate) mod loopback {
             .expect("the upload parked on a dead lane is still holding its workers");
         browser.join().expect("the browser finishes");
         edge.join().expect("the edge finishes");
+    }
+
+    /// A stalled h2 upload parks on the edge socket and wakes on the grant that reopens it: the edge withholds the grant until the writer is in `uplink-park`, then grants the rest, and the body arrives. The 65 526-octet first frame is the cap that keeps an h2 frame inside the TLS plaintext queue, and the edge reading the whole body holds that cap as well as the park.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_stalled_upload_parks_on_the_edge_and_wakes_on_the_grant() {
+        const CHUNK: usize = 16 * 1024;
+        const UPLOAD: usize = frames::DEFAULT_WINDOW as usize + CHUNK;
+        const PARK: Duration = Duration::from_secs(10);
+        const WAKE: Duration = Duration::from_millis(500);
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let (stalled_tx, stalled_rx) = std::sync::mpsc::channel::<()>();
+        let (grant_tx, grant_rx) = std::sync::mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<usize>();
+        let edge = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls =
+                ferrox_core::tls::RustlsServerProvider::accept(server, stream).expect("accepts");
+            tls.handshake().expect("handshakes");
+            tls.get_ref()
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("times out");
+            let mut preface = vec![0u8; frames::PREFACE.len()];
+            if !read_exact_poll(&mut tls, &mut preface) {
+                return;
+            }
+            let mut ack = Vec::new();
+            h2_frame(frames::SETTINGS, 0x1, 0, &[], &mut ack);
+            tls.write_all(&ack).ok();
+            loop {
+                let mut header = [0u8; frames::H2_HEADER];
+                if !read_exact_poll(&mut tls, &mut header) {
+                    return;
+                }
+                let frame = frames::H2Frame::parse(&header).expect("parses");
+                let mut payload = vec![0u8; frame.length as usize];
+                if !read_exact_poll(&mut tls, &mut payload) {
+                    return;
+                }
+                if matches!(
+                    frames::h2_event(frame, &payload, 1),
+                    frames::H2Event::Headers { .. }
+                ) {
+                    break;
+                }
+            }
+            let mut status = Vec::new();
+            h2_frame(frames::HEADERS, 0x4, 1, &[0x88], &mut status);
+            tls.write_all(&status).expect("answers 200");
+            let mut credit = 0usize;
+            while credit < frames::DEFAULT_WINDOW as usize {
+                let mut header = [0u8; frames::H2_HEADER];
+                if !read_exact_poll(&mut tls, &mut header) {
+                    return;
+                }
+                let frame = frames::H2Frame::parse(&header).expect("parses");
+                let mut payload = vec![0u8; frame.length as usize];
+                if !read_exact_poll(&mut tls, &mut payload) {
+                    return;
+                }
+                if frame.kind == frames::DATA {
+                    credit += payload.len();
+                }
+            }
+            let _ = stalled_tx.send(());
+            if grant_rx.recv_timeout(PARK).is_err() {
+                return;
+            }
+            let mut grant = Vec::new();
+            let increment = (UPLOAD as u32).to_be_bytes();
+            h2_frame(frames::WINDOW_UPDATE, 0, 1, &increment, &mut grant);
+            h2_frame(frames::WINDOW_UPDATE, 0, 0, &increment, &mut grant);
+            tls.write_all(&grant).expect("grants");
+            while credit < UPLOAD {
+                let mut header = [0u8; frames::H2_HEADER];
+                if !read_exact_poll(&mut tls, &mut header) {
+                    return;
+                }
+                let frame = frames::H2Frame::parse(&header).expect("parses");
+                let mut payload = vec![0u8; frame.length as usize];
+                if !read_exact_poll(&mut tls, &mut payload) {
+                    return;
+                }
+                if frame.kind == frames::DATA {
+                    credit += payload.len();
+                }
+            }
+            let _ = seen_tx.send(credit);
+        });
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "example.com:443", None).expect("opens");
+        tunnel.set_relay_quantum(WAKE).expect("bounds one wait");
+        tunnel
+            .set_read_quantum(Duration::from_millis(1))
+            .expect("bounds one read");
+        let lane = Arc::new(std::sync::Mutex::new(tunnel));
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_lane = Arc::clone(&lane);
+        let reader_stop = Arc::clone(&stop);
+        // The relay's backward leg is what reads the grant; without it the writer would park on a socket whose readable byte nobody consumes.
+        let reader = std::thread::spawn(move || {
+            let mut probe = [0u8; 64];
+            while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let wait = {
+                    let Ok(mut lane) = reader_lane.lock() else {
+                        break;
+                    };
+                    match lane.read(&mut probe) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => break,
+                    }
+                    lane.read_wait()
+                };
+                if let Some((edge, park)) = wait {
+                    let _ = edge.wait_readable(park);
+                }
+            }
+        });
+        let writer_lane = Arc::clone(&lane);
+        let writer_ended = Arc::clone(&ended);
+        let writer = std::thread::spawn(move || {
+            let body = vec![0x5Au8; UPLOAD];
+            assert_eq!(
+                crate::proxy::write_full(&writer_lane, &writer_ended, &body),
+                UPLOAD,
+                "the writer stopped before the body left"
+            );
+        });
+        stalled_rx
+            .recv_timeout(PARK)
+            .expect("the edge reads the opening credit");
+        wait_for_leg("uplink-park", writer.thread().id(), WAKE);
+        grant_tx.send(()).expect("the edge grants");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(PARK)
+                .expect("the rest of the upload arrives"),
+            UPLOAD
+        );
+        writer.join().expect("the writer finishes");
+        edge.join().expect("the edge finishes");
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().expect("the reader finishes");
     }
 
     /// An upload is paced by what the edge grants, not by what the lane reads back: this edge answers no payload at all and grants exactly the credit it consumes, so a lane that spends credit on inbound DATA rather than on the edge's `WINDOW_UPDATE` frames stops partway and a lane that reads them finishes the body.
