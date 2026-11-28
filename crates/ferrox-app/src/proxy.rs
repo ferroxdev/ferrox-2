@@ -12299,112 +12299,233 @@ fn handle_mux_tcp_new(
         return send_mux_end(out.wire, out.staging, frame.id);
     }
     let connection = out.worker.as_ref().map(|worker| worker.note_connection());
-    // The session keeps reading while this flow dials; the first Keep is already queued and the writer drains it once the origin answers.
-    let flow = MuxTcpFlow {
+    // The session keeps reading while this flow dials; the first Keep is already queued and the lane drains it once the origin answers.
+    let mut lane = MuxFlowLane::new(
         target,
-        dial: Arc::clone(dial),
-        table: Arc::clone(table),
-        wire: out.wire.clone(),
-        id: frame.id,
+        Arc::clone(dial),
+        Arc::clone(table),
+        out.wire.clone(),
+        frame.id,
         control,
-        _connection: connection,
-    };
-    out.handles
-        .push(RelayPool::global().run(move || flow.run(queued)));
+        queued,
+        connection,
+    );
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    out.handles.push(done_rx);
+    if lane_pool::start_mux() {
+        let complete: lane_pool::Complete = Box::new(move || {
+            let _ = done_tx.send(Ok(()));
+        });
+        lane_pool::submit_mux(Box::new(move || lane.step()), complete);
+    } else {
+        // The pool could not start a worker: run the lane on its own thread rather than inline on the session.
+        thread::spawn(move || {
+            let mut lane = lane;
+            loop {
+                match lane.step() {
+                    Next::Done => break,
+                    Next::Idle => thread::sleep(RELAY_POLL),
+                    Next::More | Next::Retry => {}
+                }
+            }
+            let _ = done_tx.send(Ok(()));
+        });
+    }
     out.handles.retain(|done| done.try_recv().is_err());
 }
 
-/// One bridged TCP flow: dial, pump the queued uplink into the origin, frame the origin's reads
-/// back, and remove the session's side whichever way it ends.
-struct MuxTcpFlow {
+/// One bridged TCP flow as a lane step: the origin's reads and the session's uploads share one
+/// pooled worker, and a parked step wakes on the origin's descriptor or the upload clock.
+struct MuxFlowLane {
     target: MuxTarget,
     dial: MuxDial,
     table: MuxTable,
     wire: MuxWire,
     id: u16,
     control: Arc<MuxControl>,
+    queued: std::sync::mpsc::Receiver<Vec<u8>>,
+    uplink: Option<Connection>,
+    read_half: Option<Connection>,
+    upload: std::collections::VecDeque<Vec<u8>>,
+    write_closed: bool,
+    keep: ferrox_core::mux::Outgoing<'static>,
+    keep_at: usize,
+    scratch: Vec<u8>,
+    chunk: [u8; 8192],
+    ended: bool,
     _connection: Option<crate::reverse::ConnectionGuard>,
 }
 
-impl MuxTcpFlow {
-    fn remove(&self, scratch: &mut Vec<u8>) {
-        remove_mux_session(&self.table, self.id, &self.wire, scratch);
+impl MuxFlowLane {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        target: MuxTarget,
+        dial: MuxDial,
+        table: MuxTable,
+        wire: MuxWire,
+        id: u16,
+        control: Arc<MuxControl>,
+        queued: std::sync::mpsc::Receiver<Vec<u8>>,
+        connection: Option<crate::reverse::ConnectionGuard>,
+    ) -> Self {
+        Self {
+            target,
+            dial,
+            table,
+            wire,
+            id,
+            control,
+            queued,
+            uplink: None,
+            read_half: None,
+            upload: std::collections::VecDeque::with_capacity(MUX_UPLOAD_BATCH),
+            write_closed: false,
+            keep: ferrox_core::mux::Outgoing::bare(
+                id,
+                ferrox_core::mux::Status::Keep,
+                ferrox_core::mux::DATA,
+            ),
+            keep_at: 0,
+            scratch: Vec::with_capacity(8192),
+            chunk: [0u8; 8192],
+            ended: false,
+            _connection: connection,
+        }
     }
 
-    fn run(self, queued: std::sync::mpsc::Receiver<Vec<u8>>) {
-        let mut scratch = Vec::with_capacity(8192);
-        let Some(mut uplink) = (self.dial)(&self.target) else {
-            return self.remove(&mut scratch);
+    fn dial(&mut self) -> bool {
+        let Some(uplink) = (self.dial)(&self.target) else {
+            return false;
         };
-        let (Ok(mut read_half), Ok(stop)) = (uplink.try_clone(), uplink.try_clone()) else {
-            return self.remove(&mut scratch);
+        let (Ok(read_half), Ok(stop)) = (uplink.try_clone(), uplink.try_clone()) else {
+            return false;
         };
         self.control.set_stop(stop);
         if self.control.cancelled.load(Ordering::Relaxed) || mux_done(&self.table) {
             let _ = uplink.shutdown(Shutdown::Both);
-            return self.remove(&mut scratch);
+            return false;
         }
-        // Each direction owns its own handle: the writer drains the queue into the origin, and the reader polls so a session teardown is noticed without waiting on a silent peer.
         let _ = uplink.set_write_timeout(Some(budgets::relay_stall()));
         let _ = read_half.set_read_timeout(Some(RELAY_POLL));
-        let writer = move || {
-            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(MUX_UPLOAD_BATCH);
-            loop {
-                let Ok(first) = queued.recv() else {
+        self.keep_at = self.keep.encode_header_into(&mut self.scratch);
+        self.uplink = Some(uplink);
+        self.read_half = Some(read_half);
+        true
+    }
+
+    fn end(&mut self) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        if let Some(read_half) = self.read_half.take() {
+            let _ = read_half.shutdown(Shutdown::Both);
+        }
+        if let Some(uplink) = self.uplink.take() {
+            let _ = uplink.shutdown(Shutdown::Both);
+        }
+        for buf in self.upload.drain(..) {
+            give_mux_upload(buf);
+        }
+        remove_mux_session(&self.table, self.id, &self.wire, &mut self.scratch);
+    }
+
+    fn step(&mut self) -> Next {
+        if self.ended {
+            return Next::Done;
+        }
+        if self.uplink.is_none() && !self.dial() {
+            self.end();
+            return Next::Done;
+        }
+        if self.control.cancelled.load(Ordering::Relaxed) || mux_done(&self.table) {
+            self.end();
+            return Next::Done;
+        }
+        while self.upload.len() < MUX_UPLOAD_BATCH {
+            match self.queued.try_recv() {
+                Ok(buf) => self.upload.push_back(buf),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.write_closed = true;
                     break;
-                };
-                batch.push(first);
-                while batch.len() < MUX_UPLOAD_BATCH {
-                    let Ok(next) = queued.try_recv() else {
-                        break;
-                    };
-                    batch.push(next);
                 }
-                let parts: [&[u8]; MUX_UPLOAD_BATCH] =
-                    std::array::from_fn(|at| batch.get(at).map_or(&[][..], |data| &data[..]));
-                if write_all_parts::<MUX_UPLOAD_BATCH>(&mut uplink, &parts[..batch.len()]).is_err() {
-                    for data in batch.drain(..) {
-                        give_mux_upload(data);
-                    }
-                    let _ = uplink.shutdown(Shutdown::Both);
-                    return;
-                }
-                for data in batch.drain(..) {
-                    give_mux_upload(data);
-                }
-            }
-            let _ = uplink.shutdown(Shutdown::Write);
-        };
-        let writer = RelayPool::global().run(writer);
-        // The metadata of every Keep this flow sends is the same; only the two-byte payload length moves, so the header is encoded once into the scratch the End will later reuse and patched in place.
-        let keep = ferrox_core::mux::Outgoing::bare(
-            self.id,
-            ferrox_core::mux::Status::Keep,
-            ferrox_core::mux::DATA,
-        );
-        let at = keep.encode_header_into(&mut scratch);
-        let mut chunk = [0u8; 8192];
-        loop {
-            match read_half.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) if n > ferrox_core::mux::CHUNK_MAX => break,
-                Ok(n) => {
-                    keep.patch_payload_len(&mut scratch, at, n);
-                    if !self.wire.write_parts(&scratch, &chunk[..n]) {
-                        break;
-                    }
-                }
-                Err(error) if is_timeout(&error) => {
-                    if mux_done(&self.table) {
-                        break;
-                    }
-                }
-                Err(_) => break,
             }
         }
-        let _ = read_half.shutdown(Shutdown::Both);
-        self.remove(&mut scratch);
-        join(&writer);
+        let mut wrote = false;
+        if !self.upload.is_empty() {
+            let count = self.upload.len().min(MUX_UPLOAD_BATCH);
+            let failed = {
+                let parts: [&[u8]; MUX_UPLOAD_BATCH] =
+                    std::array::from_fn(|at| self.upload.get(at).map_or(&[][..], |data| &data[..]));
+                let uplink = self.uplink.as_mut().expect("dialed above");
+                write_all_parts::<MUX_UPLOAD_BATCH>(uplink, &parts[..count]).is_err()
+            };
+            if failed {
+                self.end();
+                return Next::Done;
+            }
+            for _ in 0..count {
+                if let Some(buf) = self.upload.pop_front() {
+                    give_mux_upload(buf);
+                }
+            }
+            wrote = true;
+        }
+        if self.write_closed
+            && self.upload.is_empty()
+            && let Some(uplink) = self.uplink.as_mut()
+        {
+            let _ = uplink.shutdown(Shutdown::Write);
+        }
+        let read_half = self.read_half.as_mut().expect("dialed above");
+        // A sink that never answers must not stall the upload: only a descriptor with bytes is read, and a batch that leaves more queued goes straight on.
+        if !read_half.idle_pending() {
+            if wrote {
+                match self.queued.try_recv() {
+                    Ok(buf) => {
+                        self.upload.push_back(buf);
+                        return Next::More;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.write_closed = true;
+                    }
+                }
+            }
+            note_wait_fd(wait_key(read_half));
+            note_wait_idle(RELAY_POLL);
+            return Next::Idle;
+        }
+        match read_half.read(&mut self.chunk) {
+            Ok(0) => {
+                self.end();
+                Next::Done
+            }
+            Ok(n) if n > ferrox_core::mux::CHUNK_MAX => {
+                self.end();
+                Next::Done
+            }
+            Ok(n) => {
+                self.keep
+                    .patch_payload_len(&mut self.scratch, self.keep_at, n);
+                if self.wire.write_parts(&self.scratch, &self.chunk[..n]) {
+                    Next::More
+                } else {
+                    self.end();
+                    Next::Done
+                }
+            }
+            Err(error) if is_timeout(&error) => {
+                note_wait_fd(wait_key(read_half));
+                note_wait_idle(RELAY_POLL);
+                Next::Idle
+            }
+            Err(_) => {
+                self.end();
+                Next::Done
+            }
+        }
     }
 }
 
@@ -38916,6 +39037,12 @@ pub(crate) mod lane_pool {
     /// the widest standard cell.
     pub(crate) const CLIENT_LANES: usize = 16;
 
+    /// A mux session's flows share these workers: each lane parks on its origin's descriptor, so
+    /// the widest standard cell's eight flows cost these lanes, not a thread per flow.
+    pub(crate) const MUX_LANES: usize = 4;
+
+    static MUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
+
     static PROXY_PEER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Called once by a process whose config dials a proxy peer, before its first flow.
@@ -40063,6 +40190,21 @@ pub(crate) mod lane_pool {
 
     pub(crate) fn submit(step: Step, complete: Complete) {
         submit_to(&pool(), step, complete);
+    }
+
+    fn mux_pool() -> std::sync::Arc<Pool> {
+        std::sync::Arc::clone(MUX_POOL.get_or_init(|| spawn_pool_with(MUX_LANES, None)))
+    }
+
+    /// Starts the mux pool's first worker, so a flow lane never runs inline on the session thread.
+    pub(crate) fn start_mux() -> bool {
+        start_in(&mux_pool())
+    }
+
+    /// A mux flow's lane: the origin's reads and the session's uploads share one pooled worker.
+    pub(crate) fn submit_mux(step: Step, complete: Complete) {
+        let pool = mux_pool();
+        submit_to(&pool, step, complete);
     }
 
     /// The demux of a muxed carrier, kept off the relay workers it feeds.
@@ -72439,6 +72581,103 @@ mod tests {
         );
     }
 
+    /// Eight flows that never echo cost the shared lanes, not a thread each: the lane dials, writes
+    /// the queued Keep, parks on the origin's descriptor, and hands its worker back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mux_flow_costs_a_shared_lane_not_a_thread() {
+        let name = "proxy::tests::a_mux_flow_costs_a_shared_lane_not_a_thread";
+        if !crate::conn::in_a_quiet_process(name) {
+            return;
+        }
+        let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
+        let origin = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let origin_port = origin.local_addr().expect("addr").port();
+        let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&dials);
+        let dial = move |target: &SocketAddr| {
+            if target.port() != origin_port {
+                return None;
+            }
+            let uplink = Connection::connect(("127.0.0.1", origin_port)).ok()?;
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(uplink)
+        };
+        let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let tunnel_port = tunnel.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (stream, _) = tunnel.accept().expect("accepts");
+            serve_vless_raw_with(
+                stream,
+                &one_vless_user(&id),
+                true,
+                None,
+                &MuxIo {
+                    dial,
+                    resolve: resolve_endpoint,
+                },
+            );
+        });
+        let mut stream = mux_test_connect(&id, tunnel_port);
+        // Let the handshake's setup lane retire before the census, so the delta is the flows' own.
+        thread::sleep(Duration::from_millis(20));
+        let before = crate::conn::live_threads();
+        let flows = 8u16;
+        for flow in 1..=flows {
+            mux_test_send(
+                &mut stream,
+                ferrox_core::mux::Outgoing {
+                    id: flow,
+                    status: ferrox_core::mux::Status::New,
+                    options: 0,
+                    target: Some(mux_test_target(origin_port)),
+                    global_id: None,
+                },
+                None,
+            );
+        }
+        for flow in 1..=flows {
+            mux_test_send(
+                &mut stream,
+                ferrox_core::mux::Outgoing::bare(
+                    flow,
+                    ferrox_core::mux::Status::Keep,
+                    ferrox_core::mux::DATA,
+                ),
+                Some(b"x"),
+            );
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while dials.load(std::sync::atomic::Ordering::Relaxed) < usize::from(flows) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the flows never dialed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        for flow in 1..=flows {
+            mux_test_send(
+                &mut stream,
+                ferrox_core::mux::Outgoing::bare(flow, ferrox_core::mux::Status::End, 0),
+                None,
+            );
+        }
+        let mut ended = 0;
+        while ended < flows {
+            let (_, status, _) = mux_test_recv(&mut stream);
+            if status == ferrox_core::mux::Status::End {
+                ended += 1;
+            }
+        }
+        let after = crate::conn::live_threads();
+        assert!(
+            after <= before + lane_pool::MUX_LANES + 1,
+            "eight mux flows added {} threads; the shared lanes are {}",
+            after.saturating_sub(before),
+            lane_pool::MUX_LANES
+        );
+    }
+
     #[test]
     fn a_slow_mux_dial_does_not_park_the_session() {
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -72906,7 +73145,7 @@ mod tests {
         let got = take_mux_upload_from(&pool, 1024);
         assert_eq!(got.as_ptr() as usize, base);
         assert_eq!(got.capacity(), capacity);
-        assert!(got.is_empty());
+        assert_eq!(got.len(), 0);
     }
 
     /// The gate for `downlink-frames-per-write`: eight `Keep` payloads leave the downlink as one
