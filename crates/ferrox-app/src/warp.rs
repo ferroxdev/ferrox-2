@@ -2622,7 +2622,7 @@ impl Gateway {
 }
 
 fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Option<usize> {
-    let mut cursor = out;
+    let mut cursor = &mut *out;
     match asked {
         crate::proxy::Destination::Address(address) => {
             write!(cursor, "{address}").ok()?;
