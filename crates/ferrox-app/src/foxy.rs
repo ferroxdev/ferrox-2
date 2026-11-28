@@ -850,6 +850,7 @@ pub(crate) fn open_udp_h1(
             park: None,
         },
         capsule_buf: Vec::new(),
+        capsule_at: 0,
         handed: 0,
     })
 }
@@ -3872,6 +3873,8 @@ pub(crate) struct H1Datagram {
     tls: Tls1,
     /// Capsule-stream bytes no whole DATAGRAM capsule has consumed yet: one capsule may span TLS records, so records accumulate only here.
     capsule_buf: Vec<u8>,
+    /// The first unread capsule in `capsule_buf`: capsules a caller consumed stay in place until the next record read moves the tail once, rather than once per capsule.
+    capsule_at: usize,
     /// Octets of the head DATAGRAM capsule already handed to a caller whose buffer was shorter than the datagram: the capsule stays staged until this reaches its length.
     handed: usize,
 }
@@ -3889,14 +3892,18 @@ impl H1Datagram {
 
     pub(crate) fn read_datagram(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            let capsule = match masque::datagram_split(&self.capsule_buf) {
+            if self.capsule_at == self.capsule_buf.len() {
+                self.capsule_buf.clear();
+                self.capsule_at = 0;
+            }
+            let capsule = match masque::datagram_split(&self.capsule_buf[self.capsule_at..]) {
                 Some((used, payload)) => {
                     let len = payload.len();
                     let at = self.handed;
                     let take = buf.len().min(len - at);
                     buf[..take].copy_from_slice(&payload[at..at + take]);
                     if at + take == len {
-                        self.capsule_buf.drain(..used);
+                        self.capsule_at += used;
                         self.handed = 0;
                     } else {
                         self.handed = at + take;
@@ -3911,12 +3918,17 @@ impl H1Datagram {
                 }
                 return Ok(take);
             }
-            if self.capsule_buf.len() > DATAGRAM_BUF_MAX {
+            if self.capsule_buf.len() - self.capsule_at > DATAGRAM_BUF_MAX {
                 self.capsule_buf.clear();
+                self.capsule_at = 0;
                 self.handed = 0;
                 return Err(std::io::Error::other(
                     "foxy: a capsule stream that never parses",
                 ));
+            }
+            if self.capsule_at > 0 {
+                self.capsule_buf.drain(..self.capsule_at);
+                self.capsule_at = 0;
             }
             let mut window = [0u8; 8192];
             let read = self.tls.read(&mut window)?;
