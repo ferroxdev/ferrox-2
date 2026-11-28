@@ -719,8 +719,39 @@ fn half_close<T: HalfClose>(
     true
 }
 
+/// The loopback peer's socket operations, so a test peer can drive the relay.
+trait Peer: Read + Write {
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+}
+
+impl Peer for TcpStream {
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpStream::peek(self, buf)
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        TcpStream::set_nodelay(self, nodelay)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+}
+
 /// Service both directions over one framed TLS stream, keeping partial writes.
-fn relay<T: Read + Write + Queued + HalfClose>(mut stream: T, mut peer: TcpStream) {
+fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer: P) {
     let _ = peer.set_nodelay(true);
     let _ = peer.set_read_timeout(Some(POLL));
     let _ = peer.set_write_timeout(Some(POLL));
@@ -825,7 +856,7 @@ fn relay<T: Read + Write + Queued + HalfClose>(mut stream: T, mut peer: TcpStrea
 
 /// Whether the loopback peer has bytes ready (`Some(true)`), reached EOF
 /// (`Some(false)`), or has nothing to report yet (`None`), without consuming.
-fn ready(peer: &TcpStream) -> io::Result<Option<bool>> {
+fn ready<P: Peer>(peer: &P) -> io::Result<Option<bool>> {
     match peer.peek(&mut [0u8; 1]) {
         Ok(0) => Ok(Some(false)),
         Ok(_) => Ok(Some(true)),
@@ -835,7 +866,7 @@ fn ready(peer: &TcpStream) -> io::Result<Option<bool>> {
 }
 
 /// Whether the loopback peer has bytes ready, reached EOF, or is unchanged.
-fn peer_ready(peer_eof: bool, peer: &TcpStream) -> io::Result<Option<bool>> {
+fn peer_ready<P: Peer>(peer_eof: bool, peer: &P) -> io::Result<Option<bool>> {
     if peer_eof {
         return Ok(None);
     }
@@ -1333,7 +1364,6 @@ mod tests {
         struct Blocked {
             down: Vec<u8>,
             sent: bool,
-            turns: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl Read for Blocked {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1356,8 +1386,6 @@ mod tests {
         }
         impl Queued for Blocked {
             fn queued(&self) -> usize {
-                self.turns
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 0
             }
         }
@@ -1367,57 +1395,64 @@ mod tests {
             }
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-        let mut local = TcpStream::connect(listener.local_addr().expect("address")).expect("local");
-        let (mut peer, _) = listener.accept().expect("accept");
-        peer.set_nonblocking(true).expect("nonblocking");
-        socket2::SockRef::from(&peer)
-            .set_send_buffer_size(8 * 1024)
-            .expect("send buffer");
-        socket2::SockRef::from(&local)
-            .set_recv_buffer_size(8 * 1024)
-            .expect("receive buffer");
-        let fill = vec![0u8; 4 << 20];
-        let mut at = 0;
-        let mut blocked = false;
-        while at < fill.len() {
-            match peer.write(&fill[at..]) {
-                Ok(0) => break,
-                Ok(count) => at += count,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    blocked = true;
-                    break;
-                }
-                Err(_) => break,
+        struct BlockedPeer {
+            writes: Arc<std::sync::atomic::AtomicUsize>,
+            accept: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Read for BlockedPeer {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
             }
         }
-        assert!(blocked, "the peer's send buffer filled");
-        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        impl Write for BlockedPeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.accept.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(buf.len());
+                }
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "full"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Peer for BlockedPeer {
+            fn peek(&self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "empty"))
+            }
+            fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stream = Blocked {
             down: vec![b'x'; BUFFER],
             sent: false,
-            turns: Arc::clone(&turns),
+        };
+        let peer = BlockedPeer {
+            writes: Arc::clone(&writes),
+            accept: Arc::clone(&accept),
         };
         let handle = std::thread::spawn(move || relay(stream, peer));
         std::thread::sleep(Duration::from_millis(200));
-        let while_blocked = turns.load(std::sync::atomic::Ordering::Relaxed);
-        local.set_nonblocking(true).expect("nonblocking");
-        let mut sink = vec![0u8; 64 * 1024];
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            match local.read(&mut sink) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(_) => break,
-            }
-        }
+        let while_blocked = writes.load(std::sync::atomic::Ordering::Relaxed);
+        accept.store(true, std::sync::atomic::Ordering::Relaxed);
         handle.join().expect("relay");
         assert!(
             while_blocked < 100,
-            "the relay spun {while_blocked} times while the peer was blocked"
+            "the relay wrote {while_blocked} times while the peer was blocked"
         );
     }
 
