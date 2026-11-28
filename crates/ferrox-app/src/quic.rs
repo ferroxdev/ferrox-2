@@ -224,6 +224,7 @@ impl PooledStream {
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         }
     }
@@ -5251,6 +5252,8 @@ pub(crate) struct QuicStream {
     stalled: Arc<AtomicBool>,
     /// A client-side relay lane takes the connection lock instead of spinning off it: the driver's hold is one batch, and a lock answer is not a window.
     blocking_send: bool,
+    /// How long a flow-control-blocked write waits before asking quiche again.
+    window_poll: Duration,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
     owner: Option<Arc<ConnectionToken>>,
 }
@@ -5404,12 +5407,7 @@ impl crate::proxy::LaneWrite for QuicStream {
     }
 
     fn wait_room(&mut self, turn: Duration) {
-        let wait = if self.blocking_send {
-            turn.min(SEND_POLL)
-        } else {
-            turn
-        };
-        std::thread::sleep(wait);
+        std::thread::sleep(turn.min(self.window_poll));
     }
 }
 
@@ -5452,6 +5450,7 @@ impl QuicStream {
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         }
     }
@@ -5467,6 +5466,15 @@ impl QuicStream {
     /// treating the contention as a full window and sleeping a relay poll.
     pub(crate) fn with_blocking_send(mut self) -> Self {
         self.blocking_send = true;
+        self
+    }
+
+    /// A lone client lane has no other lane to yield to, so it waits the send quantum; a pooled
+    /// lane keeps the relay's turn, where the other lanes and workers are already contending.
+    pub(crate) fn with_lone_lane(mut self, lone: bool) -> Self {
+        if lone {
+            self.window_poll = SEND_POLL;
+        }
         self
     }
 
@@ -6163,6 +6171,7 @@ fn reap(
             stop,
             stalled: Arc::new(AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: Some(owner),
         };
         let serve = Arc::clone(serve);
@@ -8636,6 +8645,7 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
         let error = stream
@@ -8666,6 +8676,7 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
         let _step = crate::proxy::RelayStep::enter();
@@ -8713,6 +8724,7 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
         let started = Instant::now();
@@ -8764,6 +8776,7 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
         let started = Instant::now();
@@ -8796,6 +8809,7 @@ mod tests {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
         let moved = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
