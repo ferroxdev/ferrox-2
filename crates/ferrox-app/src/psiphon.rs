@@ -18299,6 +18299,67 @@ mod tests {
         client.join().expect("client");
     }
 
+    fn read_nul_byte_by_byte(client: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            client.read_exact(&mut byte).ok()?;
+            if byte[0] == 0 {
+                return Some(out);
+            }
+            if out.len() >= 255 {
+                return None;
+            }
+            out.push(byte[0]);
+        }
+    }
+
+    fn read_nul_case(wire: &[u8], windowed: bool) -> (Option<Vec<u8>>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let payload = wire.to_vec();
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).expect("connect");
+            sock.write_all(&payload).expect("write");
+            sock.shutdown(Shutdown::Write).expect("shutdown");
+        });
+        let (mut server, _) = listener.accept().expect("accept");
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let name = if windowed {
+            let mut name = [0u8; 256];
+            read_nul(&mut server, &mut name).map(|len| name[..len].to_vec())
+        } else {
+            read_nul_byte_by_byte(&mut server)
+        };
+        let mut rest = Vec::new();
+        server.read_to_end(&mut rest).expect("rest");
+        client.join().expect("client");
+        (name, rest)
+    }
+
+    #[test]
+    fn the_socks4_name_reader_matches_the_byte_reader() {
+        let cases = [
+            b"\0tail".to_vec(),
+            b"user\0tail".to_vec(),
+            [vec![b'a'; 254], b"\0tail".to_vec()].concat(),
+            [vec![b'a'; 255], b"\0tail".to_vec()].concat(),
+            [vec![b'a'; 256], b"\0tail".to_vec()].concat(),
+            [vec![b'a'; 255], b"b\0tail".to_vec()].concat(),
+            [vec![b'a'; 255], b"bc\0tail".to_vec()].concat(),
+            [vec![b'a'; 300], b"\0tail".to_vec()].concat(),
+            vec![b'a'; 300],
+        ];
+        for (index, wire) in cases.iter().enumerate() {
+            let (windowed, windowed_rest) = read_nul_case(wire, true);
+            let (bytewise, bytewise_rest) = read_nul_case(wire, false);
+            assert_eq!(windowed, bytewise, "name {index}");
+            assert_eq!(windowed_rest, bytewise_rest, "leftover {index}");
+        }
+    }
+
     #[test]
     fn a_socks5_credential_costs_no_heap_buffer() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
