@@ -3299,11 +3299,21 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 /// A `Proxy-Authorization: Basic` header carries the same `user:pass` the SOCKS front takes.
 fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
-    let mut expected = Vec::with_capacity(user.len() + pass.len() + 1);
-    expected.extend_from_slice(user.as_bytes());
-    expected.push(b':');
-    expected.extend_from_slice(pass.as_bytes());
-    let expected = ferrox_core::b64::encode(&expected);
+    let len =
+        ferrox_core::b64::encoded_len(user.len().saturating_add(pass.len()).saturating_add(1));
+    let mut stack = [0u8; 684];
+    let mut heap = Vec::new();
+    let expected = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        &mut heap[..]
+    };
+    if ferrox_core::b64::encode_parts_into(&[user.as_bytes(), &b":"[..], pass.as_bytes()], expected)
+        .is_err()
+    {
+        return false;
+    }
     head.split("\r\n").skip(1).any(|line| {
         line.split_once(':').is_some_and(|(name, value)| {
             if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
@@ -3313,7 +3323,7 @@ fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
                 return false;
             };
             scheme.eq_ignore_ascii_case("basic")
-                && constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
+                && constant_time_eq(token.trim().as_bytes(), expected)
         })
     })
 }
@@ -18261,6 +18271,32 @@ mod tests {
             "CONNECT example.com:443 HTTP/1.1\r\nproxy-authorization: basic {token}\r\n\r\n"
         );
         assert!(http_authorized(&lower, "user", "pass"));
+    }
+
+    #[test]
+    fn an_http_basic_credential_costs_no_heap_buffer() {
+        let token = ferrox_core::b64::encode(b"user:pass");
+        let named = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+        );
+        let (authorized, counts) =
+            ferrox_core::alloc_count::measure(|| http_authorized(&named, "user", "pass"));
+        assert!(authorized);
+        assert_eq!(counts.allocs, 0, "the credential allocated {counts:?}");
+    }
+
+    #[test]
+    fn a_credential_too_wide_for_the_stack_falls_back_to_the_heap() {
+        let user = "u".repeat(300);
+        let pass = "p".repeat(300);
+        let token = ferrox_core::b64::encode(format!("{user}:{pass}").as_bytes());
+        let named = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {token}\r\n\r\n"
+        );
+        let (authorized, counts) =
+            ferrox_core::alloc_count::measure(|| http_authorized(&named, &user, &pass));
+        assert!(authorized);
+        assert!(counts.allocs > 0, "a pair wider than the stack borrowed it");
     }
 
     #[test]
