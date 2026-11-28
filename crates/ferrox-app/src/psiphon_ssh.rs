@@ -1613,13 +1613,35 @@ fn arm_tcp_io(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
         .and_then(|()| stream.set_write_timeout(Some(left)))
 }
 
-fn read_exact_until(
-    stream: &mut TcpStream,
+/// A reader whose socket timeouts can be armed before each read.
+trait ArmedRead: Read {
+    fn arm(&mut self, deadline: Instant) -> io::Result<()>;
+}
+
+impl ArmedRead for TcpStream {
+    fn arm(&mut self, deadline: Instant) -> io::Result<()> {
+        arm_tcp_io(self, deadline)
+    }
+}
+
+/// An armed reader that can also peek without consuming, as the head read needs.
+trait HeadRead: ArmedRead {
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+impl HeadRead for TcpStream {
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpStream::peek(self, buf)
+    }
+}
+
+fn read_exact_until<S: ArmedRead>(
+    stream: &mut S,
     deadline: Instant,
     mut buf: &mut [u8],
 ) -> io::Result<()> {
     while !buf.is_empty() {
-        arm_tcp_io(stream, deadline)?;
+        stream.arm(deadline)?;
         match stream.read(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1635,7 +1657,7 @@ fn read_exact_until(
     Ok(())
 }
 
-fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, String> {
+fn read_http_head<S: HeadRead>(stream: &mut S, deadline: Instant) -> Result<Vec<u8>, String> {
     // The byte loop accepted a terminator ending at the 4097th byte and refused a longer head.
     const MAX_HEAD: usize = 4097;
     let mut head = Vec::with_capacity(128);
@@ -1646,7 +1668,8 @@ fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, 
             return Err("psiphon: upstream proxy answer is too long".to_owned());
         }
         let limit = budget.min(window.len());
-        arm_tcp_io(stream, deadline)
+        stream
+            .arm(deadline)
             .map_err(|error| format!("psiphon: upstream proxy read: {error}"))?;
         let peeked = match stream.peek(&mut window[..limit]) {
             Ok(0) => {
@@ -1741,6 +1764,16 @@ fn http_basic_auth<'a>(
     ferrox_core::b64::encode_parts_into(&[user.as_bytes(), &b":"[..], pass.as_bytes()], out)
         .map_err(|error| format!("psiphon: upstream proxy credentials: {error}"))?;
     Ok(out)
+}
+
+/// The web handshake's TLS name and request, built from one address string.
+fn web_handshake_address(address: &IpAddr, port: u16, query: &str) -> (String, String) {
+    let address = address.to_string();
+    let request = format!(
+        "GET /handshake?{query} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        authority_host(&address, port)
+    );
+    (address, request)
 }
 
 fn authority_host(host: &str, port: u16) -> String {
@@ -2628,11 +2661,7 @@ impl Session {
                 .then_some(server.web_server_secret.as_str());
             web_handshake_query(relay_protocol, identity, relay.as_ref(), secret)
         };
-        let address = server.address.to_string();
-        let request = format!(
-            "GET /handshake?{query} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            authority_host(&address, port)
-        );
+        let (address, request) = web_handshake_address(&server.address, port, &query);
         let mut channel = self
             .open_named_with_deadline(&address, port, b"direct-tcpip", Some(deadline))?
             .ok_or_else(|| format!("psiphon web api split-tunnels {}:{port}", server.address))?;
@@ -6693,6 +6722,41 @@ mod tests {
         server.join().expect("server");
     }
 
+    /// The web handshake formats its address once; the old form formatted it for the request and again for TLS.
+    #[test]
+    fn a_web_handshake_address_is_formatted_once() {
+        let address: IpAddr = "2001:db8::1".parse().expect("address");
+        let query = "a=b";
+        let ((new_address, new_request), new_counts) =
+            ferrox_core::alloc_count::measure(|| web_handshake_address(&address, 443, query));
+        let ((old_address, old_request), old_counts) = ferrox_core::alloc_count::measure(|| {
+            let request = format!(
+                "GET /handshake?{query} HTTP/1.1\r\nHost: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+                authority_host(&address.to_string(), 443)
+            );
+            let address = address.to_string();
+            (address, request)
+        });
+        let ((), format_counts) = ferrox_core::alloc_count::measure(|| {
+            std::hint::black_box(address.to_string());
+        });
+        assert_eq!(new_address, old_address);
+        assert_eq!(new_request, old_request);
+        assert_eq!(
+            new_counts.allocs + format_counts.allocs,
+            old_counts.allocs,
+            "the old form formatted the address once more: new {}, old {}, one format {}",
+            new_counts.allocs,
+            old_counts.allocs,
+            format_counts.allocs
+        );
+        assert_eq!(
+            new_counts.bytes + format_counts.bytes,
+            old_counts.bytes,
+            "the old form paid one more address buffer"
+        );
+    }
+
     #[test]
     fn an_obfuscated_banner_keeps_the_packet_keystream_in_step() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
@@ -7811,6 +7875,80 @@ mod tests {
             .expect_err("the head is too long");
         assert!(error.contains("too long"), "{error}");
         server.join().expect("server");
+    }
+
+    #[test]
+    fn a_head_is_peeked_in_windows_not_read_byte_by_byte() {
+        struct HeadProbe {
+            data: Vec<u8>,
+            at: usize,
+            reads: usize,
+            peeks: usize,
+        }
+        impl HeadProbe {
+            fn new(data: &[u8]) -> Self {
+                Self {
+                    data: data.to_vec(),
+                    at: 0,
+                    reads: 0,
+                    peeks: 0,
+                }
+            }
+        }
+        impl Read for HeadProbe {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                let count = (self.data.len() - self.at).min(buf.len());
+                buf[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+                self.at += count;
+                Ok(count)
+            }
+        }
+        impl ArmedRead for HeadProbe {
+            fn arm(&mut self, _deadline: Instant) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl HeadRead for HeadProbe {
+            fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.peeks += 1;
+                let count = (self.data.len() - self.at).min(buf.len());
+                buf[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+                Ok(count)
+            }
+        }
+
+        fn byte_head<S: Read>(stream: &mut S) -> io::Result<Vec<u8>> {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte)?;
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    return Ok(head);
+                }
+                if head.len() > 4097 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too long"));
+                }
+            }
+        }
+
+        let mut wire = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        wire.extend(std::iter::repeat_n(b'p', 600));
+        wire.extend_from_slice(b"\r\n\r\nfirst tunnel bytes");
+        let mut new = HeadProbe::new(&wire);
+        let head = read_http_head(&mut new, Instant::now() + Duration::from_secs(1)).expect("head");
+        assert!(head.ends_with(b"\r\n\r\n"));
+        let mut old = HeadProbe::new(&wire);
+        let old_bytes = byte_head(&mut old).expect("old head");
+        assert_eq!(head, old_bytes);
+        assert!(
+            new.reads < old.reads,
+            "the new reader read {} times, the byte loop {} times",
+            new.reads,
+            old.reads
+        );
+        assert!(new.peeks <= 2, "the new reader peeked {} times", new.peeks);
     }
 
     #[test]
