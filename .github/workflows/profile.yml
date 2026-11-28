@@ -49,7 +49,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - name: install perf and flamegraph
+      - name: install perf
         shell: bash
         run: |
           sudo apt-get update -qq
@@ -66,7 +66,6 @@ jobs:
           sudo ln -sf "$perf" /usr/local/bin/perf
           sudo sysctl -w kernel.perf_event_paranoid=-1
           perf --version
-          git clone --depth 1 https://github.com/brendangregg/FlameGraph /tmp/FlameGraph
       - name: fetch the reference
         shell: bash
         run: ./scripts/fetch-upstream.sh --only xray-core,aether
@@ -109,10 +108,8 @@ jobs:
               --sort comm,dso,symbol --percent-limit 0.2 > "$base.report.txt" 2>&1 || true
             perf report --stdio --no-children -g none -i "$data" \
               --sort symbol --percent-limit 0.5 > "$base.symbols.txt" 2>&1 || true
-            perf script -i "$data" 2>/dev/null \
-              | /tmp/FlameGraph/stackcollapse-perf.pl --all > "$base.collapsed" || true
-            /tmp/FlameGraph/flamegraph.pl --title "$(basename "$base")" \
-              < "$base.collapsed" > "$base.svg" || true
+            perf report --stdio --no-children -g caller -i "$data" \
+              --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
           done
           du -sh profile || true
       - uses: actions/upload-artifact@v4
