@@ -12207,6 +12207,8 @@ fn handle_mux_frame(
                 if removed {
                     send_mux_end(out.wire, out.staging, frame.id);
                 }
+            } else {
+                lane_pool::wake_mux();
             }
         }
         Status::End => {
@@ -38826,6 +38828,9 @@ pub(crate) mod lane_pool {
         pending: Option<usize>,
         /// Setup workers retire when the queue is empty, so their threads do not sit beside the relay lanes during a transfer.
         idle_exit: bool,
+        /// A mux lane's upload arrives on a channel, not the descriptor it parks on, so a send flushes
+        /// the timer-parked lanes and a park uses the short clock rather than the growing one.
+        mux: std::sync::atomic::AtomicBool,
         /// Lanes whose source is a socket wait here; one reaper polls every descriptor and requeues
         /// the lane that has bytes, whose sibling ends, or whose grace falls due.
         waiting: Mutex<Vec<std::sync::Arc<ReadySlot>>>,
@@ -39156,6 +39161,7 @@ pub(crate) mod lane_pool {
             cap,
             pending,
             idle_exit,
+            mux: std::sync::atomic::AtomicBool::new(false),
             waiting: Mutex::new(Vec::new()),
             wake: WakePipe::new(),
             reaper: Mutex::new(None),
@@ -39321,7 +39327,12 @@ pub(crate) mod lane_pool {
         #[cfg(test)]
         pool.timer_parks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let due = std::time::Instant::now() + wait_for(lane.idle, quantum);
+        let due = std::time::Instant::now()
+            + if pool.mux.load(std::sync::atomic::Ordering::Relaxed) {
+                quantum
+            } else {
+                wait_for(lane.idle, quantum)
+            };
         let mut parked = pool.parked.lock().unwrap_or_else(PoisonError::into_inner);
         if parked.waking {
             let earlier = parked
@@ -39387,8 +39398,10 @@ pub(crate) mod lane_pool {
     /// instead of the lane re-reading every poll quantum. The check falls due once per response-idle
     /// budget, which is what notices a sibling that ended while this direction stayed quiet.
     fn park_ready(pool: &std::sync::Arc<Pool>, lane: Lane) -> Result<(), Lane> {
-        if !lane.relay {
+        if !lane.relay || pool.mux.load(std::sync::atomic::Ordering::Relaxed) {
             crate::proxy::forget_wait_idle();
+            crate::proxy::take_wait_fd();
+            crate::proxy::take_wait_write();
             return Err(lane);
         }
         let write = crate::proxy::write_wait_pending();
@@ -40193,7 +40206,30 @@ pub(crate) mod lane_pool {
     }
 
     fn mux_pool() -> std::sync::Arc<Pool> {
-        std::sync::Arc::clone(MUX_POOL.get_or_init(|| spawn_pool_with(MUX_LANES, None)))
+        let pool = MUX_POOL.get_or_init(|| spawn_pool_with(MUX_LANES, None));
+        pool.mux.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::sync::Arc::clone(pool)
+    }
+
+    /// An upload landed on a flow's channel: a timer-parked mux lane must see it now, not at the
+    /// next poll, so every parked mux lane rejoins the queue and the send that filled the channel
+    /// stops back-pressuring the session.
+    pub(crate) fn wake_mux() {
+        let Some(pool) = MUX_POOL.get() else {
+            return;
+        };
+        let mut parked = pool.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        if parked.lanes.is_empty() {
+            return;
+        }
+        let batch: Vec<Lane> = parked.lanes.drain(..).map(|(_, lane)| lane).collect();
+        parked.waking = false;
+        drop(parked);
+        pool.park_wake.notify_all();
+        let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        ready.extend(batch);
+        drop(ready);
+        pool.notify.notify_all();
     }
 
     /// Starts the mux pool's first worker, so a flow lane never runs inline on the session thread.
