@@ -1396,7 +1396,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let while_blocked = turns.load(std::sync::atomic::Ordering::Relaxed);
         local.set_nonblocking(true).expect("nonblocking");
-        let mut sink = [0u8; 64 * 1024];
+        let mut sink = vec![0u8; 64 * 1024];
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             match local.read(&mut sink) {
