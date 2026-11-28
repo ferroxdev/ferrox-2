@@ -219,6 +219,7 @@ struct WarpSpec {
     cooldown: Duration,
     noize: crate::noize::NoizeSettings,
     quic_v2: bool,
+    xmux: Option<crate::json::Json>,
     gool: GoolSettings,
     mim: MimSettings,
     team: Option<crate::zerotrust::TeamSettings>,
@@ -297,6 +298,7 @@ struct GoolSettings {
     identity_file: Option<PathBuf>,
     inline: Option<Identity>,
     inline_many: Vec<Identity>,
+    wiw_inline_many: Vec<Identity>,
     peer: Option<SocketAddr>,
     wiw_outer: Option<SocketAddr>,
     wiw_inner: Option<SocketAddr>,
@@ -320,6 +322,14 @@ fn gool_settings(settings: &crate::json::Json, env: &Env<'_>) -> Result<GoolSett
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err("warp gool: `goolIdentities` must be an array".to_owned()),
     };
+    let wiw_inline_many = match settings.get("wiwIdentities") {
+        None => Vec::new(),
+        Some(crate::json::Json::Arr(items)) => items
+            .iter()
+            .map(Identity::from_json)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("warp gool-classic: `wiwIdentities` must be an array".to_owned()),
+    };
     let peer = match settings.get("goolPeer") {
         None => None,
         Some(crate::json::Json::Str(text)) => Some(
@@ -332,6 +342,7 @@ fn gool_settings(settings: &crate::json::Json, env: &Env<'_>) -> Result<GoolSett
         identity_file,
         inline,
         inline_many,
+        wiw_inline_many,
         peer,
         wiw_outer: nested_peer(settings, "wiwOuter", "AETHER_WIW_OUTER_PEER", env)?,
         wiw_inner: nested_peer(settings, "wiwInner", "AETHER_WIW_INNER_PEER", env)?,
@@ -524,6 +535,10 @@ impl WarpSpec {
         let noize =
             crate::noize::NoizeSettings::from_settings_with(settings, env.var, env.present)?;
         let quic_v2 = quic_v2_enabled(settings, (env.var)("AETHER_QUIC_V2").as_deref());
+        let xmux = settings
+            .get("masque")
+            .and_then(|masque| masque.get("xmux"))
+            .cloned();
         let gool = gool_settings(settings, env)?;
         let mim = if mode == Mode::Mim {
             mim_settings(settings, env)?
@@ -567,6 +582,7 @@ impl WarpSpec {
             cooldown: edge.cooldown,
             noize,
             quic_v2,
+            xmux,
             gool,
             mim,
             team,
@@ -661,6 +677,15 @@ impl WarpSpec {
             return Ok(self.gool.inline_many.clone());
         }
         Ok(vec![self.gool_identity_in(test)?])
+    }
+
+    /// The outer identities a classic shard dials with: the `wiwIdentities` list when present,
+    /// else the resolved outer identity as one shard.
+    fn wiw_identities_in(&self, outer: &Identity) -> Vec<Identity> {
+        if !self.gool.wiw_inline_many.is_empty() {
+            return self.gool.wiw_inline_many.clone();
+        }
+        vec![outer.clone()]
     }
 
     /// The path the inner MASQUE identity is saved to, the sibling Aether uses.
@@ -820,6 +845,7 @@ impl WarpSpec {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
             team: None,
@@ -2523,6 +2549,9 @@ fn masque_outbound(identity: &Identity, spec: &WarpSpec) -> Result<crate::json::
     if let Some(warp_tls) = spec.tls.json() {
         masque_settings.push(("warpTls", warp_tls));
     }
+    if let Some(xmux) = &spec.xmux {
+        masque_settings.push(("xmux", xmux.clone()));
+    }
     let masque_settings = obj_pairs(masque_settings);
     let tls = obj_pairs(vec![
         ("serverName", string(&spec.masque_server_name)),
@@ -2967,7 +2996,7 @@ impl WarpOut {
             let inner = inner_identity
                 .as_ref()
                 .ok_or("warp gool-classic: the inner identity was not built")?;
-            vec![Arc::new(build_gool_classic(&identity, inner, &spec)?)]
+            build_gool_classic_shards(&identity, inner, &spec)?
         } else {
             Vec::new()
         };
@@ -3601,6 +3630,9 @@ fn mim_outbound(
     if let Some(warp_tls) = spec.tls.json() {
         masque_settings.push(("warpTls", warp_tls));
     }
+    if let Some(xmux) = &spec.xmux {
+        masque_settings.push(("xmux", xmux.clone()));
+    }
     let masque_settings = obj_pairs(masque_settings);
     let tls = obj_pairs(vec![
         ("serverName", string(&spec.masque_server_name)),
@@ -3675,8 +3707,53 @@ fn build_gool_classic(
         .wiw_inner
         .or(spec.gool.peer)
         .unwrap_or(inner_identity.wireguard.endpoint);
+    build_gool_classic_at(outer_identity, inner_identity, spec, remote)
+}
+
+fn build_gool_classic_at(
+    outer_identity: &Identity,
+    inner_identity: &Identity,
+    spec: &WarpSpec,
+    remote: SocketAddr,
+) -> Result<GoolClassicOut, String> {
     let outer = build_wireguard(outer_identity, spec)?;
     GoolClassicOut::new(outer, inner_identity, spec, remote)
+}
+
+/// One pair per `wiwIdentities` entry, each outer on its own port and each inner on its own
+/// peer. A single outer keeps the singular path, so the edge scan and the one-shard config
+/// behave exactly as before.
+fn build_gool_classic_shards(
+    outer_identity: &Identity,
+    inner_identity: &Identity,
+    spec: &WarpSpec,
+) -> Result<Vec<Arc<GoolClassicOut>>, String> {
+    let outers = spec.wiw_identities_in(outer_identity);
+    if outers.len() <= 1 {
+        return Ok(vec![Arc::new(build_gool_classic(
+            &outers[0],
+            inner_identity,
+            spec,
+        )?)]);
+    }
+    let inners = spec.gool_identities_in(false)?;
+    if inners.len() != outers.len() {
+        return Err(format!(
+            "warp gool-classic: {} `wiwIdentities` but {} `goolIdentities`",
+            outers.len(),
+            inners.len()
+        ));
+    }
+    let mut built = Vec::with_capacity(outers.len());
+    for (outer, inner) in outers.iter().zip(&inners) {
+        built.push(Arc::new(build_gool_classic_at(
+            outer,
+            inner,
+            spec,
+            inner.wireguard.endpoint,
+        )?));
+    }
+    Ok(built)
 }
 
 /// The `--register` kinds: one protocol, both hops of a two-hop one, or all five.
@@ -4115,6 +4192,7 @@ pub(crate) fn one_tap(
         cooldown: Duration::from_secs(COOLDOWN_SECS),
         noize: crate::noize::NoizeSettings::from_cli(peers.noize, peers.no_profile_retry),
         quic_v2: !peers.no_quic_v2,
+        xmux: None,
         gool: GoolSettings {
             wiw_outer,
             wiw_inner,
@@ -4568,6 +4646,7 @@ mod tests {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
             team: None,
@@ -4703,6 +4782,7 @@ mod tests {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
             team: None,
@@ -4800,6 +4880,7 @@ mod tests {
             cooldown: Duration::from_secs(COOLDOWN_SECS),
             noize: crate::noize::NoizeSettings::default(),
             quic_v2: true,
+            xmux: None,
             gool: GoolSettings::default(),
             mim: MimSettings::default(),
             team: None,
@@ -4828,6 +4909,39 @@ mod tests {
                 .and_then(crate::json::Json::as_u32),
             Some(u32::from(DEFAULT_MTU))
         );
+    }
+
+    #[test]
+    fn the_warps_masque_half_carries_the_xmux_lane_pool() {
+        let settings = crate::json::parse(
+            r#"{"mode":"masque","register":true,"masque":{"xmux":{"maxConnections":4}}}"#,
+        )
+        .expect("settings");
+        let parsed = WarpSpec::from(&settings).expect("a warp spec");
+        assert!(parsed.xmux.is_some(), "the warp spec keeps the lane pool");
+        let key = rcgen::KeyPair::generate().expect("a MASQUE key");
+        let identity = Identity {
+            masque: Some(MasqueIdentity {
+                private: key.serialize_der(),
+                server: decode_pem(&key.public_key_pem()).expect("the server key"),
+                addresses: vec!["172.16.0.2".parse().expect("a v4 address")],
+            }),
+            ..sample_identity()
+        };
+        let mut spec = sample_spec();
+        spec.xmux = Some(crate::json::parse(r#"{"maxConnections":4}"#).expect("xmux"));
+        let outbound = masque_outbound(&identity, &spec).expect("the MASQUE half");
+        assert_eq!(
+            outbound
+                .get("streamSettings")
+                .and_then(|settings| settings.get("masqueSettings"))
+                .and_then(|settings| settings.get("xmux"))
+                .and_then(|xmux| xmux.get("maxConnections"))
+                .and_then(crate::json::Json::as_u32),
+            Some(4),
+            "the WARP MASQUE half carries the lane pool"
+        );
+        crate::masque::MasqueOut::new(&outbound).expect("the carrier reads the pool");
     }
 
     #[test]
@@ -5827,6 +5941,37 @@ mod tests {
             Mode::parse(Some("wiw")).expect("the alias"),
             Mode::GoolClassic
         );
+    }
+
+    #[test]
+    fn the_classic_shards_take_their_outer_ports_and_inner_peers() {
+        let key_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let key_b = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let identity = |endpoint: &str, key: &str| {
+            format!(
+                r#"{{"deviceId":"m","token":"t","wireguard":{{"privateKey":"{key}","publicKey":"{key}","endpoint":"{endpoint}","address":["10.0.0.2/32","fd00::2/128"],"reserved":[0,0,0]}}}}"#
+            )
+        };
+        let outer0 = identity("127.0.0.1:4100", key_a);
+        let outer1 = identity("127.0.0.1:4101", key_b);
+        let inner0 = identity("127.0.0.2:5100", key_a);
+        let inner1 = identity("127.0.0.2:5101", key_b);
+        let settings = crate::json::parse(&format!(
+            r#"{{"mode":"gool-classic","identity":{outer0},"wiwIdentities":[{outer0},{outer1}],"goolIdentity":{inner0},"goolIdentities":[{inner0},{inner1}],"wiwOuter":"127.0.0.1:4100","wiwInner":"127.0.0.2:5100"}}"#
+        ))
+        .expect("settings");
+        let spec = WarpSpec::from(&settings).expect("a sharded classic spec");
+        let outer =
+            Identity::from_json(settings.get("identity").expect("the outer")).expect("identity");
+        let outer_shards = spec.wiw_identities_in(&outer);
+        assert_eq!(outer_shards.len(), 2);
+        assert_eq!(outer_shards[1].wireguard.endpoint.port(), 4101);
+        let inner_shards = spec.gool_identities_in(false).expect("the inners");
+        assert_eq!(inner_shards.len(), 2);
+        assert_eq!(inner_shards[1].wireguard.endpoint.port(), 5101);
+        let built =
+            build_gool_classic_shards(&outer, &inner_shards[0], &spec).expect("both shards build");
+        assert_eq!(built.len(), 2);
     }
 
     #[test]

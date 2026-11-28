@@ -8,6 +8,7 @@
 //! the stack when no tunnel does.
 
 use bytes::BufMut as _;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -663,9 +664,16 @@ impl MasqueOut {
                 }
                 continue;
             }
-            if let Some(at) = slot.lanes.iter().position(|lane| {
-                lane.active.load(Ordering::Acquire) < concurrency && lane.requests < lane.cap
-            }) {
+            if let Some(at) = slot
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| {
+                    lane.active.load(Ordering::Acquire) < concurrency && lane.requests < lane.cap
+                })
+                .min_by_key(|(_, lane)| lane.active.load(Ordering::Acquire))
+                .map(|(at, _)| at)
+            {
                 return Ok(Self::take(&mut slot, at));
             }
             if slot.lanes.len() < slot.target && slot.reconnect.due(now) {
@@ -1007,8 +1015,8 @@ fn uses_h1(tls: &TlsConfig) -> bool {
 fn open_h2(spec: &ClientSpec) -> Result<Inner, String> {
     let edge = resolve_edge(spec)?;
     let mut authority = authority(spec);
-    if spec.warp.is_some() && split_host_port(&authority).is_none() {
-        authority = format!("{authority}:443");
+    if spec.warp.is_some() && split_host_port(authority.as_ref()).is_none() {
+        authority = Cow::Owned(format!("{authority}:443"));
     }
     let tls = spec
         .tls
@@ -1020,7 +1028,7 @@ fn open_h2(spec: &ClientSpec) -> Result<Inner, String> {
         tls.insecure,
         spec.warp.as_ref(),
         edge,
-        &authority,
+        authority.as_ref(),
         &spec.path,
         &spec.headers,
         spec.tcp_mask.as_ref(),
@@ -1053,7 +1061,7 @@ fn open_h1(spec: &ClientSpec) -> Result<Inner, String> {
     let mut client = crate::masque_h1::Client::dial(
         tls,
         edge,
-        &authority,
+        authority.as_ref(),
         &spec.path,
         &spec.headers,
         spec.tcp_mask.as_ref(),
@@ -1082,7 +1090,7 @@ fn open_h2c(spec: &ClientSpec) -> Result<Inner, String> {
     let keepalive = spec.keepalive(H2_KEEPALIVE);
     let mut client = crate::masque_h2::Client::dial_cleartext(
         edge,
-        &authority,
+        authority.as_ref(),
         &spec.path,
         &spec.headers,
         spec.tcp_mask.as_ref(),
@@ -2334,7 +2342,7 @@ fn open_h3(conn: &mut QuicheConnection, spec: &ClientSpec) -> Result<(), String>
         b"connect-ip"
     };
     connectip::connect_ip_qpack_named_protocol(
-        &authority,
+        authority.as_ref(),
         &spec.path,
         protocol,
         &spec.headers,
@@ -2442,9 +2450,9 @@ fn send_data(conn: &mut QuicheConnection, stream: u64, bytes: &[u8]) -> Result<(
 }
 
 /// The request authority: configured host, else SNI, with a non-default port.
-fn authority(spec: &ClientSpec) -> String {
+fn authority(spec: &ClientSpec) -> Cow<'_, str> {
     if let Some(host) = &spec.host {
-        return host.clone();
+        return Cow::Borrowed(host.as_str());
     }
     let host = spec
         .tls
@@ -2452,12 +2460,12 @@ fn authority(spec: &ClientSpec) -> String {
         .map_or(spec.address.as_str(), |tls| tls.server_name.as_str());
     let default = if spec.tls.is_some() { 443 } else { 80 };
     if spec.port == default {
-        return host.to_owned();
+        return Cow::Borrowed(host);
     }
     if host.parse::<Ipv6Addr>().is_ok() {
-        return format!("[{host}]:{}", spec.port);
+        return Cow::Owned(format!("[{host}]:{}", spec.port));
     }
-    format!("{host}:{}", spec.port)
+    Cow::Owned(format!("{host}:{}", spec.port))
 }
 
 /// xray takes a subnet grant's first usable address rather than the raw bytes, so a proxy that assigns a range still names one host.
@@ -5432,6 +5440,32 @@ mod tests {
         assert_eq!(dials, 1);
     }
 
+    /// Every flow after the pool fills must go to the least-loaded lane, not back to the first.
+    #[test]
+    fn a_full_pool_spreads_each_new_flow_over_the_least_loaded_lane() {
+        let outbound = crate::json::parse(
+            r#"{"settings":{"address":"127.0.0.1","port":8443},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"localhost","allowInsecure":true},"masqueSettings":{"xmux":{"maxConnections":4,"hKeepAlivePeriod":-1}}}}"#,
+        )
+        .expect("the xmux outbound");
+        let masque = MasqueOut::new(&outbound).expect("the pool");
+        let now = Instant::now();
+        let mut leases = Vec::new();
+        for _ in 0..8 {
+            let (_, lease) = masque
+                .ensure_flow_at(now, || {
+                    let mut lane = dead_lane(true);
+                    lane.alive = Arc::new(AtomicBool::new(true));
+                    Ok(lane)
+                })
+                .expect("a lane for the flow");
+            leases.push(lease);
+        }
+        let slot = masque.inner.lock().expect("the pool");
+        assert_eq!(slot.lanes.len(), 4, "the pool dialled its target");
+        let loads: Vec<u64> = slot.lanes.iter().map(|lane| lane.requests).collect();
+        assert_eq!(loads, vec![2, 2, 2, 2], "flows landed unevenly: {loads:?}");
+    }
+
     #[test]
     fn a_flapping_edge_is_dialled_on_the_backoff_not_per_packet() {
         let masque = MasqueOut::new(&outbound(0)).expect("outbound");
@@ -6812,7 +6846,71 @@ mod tests {
         )
         .expect("an outbound");
         let spec = ClientSpec::from(&outbound).expect("spec");
-        assert_eq!(authority(&spec), "edge.example:443");
+        assert_eq!(authority(&spec).as_ref(), "edge.example:443");
+        assert!(
+            matches!(authority(&spec), Cow::Borrowed(_)),
+            "a configured host is borrowed, not copied"
+        );
+    }
+
+    #[test]
+    fn the_authority_borrows_the_default_port_and_copies_only_a_non_default_one() {
+        let default = crate::json::parse(
+            r#"{"settings":{"address":"127.0.0.1","port":443},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"localhost","allowInsecure":true}}}"#,
+        )
+        .expect("the default-port outbound");
+        let spec = ClientSpec::from(&default).expect("the default-port spec");
+        let (value, counts) = ferrox_core::alloc_count::measure(|| authority(&spec));
+        assert_eq!(value.as_ref(), "localhost");
+        assert!(matches!(value, Cow::Borrowed(_)));
+        assert_eq!(counts.allocs, 0, "the default port is borrowed");
+        let custom = crate::json::parse(
+            r#"{"settings":{"address":"127.0.0.1","port":8443},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"localhost","allowInsecure":true}}}"#,
+        )
+        .expect("the custom-port outbound");
+        let spec = ClientSpec::from(&custom).expect("the custom-port spec");
+        let (value, counts) = ferrox_core::alloc_count::measure(|| authority(&spec));
+        assert_eq!(value.as_ref(), "localhost:8443");
+        assert!(matches!(value, Cow::Owned(_)));
+        assert!(counts.allocs > 0, "only the non-default port is built");
+    }
+
+    #[inline(never)]
+    fn authority_borrow_probe(spec: &ClientSpec) -> usize {
+        let mut sum = 0;
+        for _ in 0..4096 {
+            let value = authority(std::hint::black_box(spec));
+            sum += std::hint::black_box(value.as_ref()).len();
+        }
+        sum
+    }
+
+    #[inline(never)]
+    fn authority_built_probe(host: &str, port: u16, default: bool) -> usize {
+        let mut sum = 0;
+        for _ in 0..4096 {
+            let value = if default {
+                std::hint::black_box(host).to_owned()
+            } else {
+                format!("{}:{port}", std::hint::black_box(host))
+            };
+            sum += std::hint::black_box(value.as_str()).len();
+        }
+        sum
+    }
+
+    /// The default-port authority is the configured host itself, not a copy of it.
+    #[test]
+    fn the_borrowed_authority_costs_no_copy_where_the_built_one_does() {
+        let outbound = crate::json::parse(
+            r#"{"settings":{"address":"127.0.0.1","port":443},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"localhost","allowInsecure":true}}}"#,
+        )
+        .expect("the default-port outbound");
+        let spec = ClientSpec::from(&outbound).expect("the default-port spec");
+        assert_eq!(
+            authority_borrow_probe(&spec),
+            authority_built_probe("localhost", 443, true)
+        );
     }
 
     #[test]
