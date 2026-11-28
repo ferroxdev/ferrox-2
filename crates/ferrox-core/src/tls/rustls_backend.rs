@@ -1113,9 +1113,11 @@ impl<S: Stream> RustlsProvider<S> {
             return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
         }
         // A frame only starts on an empty queue: a queued record that the socket did not take is the caller's to flush and retry, never a frame left half-written behind it.
-        self.send_pending()?;
         if self.conn.wants_write() {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+            self.send_pending()?;
+            if self.conn.wants_write() {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+            }
         }
         let mut written = 0usize;
         while written < want {
