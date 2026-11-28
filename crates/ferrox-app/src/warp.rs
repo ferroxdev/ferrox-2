@@ -2780,17 +2780,17 @@ fn read_connect_head(
         };
         if let Some((at, status)) = parsed {
             if (100..200).contains(&status) {
-                let mut held = grown.take().unwrap_or_else(|| {
-                    let mut grown = Vec::with_capacity(filled * 2);
-                    grown.extend_from_slice(&head[..filled]);
-                    grown
+                let mut buffer = grown.take().unwrap_or_else(|| {
+                    let mut promoted = Vec::with_capacity(filled * 2);
+                    promoted.extend_from_slice(&head[..filled]);
+                    promoted
                 });
-                held.drain(..at);
-                grown = Some(held);
+                buffer.drain(..at);
+                grown = Some(buffer);
                 continue;
             }
-            let extra = if let Some(mut held) = grown.take() {
-                held.split_off(at)
+            let extra = if let Some(mut buffer) = grown.take() {
+                buffer.split_off(at)
             } else {
                 head[at..filled].to_vec()
             };
@@ -2819,16 +2819,16 @@ fn read_connect_head(
                 "the gateway closed before answering the CONNECT",
             ));
         }
-        if let Some(held) = grown.as_mut() {
-            held.extend_from_slice(&buf[..read]);
+        if let Some(buffer) = grown.as_mut() {
+            buffer.extend_from_slice(&buf[..read]);
         } else if filled + read <= head.len() {
             head[filled..filled + read].copy_from_slice(&buf[..read]);
             filled += read;
         } else {
-            let mut held = Vec::with_capacity((filled + read).max(head.len() * 2));
-            held.extend_from_slice(&head[..filled]);
-            held.extend_from_slice(&buf[..read]);
-            grown = Some(held);
+            let mut buffer = Vec::with_capacity((filled + read).max(head.len() * 2));
+            buffer.extend_from_slice(&head[..filled]);
+            buffer.extend_from_slice(&buf[..read]);
+            grown = Some(buffer);
         }
     }
 }
@@ -7196,7 +7196,7 @@ mod tests {
             ferrox_core::alloc_count::measure(|| read_connect_head(&connection, deadline));
         let (accepted, extra) = head.expect("the head reads");
         assert!(accepted);
-        assert!(extra.is_empty());
+        assert_eq!(extra.len(), 0, "the head carried a tail");
         assert_eq!(counts.allocs, 0, "the small head allocated {counts:?}");
         server.join().expect("server");
     }

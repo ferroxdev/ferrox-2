@@ -3308,12 +3308,12 @@ fn http_authorized(head: &str, user: &str, pass: &str) -> bool {
     let len =
         ferrox_core::b64::encoded_len(user.len().saturating_add(pass.len()).saturating_add(1));
     let mut stack = [0u8; 684];
-    let mut heap = Vec::new();
+    let mut spill = Vec::new();
     let expected = if len <= stack.len() {
         &mut stack[..len]
     } else {
-        heap.resize(len, 0);
-        &mut heap[..]
+        spill.resize(len, 0);
+        &mut spill[..]
     };
     if ferrox_core::b64::encode_parts_into(&[user.as_bytes(), &b":"[..], pass.as_bytes()], expected)
         .is_err()
