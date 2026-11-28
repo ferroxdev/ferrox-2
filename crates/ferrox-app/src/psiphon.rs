@@ -2775,12 +2775,12 @@ fn read_v4(client: &mut TcpStream) -> Option<Ask> {
     }
     let port = u16::from_be_bytes([head[1], head[2]]);
     let address = Ipv4Addr::new(head[3], head[4], head[5], head[6]);
-    let mut user = Vec::new();
+    let mut user = [0u8; 256];
     read_nul(client, &mut user)?;
     let host = if address.octets()[..3] == [0, 0, 0] && address.octets()[3] != 0 {
-        let mut name = Vec::new();
-        read_nul(client, &mut name)?;
-        String::from_utf8(name).ok()?
+        let mut name = [0u8; 256];
+        let len = read_nul(client, &mut name)?;
+        std::str::from_utf8(&name[..len]).ok()?.to_owned()
     } else {
         address.to_string()
     };
@@ -2881,7 +2881,9 @@ fn read_auth(client: &mut TcpStream, expected_user: &[u8], expected_pass: &[u8])
     }
 }
 
-fn read_nul(client: &mut TcpStream, out: &mut Vec<u8>) -> Option<()> {
+fn read_nul(client: &mut TcpStream, out: &mut [u8]) -> Option<usize> {
+    let limit = out.len().min(255);
+    let mut filled = 0usize;
     let mut window = [0u8; 256];
     loop {
         let peeked = client.peek(&mut window).ok()?;
@@ -2892,13 +2894,13 @@ fn read_nul(client: &mut TcpStream, out: &mut Vec<u8>) -> Option<()> {
             let take = nul + 1;
             let mut consumed = [0u8; 256];
             client.read_exact(&mut consumed[..take]).ok()?;
-            if out.len() + nul > 255 {
+            if filled + nul > limit {
                 return None;
             }
-            out.extend_from_slice(&consumed[..nul]);
-            return Some(());
+            out[filled..filled + nul].copy_from_slice(&consumed[..nul]);
+            return Some(filled + nul);
         }
-        let room = 255usize.saturating_sub(out.len());
+        let room = limit.saturating_sub(filled);
         if peeked > room {
             let take = (room + 1).min(peeked);
             let mut consumed = [0u8; 256];
@@ -2907,7 +2909,8 @@ fn read_nul(client: &mut TcpStream, out: &mut Vec<u8>) -> Option<()> {
         }
         let mut consumed = [0u8; 256];
         client.read_exact(&mut consumed[..peeked]).ok()?;
-        out.extend_from_slice(&consumed[..peeked]);
+        out[filled..filled + peeked].copy_from_slice(&consumed[..peeked]);
+        filled += peeked;
     }
 }
 
@@ -18235,9 +18238,11 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
-        let mut name = Vec::new();
-        read_nul(&mut server, &mut name).expect("reads the name");
-        assert_eq!(name, b"user");
+        let mut name = [0u8; 256];
+        let (len, counts) = ferrox_core::alloc_count::measure(|| read_nul(&mut server, &mut name));
+        let len = len.expect("reads the name");
+        assert_eq!(&name[..len], b"user");
+        assert_eq!(counts.allocs, 0, "the name allocated {counts:?}");
         let mut early = [0u8; 4];
         server.read_exact(&mut early).expect("keeps the payload");
         assert_eq!(&early, b"GET ");
