@@ -3905,6 +3905,10 @@ impl H1Datagram {
                     if at + take == len {
                         self.capsule_at += used;
                         self.handed = 0;
+                        if self.capsule_at == self.capsule_buf.len() {
+                            self.capsule_buf.clear();
+                            self.capsule_at = 0;
+                        }
                     } else {
                         self.handed = at + take;
                     }

@@ -7246,12 +7246,8 @@ mod tests {
 
     #[test]
     fn the_connect_request_names_the_authority_and_the_agent() {
-        let (request, counts) = ferrox_core::alloc_count::measure(|| {
-            connect_request(&crate::proxy::Destination::Name(
-                "example.com".to_owned(),
-                443,
-            ))
-        });
+        let asked = crate::proxy::Destination::Name("example.com".to_owned(), 443);
+        let (request, counts) = ferrox_core::alloc_count::measure(|| connect_request(&asked));
         let request = request.expect("a valid authority");
         assert_eq!(counts.allocs, 1, "the request is the only allocation");
         let wire = String::from_utf8(request).expect("utf8");
