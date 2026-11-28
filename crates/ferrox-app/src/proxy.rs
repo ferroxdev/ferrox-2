@@ -38893,7 +38893,10 @@ pub(crate) mod lane_pool {
     /// on that socket are handed back here, since their descriptor will never report the read.
     pub(crate) fn note_drained(key: WaitFd) {
         for pool in [POOL.get(), DEMUX_POOL.get()].into_iter().flatten() {
-            if pool.wake.is_none() || !pool.reaping.load(std::sync::atomic::Ordering::Relaxed) {
+            if pool.wake.is_none()
+                || stopping(pool)
+                || !pool.reaping.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 continue;
             }
             pool.drained
@@ -39822,9 +39825,13 @@ pub(crate) mod lane_pool {
                 return;
             };
             if stopping(&pool) {
+                pool.reaping
+                    .store(false, std::sync::atomic::Ordering::Release);
                 return;
             }
             let Some(wake) = pool.wake.as_ref() else {
+                pool.reaping
+                    .store(false, std::sync::atomic::Ordering::Release);
                 return;
             };
             let retired =

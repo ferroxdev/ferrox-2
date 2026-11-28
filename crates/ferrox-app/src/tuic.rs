@@ -1738,10 +1738,16 @@ fn run(
     let mut batch = quic::Batch::new();
     while !stop.load(Ordering::Relaxed) {
         match quic::recv_batch(&server.sock, &mut batch) {
-            quic::Drain::Read => server.route_batch(&mut batch),
+            quic::Drain::Read => {
+                server.route_batch(&mut batch);
+                quic::drained_lanes(&server.sock);
+            }
             quic::Drain::Empty => {}
             quic::Drain::Unbatchable => match server.sock.recv_from(&mut buf) {
-                Ok((n, from)) => server.route(&mut buf[..n], from),
+                Ok((n, from)) => {
+                    server.route(&mut buf[..n], from);
+                    quic::drained_lanes(&server.sock);
+                }
                 Err(error)
                     if is_wait(&error) || error.kind() == std::io::ErrorKind::ConnectionReset => {}
                 Err(_) => break,

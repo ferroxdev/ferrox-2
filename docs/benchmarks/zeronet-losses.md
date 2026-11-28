@@ -42,7 +42,7 @@ xray-core's to win either.
 
 Run
 [46141630494](https://github.com/ferroxdev/ferrox-2/actions/runs/46141630494)
-(`tuic-duplex-win` @ `6377051d`) re-ran the worst TUIC cell at the full tier.
+(`tuic-duplex-win` @ `6377051d`) re-ran the worst TUIC cells at the full tier.
 `tuic-raw-duplex-8--srv-sing-box` read ferrox **632.2 MiB/s** (three repeats
 705.9 / 632.2 / 632.2), **3.28×** the #46 leg and **2.14×** zeronet's 295.1;
 sing-box read 420.9 in the same cell against 219.3 in #46, so that runner's own
