@@ -719,15 +719,46 @@ fn half_close<T: HalfClose>(
     true
 }
 
+/// The loopback peer's socket operations, so a test peer can drive the relay.
+trait Peer: Read + Write {
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()>;
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+}
+
+impl Peer for TcpStream {
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpStream::peek(self, buf)
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        TcpStream::set_nodelay(self, nodelay)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+}
+
 /// Service both directions over one framed TLS stream, keeping partial writes.
-fn relay<T: Read + Write + Queued + HalfClose>(mut stream: T, mut peer: TcpStream) {
+fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer: P) {
     let _ = peer.set_nodelay(true);
     let _ = peer.set_read_timeout(Some(POLL));
     let _ = peer.set_write_timeout(Some(POLL));
+    let _ = peer.set_nonblocking(true);
     let mut up = vec![0u8; BUFFER];
     let mut down = vec![0u8; BUFFER];
-    let mut down_at = 0usize;
-    let mut down_len = 0usize;
+    let (mut down_at, mut down_len) = (0usize, 0usize);
     let mut peer_eof = false;
     let mut stream_eof = false;
     let mut last_down = Instant::now();
@@ -751,7 +782,7 @@ fn relay<T: Read + Write + Queued + HalfClose>(mut stream: T, mut peer: TcpStrea
                     last_upload = Instant::now();
                     drained = Instant::now();
                 }
-                Err(error) if idle(&error) => {}
+                Err(error) if idle(&error) => std::thread::sleep(POLL),
                 Err(_) => return,
             }
             if down_at == down_len {
@@ -825,20 +856,17 @@ fn relay<T: Read + Write + Queued + HalfClose>(mut stream: T, mut peer: TcpStrea
 
 /// Whether the loopback peer has bytes ready (`Some(true)`), reached EOF
 /// (`Some(false)`), or has nothing to report yet (`None`), without consuming.
-fn ready(peer: &TcpStream) -> io::Result<Option<bool>> {
-    let _ = peer.set_nonblocking(true);
-    let state = match peer.peek(&mut [0u8; 1]) {
+fn ready<P: Peer>(peer: &P) -> io::Result<Option<bool>> {
+    match peer.peek(&mut [0u8; 1]) {
         Ok(0) => Ok(Some(false)),
         Ok(_) => Ok(Some(true)),
         Err(error) if idle(&error) => Ok(None),
         Err(error) => Err(error),
-    };
-    let _ = peer.set_nonblocking(false);
-    state
+    }
 }
 
 /// Whether the loopback peer has bytes ready, reached EOF, or is unchanged.
-fn peer_ready(peer_eof: bool, peer: &TcpStream) -> io::Result<Option<bool>> {
+fn peer_ready<P: Peer>(peer_eof: bool, peer: &P) -> io::Result<Option<bool>> {
     if peer_eof {
         return Ok(None);
     }
@@ -984,16 +1012,30 @@ fn truncated_frame() -> io::Error {
     )
 }
 
-/// Read one frame into `wire`, returning whether more frames remain.
+/// Read one frame into `wire`'s own tail, returning whether more frames remain.
 fn fill<T: Read>(inner: &mut T, wire: &mut Vec<u8>) -> io::Result<bool> {
-    let mut temp = [0u8; BUFFER];
-    match inner.read(&mut temp) {
-        Ok(0) => Ok(false),
+    let base = wire.len();
+    let spare = wire.capacity().saturating_sub(base);
+    let room = if spare == 0 {
+        wire.reserve(BUFFER);
+        BUFFER
+    } else {
+        spare.min(BUFFER)
+    };
+    wire.resize(base + room, 0);
+    match inner.read(&mut wire[base..]) {
+        Ok(0) => {
+            wire.truncate(base);
+            Ok(false)
+        }
         Ok(count) => {
-            wire.extend_from_slice(&temp[..count]);
+            wire.truncate(base + count);
             Ok(true)
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            wire.truncate(base);
+            Err(error)
+        }
     }
 }
 
@@ -1256,6 +1298,190 @@ mod tests {
             "the writer saw the caller's buffer"
         );
         assert!(stream.pending.is_empty(), "nothing was staged");
+    }
+
+    /// A frame already in the wire reads into the spare room it has instead of growing the buffer.
+    #[test]
+    fn a_frame_with_a_prefix_does_not_grow_the_wire() {
+        struct Once<'a> {
+            payload: &'a [u8],
+            sent: bool,
+            seen: *const u8,
+        }
+        impl Read for Once<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.seen = buf.as_ptr();
+                if self.sent {
+                    return Ok(0);
+                }
+                self.sent = true;
+                let count = self.payload.len().min(buf.len());
+                buf[..count].copy_from_slice(&self.payload[..count]);
+                Ok(count)
+            }
+        }
+        let mut wire = Vec::with_capacity(BUFFER);
+        wire.extend_from_slice(b"head");
+        let capacity = wire.capacity();
+        let tail = wire.as_ptr().wrapping_add(4);
+        let mut probe = Once {
+            payload: b"frame",
+            sent: false,
+            seen: std::ptr::null(),
+        };
+        assert!(fill(&mut probe, &mut wire).expect("fills"));
+        assert_eq!(&wire[..9], b"headframe");
+        assert_eq!(probe.seen, tail, "the reader wrote the wire's own tail");
+        assert_eq!(
+            wire.capacity(),
+            capacity,
+            "the spare room was already there"
+        );
+    }
+
+    /// Readiness peeks without toggling the peer's blocking mode on every turn.
+    #[cfg(unix)]
+    #[test]
+    fn readiness_leaves_the_peer_nonblocking() {
+        use std::os::fd::AsRawFd as _;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let peer = TcpStream::connect(listener.local_addr().expect("address")).expect("peer");
+        let (_socket, _) = listener.accept().expect("accept");
+        peer.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(ready(&peer).expect("ready"), None);
+        let flags = unsafe { libc::fcntl(peer.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "the peer's flags read");
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "readiness left the peer nonblocking"
+        );
+    }
+
+    /// A full peer write sleeps instead of spinning the relay at full speed.
+    #[test]
+    fn a_blocked_peer_does_not_spin_the_relay() {
+        struct Blocked {
+            down: Vec<u8>,
+            sent: bool,
+        }
+        impl Read for Blocked {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.sent {
+                    return Ok(0);
+                }
+                self.sent = true;
+                let count = self.down.len().min(buf.len());
+                buf[..count].copy_from_slice(&self.down[..count]);
+                Ok(count)
+            }
+        }
+        impl Write for Blocked {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Queued for Blocked {
+            fn queued(&self) -> usize {
+                0
+            }
+        }
+        impl HalfClose for Blocked {
+            fn shutdown_write(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct BlockedPeer {
+            writes: Arc<std::sync::atomic::AtomicUsize>,
+            accept: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Read for BlockedPeer {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for BlockedPeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.accept.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(buf.len());
+                }
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "full"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Peer for BlockedPeer {
+            fn peek(&self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "empty"))
+            }
+            fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = Blocked {
+            down: vec![b'x'; BUFFER],
+            sent: false,
+        };
+        let peer = BlockedPeer {
+            writes: Arc::clone(&writes),
+            accept: Arc::clone(&accept),
+        };
+        let handle = std::thread::spawn(move || relay(stream, peer));
+        std::thread::sleep(Duration::from_millis(200));
+        let while_blocked = writes.load(std::sync::atomic::Ordering::Relaxed);
+        accept.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.join().expect("relay");
+        assert!(
+            while_blocked < 100,
+            "the relay wrote {while_blocked} times while the peer was blocked"
+        );
+    }
+
+    /// A frame lands in the wire buffer's own tail, not in a temporary the wire copies from.
+    #[test]
+    fn a_frame_is_read_into_the_wires_own_tail() {
+        struct Probe {
+            seen: *const u8,
+            payload: &'static [u8],
+        }
+        impl Read for Probe {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.seen = buf.as_ptr();
+                let count = self.payload.len().min(buf.len());
+                buf[..count].copy_from_slice(&self.payload[..count]);
+                Ok(count)
+            }
+        }
+        let mut wire = Vec::with_capacity(BUFFER);
+        let capacity = wire.capacity();
+        let base = wire.as_ptr();
+        let mut probe = Probe {
+            seen: std::ptr::null(),
+            payload: b"frame",
+        };
+        assert!(fill(&mut probe, &mut wire).expect("fills"));
+        assert_eq!(probe.seen, base, "the reader wrote the wire's own room");
+        assert_eq!(wire, b"frame");
+        assert_eq!(wire.capacity(), capacity, "the wire keeps its allocation");
     }
 
     /// Encode a test proxy entry with the given fields.
