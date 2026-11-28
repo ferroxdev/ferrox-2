@@ -39042,9 +39042,9 @@ pub(crate) mod lane_pool {
     /// the widest standard cell.
     pub(crate) const CLIENT_LANES: usize = 16;
 
-    /// A mux session's flows share these workers: each lane parks on its origin's descriptor, so
-    /// the widest standard cell's eight flows cost these lanes, not a thread per flow.
-    pub(crate) const MUX_LANES: usize = 4;
+    /// A mux session's flows share these workers: each lane parks on the short clock and an upload
+    /// flushes it, so the widest standard cell's eight flows cost these lanes, not a thread per flow.
+    pub(crate) const MUX_LANES: usize = 6;
 
     static MUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
 
