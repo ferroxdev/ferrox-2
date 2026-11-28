@@ -2879,16 +2879,32 @@ fn read_auth(client: &mut TcpStream, inner: &Inner) -> Option<()> {
 }
 
 fn read_nul(client: &mut TcpStream, out: &mut Vec<u8>) -> Option<()> {
+    let mut window = [0u8; 256];
     loop {
-        let mut byte = [0u8; 1];
-        client.read_exact(&mut byte).ok()?;
-        if byte[0] == 0 {
-            return Some(());
-        }
-        if out.len() >= 255 {
+        let peeked = client.peek(&mut window).ok()?;
+        if peeked == 0 {
             return None;
         }
-        out.push(byte[0]);
+        if let Some(nul) = window[..peeked].iter().position(|byte| *byte == 0) {
+            let take = nul + 1;
+            let mut consumed = [0u8; 256];
+            client.read_exact(&mut consumed[..take]).ok()?;
+            if out.len() + nul > 255 {
+                return None;
+            }
+            out.extend_from_slice(&consumed[..nul]);
+            return Some(());
+        }
+        let room = 255usize.saturating_sub(out.len());
+        if peeked > room {
+            let take = (room + 1).min(peeked);
+            let mut consumed = [0u8; 256];
+            client.read_exact(&mut consumed[..take]).ok()?;
+            return None;
+        }
+        let mut consumed = [0u8; 256];
+        client.read_exact(&mut consumed[..peeked]).ok()?;
+        out.extend_from_slice(&consumed[..peeked]);
     }
 }
 
@@ -18190,6 +18206,28 @@ mod tests {
         });
         let (mut server, _) = listener.accept().expect("accept");
         assert!(read_request(&mut server, &inner).is_none());
+        client.join().expect("client");
+    }
+
+    #[test]
+    fn a_socks4_name_read_leaves_the_bytes_behind_its_nul() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).expect("connect");
+            sock.write_all(b"user\0GET / HTTP/1.1\r\n")
+                .expect("request");
+        });
+        let (mut server, _) = listener.accept().expect("accept");
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut name = Vec::new();
+        read_nul(&mut server, &mut name).expect("reads the name");
+        assert_eq!(name, b"user");
+        let mut early = [0u8; 4];
+        server.read_exact(&mut early).expect("keeps the payload");
+        assert_eq!(&early, b"GET ");
         client.join().expect("client");
     }
 
