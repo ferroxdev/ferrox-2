@@ -6785,6 +6785,40 @@ pub(crate) mod loopback {
         );
     }
 
+    /// A lane that already holds a frame's remaining plaintext must not park: the byte the downlink leg needs is in the TLS layer, not on the wire, so a park would wait for a socket that has nothing to give. The first read takes a prefix of one DATA frame and leaves the rest in the record; `read_wait` has to answer `None` and the next read has to hand the rest over without touching the socket.
+    #[test]
+    fn a_lane_with_plaintext_still_in_the_record_does_not_park() {
+        const PREFIX: usize = 1024;
+        const BODY: usize = 16 * 1024;
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let body = vec![0x5Au8; BODY];
+        let edge = scripted_h2_edge(listener, server, vec![data_frame(&body)]);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "example.com:443", None).expect("opens");
+        tunnel
+            .set_relay_quantum(Duration::from_millis(100))
+            .expect("arms a wait");
+        let mut first = [0u8; PREFIX];
+        let got = tunnel.read(&mut first).expect("reads a prefix");
+        assert_eq!(got, PREFIX, "the first read took the whole prefix");
+        assert!(
+            tunnel.read_wait().is_none(),
+            "a lane whose TLS layer still holds plaintext must not park on the socket"
+        );
+        let mut rest = vec![0u8; BODY];
+        let started = Instant::now();
+        let more = tunnel.read(&mut rest).expect("reads the rest");
+        assert_eq!(more, BODY - PREFIX, "the next read takes exactly the rest");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the rest was buffered plaintext, not a socket wait"
+        );
+        drop(tunnel);
+        let _ = edge.join();
+    }
+
     /// An h2 edge that answers the open, writes the frames handed to it, and then drains until the socket goes quiet.
     fn scripted_h2_edge(
         listener: Listener,
