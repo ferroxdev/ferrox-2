@@ -39044,7 +39044,7 @@ pub(crate) mod lane_pool {
 
     /// A mux session's flows share these workers: each lane parks on the short clock and an upload
     /// flushes it, so the widest standard cell's eight flows cost these lanes, not a thread per flow.
-    pub(crate) const MUX_LANES: usize = 6;
+    pub(crate) const MUX_LANES: usize = 4;
 
     static MUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
 
