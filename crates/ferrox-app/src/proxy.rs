@@ -6622,8 +6622,8 @@ pub(crate) struct VlessOut {
     flow: String,
     reality: Option<Arc<ferrox_core::tls::RealityClientConfig>>,
     encryption: Option<Arc<ferrox_core::vless_encryption::Client>>,
-    /// The client relay mode a vless outbound names: `splice` opts into the descriptor pump,
-    /// the default copies through the lane pool so a latency-sensitive server is not starved.
+    /// The client relay mode a vless outbound names: on Linux the default splices through the
+    /// descriptor pump, matching xray-core and sing-box; `copy` opts into the lane pool.
     splice: bool,
 }
 
@@ -48736,11 +48736,12 @@ fn vless_mux_pairs(carrier: &Carrier) -> bool {
     )
 }
 
-/// The client relay mode a vless outbound names: `splice` opts into the descriptor pump; the
-/// default copies through the lane pool, which keeps a latency-sensitive server fed.
+/// The client relay mode a vless outbound names: on Linux the default splices through the
+/// descriptor pump, matching xray-core and sing-box; `copy` opts into the lane pool.
 fn vless_relay_splice(outbound: &Json) -> bool {
     match outbound.get("relay").and_then(Json::as_str) {
-        None | Some("copy") => false,
+        None => cfg!(target_os = "linux"),
+        Some("copy") => false,
         Some("splice") => true,
         Some(other) => {
             eprintln!("vless: unknown relay mode `{other}`; using copy");
@@ -55933,9 +55934,10 @@ mod tests {
             let key = relay.map_or_else(String::new, |relay| format!(r#","relay":"{relay}""#));
             crate::json::parse(&base.replace("%s", &key)).expect("parses")
         };
-        assert!(
-            !find_vless_outbound(&with(None)).expect("default").splice,
-            "copy is the default"
+        assert_eq!(
+            find_vless_outbound(&with(None)).expect("default").splice,
+            cfg!(target_os = "linux"),
+            "splice is the Linux default, copy elsewhere"
         );
         assert!(
             !find_vless_outbound(&with(Some("copy")))
