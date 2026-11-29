@@ -6622,6 +6622,9 @@ pub(crate) struct VlessOut {
     flow: String,
     reality: Option<Arc<ferrox_core::tls::RealityClientConfig>>,
     encryption: Option<Arc<ferrox_core::vless_encryption::Client>>,
+    /// The client relay mode a vless outbound names: `splice` opts into the descriptor pump,
+    /// the default copies through the lane pool so a latency-sensitive server is not starved.
+    splice: bool,
 }
 
 impl VlessOut {
@@ -17120,7 +17123,7 @@ fn dial_vless_rung(
             let refused = answer_refused(server);
             let explicit = attempt.explicit;
             let success = Box::new(move || note_success(ladder, rung, Stage::FirstByte, explicit));
-            relay_handoff_answering(client, &uplink, success, refused);
+            relay_handoff_answering(client, &uplink, success, refused, vless.splice);
             true
         }
     }
@@ -37259,7 +37262,7 @@ fn relay(client: &Connection, target: &Connection) {
 /// with the flow once its socket descriptors belong to the workers, which is what keeps the
 /// thread count a property of the machine rather than of the flow count.
 pub(crate) fn relay_handoff(client: &Connection, target: &Connection) {
-    relay_handoff_with(client, target, None);
+    relay_handoff_with(client, target, None, true);
 }
 
 /// The success and refusal a lazy VLESS answer reports: the rung counts useful only when the header validates.
@@ -37276,8 +37279,14 @@ fn relay_handoff_answering(
     target: &Connection,
     success: Box<dyn FnOnce() + Send>,
     refused: Arc<dyn Fn() + Send + Sync>,
+    splice: bool,
 ) {
-    relay_handoff_with(client, target, Some(AnswerHooks { success, refused }));
+    relay_handoff_with(
+        client,
+        target,
+        Some(AnswerHooks { success, refused }),
+        splice,
+    );
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
@@ -37309,7 +37318,12 @@ fn watch_relay_cancel(client: &Connection, target: &Connection) -> Option<DialCa
     })
 }
 
-fn relay_handoff_with(client: &Connection, target: &Connection, answer: Option<AnswerHooks>) {
+fn relay_handoff_with(
+    client: &Connection,
+    target: &Connection,
+    answer: Option<AnswerHooks>,
+    splice: bool,
+) {
     let Ok(client_read) = client.try_clone() else {
         return;
     };
@@ -37334,15 +37348,17 @@ fn relay_handoff_with(client: &Connection, target: &Connection, answer: Option<A
         relay_vectored_direct(client_read, target_write, target_read, client_write);
         return;
     }
-    // A descriptor fast path cannot cross the mask, and only the Linux pump strips the answer the raw VLESS dial has not seen; every other host and a metered leg keep the lane pool.
+    // A descriptor fast path cannot cross the mask, a copy-mode outbound keeps the lane pool, and only the Linux pump strips the answer the raw VLESS dial has not seen.
     #[cfg(target_os = "linux")]
-    let fast = !target_write.masked()
+    let fast = splice
+        && !target_write.masked()
         && !client_write.masked()
         && !client_read.metered()
         && !target_read.metered()
         && poll_available();
     #[cfg(not(target_os = "linux"))]
-    let fast = answer.is_none()
+    let fast = splice
+        && answer.is_none()
         && !target_write.masked()
         && !client_write.masked()
         && !client_read.metered()
@@ -46990,6 +47006,7 @@ fn loopback_dial(
                 headers,
                 heartbeat,
                 encryption,
+                splice: false,
             }))
         }
         "trojan" if matches!(stream_security(inbound), "" | "none") => {
@@ -48647,8 +48664,22 @@ fn vless_mux_pairs(carrier: &Carrier) -> bool {
     )
 }
 
+/// The client relay mode a vless outbound names: `splice` opts into the descriptor pump; the
+/// default copies through the lane pool, which keeps a latency-sensitive server fed.
+fn vless_relay_splice(outbound: &Json) -> bool {
+    match outbound.get("relay").and_then(Json::as_str) {
+        None | Some("copy") => false,
+        Some("splice") => true,
+        Some(other) => {
+            eprintln!("vless: unknown relay mode `{other}`; using copy");
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> {
+    let splice = vless_relay_splice(outbound);
     let encryption = match vless_client_encryption(server.encryption) {
         Ok(encryption) => encryption,
         Err(error) => {
@@ -48690,7 +48721,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
     }
     let stored = xdrive_carried(outbound, &address);
     if security == "tls" && !transport_tls && stored.is_none() {
-        let out = tls_carried_vless(outbound, address, port, id, &flow, mux, encryption)?;
+        let out = tls_carried_vless(outbound, address, port, id, &flow, mux, encryption, splice)?;
         return Some(out);
     }
     // REALITY dials raw TCP and every carried carrier the client reaches, both UDP dialers included.
@@ -48750,6 +48781,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
             headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
             heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
             encryption,
+            splice,
         });
     }
     if !vless_security_supported(security) && !transport_tls && stored.is_none() {
@@ -48791,6 +48823,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
         headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
         heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
         encryption,
+        splice,
     })
 }
 
@@ -48837,6 +48870,7 @@ fn tls_carried_vless(
     flow: &str,
     mux: Mux,
     encryption: Option<Arc<ferrox_core::vless_encryption::Client>>,
+    splice: bool,
 ) -> Option<VlessOut> {
     let (carrier, host, tls) = tls_carried_parts(outbound, &address)?;
     Some(VlessOut {
@@ -48856,6 +48890,7 @@ fn tls_carried_vless(
         headers: crate::config::carrier_headers(outbound.get("streamSettings")).0,
         heartbeat: crate::config::carrier_headers(outbound.get("streamSettings")).1,
         encryption,
+        splice,
     })
 }
 
@@ -51255,6 +51290,7 @@ mod tests {
             headers: crate::config::carrier_headers(None).0,
             heartbeat: crate::config::carrier_headers(None).1,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         };
         let header = vless_request_header(&vless, Some(&Destination::from(echo_addr)))
             .expect("the header fits");
@@ -51369,6 +51405,7 @@ mod tests {
             headers: crate::config::carrier_headers(None).0,
             heartbeat: crate::config::carrier_headers(None).1,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         };
 
         let (app, mut peer) = UnixStream::pair().expect("pair");
@@ -51521,6 +51558,7 @@ mod tests {
             headers: crate::config::carrier_headers(None).0,
             heartbeat: crate::config::carrier_headers(None).1,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         };
 
         let (app, mut peer) = UnixStream::pair().expect("pair");
@@ -51701,6 +51739,7 @@ mod tests {
             headers: crate::config::carrier_headers(None).0,
             heartbeat: crate::config::carrier_headers(None).1,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         };
 
         let (app, mut peer) = UnixStream::pair().expect("pair");
@@ -51795,6 +51834,7 @@ mod tests {
             headers: crate::config::carrier_headers(None).0,
             heartbeat: crate::config::carrier_headers(None).1,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         };
 
         let (app, mut peer) = UnixStream::pair().expect("pair");
@@ -55832,6 +55872,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         }
     }
 
@@ -56749,6 +56790,7 @@ mod tests {
                 headers: crate::config::carrier_headers(None).0,
                 heartbeat: crate::config::carrier_headers(None).1,
                 encryption: None,
+                splice: false,
             })
         };
         let mut workers = Vec::new();
@@ -57500,6 +57542,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         carrier_echo(out, port);
         server.join().expect("joins");
@@ -57939,6 +57982,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         };
         let target: SocketAddr = "192.0.2.1:80".parse().expect("addr");
         let relaying = thread::spawn(move || {
@@ -59893,6 +59937,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let mut uplink =
             vless_mux_plain(&addr, &vless).expect("opens before the answer head arrives");
@@ -59972,6 +60017,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let relaying = thread::spawn(move || {
@@ -60046,6 +60092,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let relaying = crate::budgets::spawn(move || {
@@ -60119,6 +60166,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let asked = Destination::Name(HOST.to_owned(), 8443);
         let relaying = thread::spawn(move || {
@@ -60267,6 +60315,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let relaying = thread::spawn(move || {
@@ -60344,6 +60393,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let relaying = crate::budgets::spawn(move || {
@@ -61133,6 +61183,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             dial_vless(
                 &client,
@@ -61402,6 +61453,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             echo_trace(&format!("cli {port} dialing"));
             dial_vless(
@@ -61479,6 +61531,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             dial_vless(
                 &client,
@@ -61594,6 +61647,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let relaying = thread::spawn(move || {
             let (client, _) = downstream.accept().expect("accepts");
@@ -61898,6 +61952,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             echo_trace(&format!("cli {port} dialing"));
             dial_vless(
@@ -61988,6 +62043,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             dial_vless(
                 &client,
@@ -62076,6 +62132,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
             dial_vless_tls(
@@ -62154,6 +62211,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
             dial_vless_tls(
@@ -62224,6 +62282,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
             dial_vless_tls(
@@ -62291,6 +62350,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
             dial_vless(
@@ -62352,6 +62412,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
             dial_vless(
@@ -63735,6 +63796,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         };
         let carrier_of = |stream: &str| {
             let inbound = crate::json::parse(&format!(
@@ -66566,6 +66628,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         })
     }
 
@@ -67084,6 +67147,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         };
         let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
         assert_vless_udp_echo_with("plain-h2c", &vless, &udp);
@@ -67147,6 +67211,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         };
         let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
         assert_vless_udp_echo_with(tag, &vless, &udp);
@@ -68714,6 +68779,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -68887,6 +68953,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -69127,6 +69194,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -69371,6 +69439,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -69469,6 +69538,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: Some(Arc::clone(&client)),
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -72366,6 +72436,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -72460,6 +72531,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         let first = mux_test_udp_echo();
         let second = mux_test_udp_echo();
@@ -75211,6 +75283,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         };
         let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let source = Arc::new(Mutex::new(Some(relay.local_addr().expect("addr"))));
@@ -75451,6 +75524,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let dest: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let source = Arc::new(Mutex::new(None));
@@ -75627,6 +75701,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
@@ -76491,6 +76566,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -76555,6 +76631,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -76667,6 +76744,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -76772,6 +76850,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -76836,6 +76915,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: Some(engine),
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -76899,6 +76979,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: Some(engine),
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -77009,6 +77090,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: Some(engine),
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -77059,6 +77141,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let front_port = front.local_addr().expect("addr").port();
@@ -77554,6 +77637,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let dport = downstream.local_addr().expect("addr").port();
@@ -77647,6 +77731,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let dport = downstream.local_addr().expect("addr").port();
@@ -77751,6 +77836,7 @@ mod tests {
                 headers: Vec::new(),
                 heartbeat: 0,
                 encryption: None,
+                splice: false,
             };
             let target = Destination::from(
                 format!("127.0.0.1:{dport}")
@@ -83945,6 +84031,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         }));
         let mut client = Connection::connect(("127.0.0.1", front)).expect("connects");
         client
@@ -83983,6 +84070,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         }));
         let mut client = http_connect(front, &format!("127.0.0.1:{echo}"));
         assert!(http_status(&mut client).starts_with("HTTP/1.1 200"));
@@ -85588,6 +85676,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         }));
         let mut client = socks_tcp_client(front_port, echo_port);
         client.write_all(b"ping").expect("writes");
@@ -92026,6 +92115,7 @@ mod relay_tests {
                 let flag = Arc::clone(&refused);
                 move || flag.store(true, Ordering::SeqCst)
             }),
+            true,
         );
         let allocated = splice_pipes_allocated() - pipes;
         assert!(
@@ -92086,6 +92176,7 @@ mod relay_tests {
                 move || flag.store(true, Ordering::SeqCst)
             }),
             Arc::new(|| {}),
+            true,
         );
         client
             .write_all(b"ping")
@@ -92124,6 +92215,7 @@ mod relay_tests {
                 move || flag.store(true, Ordering::SeqCst)
             }),
             Arc::new(|| {}),
+            true,
         );
         peer.write_all(b"\x00").expect("half the answer");
         thread::sleep(Duration::from_millis(50));
@@ -92164,6 +92256,7 @@ mod relay_tests {
                 let flag = Arc::clone(&refused);
                 move || flag.store(true, Ordering::SeqCst)
             }),
+            true,
         );
         peer.write_all(b"\x07\x00nope")
             .expect("the server answers with a bad version");
@@ -92217,6 +92310,7 @@ mod relay_tests {
                 let flag = Arc::clone(&refused);
                 move || flag.store(true, Ordering::SeqCst)
             }),
+            true,
         );
         client.write_all(b"payload").expect("uploads");
         client.shutdown(Shutdown::Write).expect("half-closes");
@@ -92268,6 +92362,7 @@ mod relay_tests {
                     count.fetch_add(1, Ordering::SeqCst);
                 }
             }),
+            true,
         );
         peer.write_all(&[0u8]).expect("half an answer");
         linger_zero(&peer);
