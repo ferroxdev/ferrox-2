@@ -90597,7 +90597,7 @@ mod poll_relay {
     /// The pool's width: the number of flows whose wakes do not queue behind one another.
     #[cfg(test)]
     pub(crate) fn pool_width() -> usize {
-        workers().len()
+        worker_count()
     }
 
     #[cfg(not(test))]
@@ -91171,24 +91171,32 @@ mod poll_relay {
         }
     }
 
-    fn workers() -> &'static Vec<Arc<Worker>> {
-        static WORKERS: OnceLock<Vec<Arc<Worker>>> = OnceLock::new();
-        WORKERS.get_or_init(|| {
-            (0..worker_count())
-                .filter_map(|_| Worker::spawn())
-                .collect()
-        })
+    fn workers() -> &'static Mutex<Vec<Arc<Worker>>> {
+        static WORKERS: OnceLock<Mutex<Vec<Arc<Worker>>>> = OnceLock::new();
+        WORKERS.get_or_init(|| Mutex::new(Vec::new()))
     }
 
-    fn next() -> &'static Worker {
+    fn next() -> Option<Arc<Worker>> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let all = workers();
+        let mut all = match workers().lock() {
+            Ok(all) => all,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if all.len() < worker_count()
+            && let Some(worker) = Worker::spawn()
+        {
+            all.push(Arc::clone(&worker));
+            return Some(worker);
+        }
+        if all.is_empty() {
+            return None;
+        }
         let index = NEXT.fetch_add(1, Ordering::Relaxed) % all.len();
-        &all[index]
+        Some(Arc::clone(&all[index]))
     }
 
     pub(super) fn available() -> bool {
-        !workers().is_empty()
+        worker_count() > 0
     }
 
     /// Arm both directions on a worker and return their ends. An answer the dial has not seen
@@ -91202,8 +91210,8 @@ mod poll_relay {
     ) -> (super::RelayEnd, super::RelayEnd) {
         if let (Some(first_pipe), Some(second_pipe)) = (SplicePipe::new(), SplicePipe::new())
             && let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
+            && let Some(worker) = next()
         {
-            let worker = next();
             let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
             let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
             let forward_stall = client_read
