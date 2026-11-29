@@ -204,9 +204,7 @@ fn pprof_goroutine() -> String {
 fn thread_count() -> usize {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_dir("/proc/self/task")
-            .map(|tasks| tasks.count())
-            .unwrap_or(1)
+        std::fs::read_dir("/proc/self/task").map_or(1, std::iter::Iterator::count)
     }
     #[cfg(not(target_os = "linux"))]
     {
