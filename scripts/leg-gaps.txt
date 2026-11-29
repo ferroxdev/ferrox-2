@@ -119,12 +119,13 @@ vless-reality-raw-up-1|client|0.61|1645
 vless-tls-httpupgrade-down-8|server|0.39|1208
 vless-tls-httpupgrade-ed-down-8|server|0.40|1208
 vless-tls-ws-down-8|server|0.41|1208
-# The xray client alone collapses (81 vs 179 MiB/s, linux-x86, standard, runs 46259760063/46268140801).
-# The relay pushes the full 16 MiB, parks <=14 times, push wait <=23 ms (46258378268), so the server is
-# flow-controlled, not stalling; strace on the client shows it socket-bound moving ~900 B chunks with
-# write ~= read (46266140625). An 8 KiB frame cap and a contiguous blocking write both leave it at ~81
-# (46254168577/46268140801), and blocking regresses the ferrox/sing-box clients ~45%. It is the xray
-# client's own small-chunk I/O against the bench, not this server's write path.
+# The xray client alone collapses: 81 vs 179 MiB/s (linux-x86, standard, 3 repeats, run 46268140801).
+# The relay pushes the full 16 MiB, parks <=14 times, push wait <=23 ms (run 46258378268), so the server
+# is flow-controlled, not stalling; strace on the client shows it socket-bound moving ~900 B chunks with
+# write just ahead of read (run 46266140625). An 8 KiB frame cap (run 46254168577) and a contiguous
+# blocking write (run 46268140801) both leave it at ~81, and blocking drops the ferrox/sing-box clients
+# to 1668/1503 from 2867/3006 (run 46259760063). It is the xray client's own small-chunk I/O against the
+# bench, not this server's write path.
 vless-ws-down-8|server|0.39|1208
 vmess-httpupgrade-down-8|server|0.64|1208
 vmess-raw-udp-8|server|0.67|1208
