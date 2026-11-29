@@ -48721,7 +48721,7 @@ fn vless_outbound(outbound: &Json, server: VlessServer<'_>) -> Option<VlessOut> 
     }
     let stored = xdrive_carried(outbound, &address);
     if security == "tls" && !transport_tls && stored.is_none() {
-        let out = tls_carried_vless(outbound, address, port, id, &flow, mux, encryption, splice)?;
+        let out = tls_carried_vless(outbound, address, port, id, &flow, mux, encryption)?;
         return Some(out);
     }
     // REALITY dials raw TCP and every carried carrier the client reaches, both UDP dialers included.
@@ -48870,8 +48870,8 @@ fn tls_carried_vless(
     flow: &str,
     mux: Mux,
     encryption: Option<Arc<ferrox_core::vless_encryption::Client>>,
-    splice: bool,
 ) -> Option<VlessOut> {
+    let splice = vless_relay_splice(outbound);
     let (carrier, host, tls) = tls_carried_parts(outbound, &address)?;
     Some(VlessOut {
         address,
@@ -63949,6 +63949,7 @@ mod tests {
                 flow: String::new(),
                 reality: None,
                 encryption: None,
+                splice: false,
             };
             let serve_carrier = carrier.clone();
             assert_vless_mux_tcp_echo(
@@ -68881,6 +68882,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -80455,6 +80457,7 @@ mod tests {
             headers: Vec::new(),
             heartbeat: 0,
             encryption: None,
+            splice: false,
         });
         thread::spawn(move || {
             let (stream, _) = front.accept().expect("accepts");
@@ -80533,6 +80536,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         });
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         let mut client = tunnel_stream(
@@ -80584,6 +80588,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         });
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         let mut client = tunnel_stream(
@@ -80889,6 +80894,7 @@ mod tests {
             flow: String::new(),
             reality: None,
             encryption: None,
+            splice: false,
         });
         let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
