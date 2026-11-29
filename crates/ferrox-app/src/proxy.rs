@@ -11813,11 +11813,7 @@ fn start_bridges(root: &Json, outbound: Option<&Outbound>, route: Option<&Arc<Ro
             let worker_lane = Arc::clone(&lane);
             let wire = MuxWire::Tunnel(tunnel.clone());
             thread::spawn(move || serve_bridge_mux(&wire, worker_lane, &worker_state));
-            Some(crate::reverse::BridgeHandle {
-                tunnel,
-                state,
-                replaces: None,
-            })
+            Some(crate::reverse::BridgeHandle { tunnel, state })
         });
     }
     let app_route = route.cloned();
@@ -11861,11 +11857,7 @@ fn start_bridges(root: &Json, outbound: Option<&Outbound>, route: Option<&Arc<Ro
             }
             let wire = MuxWire::Tunnel(tunnel.clone());
             thread::spawn(move || serve_bridge_mux(&wire, mux_lane, &worker_state));
-            Some(crate::reverse::BridgeHandle {
-                tunnel,
-                state,
-                replaces: None,
-            })
+            Some(crate::reverse::BridgeHandle { tunnel, state })
         });
     }
 }
@@ -31294,6 +31286,8 @@ fn serve_reverse_tcp(client: &Connection, portal: &crate::reverse::Portal, asked
             break;
         }
     }
+    // Drop the downlink queue before joining, so a session reader parked on a full queue unwinds.
+    drop(flow);
     let _ = down.shutdown(Shutdown::Both);
     session.end(id);
     let _ = reader.join();

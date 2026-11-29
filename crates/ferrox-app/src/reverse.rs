@@ -32,13 +32,11 @@ const FLOW_PENDING: usize = ferrox_core::mux::DEFAULT_CAP;
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const MONITOR: Duration = Duration::from_secs(2);
+/// The first tunnel is retried faster than the steady cadence, so a slow peer bind does not leave the portal empty for a full tick.
+const STARTUP_RETRY: Duration = Duration::from_millis(100);
 
 /// The reference's bridge worker idle bound: a portal that stops heartbeating for this long is gone.
 const WORKER_IDLE: Duration = Duration::from_secs(60);
-
-/// A draining worker's heartbeat ended with its drain, so its open connections get this longer
-/// bound instead of the active window; when it passes, the same half-open rule closes the tunnel.
-const DRAIN_IDLE: Duration = Duration::from_secs(600);
 
 /// One protobuf `Control`: a state and a random pad the reference writes to look unlike a
 /// fixed shape. Unknown fields are skipped, and an absent state means `ACTIVE` — proto3 leaves
@@ -323,7 +321,8 @@ impl Session {
                                         continue;
                                     };
                                     let source = frame.target.and_then(source_addr);
-                                    if sender.try_send((payload.to_vec(), source)).is_err() {
+                                    // A full queue is back-pressure: park the session until the flow's writer drains, as the bridge side does.
+                                    if sender.send((payload.to_vec(), source)).is_err() {
                                         worker.end_async(frame.id);
                                     }
                                 }
@@ -412,9 +411,6 @@ impl Session {
                     }
                     if state == DRAIN {
                         self.draining.store(true, Ordering::Relaxed);
-                        let end =
-                            ferrox_core::mux::Outgoing::bare(id, ferrox_core::mux::Status::End, 0);
-                        let _ = self.write_frame_to(&mut scratch, &end, None);
                         if let Ok(mut control) = self.control.lock() {
                             *control = None;
                         }
@@ -443,10 +439,12 @@ impl Session {
         target: ferrox_core::mux::Target<'_>,
         cap: u32,
     ) -> Option<(u16, Flow)> {
-        if self.done.load(Ordering::Relaxed) || self.draining.load(Ordering::Relaxed) {
+        if self.done.load(Ordering::Relaxed) {
             return None;
         }
-        let id = self.ids.lock().ok()?.take().ok()?;
+        let Ok(id) = self.ids.lock().ok()?.take() else {
+            return None;
+        };
         let (down, receiver) = sync_channel(FLOW_PENDING.min(cap as usize).max(1));
         let cancelled = Arc::new(AtomicBool::new(false));
         if let Ok(mut slots) = self.slots.lock() {
@@ -803,8 +801,6 @@ pub(crate) struct WorkerState {
     state: AtomicI32,
     closed: AtomicBool,
     connections: AtomicU32,
-    flows: AtomicU32,
-    rotated: AtomicU32,
     last_control: Mutex<Instant>,
 }
 
@@ -814,8 +810,6 @@ impl WorkerState {
             state: AtomicI32::new(ACTIVE),
             closed: AtomicBool::new(false),
             connections: AtomicU32::new(0),
-            flows: AtomicU32::new(0),
-            rotated: AtomicU32::new(0),
             last_control: Mutex::new(Instant::now()),
         })
     }
@@ -841,6 +835,10 @@ impl WorkerState {
         self.closed.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn gone(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.state.load(Ordering::Relaxed) == ACTIVE && !self.closed.load(Ordering::Relaxed)
     }
@@ -859,7 +857,6 @@ impl WorkerState {
 
     pub(crate) fn note_connection(self: &Arc<Self>) -> ConnectionGuard {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        self.flows.fetch_add(1, Ordering::Relaxed);
         ConnectionGuard {
             worker: Arc::clone(self),
         }
@@ -867,22 +864,6 @@ impl WorkerState {
 
     pub(crate) fn connections(&self) -> u32 {
         self.connections.load(Ordering::Relaxed)
-    }
-
-    /// Flows this worker has carried over its lifetime; the monitor rotates a session before the
-    /// reference's per-session flow bound, so this counter only rises.
-    pub(crate) fn flows(&self) -> u32 {
-        self.flows.load(Ordering::Relaxed)
-    }
-
-    /// Flows already accounted for by the replacement this worker started, so completed lifetime
-    /// flows open at most one tunnel instead of one per monitor tick.
-    pub(crate) fn rotated(&self) -> u32 {
-        self.rotated.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn mark_rotated(&self, at: u32) {
-        self.rotated.store(at, Ordering::Relaxed);
     }
 }
 
@@ -901,8 +882,6 @@ impl Drop for ConnectionGuard {
 pub(crate) struct BridgeHandle {
     pub(crate) tunnel: Tunnel,
     pub(crate) state: Arc<WorkerState>,
-    /// The worker this tunnel replaced, so one healthy replacement covers it until it drains.
-    pub(crate) replaces: Option<Arc<WorkerState>>,
 }
 
 /// Runs one bridge monitor until the process ends. `start` opens the tunnel the monitor then
@@ -915,53 +894,36 @@ where
     let spawned = owned.clone();
     std::thread::spawn(move || {
         let mut workers: Vec<BridgeHandle> = Vec::new();
+        let mut attached = false;
         loop {
+            let usable = |state: &Arc<WorkerState>| {
+                !state.gone() && !state.stale(WORKER_IDLE) && !state.draining()
+            };
+            let usable_count = workers
+                .iter()
+                .filter(|worker| usable(&worker.state))
+                .count();
+            let connections: u32 = workers
+                .iter()
+                .filter(|worker| usable(&worker.state))
+                .map(|worker| worker.state.connections())
+                .sum();
             workers.retain(|worker| {
                 let state = &worker.state;
-                let live = if state.draining() {
-                    state.connections() > 0 && !state.stale(DRAIN_IDLE)
-                } else {
-                    !state.stale(WORKER_IDLE) && (state.active() || state.connections() > 0)
-                };
-                if !live {
+                // A worker the portal stopped heartbeating closes; a drained one keeps serving flows already in flight.
+                let done = state.gone() || state.stale(WORKER_IDLE);
+                if done {
                     worker.tunnel.close();
                 }
-                live
+                !done
             });
-            let mut live = 0u32;
-            let mut covered: Vec<Arc<WorkerState>> = Vec::new();
-            for worker in &workers {
-                if let Some(original) = &worker.replaces
-                    && worker.state.active()
-                    && !worker.state.stale(WORKER_IDLE)
-                {
-                    covered.push(Arc::clone(original));
-                }
-            }
-            let mut marks: Vec<(Arc<WorkerState>, u32)> = Vec::new();
-            for worker in &workers {
-                if worker.state.active() {
-                    live = live.saturating_add(1);
-                    let flows = worker.state.flows();
-                    if flows.saturating_sub(worker.state.rotated()) > 16
-                        && !covered
-                            .iter()
-                            .any(|covered| Arc::ptr_eq(covered, &worker.state))
-                    {
-                        marks.push((Arc::clone(&worker.state), flows));
-                    }
-                }
-            }
-            if (live == 0 || !marks.is_empty())
-                && let Some(mut handle) = start(&spawned)
+            if (usable_count == 0 || connections / usable_count as u32 > 16)
+                && let Some(handle) = start(&spawned)
             {
-                if let Some((state, at)) = marks.into_iter().next() {
-                    state.mark_rotated(at);
-                    handle.replaces = Some(state);
-                }
+                attached = true;
                 workers.push(handle);
             }
-            std::thread::sleep(MONITOR);
+            std::thread::sleep(if attached { MONITOR } else { STARTUP_RETRY });
         }
     });
 }
