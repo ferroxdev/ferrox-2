@@ -91060,8 +91060,13 @@ mod poll_relay {
 
     struct Flow {
         directions: Vec<Direction>,
-        // The arm lives here so a detached hand-off can restore it when both directions end.
-        guards: Option<[Option<SpliceGuard>; 4]>,
+        // One arm shared by both halves; the last half to drop restores the sockets' flags.
+        guards: Option<Arc<Mutex<[Option<SpliceGuard>; 4]>>>,
+        // The forward half's close, so the reply's absent answer is bounded from the lane path's clock.
+        sibling_end: Option<Arc<Mutex<Option<std::time::Instant>>>>,
+        publishes_end: bool,
+        // The reply half's worker, woken when the forward closes so it re-reads the grace.
+        wake_sibling: Option<libc::c_int>,
         done: Vec<mpsc::Sender<Result<(), ()>>>,
     }
 
@@ -91084,17 +91089,27 @@ mod poll_relay {
             if direction.answer.is_none() || direction.ended {
                 return None;
             }
-            self.directions
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != index)
-                .filter_map(|(_, other)| other.ended_at)
-                .max()
+            let end = self.sibling_end.as_ref()?;
+            *end.lock().ok()?
         }
     }
 
     impl Drop for Flow {
         fn drop(&mut self) {
+            if self.publishes_end {
+                if let Some(end) = self.directions.first().and_then(|d| d.ended_at)
+                    && let Some(sibling) = &self.sibling_end
+                    && let Ok(mut slot) = sibling.lock()
+                {
+                    *slot = Some(end);
+                }
+                if let Some(fd) = self.wake_sibling {
+                    let byte = 1u8;
+                    unsafe {
+                        libc::write(fd, std::ptr::addr_of!(byte).cast(), 1);
+                    }
+                }
+            }
             // Restore the sockets' flags before the joiner wakes, as the caller found them.
             drop(self.guards.take());
             for done in self.done.drain(..) {
@@ -91295,11 +91310,11 @@ mod poll_relay {
         }
     }
 
-    /// A lane is parked in `poll`, not busy, so the pool sizes to the widest cell's flows: eight,
-    /// one per flow, doubled from the cores and capped at sixteen.
+    /// A lane is parked in `poll`, not busy, so the pool sizes to the widest cell's directions:
+    /// sixteen, one per direction of the eight-flow cell, four per core and capped at thirty-two.
     fn worker_count() -> usize {
         match std::thread::available_parallelism() {
-            Ok(count) => (count.get() * 2).clamp(8, 16),
+            Ok(count) => (count.get() * 4).clamp(8, 32),
             Err(_) => 8,
         }
     }
@@ -91352,8 +91367,10 @@ mod poll_relay {
     ) -> (super::RelayEnd, super::RelayEnd) {
         if let (Some(first_pipe), Some(second_pipe)) = (SplicePipe::new(), SplicePipe::new())
             && let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
-            && let Some(worker) = next()
+            && let Some(first_worker) = next()
         {
+            let guards = Arc::new(Mutex::new(guards));
+            let forward_end = Arc::new(Mutex::new(None::<std::time::Instant>));
             let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
             let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
             let forward_stall = client_read
@@ -91369,10 +91386,22 @@ mod poll_relay {
             let first = Direction::new(client_read, target_write, Some(first_pipe), forward_stall);
             let second = Direction::new(target_read, client_write, Some(second_pipe), reply_stall)
                 .answering(answer);
-            worker.push(Flow {
-                directions: vec![first, second],
+            let second_worker = next().unwrap_or_else(|| Arc::clone(&first_worker));
+            first_worker.push(Flow {
+                directions: vec![first],
+                guards: Some(Arc::clone(&guards)),
+                sibling_end: Some(Arc::clone(&forward_end)),
+                publishes_end: true,
+                wake_sibling: Some(second_worker.wake[1]),
+                done: vec![first_tx],
+            });
+            second_worker.push(Flow {
+                directions: vec![second],
                 guards: Some(guards),
-                done: vec![first_tx, second_tx],
+                sibling_end: Some(forward_end),
+                publishes_end: false,
+                wake_sibling: None,
+                done: vec![second_tx],
             });
             return (first_rx, second_rx);
         }
@@ -92185,9 +92214,10 @@ mod relay_tests {
         let _ = peer.shutdown(Shutdown::Both);
     }
 
-    /// The splice pool holds one lane per flow of the widest standard cell, the width the
-    /// carriered pool holds at eight: a wake that finds every lane busy waits for another flow's
-    /// service, which is the 141-against-158 MiB/s seven lanes measured on `lane_pool`.
+    /// The splice pool holds one lane per direction of the widest standard cell: sixteen for
+    /// eight flows, floored at eight on a two-core host. A wake that finds every lane busy waits
+    /// for another flow's service, which is the 141-against-158 MiB/s seven lanes measured on
+    /// `lane_pool`.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_splice_pool_holds_a_lane_per_flow_of_the_widest_cell() {
