@@ -90979,6 +90979,7 @@ mod poll_relay {
     struct Worker {
         queue: Mutex<Vec<Flow>>,
         wake: [libc::c_int; 2],
+        active: AtomicUsize,
     }
 
     impl Worker {
@@ -90998,6 +90999,7 @@ mod poll_relay {
             let worker = Arc::new(Self {
                 queue: Mutex::new(Vec::new()),
                 wake,
+                active: AtomicUsize::new(0),
             });
             let loop_worker = Arc::clone(&worker);
             let spawned = std::thread::Builder::new()
@@ -91091,7 +91093,11 @@ mod poll_relay {
         loop {
             flows.extend(worker.take());
             if flows.iter().any(Flow::finished) {
+                let before = flows.len();
                 flows.retain(|flow| !flow.finished());
+                worker
+                    .active
+                    .fetch_sub(before - flows.len(), Ordering::Relaxed);
             }
             for flow in &mut flows {
                 for direction in &mut flow.directions {
@@ -91182,9 +91188,17 @@ mod poll_relay {
             Ok(all) => all,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if let Some(worker) = all
+            .iter()
+            .find(|worker| worker.active.load(Ordering::Relaxed) == 0)
+        {
+            worker.active.fetch_add(1, Ordering::Relaxed);
+            return Some(Arc::clone(worker));
+        }
         if all.len() < worker_count()
             && let Some(worker) = Worker::spawn()
         {
+            worker.active.store(1, Ordering::Relaxed);
             all.push(Arc::clone(&worker));
             return Some(worker);
         }
@@ -91192,6 +91206,7 @@ mod poll_relay {
             return None;
         }
         let index = NEXT.fetch_add(1, Ordering::Relaxed) % all.len();
+        all[index].active.fetch_add(1, Ordering::Relaxed);
         Some(Arc::clone(&all[index]))
     }
 
