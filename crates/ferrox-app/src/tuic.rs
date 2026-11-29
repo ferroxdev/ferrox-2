@@ -1746,7 +1746,6 @@ fn run(
     };
     let mut buf = vec![0u8; UDP_BUFFER];
     let mut last_tick = Instant::now();
-    let mut armed: Option<Duration> = None;
     let mut batch = quic::Batch::new();
     while !stop.load(Ordering::Relaxed) {
         let wait = server
@@ -1755,9 +1754,7 @@ fn run(
                 at.saturating_duration_since(Instant::now()).min(POLL)
             })
             .max(Duration::from_millis(1));
-        if armed != Some(wait) && server.sock.set_read_timeout(Some(wait)).is_ok() {
-            armed = Some(wait);
-        }
+        let _ = server.sock.set_read_timeout(Some(wait));
         match quic::recv_batch(&server.sock, &mut batch) {
             quic::Drain::Read => {
                 server.route_batch(&mut batch);
