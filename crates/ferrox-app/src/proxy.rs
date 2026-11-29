@@ -90674,7 +90674,6 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    const SPLICE_F_MOVE: libc::c_uint = 0x001;
     const MAX_SPLICE_ROUNDS: usize = 16;
 
     fn retryable() -> bool {
@@ -90974,7 +90973,7 @@ mod poll_relay {
                             self.dst.as_raw_fd(),
                             std::ptr::null_mut(),
                             self.pending,
-                            SPLICE_F_NONBLOCK | SPLICE_F_MOVE,
+                            SPLICE_F_NONBLOCK,
                         )
                     };
                     if moved > 0 {
