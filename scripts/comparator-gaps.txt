@@ -10,8 +10,6 @@ tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
 tuic-raw-up-1--srv-sing-box|sing-box|0.95|204
 tuic-raw-down-8--srv-ferrox|sing-box|0.51|261
 tuic-raw-down-8--srv-sing-box|sing-box|0.27|261
-tuic-raw-duplex-8--srv-ferrox|sing-box|0.39|261
-tuic-raw-duplex-8--srv-sing-box|sing-box|0.41|261
 anytls-tls-raw-down-8--srv-ferrox|sing-box|0.84|249
 anytls-tls-raw-down-8--srv-sing-box|sing-box|0.91|249
 anytls-tls-raw-duplex-8--srv-sing-box|sing-box|0.87|197
