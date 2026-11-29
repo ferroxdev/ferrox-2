@@ -73,7 +73,7 @@ jobs:
         run: ./scripts/run-upstream-suite.sh
 
   # The gate asks "do the tests Ferrox is expected to answer still answer?". This asks the
-  # other question — "of the 72 tests in xray-core's own scenario package, which ones does
+  # other question — "of the 74 tests in xray-core's own scenario package, which ones does
   # Ferrox answer today?" — and answers it by running them, not by a list someone keeps by
   # hand. It runs every family and records each verdict; a red family is a row on the map,
   # never a red job. What it will refuse is a run that proved nothing: an unresolvable pin,

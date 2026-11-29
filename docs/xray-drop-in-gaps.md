@@ -7,54 +7,32 @@ Pinned reference: `upstream/xray-core` @ `c456141815359e1d2c00dfc673f5f26adf22fa
 > here … never answer a config xray runs with a failure or a silently different
 > verdict.
 
-This page is a static audit of the tree at the pin. It names what is provably
-missing from code and what the repository's own prose says that code no longer
-agrees with. It does **not** claim a pass/fail verdict for any scenario test: the
-scenario map needs Go module fetches and a spawned reference, so it is a CI
-(`conformance.yml`) measurement, not a local one (`AGENTS.md`). Where a claim is
-"likely now passes" it is labelled as such and carries the code that changed.
+This page records the CI scenario-map verdict and the static audit behind it.
+The map ran in CI (`conformance.yml`, run `46286086078` on 2026-11-29) because
+the suite needs Go module fetches and a spawned reference; local durations and
+local pass/fail are not evidence (`AGENTS.md`).
 
-## 1. The proof gap: 23 of 74 scenario tests are outside the gate
+## 1. The gate now covers 72 of 74 scenario tests
 
-`upstream/pins.toml:8` gates 51 tests. The pinned tree holds **74** `Test*`
-functions under `upstream/xray-core/testing/scenarios/`, not the 73 the prose
-says. The 23 not gated, by family:
+`upstream/pins.toml:8` gates 72 tests. The pinned tree holds **74** `Test*`
+functions under `upstream/xray-core/testing/scenarios/`. The map answered
+**72 pass, 2 fail, 0 skip, 0 no verdict** across all 17 families. The two
+outside the gate are the whole work list:
 
-| family | tests outside the gate |
-| --- | --- |
-| feature | `TestForward`, `TestUDPConnection`, `TestDomainSniffing`, `TestDialXray` |
-| http | `TestHttpBasicAuth`, `TestHTTPOutboundServerFirst` |
-| metrics | `TestMetrics` |
-| reverse | `TestReverseProxy`, `TestReverseProxyLongRunning` |
-| tls | `TestAutoIssuingCertificate`, `TestTLSOverKCP`, `TestTLSOverWebSocket`, `TestGRPC`, `TestGRPCMultiMode` |
-| transport | `TestHTTPConnectionHeader` |
-| vless | `TestVlessBlockDelay` |
-| vmess | `TestVMessGCMUDP`, `TestVMessKCP`, `TestVMessKCPLarge`, `TestVMessGCMMux`, `TestVMessGCMMuxUDP`, `TestVMessGCMLengthAuth`, `TestVMessGCMLengthAuthPlusNoTerminationSignal` |
+| family | test | verdict |
+| --- | --- | --- |
+| metrics | `TestMetrics` | fail — unexpected pprof status and body (`metrics_test.go:81`, `:88`) |
+| reverse | `TestReverseProxy` | fail — EOF at `reverse_test.go:187`; `TestReverseProxyLongRunning` passes |
 
-Three documents disagree about the verdicts, so none of them is authoritative:
+The counts this page replaces were 43/21/9 (`README.md:44`), 44/20/9
+(`upstream/pins.toml:12`) and 44/73 (`docs/xray-parity.md:5`); all three now
+read 72/2/0. The pin note's old failure list (KCP, WebSocket/gRPC,
+auto-issued certificates, forward, observability, reverse, VMess length-auth)
+is resolved: those tests pass.
 
-| source | claim |
-| --- | --- |
-| `README.md:44` | 43 green, 21 fail, 9 have no verdict |
-| `upstream/pins.toml:12` | map answers 44, 20 fail, 9 carry no verdict |
-| `docs/xray-parity.md:5` | map answers 44 of 73, gate 51 |
-
-The pin note's stated failure reasons are stale. It says the remaining failures
-"need KCP, WebSocket/gRPC transports, auto-issued certificates, forward,
-observability, reverse or VMess length-auth". Code added after that note now
-covers the transport and config legs those tests exercise:
-
-- protobuf transports include `kcp`/`mkcp`, `ws` and `grpc` (`crates/ferrox-app/src/xray_pb.rs:1086`);
-- `AUTHORITY_ISSUE` certificate usage is decoded and auto-issued (`xray_pb.rs:2315`, `CertIssuer`/`issuer_usable`);
-- HTTP accounts (basic auth) are decoded (`xray_pb.rs:2900`) and 407 is served (`crates/ferrox-app/src/proxy.rs:33050`);
-- sniffing is decoded (`xray_pb.rs:368`, `:690`);
-- VMess `AuthenticatedLength` is decoded (`xray_pb.rs:4082`, test `:6887`);
-- metrics, reverse, observatory, policy, stats, router, dns and commander apps are decoded (`xray_pb.rs:55`–`103`).
-
-So the honest state is: **the gate is 51; 23 tests have no gate and no current
-verdict; the next `conformance.yml` scenario-map run decides them.** The fix is
-to widen the gate to all 74 and record each verdict, not to keep quoting a note
-that predates the bridge.
+The remaining two are concrete: `TestMetrics` probes the pprof handlers, which
+the metrics app does not serve; `TestReverseProxy` closes a flow the
+long-running variant keeps open. Gate both once fixed.
 
 ## 2. Config-path gap: the protobuf bridge is narrower than the JSON dialect
 
@@ -133,17 +111,19 @@ These are not engine gaps, but they make any gap list unreliable until fixed:
   `engine-policy` planned while `README.md:174`/`:289` and
   `docs/xray-parity.md` mark the same apps implemented. `check-method-superset.sh`
   does not reconcile the two.
-- The conformance counts in §1 disagree three ways.
+- The conformance counts in §1 are now reconciled to 72/2/0 across `README.md`,
+  `upstream/pins.toml` and `docs/xray-parity.md`.
 
 ## 6. Ordered work to close the gap
 
 Each item names the checker that proves it:
 
-1. **Widen the conformance gate to all 74 tests** and record a verdict per test
-   in the scenario map. Checker: `conformance.yml` (CI only).
-2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list, the
-   `engine-*` ledger and the three conformance counts. Checker:
-   `scripts/check-method-superset.sh` plus a doc review.
+1. **Gate the last two**: serve the pprof handlers `TestMetrics` probes, and
+   root-cause the `TestReverseProxy` EOF. The other 72 are gated. Checker:
+   `conformance.yml` (CI only).
+2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
+   `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
+   review.
 3. **Extend the protobuf bridge**: trojan, hysteria, tun and dns protocols;
    `http`, `quic`, `httpupgrade`, `splithttp/xhttp`, `hysteria` and `xdrive`
    carriers. Checker: a decode test per shape in `xray_pb.rs`.

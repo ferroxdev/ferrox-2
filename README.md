@@ -41,7 +41,7 @@ A from-scratch proxy core, **targeting bit-identical output to the implementatio
 | no operation added or removed | `scripts/count-ops.sh` against `scripts/expected-ops.txt` |
 | not slower at any length ≥ 65 B | benchmark gate; one regressing length fails after a re-measure |
 | upstream conformance | pinned suites run unmodified against `ferrox-app` |
-| xray-core scenario coverage | `conformance.yml` maps all 73 `testing/scenarios` tests; 43 green, 21 fail, 9 have no verdict at this pin |
+| xray-core scenario coverage | `conformance.yml` maps all 74 `testing/scenarios` tests; 72 green, 2 fail at this pin |
 | parsers never panic on untrusted bytes | seeded cases over every untrusted entry point |
 | dependency licence and provenance | `deny.toml` + `scripts/check-dependency-policy.sh`; GPL/AGPL refused as dependencies |
 | roadmap coherence | `ferrox-prompt check`: no duplicate id, no gate-less slice, no cycle |
@@ -435,7 +435,7 @@ Rows 213–225 are the parts of the Aether client around the tunnel and the Patt
 
 ### Conformance, per row
 
-The oracle names live in `upstream/pins.toml`; `scripts/run-upstream-suite.sh` is the checker. Four pins are enabled — `zeronet` (9 `xray_oracle` tests), `xray-rust` (24 interop tests), `xray-rust-hysteria` (1 client test), `xray-core` (48 gated tests, launched via `go -overlay`); the other eleven print `SKIPPED` with the enabling rung. `conformance.yml` maps all 73 xray-core scenario tests family by family without gating; the map at this pin answers 43, with 21 failing and 9 carrying no verdict, and the gate names the 43 green scenario tests plus five commander tests, so an unserved family is a map row not a red job. Suites run in CI only; each remaining oracle row becomes a rung exactly when the feature it names ships.
+The oracle names live in `upstream/pins.toml`; `scripts/run-upstream-suite.sh` is the checker. Four pins are enabled — `zeronet` (9 `xray_oracle` tests), `xray-rust` (24 interop tests), `xray-rust-hysteria` (1 client test), `xray-core` (72 gated tests, launched via `go -overlay`); the other eleven print `SKIPPED` with the enabling rung. `conformance.yml` maps all 74 xray-core scenario tests family by family; the map at this pin answers 72 with 2 failing, and the gate names those 72, so an unserved family is a map row not a red job. Suites run in CI only; each remaining oracle row becomes a rung exactly when the feature it names ships.
 
 Fifteen upstream pins, all resolving and re-derivable by `scripts/fetch-upstream.sh`, licence-clean for reading: `xray-core`, `sing-box`, `amneziawg-go`, `amnezia-client`, `xray-rust`, `xray-rust-hysteria`, `xray-core-rust`, `pattng`, `zeronet`, `mqvpn`, `aether`, `slipstream`, `quiche`, `leaf`, `lxbox`. Read but not pinned: `CottenDNS`, `MasterDnsVPN`, `mlmvpn_android`, `SlipNet`, local `configer`. Pins naming the same commit of the same repo are read from one checkout: `xray-rust` clones it and `xray-rust-hysteria` links to it, which is what `upstream/manifest.toml` records as `shares`.
 
