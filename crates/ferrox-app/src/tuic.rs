@@ -1735,6 +1735,7 @@ fn run(
         stop: Arc::clone(&stop),
         live: Arc::new(AtomicUsize::new(0)),
         conns: HashMap::new(),
+        next: None,
         sessions: 0,
         udp_sockets: Arc::new(AtomicUsize::new(0)),
         retry_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &retry_secret),
@@ -1747,12 +1748,13 @@ fn run(
     let mut last_tick = Instant::now();
     let mut batch = quic::Batch::new();
     while !stop.load(Ordering::Relaxed) {
-        let wait = server.next_timeout().map_or(POLL, |at| {
-            at.saturating_duration_since(Instant::now()).min(POLL)
-        });
-        let _ = server
-            .sock
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))));
+        let wait = server
+            .next_timeout()
+            .map_or(POLL, |at| {
+                at.saturating_duration_since(Instant::now()).min(POLL)
+            })
+            .max(Duration::from_millis(1));
+        let _ = server.sock.set_read_timeout(Some(wait));
         match quic::recv_batch(&server.sock, &mut batch) {
             quic::Drain::Read => {
                 server.route_batch(&mut batch);
@@ -1784,16 +1786,24 @@ impl Server {
     /// The earliest QUIC timer across live connections, so the read loop wakes for an ACK or a
     /// loss probe instead of waiting out the 100 ms housekeeping poll.
     fn next_timeout(&self) -> Option<Instant> {
-        self.conns
-            .values()
-            .filter_map(|session| {
-                session
-                    .conn
-                    .lock()
-                    .ok()
-                    .and_then(|conn| conn.timeout_instant())
-            })
-            .min()
+        self.next
+    }
+
+    /// Fold a connection's timer into the cached wake. A later timer never raises it: the cached
+    /// value only has to be no later than the true earliest, and `tick` resets it from every live
+    /// connection once it fires.
+    fn note_timeout(&mut self, at: Option<Instant>) {
+        if let Some(at) = at {
+            self.next = Some(self.next.map_or(at, |cur| cur.min(at)));
+        }
+    }
+}
+
+fn earliest(current: Option<Instant>, at: Option<Instant>) -> Option<Instant> {
+    match (current, at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, at) => at,
     }
 }
 
@@ -1811,6 +1821,9 @@ struct Server {
     stop: Arc<AtomicBool>,
     live: Arc<AtomicUsize>,
     conns: HashMap<Vec<u8>, Arc<Session>>,
+    /// The earliest timer any live connection holds, so the read loop arms from one cached value
+    /// rather than locking every session on each batch.
+    next: Option<Instant>,
     sessions: usize,
     udp_sockets: Arc<AtomicUsize>,
     retry_key: ring::hmac::Key,
@@ -2055,6 +2068,7 @@ impl Server {
             &mut self.template,
         )
         .ok()?;
+        let timer = conn.timeout_instant();
         let conn = Arc::new(Mutex::new(conn));
         let now = Instant::now();
         let (resolve_done, resolved) = std::sync::mpsc::channel();
@@ -2094,6 +2108,7 @@ impl Server {
             .entry(retry_scid.as_ref().to_vec())
             .or_insert_with(|| Arc::clone(&session));
         self.sessions += 1;
+        self.note_timeout(timer);
         Some(session)
     }
 
@@ -2157,8 +2172,10 @@ impl Server {
         }
         if !conn.is_established() || conn.is_closed() {
             quic::flush_egress(&mut conn, &self.sock);
+            self.note_timeout(conn.timeout_instant());
             return;
         }
+        self.note_timeout(conn.timeout_instant());
         let Ok(mut inner) = session.inner.lock() else {
             return;
         };
@@ -2168,6 +2185,7 @@ impl Server {
             }
             if !authenticate(&mut conn, &mut inner, &self.users) {
                 quic::flush_egress(&mut conn, &self.sock);
+                self.note_timeout(conn.timeout_instant());
                 return;
             }
         }
@@ -2223,6 +2241,7 @@ impl Server {
         flush_inner(&mut conn, &self.sock, &mut inner);
         self.beat(session, &mut conn, now);
         quic::flush_egress(&mut conn, &self.sock);
+        self.note_timeout(conn.timeout_instant());
     }
 
     fn beat(&self, session: &Session, conn: &mut QuicheConnection, now: Instant) {
@@ -2242,6 +2261,7 @@ impl Server {
         let now = Instant::now();
         let mut dead = std::mem::take(&mut self.dead);
         let mut seen = std::mem::take(&mut self.seen);
+        let mut next = None;
         dead.clear();
         seen.clear();
         for session in self.conns.values() {
@@ -2273,6 +2293,7 @@ impl Server {
                     conn.on_timeout();
                 }
                 quic::flush_egress(&mut conn, &self.sock);
+                next = earliest(next, conn.timeout_instant());
                 continue;
             }
             self.beat(session, &mut conn, now);
@@ -2281,6 +2302,7 @@ impl Server {
             {
                 conn.on_timeout();
             }
+            next = earliest(next, conn.timeout_instant());
             let Ok(mut inner) = session.inner.lock() else {
                 continue;
             };
@@ -2293,7 +2315,9 @@ impl Server {
                 .retain(|_, parts| now.duration_since(parts.at) < REASSEMBLY_TTL);
             flush_inner(&mut conn, &self.sock, &mut inner);
             quic::flush_egress(&mut conn, &self.sock);
+            next = earliest(next, conn.timeout_instant());
         }
+        self.next = next;
         if !dead.is_empty() {
             self.conns
                 .retain(|_, session| !dead.contains(&(Arc::as_ptr(session) as usize)));
@@ -2963,6 +2987,18 @@ mod tests {
             lanes: Mutex::new(HashMap::new()),
             session: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn a_cached_wake_only_moves_earlier() {
+        let now = Instant::now();
+        let early = now + Duration::from_millis(20);
+        let late = now + Duration::from_millis(80);
+        assert_eq!(earliest(None, Some(late)), Some(late));
+        assert_eq!(earliest(Some(late), Some(early)), Some(early));
+        assert_eq!(earliest(Some(early), Some(late)), Some(early));
+        assert_eq!(earliest(Some(early), None), Some(early));
+        assert_eq!(earliest(None, None), None);
     }
 
     #[test]
