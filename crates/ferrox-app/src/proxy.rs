@@ -11527,15 +11527,8 @@ impl MuxTarget {
 type MuxDial = Arc<dyn Fn(&MuxTarget) -> Option<Connection> + Send + Sync>;
 type MuxUdpOk = Arc<dyn Fn(&MuxTarget) -> bool + Send + Sync>;
 
-trait ReadWrite: Read + Write {
-    /// A batch of encoded frames as one vectored write where the stream has `writev`.
-    fn write_parts(&mut self, parts: &[&[u8]]) -> std::io::Result<()>;
-}
-impl<T: Read + Write> ReadWrite for T {
-    fn write_parts(&mut self, parts: &[&[u8]]) -> std::io::Result<()> {
-        write_all_parts::<MUX_DOWN_PARTS>(self, parts)
-    }
-}
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 /// The session's stream: a socket this server already owns, or a reverse tunnel whose writer
 /// every flow shares. A direct mux keeps the socket's vectored write; a bridge writes the two
@@ -11651,7 +11644,7 @@ impl MuxWire {
                 let Ok(mut stream) = stream.lock() else {
                     return false;
                 };
-                let written = stream.write_parts(parts);
+                let written = write_all_parts::<MUX_DOWN_PARTS>(&mut *stream, parts);
                 if written.is_err() {
                     close();
                 }
@@ -12589,18 +12582,20 @@ impl MuxFlowLane {
     }
 
     /// One origin read as a batch of `Keep`s: the payloads stay where the read put them and one
-    /// vectored call hands the kernel every head and payload.
+    /// vectored call hands the kernel every head and payload. The header `dial` encoded is copied
+    /// once per frame and only its two length bytes move.
     fn write_down(&mut self, n: usize) -> bool {
         self.heads.clear();
-        let mut head_len = 0usize;
+        let head_len = self.scratch.len();
+        let at = self.keep_at;
         let mut frames = 0usize;
         let mut rest = &self.chunk[..n];
         while !rest.is_empty() && frames < MUX_DOWN_FRAMES {
             let take = rest.len().min(ferrox_core::mux::CHUNK_MAX);
-            let at = self.keep.encode_header_into(&mut self.scratch);
-            self.keep.patch_payload_len(&mut self.scratch, at, take);
-            head_len = self.scratch.len();
+            let start = self.heads.len();
             self.heads.extend_from_slice(&self.scratch);
+            self.keep
+                .patch_payload_len(&mut self.heads[start..], at, take);
             rest = &rest[take..];
             frames += 1;
         }
@@ -73452,6 +73447,73 @@ mod tests {
             "the payload part is the caller's own buffer, not a copy"
         );
         assert_eq!(seen.bytes.len(), MUX_DOWN_FRAMES * (8 + payload.len()));
+    }
+
+    /// The server's downlink moves one batch per step: the old 8 KiB chunk cost eight steps and
+    /// eight writes for a 64 KiB origin read, the batch costs one.
+    #[test]
+    fn a_mux_server_downlink_moves_a_batch_per_step() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let origin = {
+            let payload = payload.clone();
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                stream.write_all(&payload).expect("writes");
+                thread::sleep(Duration::from_millis(200));
+            })
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Parts::default()));
+        let wire = MuxWire::Stream {
+            stream: std::sync::Arc::new(std::sync::Mutex::new(Box::new(BatchSink {
+                parts: std::sync::Arc::clone(&seen),
+            }))),
+            close: std::sync::Arc::new(|| {}),
+        };
+        let table: MuxTable = Arc::new(Mutex::new(MuxState {
+            flows: HashMap::new(),
+            done: false,
+        }));
+        let (pending, queued) = std::sync::mpsc::sync_channel(MUX_PENDING);
+        let control = Arc::new(MuxControl {
+            stop: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+        });
+        let dial: MuxDial =
+            Arc::new(move |_| std::net::TcpStream::connect(addr).ok().map(Connection::Tcp));
+        let mut lane = MuxFlowLane::new(
+            MuxTarget::Address(addr),
+            dial,
+            table,
+            wire,
+            1,
+            control,
+            queued,
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match lane.step() {
+                Next::More => break,
+                Next::Idle => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the origin never answered"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => panic!("the lane ended before it read the origin"),
+            }
+        }
+        let seen = seen.lock().expect("the recorder");
+        assert_eq!(seen.calls, 1, "one origin read leaves in one call");
+        assert!(
+            seen.bytes.len() > 8 * 1024 + 8,
+            "a step moves more than the old one-frame chunk"
+        );
+        drop(pending);
+        origin.join().expect("joins");
     }
 
     struct Once {
