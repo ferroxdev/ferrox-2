@@ -11395,6 +11395,16 @@ const MUX_PENDING: usize = 16;
 /// A server upload's payload leaves the session thread and returns from the flow's writer, so the
 /// same window is refilled for the next frame; the writer hands up to this many in one vectored call.
 const MUX_UPLOAD_BATCH: usize = 8;
+
+/// The server's downlink reads one frame at a time; a batch of frames leaves in one vectored
+/// write, so a 64 KiB read costs one call where eight 8 KiB reads cost eight.
+const MUX_DOWN_FRAMES: usize = 8;
+const MUX_DOWN_PARTS: usize = 2 * MUX_DOWN_FRAMES;
+const MUX_DOWN_SLICE: usize = MUX_DOWN_FRAMES * ferrox_core::mux::CHUNK_MAX;
+
+/// The session's framing buffer reads a batch of frames in one call, so eight uploads cost one
+/// read instead of eight.
+const MUX_SESSION_ROOM: usize = 8 * READ_SLICE;
 const MUX_UPLOAD_POOL_MAX: usize = 64;
 static MUX_UPLOAD_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -11517,8 +11527,15 @@ impl MuxTarget {
 type MuxDial = Arc<dyn Fn(&MuxTarget) -> Option<Connection> + Send + Sync>;
 type MuxUdpOk = Arc<dyn Fn(&MuxTarget) -> bool + Send + Sync>;
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+trait ReadWrite: Read + Write {
+    /// A batch of encoded frames as one vectored write where the stream has `writev`.
+    fn write_parts(&mut self, parts: &[&[u8]]) -> std::io::Result<()>;
+}
+impl<T: Read + Write> ReadWrite for T {
+    fn write_parts(&mut self, parts: &[&[u8]]) -> std::io::Result<()> {
+        write_all_parts::<MUX_DOWN_PARTS>(self, parts)
+    }
+}
 
 /// The session's stream: a socket this server already owns, or a reverse tunnel whose writer
 /// every flow shares. A direct mux keeps the socket's vectored write; a bridge writes the two
@@ -11612,6 +11629,41 @@ impl MuxWire {
                     close();
                 }
                 written.is_ok()
+            }
+        }
+    }
+
+    /// A batch of encoded frames: a direct carrier hands every segment to one `writev`, and the
+    /// shared writers fall back to the two-part call that already served each frame.
+    fn write_batch(&self, parts: &[&[u8]]) -> bool {
+        match self {
+            Self::Conn(conn) => match conn.lock() {
+                Ok(mut stream) => {
+                    let clean = write_all_parts::<MUX_DOWN_PARTS>(&mut *stream, parts).is_ok();
+                    if !clean {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    clean
+                }
+                Err(_) => false,
+            },
+            Self::Stream { stream, close } => {
+                let Ok(mut stream) = stream.lock() else {
+                    return false;
+                };
+                let written = stream.write_parts(parts);
+                if written.is_err() {
+                    close();
+                }
+                written.is_ok()
+            }
+            Self::Tunnel(_) => {
+                for pair in parts.chunks(2) {
+                    if !self.write_parts(pair[0], pair.get(1).copied().unwrap_or(&[])) {
+                        return false;
+                    }
+                }
+                true
             }
         }
     }
@@ -12028,7 +12080,7 @@ fn serve_mux_wire(
     let mut udp: UdpTable = HashMap::new();
     let mut global: UdpGlobal = HashMap::new();
     let mut handles: Vec<RelayEnd> = Vec::new();
-    let mut buf: Vec<u8> = Vec::with_capacity(READ_SLICE.max(carried.len()));
+    let mut buf: Vec<u8> = Vec::with_capacity(MUX_SESSION_ROOM.max(carried.len()));
     buf.extend_from_slice(carried);
     let mut read_init = 0usize;
     let mut at = 0;
@@ -12074,7 +12126,9 @@ fn serve_mux_wire(
         }
         if !progressed {
             // SAFETY: `read_init` describes `buf`, whose tail this loop owns.
-            match unsafe { read_into_tail(&mut read, &mut buf, &mut read_init) } {
+            match unsafe {
+                read_into_tail_room(&mut read, &mut buf, &mut read_init, MUX_SESSION_ROOM)
+            } {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(error) if is_timeout(&error) => {}
@@ -12357,7 +12411,8 @@ struct MuxFlowLane {
     keep: ferrox_core::mux::Outgoing<'static>,
     keep_at: usize,
     scratch: Vec<u8>,
-    chunk: [u8; 8192],
+    chunk: Vec<u8>,
+    heads: Vec<u8>,
     ended: bool,
     _connection: Option<crate::reverse::ConnectionGuard>,
 }
@@ -12393,7 +12448,8 @@ impl MuxFlowLane {
             ),
             keep_at: 0,
             scratch: Vec::with_capacity(8192),
-            chunk: [0u8; 8192],
+            chunk: vec![0u8; MUX_DOWN_SLICE],
+            heads: Vec::with_capacity(MUX_DOWN_FRAMES * 8),
             ended: false,
             _connection: connection,
         }
@@ -12508,14 +12564,12 @@ impl MuxFlowLane {
                 self.end();
                 Next::Done
             }
-            Ok(n) if n > ferrox_core::mux::CHUNK_MAX => {
+            Ok(n) if n > MUX_DOWN_SLICE => {
                 self.end();
                 Next::Done
             }
             Ok(n) => {
-                self.keep
-                    .patch_payload_len(&mut self.scratch, self.keep_at, n);
-                if self.wire.write_parts(&self.scratch, &self.chunk[..n]) {
+                if self.write_down(n) {
                     Next::More
                 } else {
                     self.end();
@@ -12532,6 +12586,35 @@ impl MuxFlowLane {
                 Next::Done
             }
         }
+    }
+
+    /// One origin read as a batch of `Keep`s: the payloads stay where the read put them and one
+    /// vectored call hands the kernel every head and payload.
+    fn write_down(&mut self, n: usize) -> bool {
+        self.heads.clear();
+        let mut head_len = 0usize;
+        let mut frames = 0usize;
+        let mut rest = &self.chunk[..n];
+        while !rest.is_empty() && frames < MUX_DOWN_FRAMES {
+            let take = rest.len().min(ferrox_core::mux::CHUNK_MAX);
+            let at = self.keep.encode_header_into(&mut self.scratch);
+            self.keep.patch_payload_len(&mut self.scratch, at, take);
+            head_len = self.scratch.len();
+            self.heads.extend_from_slice(&self.scratch);
+            rest = &rest[take..];
+            frames += 1;
+        }
+        let mut parts: [&[u8]; MUX_DOWN_PARTS] = [NO_PARTS; MUX_DOWN_PARTS];
+        let mut at = 0usize;
+        let mut i = 0usize;
+        while at < n {
+            parts[2 * i] = &self.heads[i * head_len..(i + 1) * head_len];
+            let take = (n - at).min(ferrox_core::mux::CHUNK_MAX);
+            parts[2 * i + 1] = &self.chunk[at..at + take];
+            at += take;
+            i += 1;
+        }
+        self.wire.write_batch(&parts[..2 * i])
     }
 }
 
@@ -73310,6 +73393,65 @@ mod tests {
         assert_eq!(sink.calls, 1, "eight replies leave in one call");
         assert_eq!(sink.bases, bases, "each part is the reply's own buffer");
         assert_eq!(sink.bytes, want, "every payload byte reaches the app");
+    }
+
+    struct BatchSink {
+        parts: std::sync::Arc<std::sync::Mutex<Parts>>,
+    }
+
+    impl Read for BatchSink {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for BatchSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            let mut parts = self.parts.lock().expect("the recorder");
+            parts.calls += 1;
+            for buf in bufs {
+                parts.bases.push(buf.as_ptr() as usize);
+                parts.bytes.extend_from_slice(buf);
+            }
+            Ok(bufs.iter().map(|buf| buf.len()).sum())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The gate for `downlink-frames-per-write` on a shared carrier: eight frames leave as one
+    /// vectored call, and each payload part is the buffer the caller handed over.
+    #[test]
+    fn a_mux_write_batch_hands_every_frame_over_in_one_call() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Parts::default()));
+        let wire = MuxWire::Stream {
+            stream: std::sync::Arc::new(std::sync::Mutex::new(Box::new(BatchSink {
+                parts: std::sync::Arc::clone(&seen),
+            }))),
+            close: std::sync::Arc::new(|| {}),
+        };
+        let payload: Vec<u8> = (0..8 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let heads = [0xAAu8; MUX_DOWN_FRAMES * 8];
+        let mut parts: [&[u8]; MUX_DOWN_PARTS] = [NO_PARTS; MUX_DOWN_PARTS];
+        for i in 0..MUX_DOWN_FRAMES {
+            parts[2 * i] = &heads[i * 8..(i + 1) * 8];
+            parts[2 * i + 1] = &payload;
+        }
+        assert!(wire.write_batch(&parts));
+        let seen = seen.lock().expect("the recorder");
+        assert_eq!(seen.calls, 1, "eight frames leave in one call");
+        assert_eq!(
+            seen.bases[1],
+            payload.as_ptr() as usize,
+            "the payload part is the caller's own buffer, not a copy"
+        );
+        assert_eq!(seen.bytes.len(), MUX_DOWN_FRAMES * (8 + payload.len()));
     }
 
     struct Once {
