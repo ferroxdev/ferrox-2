@@ -29,10 +29,10 @@ vless-raw-down-16|server-threads|1.44|696
 # The mux lane pool moved this server leg from 0.39 to 0.70-0.82 across runs 46201756150 and
 # 46204554552; the session's per-frame downlink is the remaining cost, so the line is filed.
 vless-raw-mux-duplex-8|server|0.70|389|ceiling
-# #63's relay mode adds one watcher thread per connection: the pre-#63 confirmation 46276498440
-# held 9 ferrox server threads against xray's 11-12, and 46287820044 reads 17 against 12 in two of
-# three repeats; the eight extra are the per-connection relays, not this downlink batch.
-vless-raw-mux-duplex-8|server-threads|1.42|63
+# Run 46315283605 (739f0565) reads 9/9/10 server threads against the reference's 9/9/10: the eight
+# extra were the resolver pool starting on the v1.mux.cool marker xray-core-rust names on a TCP
+# request. Serving the marker as a session cleared the threads and that engine's transients, so the
+# 1.42 server-threads line is gone.
 # The down-1 server leg is client-limited: the xray client caps both servers near 200 MiB/s,
 # about 13% of the 1.4-1.6 GiB/s harness ceiling, so the per-cell ceiling normalization reads
 # 0.86x on a run whose two cells' ceilings differ by 11%, while the raw server ratio is 0.96x.
