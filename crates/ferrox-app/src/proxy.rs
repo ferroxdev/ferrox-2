@@ -90544,18 +90544,29 @@ mod poll_copy {
 mod poll_relay {
     use super::{AnswerHooks, Connection, Shutdown, SplicePipe};
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
     const MAX_SPLICE_ROUNDS: usize = 16;
+    /// The reference relay's read size: a userspace peer re-copies anything larger.
+    const SPLICE_UNANSWERED: usize = 32 * 1024;
 
     fn retryable() -> bool {
         matches!(
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EINTR | libc::EAGAIN)
         )
+    }
+
+    /// An unanswered upload leg keeps the reference's read size; any other leg takes the ring.
+    fn drain_len(pending: usize, gated: bool) -> usize {
+        if gated {
+            pending.min(SPLICE_UNANSWERED)
+        } else {
+            pending
+        }
     }
 
     /// Ingest splices that found no slot in a pipe that still held byte room: the wake the
@@ -90686,6 +90697,10 @@ mod poll_relay {
         pending: usize,
         /// A pending answer the pipe must not drain past.
         answer: Option<StripAnswer>,
+        /// Set by the leg that strips the answer, read by the upload leg before it drains.
+        answered: Arc<AtomicBool>,
+        /// Whether this leg is the raw VLESS upload, which sizes its drain on the answer.
+        unanswered_gated: bool,
         /// The last ingest splice moved nothing: a pipe ring runs out of slots before it
         /// runs out of byte capacity, so an honest `POLLIN` can still have nowhere to put
         /// what it sees, and a level-triggered one would wake us forever. The drain that
@@ -90708,6 +90723,8 @@ mod poll_relay {
             dst: Connection,
             pipe: Option<SplicePipe>,
             stall_budget: Duration,
+            answered: Arc<AtomicBool>,
+            unanswered_gated: bool,
         ) -> Self {
             Self {
                 src,
@@ -90715,6 +90732,8 @@ mod poll_relay {
                 pipe,
                 pending: 0,
                 answer: None,
+                answered,
+                unanswered_gated,
                 ingest_stalled: false,
                 src_at_eof: false,
                 ended: false,
@@ -90790,6 +90809,7 @@ mod poll_relay {
                 if let Some(hooks) = answer.hooks.take() {
                     (hooks.success)();
                 }
+                self.answered.store(true, Ordering::Relaxed);
                 return true;
             }
             self.answer = Some(answer);
@@ -90841,13 +90861,15 @@ mod poll_relay {
                     return;
                 }
                 while self.can_drain() {
+                    let gated = self.unanswered_gated && !self.answered.load(Ordering::Relaxed);
+                    let want = drain_len(self.pending, gated);
                     let moved = unsafe {
                         libc::splice(
                             pipe_read,
                             std::ptr::null_mut(),
                             self.dst.as_raw_fd(),
                             std::ptr::null_mut(),
-                            self.pending,
+                            want,
                             SPLICE_F_NONBLOCK,
                         )
                     };
@@ -90856,6 +90878,9 @@ mod poll_relay {
                         self.ingest_stalled = false;
                         self.stalled = None;
                         progressed = true;
+                        if gated {
+                            break;
+                        }
                         continue;
                     }
                     if moved < 0 && !retryable() {
@@ -91216,9 +91241,25 @@ mod poll_relay {
                 .or_else(|| client_write.policy())
                 .and_then(|flow| flow.conn_idle())
                 .unwrap_or_else(crate::budgets::relay_stall);
-            let first = Direction::new(client_read, target_write, Some(first_pipe), forward_stall);
-            let second = Direction::new(target_read, client_write, Some(second_pipe), reply_stall)
-                .answering(answer);
+            let answered = Arc::new(AtomicBool::new(false));
+            let gated = answer.is_some();
+            let first = Direction::new(
+                client_read,
+                target_write,
+                Some(first_pipe),
+                forward_stall,
+                Arc::clone(&answered),
+                gated,
+            );
+            let second = Direction::new(
+                target_read,
+                client_write,
+                Some(second_pipe),
+                reply_stall,
+                answered,
+                false,
+            )
+            .answering(answer);
             worker.push(Flow {
                 directions: vec![first, second],
                 guards: Some(guards),
@@ -91236,6 +91277,18 @@ mod poll_relay {
         (first_rx, second_rx)
     }
 
+    /// An unanswered upload leg drains the reference's read size; past the answer it takes the ring.
+    #[cfg(test)]
+    #[test]
+    fn an_unanswered_upload_leg_drains_a_reference_sized_chunk() {
+        assert_eq!(drain_len(1 << 20, true), SPLICE_UNANSWERED);
+        assert_eq!(
+            drain_len(SPLICE_UNANSWERED - 1, true),
+            SPLICE_UNANSWERED - 1
+        );
+        assert_eq!(drain_len(1 << 20, false), 1 << 20);
+    }
+
     /// The arm's truth table, in the two units it mixes: `pending` counts bytes and the
     /// kernel's `EAGAIN` from `splice_to_pipe` counts slots, so a ring that holds bytes with a
     /// stall recorded has byte room and nowhere to put anything. That is the wake the pump must
@@ -91248,8 +91301,14 @@ mod poll_relay {
         let port = front.local_addr().expect("addr").port();
         let src = Connection::connect(("127.0.0.1", port)).expect("dials");
         let (dst, _) = front.accept().expect("accepts");
-        let mut direction =
-            Direction::new(src, dst, SplicePipe::new(), crate::budgets::relay_stall());
+        let mut direction = Direction::new(
+            src,
+            dst,
+            SplicePipe::new(),
+            crate::budgets::relay_stall(),
+            Arc::new(AtomicBool::new(false)),
+            false,
+        );
         let Some(pipe) = direction.pipe.as_ref() else {
             panic!("a splice pipe is there to size the ring");
         };
