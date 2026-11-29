@@ -55858,9 +55858,7 @@ mod tests {
     fn the_relay_mode_reads_copy_and_splice() {
         let base = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","encryption":"none"}]}]},"streamSettings":{"network":"tcp"}%s}]}"#;
         let with = |relay: Option<&str>| {
-            let key = relay
-                .map(|relay| format!(r#","relay":"{relay}""#))
-                .unwrap_or_default();
+            let key = relay.map_or_else(String::new, |relay| format!(r#","relay":"{relay}""#));
             crate::json::parse(&base.replace("%s", &key)).expect("parses")
         };
         assert!(
