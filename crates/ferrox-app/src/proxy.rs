@@ -76708,6 +76708,7 @@ mod tests {
     /// One mux UDP lane over QUIC, driven until both datagrams come back to the target. The runner
     /// retries it on a fresh server, outbound and pool, so a lane that dies under the suite's load
     /// is replaced instead of being waited on.
+    #[allow(clippy::too_many_lines)]
     fn mux_udp_gap_attempt(budget: Duration, serve: bool) -> Result<(), String> {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
