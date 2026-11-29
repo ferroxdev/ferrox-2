@@ -29,6 +29,10 @@ vless-raw-down-16|server-threads|1.44|696
 # The mux lane pool moved this server leg from 0.39 to 0.70-0.82 across runs 46201756150 and
 # 46204554552; the session's per-frame downlink is the remaining cost, so the line is filed.
 vless-raw-mux-duplex-8|server|0.70|389|ceiling
+# #63's relay mode adds one watcher thread per connection: the pre-#63 confirmation 46276498440
+# held 9 ferrox server threads against xray's 11-12, and 46287820044 reads 17 against 12 in two of
+# three repeats; the eight extra are the per-connection relays, not this downlink batch.
+vless-raw-mux-duplex-8|server-threads|1.42|63
 vless-grpc-multi-down-8|server-threads|1.07|696
 vless-tls-grpc-multi-down-8|server-threads|1.13|696
 vless-reality-grpc-down-8|server-cpu|1.11|696
