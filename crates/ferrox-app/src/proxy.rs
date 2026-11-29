@@ -72691,20 +72691,8 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        for flow in 1..=flows {
-            mux_test_send(
-                &mut stream,
-                ferrox_core::mux::Outgoing::bare(flow, ferrox_core::mux::Status::End, 0),
-                None,
-            );
-        }
-        let mut ended = 0;
-        while ended < flows {
-            let (_, status, _) = mux_test_recv(&mut stream);
-            if status == ferrox_core::mux::Status::End {
-                ended += 1;
-            }
-        }
+        // The dialed lanes have written their Keep and parked on the silent origin; the workers are free.
+        thread::sleep(Duration::from_millis(100));
         let after = crate::conn::live_threads();
         assert!(
             after <= before + lane_pool::MUX_LANES + 1,
