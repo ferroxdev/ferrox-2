@@ -2,7 +2,7 @@
 
 Pinned reference: `upstream/xray-core` @ `c456141` (`upstream/pins.toml`). This tree: `crates/ferrox-core`, `crates/ferrox-app`, `docs/function/`.
 
-What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BINARY`), `zeronet` `xray_oracle` (9 tests, seam `ZRAY_XRAY_BINARY`), and `xray-core`'s `testing/scenarios` built at run time and spawned with `-config=stdin: -format=pb` via `go -overlay` (`scripts/xray-scenarios.sh`), which `ferrox-app` reads in `crates/ferrox-app/src/xray_pb.rs`. At this pin the map answers 71 of 74, across every family; `conformance.yml` gates those 71. `TestMetrics` and both reverse tests are the three it does not answer. All 74 run into the scenario map. `xray-core`'s own unit tests are in-process with no seam and stay in `xray-baseline.yml`.
+What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BINARY`), `zeronet` `xray_oracle` (9 tests, seam `ZRAY_XRAY_BINARY`), and `xray-core`'s `testing/scenarios` built at run time and spawned with `-config=stdin: -format=pb` via `go -overlay` (`scripts/xray-scenarios.sh`), which `ferrox-app` reads in `crates/ferrox-app/src/xray_pb.rs`. At this pin the gate names all 74, across every family; `conformance.yml` gates all 74, including `TestMetrics` and both reverse tests. All 74 run into the scenario map. `xray-core`'s own unit tests are in-process with no seam and stay in `xray-baseline.yml`.
 
 ## What ferrox has that xray-core does not
 

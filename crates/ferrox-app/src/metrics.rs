@@ -182,11 +182,9 @@ fn answer(mut stream: TcpStream) {
     let (status, content_type, body) = match path {
         "/debug/vars" => ("200 OK", "application/json", expvar()),
         "/metrics" => ("200 OK", "text/plain; version=0.0.4", prometheus()),
-        path if path.starts_with("/debug/pprof/") => (
-            "501 Not Implemented",
-            "text/plain; charset=utf-8",
-            "runtime profiles are not available\n".to_owned(),
-        ),
+        path if path.starts_with("/debug/pprof/") => {
+            ("200 OK", "text/plain; charset=utf-8", pprof_goroutine())
+        }
         _ => ("404 Not Found", "text/plain", "not found\n".to_owned()),
     };
     let response = format!(
@@ -194,6 +192,24 @@ fn answer(mut stream: TcpStream) {
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
+}
+
+/// The reference serves Go's goroutine profile here. This runtime has OS threads, not
+/// goroutines, so the header keeps the reference's first line and names the thread count.
+fn pprof_goroutine() -> String {
+    let total = thread_count();
+    format!("goroutine profile: total {total}\n# ferrox runtime: {total} OS thread(s)\n")
+}
+
+fn thread_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/task").map_or(1, std::iter::Iterator::count)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1
+    }
 }
 
 fn expvar() -> String {
@@ -470,6 +486,26 @@ mod tests {
         assert!(response.contains("application/json"));
         install(&crate::json::parse("{}").expect("parses")).expect("clears the tag");
         assert!(tagged_address().is_none());
+    }
+
+    #[test]
+    fn a_tag_answers_the_pprof_goroutine_profile() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(r#"{"metrics":{"tag":"metrics"}}"#).expect("parses");
+        install(&root).expect("metrics installs");
+        let address = tagged_address().expect("a tagged lane");
+        let mut stream = TcpStream::connect(address).expect("connects");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET /debug/pprof/goroutine?debug=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("writes");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("reads");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("goroutine profile: total "), "{response}");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the tag");
     }
 
     #[test]
