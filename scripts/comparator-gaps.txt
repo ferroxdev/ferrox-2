@@ -35,8 +35,8 @@ vless-raw-mixed-8--srv-xray-core|sing-box|0.69|359
 vless-raw-routed-down-8--srv-ferrox|sing-box|0.72|359
 vless-raw-routed-down-8--srv-xray-core|sing-box|0.82|359
 vless-raw-udp-8--srv-ferrox|xray-rust|0.92|359
-vless-raw-up-1--srv-ferrox|sing-box|0.56|359
-vless-raw-up-1--srv-ferrox|xray-rust|0.88|359
+# Run 46275330071 (59e650aa) lifted up-1 against ferrox's own server to 0.94x sing-box and
+# 1.64x xray-rust, so both lines are gone.
 # WireGuard's remaining deficits are against sing-box's kernel-TCP upload client and its
 # duplex cell; ferrox is best on every download row and on four of nine priced rows.
 # Measured by run 43127254767. The duplex cell is bimodal in both trees: main (43231758915)

@@ -810,6 +810,7 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
     let mode = get("mode");
     let flow = get("flow");
     let header_type = get("headerType").to_lowercase();
+    let relay = get("relay").to_lowercase();
 
     let network = match kind.as_str() {
         "raw" => "tcp",
@@ -975,11 +976,15 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
     if !flow.is_empty() && flow != "none" {
         user.insert("flow".to_owned(), json!(flow));
     }
-    Ok(json!({
+    let mut out = json!({
         "protocol": "vless",
         "settings": {"vnext": [{"address": host, "port": port, "users": [Value::Object(user)]}]},
         "streamSettings": Value::Object(stream),
-    }))
+    });
+    if relay == "splice" {
+        out["relay"] = json!("splice");
+    }
+    Ok(out)
 }
 
 fn vmess_outbound(options: &Options) -> Result<Value, String> {
@@ -1404,6 +1409,22 @@ mod tests {
         assert_eq!(
             outbound["streamSettings"]["wsSettings"]["headers"]["Host"],
             "cdn.example"
+        );
+    }
+
+    #[test]
+    fn vless_link_carries_the_relay_mode() {
+        let copy = vless_outbound("vless://uuid@host.test:443?type=tcp").unwrap();
+        assert!(
+            copy.get("relay").is_none(),
+            "copy is the default and emits no key"
+        );
+        let splice = vless_outbound("vless://uuid@host.test:443?type=tcp&relay=splice").unwrap();
+        assert_eq!(splice["relay"], "splice");
+        let unknown = vless_outbound("vless://uuid@host.test:443?type=tcp&relay=bogus").unwrap();
+        assert!(
+            unknown.get("relay").is_none(),
+            "an unknown mode falls back to copy"
         );
     }
 
