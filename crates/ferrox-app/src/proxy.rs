@@ -7597,6 +7597,7 @@ fn serve_accepted(
     if waited >= budget {
         return;
     }
+    let _ = stream.set_nodelay(true);
     let _cap = budgets::cap_handshake(budget.saturating_sub(waited));
     crate::sniff::install_current(sniffing);
     let (stream, role) = match role {
