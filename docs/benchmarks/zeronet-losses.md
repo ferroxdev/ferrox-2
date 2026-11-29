@@ -53,6 +53,31 @@ The change is the client lane's blocking connection lock, described in
 `tuic-raw-up-1--srv-sing-box` read ferrox 430.6 against sing-box's 508.6
 (0.847×), up from 0.593× on the prior branch run but still under the comparator.
 
+The final run
+[46205615861](https://github.com/ferroxdev/ferrox-2/actions/runs/46205615861)
+(`zeronet-tuic-duplex` @ `0c764d6c`, standard tier, five repeats) read ferrox
+**643.9 MiB/s** in `tuic-raw-duplex-8--srv-sing-box` against sing-box's 429.0:
+**3.34×** the #46 leg, **1.54×** the same-cell comparator, **2.18×** zeronet's
+295.1.
+
+### Mux.Cool after the lane pool
+
+The same run carried the VLESS Mux.Cool cells. The old shape gave each flow a
+reader and a writer thread (21 peak on the eight-flow duplex cell); the lane
+pool replaces them with four workers on a short clock, woken by an upload, so
+the server peaks at **9 threads** against xray-core's 11 and the thread gate
+passes (`a_mux_flow_costs_a_shared_lane_not_a_thread` holds the delta).
+
+- `vless-raw-mux-duplex-8--srv-ferrox`: ferrox **1588.6** against the xray-core
+  client's 1047.2 (**1.55×**); `--srv-xray-core` **1781.4** against 1293.2
+  (**1.39×**).
+- `vless-raw-mux-up-1--srv-ferrox`: ferrox **1438.0** against 1124.5
+  (**1.34×**); `--srv-xray-core` **1553.3** against 996.7 (**1.49×**).
+- The server leg of the duplex cell is still below the comparator: 1047.2
+  against 1293.2 (**0.81×**), up from 0.39× before the lane pool. It is filed
+  in `scripts/leg-gaps.txt` against #389; the session's per-frame downlink is
+  the remaining cost.
+
 ## CPU per GiB: 10 cells where zeronet used less
 
 Lower is better. zeronet's CPU/GiB is below ferrox's in ten cells (values are
