@@ -1745,11 +1745,14 @@ fn run(
     };
     let mut buf = vec![0u8; UDP_BUFFER];
     let mut last_tick = Instant::now();
-    if server.sock.set_read_timeout(Some(POLL)).is_err() {
-        return;
-    }
     let mut batch = quic::Batch::new();
     while !stop.load(Ordering::Relaxed) {
+        let wait = server.next_timeout().map_or(POLL, |at| {
+            at.saturating_duration_since(Instant::now()).min(POLL)
+        });
+        let _ = server
+            .sock
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))));
         match quic::recv_batch(&server.sock, &mut batch) {
             quic::Drain::Read => {
                 server.route_batch(&mut batch);
@@ -1767,12 +1770,31 @@ fn run(
             },
             quic::Drain::Unreadable => break,
         }
-        if last_tick.elapsed() >= POLL {
+        let due = last_tick.elapsed() >= POLL
+            || server.next_timeout().is_some_and(|at| at <= Instant::now());
+        if due {
             server.tick();
             last_tick = Instant::now();
         }
     }
     server.close();
+}
+
+impl Server {
+    /// The earliest QUIC timer across live connections, so the read loop wakes for an ACK or a
+    /// loss probe instead of waiting out the 100 ms housekeeping poll.
+    fn next_timeout(&self) -> Option<Instant> {
+        self.conns
+            .values()
+            .filter_map(|session| {
+                session
+                    .conn
+                    .lock()
+                    .ok()
+                    .and_then(|conn| conn.timeout_instant())
+            })
+            .min()
+    }
 }
 
 struct Server {
