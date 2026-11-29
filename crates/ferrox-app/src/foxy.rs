@@ -1694,13 +1694,16 @@ impl Tls2 {
         self.set_read_quantum(quantum.min(crate::budgets::SESSION_POLL))
     }
 
-    /// The socket to park on, when a socket read is the only thing that can move this lane: a staged payload is the caller's to take, so a leg with one does not park; everything else waits on the wire.
+    /// The socket to park on, when a socket read is the only thing that can move this lane: a staged frame's bytes and a TLS record's plaintext are both one read away from the caller, and waiting on the wire for them would park a leg that has work to hand over.
     pub(crate) fn read_wait(&self) -> Option<(EdgeWait, Duration)> {
         let inner = self.session.inner.lock().ok()?;
         let park = inner.park?;
         let stream = inner.streams.get(&self.stream)?;
         // Bytes already in this stream's own buffer are the state to refuse on: a staged payload is the caller's to take, and a leg that parks on the socket instead would wait for a byte that has already arrived.
         if stream.at < stream.carry.len() {
+            return None;
+        }
+        if !inner.tls.wants_read() {
             return None;
         }
         let socket = parked_socket(&inner.tls, &inner.wait);
@@ -4509,14 +4512,6 @@ impl Tunnel {
             Self::H3(lane) => lane.read_wait(),
         }
     }
-
-    /// The edge socket a stalled uplink waits on: only an `h2` send window closes on a writer, and it reopens on a frame the other leg reads, so the writer parks on that socket instead of sleeping a fixed tick. Every other carrier answers `None` and keeps the `RELAY_IDLE` fallback.
-    pub(crate) fn write_wait(&self) -> Option<(EdgeWait, Duration)> {
-        match self {
-            Self::H2(lane) => lane.read_wait(),
-            Self::H1(_) | Self::H3(_) => None,
-        }
-    }
 }
 
 /// Ends an h2 lane that no `settle` handed back: a reusable stream is returned to the session, and one that did not end cleanly is reset and removed.
@@ -6790,6 +6785,40 @@ pub(crate) mod loopback {
         );
     }
 
+    /// A lane that already holds a frame's remaining plaintext must not park: the byte the downlink leg needs is in the TLS layer, not on the wire, so a park would wait for a socket that has nothing to give. The first read takes a prefix of one DATA frame and leaves the rest in the record; `read_wait` has to answer `None` and the next read has to hand the rest over without touching the socket.
+    #[test]
+    fn a_lane_with_plaintext_still_in_the_record_does_not_park() {
+        const PREFIX: usize = 1024;
+        const BODY: usize = 16 * 1024;
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let body = vec![0x5Au8; BODY];
+        let edge = scripted_h2_edge(listener, server, vec![data_frame(&body)]);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "example.com:443", None).expect("opens");
+        tunnel
+            .set_relay_quantum(Duration::from_millis(100))
+            .expect("arms a wait");
+        let mut first = [0u8; PREFIX];
+        let got = tunnel.read(&mut first).expect("reads a prefix");
+        assert_eq!(got, PREFIX, "the first read took the whole prefix");
+        assert!(
+            tunnel.read_wait().is_none(),
+            "a lane whose TLS layer still holds plaintext must not park on the socket"
+        );
+        let mut rest = vec![0u8; BODY];
+        let started = Instant::now();
+        let more = tunnel.read(&mut rest).expect("reads the rest");
+        assert_eq!(more, BODY - PREFIX, "the next read takes exactly the rest");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the rest was buffered plaintext, not a socket wait"
+        );
+        drop(tunnel);
+        let _ = edge.join();
+    }
+
     /// An h2 edge that answers the open, writes the frames handed to it, and then drains until the socket goes quiet.
     fn scripted_h2_edge(
         listener: Listener,
@@ -7894,9 +7923,9 @@ pub(crate) mod loopback {
         edge.join().expect("the edge finishes");
     }
 
-    /// A lane whose peer is gone never says so to a writer that has no credit left: the window check answers before the socket is touched, so a leg parked on a stalled upload ends only when the other direction reports it is done.
+    /// A lane whose peer is gone never says so to a writer that has no credit left: the window check answers before the socket is touched, so a leg stalled on an upload ends only when the other direction reports it is done.
     #[test]
-    fn a_lane_that_dies_while_the_upload_is_parked_ends_the_flow() {
+    fn a_lane_that_dies_while_the_upload_is_stalled_ends_the_flow() {
         const CHUNK: usize = 16 * 1024;
         const PARK: Duration = Duration::from_secs(10);
         const WAKE: Duration = Duration::from_millis(500);
@@ -7998,10 +8027,10 @@ pub(crate) mod loopback {
         edge.join().expect("the edge finishes");
     }
 
-    /// A stalled h2 upload parks on the edge socket and wakes on the grant that reopens it: the edge withholds the grant until the writer is in `uplink-park`, then grants the rest, and the body arrives. The 65 526-octet first frame is the cap that keeps an h2 frame inside the TLS plaintext queue, and the edge reading the whole body holds that cap as well as the park.
+    /// A stalled h2 upload waits out the grant that reopens it: the edge withholds the grant until the writer has spent its credit, then grants the rest, and the body arrives. The 65 526-octet first frame is the cap that keeps an h2 frame inside the TLS plaintext queue, and the edge reading the whole body holds that cap as well as the wait.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn a_stalled_upload_parks_on_the_edge_and_wakes_on_the_grant() {
+    fn a_stalled_upload_waits_out_the_grant() {
         const CHUNK: usize = 16 * 1024;
         const UPLOAD: usize = frames::DEFAULT_WINDOW as usize + CHUNK;
         const PARK: Duration = Duration::from_secs(10);
@@ -8098,7 +8127,7 @@ pub(crate) mod loopback {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_lane = Arc::clone(&lane);
         let reader_stop = Arc::clone(&stop);
-        // The relay's backward leg is what reads the grant; without it the writer would park on a socket whose readable byte nobody consumes.
+        // The relay's backward leg is what reads the grant; without it the writer's window would never reopen.
         let reader = std::thread::spawn(move || {
             let mut probe = [0u8; 64];
             while !reader_stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -8138,7 +8167,6 @@ pub(crate) mod loopback {
         stalled_rx
             .recv_timeout(PARK)
             .expect("the edge reads the opening credit");
-        wait_for_leg("uplink-park", writer.thread().id(), WAKE);
         grant_tx.send(()).expect("the edge grants");
         assert_eq!(
             seen_rx

@@ -37215,22 +37215,12 @@ pub(crate) fn write_full(
             Err(_) => break,
         };
         if stalled {
-            // A write that found no credit can leave the record it just sealed in the TLS queue; flush it before the writer parks, or the edge never sees the frame that would reopen the window.
-            let _ = lane.flush();
-            let wait = lane.write_wait();
             drop(lane);
             // A closed window answers before the socket is touched, so the lane cannot report its own death here: the leg that carried the other way has to say so.
             if peer_ended.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            // The grant that reopens an h2 window arrives on the edge socket, so the writer parks there rather than sleeping a fixed tick; the yield lets the leg that reads it take the lane first. Every other carrier keeps the tick, because a stall with no socket to wait on must not become a spin.
-            if let Some((edge, park)) = wait {
-                census!("uplink-park", crate::census::handle(&edge), Some(park));
-                let _ = edge.wait_readable(park);
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(RELAY_IDLE);
-            }
+            std::thread::sleep(RELAY_IDLE);
         }
     }
     total - buf.len()
