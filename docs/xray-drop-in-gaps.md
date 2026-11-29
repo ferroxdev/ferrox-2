@@ -8,31 +8,33 @@ Pinned reference: `upstream/xray-core` @ `c456141815359e1d2c00dfc673f5f26adf22fa
 > verdict.
 
 This page records the CI scenario-map verdict and the static audit behind it.
-The map ran in CI (`conformance.yml`, run `46286086078` on 2026-11-29) because
-the suite needs Go module fetches and a spawned reference; local durations and
-local pass/fail are not evidence (`AGENTS.md`).
+The map ran twice in CI (`conformance.yml`, runs `46286086078` and `46289232397`
+on 2026-11-29) because the suite needs Go module fetches and a spawned
+reference; local durations and local pass/fail are not evidence (`AGENTS.md`).
 
-## 1. The gate now covers 72 of 74 scenario tests
+## 1. The gate now covers 71 of 74 scenario tests
 
-`upstream/pins.toml:8` gates 72 tests. The pinned tree holds **74** `Test*`
-functions under `upstream/xray-core/testing/scenarios/`. The map answered
-**72 pass, 2 fail, 0 skip, 0 no verdict** across all 17 families. The two
+`upstream/pins.toml:8` gates 71 tests. The pinned tree holds **74** `Test*`
+functions under `upstream/xray-core/testing/scenarios/`. The two map runs
+answered **72 then 71** of 74, so the gate is their intersection. The three
 outside the gate are the whole work list:
 
 | family | test | verdict |
 | --- | --- | --- |
-| metrics | `TestMetrics` | fail — unexpected pprof status and body (`metrics_test.go:81`, `:88`) |
-| reverse | `TestReverseProxy` | fail — EOF at `reverse_test.go:187`; `TestReverseProxyLongRunning` passes |
+| metrics | `TestMetrics` | fail both runs — unexpected pprof status and body (`metrics_test.go:81`, `:88`) |
+| reverse | `TestReverseProxy` | fail both runs — EOF at `reverse_test.go:187` |
+| reverse | `TestReverseProxyLongRunning` | pass then fail — connection reset at `reverse_test.go:372`; not gated while intermittent |
 
 The counts this page replaces were 43/21/9 (`README.md:44`), 44/20/9
 (`upstream/pins.toml:12`) and 44/73 (`docs/xray-parity.md:5`); all three now
-read 72/2/0. The pin note's old failure list (KCP, WebSocket/gRPC,
+read 71/3/0. The pin note's old failure list (KCP, WebSocket/gRPC,
 auto-issued certificates, forward, observability, reverse, VMess length-auth)
 is resolved: those tests pass.
 
-The remaining two are concrete: `TestMetrics` probes the pprof handlers, which
-the metrics app does not serve; `TestReverseProxy` closes a flow the
-long-running variant keeps open. Gate both once fixed.
+The remaining three are concrete: `TestMetrics` probes the pprof handlers,
+which the metrics app does not serve; `TestReverseProxy` closes a flow the
+long-running variant keeps open; `TestReverseProxyLongRunning` resets one
+connection out of 4096. Gate all three once fixed and stable.
 
 ## 2. Config-path gap: the protobuf bridge is narrower than the JSON dialect
 
@@ -111,16 +113,16 @@ These are not engine gaps, but they make any gap list unreliable until fixed:
   `engine-policy` planned while `README.md:174`/`:289` and
   `docs/xray-parity.md` mark the same apps implemented. `check-method-superset.sh`
   does not reconcile the two.
-- The conformance counts in §1 are now reconciled to 72/2/0 across `README.md`,
+- The conformance counts in §1 are now reconciled to 71/3/0 across `README.md`,
   `upstream/pins.toml` and `docs/xray-parity.md`.
 
 ## 6. Ordered work to close the gap
 
 Each item names the checker that proves it:
 
-1. **Gate the last two**: serve the pprof handlers `TestMetrics` probes, and
-   root-cause the `TestReverseProxy` EOF. The other 72 are gated. Checker:
-   `conformance.yml` (CI only).
+1. **Gate the last three**: serve the pprof handlers `TestMetrics` probes, and
+   root-cause the reverse family's EOF and connection reset. The other 71 are
+   gated. Checker: `conformance.yml` (CI only).
 2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
    `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
    review.
