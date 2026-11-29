@@ -37,6 +37,44 @@ pub(crate) struct Msg {
     pub(crate) end: bool,
 }
 
+/// A reply's payload leaves the demux thread and returns from the downlink worker, so the same
+/// window is refilled for the next frame instead of asking the allocator for every one.
+const MSG_BUF_MAX: usize = mux::CHUNK_MAX;
+const MSG_POOL_MAX: usize = 64;
+static MSG_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn take_msg_buf(len: usize) -> Vec<u8> {
+    take_msg_buf_from(&MSG_POOL, len)
+}
+
+fn take_msg_buf_from(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
+    if len <= MSG_BUF_MAX
+        && let Ok(mut pool) = pool.lock()
+        && let Some(mut buf) = pool.pop()
+    {
+        buf.clear();
+        return buf;
+    }
+    Vec::with_capacity(len)
+}
+
+/// Hands a written reply's window back for the next frame; a worker that ended early simply drops it.
+pub(crate) fn give_msg_buf(buf: Vec<u8>) {
+    give_msg_buf_to(&MSG_POOL, buf);
+}
+
+fn give_msg_buf_to(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > MSG_BUF_MAX {
+        return;
+    }
+    buf.clear();
+    if let Ok(mut pool) = pool.lock()
+        && pool.len() < MSG_POOL_MAX
+    {
+        pool.push(buf);
+    }
+}
+
 /// One TCP session on a carrier.
 pub(crate) struct Flow {
     carrier: Arc<Carrier>,
@@ -464,8 +502,10 @@ impl Carrier {
         match sink {
             Sink::Tcp(sender, closed) => {
                 let data = frame.data.unwrap_or(&[]);
+                let mut buf = take_msg_buf(data.len());
+                buf.extend_from_slice(data);
                 let msg = Msg {
-                    data: data.to_vec(),
+                    data: buf,
                     end: frame.status == mux::Status::End,
                 };
                 // A full channel is the app not draining yet: park the demux, so the carrier's own window carries the back-pressure instead of a dropped reply ending the download.
@@ -736,6 +776,20 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{Sender, channel};
+
+    #[test]
+    fn a_reply_buffer_returns_to_the_pool() {
+        let pool = Mutex::new(Vec::new());
+        let mut buf = take_msg_buf_from(&pool, 64);
+        buf.extend_from_slice(&[7u8; 64]);
+        let base = buf.as_ptr() as usize;
+        let capacity = buf.capacity();
+        give_msg_buf_to(&pool, buf);
+        let got = take_msg_buf_from(&pool, 64);
+        assert_eq!(got.as_ptr() as usize, base);
+        assert_eq!(got.capacity(), capacity);
+        assert_eq!(got.len(), 0);
+    }
 
     fn target() -> mux::Target<'static> {
         mux::Target {

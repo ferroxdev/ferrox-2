@@ -22,9 +22,9 @@ graph TD
         R --> S["parse the metadata in place"]
         S --> T{"status"}
         T -- keep --> U["copy the payload once<br/>into the flow's queue,<br/>parking when it is full"]
-        U --> Q["the flow's writer owns the origin:<br/>16 pending, then the session<br/>parks until it drains"]
+        U --> Q["the flow's lane owns the origin:<br/>16 pending, then the session<br/>parks until it drains"]
         Q --> O(("origin"))
-        T -- new --> V["queue its first data,<br/>dial in the flow's task"]
+        T -- new --> V["queue its first data,<br/>dial in the flow's lane"]
         V --> O
     end
 ```
@@ -46,6 +46,7 @@ graph TD
 | demux-read-room-bytes | 65536 | ferrox-app-muxpool::tests::a_demux_read_asks_for_a_whole_batch_of_frames |
 | codec-copies-per-byte-written | 1 | ferrox-core-mux::tests::a_header_plus_a_patched_length_is_the_whole_frame |
 | mux-frame-allocations | 0 | ferrox-bench-gate-6 |
+| reply-window-allocations | 0 | ferrox-app-muxpool::tests::a_reply_buffer_returns_to_the_pool |
 | client-session-cap | 8 | ferrox-core-mux::tests::the_concurrency_cap_counts_live_sessions_and_not_the_ids_used |
 | xudp-frame-layout-matches-upstream | 1 | ferrox-app-proxy::tests::xudp_frames_match_the_upstream_layout |
 | sessions-per-carrier | 128 | ferrox-app-muxpool::tests::a_pool_runs_a_hundred_and_twenty_eight_flows_on_one_carrier |
@@ -54,6 +55,7 @@ graph TD
 | id-reuses-before-end | 0 | ferrox-app-muxpool::tests::an_id_is_not_reused_before_its_end_is_written |
 | answer-head-reads-before-the-first-frame | 0 | ferrox-app-proxy::tests::vless_mux_opener_does_not_wait_for_the_answer_head |
 | uplink-frames-per-write | 8 | ferrox-app-muxpool::tests::a_bulk_uplink_frames_eight_keeps_in_one_write |
+| server-upload-window-allocations | 0 | ferrox-app-proxy::tests::a_mux_upload_buffer_returns_to_the_pool |
 
 <!-- counts:end -->
 
@@ -76,15 +78,15 @@ The probe is 4096 decodes of one fixed frame with a fold as the witness — no s
 
 The session thread used to write every client `Keep` straight to its origin under that flow's mutex: once an origin stopped reading, its window filled, the write parked with no slack ahead of it, and the session read nothing for any flow until it returned. The session side of issue #389 follows from that one blocking call; its other half is the uplink read that never timed out.
 
-Each TCP flow is now two directions with their own handles. The session never writes to an origin: it hands the payload to the flow's `sync_channel(MUX_PENDING = 16)` and goes back to reading, parking only once that flow's own writer is sixteen frames behind. The writer owns the origin socket, arms `relay_stall` once before its loop, and half-closes after the queue drains, so a client `End` still sends FIN behind every byte that was queued. A full queue is back-pressure, not a fault: the session parks on that flow's `send` until the writer drains, so the tunnel's own window slows the client, and the writer's `relay_stall` ends an origin that never drains — where removing the flow on a full queue ended every duplex download at zero bytes against a slow origin. The origin-bound copy is what buys that, and it is prose rather than a row because a pointer gate witnesses a copy removed, not one paid deliberately.
+Each TCP flow is one lane in a fixed pool. The session never writes to an origin: it hands the payload to the flow's `sync_channel(MUX_PENDING = 16)` and goes back to reading, parking only once that flow's own queue is sixteen frames behind. The lane owns both handles: it drains up to `MUX_UPLOAD_BATCH = 8` queued frames into one `write_all_parts`, arms `relay_stall` once before the write, and half-closes after the queue drains, so a client `End` still sends FIN behind every byte that was queued. A full queue is back-pressure, not a fault: the session parks on that flow's `send` until the lane drains, so the tunnel's own window slows the client, and the lane's `relay_stall` ends an origin that never drains — where removing the flow on a full queue ended every duplex download at zero bytes against a slow origin. A send also flushes the pool's timer-parked lanes, so the frame is drained at once instead of at the next poll: the upload arrives on a channel the origin's descriptor cannot report. The origin-bound copy is what buys that, and it is prose rather than a row because a pointer gate witnesses a copy removed, not one paid deliberately.
 
-The uplink reader polls its origin on `RELAY_POLL` rather than blocking, and a timeout asks the session's table whether it is done; teardown sets that flag, drains the flows, shuts each socket and then joins, so a silent origin costs one poll instead of the whole join budget. The session's client-bound writes carry the same `relay_stall` deadline as a relay leg: a client that stops reading makes its write error and the session unwind, and a flow parked writing to it is woken by the session's own shutdown rather than waiting out the deadline.
+The lane reads its origin only when `idle_pending` says the descriptor has bytes, so a sink that never answers cannot stall the upload behind a read timeout; a batch that leaves more queued goes straight on to the next eight, and a timeout parks the lane until the origin or an upload wakes it. Teardown sets that flag, drains the flows, shuts each socket and then joins, so a silent origin costs one poll instead of the whole join budget. The session's client-bound writes carry the same `relay_stall` deadline as a relay leg: a client that stops reading makes its write error and the session unwind, and a flow parked writing to it is woken by the session's own shutdown rather than waiting out the deadline.
 
 `New` no longer dials on the session thread: the flow is in the table before its dial starts, its first payload is already queued, and a pooled task owns the dial, the writer and the reader. A dial that takes the whole 8 s budget therefore parks only its own flow, and the session keeps decoding and serving the others. `a_slow_mux_dial_does_not_park_the_session` is the gate: one `New` names a port whose injected dial sleeps 1.5 s, a second `New` names the echo port and sends its `Keep`, and the echo must come back within one second. Before this change the session was inside the first dial and the read timed out.
 
 `a_stalled_origin_does_not_park_the_mux_session` is the gate: an origin accepts and never reads, the client floods 32 MiB of `Keep`s past its loopback window, and the test requires the client's writes to keep landing and a second flow's ping to come back. Before this change the client's write times out with the session parked inside the first flow. `an_ended_mux_flow_releases_a_silent_origin` covers the poll: an origin that accepts and says nothing must not hold the session past its join budget once the client is gone.
 
-The cost is one more pooled thread per live TCP flow — a writer beside the reader, bounded by the session's own demand rather than a fixed cap — and one `Vec` per queued frame, at most 128 KiB per flow. Both are the price of the session's read loop never touching an origin socket.
+The thread cost is fixed rather than per flow: `MUX_LANES = 4` workers carry every live TCP flow on the short clock, so the widest standard cell's eight flows add four threads instead of sixteen, and `a_mux_flow_costs_a_shared_lane_not_a_thread` holds the delta at the pool's ceiling. The remaining cost is one `Vec` per queued frame, at most 128 KiB per flow. Both are the price of the session's read loop never touching an origin socket.
 
 The server used to treat the client-side default as its own ceiling and answer a ninth flow with `End`. xray-core's server spawns a handler for every `New` and leaves concurrency to the client, so both the TCP flow table and the XUDP table now serve every stream; only a failed dial or allocation answers `End`. `mux_serve_opens_every_flow_a_session_asks_for` opens 16 flows over one connection and requires every payload to echo, so it fails against the old eight-flow ceiling and passes now.
 
@@ -95,6 +97,10 @@ The server used to treat the client-side default as its own ceiling and answer a
 **Not claimed: the buffer does not reallocate.** `decode` returns `Short` with a partial frame still buffered, and the largest mux frame is `2 + META_MAX + 2 + 8192`, so a read can leave the buffer holding a near-maximal partial frame before `READ_SLICE` is appended. `with_capacity(READ_SLICE)` plus `reserve` reaches that on the second growth and stays there, so the new code reallocates at most twice per connection where the old `Vec::new()` grew geometrically — better, but not zero, and no row claims otherwise. Sizing the buffer to `2 + META_MAX + 2 + 8192 + READ_SLICE` up front would make it zero, and is not worth an over-sized first allocation on the evidence available.
 - **The uplink's one payload copy per byte.** A mux payload is *framed*, not sealed: it goes on the wire behind a two-byte length with nothing else done to it. So the payload does not have to be moved into the frame buffer at all. The uplink used to read into a stack buffer and then `encode_into` the whole frame — a full `memcpy` of every relayed byte. It now encodes the header into the carrier's reusable staging buffer, patches its two-byte payload length, and hands the kernel the header and the read buffer as two `writev` parts, so the payload reaches the socket from where it was read. One syscall, unchanged; one `memcpy` of every relayed byte, gone.
 - **The server's per-read header rebuild.** `MuxTcpFlow` sent every client-bound `Keep` through `write_mux_keep`, which built the same `Outgoing`, called `encode_header_into`, patched the length and wrote the pair — the metadata was re-encoded on every read even though only the length moves. The flow now builds its Keep header once into the scratch its `End` later reuses, patches the two length bytes per read, and hands the pair to `MuxWire::write_parts`, which is the same two-part writer the per-frame path uses. The bytes are unchanged (`the_mux_uplink_frames_every_relay_read_the_same_way` still decodes every frame off the pair), and the encode probes above price the header writer the loop calls.
+
+- **The server's per-frame upload write and allocation.** A session's Keep did `data.to_vec()` into a fresh window, and the flow's writer handed each window to the origin with its own `write_all`, so eight queued frames cost eight allocations and eight calls. The session now takes a pooled window, and the lane drains up to eight queued frames into one `write_all_parts`, returning each window after the call; `a_mux_upload_buffer_returns_to_the_pool` pins the window by base and capacity. The `vless-raw-mux-up-1--srv-ferrox` cell is the throughput check; the frames-per-write number is left in prose because the origin socket, not this code, decides how a vectored call splits.
+
+- **The per-reply window allocation.** Every demuxed frame did `data.to_vec()` into a fresh `Vec` for the downlink, so a reply cost one allocator call before it cost one write. The demux now takes a window from a 64-entry pool and refills it, and the downlink returns it after the batched write; `a_reply_buffer_returns_to_the_pool` pins the base and capacity across the give/take pair. The payload is still copied once out of the borrowed frame — only the allocation is removed, and `reply-window-allocations` is that claim.
 
 Three things had to hold, and each has its own gate rather than one test:
 

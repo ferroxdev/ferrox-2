@@ -2223,7 +2223,7 @@ mod tests {
     fn a_cache_target_that_is_a_directory_is_refused() {
         let dir = asset_dir();
         let target = dir.join("cache");
-        std::fs::create_dir(&target).expect("directory");
+        std::fs::create_dir_all(&target).expect("directory");
         let error = write_atomic(&target, b"rules").expect_err("refused");
         assert!(error.contains("directory"), "{error}");
         assert!(target.is_dir());
