@@ -7679,6 +7679,11 @@ fn is_singmux_request(cmd: u8, kind: TargetKind) -> bool {
     cmd == 1 && kind == TargetKind::Rendezvous
 }
 
+/// A mux session: the command carries no destination, or a TCP command names the marker instead of one.
+fn is_mux_request(cmd: u8, kind: TargetKind) -> bool {
+    cmd == 3 || (cmd == 1 && kind == TargetKind::Mux)
+}
+
 /// The dial target a decoded header names: a hostname was resolved through the redirect already.
 fn decoded_dial_target(kind: TargetKind, target: SocketAddr) -> Option<SocketAddr> {
     if kind == TargetKind::Name {
@@ -8183,13 +8188,13 @@ fn serve_vless_ws(
     if !vless_user_allows(users, &got, flow, cmd, freedom, false) {
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let closer = writer.clone();
         if !writer.send(&[0, 0]) {
             return;
         }
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_vless_mux(reader, writer, close);
         } else {
             spawn_direct_singmux_halves(reader, writer, close, Vec::new());
@@ -8257,12 +8262,12 @@ fn serve_vless_httpupgrade(
     if !vless_user_allows(users, &got, flow, cmd, freedom, false) {
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let close = connection_closer(&write);
         if write.write_all(&[0, 0]).is_err() {
             return;
         }
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_vless_mux(reader, write, close);
         } else {
             spawn_direct_singmux_halves(reader, write, close, Vec::new());
@@ -8369,14 +8374,14 @@ pub(crate) fn serve_grpc_muxed(
         reader.abort();
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let closer = writer.clone();
         if !writer.send(&[0, 0]) {
             reader.abort();
             return;
         }
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_carried(move || {
                 serve_direct_mux_tunnel(Box::new(reader), Box::new(writer), close, &[]);
             });
@@ -8460,12 +8465,12 @@ fn serve_vless_httpheader(
     if !vless_user_allows(users, &got, flow, cmd, freedom, false) {
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let close = connection_closer(&write);
         if write.write_all(&[0, 0]).is_err() {
             return;
         }
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_vless_mux(reader, write, close);
         } else {
             spawn_direct_singmux_halves(reader, write, close, Vec::new());
@@ -9005,11 +9010,11 @@ fn vless_raw_reply<D, R>(
     if !freedom || !vless_flow_ok(user, flow, cmd, false) {
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         if stream.write_all(&[0, 0]).is_err() {
             return;
         }
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             let io = io.clone();
             spawn_carried(move || serve_vless_mux_with(stream, &io, &carried));
         } else {
@@ -9274,7 +9279,7 @@ fn serve_sealed_raw<
         });
         return;
     }
-    if cmd == 3 {
+    if is_mux_request(cmd, kind) {
         if sealed.write_all(&[0, 0]).is_err() {
             return;
         }
@@ -9479,7 +9484,7 @@ fn serve_sealed_split_with<R, W, C>(
         spawn_carried(move || serve_direct_singmux_tunnel(reader, writer, closer, &[]));
         return;
     }
-    let target = if cmd == 3 {
+    let target = if is_mux_request(cmd, kind) {
         target
     } else {
         let Some(target) = decoded_dial_target(kind, target) else {
@@ -9493,7 +9498,7 @@ fn serve_sealed_split_with<R, W, C>(
     } else {
         crate::router::Network::Tcp
     };
-    if cmd != 3 && direct_blocked(network, target) {
+    if !is_mux_request(cmd, kind) && direct_blocked(network, target) {
         closer();
         return;
     }
@@ -9517,7 +9522,7 @@ fn serve_sealed_split_with<R, W, C>(
                 serve_udp_stream(reader, writer, &target, Vec::new(), &close);
             });
         }
-        3 => {
+        _ if is_mux_request(cmd, kind) => {
             if writer.write_all(&[0, 0]).is_err() {
                 closer();
                 return;
@@ -10894,6 +10899,13 @@ fn resolve_on<F>(
 where
     F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
     let (sender, receiver) = sync_channel(1);
     let job = ResolveJob {
         host: host.to_owned(),
@@ -13153,7 +13165,7 @@ fn serve_vless_quic(
         }
         return serve_direct_singmux_tunnel(stream.clone(), stream, close, &[]);
     }
-    let target = if cmd == 3 {
+    let target = if is_mux_request(cmd, kind) {
         target
     } else {
         let Some(target) = decoded_dial_target(kind, target) else {
@@ -13167,12 +13179,12 @@ fn serve_vless_quic(
     } else {
         crate::router::Network::Tcp
     };
-    if cmd != 3 && direct_blocked(network, target) {
+    if !is_mux_request(cmd, kind) && direct_blocked(network, target) {
         stream.close();
         return;
     }
     match cmd {
-        1 => serve_vless_quic_tcp(stream, &target),
+        1 if !is_mux_request(cmd, kind) => serve_vless_quic_tcp(stream, &target),
         2 => {
             if stream.write_all(&[0, 0]).is_err() {
                 stream.close();
@@ -13180,7 +13192,7 @@ fn serve_vless_quic(
             }
             serve_udp_stream(stream.clone(), stream, &target, Vec::new(), &close);
         }
-        3 => {
+        _ if is_mux_request(cmd, kind) => {
             if stream.write_all(&[0, 0]).is_err() {
                 stream.close();
                 return;
@@ -13252,7 +13264,7 @@ fn serve_vless_quic_sealed(
         };
         return serve_direct_singmux_tunnel(reader, writer, close, &[]);
     }
-    let target = if cmd == 3 {
+    let target = if is_mux_request(cmd, kind) {
         target
     } else {
         let Some(target) = decoded_dial_target(kind, target) else {
@@ -13266,12 +13278,12 @@ fn serve_vless_quic_sealed(
     } else {
         crate::router::Network::Tcp
     };
-    if cmd != 3 && direct_blocked(network, target) {
+    if !is_mux_request(cmd, kind) && direct_blocked(network, target) {
         close();
         return;
     }
     match cmd {
-        1 => {
+        1 if !is_mux_request(cmd, kind) => {
             let Some(uplink) = dial_or_report(&target) else {
                 close();
                 return;
@@ -13313,7 +13325,7 @@ fn serve_vless_quic_sealed(
             };
             serve_udp_stream(reader, writer, &target, Vec::new(), &close);
         }
-        3 => {
+        _ if is_mux_request(cmd, kind) => {
             if sealed.write_all(&[0, 0]).is_err() {
                 close();
                 return;
@@ -13557,14 +13569,14 @@ fn serve_session_ws<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'stati
         echo_trace("session ws vless id or cmd refused");
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let closer = cwriter.clone();
         if !cwriter.send(&[0, 0]) {
             echo_trace("session ws vless response refused");
             return;
         }
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_vless_mux(creader, cwriter, close);
         } else {
             spawn_direct_singmux_halves(creader, cwriter, close, Vec::new());
@@ -13788,7 +13800,7 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
         cwriter.finish();
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let closer = cwriter.clone();
         let writer = cwriter.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.finish());
@@ -13797,7 +13809,7 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
             cwriter.finish();
             return;
         }
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_carried(move || {
                 serve_direct_mux_tunnel(Box::new(creader), Box::new(writer), close, &[]);
             });
@@ -13899,14 +13911,14 @@ fn serve_session_httpupgrade<
         crate::httpupgrade::quiet(&raw);
         return;
     }
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let mut cwriter = cwriter;
         if cwriter.write_all(&[0, 0]).is_err() {
             echo_trace("session httpupgrade vless response refused");
             crate::httpupgrade::quiet(&raw);
             return;
         }
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_vless_mux(creader, cwriter, close);
         } else {
             spawn_direct_singmux_halves(creader, cwriter, close, Vec::new());
@@ -13995,12 +14007,12 @@ fn serve_session_httpheader<
         half: cwriter,
         raw: Arc::new(raw),
     };
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         if sink.write_all(&[0, 0]).is_err() {
             echo_trace("session httpheader vless response refused");
             return;
         }
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             spawn_vless_mux(creader, sink, close);
         } else {
             spawn_direct_singmux_halves(creader, sink, close, Vec::new());
@@ -17436,13 +17448,13 @@ fn serve_vless_kcp(
         return;
     };
     let meter = meter.merged(crate::stats::user(&user.email, user.level));
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         let mut ack = KcpIo::with_meter(Arc::clone(conn), meter.clone());
         if ack.write_all(&[0, 0]).is_err() {
             return;
         }
         let (reader, writer, close) = kcp_parts_metered(conn, meter);
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             return spawn_vless_mux(reader, writer, close);
         }
         return spawn_direct_singmux_halves(reader, writer, close, Vec::new());
@@ -17715,14 +17727,14 @@ fn serve_vless_hysteria(mut io: crate::hysteria::Flow, users: &[VlessUser], free
         return;
     }
     io = io.with_meter(crate::stats::user(&user.email, user.level));
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         if io.write_all(&[0, 0]).is_err() {
             return;
         }
         let read = io.clone();
         let closer = io.clone();
         let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || closer.close());
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             return serve_direct_mux_tunnel(Box::new(read), Box::new(io), close, &[]);
         }
         return serve_direct_singmux_tunnel(read, io, close, &[]);
@@ -18763,13 +18775,13 @@ fn serve_vless_xdrive(mut session: crate::xdrive::Conn, users: &[VlessUser], fre
         return;
     };
     session = session.with_meter(crate::stats::user(&user.email, user.level));
-    if cmd == 3 || is_singmux_request(cmd, kind) {
+    if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
         if session.write_all(&[0, 0]).is_err() {
             return;
         }
         let read = session.clone();
         let close = xdrive_close(&session);
-        if cmd == 3 {
+        if is_mux_request(cmd, kind) {
             return serve_direct_mux_tunnel(Box::new(read), Box::new(session), close, &[]);
         }
         return serve_direct_singmux_tunnel(read, session, close, &[]);
@@ -31637,6 +31649,8 @@ fn direct_mux_address<R: Fn(&str, u16) -> Option<SocketAddr>>(
     let redirect = applied_redirect();
     match target {
         MuxTarget::Address(address) => redirect_dial_target(redirect, *address, resolve),
+        // A nested marker names no origin: only the session a top-level marker opens is served.
+        MuxTarget::Name(host, _) if host == MUX_MARKER => None,
         MuxTarget::Name(host, port) => direct_resolve(redirect, host, *port, resolve),
     }
 }
@@ -44001,6 +44015,9 @@ fn read_vless_response_deferred(stream: &mut dyn Read, progress: &AtomicU64) -> 
 const MUX_TARGET: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 666);
 
+/// The marker a mux carrier names instead of a destination: the reference's mux server serves a session at this host, never dials it.
+const MUX_MARKER: &str = "v1.mux.cool";
+
 /// What a decoded header named, so a resolved address is never mistaken for the kind of request that produced it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetKind {
@@ -44054,6 +44071,8 @@ where
                 Target::Name(host) => {
                     if crate::singmux::is_rendezvous(host, request.port) {
                         (singmux_sentinel(), TargetKind::Rendezvous)
+                    } else if host == MUX_MARKER {
+                        (MUX_TARGET, TargetKind::Mux)
                     } else {
                         (resolve(host, request.port)?, TargetKind::Name)
                     }
@@ -73035,6 +73054,114 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_named_request_is_served_as_a_mux_session_without_a_lookup() {
+        let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
+        let echo_port = mux_test_echo();
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&lookups);
+        let dial = |target: &SocketAddr| Connection::connect(("127.0.0.1", target.port())).ok();
+        let resolve = move |_host: &str, _port: u16| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        };
+        let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let tunnel_port = tunnel.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (stream, _) = tunnel.accept().expect("accepts");
+            serve_vless_raw_with(
+                stream,
+                &one_vless_user(&id),
+                true,
+                None,
+                &MuxIo { dial, resolve },
+            );
+        });
+        // The carrier names the marker on a command that carries an address, so the host alone must decide the session.
+        let mut stream = Connection::connect(("127.0.0.1", tunnel_port)).expect("connects");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        stream
+            .write_all(&vless_header(
+                &id,
+                1,
+                &Destination::Name(MUX_MARKER.to_owned(), 9527),
+            ))
+            .expect("requests");
+        let mut response = [0u8; 2];
+        stream.read_exact(&mut response).expect("replies");
+        assert_eq!(response, [0, 0]);
+        mux_test_send(
+            &mut stream,
+            ferrox_core::mux::Outgoing {
+                id: 1,
+                status: ferrox_core::mux::Status::New,
+                options: 0,
+                target: Some(mux_test_target(echo_port)),
+                global_id: None,
+            },
+            None,
+        );
+        mux_test_send(
+            &mut stream,
+            ferrox_core::mux::Outgoing::bare(
+                1,
+                ferrox_core::mux::Status::Keep,
+                ferrox_core::mux::DATA,
+            ),
+            Some(b"marker"),
+        );
+        let (got, status, data) = mux_test_recv(&mut stream);
+        assert_eq!(got, 1);
+        assert_eq!(status, ferrox_core::mux::Status::Keep);
+        assert_eq!(
+            data, b"marker",
+            "the marker named a session, and its flow echoed"
+        );
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the marker is a session, not a name to look up"
+        );
+    }
+
+    /// A TCP command that names the marker instead of a destination opens a mux session on the KCP
+    /// carrier too, rather than dialling the placeholder address the decoder hands the carriers.
+    #[test]
+    fn a_marker_named_kcp_request_serves_a_mux_session() {
+        let id = [7u8; 16];
+        let users = one_vless_user(&id);
+        let listener = ferrox_core::kcp::Listener::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            ferrox_core::kcp::Config::default(),
+        )
+        .expect("binds");
+        let kcp_port = listener.local_addr().port();
+        let serving = thread::spawn(move || {
+            let conn = listener.accept().expect("accepts");
+            serve_vless_kcp(&conn, &users, true, crate::stats::Meter::default());
+        });
+        let peer = ferrox_core::kcp::dial(
+            format!("127.0.0.1:{kcp_port}").parse().expect("addr"),
+            ferrox_core::kcp::Config::default(),
+            ferrox_core::kcp::fresh_conversation(),
+        )
+        .expect("dials");
+        peer.write(&vless_header(
+            &id,
+            1,
+            &Destination::Name(MUX_MARKER.to_owned(), 9527),
+        ))
+        .expect("requests");
+        peer.set_read_deadline(Instant::now() + Duration::from_secs(5));
+        let mut ack = [0u8; 2];
+        assert_eq!(peer.read(&mut ack).expect("mux answers"), 2);
+        assert_eq!(ack, [0, 0], "the marker opened a mux session on kcp");
+        drop(peer);
+        serving.join().expect("joins");
+    }
+
+    #[test]
     fn mux_serve_refuses_unknown_and_malformed() {
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let echo_port = mux_test_echo();
@@ -93321,6 +93448,41 @@ mod foxy_split_tests {
 mod resolve_tests {
     use super::{resolve_bounded, resolve_probe};
     use std::time::{Duration, Instant};
+
+    /// A literal address needs no lookup, so it must not start the eight long-lived resolver
+    /// workers: a numeric target would pay a thread pool for a parse.
+    #[test]
+    fn a_literal_address_starts_no_resolver_workers() {
+        let pool = std::sync::Mutex::new(None);
+        let addrs = super::resolve_on(
+            &pool,
+            "127.0.0.1",
+            443,
+            Duration::from_secs(1),
+            None,
+            |_, _| panic!("a literal address must not be looked up"),
+        )
+        .expect("the literal address resolves without a lookup");
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+        );
+        let v6 = super::resolve_on(&pool, "[::1]", 443, Duration::from_secs(1), None, |_, _| {
+            panic!("a bracketed literal address must not be looked up")
+        })
+        .expect("the bracketed literal address resolves without a lookup");
+        assert_eq!(
+            v6,
+            vec![std::net::SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                443
+            ))]
+        );
+        assert!(
+            pool.lock().expect("pool").is_none(),
+            "a literal address started the resolver workers"
+        );
+    }
 
     /// `getaddrinfo` has no deadline of its own: a resolver that never answers must not park the
     /// flow thread that asked, so the lookup is bounded by the dial budget and times out empty.
