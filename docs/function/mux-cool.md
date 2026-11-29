@@ -11,14 +11,14 @@ Every write that hands a payload to a socket from where it was read is **zero** 
 ```mermaid
 graph TD
     subgraph downlink["origin -> client"]
-        A["payload from the origin's read buffer"] --> B["encode the Keep header once<br/>per flow: id, status, option, length"]
-        B --> C["patch the 2-byte data length<br/>for this read"]
-        C --> D["the header and their payload<br/>are two parts, payload not copied"]
-        D --> E["writev, 1 syscall"]
+        A["up to 64 KiB from the origin's read buffer"] --> B["split into <=8 frames;<br/>encode each Keep header once<br/>per flow: id, status, option, length"]
+        B --> C["patch each 2-byte data length"]
+        C --> D["heads and payloads are 2N parts,<br/>payloads not copied"]
+        D --> E["writev, 1 syscall per batch"]
         E --> W(("wire"))
     end
     subgraph uplink["client -> origin"]
-        W --> R["read into the session's buffer"]
+        W --> R["read up to 64 KiB into the session's buffer"]
         R --> S["parse the metadata in place"]
         S --> T{"status"}
         T -- keep --> U["copy the payload once<br/>into the flow's queue,<br/>parking when it is full"]
@@ -43,6 +43,7 @@ graph TD
 | xudp-uplink-copies-per-byte-written | 0 | ferrox-app-proxy::tests::xudp_uplink_hands_the_payload_over_by_pointer |
 | xudp-reply-copies-per-byte-written | 0 | ferrox-app-proxy::tests::a_udp_reply_hands_the_payload_over_by_pointer |
 | downlink-writes-per-read-batch | 1 | ferrox-app-proxy::tests::a_mux_downlink_hands_a_batch_of_frames_over_in_one_call |
+| server-downlink-frames-per-write | 8 | ferrox-app-proxy::tests::a_mux_write_batch_hands_every_frame_over_in_one_call |
 | demux-read-room-bytes | 65536 | ferrox-app-muxpool::tests::a_demux_read_asks_for_a_whole_batch_of_frames |
 | codec-copies-per-byte-written | 1 | ferrox-core-mux::tests::a_header_plus_a_patched_length_is_the_whole_frame |
 | mux-frame-allocations | 0 | ferrox-bench-gate-6 |
@@ -151,6 +152,7 @@ Four things the earlier shape paid for and no longer does. Each one is a copy, a
 - **The XUDP reply gathered the datagram before sending it.** The reader built `[0,0,0] | socks address | payload` in a `UDP_BUF` buffer and called `send_to`, so every reply carried one copy of its payload and one more 64 KiB buffer per association. The head is now 22 bytes at most and `sendmsg` takes it and the payload as two segments: one call, unchanged, and no payload byte enters user space a second time. `a_udp_reply_hands_the_payload_over_by_pointer` asserts the second segment's base is the payload's and that the two parts parse back as the same SOCKS5 datagram; `socks_associate_reaches_two_udp_targets_over_one_mux_connection` still pins the bytes on a real socket. Where the platform has no `sendmsg` — std has no vectored UDP send — the two parts are gathered into one buffer per datagram, so the fallback keeps the copy it cost before and one allocation it did not; that is the trade, and the pointer gate is what separates the forms.
 - **The client's mux downlink wrote once per frame.** A read that held eight frames cost eight `write` calls to the app's socket. `mux_pool_downlink` now gathers up to `MUX_DOWN_BATCH` replies and hands their own buffers to one `write_all_parts`, so 64 KiB is one call where a frame at a time was eight. What it removes is calls, not copies: `dispatch` still copies each payload out of the demux's framing buffer, because the reply crosses to the flow's writer thread. `a_mux_downlink_hands_a_batch_of_frames_over_in_one_call` drives eight replies through a sink that records its call shape: one call, eight segments, and each segment's base **is** the reply's own buffer.
 - **The client's uplink wrote once per 8 KiB read.** `relay_pool_flow` read an 8 KiB slice and handed the carrier its own two-part write, so a bulk upload paid one read and one `writev` per 8 KiB. It reads `MUX_UPLOAD_SLICE`, eight frame-sized chunks, and the carrier encodes the eight heads ahead of the write and hands the kernel sixteen parts — head, payload, head, payload — as one `writev`: 64 KiB now costs one read and one call where it cost eight of each, and the buffer that read fills is the only per-flow allocation it adds: 64 KiB of zeroed memory per live flow, 8 MiB on a full 128-session carrier, doubled from the 32 KiB slice it replaces — the price of one call per MSS. No payload byte is copied: every part is a slice of the read buffer, so the uplink copy `## What we removed` took out stays gone. The wire is the same eight 8 KiB keeps in the same order, which `a_bulk_uplink_frames_eight_keeps_in_one_write` proves by decoding the recorded call and requiring every payload byte, and `uplink-frames-per-write 8` is the count that test reads.
+- **The server's downlink wrote once per origin read.** The flow read 8 KiB and wrote one `Keep`, so a 64 KiB echo cost eight reads and eight `writev`s. It now reads `MUX_DOWN_SLICE` (64 KiB), splits the read into at most eight `Keep`s, encodes their heads ahead of the payloads and hands the kernel up to sixteen parts as one `writev`; the session's framing buffer reads the same 64 KiB, so the client-to-origin side pays one read per batch too. `server-downlink-frames-per-write 8` is the count, and `a_mux_write_batch_hands_every_frame_over_in_one_call` drives eight frames through a sink that records one call and each payload's own base; the loopback carriers pin the bytes. The payload stays where the read put it, so the zero-copy claim is unchanged.
 - **`mux::decode` read the fixed head four times.** `meta[0]`, `meta[1]`, `meta[2]` and `meta[3]` were four indexed reads, each with its own length check and panic path, even though `meta_len >= FIXED` had already proved the bytes were in the slice. One `split_first_chunk::<FIXED>` replaces them: one length compare instead of four. The bytes are identical by construction and `every_domain_length_survives_a_round_trip` plus the frame vectors still walk every status, option and length.
 - **`mux::decode` asked whether a `Keep` carried a destination on every frame, whatever its status.** A `let udp = meta.get(at) == Some(&Network::Udp.byte())` ran before the status branch, so `New` computed it and short-circuited past it, `End` and `KeepAlive` computed it and never read it, and the bulk TCP `Keep` — the frame a settled session is almost entirely made of — built an `Option` and compared two `Some`s just to answer "is there a byte here, and is it UDP." The head split already cut the metadata at `FIXED`, so `meta_rest` is that byte-or-nothing; a `match` on the status the frame already carries asks `meta_rest` only for a `Keep`, and the empty `meta_rest` of a plain `Keep` short-circuits on one length test with no option and no compare. The target/no-target decision and the consumed length are unchanged for every status against a bare head, a head naming UDP, and a head forging the TCP destination the encoder itself refuses — `every_status_decides_its_target_from_the_bytes_a_head_split_reveals` walks all of them.
 

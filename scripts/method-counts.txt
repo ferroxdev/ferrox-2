@@ -199,6 +199,7 @@ mux-cool downlink-copies-per-byte-written 0 ferrox-app-proxy::tests::a_two_part_
 mux-cool xudp-uplink-copies-per-byte-written 0 ferrox-app-proxy::tests::xudp_uplink_hands_the_payload_over_by_pointer
 mux-cool xudp-reply-copies-per-byte-written 0 ferrox-app-proxy::tests::a_udp_reply_hands_the_payload_over_by_pointer
 mux-cool downlink-writes-per-read-batch 1 ferrox-app-proxy::tests::a_mux_downlink_hands_a_batch_of_frames_over_in_one_call
+mux-cool server-downlink-frames-per-write 8 ferrox-app-proxy::tests::a_mux_write_batch_hands_every_frame_over_in_one_call
 mux-cool demux-read-room-bytes 65536 ferrox-app-muxpool::tests::a_demux_read_asks_for_a_whole_batch_of_frames
 mux-cool codec-copies-per-byte-written 1 ferrox-core-mux::tests::a_header_plus_a_patched_length_is_the_whole_frame
 mux-cool mux-frame-allocations 0 ferrox-bench-gate-6
