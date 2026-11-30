@@ -91010,9 +91010,10 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// One splice per wake, so a full-duplex flow's sibling direction and a worker's other flows run
-    /// between turns; a burst here starves them for its whole length.
-    const MAX_SPLICE_ROUNDS: usize = 1;
+    /// A contending direction yields after one splice, so a full-duplex flow's sibling direction and a worker's other flows run between turns.
+    const FAIR_SPLICE_ROUNDS: usize = 1;
+    /// A lone direction has no sibling to starve, so it bursts until the pipe or the peer stalls.
+    const BURST_SPLICE_ROUNDS: usize = 16;
 
     fn retryable() -> bool {
         matches!(
@@ -91260,7 +91261,7 @@ mod poll_relay {
             false
         }
 
-        fn advance(&mut self) {
+        fn advance(&mut self, rounds: usize) {
             if self.ended {
                 return;
             }
@@ -91272,7 +91273,7 @@ mod poll_relay {
             let capacity = pipe.capacity;
             let pipe_read = pipe.fds[0];
             let pipe_write = pipe.fds[1];
-            for _ in 0..MAX_SPLICE_ROUNDS {
+            for _ in 0..rounds {
                 let mut progressed = false;
                 if self.can_ingest() {
                     let moved = unsafe {
@@ -91612,6 +91613,22 @@ mod poll_relay {
                     flow.give_up();
                 }
             }
+            let mut ready = 0usize;
+            let mut last: Option<(usize, usize)> = None;
+            for (index, entry) in pfds.iter().enumerate() {
+                if entry.revents == 0 || owners[index].0 == usize::MAX {
+                    continue;
+                }
+                if last != Some(owners[index]) {
+                    ready += 1;
+                    last = Some(owners[index]);
+                }
+            }
+            let rounds = if ready <= 1 {
+                BURST_SPLICE_ROUNDS
+            } else {
+                FAIR_SPLICE_ROUNDS
+            };
             for (index, entry) in pfds.iter().enumerate() {
                 if entry.revents == 0 {
                     continue;
@@ -91625,7 +91642,7 @@ mod poll_relay {
                     .get_mut(flow_index)
                     .and_then(|flow| flow.directions.get_mut(direction_index))
                 {
-                    direction.advance();
+                    direction.advance(rounds);
                 }
             }
         }
