@@ -38532,6 +38532,7 @@ impl<R: Read> UdpFrames<R> {
         Ok(len)
     }
 
+    #[cfg(target_os = "linux")]
     fn payload(&self, len: usize) -> &[u8] {
         &self.payload[..len]
     }
