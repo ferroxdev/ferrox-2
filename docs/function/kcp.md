@@ -26,6 +26,8 @@ graph TD
 
 One datagram may carry several segments, and the walk over it stops only at a short one, so every parser has to hand back the bytes after its own frame. The command-only segment returned the tail of the twelve bytes it had just read (`&body[12..]`), which is always empty: a command followed by a data segment in the same datagram lost the data and made the peer retransmit it. `CmdOnlySegment::parse` now returns `&buf[12..]`, and `a_command_only_segment_leaves_the_segment_after_it` walks both segments out of one datagram.
 
+An inbound ack wakes the flush at once, as the reference's `dataUpdater.WakeUp()` does on every ack, so a window an ack slides refills without waiting out the tick for the pump's write; `an_ack_wakes_the_flush_before_the_tick` is that gate. A data segment still batches its ack every sixteen (`ack-wake-threshold-segments`), so the ack datagrams stay down.
+
 ## Masks
 
 The stack this replaces is `upstream/xray-core/transport/internet/finalmask/mkcp/`: three families and a manager that chains them, plus the `salamander` wrapper the same `udpmaskLoader` accepts. `original` is the legacy mKCP header — an FNV-1a hash of the payload, its length, and a lag-4 XOR cascade over the whole frame. `header` fakes one of six packet shapes: `dns`, `dtls`, `srtp`, `utp`, `wechat`, `wireguard`. `aes128gcm` keys itself with SHA-256 of the password truncated to sixteen bytes and frames `nonce ‖ ciphertext ‖ tag`. The `salamander` wrapper is Hysteria v2's: `salt(8 random bytes) ‖ payload ^ BLAKE2b-256(password ‖ salt)`, a fresh salt per datagram, the same construction `hysteria.rs` already carries. The spelling is the reference's:
