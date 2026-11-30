@@ -313,6 +313,10 @@ pub(crate) fn outbound(bytes: &[u8]) -> Result<Json, String> {
             ("protocol", Json::Str("http".to_owned())),
             ("settings", http_outbound_settings(value)?),
         ],
+        "xray.proxy.dns.Config" => vec![
+            ("protocol", Json::Str("dns".to_owned())),
+            ("settings", dns_outbound_settings(value)?),
+        ],
         "xray.proxy.blackhole.Config" => {
             let settings = blackhole_settings(value)?;
             let mut pairs = vec![("protocol", Json::Str("blackhole".to_owned()))];
@@ -5172,6 +5176,121 @@ fn http_outbound_settings(bytes: &[u8]) -> Result<Json, String> {
     Ok(client_servers(address, port, credential, headers))
 }
 
+/// The DNS outbound's config in the settings this tree reads: the rewrite endpoint's
+/// three fields and the ordered rules, with a rule's packed or per-field qType list
+/// spelled the way the dialect's port selector reads it.
+fn dns_outbound_settings(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.dns.Config");
+    let mut user_level = 0;
+    let mut rules = Vec::new();
+    let mut rewrite = None;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => {
+                user_level = u32_value(reader.varint()?, "xray.proxy.dns.Config: user level")?;
+            }
+            (2, 2) => rules.push(dns_outbound_rule(reader.bytes()?)?),
+            (3, 2) => rewrite = Some(dns_rewrite_server(reader.bytes()?)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if user_level != 0 {
+        pairs.push(("userLevel", Json::Num(f64::from(user_level))));
+    }
+    if let Some(rewrite) = rewrite {
+        pairs.extend(rewrite);
+    }
+    if !rules.is_empty() {
+        pairs.push(("rules", Json::Arr(rules)));
+    }
+    Ok(object(pairs))
+}
+
+/// `xray.common.net.Endpoint` as the rewrite fields the DNS loader overlays.
+fn dns_rewrite_server(bytes: &[u8]) -> Result<Vec<(&'static str, Json)>, String> {
+    let mut reader = Reader::new(bytes, "xray.common.net.Endpoint");
+    let mut network = 0;
+    let mut address = None;
+    let mut port = 0;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => network = reader.varint()?,
+            (2, 2) => address = Some(ip_or_domain(reader.bytes()?)?),
+            (3, 0) => port = reader.varint()?,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if network != 0 {
+        pairs.push((
+            "rewriteNetwork",
+            Json::Str(network_name(network)?.to_owned()),
+        ));
+    }
+    if let Some(address) = address {
+        pairs.push(("rewriteAddress", Json::Str(address)));
+    }
+    let port = port as u16;
+    if port != 0 {
+        pairs.push(("rewritePort", Json::Num(f64::from(port))));
+    }
+    Ok(pairs)
+}
+
+/// One `xray.proxy.dns.DNSRuleConfig` as the rule object the dialect reads.
+fn dns_outbound_rule(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.dns.DNSRuleConfig");
+    let mut action = "direct";
+    let mut qtypes = Vec::new();
+    let mut domains = Vec::new();
+    let mut rcode = 0;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => action = dns_rule_action(reader.varint()?)?,
+            (2, 0) => qtypes.push(reader.varint()? as u16),
+            (2, 2) => {
+                let mut packed =
+                    Reader::new(reader.bytes()?, "xray.proxy.dns.DNSRuleConfig.q_type");
+                while packed.more() {
+                    qtypes.push(packed.varint()? as u16);
+                }
+            }
+            (3, 2) => domains.push(Json::Str(domain_rule(reader.bytes()?)?)),
+            (4, 0) => rcode = reader.varint()? as u16,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = vec![("action", Json::Str(action.to_owned()))];
+    if !qtypes.is_empty() {
+        let list = qtypes
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        pairs.push(("qType", Json::Str(list)));
+    }
+    if !domains.is_empty() {
+        pairs.push(("domain", Json::Arr(domains)));
+    }
+    if rcode != 0 {
+        pairs.push(("rCode", Json::Num(f64::from(rcode))));
+    }
+    Ok(object(pairs))
+}
+
+fn dns_rule_action(value: u64) -> Result<&'static str, String> {
+    match value {
+        0 => Ok("direct"),
+        1 => Ok("drop"),
+        2 => Ok("return"),
+        3 => Ok("hijack"),
+        other => Err(format!(
+            "xray.proxy.dns.DNSRuleConfig: action {other} is not carried"
+        )),
+    }
+}
+
 /// One client endpoint as the JSON `servers` entry the tree's hops read.
 fn client_servers(
     address: String,
@@ -6282,6 +6401,75 @@ mod tests {
         assert_eq!(expected.len(), 2);
         assert_eq!(expected[0].as_str(), Some("198.51.100.0/24"));
         assert_eq!(expected[1].as_str(), Some("*"));
+    }
+
+    fn dns_outbound_wire(settings: &[u8]) -> Vec<u8> {
+        message(&[bytes_field(3, &typed("xray.proxy.dns.Config", settings))])
+    }
+
+    #[test]
+    fn the_dns_outbound_decodes_to_the_settings_this_tree_builds() {
+        let mut qtypes = varint(1);
+        qtypes.extend(varint(28));
+        let rule = message(&[
+            varint_field(1, 2),
+            bytes_field(2, &qtypes),
+            bytes_field(3, &domain_rule(3, b"example.com")),
+            varint_field(4, 5),
+        ]);
+        let rewrite = endpoint(&bytes_field(1, &[192, 0, 2, 53]), 5353, 2);
+        let settings = message(&[
+            varint_field(1, 7),
+            bytes_field(2, &rule),
+            bytes_field(3, &rewrite),
+        ]);
+        let json = outbound(&dns_outbound_wire(&settings)).expect("the DNS outbound decodes");
+        assert_eq!(json.get("protocol").and_then(Json::as_str), Some("dns"));
+        let settings = json.get("settings").expect("settings");
+        assert_eq!(settings.get("userLevel").and_then(Json::as_u32), Some(7));
+        assert_eq!(
+            settings.get("rewriteNetwork").and_then(Json::as_str),
+            Some("tcp")
+        );
+        assert_eq!(
+            settings.get("rewriteAddress").and_then(Json::as_str),
+            Some("192.0.2.53")
+        );
+        assert_eq!(
+            settings.get("rewritePort").and_then(Json::as_port),
+            Some(5353)
+        );
+        let rule = &settings.get("rules").and_then(Json::as_arr).expect("rules")[0];
+        assert_eq!(rule.get("action").and_then(Json::as_str), Some("return"));
+        assert_eq!(rule.get("qType").and_then(Json::as_str), Some("1,28"));
+        assert_eq!(
+            rule.get("domain").and_then(Json::as_arr).expect("domain")[0].as_str(),
+            Some("full:example.com")
+        );
+        assert_eq!(rule.get("rCode").and_then(Json::as_u32), Some(5));
+    }
+
+    #[test]
+    fn a_dns_outbound_rule_reads_an_unpacked_qtype_and_defaults_to_direct() {
+        let rule = message(&[varint_field(2, 65)]);
+        let json = outbound(&dns_outbound_wire(&message(&[bytes_field(2, &rule)])))
+            .expect("the rule decodes");
+        let rule = &json
+            .get("settings")
+            .and_then(|settings| settings.get("rules"))
+            .and_then(Json::as_arr)
+            .expect("rules")[0];
+        assert_eq!(rule.get("action").and_then(Json::as_str), Some("direct"));
+        assert_eq!(rule.get("qType").and_then(Json::as_str), Some("65"));
+        assert!(rule.get("rCode").is_none());
+    }
+
+    #[test]
+    fn a_dns_outbound_rule_refuses_an_action_outside_the_enum() {
+        let rule = message(&[varint_field(1, 4)]);
+        let error =
+            outbound(&dns_outbound_wire(&message(&[bytes_field(2, &rule)]))).expect_err("refused");
+        assert!(error.contains("action 4"), "{error}");
     }
 
     #[test]
