@@ -1763,8 +1763,9 @@ fn spawn_sampler(
                         peak = threads;
                         let names = ps::thread_names(pid);
                         eprintln!(
-                            "server threads peak {threads} at {}ms: {}",
+                            "server threads peak {threads} at {}ms [{}]: {}",
                             sample.elapsed_ms,
+                            ps::process_cmdline(pid),
                             names.join(",")
                         );
                     }
