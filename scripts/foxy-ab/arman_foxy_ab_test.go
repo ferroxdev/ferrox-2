@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 // abOpener is the SOCKS front's view of one arman MASQUE session: the same
@@ -64,6 +66,36 @@ func TestFoxyAB(t *testing.T) {
 		defer s.Close()
 		opener = abOpener{open: s.OpenTunnel}
 	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		t.Fatalf("listen %s: %v", listen, err)
+	}
+	if ready := os.Getenv("FOXY_AB_READY"); ready != "" {
+		if err := os.WriteFile(ready, []byte(ln.Addr().String()), 0o600); err != nil {
+			t.Fatalf("write ready: %v", err)
+		}
+	}
+	ServeSOCKS(ln, NewSOCKSServer(opener, 10*time.Second, 2*time.Minute, 0))
+}
+
+// TestFoxyABShared serves SOCKS over an upstream SOCKS5, so this relay shares
+// the owner's one Foxy session and egress. It is a driver, not a test.
+func TestFoxyABShared(t *testing.T) {
+	upstream := os.Getenv("FOXY_AB_UPSTREAM")
+	if upstream == "" {
+		t.Skip("FOXY_AB_UPSTREAM is not set")
+	}
+	listen := os.Getenv("FOXY_AB_LISTEN")
+	if listen == "" {
+		listen = "127.0.0.1:0"
+	}
+	dialer, err := proxy.SOCKS5("tcp", upstream, nil, proxy.Direct)
+	if err != nil {
+		t.Fatalf("upstream %s: %v", upstream, err)
+	}
+	opener := abOpener{open: func(authority string) (net.Conn, error) {
+		return dialer.Dial("tcp", authority)
+	}}
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		t.Fatalf("listen %s: %v", listen, err)

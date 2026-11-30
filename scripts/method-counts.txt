@@ -449,6 +449,7 @@ carrier-foxy udp-streams-held-after-their-lane-drops 0 ferrox-app-foxy::loopback
 carrier-foxy status-head-bytes-held-after-the-open 0 ferrox-app-foxy::loopback::a_status_for_a_stream_opening_elsewhere_is_kept
 carrier-foxy foreign-status-heads-dropped 0 ferrox-app-foxy::loopback::a_status_for_a_stream_opening_elsewhere_is_kept
 carrier-foxy h2-upload-bytes-blocked-by-an-unread-grant 0 ferrox-app-foxy::loopback::an_upload_is_paced_by_the_grants_the_edge_sends_rather_than_by_the_bytes_it_reads
+carrier-foxy h2-write-calls-per-full-window 2 ferrox-app-foxy::loopback::a_full_window_upload_coalesces_its_frames_into_two_writes
 carrier-foxy window-update-frames-per-floor-crossing 2 ferrox-app-foxy::loopback::credit_crossing_the_floor_costs_one_pair_not_one_per_frame
 carrier-foxy window-update-frames-below-the-floor 0 ferrox-app-foxy::loopback::credit_held_under_the_floor_never_reaches_the_wire
 carrier-foxy stalled-flow-window-update-frames 0 ferrox-app-foxy::loopback::a_flow_that_does_not_read_returns_no_stream_credit

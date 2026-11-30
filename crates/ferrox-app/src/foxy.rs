@@ -884,7 +884,8 @@ fn open_session(dial: &FoxyDial) -> Result<Arc<Session>, Failure> {
             // What a flow may put on the wire is only what the edge grants: the stream window arrives in its settings and the connection window only moves by a `WINDOW_UPDATE` on stream 0, so both start at the protocol default rather than at the window this lane asks the edge to keep open for it.
             conn: foxy::flow::Window::new(i64::from(frames::DEFAULT_WINDOW)),
             peer_initial: frames::DEFAULT_WINDOW,
-            max_frame: MAX_FRAME,
+            // The protocol's default until the edge's SETTINGS name a larger one: a frame wider than the peer accepts is a connection error.
+            max_frame: frames::DEFAULT_MAX_FRAME as usize,
             next_stream: 1,
             streams: std::collections::HashMap::new(),
             frame: FrameState::default(),
@@ -1175,7 +1176,10 @@ fn apply_settings(inner: &mut SessionInner, payload: &[u8]) {
                     entry.window.shift(delta);
                 }
             }
-            5 => inner.max_frame = (value as usize).clamp(16_384, MAX_FRAME),
+            5 => {
+                inner.max_frame =
+                    (value as usize).clamp(frames::DEFAULT_MAX_FRAME as usize, MAX_FRAME);
+            }
             _ => {}
         }
         at += 6;
@@ -2369,32 +2373,52 @@ impl Write for Tls2 {
         if closed {
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
+        // A record the socket did not take is sent before the window is read: the edge cannot grant the window a frame needs until the frame that spends it is on the wire.
+        if inner.tls.wants_write() {
+            inner.tls.send_pending()?;
+            if inner.tls.wants_write() {
+                return Ok(0);
+            }
+        }
         let max = inner
             .max_frame
             .min(ferrox_core::tls::PLAINTEXT_QUEUE - frames::H2_HEADER);
-        let frame = foxy::flow::frame_size(buf.len(), max).min(stream_spend(&inner, self.stream));
-        if frame == 0 {
+        let spend = stream_spend(&inner, self.stream) as usize;
+        let total = buf.len().min(spend);
+        if total == 0 {
             return Ok(0);
         }
-        let frame = frame as usize;
-        // Header and payload in one write: two writes would be two TLS records, and the record boundary is on the wire.
-        let header = frames::H2Frame {
-            kind: frames::DATA,
-            flags: 0,
-            stream: self.stream,
-            length: frame as u32,
-        }
-        .header();
-        if let Err(error) = inner.tls.write_parts(&header, &buf[..frame]) {
-            // The queue has a record the socket did not take: nothing of this frame was written, so the caller parks and retries it whole.
-            if error.kind() == std::io::ErrorKind::WriteZero {
-                return Ok(0);
+        let mut at = 0;
+        let mut queued = 0;
+        while at < total {
+            let frame = foxy::flow::frame_size(total - at, max) as usize;
+            let want = frame + frames::H2_HEADER;
+            if queued + want > ferrox_core::tls::PLAINTEXT_QUEUE {
+                break;
             }
-            return Err(error);
+            // Frames share one flush: the record boundary is the caller's buffer, not each frame.
+            let header = frames::H2Frame {
+                kind: frames::DATA,
+                flags: 0,
+                stream: self.stream,
+                length: frame as u32,
+            }
+            .header();
+            if let Err(error) = inner.tls.queue_parts(&header, &buf[at..at + frame]) {
+                if error.kind() == std::io::ErrorKind::WriteZero {
+                    break;
+                }
+                return Err(error);
+            }
+            // Charge only after the frame is in the TLS queue: a frame that never left would stall the lane.
+            charge_stream(&mut inner, self.stream, frame as u32);
+            at += frame;
+            queued += want;
         }
-        // Charge only after the record is in the TLS queue: a writer with no room answers `WriteZero` without taking the frame, and spending the window on a frame that never left would stall the lane for good.
-        charge_stream(&mut inner, self.stream, frame as u32);
-        Ok(frame)
+        if at > 0 {
+            inner.tls.send_pending()?;
+        }
+        Ok(at)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -6374,6 +6398,63 @@ pub(crate) mod loopback {
         done_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("both directions flow at once");
+        assert_eq!(back, sent);
+    }
+
+    /// The h2 writer coalesces frames: one `write` carries every frame that fits the plaintext queue, so a full window drains in two writes, not one per frame.
+    #[test]
+    fn a_full_window_upload_coalesces_its_frames_into_two_writes() {
+        const BIG: usize = 65535;
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let (seen_tx, _seen_rx) = std::sync::mpsc::channel();
+        let _edge = h2_edge(listener, server, seen_tx);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "example.com:443", None).expect("opens");
+        let sent: Vec<u8> = (0..BIG).map(|i| (i % 251) as u8).collect();
+        let mut at = 0usize;
+        let mut writes = 0usize;
+        let mut first = 0usize;
+        while at < BIG {
+            let wrote = tunnel.write(&sent[at..]).expect("writes");
+            assert!(wrote > 0, "the writer stalled");
+            if writes == 0 {
+                first = wrote;
+            }
+            at += wrote;
+            writes += 1;
+        }
+        assert_eq!(at, BIG);
+        assert!(
+            first > frames::DEFAULT_MAX_FRAME as usize,
+            "one write carried only a frame"
+        );
+        assert_eq!(writes, 2, "a full window took {writes} writes");
+        let mut back = vec![0u8; BIG];
+        let mut read = 0usize;
+        while read < BIG {
+            let got = match tunnel.read(&mut back[read..]) {
+                Ok(0) => panic!("the echo ended early"),
+                Ok(got) => got,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    0
+                }
+                Err(error) => panic!("the echo failed: {error}"),
+            };
+            if got == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                read += got;
+            }
+        }
         assert_eq!(back, sent);
     }
 

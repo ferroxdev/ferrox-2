@@ -1135,6 +1135,32 @@ impl<S: Stream> RustlsProvider<S> {
         self.send_pending()?;
         Ok(())
     }
+
+    /// Queues one frame's slices without flushing: the caller owns the record boundary.
+    pub fn queue_parts(&mut self, head: &[u8], mut tail: &[u8]) -> std::io::Result<()> {
+        self.drive()?;
+        if let Some(layer) = &mut self.ktls {
+            return layer.write_all(&mut self.io, &[head, tail]);
+        }
+        let mut head = head;
+        let want = head.len() + tail.len();
+        if want > PLAINTEXT_QUEUE {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        let mut written = 0usize;
+        while written < want {
+            let slices = [std::io::IoSlice::new(head), std::io::IoSlice::new(tail)];
+            let wrote = std::io::Write::write_vectored(&mut self.conn.writer(), &slices)?;
+            if wrote == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+            }
+            written += wrote;
+            let spent = wrote.min(head.len());
+            head = &head[spent..];
+            tail = &tail[wrote - spent..];
+        }
+        Ok(())
+    }
 }
 
 impl<S: Stream + super::RecordAlignment> super::RecordAlignment for RustlsProvider<S> {
@@ -1361,11 +1387,16 @@ impl<S: Stream> RustlsProvider<S> {
     }
 
     /// A write's own ciphertext out, with the idle answer a peer that sent nothing is: the call is the write's, so a socket that answered EAGAIN is not its failure.
-    fn send_pending(&mut self) -> std::io::Result<()> {
+    pub fn send_pending(&mut self) -> std::io::Result<()> {
         match self.flush_pending() {
             Err(error) if !idle(&error) => Err(recover(error).into()),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the socket has records the caller's flush could not take.
+    pub fn wants_write(&self) -> bool {
+        self.conn.wants_write()
     }
 }
 

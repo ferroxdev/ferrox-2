@@ -37160,15 +37160,13 @@ fn copy_locked(
     forward: bool,
     peer_ended: &std::sync::atomic::AtomicBool,
 ) {
-    const CHUNK: usize = 16 * 1024;
     let direction = if forward { "forward" } else { "backward" };
     let started = crate::foxy::debug_on().then(Instant::now);
-    let mut buf = [0u8; CHUNK];
-    let mut total = 0u64;
-    let mut sleeps = 0u32;
+    let mut buf = RelayBuf::new(); // 16 KiB until a read fills it, then 64 KiB: the comparator's copy size.
+    let (mut total, mut sleeps) = (0u64, 0u32);
     loop {
         let moved = if forward {
-            match socket.read(&mut buf) {
+            match socket.read(buf.as_mut()) {
                 Ok(0) => {
                     debug_relay(direction, total, sleeps, None);
                     break;
@@ -37194,10 +37192,11 @@ fn copy_locked(
                 }
                 // A short write is credit, not completion: the rest retries once the window reopens.
                 Ok(read) => {
+                    let filled = buf.filled(read);
                     if total == 0 {
-                        debug_bytes(direction, &buf[..read], started);
+                        debug_bytes(direction, filled, started);
                     }
-                    write_full(tunnel, peer_ended, &buf[..read])
+                    write_full(tunnel, peer_ended, filled)
                 }
             }
         } else {
@@ -37207,7 +37206,7 @@ fn copy_locked(
                     break;
                 };
                 census!("tunnel-leg-read", crate::census::NO_FD, None);
-                match lane.read(&mut buf) {
+                match lane.read(buf.as_mut()) {
                     Ok(0) => {
                         debug_relay(direction, total, sleeps, None);
                         break;
@@ -37245,12 +37244,13 @@ fn copy_locked(
                     }
                 }
             };
+            let filled = buf.filled(taken);
             if total == 0 {
-                debug_bytes(direction, &buf[..taken], started);
+                debug_bytes(direction, filled, started);
             }
             let written = {
                 census!("tunnel-leg-write", crate::census::handle(socket), None);
-                socket.write_all(&buf[..taken])
+                socket.write_all(filled)
             };
             match written {
                 Ok(()) => taken,
