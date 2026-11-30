@@ -45,14 +45,15 @@ shapes the gated scenarios use:
 
 | kind | carried in `xray_pb.rs` | refused |
 | --- | --- | --- |
-| inbound protocol | http, dokodemo-door, vmess, vless, shadowsocks (+2022), socks, wireguard, masque (`:204`) | **trojan**, **hysteria**, **tun** |
-| outbound protocol | freedom, vmess, vless, shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:284`) | **trojan**, **hysteria**, **tun** |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1086`) | **http (h2)**, **quic**, **httpupgrade**, **splithttp/xhttp**, **hysteria**, **xdrive** |
+| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`) | **hysteria**, **tun** |
+| outbound protocol | freedom, vmess, vless, trojan (`:302`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`) | **hysteria**, **tun** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1091`) | **http (h2)**, **quic**, **httpupgrade**, **splithttp/xhttp**, **hysteria**, **xdrive** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
-trojan, hysteria, a tun inbound/outbound, or any of the six missing carriers
-is refused, while the same config in JSON runs. That is a
-drop-in divergence in the config path, not in the engine. `docs/xray-parity.md`
+hysteria, a tun inbound/outbound, or any of the six missing carriers is
+refused, while the same config in JSON runs. That is a drop-in divergence in
+the config path, not in the engine. Trojan is carried on both sides, gated by
+`xray_pb::tests::a_trojan_scenario_decodes_both_sides`. `docs/xray-parity.md`
 already states the bridge covers only the scenario shapes; this table is the
 exact boundary.
 
@@ -122,9 +123,9 @@ Each item names the checker that proves it:
 2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
    `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
    review.
-3. **Extend the protobuf bridge**: trojan, hysteria and tun protocols;
-   `http`, `quic`, `httpupgrade`, `splithttp/xhttp`, `hysteria` and `xdrive`
-   carriers. Checker: a decode test per shape in `xray_pb.rs`.
+3. **Extend the protobuf bridge**: hysteria and tun protocols; `http`, `quic`,
+   `httpupgrade`, `splithttp/xhttp`, `hysteria` and `xdrive` carriers. Checker:
+   a decode test per shape in `xray_pb.rs`.
 4. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
    accepts each and a wire test against the reference.
 5. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.

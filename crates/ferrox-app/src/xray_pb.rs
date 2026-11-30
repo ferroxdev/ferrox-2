@@ -206,6 +206,7 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         "xray.proxy.dokodemo.Config" => ("dokodemo-door", dokodemo_settings(value)?),
         "xray.proxy.vmess.inbound.Config" => ("vmess", vmess_inbound_settings(value)?),
         "xray.proxy.vless.inbound.Config" => ("vless", vless_inbound_settings(value)?),
+        "xray.proxy.trojan.ServerConfig" => ("trojan", trojan_inbound_settings(value)?),
         "xray.proxy.shadowsocks.ServerConfig" => ("shadowsocks", ss_inbound_settings(value)?),
         "xray.proxy.shadowsocks_2022.ServerConfig" => {
             ("shadowsocks", ss2022_server_settings(value)?)
@@ -247,6 +248,7 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         .collect())
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn outbound(bytes: &[u8]) -> Result<Json, String> {
     let mut reader = Reader::new(bytes, "xray.core.OutboundHandlerConfig");
     let mut settings = None;
@@ -296,6 +298,10 @@ pub(crate) fn outbound(bytes: &[u8]) -> Result<Json, String> {
         "xray.proxy.vless.outbound.Config" => vec![
             ("protocol", Json::Str("vless".to_owned())),
             ("settings", vless_outbound_settings(value)?),
+        ],
+        "xray.proxy.trojan.ClientConfig" => vec![
+            ("protocol", Json::Str("trojan".to_owned())),
+            ("settings", trojan_outbound_settings(value)?),
         ],
         "xray.proxy.shadowsocks.ClientConfig" => vec![
             ("protocol", Json::Str("shadowsocks".to_owned())),
@@ -4490,8 +4496,16 @@ fn vless_inbound_settings(bytes: &[u8]) -> Result<Json, String> {
 /// field takes the row's own default, and the dest stays the string the message carried, the
 /// way the loader infers its dial behind.
 fn vless_fallback(bytes: &[u8]) -> Result<Json, String> {
+    fallback_row(bytes, "xray.proxy.vless.Fallback")
+}
+
+fn trojan_fallback(bytes: &[u8]) -> Result<Json, String> {
+    fallback_row(bytes, "xray.proxy.trojan.Fallback")
+}
+
+fn fallback_row(bytes: &[u8], message: &'static str) -> Result<Json, String> {
     const NAMES: [&str; 5] = ["name", "alpn", "path", "type", "dest"];
-    let mut reader = Reader::new(bytes, "xray.proxy.vless.Fallback");
+    let mut reader = Reader::new(bytes, message);
     let mut text: [Option<String>; 5] = Default::default();
     let mut xver = 0u64;
     while let Some((field, wire)) = reader.field()? {
@@ -4568,6 +4582,110 @@ fn vless_client(
         pairs.push(("reverse", object(vec![("tag", Json::Str(tag))])));
     }
     object(pairs)
+}
+
+/// The password a `trojan.Account` names. An absent field is the empty password the reference
+/// hashes, not a refusal.
+fn trojan_account(bytes: &[u8]) -> Result<String, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.trojan.Account");
+    let mut password = String::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => password = account_text(&mut reader)?,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(password)
+}
+
+/// A `common.protocol.User` whose account is a trojan one, with the level and email that name
+/// its policy and stats.
+fn trojan_user(bytes: &[u8]) -> Result<(String, u32, String), String> {
+    let mut reader = Reader::new(bytes, "xray.common.protocol.User");
+    let mut account = None;
+    let mut level = 0;
+    let mut email = String::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => level = reader.varint()?.try_into().unwrap_or(u32::MAX),
+            (2, 2) => email = account_text(&mut reader)?,
+            (3, 2) => {
+                let (name, value) = typed_message(reader.bytes()?)?;
+                if name != "xray.proxy.trojan.Account" {
+                    return Err(format!("trojan account `{name}` is not carried"));
+                }
+                account = Some(trojan_account(value)?);
+            }
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok((
+        account.ok_or("xray.common.protocol.User: no account".to_owned())?,
+        level,
+        email,
+    ))
+}
+
+/// The account as this tree's JSON dialect names it; inbound clients and outbound servers share
+/// the shape.
+fn trojan_client(password: String, level: u32, email: String) -> Json {
+    let mut pairs = vec![("password", Json::Str(password))];
+    if level != 0 {
+        pairs.push(("level", Json::Num(f64::from(level))));
+    }
+    if !email.is_empty() {
+        pairs.push(("email", Json::Str(email)));
+    }
+    object(pairs)
+}
+
+/// The clients and fallback rows a trojan inbound serves. An empty user list stays empty, as
+/// the reference starts a server no key opens.
+fn trojan_inbound_settings(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.trojan.ServerConfig");
+    let mut clients = Vec::new();
+    let mut fallbacks = Vec::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => {
+                let (password, level, email) = trojan_user(reader.bytes()?)?;
+                clients.push(trojan_client(password, level, email));
+            }
+            (2, 2) => fallbacks.push(trojan_fallback(reader.bytes()?)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = vec![("clients", Json::Arr(clients))];
+    if !fallbacks.is_empty() {
+        pairs.push(("fallbacks", Json::Arr(fallbacks)));
+    }
+    Ok(object(pairs))
+}
+
+/// A trojan outbound dials the one endpoint its config names.
+fn trojan_outbound_settings(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.trojan.ClientConfig");
+    let mut server = None;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => server = Some(server_endpoint(reader.bytes()?, trojan_user)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let (address, port, (password, level, email)) =
+        server.ok_or("xray.proxy.trojan.ClientConfig: no server")?;
+    let mut entry = vec![
+        ("address", Json::Str(address)),
+        ("port", Json::Num(f64::from(port))),
+        ("password", Json::Str(password)),
+    ];
+    if level != 0 {
+        entry.push(("level", Json::Num(f64::from(level))));
+    }
+    if !email.is_empty() {
+        entry.push(("email", Json::Str(email)));
+    }
+    Ok(object(vec![("servers", Json::Arr(vec![object(entry)]))]))
 }
 
 /// A shadowsocks account: its password, the AEAD cipher, and the email and level that name its stats.
@@ -7470,6 +7588,200 @@ mod tests {
             ),
             bytes_field(3, &typed("xray.proxy.vless.inbound.Config", settings)),
         ])
+    }
+
+    fn trojan_account_pb(password: &[u8]) -> Vec<u8> {
+        typed(
+            "xray.proxy.trojan.Account",
+            &message(&[bytes_field(1, password)]),
+        )
+    }
+
+    fn trojan_user_pb(account: &[u8], level: Option<u64>, email: Option<&[u8]>) -> Vec<u8> {
+        let mut user = Vec::new();
+        if let Some(level) = level {
+            user.push(varint_field(1, level));
+        }
+        if let Some(email) = email {
+            user.push(bytes_field(2, email));
+        }
+        user.push(bytes_field(3, account));
+        message(&user)
+    }
+
+    fn trojan_inbound_pb(port: u64, settings: &[u8]) -> Vec<u8> {
+        message(&[
+            bytes_field(
+                2,
+                &typed("xray.app.proxyman.ReceiverConfig", &receiver(port, None)),
+            ),
+            bytes_field(3, &typed("xray.proxy.trojan.ServerConfig", settings)),
+        ])
+    }
+
+    /// The shape a trojan scenario names: clients with their stats and a fallback on the
+    /// inbound, one endpoint with its password on the outbound.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_trojan_scenario_decodes_both_sides() {
+        let settings = message(&[
+            bytes_field(
+                1,
+                &trojan_user_pb(
+                    &trojan_account_pb(b"secret"),
+                    Some(7),
+                    Some(b"first@example"),
+                ),
+            ),
+            bytes_field(1, &trojan_user_pb(&trojan_account_pb(b"other"), None, None)),
+            bytes_field(
+                2,
+                &message(&[
+                    bytes_field(1, b"web"),
+                    bytes_field(2, b"h2"),
+                    bytes_field(3, b"/api"),
+                    bytes_field(5, b"127.0.0.1:8080"),
+                    varint_field(6, 2),
+                ]),
+            ),
+        ]);
+        let endpoint = message(&[
+            bytes_field(1, &bytes_field(1, &[127, 0, 0, 1])),
+            varint_field(2, 443),
+            bytes_field(
+                3,
+                &trojan_user_pb(
+                    &trojan_account_pb(b"secret"),
+                    Some(3),
+                    Some(b"dial@example"),
+                ),
+            ),
+        ]);
+        let outbound = message(&[bytes_field(
+            3,
+            &typed("xray.proxy.trojan.ClientConfig", &bytes_field(1, &endpoint)),
+        )]);
+        let json = to_json(&config(&trojan_inbound_pb(5000, &settings), &outbound))
+            .expect("trojan decodes");
+        let inbound = &json
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .expect("inbounds")[0];
+        assert_eq!(
+            inbound.get("protocol").and_then(Json::as_str),
+            Some("trojan")
+        );
+        let settings = inbound.get("settings").expect("settings");
+        let clients = settings
+            .get("clients")
+            .and_then(Json::as_arr)
+            .expect("clients");
+        assert_eq!(clients.len(), 2, "one account per user");
+        assert_eq!(
+            clients[0].get("password").and_then(Json::as_str),
+            Some("secret")
+        );
+        assert_eq!(clients[0].get("level").and_then(Json::as_u32), Some(7));
+        assert_eq!(
+            clients[0].get("email").and_then(Json::as_str),
+            Some("first@example")
+        );
+        assert_eq!(
+            clients[1].get("password").and_then(Json::as_str),
+            Some("other")
+        );
+        assert!(clients[1].get("level").is_none());
+        assert!(clients[1].get("email").is_none());
+        let fallback = &settings
+            .get("fallbacks")
+            .and_then(Json::as_arr)
+            .expect("fallbacks")[0];
+        assert_eq!(fallback.get("name").and_then(Json::as_str), Some("web"));
+        assert_eq!(fallback.get("alpn").and_then(Json::as_str), Some("h2"));
+        assert_eq!(fallback.get("path").and_then(Json::as_str), Some("/api"));
+        assert_eq!(
+            fallback.get("dest").and_then(Json::as_str),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(fallback.get("xver").and_then(Json::as_u32), Some(2));
+
+        let server = &json
+            .get("outbounds")
+            .and_then(Json::as_arr)
+            .expect("outbounds")[0]
+            .get("settings")
+            .expect("settings")
+            .get("servers")
+            .and_then(Json::as_arr)
+            .expect("servers")[0];
+        assert_eq!(
+            server.get("address").and_then(Json::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(server.get("port").and_then(Json::as_port), Some(443));
+        assert_eq!(
+            server.get("password").and_then(Json::as_str),
+            Some("secret")
+        );
+        assert_eq!(server.get("level").and_then(Json::as_u32), Some(3));
+        assert_eq!(
+            server.get("email").and_then(Json::as_str),
+            Some("dial@example")
+        );
+    }
+
+    #[test]
+    fn a_trojan_inbound_without_users_carries_no_clients() {
+        let json = to_json(&config(&trojan_inbound_pb(5000, &[]), &freedom_outbound()))
+            .expect("an empty trojan server starts");
+        let clients = json
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .and_then(|inbounds| inbounds.first())
+            .and_then(|inbound| inbound.get("settings"))
+            .and_then(|settings| settings.get("clients"))
+            .and_then(Json::as_arr);
+        assert!(clients.is_some_and(<[Json]>::is_empty));
+    }
+
+    #[test]
+    fn a_trojan_account_without_a_password_is_the_empty_one() {
+        let account = typed("xray.proxy.trojan.Account", &[]);
+        let settings = bytes_field(1, &trojan_user_pb(&account, None, None));
+        let json = to_json(&config(
+            &trojan_inbound_pb(5000, &settings),
+            &freedom_outbound(),
+        ))
+        .expect("the empty account decodes");
+        let password = json
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .and_then(|inbounds| inbounds.first())
+            .and_then(|inbound| inbound.get("settings"))
+            .and_then(|settings| settings.get("clients"))
+            .and_then(Json::as_arr)
+            .and_then(|clients| clients.first())
+            .and_then(|client| client.get("password"))
+            .and_then(Json::as_str);
+        assert_eq!(password, Some(""));
+    }
+
+    #[test]
+    fn a_trojan_user_with_a_foreign_account_is_refused() {
+        let account = typed(
+            "xray.proxy.vless.Account",
+            &message(&[bytes_field(1, b"aaaa-aaaa")]),
+        );
+        let settings = bytes_field(1, &message(&[bytes_field(3, &account)]));
+        let error = to_json(&config(
+            &trojan_inbound_pb(5000, &settings),
+            &freedom_outbound(),
+        ))
+        .expect_err("refused");
+        assert!(
+            error.contains("trojan account `xray.proxy.vless.Account` is not carried"),
+            "{error}"
+        );
     }
 
     /// The shape `TestVlessTCP` names: a vless inbound with its decryption string, a vless
