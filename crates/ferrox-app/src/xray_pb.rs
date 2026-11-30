@@ -810,7 +810,7 @@ fn socket_settings(bytes: &[u8]) -> Result<Option<Json>, String> {
     let mut mptcp = false;
     let mut custom = Vec::new();
     let mut address_port = 0u64;
-    let mut happy = false;
+    let mut happy_eyeballs: Option<Json> = None;
     let mut receive_original = false;
     let mut accept_proxy = false;
     let mut v6only = false;
@@ -846,8 +846,7 @@ fn socket_settings(bytes: &[u8]) -> Result<Option<Json>, String> {
             (20, 2) => custom.push(socket_custom(reader.bytes()?)?),
             (21, 0) => address_port = reader.varint()?,
             (22, 2) => {
-                reader.bytes()?;
-                happy = true;
+                happy_eyeballs = Some(happy_eyeballs_config(reader.bytes()?)?);
             }
             (23, 2) => trusted_forwarded.push(account_text(&mut reader)?),
             _ => return Err(reader.refuse(field, wire)),
@@ -903,8 +902,8 @@ fn socket_settings(bytes: &[u8]) -> Result<Option<Json>, String> {
     if let Some(strategy) = address_port_strategy(address_port)? {
         pairs.push(("addressPortStrategy", Json::Str(strategy.to_owned())));
     }
-    if happy {
-        pairs.push(("happyEyeballs", object(Vec::new())));
+    if let Some(happy) = happy_eyeballs {
+        pairs.push(("happyEyeballs", happy));
     }
     if receive_original {
         pairs.push(("receiveOriginalDestAddress", Json::Bool(true)));
@@ -988,6 +987,39 @@ fn socket_custom(bytes: &[u8]) -> Result<Json, String> {
         ("opt", Json::Str(opt)),
         ("value", Json::Str(value)),
         ("type", Json::Str(kind)),
+    ]))
+}
+
+fn happy_eyeballs_config(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.HappyEyeballsConfig");
+    let mut prioritize_ipv6 = false;
+    let mut interleave = 0;
+    let mut try_delay_ms = 0;
+    let mut max_concurrent_try = 0;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => prioritize_ipv6 = reader.varint()? != 0,
+            (2, 0) => {
+                interleave = u32::try_from(reader.varint()?).map_err(|_| {
+                    "xray.transport.internet.HappyEyeballsConfig: interleave is above 4294967295"
+                        .to_owned()
+                })?;
+            }
+            (3, 0) => try_delay_ms = reader.varint()?,
+            (4, 0) => {
+                max_concurrent_try = u32::try_from(reader.varint()?).map_err(|_| {
+                    "xray.transport.internet.HappyEyeballsConfig: max_concurrent_try is above 4294967295"
+                        .to_owned()
+                })?;
+            }
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(object(vec![
+        ("prioritizeIPv6", Json::Bool(prioritize_ipv6)),
+        ("interleave", Json::Num(f64::from(interleave))),
+        ("tryDelayMs", exact_count(try_delay_ms)?),
+        ("maxConcurrentTry", Json::Num(f64::from(max_concurrent_try))),
     ]))
 }
 
@@ -6355,6 +6387,29 @@ mod tests {
     fn an_empty_socket_dialer_proxy_names_no_hop() {
         let socket = message(&[bytes_field(9, b"")]);
         assert!(socket_settings(&socket).expect("decodes").is_none());
+    }
+
+    #[test]
+    fn a_happy_eyeballs_socket_decodes_every_field() {
+        let happy = message(&[
+            varint_field(1, 1),
+            varint_field(2, 3),
+            varint_field(3, 250),
+            varint_field(4, 2),
+        ]);
+        let socket = message(&[bytes_field(22, &happy)]);
+        let json = socket_settings(&socket).expect("decodes").expect("options");
+        let happy = json.get("happyEyeballs").expect("happyEyeballs");
+        assert_eq!(
+            happy.get("prioritizeIPv6").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(happy.get("interleave").and_then(Json::as_i64), Some(3));
+        assert_eq!(happy.get("tryDelayMs").and_then(Json::as_i64), Some(250));
+        assert_eq!(
+            happy.get("maxConcurrentTry").and_then(Json::as_i64),
+            Some(2)
+        );
     }
 
     #[test]

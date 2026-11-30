@@ -64,14 +64,17 @@ These are rows the matrix marks partial or that code shows are incomplete:
   on TCP (`config.rs:2516`–`2538`), and `salamander`, `filter`, `mkcp-legacy`
   on UDP/KCP (`config.rs:2323`–`2346`). Missing xray types: **`noise`**,
   **`udphop`**, **`xdns`**, **`xicmp`**. (Freedom's separate `noises` field does
-  ship at `proxy.rs:31436`; the parity table omits `filter`, which also ships.)
+  ship at `proxy.rs:31606`; the parity table omits `filter`, which also ships.)
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
-  applied (`crates/ferrox-app/src/sockopt.rs:200`–`340`, `apply_custom` at
-  `:671`). **`happyEyeballs` is parsed but not wired** — the dialer prints a
-  warning and dials one address (`sockopt.rs:314`). `tcpMptcp`, `penetrate`,
-  `v6only`, `receiveOriginalDestAddress` and `trustedXForwardedFor` likewise
-  warn and fall back (`sockopt.rs:318`–`340`).
+  applied (`crates/ferrox-app/src/sockopt.rs:124`, `apply` at `:912`, `apply_custom`
+  at `:965`). **`happyEyeballs`** ships the dual-stack race dial: the resolved set
+  is interleaved by `prioritizeIPv6`/`interleave`, started `tryDelayMs` apart up
+  to `maxConcurrentTry`, and the first TCP connect wins; a `dialerProxy` keeps
+  its single hop. Checker:
+  `proxy::tests::a_happy_eyeballs_race_reaches_the_reachable_family`.
+  `tcpMptcp`, `penetrate`, `v6only`, `receiveOriginalDestAddress` and
+  `trustedXForwardedFor` warn and fall back (`sockopt.rs:473`).
 - **REALITY post-quantum binding.** `mldsa65` is generated and checked in both
   roles, but the external oracle row is not wired (`README.md:352`, row 171
   "partial"). The gap is a missing independent checker, not a missing handshake.
@@ -100,9 +103,9 @@ These are not engine gaps, but they make any gap list unreliable until fixed:
   **170** (freedom `proxyProtocol` send) and **172** (`customSockopt`) as
   `planned`. Code implements all three: inbound PROXY v1/v2 is parsed in
   `crates/ferrox-app/src/conn.rs:2291` and wrapped at `proxy.rs:1930`; freedom
-  writes the header at `proxy.rs:31344`; `customSockopt` is applied at
-  `sockopt.rs:671`. Row **173** is genuinely partial only for `happyEyeballs`
-  and the warn-and-fall-back fields above.
+  writes the header at `proxy.rs:31606`; `customSockopt` is applied at
+  `sockopt.rs:965`. Row **173** is implemented for `happyEyeballs`; `tcpMptcp`
+  and `penetrate` still warn and fall back.
 - `docs/method-superset.md` marks `engine-api`, `engine-stats` and
   `engine-policy` planned while `README.md:174`/`:289` and
   `docs/xray-parity.md` mark the same apps implemented. `check-method-superset.sh`
@@ -124,9 +127,7 @@ Each item names the checker that proves it:
    carriers. Checker: a decode test per shape in `xray_pb.rs`.
 4. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
    accepts each and a wire test against the reference.
-5. **Wire `happyEyeballs`** (dual-stack race dial). Checker: a dial test with one
-   family unreachable.
-6. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
-7. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
-8. **CLI utility subcommands.** Checker: a `version`/`-test`-style smoke test per
+5. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
+6. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
+7. **CLI utility subcommands.** Checker: a `version`/`-test`-style smoke test per
    command; none gates config execution.

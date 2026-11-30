@@ -21,6 +21,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -4160,9 +4161,18 @@ pub(crate) fn connect_bounded(
     address: &socket2::SockAddr,
     timeout: Duration,
 ) -> io::Result<()> {
-    let bounded = connect_cancellable(socket, address, timeout);
+    connect_bounded_stopping(socket, address, timeout, None)
+}
+
+pub(crate) fn connect_bounded_stopping(
+    socket: &socket2::Socket,
+    address: &socket2::SockAddr,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let bounded = connect_cancellable(socket, address, timeout, stop);
     if bounded.is_err() && socket.peer_addr().is_ok() {
-        if crate::proxy::dial_cancelled() {
+        if stopped(stop) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "the dial's caller stopped",
@@ -4182,6 +4192,10 @@ pub(crate) fn connect_bounded(
     })
 }
 
+fn stopped(stop: Option<&AtomicBool>) -> bool {
+    crate::proxy::dial_cancelled() || stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+}
+
 /// A connect that wakes often enough to observe a TUN removal; a socket with no cancellation
 /// armed keeps the kernel's own bounded connect.
 #[cfg(unix)]
@@ -4189,12 +4203,13 @@ fn connect_cancellable(
     socket: &socket2::Socket,
     address: &socket2::SockAddr,
     timeout: Duration,
+    stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    if !crate::proxy::dial_cancellable() {
+    if !crate::proxy::dial_cancellable() && stop.is_none() {
         return socket.connect_timeout(address, timeout);
     }
-    if crate::proxy::dial_cancelled() {
+    if stopped(stop) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "the dial's caller stopped",
@@ -4210,7 +4225,7 @@ fn connect_cancellable(
         if !connected {
             let deadline = std::time::Instant::now() + timeout;
             loop {
-                if crate::proxy::dial_cancelled() {
+                if stopped(stop) {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "the dial's caller stopped",
@@ -4249,7 +4264,7 @@ fn connect_cancellable(
                 }
             }
         }
-        if crate::proxy::dial_cancelled() {
+        if stopped(stop) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "the dial's caller stopped",
@@ -4274,15 +4289,16 @@ fn connect_cancellable(
     socket: &socket2::Socket,
     address: &socket2::SockAddr,
     timeout: Duration,
+    stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket as _;
     use windows_sys::Win32::Networking::WinSock::{
         POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll,
     };
-    if !crate::proxy::dial_cancellable() {
+    if !crate::proxy::dial_cancellable() && stop.is_none() {
         return socket.connect_timeout(address, timeout);
     }
-    if crate::proxy::dial_cancelled() {
+    if stopped(stop) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "the dial's caller stopped",
@@ -4298,7 +4314,7 @@ fn connect_cancellable(
         if !connected {
             let deadline = Instant::now() + timeout;
             loop {
-                if crate::proxy::dial_cancelled() {
+                if stopped(stop) {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "the dial's caller stopped",
@@ -4341,7 +4357,7 @@ fn connect_cancellable(
                 }
             }
         }
-        if crate::proxy::dial_cancelled() {
+        if stopped(stop) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "the dial's caller stopped",
@@ -4366,7 +4382,14 @@ fn connect_cancellable(
     socket: &socket2::Socket,
     address: &socket2::SockAddr,
     timeout: Duration,
+    stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
+    if stopped(stop) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the dial's caller stopped",
+        ));
+    }
     socket.connect_timeout(address, timeout)
 }
 

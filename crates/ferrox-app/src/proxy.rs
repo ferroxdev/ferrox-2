@@ -2237,6 +2237,22 @@ thread_local! {
     static TARGET_STRATEGY: std::cell::Cell<Option<FreedomDomain>> = const { std::cell::Cell::new(None) };
     /// The deadline a health probe's worker gives its own upstream dials.
     static PROBE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// The addresses a happy-eyeballs resolution armed for the next TCP dial.
+    static DIAL_RACE: std::cell::RefCell<Option<(SocketAddr, Vec<SocketAddr>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Arm the next TCP dial to `primary` with the whole answer, so a resolution on this thread
+/// can race the families without every outbound carrying the list to its dial.
+pub(crate) fn arm_race(primary: SocketAddr, candidates: Vec<SocketAddr>) {
+    DIAL_RACE.with(|cell| *cell.borrow_mut() = Some((primary, candidates)));
+}
+
+fn take_race(target: SocketAddr) -> Option<Vec<SocketAddr>> {
+    DIAL_RACE.with(|cell| {
+        cell.borrow_mut()
+            .take()
+            .and_then(|(primary, candidates)| (primary == target).then_some(candidates))
+    })
 }
 
 struct SendThroughGuard;
@@ -2277,6 +2293,7 @@ impl DialSockoptsGuard {
 impl Drop for DialSockoptsGuard {
     fn drop(&mut self) {
         DIAL_SOCKOPTS.with(|cell| *cell.borrow_mut() = None);
+        DIAL_RACE.with(|cell| cell.borrow_mut().take());
     }
 }
 
@@ -2459,9 +2476,26 @@ fn dial_from(
     fast: bool,
     timeout: std::time::Duration,
 ) -> std::io::Result<(std::net::TcpStream, bool)> {
+    dial_from_stopping(target, source, sockopts, fast, timeout, None)
+}
+
+fn dial_from_stopping(
+    target: &SocketAddr,
+    source: Option<IpAddr>,
+    sockopts: Option<&crate::sockopt::SocketOptions>,
+    fast: bool,
+    timeout: std::time::Duration,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<(std::net::TcpStream, bool)> {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     if timeout.is_zero() {
         return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+    }
+    if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the dial's caller stopped",
+        ));
     }
     let domain = if target.is_ipv4() {
         Domain::IPV4
@@ -2479,7 +2513,7 @@ fn dial_from(
         socket.bind(&SockAddr::from(SocketAddr::new(source, 0)))?;
     }
     let armed = fast && crate::fastopen::arm(&socket).is_ok();
-    crate::conn::connect_bounded(&socket, &SockAddr::from(*target), timeout)?;
+    crate::conn::connect_bounded_stopping(&socket, &SockAddr::from(*target), timeout, stop)?;
     Ok((std::net::TcpStream::from(socket), armed))
 }
 
@@ -2772,6 +2806,7 @@ fn dial_kind(target: &SocketAddr, fast: bool) -> Result<(Connection, Fast), Fail
     dial_kind_until(target, fast, None)
 }
 
+#[allow(clippy::too_many_lines)]
 fn dial_kind_until(
     target: &SocketAddr,
     fast: bool,
@@ -2783,6 +2818,7 @@ fn dial_kind_until(
     if budget.is_zero() {
         return Err(Failure::new(Stage::SocketConnected, Kind::Unreachable));
     }
+    let race = take_race(*target);
     // The seam's one dial entry: a named source or option builds the socket before the same budget, and neither is the TCP dial unchanged.
     let sockopts = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
     if let Some(options) = sockopts.as_deref()
@@ -2798,6 +2834,47 @@ fn dial_kind_until(
     }
     let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
         .map_err(|_| Failure::new(Stage::SocketConnected, Kind::Local))?;
+    if let Some(candidates) = race
+        && let Some(happy) = sockopts
+            .as_deref()
+            .and_then(crate::sockopt::SocketOptions::happy_eyeballs)
+        && happy.enabled()
+    {
+        let total = probe_dial_budget(budget);
+        let started = Instant::now();
+        let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
+        let sockopts = sockopts.clone();
+        let result = crate::sockopt::race(
+            candidates,
+            happy,
+            stop.as_deref(),
+            move |address, race_stop| {
+                let left = total.saturating_sub(started.elapsed());
+                let left = deadline.map_or(left, |deadline| {
+                    left.min(deadline.saturating_duration_since(Instant::now()))
+                });
+                if left.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the dial timed out",
+                    ));
+                }
+                dial_from_stopping(
+                    &address,
+                    source,
+                    sockopts.as_deref(),
+                    false,
+                    left,
+                    Some(race_stop.as_ref()),
+                )
+                .map(|(stream, _)| stream)
+            },
+        );
+        let stream = result.map_err(|e| Failure::new(Stage::SocketConnected, Kind::of(&e)))?;
+        let stream = Connection::Tcp(stream);
+        no_delay(&stream);
+        return Ok((outbound_metered(stream), Fast::Off));
+    }
     if fast && crate::fastopen::supported() {
         let mut kept = None;
         let mut outcome = Fast::Refused;
@@ -6945,6 +7022,58 @@ impl FreedomDomain {
             Self::UseIp6 | Self::ForceIp6 => v6(),
             Self::UseIp46 | Self::ForceIp46 => v4().or_else(v6),
             Self::UseIp64 | Self::ForceIp64 => v6().or_else(v4),
+        }
+    }
+
+    /// The whole answer in the same family order `pick` takes its first from, keeping only a
+    /// bound source's family as the reference's `LookupForIP` does.
+    fn race_set(
+        self,
+        ips: &[std::net::IpAddr],
+        source: Option<std::net::IpAddr>,
+    ) -> Vec<std::net::IpAddr> {
+        let (prefer4, prefer6, fallback4, fallback6) = self.families();
+        let (use4, use6) = match source {
+            None => (prefer4, prefer6),
+            Some(source) if source.is_ipv4() => (prefer4 || fallback4, false),
+            Some(_) => (false, prefer6 || fallback6),
+        };
+        if use4 && use6 {
+            return ips.to_vec();
+        }
+        let v4: Vec<std::net::IpAddr> = ips
+            .iter()
+            .copied()
+            .filter(std::net::IpAddr::is_ipv4)
+            .collect();
+        let v6: Vec<std::net::IpAddr> = ips
+            .iter()
+            .copied()
+            .filter(std::net::IpAddr::is_ipv6)
+            .collect();
+        if use4 {
+            if !v4.is_empty() || source.is_some() || !fallback6 {
+                return v4;
+            }
+            return v6;
+        }
+        if use6 {
+            if !v6.is_empty() || source.is_some() || !fallback4 {
+                return v6;
+            }
+            return v4;
+        }
+        Vec::new()
+    }
+
+    /// The reference's `(prefer4, prefer6, fallback4, fallback6)` row for this strategy.
+    fn families(self) -> (bool, bool, bool, bool) {
+        match self {
+            Self::AsIs | Self::UseIp | Self::ForceIp => (true, true, false, false),
+            Self::UseIp4 | Self::ForceIp4 => (true, false, false, false),
+            Self::UseIp6 | Self::ForceIp6 => (false, true, false, false),
+            Self::UseIp46 | Self::ForceIp46 => (true, false, false, true),
+            Self::UseIp64 | Self::ForceIp64 => (false, true, true, false),
         }
     }
 }
@@ -11263,9 +11392,21 @@ fn resolve_name_watching(
     local: bool,
     stop: Option<&AtomicBool>,
 ) -> Option<SocketAddr> {
-    // An address literal parses straight to an address: no cache key and no resolver iterator.
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Some(SocketAddr::new(ip, port));
+    }
+    resolve_name_all_watching(host, port, local, stop).and_then(|addrs| addrs.first().copied())
+}
+
+fn resolve_name_all_watching(
+    host: &str,
+    port: u16,
+    local: bool,
+    stop: Option<&AtomicBool>,
+) -> Option<Arc<[SocketAddr]>> {
+    // An address literal parses straight to an address: no cache key and no resolver iterator.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(Arc::from(vec![SocketAddr::new(ip, port)]));
     }
     if stopped(stop) {
         return None;
@@ -11297,14 +11438,18 @@ fn resolve_name_watching(
                         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
                 },
             )?;
-            return addrs.first().copied();
+            return Some(Arc::from(addrs));
         }
         let (ips, _) = if local {
             resolver.lookup_local(host)?
         } else {
             resolver.lookup(host)?
         };
-        return ips.first().map(|ip| SocketAddr::new(*ip, port));
+        return Some(Arc::from(
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect::<Vec<_>>(),
+        ));
     }
     let addrs = if let Some(addrs) = cached_lookup(host, port) {
         addrs
@@ -11317,7 +11462,7 @@ fn resolve_name_watching(
         })?;
         remember_lookup(host, port, &addrs)
     };
-    addrs.first().copied()
+    Some(addrs)
 }
 
 fn stopped(stop: Option<&AtomicBool>) -> bool {
@@ -16468,7 +16613,28 @@ fn resolve_outbound_watching(
         },
         None => (std::borrow::Cow::Borrowed(address), port),
     };
-    resolve_name_watching(address.as_ref(), port, true, stop)
+    let addrs = resolve_name_all_watching(address.as_ref(), port, true, stop)?;
+    let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
+        .ok()
+        .flatten();
+    if let Some(options) = options
+        && options.happy_eyeballs_races()
+    {
+        let set = options.race_set(&addrs, source);
+        if let Some(primary) = set.first().copied() {
+            if set.len() >= 2 {
+                for addr in &set {
+                    crate::tun_route::pin_dialled(addr.ip());
+                }
+                arm_race(primary, set);
+            }
+            return Some(primary);
+        }
+        if options.forces_domain() {
+            return None;
+        }
+    }
+    addrs.first().copied()
 }
 
 pub(crate) fn with_dial_cancel<T>(
@@ -31673,12 +31839,16 @@ fn freedom_socket(freedom: &FreedomOut, asked: &Destination) -> Option<SocketAdd
         .redirect
         .as_ref()
         .map_or_else(|| asked.clone(), |redirect| redirect.apply(asked));
-    freedom_socket_resolved(freedom, &asked)
+    freedom_socket_resolved(freedom, &asked, true)
 }
 
 /// A destination whose Freedom redirect has already been applied, resolved by the outbound's own
 /// family policy, so a caller that had to redirect before `targetStrategy` keeps that answer.
-fn freedom_socket_resolved(freedom: &FreedomOut, asked: &Destination) -> Option<SocketAddr> {
+fn freedom_socket_resolved(
+    freedom: &FreedomOut,
+    asked: &Destination,
+    race: bool,
+) -> Option<SocketAddr> {
     match asked {
         Destination::Address(address) => Some(*address),
         Destination::Name(host, port) => {
@@ -31687,9 +31857,30 @@ fn freedom_socket_resolved(freedom: &FreedomOut, asked: &Destination) -> Option<
                 let stop = DIAL_CANCEL.with(|cell| cell.borrow().clone());
                 return resolve_endpoint_watching(host, port, stop.as_deref());
             }
+            let socket_options = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
+            let source = resolve_source(SEND_THROUGH.with(std::cell::Cell::get))
+                .ok()
+                .flatten();
+            let happy = race
+                && socket_options
+                    .as_deref()
+                    .is_some_and(crate::sockopt::SocketOptions::happy_eyeballs_races);
             let ips = freedom_lookup(host, port)?;
-            if let Some(ip) = freedom.domain.pick(&ips) {
-                return Some(SocketAddr::new(ip, port));
+            let set = freedom.domain.race_set(&ips, source);
+            if let Some(ip) = set.first().copied() {
+                let primary = SocketAddr::new(ip, port);
+                if happy && set.len() >= 2 {
+                    for ip in &set {
+                        crate::tun_route::pin_dialled(*ip);
+                    }
+                    arm_race(
+                        primary,
+                        set.into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect(),
+                    );
+                }
+                return Some(primary);
             }
             if freedom.domain.forces() {
                 eprintln!(
@@ -31720,7 +31911,7 @@ fn freedom_udp_target(freedom: &FreedomOut, asked: Destination) -> Option<Socket
         },
         None => asked,
     };
-    freedom_socket_resolved(freedom, &asked)
+    freedom_socket_resolved(freedom, &asked, false)
 }
 
 fn freedom_lookup(host: &str, port: u16) -> Option<Vec<std::net::IpAddr>> {
@@ -49374,6 +49565,27 @@ mod tests {
             std::net::TcpStream::connect(listener.local_addr().expect("bound")).expect("connects");
         let (_peer, _) = listener.accept().expect("accepts");
         Connection::Tcp(client)
+    }
+
+    #[test]
+    fn a_happy_eyeballs_race_reaches_the_reachable_family() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("bound").port();
+        let unreachable = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+        let reachable = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let json = crate::json::parse(
+            r#"{"happyEyeballs":{"prioritizeIPv6":true,"tryDelayMs":10,"maxConcurrentTry":2}}"#,
+        )
+        .expect("json");
+        let options = crate::sockopt::parse_outbound(Some(&json))
+            .expect("parses")
+            .expect("present");
+        let _options = DialSockoptsGuard::enter(Some(Arc::new(options)));
+        arm_race(unreachable, vec![unreachable, reachable]);
+        let (conn, fast) = dial_kind_until(&unreachable, false, None)
+            .expect("the race reaches the family that answers");
+        assert!(matches!(fast, Fast::Off));
+        assert!(conn.peer_addr().expect("peer").is_ipv4());
     }
 
     #[test]

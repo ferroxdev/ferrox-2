@@ -1,9 +1,11 @@
 use crate::json::Json;
 use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The outbound half of xray's `SocketConfig`: the options an ECH DNS query puts on the
 /// socket it dials. Inbound-only fields are read and left alone, as the reference leaves them.
@@ -47,6 +49,77 @@ impl AddressPortStrategy {
     }
 }
 
+/// xray's `HappyEyeballsConfig`: the family order, the delay between starts and how many
+/// attempts a TCP dial keeps in flight at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct HappyEyeballs {
+    prioritize_ipv6: bool,
+    interleave: u32,
+    try_delay_ms: u64,
+    max_concurrent: u32,
+}
+
+impl Default for HappyEyeballs {
+    fn default() -> Self {
+        Self {
+            prioritize_ipv6: false,
+            interleave: 1,
+            try_delay_ms: 0,
+            max_concurrent: 4,
+        }
+    }
+}
+
+impl HappyEyeballs {
+    /// The reference races only with a nonzero delay and concurrency; either zero leaves the
+    /// single-address dial in place.
+    pub(crate) fn enabled(self) -> bool {
+        self.try_delay_ms != 0 && self.max_concurrent != 0
+    }
+
+    /// The reference's `sortIPs`: keep one family's order and interleave the other, starting
+    /// with IPv4 unless `prioritizeIPv6` asks otherwise.
+    fn sort(self, addrs: &mut [SocketAddr]) {
+        let v4: Vec<SocketAddr> = addrs.iter().copied().filter(SocketAddr::is_ipv4).collect();
+        let v6: Vec<SocketAddr> = addrs.iter().copied().filter(SocketAddr::is_ipv6).collect();
+        if v4.is_empty() || v6.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(addrs.len());
+        let (mut i4, mut i6) = (0, 0);
+        let mut turn = 0u32;
+        let mut take4 = !self.prioritize_ipv6;
+        loop {
+            if take4 {
+                out.push(v4[i4]);
+                i4 += 1;
+                if i4 == v4.len() {
+                    out.extend_from_slice(&v6[i6..]);
+                    break;
+                }
+                turn += 1;
+                if turn == self.interleave {
+                    take4 = false;
+                    turn = 0;
+                }
+            } else {
+                out.push(v6[i6]);
+                i6 += 1;
+                if i6 == v6.len() {
+                    out.extend_from_slice(&v4[i4..]);
+                    break;
+                }
+                turn += 1;
+                if turn == self.interleave {
+                    take4 = true;
+                    turn = 0;
+                }
+            }
+        }
+        addrs.copy_from_slice(&out);
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct SocketOptions {
     mark: Option<i32>,
@@ -54,6 +127,7 @@ pub(crate) struct SocketOptions {
     tproxy: Tproxy,
     domain: DomainStrategy,
     address_port: AddressPortStrategy,
+    happy_eyeballs: Option<HappyEyeballs>,
     keep_alive: Option<KeepAlive>,
     keep_alive_set: bool,
     congestion: Option<String>,
@@ -122,6 +196,44 @@ enum DomainStrategy {
     ForceIp6,
     ForceIp46,
     ForceIp64,
+}
+
+impl DomainStrategy {
+    /// Whether xray resolves a name under this strategy; `AsIs` leaves it to the system dialer.
+    fn has_strategy(self) -> bool {
+        !matches!(self, Self::AsIs)
+    }
+
+    /// Whether a failed lookup is fatal for this strategy.
+    fn forces(self) -> bool {
+        matches!(
+            self,
+            Self::ForceIp4 | Self::ForceIp6 | Self::ForceIp46 | Self::ForceIp64
+        )
+    }
+
+    /// The reference's `(prefer4, prefer6, fallback4, fallback6)` row for this strategy.
+    fn families(self) -> (bool, bool, bool, bool) {
+        match self {
+            Self::AsIs | Self::UseIp => (true, true, false, false),
+            Self::UseIp4 | Self::ForceIp4 => (true, false, false, false),
+            Self::UseIp6 | Self::ForceIp6 => (false, true, false, false),
+            Self::UseIp46 | Self::ForceIp46 => (true, false, false, true),
+            Self::UseIp64 | Self::ForceIp64 => (false, true, true, false),
+        }
+    }
+}
+
+/// The families a bound source leaves enabled, following `LookupForIP`'s `localAddr` branch.
+fn source_families(
+    source: Option<IpAddr>,
+    (prefer4, prefer6, fallback4, fallback6): (bool, bool, bool, bool),
+) -> (bool, bool) {
+    match source {
+        None => (prefer4, prefer6),
+        Some(source) if source.is_ipv4() => (prefer4 || fallback4, false),
+        Some(_) => (false, prefer6 || fallback6),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -260,6 +372,7 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
                 .is_some_and(|value| value != 0)
         });
     let address_port = address_port(node)?;
+    let happy_eyeballs = happy_eyeballs(node)?;
     let congestion = text(node, "tcpCongestion")?;
     let window_clamp = int(node, "tcpWindowClamp")?.filter(|value| *value > 0);
     let user_timeout = int(node, "tcpUserTimeout")?.filter(|value| *value > 0);
@@ -274,6 +387,7 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
         tproxy,
         domain,
         address_port,
+        happy_eyeballs,
         keep_alive,
         keep_alive_set,
         congestion,
@@ -306,13 +420,57 @@ fn address_port(node: &Json) -> Result<AddressPortStrategy, String> {
     }
 }
 
-fn warn_unsupported(node: &Json, dialer: &str) {
-    if node
-        .get("happyEyeballs")
-        .is_some_and(|value| !matches!(value, Json::Null))
-    {
-        eprintln!("sockopt.happyEyeballs is not wired; {dialer} dials one address");
+fn happy_eyeballs(node: &Json) -> Result<Option<HappyEyeballs>, String> {
+    let Some(value) = node.get("happyEyeballs") else {
+        return Ok(None);
+    };
+    if matches!(value, Json::Null) {
+        return Ok(None);
     }
+    if !matches!(value, Json::Obj(_)) {
+        return Err("sockopt.happyEyeballs is not an object".to_owned());
+    }
+    let prioritize_ipv6 = match value.get("prioritizeIPv6") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err("sockopt.happyEyeballs.prioritizeIPv6 is not a boolean".to_owned());
+        }
+    };
+    let interleave = match value.get("interleave") {
+        None | Some(Json::Null) => 1,
+        Some(value) => value
+            .as_u32()
+            .ok_or_else(|| "sockopt.happyEyeballs.interleave is not a uint32".to_owned())?,
+    };
+    let try_delay_ms = match value.get("tryDelayMs") {
+        None | Some(Json::Null) => 0,
+        Some(Json::Num(number))
+            if number.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(number) =>
+        {
+            #[allow(clippy::cast_possible_truncation)] // the guard above makes the cast exact
+            let value = *number as u64;
+            value
+        }
+        Some(_) => {
+            return Err("sockopt.happyEyeballs.tryDelayMs is not a uint64".to_owned());
+        }
+    };
+    let max_concurrent = match value.get("maxConcurrentTry") {
+        None | Some(Json::Null) => 4,
+        Some(value) => value
+            .as_u32()
+            .ok_or_else(|| "sockopt.happyEyeballs.maxConcurrentTry is not a uint32".to_owned())?,
+    };
+    Ok(Some(HappyEyeballs {
+        prioritize_ipv6,
+        interleave,
+        try_delay_ms,
+        max_concurrent,
+    }))
+}
+
+fn warn_unsupported(node: &Json, dialer: &str) {
     if matches!(node.get("penetrate"), Some(Json::Bool(true))) {
         eprintln!("sockopt.penetrate is not wired; {dialer} dials directly");
     }
@@ -452,6 +610,98 @@ fn roll(addresses: &[SocketAddr]) -> Option<SocketAddr> {
     addresses.get(at).copied()
 }
 
+/// Race the addresses the way xray's `TcpRaceDial` does: start up to `maxConcurrentTry`
+/// dials, space the starts by `tryDelayMs`, and return the first connection; a failure
+/// frees its slot for the next address at once.
+pub(crate) fn race<T, F>(
+    mut candidates: Vec<SocketAddr>,
+    happy: HappyEyeballs,
+    external: Option<&AtomicBool>,
+    dial: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: Fn(SocketAddr, Arc<AtomicBool>) -> io::Result<T> + Send + Sync + 'static,
+{
+    if candidates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no address to race",
+        ));
+    }
+    happy.sort(&mut candidates);
+    if candidates.len() == 1 {
+        return dial(candidates[0], Arc::new(AtomicBool::new(false)));
+    }
+    let max = usize::try_from(happy.max_concurrent)
+        .unwrap_or(usize::MAX)
+        .clamp(1, candidates.len());
+    let delay = Duration::from_millis(happy.try_delay_ms);
+    let stop = Arc::new(AtomicBool::new(false));
+    let dial = Arc::new(dial);
+    let (sender, receiver) = mpsc::channel();
+    let mut next = 0usize;
+    let mut active = 0usize;
+    let mut last_error = None;
+    let mut start_at = Instant::now();
+    loop {
+        if external.is_some_and(|external| external.load(Ordering::Relaxed)) {
+            stop.store(true, Ordering::Relaxed);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the dial's caller stopped",
+            ));
+        }
+        let now = Instant::now();
+        while next < candidates.len() && active < max && now >= start_at {
+            let address = candidates[next];
+            next += 1;
+            active += 1;
+            let sender = sender.clone();
+            let dial = Arc::clone(&dial);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let result = dial(address, Arc::clone(&stop));
+                let _ = sender.send(result);
+            });
+            if !delay.is_zero() {
+                start_at = Instant::now() + delay;
+                break;
+            }
+        }
+        if active == 0 && next == candidates.len() {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no connection established")
+            }));
+        }
+        let wait = if next < candidates.len() && active < max {
+            start_at.saturating_duration_since(Instant::now())
+        } else {
+            Duration::from_millis(50)
+        };
+        let wait = wait.min(Duration::from_millis(50));
+        match receiver.recv_timeout(wait) {
+            Ok(Ok(value)) => {
+                stop.store(true, Ordering::Relaxed);
+                return Ok(value);
+            }
+            Ok(Err(error)) => {
+                active -= 1;
+                last_error = Some(error);
+                if next < candidates.len() && active < max {
+                    start_at = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(last_error.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::Interrupted, "the race ended")
+                }));
+            }
+        }
+    }
+}
+
 impl SocketOptions {
     /// The strategy this socket config names.
     pub(crate) fn address_port_strategy(&self) -> AddressPortStrategy {
@@ -472,6 +722,50 @@ impl SocketOptions {
     /// The outbound a `streamSettings.sockopt.dialerProxy` names, or `None` for a direct dial.
     pub(crate) fn dialer_proxy(&self) -> Option<&str> {
         self.dialer_proxy.as_deref()
+    }
+
+    /// The happy-eyeballs race this socket config asks for, or `None` for one address.
+    pub(crate) fn happy_eyeballs(&self) -> Option<HappyEyeballs> {
+        self.happy_eyeballs
+    }
+
+    /// Whether the reference would race this socket's target: a resolving `domainStrategy`, a
+    /// nonzero delay and concurrency, and no `dialerProxy` hop owning the dial.
+    pub(crate) fn happy_eyeballs_races(&self) -> bool {
+        self.happy_eyeballs.is_some_and(HappyEyeballs::enabled)
+            && self.domain.has_strategy()
+            && self.dialer_proxy.is_none()
+    }
+
+    /// Whether a failed lookup is fatal for this strategy rather than a fallback to the name.
+    pub(crate) fn forces_domain(&self) -> bool {
+        self.domain.forces()
+    }
+
+    /// The resolver's answer in the family order this config's `domainStrategy` names. A bound
+    /// source keeps only its own family, as the reference's `LookupForIP` does with `localAddr`.
+    pub(crate) fn race_set(&self, addrs: &[SocketAddr], source: Option<IpAddr>) -> Vec<SocketAddr> {
+        let families = self.domain.families();
+        let (use4, use6) = source_families(source, families);
+        let (_, _, fallback4, fallback6) = families;
+        if use4 && use6 {
+            return addrs.to_vec();
+        }
+        let v4: Vec<SocketAddr> = addrs.iter().copied().filter(SocketAddr::is_ipv4).collect();
+        let v6: Vec<SocketAddr> = addrs.iter().copied().filter(SocketAddr::is_ipv6).collect();
+        if use4 {
+            if !v4.is_empty() || source.is_some() || !fallback6 {
+                return v4;
+            }
+            return v6;
+        }
+        if use6 {
+            if !v6.is_empty() || source.is_some() || !fallback4 {
+                return v6;
+            }
+            return v4;
+        }
+        Vec::new()
     }
 
     /// Replace the hop this outbound dials through, or clear it for a direct dial.
@@ -1239,6 +1533,83 @@ mod tests {
         assert_eq!(parsed(r#"{"tcpFastOpen":0}"#).tfo, None);
         assert_eq!(parsed(r#"{"tcpFastOpen":-1}"#).tfo, Some(0));
         assert_eq!(parsed(r#"{"tcpFastOpen":5}"#).tfo, Some(1));
+    }
+
+    #[test]
+    fn happy_eyeballs_fields_and_defaults_match_the_reference() {
+        let defaults = parsed(r#"{"happyEyeballs":{}}"#)
+            .happy_eyeballs
+            .expect("present");
+        assert_eq!(defaults, HappyEyeballs::default());
+        assert!(!defaults.enabled());
+        let set = parsed(
+            r#"{"happyEyeballs":{"prioritizeIPv6":true,"interleave":0,"tryDelayMs":250,"maxConcurrentTry":2}}"#,
+        )
+        .happy_eyeballs
+        .expect("present");
+        assert!(set.prioritize_ipv6);
+        assert_eq!(set.interleave, 0);
+        assert_eq!(set.try_delay_ms, 250);
+        assert_eq!(set.max_concurrent, 2);
+        assert!(set.enabled());
+        assert!(
+            !parsed(r#"{"happyEyeballs":{"tryDelayMs":250}}"#).happy_eyeballs_races(),
+            "AsIs leaves the name to the system dialer, as the reference does"
+        );
+        assert!(
+            parsed(r#"{"domainStrategy":"UseIP","happyEyeballs":{"tryDelayMs":250}}"#)
+                .happy_eyeballs_races(),
+            "a resolving strategy lets the race run"
+        );
+    }
+
+    #[test]
+    fn a_bound_source_keeps_only_its_family() {
+        let options = parsed(r#"{"domainStrategy":"UseIP"}"#);
+        let v4 = SocketAddr::from((std::net::Ipv4Addr::new(192, 0, 2, 1), 443));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        assert_eq!(options.race_set(&[v4, v6], None), vec![v4, v6]);
+        assert_eq!(options.race_set(&[v4, v6], Some(v4.ip())), vec![v4]);
+        assert_eq!(options.race_set(&[v4, v6], Some(v6.ip())), vec![v6]);
+        let forced = parsed(r#"{"domainStrategy":"forceipv6"}"#);
+        assert!(forced.forces_domain());
+        assert_eq!(forced.race_set(&[v4], None), Vec::<SocketAddr>::new());
+        assert_eq!(forced.race_set(&[v4, v6], None), vec![v6]);
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_the_families() {
+        let v4 = |last| {
+            SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last)),
+                443,
+            )
+        };
+        let v6 = |last| {
+            SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last)),
+                443,
+            )
+        };
+        let mut addrs = [v4(1), v4(2), v6(1), v6(2)];
+        HappyEyeballs::default().sort(&mut addrs);
+        assert_eq!(addrs, [v4(1), v6(1), v4(2), v6(2)]);
+
+        let mut addrs = [v4(1), v4(2), v6(1), v6(2)];
+        HappyEyeballs {
+            prioritize_ipv6: true,
+            ..HappyEyeballs::default()
+        }
+        .sort(&mut addrs);
+        assert_eq!(addrs, [v6(1), v4(1), v6(2), v4(2)]);
+
+        let mut addrs = [v4(1), v4(2), v6(1), v6(2)];
+        HappyEyeballs {
+            interleave: 0,
+            ..HappyEyeballs::default()
+        }
+        .sort(&mut addrs);
+        assert_eq!(addrs, [v4(1), v4(2), v6(1), v6(2)]);
     }
 
     #[test]
