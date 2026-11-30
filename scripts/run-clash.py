@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Translate the matrix's Xray-dialect client config into the Clash document the pinned clash-rs runs."""
+
+import json
+import os
+import pathlib
+import sys
+
+
+def fail(message):
+    """Report an adapter error and exit 2."""
+    print(f"clash adapter: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def first(values):
+    """Return the first entry of a non-empty list, or fail."""
+    if not values:
+        fail("the client config names no server")
+    return values[0]
+
+
+def server_of(protocol, settings):
+    """Return the server object and the user/credential object for a protocol."""
+    if protocol in ("vless", "vmess"):
+        vnext = first(settings.get("vnext"))
+        return vnext, first(vnext.get("users"))
+    server = first(settings.get("servers"))
+    return server, server
+
+
+def carrier(stream):
+    """Map xray's streamSettings to Clash's network and carrier options."""
+    network = stream.get("network") or "tcp"
+    security = stream.get("security") or "none"
+    proxy = {}
+    if security in ("tls", "reality"):
+        tls = stream.get("tlsSettings") or {}
+        proxy["tls"] = True
+        if tls.get("serverName"):
+            proxy["servername"] = tls["serverName"]
+        if tls.get("alpn"):
+            proxy["alpn"] = tls["alpn"]
+        proxy["skip-cert-verify"] = True
+    if security == "reality":
+        reality = stream.get("realitySettings") or {}
+        public = reality.get("publicKey")
+        short = reality.get("shortId")
+        if not public or short is None:
+            fail("the REALITY outbound names no public key or short id")
+        proxy["servername"] = reality.get("serverName") or proxy.get("servername") or ""
+        proxy["reality-opts"] = {"public-key": public, "short-id": short}
+        if reality.get("fingerprint"):
+            proxy["client-fingerprint"] = reality["fingerprint"]
+    if network in ("tcp", ""):
+        return proxy
+    if network == "ws":
+        ws = stream.get("wsSettings") or {}
+        proxy["network"] = "ws"
+        opts = {}
+        if ws.get("path"):
+            opts["path"] = ws["path"]
+        if ws.get("headers"):
+            opts["headers"] = ws["headers"]
+        if opts:
+            proxy["ws-opts"] = opts
+    elif network == "grpc":
+        grpc = stream.get("grpcSettings") or {}
+        proxy["network"] = "grpc"
+        if grpc.get("serviceName"):
+            proxy["grpc-opts"] = {"grpc-service-name": grpc["serviceName"]}
+    elif network in ("h2", "http"):
+        h2 = stream.get("httpSettings") or stream.get("h2Settings") or {}
+        proxy["network"] = "h2"
+        opts = {}
+        if h2.get("host"):
+            host = h2["host"]
+            opts["host"] = host if isinstance(host, list) else [host]
+        if h2.get("path"):
+            opts["path"] = h2["path"]
+        if opts:
+            proxy["h2-opts"] = opts
+    else:
+        fail(f"clash-rs has no {network} transport for this row")
+    return proxy
+
+
+def main():
+    """Read the matrix client config, write a Clash document, and exec the pinned clash-rs."""
+    args = sys.argv[1:]
+    if len(args) != 3 or args[0] != "run" or args[1] not in ("-config", "--config"):
+        fail("expected `run -config <path>`")
+    cfg_path = pathlib.Path(args[2])
+    try:
+        doc = json.loads(cfg_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {cfg_path}: {error}")
+    inbound = next(
+        (item for item in doc.get("inbounds") or [] if item.get("protocol") == "socks"),
+        None,
+    )
+    if inbound is None:
+        fail("the config has no SOCKS inbound")
+    port = inbound.get("port")
+    if not isinstance(port, int) or isinstance(port, bool):
+        fail("the SOCKS inbound has no port")
+    outbound = next(
+        (item for item in doc.get("outbounds") or []
+         if item.get("protocol") in ("vless", "vmess", "trojan", "shadowsocks", "anytls")),
+        None,
+    )
+    if outbound is None:
+        fail("the config has no outbound clash-rs speaks")
+    protocol = outbound["protocol"]
+    settings = outbound.get("settings") or {}
+    stream = outbound.get("streamSettings") or {}
+    server, user = server_of(protocol, settings)
+    if not server.get("address") or not server.get("port"):
+        fail("the outbound names no server address and port")
+    proxy = {"name": "proxy", "server": server["address"], "port": server["port"]}
+    if protocol == "vless":
+        proxy.update({"type": "vless", "uuid": user.get("id"), "udp": True})
+        if user.get("flow"):
+            proxy["flow"] = user["flow"]
+        proxy.update(carrier(stream))
+        proxy.pop("alpn", None)
+    elif protocol == "vmess":
+        proxy.update({
+            "type": "vmess",
+            "uuid": user.get("id"),
+            "alter-id": user.get("alterId") or 0,
+            "cipher": "auto",
+            "udp": True,
+        })
+        proxy.update(carrier(stream))
+        proxy.pop("alpn", None)
+    elif protocol == "trojan":
+        proxy.update({"type": "trojan", "password": user.get("password"), "udp": True})
+        proxy.update(carrier(stream))
+        proxy.pop("tls", None)
+        if proxy.get("servername"):
+            proxy["sni"] = proxy.pop("servername")
+    elif protocol == "shadowsocks":
+        proxy.update({
+            "type": "ss",
+            "cipher": server.get("method"),
+            "password": server.get("password"),
+            "udp": True,
+        })
+    elif protocol == "anytls":
+        tls = stream.get("tlsSettings") or {}
+        proxy.update({"type": "anytls", "password": user.get("password"), "udp": True})
+        if tls.get("serverName"):
+            proxy["sni"] = tls["serverName"]
+        proxy["skip-cert-verify"] = True
+    clash = {
+        "mixed-port": port,
+        "allow-lan": False,
+        "bind-address": "127.0.0.1",
+        "mode": "rule",
+        "log-level": "warning",
+        "ipv6": False,
+        "proxies": [proxy],
+        "rules": ["MATCH,proxy"],
+    }
+    out = cfg_path.with_suffix(".clash.json").resolve()
+    out.write_text(json.dumps(clash))
+    real = pathlib.Path(
+        os.environ.get("CLASH_RS_BIN")
+        or pathlib.Path(__file__).resolve().with_name("clash-rs-bin")
+    )
+    if not real.exists():
+        fail(f"the pinned clash-rs binary is missing at {real}")
+    os.execve(str(real), [str(real), "-f", str(out)], os.environ.copy())
+
+
+if __name__ == "__main__":
+    main()

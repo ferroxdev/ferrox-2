@@ -197,6 +197,66 @@ selftest_gaps() {
     && { echo "selftest: the randomized vision cell is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ferrox vless-vision-reality-edge-down-8 server >/dev/null \
     && { echo "selftest: the ferrox edge server is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-down-8 client >/dev/null \
+    && { echo "selftest: the clash-rs VLESS raw client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-kcp-down-8 client \
+    | grep -q "KCP" \
+    || { echo "selftest: the clash-rs KCP skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs trojan-raw-down-8 client \
+    | grep -q "Trojan" \
+    || { echo "selftest: the clash-rs plain-Trojan skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-down-8 server \
+    | grep -q "client-only" \
+    || { echo "selftest: the clash-rs server skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vless-tls-raw-down-8 client >/dev/null \
+    && { echo "selftest: the corduit VLESS TLS client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vless-raw-down-8 client \
+    | grep -q "raw TLS or REALITY" \
+    || { echo "selftest: the corduit plain-VLESS skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vmess-ws-down-8 client >/dev/null \
+    && { echo "selftest: the corduit VMess WebSocket client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vless-tls-grpc-down-8 client \
+    | grep -q "gRPC" \
+    || { echo "selftest: the corduit gRPC skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit shadowsocks2022-raw-down-8 client \
+    | grep -q "2017" \
+    || { echo "selftest: the corduit Shadowsocks 2022 skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-mux-down-8 client \
+    | grep -q "Mux.Cool" \
+    || { echo "selftest: the clash-rs Mux.Cool skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit shadowsocks-raw-mux-down-8 client \
+    | grep -q "Mux.Cool" \
+    || { echo "selftest: the corduit Mux.Cool skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs trojan-quic-down-8 client \
+    | grep -q "QUIC" \
+    || { echo "selftest: the clash-rs QUIC skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vmess-quic-down-8 client \
+    | grep -q "QUIC" \
+    || { echo "selftest: the corduit QUIC skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs trojan-ws-down-8 client \
+    | grep -q "TLS raw" \
+    || { echo "selftest: the clash-rs plain-Trojan WebSocket skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-reality-xhttp-down-8 client \
+    | grep -q "xhttp" \
+    || { echo "selftest: the clash-rs REALITY xhttp skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs http-raw-down-8 client \
+    | grep -q "HTTP" \
+    || { echo "selftest: the clash-rs HTTP outbound skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-vision-reality-firefox-down-8 client \
+    | grep -q "fingerprint" \
+    || { echo "selftest: the clash-rs REALITY preset skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit trojan-reality-raw-down-8 client \
+    | grep -q "TLS raw" \
+    || { echo "selftest: the corduit Trojan REALITY skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vmess-reality-raw-down-8 client \
+    | grep -q "REALITY" \
+    || { echo "selftest: the corduit VMess REALITY skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit vless-vision-tls-raw-down-8 client \
+    | grep -q "Vision" \
+    || { echo "selftest: the corduit Vision skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason corduit http-raw-down-8 client \
+    | grep -q "HTTP" \
+    || { echo "selftest: the corduit HTTP outbound skip lost its reason" >&2; failed=1; }
   ((failed == 0)) || return 1
   echo "run-benchmark-matrix selftest: ${#gap_bases[@]} filed gap(s), selection exact"
 }
@@ -290,7 +350,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox aether xray-core-rust sing-box xray-rust; do
+for want in xray-core ferrox aether xray-core-rust sing-box xray-rust clash-rs corduit; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -348,7 +408,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust aether; do
+    for pin in xray-core xray-core-rust sing-box xray-rust aether clash-rs corduit; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"

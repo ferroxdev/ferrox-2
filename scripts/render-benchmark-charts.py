@@ -102,6 +102,8 @@ ENGINE_ORDER = [
     "xray-core-rust",
     "sing-box",
     "xray-rust",
+    "clash-rs",
+    "corduit",
 ]
 PALETTE = {
     "xray-core": "#4C78A8",
@@ -110,6 +112,8 @@ PALETTE = {
     "xray-core-rust": "#72B7B2",
     "sing-box": "#B279A2",
     "xray-rust": "#E45756",
+    "clash-rs": "#54A24B",
+    "corduit": "#EECA3B",
 }
 MISSING = "#BBBBBB"
 STATUS_TEXT = {"pass": "\u2713", "fail": "\u2717", "empty": "\u2014"}

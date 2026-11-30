@@ -92,6 +92,8 @@ build() {
     # A cache hit carries another lane's adapter beside its runtime: the one
     # script this tree edits is copied over it, or the cell runs the stale one.
     [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1
+    [[ "$name" != clash-rs ]] || cp scripts/run-clash.py "$binary" || return 1
+    [[ "$name" != corduit ]] || cp scripts/run-corduit.py "$binary" || return 1
     echo "$cached"
     return 0
   fi
@@ -180,6 +182,28 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       aether_bin="$(built "$engine_dir/aether-target/release/aether")" || return 1
       cp "$aether_bin" "$engine_dir/aether-bin" || return 1
       cp scripts/run-aether.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    clash-rs)
+      note "building the pinned clash-rs at $rev (long: aws-lc-rs, protobuf)"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/clash-rs-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked -p clash-rs) || return 1
+      local clash_bin
+      clash_bin="$(built "$engine_dir/clash-rs-target/release/clash-rs")" || return 1
+      cp "$clash_bin" "$engine_dir/clash-rs-bin" || return 1
+      cp scripts/run-clash.py "$binary" || return 1
+      chmod +x "$binary"
+      ;;
+    corduit)
+      note "building the pinned Corduit replay example at $rev"
+      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/corduit-target" \
+        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+        cargo build --release --locked --example engine_config_repro --features reality) || return 1
+      local corduit_bin
+      corduit_bin="$(built "$engine_dir/corduit-target/release/examples/engine_config_repro")" || return 1
+      cp "$corduit_bin" "$engine_dir/corduit-bin" || return 1
+      cp scripts/run-corduit.py "$binary" || return 1
       chmod +x "$binary"
       ;;
     *)

@@ -155,6 +155,116 @@ matrix_server_serves() {
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}"
+  if [[ "$engine" == clash-rs || "$engine" == corduit ]]; then
+    if [[ "$role" == server ]]; then
+      printf '%s\n' "$engine is a client-only comparator"
+      return 0
+    fi
+  fi
+  if [[ "$engine" == clash-rs ]]; then
+    case "$id" in
+      *-mux-*)
+        printf '%s\n' "clash-rs expresses no Mux.Cool"; return 0 ;;
+      *-quic-*)
+        printf '%s\n' "clash-rs has no QUIC transport for this protocol"; return 0 ;;
+      hysteria-*|*-hysteria-*)
+        printf '%s\n' "clash-rs at this pin has no VLESS-over-Hysteria or Hysteria v1"; return 0 ;;
+      *-kcp-*)
+        printf '%s\n' "clash-rs at this pin has no KCP transport"; return 0 ;;
+      *-httpupgrade-*)
+        printf '%s\n' "clash-rs at this pin has no HTTPUpgrade transport"; return 0 ;;
+      *-encryption-*)
+        printf '%s\n' "clash-rs at this pin has no VLESS encryption field"; return 0 ;;
+      masque-*|warp-*)
+        printf '%s\n' "clash-rs at this pin has no MASQUE or WARP carrier"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "clash-rs's WireGuard needs the per-engine identity the matrix does not mint for it yet"; return 0 ;;
+      tuic-*)
+        printf '%s\n' "clash-rs's TUIC client is not wired in this matrix yet"; return 0 ;;
+      trojan-raw-*|trojan-grpc-*|trojan-reality-*|trojan-tls-xhttp-*|trojan-tls-httpupgrade-*)
+        printf '%s\n' "clash-rs's Trojan carries only TLS raw, ws and grpc"; return 0 ;;
+      vmess-reality-*)
+        printf '%s\n' "clash-rs's VMess has no REALITY"; return 0 ;;
+      vless-xhttp-*|vless-tls-xhttp-*|vmess-xhttp-*|vmess-tls-xhttp-*)
+        printf '%s\n' "clash-rs's xhttp dial is not wired against these stream modes"; return 0 ;;
+      vless-grpc-*|vmess-grpc-*)
+        printf '%s\n' "clash-rs's cleartext gRPC needs TLS"; return 0 ;;
+      *-grpc-multi-*)
+        printf '%s\n' "clash-rs has no gRPC multi-mode"; return 0 ;;
+      vless-reality-grpc-*)
+        printf '%s\n' "clash-rs's REALITY dial is TCP-only in this matrix"; return 0 ;;
+      http-raw-*)
+        printf '%s\n' "clash-rs at this pin has no HTTP proxy outbound"; return 0 ;;
+      socks-raw-*)
+        printf '%s\n' "clash-rs's SOCKS outbound is not wired in this matrix yet"; return 0 ;;
+      trojan-ws-*|trojan-xhttp-*)
+        printf '%s\n' "clash-rs's Trojan carries only TLS raw, TLS ws and TLS grpc"; return 0 ;;
+      vless-reality-xhttp-*)
+        printf '%s\n' "clash-rs's xhttp dial is not wired against these stream modes"; return 0 ;;
+      *-ws-ed-*)
+        printf '%s\n' "clash-rs's WebSocket early data is not wired in this matrix"; return 0 ;;
+      *reality-edge-*|*reality-ios-*|*reality-android-*|*reality-random-*|*reality-randomized-*|*reality-firefox-*|*reality-safari-*)
+        printf '%s\n' "clash-rs ignores client-fingerprint, so it cannot dial this uTLS REALITY preset"; return 0 ;;
+      shadowsocks-*|shadowsocks2022-*)
+        case "$id" in
+          shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
+          *) printf '%s\n' "clash-rs's Shadowsocks has no stream layer"; return 0 ;;
+        esac ;;
+    esac
+    return 1
+  fi
+  if [[ "$engine" == corduit ]]; then
+    case "$id" in
+      *-mux-*)
+        printf '%s\n' "corduit expresses no Mux.Cool"; return 0 ;;
+      *-quic-*)
+        printf '%s\n' "corduit has no QUIC transport for this protocol"; return 0 ;;
+      anytls-*)
+        printf '%s\n' "corduit at this pin has no AnyTLS"; return 0 ;;
+      hysteria-*|*-hysteria-*)
+        printf '%s\n' "corduit at this pin has no VLESS-over-Hysteria or Hysteria v1"; return 0 ;;
+      *-kcp-*)
+        printf '%s\n' "corduit at this pin has no KCP transport"; return 0 ;;
+      *-httpupgrade-*)
+        printf '%s\n' "corduit at this pin has no HTTPUpgrade transport"; return 0 ;;
+      *-xhttp-*)
+        printf '%s\n' "corduit at this pin has no xhttp transport"; return 0 ;;
+      *-grpc-*)
+        printf '%s\n' "corduit at this pin has no gRPC transport"; return 0 ;;
+      *-encryption-*)
+        printf '%s\n' "corduit at this pin has no VLESS encryption field"; return 0 ;;
+      masque-*|warp-*)
+        printf '%s\n' "corduit at this pin has no MASQUE or WARP carrier"; return 0 ;;
+      wireguard-*)
+        printf '%s\n' "corduit's WireGuard needs the per-engine identity the matrix does not mint for it yet"; return 0 ;;
+      tuic-*|hysteria2-*)
+        printf '%s\n' "corduit's TUIC and Hysteria2 clients are built only under optional features this matrix does not enable"; return 0 ;;
+      shadowsocks2022-*)
+        printf '%s\n' "corduit's Shadowsocks is 2017 AEAD, not 2022"; return 0 ;;
+      trojan-raw-*|trojan-tls-ws-*|trojan-ws-*|trojan-reality-*)
+        printf '%s\n' "corduit's Trojan carries only TLS raw"; return 0 ;;
+      vmess-reality-*)
+        printf '%s\n' "corduit's VMess has no REALITY"; return 0 ;;
+      http-raw-*|socks-raw-*)
+        printf '%s\n' "corduit's HTTP and SOCKS outbounds are not wired in this matrix yet"; return 0 ;;
+      *-ws-ed-*)
+        printf '%s\n' "corduit's WebSocket early data is not wired in this matrix"; return 0 ;;
+      vless-vision-*)
+        printf '%s\n' "corduit declares the Vision flow but sends no Vision framing"; return 0 ;;
+      *reality-edge-*|*reality-ios-*|*reality-random-*|*reality-randomized-*|*reality-firefox-*|*reality-safari-*|*reality-android-*)
+        printf '%s\n' "corduit at this pin cannot dial these uTLS REALITY presets"; return 0 ;;
+      shadowsocks-*)
+        case "$id" in
+          shadowsocks-raw-*) ;;
+          *) printf '%s\n' "corduit's Shadowsocks has no stream layer"; return 0 ;;
+        esac ;;
+    esac
+    case "$id" in
+      vless-raw-*|vless-ws-*|vless-tls-ws-*|vless-quic-*|vless-httpupgrade-*|vless-tls-httpupgrade-*)
+        printf '%s\n' "corduit's VLESS carries only raw TLS or REALITY"; return 0 ;;
+    esac
+    return 1
+  fi
   if [[ "$id" == anytls-* ]]; then
     if [[ "$role" == server && "$engine" != ferrox && "$engine" != sing-box ]]; then
       printf '%s\n' "ferrox and sing-box are the AnyTLS server comparators in this cell"
