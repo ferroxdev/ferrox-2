@@ -2194,7 +2194,7 @@ mod tests {
             vec!["xray-core", "sing-box"],
             "a translated non-Xray dialect joins a custom scenario"
         );
-        assert!(skipped.is_empty());
+        assert_eq!(skipped, Vec::new());
 
         let (names, skipped) = participant_names(&engines, &workload());
         assert_eq!(names, vec!["xray-core", "sing-box"]);
