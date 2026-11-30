@@ -23,6 +23,13 @@ impl UpReader<Connection> {
     }
 }
 
+impl<R: Read> UpReader<R> {
+    /// The octets that rode in behind the head and no caller has read yet.
+    pub(crate) fn riding(&self) -> &[u8] {
+        &self.prefix[self.at..]
+    }
+}
+
 impl<R: Read + crate::proxy::RelayPoll> crate::proxy::RelayPoll for UpReader<R> {
     fn arm_relay_poll(&mut self) {
         self.read.arm_relay_poll();
