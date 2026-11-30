@@ -22,6 +22,8 @@ The `VMess` opening request behind this head is bounded too: `serve_httpupgrade`
 
 The upgrade request writes the configured `httpupgradeSettings.headers` under the same `crate::headers::masked` merge the WebSocket dial uses, with the `ws` default set when the config names none of those names. `httpupgrade::tests::a_configured_header_reaches_the_upgrade_request` holds a configured `X-Custom` and `Sec-Fetch-Mode: websocket` in the head. The configured `Host` is not written twice: it reaches the request line's single `Host` through `outbound_carrier`'s precedence, and the shared merge leaves it to the builder. The header list is a slice borrowed from the parsed settings; the request is still one gathered write.
 
+A configured path that omits the leading slash gains it at config load, matching the reference's `GetNormalizedPath`, so `upgrade` and `/upgrade` produce the same request line. `xray_pb::tests::an_httpupgrade_stream_selects_the_carrier_key` feeds the bridge's `upgrade` through the loader and checks the `/upgrade` that reaches the carrier.
+
 ## Data path
 
 ```mermaid

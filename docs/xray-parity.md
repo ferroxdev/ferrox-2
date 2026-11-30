@@ -43,7 +43,7 @@ What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BIN
 | TCP | implemented |
 | WebSocket (`?ed=` both roles) | implemented |
 | gRPC | implemented, own HTTP/2; the multi-mode dial (`multiMode`), the reference's method-path derivation and the TLS authority fallback are carried, and a custom service without a split serves both message shapes on its one path ([carrier-grpc](function/carrier-grpc.md)) |
-| HTTPUpgrade | implemented, both roles, `?ed=N` carried (row 17) |
+| HTTPUpgrade | implemented, both roles; `?ed=N` is read and stripped, its timing hint ignored ([carrier-httpupgrade](function/carrier-httpupgrade.md)) |
 | xHTTP / SplitHTTP modes (packet-up, stream-up, stream-one, padding/placement) | all three modes both roles: the dial resolves an unstated `mode` and mints the session the hub validates, packets split at `uplinkChunkSize` into body or `X-Data-{i}`/cookie parts, posts paced by `scMinPostsIntervalMs`, and a relay half-close ends the request body ([carrier-xhttp](function/carrier-xhttp.md)) |
 | KCP/mKCP + FinalMask (aes128gcm, header, original) | core implemented; finalmask `fragment` implemented (row 34), other mask types planned |
 | Hysteria v2 transport (network `hysteria`, masquerade surface) | implemented as `vless-hysteria` / `protocol: hysteria` over quiche, both roles (row 20); datagrams, salamander obfs, masquerade site |
@@ -68,7 +68,7 @@ What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BIN
 | OCSP, antireplay, time-window caches | implemented (row 49): OCSP fetch and staple on every lane, plus the VMess session-history cache |
 | Freedom fragment, VLESS encryption fragment | freedom fragment implemented (row 45); VLESS encryption implemented (row 37) |
 | Sniffer (HTTP/TLS/QUIC/bittorrent) + dispatcher sniffer | implemented (engine-sniffing: HTTP/TLS/QUIC/FakeDNS, bittorrent, UDP, plain-HTTP protocol, loopback outbound sniffing and the named inbound's second routing pass are carried) |
-| Config schema for every protocol (`infra/conf`) | ferrox-app's own JSON dialect; the protobuf `xray.core.Config` covers the shapes the http, dokodemo, vmess, vless, trojan, shadowsocks, shadowsocks_2022 and loopback scenarios write, plus the HTTPUpgrade transport (`xray_pb.rs`), every other field refused by number or name |
+| Config schema for every protocol (`infra/conf`) | ferrox-app's own JSON dialect; the protobuf `xray.core.Config` covers the shapes the http, dokodemo, vmess, vless, trojan, shadowsocks, shadowsocks_2022 and loopback scenarios write, plus the HTTPUpgrade transport (`xray_pb.rs`), every other field refused by number or name except the HTTPUpgrade `ed` timing hint, which is accepted and ignored |
 | finalmask: fragment, header/custom, noise, realm, salamander, sudoku, udphop, xdns, xicmp, xmc | `fragment`, `sudoku`, `header-custom` and `xmc` implemented (row 34), salamander on hysteria, mkcp-legacy on KCP; the rest planned (`obfs-finalmask`) |
 
 ## What to build next

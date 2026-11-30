@@ -47,7 +47,7 @@ shapes below:
 | --- | --- | --- |
 | inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`) | **hysteria**, **tun** |
 | outbound protocol | freedom, vmess, vless, trojan (`:302`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`) | **hysteria**, **tun** |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1091`), `httpupgrade` | **http (h2)**, **quic**, **splithttp/xhttp**, **hysteria**, **xdrive** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1248`), `httpupgrade` (`:1254`) | **http (h2)**, **quic**, **splithttp/xhttp**, **hysteria**, **xdrive** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
 hysteria, a tun inbound/outbound, or any of the five missing carriers is
@@ -57,6 +57,7 @@ the config path, not in the engine. Trojan is carried on both sides, gated by
 beyond the scenario shapes, gated by
 `xray_pb::tests::an_httpupgrade_stream_selects_the_carrier_key` and
 `xray_pb::tests::an_httpupgrade_transport_carries_its_host_path_headers_proxy_protocol_and_ed`.
+Its `ed` timing hint is accepted and ignored, as the JSON dialect ignores it.
 This table is the exact boundary.
 
 ## 3. Feature-depth gaps inside carried protocols

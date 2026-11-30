@@ -10531,7 +10531,7 @@ mod tests {
 
     #[test]
     fn an_httpupgrade_stream_selects_the_carrier_key() {
-        let settings = message(&[bytes_field(1, b"example.com"), bytes_field(2, b"/upgrade")]);
+        let settings = message(&[bytes_field(1, b"example.com"), bytes_field(2, b"upgrade")]);
         let transport = message(&[
             bytes_field(
                 2,
@@ -10552,10 +10552,14 @@ mod tests {
             settings.get("host").and_then(Json::as_str),
             Some("example.com")
         );
-        assert_eq!(
-            settings.get("path").and_then(Json::as_str),
-            Some("/upgrade")
-        );
+        assert_eq!(settings.get("path").and_then(Json::as_str), Some("upgrade"));
+        let crate::config::Carrier::HttpUpgrade { path, host } =
+            crate::config::stream_carrier(Some(&json))
+        else {
+            panic!("the bridge output selects the httpupgrade carrier");
+        };
+        assert_eq!(path, "/upgrade");
+        assert_eq!(host, "example.com");
     }
 
     #[test]
