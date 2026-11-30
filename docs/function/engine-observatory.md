@@ -49,7 +49,7 @@ The request is HTTP/1.1 with browser-shaped headers, `Connection: close`, and th
 - **A status map rebuilt on every read.** The burst ring stores each sample's value and instant in slots fixed at construction; a read walks slots and allocates no vector. `a_burst_ring_holds_the_sampling_window_and_puts_without_allocating` holds the slot count and zero allocations. Legacy statuses are one in-place vector, not a map plus a parallel vector.
 - **A per-flow observatory lookup.** The route plan takes one snapshot reference per decision and hands its slice to the balancer; a flow never clones the status vector. The per-balancer weight cache holds computed weights by tag, as the reference's `WeightManager` does.
 
-What was not removed: a selected outbound is built at startup even if no balancer reads it, as the reference's handler exists before the observatory starts; the probe loop still owns one thread per check, as the reference's goroutine does; the legacy status vector keeps every selected tag after a failure because `leastPing` ranks the sentinel. A loopback tag is skipped with one warning: a re-inject has no stream. The Leaf healthcheck door is row 131's other half on [`front-healthcheck`](front-healthcheck.md).
+What was not removed: a selected outbound is built at startup even if no balancer reads it, as the reference's handler exists before the observatory starts; the probe loop still owns one thread per check, as the reference's goroutine does; the legacy status vector keeps every selected tag after a failure because `leastPing` ranks the sentinel. A loopback tag is skipped with one warning: a re-inject has no stream.
 
 ## Time
 

@@ -95,7 +95,7 @@ Against the pinned references, xray-core and sing-box open the platform device a
 | the stack tuning reference | `upstream/sing-box/transport/device`, `upstream/xray-core/proxy/tun/tcp_lightweight.go` |
 | the native fallback | `docs/function/front-tun.md`, `crates/ferrox-app/src/tun.rs` |
 | the system NAT loop, accepted flow and relay | `crates/ferrox-app/src/tun_system.rs` |
-| the kernel-TCP stack shape | `upstream/leaf/leaf/src/proxy/tun`, `upstream/sing-box/option/tun.go` |
+| the kernel-TCP stack shape | `upstream/sing-box/option/tun.go` |
 | the hev comparator's revision | `tun-bench.yml` `hev_ref`, `latest` by default: it resolves the default branch's `HEAD` at dispatch and the identity table records the sha, so a run is replayable by passing that sha back; `hev_ref` pins only hev, so a run using `singbox-head-*` also needs the same Ferrox revision and the recorded `singbox_ref` to compare the same sing-box code |
 
 ## CI scope
