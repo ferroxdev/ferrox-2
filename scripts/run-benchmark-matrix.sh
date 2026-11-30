@@ -197,8 +197,13 @@ selftest_gaps() {
     && { echo "selftest: the randomized vision cell is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ferrox vless-vision-reality-edge-down-8 server >/dev/null \
     && { echo "selftest: the ferrox edge server is skipped" >&2; failed=1; }
-  matrix_engine_skip_reason clash-rs vless-raw-down-8 client >/dev/null \
-    && { echo "selftest: the clash-rs VLESS raw client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-down-8 client \
+    | grep -q "first client write" \
+    || { echo "selftest: the clash-rs VLESS download skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-up-1 client >/dev/null \
+    && { echo "selftest: the clash-rs VLESS upload client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-duplex-8 client >/dev/null \
+    && { echo "selftest: the clash-rs VLESS duplex client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason clash-rs vless-kcp-down-8 client \
     | grep -q "KCP" \
     || { echo "selftest: the clash-rs KCP skip lost its reason" >&2; failed=1; }
