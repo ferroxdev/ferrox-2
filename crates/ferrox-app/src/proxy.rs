@@ -37856,6 +37856,8 @@ impl TcpCopy {
                         self.abandon();
                         return Next::Done;
                     }
+                    #[cfg(unix)]
+                    note_wait_fd_write(wait_key(&self.dst));
                     return Next::Idle;
                 }
                 Err(_) => return self.end(),
@@ -54829,6 +54831,56 @@ mod tests {
             let _ = client.read(&mut sink);
         });
         let _ = drain.join();
+    }
+
+    /// A full raw destination parks the lane on writability, not on the send clock: the step names
+    /// the descriptor the reactor must watch instead of taking a timer turn.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_raw_destination_parks_the_lane_on_writability() {
+        use std::io::Write as _;
+        use std::os::unix::io::AsRawFd;
+
+        let (mut source_peer, source) = std::os::unix::net::UnixStream::pair().expect("pairs");
+        let (mut destination, destination_peer) =
+            std::os::unix::net::UnixStream::pair().expect("pairs");
+        small_buffer(destination.as_raw_fd(), libc::SO_SNDBUF);
+        small_buffer(destination_peer.as_raw_fd(), libc::SO_RCVBUF);
+        destination.set_nonblocking(true).expect("non-blocking");
+        while destination.write(&[0u8; 4096]).is_ok() {}
+        source_peer.set_nonblocking(true).expect("non-blocking");
+        while source_peer.write(&[7u8; 4096]).is_ok() {}
+        source_peer.set_nonblocking(false).expect("blocking");
+
+        let fd = destination.as_raw_fd();
+        let step = crate::proxy::RelayStep::enter();
+        let flow = std::sync::Arc::new(crate::proxy::RelayFinish::new(
+            false,
+            std::sync::Arc::new(|| {}),
+            None,
+        ));
+        let mut copy = TcpCopy::new(
+            crate::conn::Connection::Unix(source.into()),
+            crate::conn::Connection::Unix(destination.into()),
+        );
+        let mut next = Next::More;
+        for _ in 0..10_000 {
+            next = copy.step(&flow);
+            if !matches!(next, Next::More | Next::Retry) {
+                break;
+            }
+        }
+        assert_eq!(next, Next::Idle, "a full destination held the lane");
+        assert!(
+            crate::proxy::write_wait_pending(),
+            "the lane parked without naming its destination"
+        );
+        assert_eq!(
+            crate::proxy::take_wait_fd(),
+            Some(fd),
+            "the lane named the wrong descriptor"
+        );
+        drop(step);
     }
 
     /// A carrier that takes nothing for the stall budget ends the leg where it stands: the parked
