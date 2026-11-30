@@ -12160,43 +12160,55 @@ fn recv_mux_udp(
 
 type UdpTable = HashMap<u16, Arc<UdpMux>>;
 
+#[cfg(not(target_os = "linux"))]
+type MuxUdpReactor = ();
+
 /// The downlink half every mux datagram flow shares: one thread polls all live associations and
-/// writes their `Keep`s, so a cell costs a session rather than a lane per destination.
+/// writes their `Keep`s, so a session costs a thread rather than a lane per destination.
 #[cfg(target_os = "linux")]
 struct MuxUdpReactor {
     sessions: Mutex<Vec<Arc<UdpMux>>>,
+    stop: AtomicBool,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
     start: std::sync::Once,
 }
 
 #[cfg(target_os = "linux")]
-static MUX_UDP_REACTOR: OnceLock<MuxUdpReactor> = OnceLock::new();
-
-#[cfg(target_os = "linux")]
 impl MuxUdpReactor {
-    fn global() -> &'static Self {
-        MUX_UDP_REACTOR.get_or_init(|| Self {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
             sessions: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            thread: Mutex::new(None),
             start: std::sync::Once::new(),
         })
     }
 
-    fn register(&'static self, session: Arc<UdpMux>) {
+    fn register(self: &Arc<Self>, session: Arc<UdpMux>) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.push(session);
         }
-        self.start.call_once(|| {
-            let _ = thread::Builder::new()
+        let reactor = Arc::clone(self);
+        self.start.call_once(move || {
+            let handle = thread::Builder::new()
                 .name("ferrox-mux-udp".to_owned())
-                .spawn(move || self.run());
+                .spawn(move || reactor.run())
+                .ok();
+            if let Ok(mut slot) = self.thread.lock() {
+                *slot = handle;
+            }
         });
     }
 
-    fn run(&'static self) {
+    fn run(&self) {
         use std::os::fd::AsRawFd as _;
         let mut buf = udp_buffer();
         let mut staging = Vec::with_capacity(8192);
         let mut sessions: Vec<Arc<UdpMux>> = Vec::new();
         loop {
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
             if let Ok(mut live) = self.sessions.lock() {
                 live.retain(|session| !session.done.load(Ordering::Relaxed));
                 sessions.clone_from(&live);
@@ -12260,6 +12272,18 @@ impl MuxUdpReactor {
                     Err(_) => session.retire(),
                 }
             }
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn join(&self) {
+        if let Ok(mut slot) = self.thread.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -12333,6 +12357,12 @@ fn serve_mux_wire(
     let mut read_init = 0usize;
     let mut at = 0;
     let mut staging = Vec::with_capacity(8192);
+    #[cfg(target_os = "linux")]
+    let reactor = MuxUdpReactor::new();
+    #[cfg(target_os = "linux")]
+    let reactor_ref = Some(&reactor);
+    #[cfg(not(target_os = "linux"))]
+    let reactor_ref: Option<&Arc<MuxUdpReactor>> = None;
     loop {
         if at >= buf.len() {
             buf.clear();
@@ -12347,6 +12377,8 @@ fn serve_mux_wire(
                 Err(ferrox_core::mux::Error::Short { .. }) => break,
                 Err(_) => {
                     teardown_mux(&table, &udp, &handles, wire, worker);
+                    #[cfg(target_os = "linux")]
+                    reactor.stop();
                     return;
                 }
                 Ok((frame, used)) => {
@@ -12368,6 +12400,7 @@ fn serve_mux_wire(
                         udp_ok,
                         bridge,
                         direct_vless,
+                        reactor_ref,
                     );
                 }
             }
@@ -12385,6 +12418,11 @@ fn serve_mux_wire(
         }
     }
     teardown_mux(&table, &udp, &handles, wire, worker);
+    #[cfg(target_os = "linux")]
+    {
+        reactor.stop();
+        reactor.join();
+    }
 }
 
 fn teardown_mux(
@@ -12449,6 +12487,7 @@ fn handle_mux_frame(
     udp_ok: &MuxUdpOk,
     bridge: Option<&Arc<BridgeLane>>,
     direct_vless: bool,
+    reactor: Option<&Arc<MuxUdpReactor>>,
 ) {
     use ferrox_core::mux::{Network, Status};
     match frame.status {
@@ -12458,7 +12497,7 @@ fn handle_mux_frame(
                 handle_mux_control_new(frame, table, out);
             } else if frame.target.is_some_and(|t| t.network == Network::Udp) {
                 if target.as_ref().is_none_or(|target| udp_ok(target)) {
-                    handle_mux_udp_new(frame, udp, global, out, bridge, direct_vless);
+                    handle_mux_udp_new(frame, udp, global, out, bridge, direct_vless, reactor);
                 } else {
                     send_mux_end(out.wire, out.staging, frame.id);
                 }
@@ -12892,7 +12931,10 @@ fn handle_mux_udp_new(
     out: &mut MuxOut<'_>,
     bridge: Option<&Arc<BridgeLane>>,
     direct_vless: bool,
+    reactor: Option<&Arc<MuxUdpReactor>>,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = reactor;
     let Some(target) = frame.target.and_then(|t| MuxTarget::of(&t)) else {
         return send_mux_end(out.wire, out.staging, frame.id);
     };
@@ -13016,8 +13058,16 @@ fn handle_mux_udp_new(
         });
         #[cfg(target_os = "linux")]
         {
-            let _ = stopped;
-            MuxUdpReactor::global().register(Arc::clone(&session));
+            if let Some(reactor) = reactor {
+                reactor.register(Arc::clone(&session));
+            } else {
+                let Some(reader) = spawn_mux_udp_reader(&session, stopped) else {
+                    session.retire();
+                    send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
+                    return;
+                };
+                out.handles.push(reader);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -13197,7 +13247,6 @@ fn retire_bridge_lane(
     None
 }
 
-#[cfg(not(target_os = "linux"))]
 fn spawn_mux_udp_reader(
     session: &Arc<UdpMux>,
     stopped: std::sync::mpsc::Receiver<()>,
@@ -72587,6 +72636,7 @@ mod tests {
                 &udp_ok,
                 None,
                 false,
+                None,
             );
         };
         feed(new(first_port));
@@ -72651,6 +72701,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72668,6 +72719,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         assert!(
@@ -72713,6 +72765,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72783,6 +72836,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72804,6 +72858,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         drop(old);
@@ -72902,6 +72957,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72927,6 +72983,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         // The replacement's flag can still read false on the old reader; the stop is the ordered signal.
@@ -73841,6 +73898,7 @@ mod tests {
             &udp_ok,
             None,
             false,
+            None,
         );
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
