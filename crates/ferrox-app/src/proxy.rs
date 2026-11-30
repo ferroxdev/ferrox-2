@@ -91808,6 +91808,7 @@ mod poll_relay {
     /// A datagram association on the same worker as the splice flows: the client half is the
     /// VLESS stream and the target half a connected socket, both nonblocking, so the threads a
     /// cell costs are its flows rather than one pool per shape.
+    #[allow(clippy::struct_excessive_bools)]
     struct UdpFlow {
         input: super::UdpFrames<Connection>,
         read_fd: libc::c_int,
@@ -91870,7 +91871,7 @@ mod poll_relay {
             match row {
                 UdpRow::ClientRead => self.read_client(MAX_SPLICE_ROUNDS),
                 UdpRow::UdpWrite => {
-                    self.try_send();
+                    let _ = self.try_send();
                     self.read_client(MAX_SPLICE_ROUNDS);
                 }
                 UdpRow::UdpRead => self.read_udp(MAX_SPLICE_ROUNDS),
@@ -91930,8 +91931,10 @@ mod poll_relay {
                 match self.udp.recv(&mut self.buf) {
                     Ok(n) => {
                         self.awaiting = self.awaiting.saturating_sub(1);
-                        if n > 0 && n <= u16::MAX as usize {
-                            self.out.extend_from_slice(&(n as u16).to_be_bytes());
+                        if n > 0
+                            && let Ok(len) = u16::try_from(n)
+                        {
+                            self.out.extend_from_slice(&len.to_be_bytes());
                             self.out.extend_from_slice(&self.buf[..n]);
                             self.out_at = 0;
                             self.write_client();
@@ -91986,13 +91989,15 @@ mod poll_relay {
         }
 
         fn settle(&mut self) {
-            if self.done {
+            if self.done
+                || !self.uplink_ended
+                || !self.out.is_empty()
+                || !self.up_pending.is_empty()
+            {
                 return;
             }
-            if self.uplink_ended && self.awaiting == 0 && self.out.is_empty() {
-                self.end();
-            } else if self.uplink_ended
-                && self
+            if self.awaiting == 0
+                || self
                     .finish
                     .ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE)
             {
