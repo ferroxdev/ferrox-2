@@ -26,6 +26,10 @@ vless-hysteria-duplex-8|server-threads|1.15|696
 vless-grpc-down-8|server-threads|1.14|696
 vless-kcp-down-8|server-threads|2.10|696
 vless-raw-down-16|server-threads|1.44|696
+# The mixed cell opens eight TCP download flows and eight UDP echo associations; the UDP side
+# peaks the server seven threads above the duplex shape (21 vs 14), and neither the setup queue's
+# pending bound nor the UDP pool's cold start moved it. Run 46447182077 reads 23/11.
+vless-raw-mixed-8|server-threads|2.30|696
 # Run 46278828765 (802115ee, on main's Nagle fix) reads 0.92x of the ceiling, so up-1's legs are clear.
 # The mux lane pool moved this server leg from 0.39 to 0.70-0.82 across runs 46201756150 and
 # 46204554552; the session's per-frame downlink is the remaining cost, so the line is filed.
@@ -34,10 +38,6 @@ vless-raw-mux-duplex-8|server|0.70|389|ceiling
 # extra were the resolver pool starting on the v1.mux.cool marker xray-core-rust names on a TCP
 # request. Serving the marker as a session cleared the threads and that engine's transients, so the
 # 1.42 server-threads line is gone.
-# The down-1 server leg is client-limited: the xray client caps both servers near 200 MiB/s,
-# about 13% of the 1.4-1.6 GiB/s harness ceiling, so the per-cell ceiling normalization reads
-# 0.86x on a run whose two cells' ceilings differ by 11%, while the raw server ratio is 0.96x.
-vless-raw-down-1|server|0.86|486|ceiling
 vless-grpc-multi-down-8|server-threads|1.07|696
 vless-tls-grpc-multi-down-8|server-threads|1.13|696
 vless-reality-grpc-down-8|server-cpu|1.11|696
