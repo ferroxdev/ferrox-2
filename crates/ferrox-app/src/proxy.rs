@@ -45903,7 +45903,6 @@ fn inbound_trojan_keys(inbound: &Json) -> std::sync::Arc<[[u8; 56]]> {
             clients
                 .iter()
                 .filter_map(|client| client.get("password").and_then(Json::as_str))
-                .filter(|password| !password.is_empty())
                 .map(trojan_key)
                 .collect()
         });
@@ -45925,10 +45924,7 @@ fn inbound_trojan_accounts(inbound: &Json) -> std::sync::Arc<[InboundAccount]> {
         .and_then(Json::as_arr)
     {
         for client in clients {
-            let Some(password) = client.get("password").and_then(Json::as_str) else {
-                continue;
-            };
-            if password.is_empty() {
+            if client.get("password").and_then(Json::as_str).is_none() {
                 continue;
             }
             accounts.push(InboundAccount {
@@ -69098,9 +69094,10 @@ mod tests {
         let empty_trojan_password =
             crate::json::parse(r#"{"protocol":"trojan","settings":{"clients":[{"password":""}]}}"#)
                 .expect("parses");
-        assert!(
-            inbound_trojan_keys(&empty_trojan_password).is_empty(),
-            "a trojan client with an empty password is not served"
+        assert_eq!(
+            inbound_trojan_keys(&empty_trojan_password).as_ref(),
+            [trojan_key("")],
+            "the reference serves the key an empty password hashes to"
         );
         let shadowsocks =
             crate::json::parse(r#"{"protocol":"shadowsocks","settings":{"method":"aes-256-gcm"}}"#)

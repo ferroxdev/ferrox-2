@@ -47,7 +47,7 @@ shapes the gated scenarios use:
 | --- | --- | --- |
 | inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`) | **hysteria**, **tun** |
 | outbound protocol | freedom, vmess, vless, trojan (`:302`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`) | **hysteria**, **tun** |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1086`) | **http (h2)**, **quic**, **httpupgrade**, **splithttp/xhttp**, **hysteria**, **xdrive** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1091`) | **http (h2)**, **quic**, **httpupgrade**, **splithttp/xhttp**, **hysteria**, **xdrive** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
 hysteria, a tun inbound/outbound, or any of the six missing carriers is

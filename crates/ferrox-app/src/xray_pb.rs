@@ -7745,6 +7745,28 @@ mod tests {
     }
 
     #[test]
+    fn a_trojan_account_without_a_password_is_the_empty_one() {
+        let account = typed("xray.proxy.trojan.Account", &[]);
+        let settings = bytes_field(1, &trojan_user_pb(&account, None, None));
+        let json = to_json(&config(
+            &trojan_inbound_pb(5000, &settings),
+            &freedom_outbound(),
+        ))
+        .expect("the empty account decodes");
+        let password = json
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .and_then(|inbounds| inbounds.first())
+            .and_then(|inbound| inbound.get("settings"))
+            .and_then(|settings| settings.get("clients"))
+            .and_then(Json::as_arr)
+            .and_then(|clients| clients.first())
+            .and_then(|client| client.get("password"))
+            .and_then(Json::as_str);
+        assert_eq!(password, Some(""));
+    }
+
+    #[test]
     fn a_trojan_user_with_a_foreign_account_is_refused() {
         let account = typed(
             "xray.proxy.vless.Account",
