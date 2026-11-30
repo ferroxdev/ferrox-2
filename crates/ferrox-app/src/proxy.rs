@@ -62940,9 +62940,19 @@ mod tests {
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            while let Ok((n, src)) = echo.recv_from(&mut buf) {
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
+            loop {
+                match echo.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if echo.send_to(&buf[..n], src).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -63169,9 +63179,19 @@ mod tests {
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            while let Ok((n, src)) = echo.recv_from(&mut buf) {
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
+            loop {
+                match echo.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if echo.send_to(&buf[..n], src).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -65948,8 +65968,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((read, from)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (read, from) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..read], from).is_err() {
                     return;
@@ -66004,8 +66033,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((read, from)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (read, from) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 thread::sleep(delay);
                 if echo.send_to(&buf[..read], from).is_err() {
@@ -68825,8 +68863,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -69527,8 +69574,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -69607,8 +69663,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -69707,8 +69772,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -69762,8 +69836,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -69832,8 +69915,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -69967,8 +70059,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -70095,8 +70196,17 @@ mod tests {
             thread::spawn(move || {
                 let mut buf = vec![0u8; UDP_BUF];
                 loop {
-                    let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                        return;
+                    let (n, src) = match echo.recv_from(&mut buf) {
+                        Ok(pair) => pair,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
                     };
                     if echo.send_to(&buf[..n], src).is_err() {
                         return;
@@ -70146,8 +70256,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -70223,8 +70342,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -70480,8 +70608,17 @@ mod tests {
             thread::spawn(move || {
                 let mut buf = vec![0u8; UDP_BUF];
                 loop {
-                    let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                        return;
+                    let (n, src) = match echo.recv_from(&mut buf) {
+                        Ok(pair) => pair,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return,
                     };
                     if echo.send_to(&buf[..n], src).is_err() {
                         return;
@@ -70573,8 +70710,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -70622,8 +70768,17 @@ mod tests {
             let mut held = Vec::new();
             let mut buf = vec![0u8; UDP_BUF];
             while held.len() < 2 {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 held.push((buf[..n].to_vec(), src));
             }
@@ -71211,9 +71366,19 @@ mod tests {
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            while let Ok((n, src)) = echo.recv_from(&mut buf) {
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
+            loop {
+                match echo.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if echo.send_to(&buf[..n], src).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -71275,12 +71440,22 @@ mod tests {
         let record = Arc::clone(&first_sources);
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            while let Ok((n, src)) = first.recv_from(&mut buf) {
-                if let Ok(mut sources) = record.lock() {
-                    sources.push(src);
-                }
-                if first.send_to(&buf[..n], src).is_err() {
-                    return;
+            loop {
+                match first.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if let Ok(mut sources) = record.lock() {
+                            sources.push(src);
+                        }
+                        if first.send_to(&buf[..n], src).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -71288,9 +71463,19 @@ mod tests {
         let second_port = second.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            while let Ok((n, src)) = second.recv_from(&mut buf) {
-                if second.send_to(&buf[..n], src).is_err() {
-                    return;
+            loop {
+                match second.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if second.send_to(&buf[..n], src).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -71469,9 +71654,19 @@ mod tests {
         let echo_addr = echo.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
-            while let Ok((n, src)) = echo.recv_from(&mut buf) {
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
+            loop {
+                match echo.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        if echo.send_to(&buf[..n], src).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -71635,8 +71830,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -71714,8 +71918,17 @@ mod tests {
             let mut held = Vec::new();
             let mut buf = vec![0u8; UDP_BUF];
             while held.len() < 2 {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 held.push((buf[..n].to_vec(), src));
             }
@@ -71920,8 +72133,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -75332,8 +75554,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -75396,8 +75627,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -76958,8 +77198,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -77069,8 +77318,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -77306,8 +77564,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -81674,16 +81941,36 @@ mod tests {
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while let Ok((n, from)) = echo.recv_from(&mut buf) {
-                let _ = echo.send_to(&buf[..n], from);
+            loop {
+                match echo.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        let _ = echo.send_to(&buf[..n], from);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
             }
         });
         let other = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let other_port = other.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while let Ok((n, from)) = other.recv_from(&mut buf) {
-                let _ = other.send_to(&buf[..n], from);
+            loop {
+                match other.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        let _ = other.send_to(&buf[..n], from);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
             }
         });
         let (port, roots) = hysteria_v1_loop("v1-auth");
@@ -82853,8 +83140,18 @@ mod tests {
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while let Ok((n, src)) = target.recv_from(&mut buf) {
-                let _ = target.send_to(&buf[..n], src);
+            loop {
+                match target.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let _ = target.send_to(&buf[..n], src);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
             }
         });
         let association = udp_association(|conn| serve_socks(conn, &freedom(), &no_accounts()))
@@ -82881,8 +83178,18 @@ mod tests {
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while let Ok((n, src)) = target.recv_from(&mut buf) {
-                let _ = target.send_to(&buf[..n], src);
+            loop {
+                match target.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let _ = target.send_to(&buf[..n], src);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
             }
         });
         // The door's own socket is bound here, so the port is held before the client can send into it.
@@ -82942,8 +83249,18 @@ mod tests {
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while let Ok((n, src)) = target.recv_from(&mut buf) {
-                let _ = target.send_to(&buf[..n], src);
+            loop {
+                match target.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let _ = target.send_to(&buf[..n], src);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
             }
         });
         let server = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -83629,8 +83946,18 @@ mod tests {
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
-            while let Ok((n, src)) = target.recv_from(&mut buf) {
-                let _ = target.send_to(&buf[..n], src);
+            loop {
+                match target.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let _ = target.send_to(&buf[..n], src);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
             }
         });
         // The upstream: the socks front, whose own datagram lane carries the echo.
@@ -85724,8 +86051,17 @@ mod tests {
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
             loop {
-                let Ok((n, src)) = echo.recv_from(&mut buf) else {
-                    return;
+                let (n, src) = match echo.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
                 };
                 if echo.send_to(&buf[..n], src).is_err() {
                     return;
@@ -95266,9 +95602,20 @@ mod reverse_tests {
                 let dest = echo.local_addr().expect("echo addr");
                 thread::spawn(move || {
                     let mut buf = [0u8; 512];
-                    while let Ok((n, from)) = echo.recv_from(&mut buf) {
-                        if echo.send_to(&buf[..n], from).is_err() {
-                            return;
+                    loop {
+                        match echo.recv_from(&mut buf) {
+                            Ok((n, from)) => {
+                                if echo.send_to(&buf[..n], from).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::WouldBlock
+                                ) => {}
+                            Err(_) => return,
                         }
                     }
                 });
