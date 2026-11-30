@@ -1783,6 +1783,19 @@ fn hysteria_transport(bytes: &[u8]) -> Result<Json, String> {
             _ => return Err(reader.refuse(field, wire)),
         }
     }
+    let is_file = masq_type.eq_ignore_ascii_case("file");
+    let is_proxy = masq_type.eq_ignore_ascii_case("proxy");
+    let is_string =
+        masq_type.eq_ignore_ascii_case("string") || masq_type.eq_ignore_ascii_case("response");
+    if is_file && masq_file.is_empty() {
+        masq_file.push('.');
+    }
+    if is_string && masq_string_status_code != 0 && !(100..=999).contains(&masq_string_status_code)
+    {
+        return Err(format!(
+            "xray.transport.internet.hysteria.Config: status code {masq_string_status_code} is outside 100..=999"
+        ));
+    }
     let mut pairs = vec![("version", Json::Num(2.0))];
     if !auth.is_empty() {
         pairs.push(("auth", Json::Str(auth)));
@@ -1796,7 +1809,7 @@ fn hysteria_transport(bytes: &[u8]) -> Result<Json, String> {
     if !masq_file.is_empty() {
         pairs.push(("masqFile", Json::Str(masq_file)));
     }
-    if !masq_url.is_empty() {
+    if !masq_url.is_empty() || is_proxy {
         pairs.push(("masqUrl", Json::Str(masq_url)));
     }
     if masq_url_rewrite_host {
@@ -10722,6 +10735,99 @@ mod tests {
                 body: b"<html>cover</html>".to_vec(),
             }
         );
+    }
+
+    #[test]
+    fn a_hysteria_masquerade_flag_follows_its_field() {
+        for (field, flag) in [
+            (7, "masqUrlRewriteHost"),
+            (8, "masqUrlXForwarded"),
+            (9, "masqUrlInsecure"),
+        ] {
+            let settings = message(&[varint_field(field, 1)]);
+            let raw = message(&[
+                bytes_field(
+                    2,
+                    &typed("xray.transport.internet.hysteria.Config", &settings),
+                ),
+                bytes_field(3, b"hysteria"),
+            ]);
+            let (json, _) = transport_config(&raw).expect("the transport decodes");
+            let json = json.expect("hysteria settings");
+            assert_eq!(json.get(flag).and_then(Json::as_bool), Some(true));
+            for other in ["masqUrlRewriteHost", "masqUrlXForwarded", "masqUrlInsecure"] {
+                if other != flag {
+                    assert_eq!(json.get(other), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hysteria_empty_masquerade_target_keeps_the_reference_default() {
+        let file_settings = message(&[bytes_field(4, b"file")]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.hysteria.Config", &file_settings),
+            ),
+            bytes_field(3, b"hysteria"),
+        ]);
+        let (json, _) = transport_config(&raw).expect("the transport decodes");
+        let json = json.expect("hysteria settings");
+        assert_eq!(json.get("masqFile").and_then(Json::as_str), Some("."));
+        let stream = object(vec![("hysteriaSettings", json)]);
+        assert_eq!(
+            crate::config::masquerade_from_stream(Some(&stream)),
+            ferrox_core::hysteria::Masquerade::File {
+                dir: ".".to_owned()
+            }
+        );
+
+        let proxy_settings = message(&[bytes_field(4, b"proxy")]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.hysteria.Config", &proxy_settings),
+            ),
+            bytes_field(3, b"hysteria"),
+        ]);
+        let (json, _) = transport_config(&raw).expect("the transport decodes");
+        let json = json.expect("hysteria settings");
+        assert_eq!(json.get("masqUrl").and_then(Json::as_str), Some(""));
+        let stream = object(vec![("hysteriaSettings", json)]);
+        assert_eq!(
+            crate::config::masquerade_from_stream(Some(&stream)),
+            ferrox_core::hysteria::Masquerade::Proxy {
+                url: String::new(),
+                rewrite_host: false,
+                x_forwarded: false,
+                insecure: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_hysteria_transport_refuses_a_reserved_field_and_an_impossible_status() {
+        let reserved = message(&[varint_field(1, 1)]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.hysteria.Config", &reserved),
+            ),
+            bytes_field(3, b"hysteria"),
+        ]);
+        assert!(transport_config(&raw).is_err());
+
+        let status = message(&[bytes_field(4, b"string"), varint_field(12, 1000)]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.hysteria.Config", &status),
+            ),
+            bytes_field(3, b"hysteria"),
+        ]);
+        assert!(transport_config(&raw).is_err());
     }
 
     #[test]
