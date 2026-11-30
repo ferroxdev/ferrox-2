@@ -1488,11 +1488,13 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<TuicOut>, String> {
         Some("quic") => RelayMode::Quic,
         Some(other) => return Err(format!("tuic udp_relay_mode `{other}` is not carried")),
     };
-    let cc = field("congestion_control")
-        .or_else(|| field("congestionControl"))
-        .and_then(Json::as_str)
-        .filter(|value| !value.is_empty())
-        .map(|name| quiche_cc(name).to_owned());
+    let cc = Some(
+        field("congestion_control")
+            .or_else(|| field("congestionControl"))
+            .and_then(Json::as_str)
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| "bbr".to_owned(), |name| quiche_cc(name).to_owned()),
+    );
     if let Some(name) = cc.as_deref()
         && !matches!(name, "cubic" | "reno" | "bbr")
     {
@@ -3185,6 +3187,18 @@ mod tests {
         assert_eq!((out.address.as_str(), out.port), ("tuic.test", 443));
         assert_eq!(out.mode, RelayMode::Quic);
         assert!(out.zero_rtt);
+    }
+
+    #[test]
+    fn a_tuic_outbound_defaults_to_the_reference_congestion() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"tuic","settings":{"servers":[{"address":"tuic.test","server_port":443,"uuid":"00112233-4455-6677-8899-aabbccddeeff","password":"secret"}]},"streamSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}]}"#,
+        )
+        .expect("parses");
+        let out = outbound(&root)
+            .expect("the outbound is read")
+            .expect("a tuic outbound");
+        assert_eq!(out.cc.as_deref(), Some("bbr"));
     }
 
     /// A uni read carrying three packets hands them over as three slices of one buffer: one
