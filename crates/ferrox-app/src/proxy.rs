@@ -92381,7 +92381,7 @@ mod poll_relay {
         }
         let read_fd = client_read.as_raw_fd();
         let write_fd = client_write.as_raw_fd();
-        let flow = UdpFlow {
+        let mut flow = UdpFlow {
             input: super::UdpFrames::new(carried, client_read),
             read_fd,
             write: client_write,
@@ -92398,6 +92398,7 @@ mod poll_relay {
             reply_done: false,
             done: false,
         };
+        flow.read_client(MAX_SPLICE_ROUNDS);
         worker.push(Job::Udp(flow));
         true
     }
