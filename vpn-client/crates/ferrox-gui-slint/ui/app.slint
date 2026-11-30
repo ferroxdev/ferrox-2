@@ -463,6 +463,7 @@ export component AppWindow inherits Window {
     in-out property <[string]> lane-regions: [];
     in-out property <string> foxy-email: "";
     in-out property <string> foxy-password: "";
+    in-out property <string> foxy-text: "";
 
     in-out property <string> dns-servers: "1.1.1.1, 8.8.8.8";
     in-out property <string> dns-doh: "";
@@ -504,6 +505,8 @@ export component AppWindow inherits Window {
     callback apply-lane();
     callback quick-lane(int);
     callback connect-foxy();
+    callback connect-foxy-text(string);
+    callback paste-foxy();
     callback fetch-lane-regions(int);
     callback save-foxy-account();
     callback select-lane-region(string);
@@ -748,7 +751,7 @@ export component AppWindow inherits Window {
                 }
 
                 Card {
-                    height: 178px;
+                    height: 228px;
                     VerticalLayout {
                         padding: 16px; spacing: 10px;
                         HorizontalLayout {
@@ -757,29 +760,46 @@ export component AppWindow inherits Window {
                             Text { text: "Active: " + root.lane-name; color: Theme.text; font-size: 11px; vertical-alignment: center; }
                         }
                         Text {
-                            text: "Connect in one click. Foxy opens its account dialog when needed; WARP modes live in Settings.";
+                            text: "One click connects. Region, WARP mode, UDP, and chaining apply to the lane you pick.";
                             color: Theme.muted; font-size: 11px; wrap: word-wrap;
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            GhostButton { text: "WARP"; width: 100px; clicked => { root.quick-lane(5); } }
-                            GhostButton { text: "Psiphon"; width: 110px; clicked => { root.quick-lane(3); } }
-                            GhostButton { text: "Psiphon CDN"; width: 130px; clicked => { root.quick-lane(4); } }
-                            GhostButton { text: "VeePN"; width: 100px; clicked => { root.quick-lane(2); } }
-                            GhostButton { text: "Foxy"; width: 100px; clicked => { root.quick-lane(1); } }
+                            GhostButton { text: "WARP"; width: 88px; clicked => { root.quick-lane(5); } }
+                            GhostButton { text: "Psiphon"; width: 96px; clicked => { root.quick-lane(3); } }
+                            GhostButton { text: "Psiphon CDN"; width: 118px; clicked => { root.quick-lane(4); } }
+                            GhostButton { text: "VeePN"; width: 90px; clicked => { root.quick-lane(2); } }
+                            GhostButton { text: "Foxy"; width: 88px; clicked => { root.quick-lane(1); } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
                             Text { text: "REGION"; color: Theme.muted; font-size: 10px; font-weight: 700; vertical-alignment: center; }
-                            LineEdit { text <=> root.lane-region; placeholder-text: "auto"; width: 74px; }
+                            LineEdit { text <=> root.lane-region; placeholder-text: "auto"; width: 62px; }
                             ComboBox {
                                 model: root.lane-regions;
-                                width: 190px;
+                                width: 176px;
                                 selected(value) => { root.select-lane-region(value); }
                             }
                             GhostButton { text: "Fetch"; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                             CheckBox { text: "Chain through WARP"; checked <=> root.lane-chain-warp; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "WARP MODE"; color: Theme.muted; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                            ComboBox {
+                                model: ["Auto", "WireGuard", "MASQUE", "Gool", "Gool classic", "MIM"];
+                                current-index <=> root.lane-warp-mode-index;
+                                width: 132px;
+                            }
+                            Text { text: "UDP"; color: Theme.muted; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                            ComboBox {
+                                model: ["Lane default", "Direct", "Block", "WARP", "Psiphon", "Psiphon CDN"];
+                                current-index <=> root.lane-udp-index;
+                                width: 132px;
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            GhostButton { text: "Open lane editor"; clicked => { root.page = 1; } }
                         }
                     }
                 }
@@ -1500,21 +1520,46 @@ export component AppWindow inherits Window {
         VerticalLayout {
             alignment: center;
             Card {
-                width: 500px; height: 330px;
+                width: 560px; height: 408px;
                 VerticalLayout {
-                    padding: 20px; spacing: 10px;
+                    padding: 20px; spacing: 9px;
                     Text { text: "Use Foxy"; color: Theme.text; font-size: 18px; font-weight: 800; }
-                    Text { text: "Enter the Foxy account once. The client saves it privately and connects immediately."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
-                    FieldLabel { text: "EMAIL"; }
-                    LineEdit { text <=> root.foxy-email; placeholder-text: "you@example.com"; }
-                    FieldLabel { text: "PASSWORD"; }
-                    LineEdit { text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
-                    Text { text: "Already have a foxy link or config? Import it instead."; color: Theme.muted; font-size: 10px; wrap: word-wrap; }
+                    Text { text: "Enter the account once, or paste a foxy:// link, a Foxy JSON config, or FOXY_EMAIL/FOXY_PASS. The client saves it privately and connects immediately."; color: Theme.muted; font-size: 11px; wrap: word-wrap; height: 44px; vertical-alignment: top; }
+                    HorizontalLayout {
+                        spacing: 10px; height: 150px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 5px;
+                            FieldLabel { text: "EMAIL"; }
+                            LineEdit { text <=> root.foxy-email; placeholder-text: "you@example.com"; }
+                            FieldLabel { text: "PASSWORD"; }
+                            LineEdit { text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 5px;
+                            FieldLabel { text: "LINK OR CONFIG (OPTIONAL)"; }
+                            TextEdit {
+                                text <=> root.foxy-text;
+                                vertical-stretch: 1;
+                                placeholder-text: "foxy://EMAIL:PASSWORD?country=US&city=SFO\n{ \"protocol\": \"foxy\", … }";
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        GhostButton { text: "Paste clipboard"; clicked => { root.paste-foxy(); } }
+                        Text { text: "Use either the fields or the pasted text."; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                         GhostButton { text: "Cancel"; clicked => { root.show-foxy = false; } }
-                        PrimaryButton { text: "Connect"; clicked => { root.connect-foxy(); } }
+                        PrimaryButton { text: "Connect"; clicked => {
+                            if (root.foxy-text != "") {
+                                root.connect-foxy-text(root.foxy-text);
+                            } else {
+                                root.connect-foxy();
+                            }
+                        } }
                     }
                 }
             }

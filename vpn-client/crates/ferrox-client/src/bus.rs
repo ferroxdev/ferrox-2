@@ -57,6 +57,7 @@ pub enum Command {
     FetchLaneRegions(LaneKind),
     SaveFoxyAccount(Box<FoxyAccount>),
     ConnectFoxy(Box<FoxyAccount>),
+    ConnectFoxyText(String),
     ValidateConfig {
         text: String,
         format: String,

@@ -580,6 +580,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         if kind.is_off() {
             return;
         }
+        if kind.needs_region() {
+            h.post(Command::FetchLaneRegions(kind));
+        }
         if kind == LaneKind::Foxy && ui.get_foxy_email().trim().is_empty() {
             ui.set_show_foxy(true);
             return;
@@ -589,6 +592,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         h.post(Command::QuickConnectLane(Box::new(lane)));
     });
     let h = handle.clone();
+    let s = state.clone();
     let weak = ui.as_weak();
     ui.on_connect_foxy(move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -597,11 +601,46 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             password: ui.get_foxy_password().to_string(),
         };
         if account.email.is_empty() || account.password.is_empty() {
+            show_toast(
+                &ui,
+                "Enter the Foxy email and password, or paste a link/config.".to_owned(),
+                2,
+                &s.toast_seq,
+            );
             return;
         }
         ui.set_foxy_password("".into());
         ui.set_show_foxy(false);
         h.post(Command::ConnectFoxy(Box::new(account)));
+    });
+    let h = handle.clone();
+    let s = state.clone();
+    let weak = ui.as_weak();
+    ui.on_connect_foxy_text(move |text| {
+        let Some(ui) = weak.upgrade() else { return };
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            show_toast(
+                &ui,
+                "Paste a Foxy link or config first.".to_owned(),
+                2,
+                &s.toast_seq,
+            );
+            return;
+        }
+        ui.set_foxy_password("".into());
+        ui.set_foxy_text("".into());
+        ui.set_show_foxy(false);
+        h.post(Command::ConnectFoxyText(text));
+    });
+    let s = state.clone();
+    let weak = ui.as_weak();
+    ui.on_paste_foxy(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+            Ok(text) => ui.set_foxy_text(text.into()),
+            Err(error) => show_toast(&ui, format!("clipboard: {error}"), 2, &s.toast_seq),
+        }
     });
     let h = handle.clone();
     ui.on_fetch_lane_regions(move |index| {
@@ -610,6 +649,10 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let weak = ui.as_weak();
     ui.on_select_lane_region(move |value| {
         let Some(ui) = weak.upgrade() else { return };
+        if value == "Automatic" {
+            ui.set_lane_region("".into());
+            return;
+        }
         let code = value.split(" — ").next().unwrap_or(&value);
         ui.set_lane_region(code.into());
     });
@@ -821,21 +864,17 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) {
             ui.set_foxy_email(email.into());
         }
         Event::LaneRegions { kind: _, regions } => {
-            let codes: Vec<slint::SharedString> = regions
-                .iter()
-                .map(|region| {
-                    if region.name.is_empty() || region.name == region.code {
-                        region.code.clone()
-                    } else {
-                        format!("{} — {}", region.code, region.name)
-                    }
-                    .into()
-                })
-                .collect();
+            let mut codes: Vec<slint::SharedString> = Vec::with_capacity(regions.len() + 1);
+            codes.push("Automatic".into());
+            codes.extend(regions.iter().map(|region| {
+                if region.name.is_empty() || region.name == region.code {
+                    region.code.clone()
+                } else {
+                    format!("{} — {}", region.code, region.name)
+                }
+                .into()
+            }));
             ui.set_lane_regions(ModelRc::new(VecModel::from(codes)));
-            if !regions.is_empty() && ui.get_lane_region().is_empty() {
-                ui.set_lane_region(regions[0].code.clone().into());
-            }
         }
         Event::Update {
             current,

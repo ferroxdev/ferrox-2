@@ -137,7 +137,7 @@ const DIAL_ATTEMPTS: usize = 64;
 const DIAL_WORKERS: usize = 10;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
-const FLOW_STACK: usize = 128 * 1024;
+const FLOW_STACK: usize = 512 * 1024;
 
 static NO_CREDENTIAL: Credential = Credential {
     user: String::new(),

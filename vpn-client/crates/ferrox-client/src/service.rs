@@ -236,6 +236,7 @@ impl Service {
             Command::FetchLaneRegions(kind) => self.fetch_lane_regions(kind),
             Command::SaveFoxyAccount(account) => self.save_foxy_account(*account),
             Command::ConnectFoxy(account) => self.connect_foxy(*account),
+            Command::ConnectFoxyText(text) => self.connect_foxy_text(&text),
             Command::ValidateConfig { text, format } => self.validate_config(&text, &format),
             Command::Backup(path) => self.backup(path),
             Command::Restore(path) => self.restore(path),
@@ -1046,21 +1047,60 @@ impl Service {
         self.connect();
     }
 
-    fn apply_foxy_import(&mut self, import: config::FoxyImport) {
-        match config::save_foxy_account(&import.account, import.token.as_deref()) {
-            Ok(()) => {
-                let email = import.account.email;
-                let lane = import.lane.unwrap_or_else(|| {
+    fn connect_foxy_text(&mut self, text: &str) {
+        if self.state.is_busy() {
+            self.toast(ToastLevel::Info, "a connection is already in progress");
+            return;
+        }
+        match config::parse_foxy_account(text) {
+            Ok(Some(import)) => {
+                let lane = import.lane.clone().unwrap_or_else(|| {
                     let mut lane = self.store.settings.lane.clone();
                     lane.kind = LaneKind::Foxy;
                     lane
                 });
-                self.set_lane(lane);
+                if let Err(error) =
+                    config::save_foxy_account(&import.account, import.token.as_deref())
+                {
+                    self.toast(ToastLevel::Error, error);
+                    return;
+                }
+                let email = import.account.email;
                 self.events.emit(Event::FoxyAccount { email });
+                self.store.settings.lane = lane;
+                self.save();
+                self.publish_settings();
+                if self.state.is_connected() {
+                    self.disconnect();
+                }
+                self.connect();
+                if matches!(self.state, ConnectionState::Failed(_)) {
+                    return;
+                }
                 self.toast(ToastLevel::Success, "Foxy account imported");
             }
+            Ok(None) => self.toast(
+                ToastLevel::Error,
+                "paste a foxy:// link, a Foxy config, or FOXY_EMAIL/FOXY_PASS credentials",
+            ),
             Err(error) => self.toast(ToastLevel::Error, error),
         }
+    }
+
+    fn apply_foxy_import(&mut self, import: config::FoxyImport) {
+        let lane = import.lane.clone().unwrap_or_else(|| {
+            let mut lane = self.store.settings.lane.clone();
+            lane.kind = LaneKind::Foxy;
+            lane
+        });
+        if let Err(error) = config::save_foxy_account(&import.account, import.token.as_deref()) {
+            self.toast(ToastLevel::Error, error);
+            return;
+        }
+        let email = import.account.email;
+        self.events.emit(Event::FoxyAccount { email });
+        self.set_lane(lane);
+        self.toast(ToastLevel::Success, "Foxy account imported");
     }
 
     fn set_lane(&mut self, lane: LaneSettings) {

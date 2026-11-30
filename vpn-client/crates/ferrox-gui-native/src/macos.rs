@@ -134,6 +134,7 @@ struct ControllerIvars {
     foxy_email: Retained<NSTextField>,
     foxy_password: Retained<NSSecureTextField>,
     foxy_save: Retained<NSButton>,
+    foxy_clipboard: Retained<NSButton>,
     favorite: Retained<NSButton>,
     profile_filter: RefCell<String>,
     visible_profiles: RefCell<Vec<u64>>,
@@ -485,10 +486,27 @@ define_class!(
         fn select_lane_region(&self, _sender: &AnyObject) {
             if let Some(title) = self.ivars().lane_regions.titleOfSelectedItem() {
                 let title = title.to_string();
+                if title == "Automatic" {
+                    self.ivars()
+                        .lane_region
+                        .setStringValue(&NSString::from_str(""));
+                    return;
+                }
                 let code = title.split(" — ").next().unwrap_or(&title);
                 self.ivars()
                     .lane_region
                     .setStringValue(&NSString::from_str(code));
+            }
+        }
+
+        #[unsafe(method(useFoxyClipboard:))]
+        fn use_foxy_clipboard(&self, _sender: &AnyObject) {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            if let Some(text) = pasteboard.stringForType(unsafe { NSPasteboardTypeString }) {
+                let text = text.to_string();
+                if !text.trim().is_empty() {
+                    let _ = self.ivars().handle.send(Command::ConnectFoxyText(text));
+                }
             }
         }
 
@@ -518,6 +536,9 @@ define_class!(
                 "Foxy" => LaneKind::Foxy,
                 _ => return,
             };
+            if kind.needs_region() {
+                let _ = self.ivars().handle.send(Command::FetchLaneRegions(kind));
+            }
             if kind == LaneKind::Foxy
                 && self
                     .ivars()
@@ -527,11 +548,17 @@ define_class!(
                     .trim()
                     .is_empty()
             {
-                if let Some(account) = prompt_foxy_account() {
-                    let _ = self
-                        .ivars()
-                        .handle
-                        .send(Command::ConnectFoxy(Box::new(account)));
+                match prompt_foxy_account() {
+                    Some(FoxyPrompt::Account(account)) => {
+                        let _ = self
+                            .ivars()
+                            .handle
+                            .send(Command::ConnectFoxy(Box::new(account)));
+                    }
+                    Some(FoxyPrompt::Text(text)) => {
+                        let _ = self.ivars().handle.send(Command::ConnectFoxyText(text));
+                    }
+                    None => {}
                 }
                 return;
             }
@@ -1274,11 +1301,24 @@ impl Controller {
         };
         foxy_save.setFrame(rect(460.0, 60.0, 120.0, 30.0));
 
+        let foxy_clipboard = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Use copied link"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        foxy_clipboard.setFrame(rect(590.0, 60.0, 170.0, 30.0));
+        foxy_clipboard.setToolTip(Some(&NSString::from_str(
+            "Connect with a copied foxy:// link, Foxy JSON config, or FOXY_EMAIL/FOXY_PASS credentials.",
+        )));
+
         let foxy_hint = NSTextField::labelWithString(
-            &NSString::from_str("Paste a foxy link/config to Import."),
+            &NSString::from_str("Save email+password, or paste one link/config into Import."),
             mtm,
         );
-        foxy_hint.setFrame(rect(590.0, 66.0, 190.0, 18.0));
+        foxy_hint.setFrame(rect(20.0, 36.0, 600.0, 18.0));
         foxy_hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         foxy_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
@@ -1851,6 +1891,7 @@ impl Controller {
         profiles_panel.addSubview(&foxy_email);
         profiles_panel.addSubview(&foxy_password);
         profiles_panel.addSubview(&foxy_save);
+        profiles_panel.addSubview(&foxy_clipboard);
         profiles_panel.addSubview(&foxy_hint);
         subscriptions_panel.addSubview(&subscription_label);
         subscriptions_panel.addSubview(&subscription);
@@ -2042,6 +2083,7 @@ impl Controller {
             foxy_email,
             foxy_password,
             foxy_save,
+            foxy_clipboard,
             favorite,
             profile_filter: RefCell::new(String::new()),
             visible_profiles: RefCell::new(Vec::new()),
@@ -2144,6 +2186,9 @@ impl Controller {
             self.ivars()
                 .foxy_save
                 .setAction(Some(sel!(saveFoxyAccount:)));
+            self.ivars()
+                .foxy_clipboard
+                .setAction(Some(sel!(useFoxyClipboard:)));
             self.ivars()
                 .lane_regions
                 .setAction(Some(sel!(selectLaneRegion:)));
@@ -2646,6 +2691,9 @@ impl Controller {
             }
             Event::LaneRegions { kind: _, regions } => {
                 self.ivars().lane_regions.removeAllItems();
+                self.ivars()
+                    .lane_regions
+                    .addItemWithTitle(&NSString::from_str("Automatic"));
                 for region in &regions {
                     let title = if region.name.is_empty() || region.name == region.code {
                         region.code.clone()
@@ -2655,18 +2703,6 @@ impl Controller {
                     self.ivars()
                         .lane_regions
                         .addItemWithTitle(&NSString::from_str(&title));
-                }
-                if let Some(first) = regions.first()
-                    && self
-                        .ivars()
-                        .lane_region
-                        .stringValue()
-                        .to_string()
-                        .is_empty()
-                {
-                    self.ivars()
-                        .lane_region
-                        .setStringValue(&NSString::from_str(&first.code));
                 }
             }
             Event::Update {
@@ -3226,33 +3262,48 @@ fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn prompt_foxy_account() -> Option<FoxyAccount> {
+enum FoxyPrompt {
+    Account(FoxyAccount),
+    Text(String),
+}
+
+fn prompt_foxy_account() -> Option<FoxyPrompt> {
     let mtm = MainThreadMarker::new()?;
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str("Use Foxy"));
     alert.setInformativeText(&NSString::from_str(
-        "Enter the account once; it is saved privately and the lane connects immediately.",
+        "Enter the account once, or paste a foxy:// link / Foxy config. The client saves it privately and connects immediately.",
     ));
-    let view = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 340.0, 64.0));
+    let view = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 360.0, 96.0));
     let email = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-    email.setFrame(rect(0.0, 34.0, 340.0, 26.0));
+    email.setFrame(rect(0.0, 66.0, 360.0, 26.0));
     email.setPlaceholderString(Some(&NSString::from_str("you@example.com")));
-    let password = NSSecureTextField::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 340.0, 26.0));
+    let password = NSSecureTextField::initWithFrame(mtm.alloc(), rect(0.0, 32.0, 360.0, 26.0));
     password.setPlaceholderString(Some(&NSString::from_str("password")));
+    let text = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+    text.setFrame(rect(0.0, 0.0, 360.0, 26.0));
+    text.setPlaceholderString(Some(&NSString::from_str(
+        "link or config (optional; wins over the fields)",
+    )));
     view.addSubview(&email);
     view.addSubview(&password);
+    view.addSubview(&text);
     alert.setAccessoryView(Some(&view));
     alert.addButtonWithTitle(&NSString::from_str("Connect"));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
     if alert.runModal() != NSAlertFirstButtonReturn {
         return None;
     }
+    let text = text.stringValue().to_string();
+    if !text.trim().is_empty() {
+        return Some(FoxyPrompt::Text(text));
+    }
     let email = email.stringValue().to_string();
     let password = password.stringValue().to_string();
     if email.trim().is_empty() || password.is_empty() {
         return None;
     }
-    Some(FoxyAccount { email, password })
+    Some(FoxyPrompt::Account(FoxyAccount { email, password }))
 }
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {

@@ -1215,12 +1215,15 @@ impl MeekHttp {
             if Self::remaining(deadline, timeout).is_none() {
                 break;
             }
-            let addresses = match self.resolved_addresses(deadline) {
-                Ok(addresses) => addresses,
-                Err(why) => {
-                    last = why;
-                    continue;
-                }
+            let addresses = match &self.proxy {
+                Some(_) => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.meek.port))],
+                None => match self.resolved_addresses(deadline) {
+                    Ok(addresses) => addresses,
+                    Err(why) => {
+                        last = why;
+                        continue;
+                    }
+                },
             };
             for address in addresses {
                 if Self::remaining(deadline, timeout).is_none() {
@@ -1285,7 +1288,7 @@ impl MeekHttp {
         // A stalled direct connect is one candidate; the proxy leg keeps its full handshake budget.
         let connect = timeout.min(MAX_CONNECT_ATTEMPT);
         let stream = match &self.proxy {
-            Some(proxy) => proxy.connect(address, deadline)?,
+            Some(proxy) => proxy.connect_host(&self.meek.dial, self.meek.port, deadline)?,
             None => TcpStream::connect_timeout(&address, connect)
                 .map_err(|error| format!("psiphon meek connect {}: {error}", self.meek.dial))?,
         };
@@ -1737,6 +1740,52 @@ mod tests {
         http.open().expect("the second front handshakes");
         assert!(http.stream.is_some());
         assert_eq!(http.meek.port, live_port);
+    }
+
+    #[test]
+    fn a_proxied_front_keeps_its_domain_name() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a proxy");
+        let port = listener.local_addr().expect("proxy address").port();
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the front dial");
+            let mut head = Vec::new();
+            let mut window = [0u8; 256];
+            while !head.ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut window).expect("read the CONNECT");
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&window[..read]);
+            }
+            sent.send(String::from_utf8_lossy(&head).into_owned())
+                .expect("report the CONNECT");
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("accept the CONNECT");
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let proxy = Proxy::parse(
+            &format!("http://127.0.0.1:{port}"),
+            &crate::psiphon_dns::Config::from_servers(&[]),
+        )
+        .expect("parse the proxy");
+        let meek = Meek {
+            dial: "front.example".to_owned(),
+            port: 443,
+            fronts: vec![("front.example".to_owned(), 443)],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, Some(proxy), Duration::from_secs(5), "/");
+        http.open().expect("the proxy carries the front");
+        let head = received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the proxy saw the CONNECT");
+        assert!(head.starts_with("CONNECT front.example:443 "), "{head}");
+        drop(http);
+        server.join().expect("proxy thread");
     }
 
     #[test]
