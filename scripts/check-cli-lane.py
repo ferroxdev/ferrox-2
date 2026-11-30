@@ -306,6 +306,15 @@ def fake_curl(state: pathlib.Path) -> pathlib.Path:
         """#!/usr/bin/env python3
 import json, os, socket, sys
 
+def redact(value):
+    head, sep, tail = value.partition("://")
+    rest = tail if sep else value
+    at = rest.find("@")
+    slash = rest.find("/")
+    if at >= 0 and (slash < 0 or at < slash):
+        rest = rest[at + 1:]
+    return (head + sep if sep else "") + rest
+
 args = sys.argv[1:]
 if os.environ.get("FERROX_FAKE_SYSTEM_FAIL") == "1" and "--noproxy" not in args:
     sys.exit(7)
@@ -313,10 +322,10 @@ if os.environ.get("FERROX_FAKE_CLOUDFLARE_BLOCK") == "1" and any("cloudflare.com
     sys.exit(7)
 if log := os.environ.get("FERROX_FAKE_CURL_LOG"):
     with open(log, "a", encoding="utf-8") as handle:
-        handle.write("args: " + " ".join(args) + "\\n")
+        handle.write("args: " + redact(" ".join(args)) + "\\n")
         for key in ("ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
             if os.environ.get(key):
-                handle.write(f"{key}={os.environ[key]}\\n")
+                handle.write(f"{key}={redact(os.environ[key])}\\n")
         handle.write("end\\n")
 if os.environ.get("FERROX_FAKE_TRACE") != "1":
     sys.exit(7)

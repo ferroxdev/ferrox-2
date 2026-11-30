@@ -1305,13 +1305,16 @@ impl Proxy {
     /// `http://`, `socks5://` or `socks5h://`, with optional `user:pass@` credentials.
     pub(crate) fn parse(text: &str, dns: &crate::psiphon_dns::Config) -> Result<Self, String> {
         let text = text.trim();
+        let shown = text
+            .rsplit_once('@')
+            .map_or(text, |(_, authority)| authority);
         let (http, rest) = text
             .strip_prefix("http://")
             .map(|rest| (true, rest))
             .or_else(|| text.strip_prefix("socks5://").map(|rest| (false, rest)))
             .or_else(|| text.strip_prefix("socks5h://").map(|rest| (false, rest)))
             .ok_or_else(|| {
-                format!("psiphon: upstream proxy {text:?} is not http:// or socks5(h)://")
+                format!("psiphon: upstream proxy {shown:?} is not http:// or socks5(h)://")
             })?;
         let (user, pass, authority) = match rest.rsplit_once('@') {
             Some((userinfo, authority)) => {
@@ -1322,9 +1325,9 @@ impl Proxy {
         };
         let (host, port) = authority
             .rsplit_once(':')
-            .ok_or_else(|| format!("psiphon: upstream proxy {text:?} names no port"))?;
+            .ok_or_else(|| format!("psiphon: upstream proxy {shown:?} names no port"))?;
         if host.is_empty() || host.contains('/') {
-            return Err(format!("psiphon: upstream proxy {text:?} names no host"));
+            return Err(format!("psiphon: upstream proxy {shown:?} names no host"));
         }
         let host = host
             .strip_prefix('[')
@@ -1333,7 +1336,7 @@ impl Proxy {
             .to_owned();
         let port = port
             .parse::<u16>()
-            .map_err(|_| format!("psiphon: upstream proxy {text:?} has no numeric port"))?;
+            .map_err(|_| format!("psiphon: upstream proxy {shown:?} has no numeric port"))?;
         Ok(Self {
             http,
             host,
@@ -4542,7 +4545,9 @@ impl PacketReader {
                 .map_err(|_| io::Error::other("short packet"))?,
         );
         let length = usize::try_from(length).map_err(|_| io::Error::other("packet too long"))?;
-        let total = length + 4;
+        let total = length
+            .checked_add(4)
+            .ok_or_else(|| io::Error::other("packet too long"))?;
         // OSSH pads KEX packets to a random length, which is not a cipher-block multiple.
         if length < 5 || total < self.block || total > MAX_PACKET {
             return Err(io::Error::other("invalid ssh packet length"));
@@ -7758,6 +7763,14 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_refused_upstream_proxy_url_does_not_repeat_its_credentials() {
+        let dns = crate::psiphon_dns::Config::from_servers(&[]);
+        let error = Proxy::parse("http://user:hunter2@127.0.0.1", &dns).expect_err("no port");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("127.0.0.1"), "{error}");
     }
 
     #[test]

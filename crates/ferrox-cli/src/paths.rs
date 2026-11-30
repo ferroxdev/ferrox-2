@@ -212,23 +212,24 @@ impl Paths {
 
 #[cfg(windows)]
 fn icacls(path: &Path, grant: &str) -> std::io::Result<()> {
-    let output = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(grant)
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "icacls {} failed: {}",
-                path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ))
+    for args in [vec!["/reset"], vec!["/inheritance:r", "/grant:r", grant]] {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(&args)
+            .output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "icacls {} {} failed: {}",
+                    path.display(),
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
     }
+    Ok(())
 }
 
 pub fn secure_dir(path: &Path) -> std::io::Result<()> {

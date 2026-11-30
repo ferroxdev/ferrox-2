@@ -2,7 +2,7 @@ use crate::json::Json;
 use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Default)]
@@ -77,10 +77,23 @@ pub(crate) fn record_current(destination: &dyn std::fmt::Display) {
     record(source, true, destination, None, "", &email);
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) access: Option<String>,
-    pub(crate) mask_address: bool,
+    /// The IPv4 prefix bits kept, as xray's `maskAddress` spells them; 32 keeps the address.
+    pub(crate) mask4: u8,
+    /// The IPv6 prefix bits kept; 128 keeps the address, as xray's `maskAddress` spells it.
+    pub(crate) mask6: i64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            access: None,
+            mask4: 32,
+            mask6: 128,
+        }
+    }
 }
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -106,23 +119,68 @@ pub(crate) fn parse(root: &Json) -> Result<Config, String> {
         return Err("`log` is not an object".to_owned());
     };
     let mut config = Config::default();
+    let mut level_none = false;
     for (key, value) in pairs {
         match key.as_str() {
             "access" => {
                 let path = value
                     .as_str()
                     .ok_or_else(|| "`log.access` is not a string".to_owned())?;
-                config.access = (!path.is_empty()).then(|| path.to_owned());
+                config.access = (path != "none" && !path.is_empty()).then(|| path.to_owned());
+            }
+            "logLevel" => {
+                level_none = value
+                    .as_str()
+                    .is_some_and(|level| level.eq_ignore_ascii_case("none"));
             }
             "maskAddress" => {
-                config.mask_address = value
+                let mask = value
                     .as_str()
-                    .is_some_and(|mask| !mask.is_empty() && !mask.eq_ignore_ascii_case("none"));
+                    .ok_or_else(|| "`log.maskAddress` is not a string".to_owned())?;
+                (config.mask4, config.mask6) = parse_mask(mask)?;
             }
             _ => {}
         }
     }
+    if level_none {
+        config.access = None;
+    }
     Ok(config)
+}
+
+/// The prefixes xray's `maskAddress` names: `half`, `quarter`, `full`, `""`, or `<v4>+<v6>`.
+/// Only the IPv4 half is validated; an IPv6 prefix past 128 masks to the `<nil>` xray writes.
+fn parse_mask(text: &str) -> Result<(u8, i64), String> {
+    let (mask4, mask6) = match text {
+        "" => return Ok((32, 128)),
+        "half" => (16i64, 32i64),
+        "quarter" => (8, 16),
+        "full" => (0, 0),
+        other => {
+            let mut parts = other.split('+');
+            let mut mask4 = 0i64;
+            let mut mask6 = 0i64;
+            if let Some(part) = parts.next().filter(|part| !part.is_empty()) {
+                mask4 = part
+                    .strip_prefix('/')
+                    .unwrap_or(part)
+                    .parse()
+                    .map_err(|_| "Log Mask: ipv4 mask is not a number".to_owned())?;
+            }
+            if let Some(part) = parts.next().filter(|part| !part.is_empty()) {
+                mask6 = part
+                    .strip_prefix('/')
+                    .unwrap_or(part)
+                    .parse()
+                    .map_err(|_| "Log Mask: ipv6 mask is not a number".to_owned())?;
+            }
+            (mask4, mask6)
+        }
+    };
+    if mask4 % 8 != 0 || !(0..=32).contains(&mask4) {
+        return Err("Log Mask: ipv4 mask must be divisible by 8 and between 0-32".to_owned());
+    }
+    Ok((mask4 as u8, mask6))
 }
 
 /// Install the access sink before any inbound opens; a path that cannot be opened stops startup.
@@ -177,17 +235,30 @@ pub(crate) fn record(
     };
     let source = source.map_or_else(
         || "unknown".to_owned(),
-        |source| address(source, config.mask_address),
+        |source| address(source, config.mask4, config.mask6),
     );
+    let masked_destination = if config.mask4 < 32 || config.mask6 != 128 {
+        destination
+            .to_string()
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|addr| address(addr, config.mask4, config.mask6))
+    } else {
+        None
+    };
     let mut line = String::with_capacity(64 + source.len());
     line.push_str("from ");
     line.push_str(&source);
     line.push(' ');
     line.push_str(if accepted { "accepted " } else { "rejected " });
-    let _ = std::fmt::write(
-        &mut Escaper { out: &mut line },
-        format_args!("{destination}"),
-    );
+    if let Some(destination) = masked_destination {
+        line.push_str(&destination);
+    } else {
+        let _ = std::fmt::write(
+            &mut Escaper { out: &mut line },
+            format_args!("{destination}"),
+        );
+    }
     if let Some(detour) = detour.filter(|detour| !detour.is_empty()) {
         line.push_str(" [");
         push_escaped(&mut line, detour);
@@ -382,14 +453,49 @@ impl std::fmt::Write for Escaper<'_> {
     }
 }
 
-fn address(address: SocketAddr, masked: bool) -> String {
-    if !masked {
-        return address.to_string();
-    }
+fn address(address: SocketAddr, mask4: u8, mask6: i64) -> String {
     match address {
-        SocketAddr::V4(address) => format!("{}:{}", address.ip().octets()[0], address.port()),
-        SocketAddr::V6(address) => format!("{}:{}", address.ip().segments()[0], address.port()),
+        SocketAddr::V4(address) => format!("{}:{}", mask_v4(*address.ip(), mask4), address.port()),
+        SocketAddr::V6(address) => {
+            format!("[{}]:{}", mask_v6(*address.ip(), mask6), address.port())
+        }
     }
+}
+
+fn mask_v4(ip: Ipv4Addr, mask: u8) -> String {
+    if mask >= 32 {
+        return ip.to_string();
+    }
+    if mask == 0 {
+        return "[Masked IPv4]".to_owned();
+    }
+    let keep = usize::from(mask / 8);
+    ip.octets()
+        .iter()
+        .enumerate()
+        .map(|(at, octet)| {
+            if at < keep {
+                octet.to_string()
+            } else {
+                "*".to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
+    if mask == 128 {
+        return ip.to_string();
+    }
+    if mask == 0 {
+        return "Masked IPv6".to_owned();
+    }
+    if !(1..128).contains(&mask) {
+        return format!("<nil>/{mask}");
+    }
+    let bits = u128::from(ip) & (u128::MAX << (128 - mask as u32));
+    format!("{}/{mask}", Ipv6Addr::from(bits))
 }
 
 #[cfg(test)]
@@ -637,9 +743,121 @@ mod tests {
             parse(&root).expect("log parses"),
             Config {
                 access: Some("/tmp/access.log".to_owned()),
-                mask_address: true,
+                mask4: 8,
+                mask6: 0,
             }
         );
+    }
+
+    #[test]
+    fn an_access_path_of_none_disables_the_log() {
+        let root = crate::json::parse(r#"{"log":{"access":"none"}}"#).expect("parses");
+        assert_eq!(parse(&root).expect("log parses").access, None);
+    }
+
+    #[test]
+    fn the_mask_names_map_to_the_same_prefixes_as_xray() {
+        for (text, mask4, mask6) in [
+            ("half", 16u8, 32i64),
+            ("quarter", 8, 16),
+            ("full", 0, 0),
+            ("", 32, 128),
+            ("/8", 8, 0),
+            ("/8+64", 8, 64),
+        ] {
+            let root = crate::json::parse(&format!(r#"{{"log":{{"maskAddress":"{text}"}}}}"#))
+                .expect("parses");
+            let config = parse(&root).expect("log parses");
+            assert_eq!((config.mask4, config.mask6), (mask4, mask6), "{text}");
+        }
+        let root = crate::json::parse(r#"{"log":{"maskAddress":"/9"}}"#).expect("parses");
+        assert!(
+            parse(&root).is_err(),
+            "a mask not divisible by 8 is refused"
+        );
+    }
+
+    #[test]
+    fn log_level_none_disables_access_whatever_the_field_order() {
+        for document in [
+            r#"{"log":{"access":"/tmp/a.log","logLevel":"none"}}"#,
+            r#"{"log":{"logLevel":"none","access":"/tmp/a.log"}}"#,
+        ] {
+            let root = crate::json::parse(document).expect("parses");
+            assert_eq!(parse(&root).expect("log parses").access, None, "{document}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_mask_past_128_is_the_nil_prefix_xray_writes() {
+        let root = crate::json::parse(r#"{"log":{"maskAddress":"8+200"}}"#).expect("parses");
+        let config = parse(&root).expect("xray validates only the ipv4 prefix");
+        assert_eq!((config.mask4, config.mask6), (8, 200));
+        assert_eq!(
+            mask_v6("2001:db8::1".parse().expect("address"), 200),
+            "<nil>/200"
+        );
+    }
+
+    #[test]
+    fn full_masking_removes_every_source_and_destination_bit() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-mask-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        let mut quoted = String::new();
+        crate::json::write(&Json::Str(path.to_string_lossy().into_owned()), &mut quoted);
+        let root = crate::json::parse(&format!(
+            r#"{{"log":{{"access":{quoted},"maskAddress":"full"}}}}"#
+        ))
+        .expect("parses");
+        install(&root).expect("access log installs");
+        record(
+            Some("192.0.2.10:1234".parse().expect("source")),
+            true,
+            &"198.51.100.7:443",
+            None,
+            "",
+            "",
+        );
+        let text = std::fs::read_to_string(&path).expect("reads the line");
+        assert_eq!(
+            text, "from [Masked IPv4]:1234 accepted [Masked IPv4]:443\n",
+            "full masking removes every source and destination bit"
+        );
+        let _ = std::fs::remove_file(&path);
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+    }
+
+    #[test]
+    fn half_masking_keeps_the_first_two_octets_of_the_destination_too() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-half-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        let mut quoted = String::new();
+        crate::json::write(&Json::Str(path.to_string_lossy().into_owned()), &mut quoted);
+        let root = crate::json::parse(&format!(
+            r#"{{"log":{{"access":{quoted},"maskAddress":"half"}}}}"#
+        ))
+        .expect("parses");
+        install(&root).expect("access log installs");
+        record(
+            Some("192.0.2.10:1234".parse().expect("source")),
+            true,
+            &"198.51.100.7:443",
+            None,
+            "",
+            "",
+        );
+        let text = std::fs::read_to_string(&path).expect("reads the line");
+        assert_eq!(text, "from 192.0.*.*:1234 accepted 198.51.*.*:443\n");
+        let _ = std::fs::remove_file(&path);
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
     }
 
     #[test]
@@ -884,10 +1102,12 @@ mod tests {
     }
 
     #[test]
-    fn a_masked_address_keeps_the_first_octet_and_the_port() {
+    fn a_masked_address_keeps_the_named_prefix_and_the_port() {
         let peer: SocketAddr = "192.0.2.10:443".parse().expect("address");
-        assert_eq!(address(peer, true), "192:443");
-        assert_eq!(address(peer, false), "192.0.2.10:443");
+        assert_eq!(address(peer, 8, 128), "192.*.*.*:443");
+        assert_eq!(address(peer, 16, 128), "192.0.*.*:443");
+        assert_eq!(address(peer, 0, 128), "[Masked IPv4]:443");
+        assert_eq!(address(peer, 32, 128), "192.0.2.10:443");
     }
 
     #[cfg(unix)]

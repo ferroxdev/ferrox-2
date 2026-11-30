@@ -269,12 +269,21 @@ fn checked_dh(sk: &[u8; 32], pk: &[u8; 32]) -> Result<[u8; 32], rustls::Error> {
     Ok(shared)
 }
 
-#[derive(Debug)]
 struct Context {
     aead: Aead,
     /// The suite's key in a fixed slot: both lengths fit, and the derived bytes land here without a buffer.
     key: [u8; 32],
     base_nonce: [u8; 12],
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("aead", &self.aead)
+            .field("key", &"<redacted>")
+            .field("base_nonce", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Context {
@@ -557,6 +566,18 @@ mod tests {
 
     fn array(text: &str) -> [u8; 32] {
         hex(text).try_into().unwrap()
+    }
+
+    #[test]
+    fn the_context_debug_output_redacts_the_key_and_nonce() {
+        let context = Context::from_info_hash(&[9u8; 32], &[8u8; 32], Aead::Aes128Gcm);
+        let shown = format!("{context:?}");
+        assert!(
+            shown.contains("<redacted>")
+                && !shown.contains("key: [")
+                && !shown.contains("base_nonce: ["),
+            "the HPKE key and base nonce are secret state, not Debug fields: {shown}"
+        );
     }
 
     #[test]

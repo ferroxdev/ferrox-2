@@ -716,6 +716,7 @@ impl Reader {
             }
             let rank = rank4(sort4(self.hint));
             let Some(plain) = table.decode_byte(rank) else {
+                self.hint_len = 0;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid sudoku hint tuple",
@@ -1576,5 +1577,27 @@ mod tests {
                 "the encode buffer does not grow again"
             );
         }
+    }
+
+    #[test]
+    fn an_invalid_hint_tuple_leaves_the_reader_able_to_try_again() {
+        let table = Table {
+            encode: Vec::new(),
+            decode_value: Vec::new(),
+            decode_rank: vec![0u16],
+            decode_present: vec![0u64],
+            layout: Layout::entropy(),
+        };
+        let mut reader = Reader::new(Arc::from(vec![table]), ReaderKind::Pure);
+        let chunk = [0x10, 0x00, 0x01, 0x02, 0x10, 0x03];
+        assert!(reader.decode_pure(&chunk).is_err());
+        assert_eq!(
+            reader.hint_len, 0,
+            "the refused tuple leaves no partial hints behind"
+        );
+        assert!(
+            reader.decode_pure(&chunk).is_err(),
+            "a second read is refused, not a panic"
+        );
     }
 }

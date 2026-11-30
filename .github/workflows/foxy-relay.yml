@@ -121,6 +121,23 @@ jobs:
     env:
       SOCKS_PORT: 10808
     steps:
+      # The mint hands this job the account secrets, so never build a pull-request ref: its
+      # merge tree is code from the fork the PR came from.
+      - name: Refuse a pull-request ref
+        env:
+          REQUESTED_REF: ${{ inputs.ref }}
+        run: |
+          if [ -z "$REQUESTED_REF" ]; then exit 0; fi
+          case "$REQUESTED_REF" in
+            refs/pull/*|pull/*)
+              echo "::error::ref must name a branch or tag, not a pull request"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$REQUESTED_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::ref carries a character a branch or tag may not"
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

@@ -454,7 +454,7 @@ impl From<std::io::Error> for TlsError {
 }
 
 /// One `certificates` entry: the chain it serves and the key that signs for it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CertEntry {
     pub cert_chain: Vec<Vec<u8>>,
     pub key_der: Vec<u8>,
@@ -465,6 +465,18 @@ pub struct CertEntry {
     /// The `ocspStapling` interval the block names and the response it last fetched, when the
     /// block names one; `None` serves the chain with no status.
     pub ocsp: Option<OcspStaple>,
+}
+
+impl fmt::Debug for CertEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertEntry")
+            .field("cert_chain", &self.cert_chain.len())
+            .field("key_der", &"<redacted>")
+            .field("key_kind", &self.key_kind)
+            .field("reload", &self.reload)
+            .field("ocsp", &self.ocsp)
+            .finish()
+    }
 }
 
 /// The `ocspStapling` interval a block names and the OCSP response it last fetched for its
@@ -633,7 +645,7 @@ impl std::fmt::Debug for CertIssuer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TlsServerConfig {
     /// The identities the listener serves, in the order the block lists them: the SNI
@@ -677,6 +689,33 @@ pub struct TlsServerConfig {
     pub kernel_tx: bool,
     /// Linux kernel TLS for the RX direction: the kernel decrypts after the handshake.
     pub kernel_rx: bool,
+}
+
+impl fmt::Debug for TlsServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsServerConfig")
+            .field("certs", &self.certs)
+            .field("alpn", &self.alpn)
+            .field("min_version", &self.min_version)
+            .field("max_version", &self.max_version)
+            .field("cipher_suites", &self.cipher_suites)
+            .field("curves", &self.curves)
+            .field("send_tickets", &self.send_tickets)
+            .field("reject_unknown_sni", &self.reject_unknown_sni)
+            .field("server_config_cache", &self.server_config_cache)
+            .field("issuer", &self.issuer)
+            .field(
+                "ech_server_keys",
+                &self.ech_server_keys.as_ref().map(|k| k.len()),
+            )
+            .field(
+                "master_key_log",
+                &self.master_key_log.as_ref().map(|_| "<redacted>"),
+            )
+            .field("kernel_tx", &self.kernel_tx)
+            .field("kernel_rx", &self.kernel_rx)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

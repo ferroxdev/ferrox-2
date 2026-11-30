@@ -1442,13 +1442,20 @@ fn authenticate(
     let ok = answer_hello(conn, &hello, auths);
     crate::quic::flush_egress(conn, sock);
     inbound.auth_buf.clear();
-    inbound.authed = true;
-    if !ok {
+    if !accepted(&mut inbound.authed, ok) {
         let _ = conn.close(false, 2, b"auth error");
         crate::quic::flush_egress(conn, sock);
         return None;
     }
     Some(())
+}
+
+/// Mark an inbound authenticated only when its hello was accepted: a refused hello must not leave the flag set.
+fn accepted(authed: &mut bool, ok: bool) -> bool {
+    if ok {
+        *authed = true;
+    }
+    ok
 }
 
 /// Append one hello chunk; a hello past `HEAD_CAP` is refused and what was kept is dropped, so a peer cannot grow the retained buffer past the cap one chunk at a time.
@@ -1866,6 +1873,24 @@ fn route_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_hello_does_not_leave_the_inbound_authenticated() {
+        let mut authed = false;
+        assert!(
+            !accepted(&mut authed, false),
+            "a refused hello returns false"
+        );
+        assert!(
+            !authed,
+            "a refused hello leaves the inbound unauthenticated"
+        );
+        assert!(
+            accepted(&mut authed, true),
+            "an accepted hello returns true"
+        );
+        assert!(authed, "an accepted hello marks the inbound authenticated");
+    }
 
     #[test]
     fn a_hello_chunk_is_kept_to_the_cap_and_a_late_one_is_dropped() {

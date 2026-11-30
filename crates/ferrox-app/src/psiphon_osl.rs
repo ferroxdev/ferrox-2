@@ -151,6 +151,10 @@ fn load(text: &str) -> HashMap<Vec<u8>, Vec<u8>> {
     keys
 }
 
+fn escaped_name(name: &[u8]) -> String {
+    name.escape_ascii().to_string()
+}
+
 /// The server-initiated SSH requests a Psiphon client must answer.
 pub(crate) struct ServerEvents {
     pub(crate) sloks: Arc<SlokStore>,
@@ -166,7 +170,7 @@ impl ServerRequests for ServerEvents {
             b"psiphon-alert" => self.alert(payload),
             _ => Err(format!(
                 "psiphon ssh: unexpected server request {}",
-                String::from_utf8_lossy(name)
+                escaped_name(name)
             )),
         }
     }
@@ -510,6 +514,11 @@ mod tests {
                 Some(share)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_peer_controlled_request_name_cannot_forge_a_log_line() {
+        assert_eq!(escaped_name(b"psiphon-osl\nforged"), "psiphon-osl\\nforged");
     }
 
     #[test]

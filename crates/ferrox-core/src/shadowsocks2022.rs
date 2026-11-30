@@ -192,7 +192,6 @@ pub fn decrypt_udp_eih(
     Some(plain)
 }
 
-#[derive(Debug)]
 pub struct Cipher {
     method: Method,
     key: [u8; 32],
@@ -213,6 +212,17 @@ impl std::fmt::Debug for Aead {
             Self::Aes256(_) => "2022-blake3-aes-256-gcm",
             Self::ChaCha => "2022-blake3-chacha20-poly1305",
         })
+    }
+}
+
+impl std::fmt::Debug for Cipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cipher")
+            .field("method", &self.method)
+            .field("key", &"<redacted>")
+            .field("counter", &self.counter)
+            .field("aead", &self.aead)
+            .finish()
     }
 }
 
