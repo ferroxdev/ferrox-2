@@ -30,6 +30,8 @@ vless-raw-down-1--srv-ferrox|sing-box|0.57|359
 vless-raw-down-8--srv-ferrox|sing-box|0.86|359
 vless-raw-down-8--srv-xray-core|sing-box|0.92|359
 vless-raw-duplex-8--srv-xray-core|sing-box|0.84|359
+vless-raw-mixed-8--srv-ferrox|sing-box|0.70|359
+vless-raw-mixed-8--srv-xray-core|sing-box|0.69|359
 vless-raw-routed-down-8--srv-ferrox|sing-box|0.72|359
 vless-raw-routed-down-8--srv-xray-core|sing-box|0.82|359
 vless-raw-udp-8--srv-ferrox|xray-rust|0.92|359
