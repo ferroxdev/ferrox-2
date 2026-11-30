@@ -48,7 +48,6 @@ THROUGHPUT_ENGINES = [
     "xray-core-rust",
     "sing-box",
     "xray-rust",
-    "leaf",
 ]
 MEDIAN_METRICS = (
     "throughput_mib_s",

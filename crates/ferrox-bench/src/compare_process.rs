@@ -1193,7 +1193,6 @@ fn dialect_cell(dialect: parity::Dialect) -> &'static str {
     match dialect {
         parity::Dialect::Xray => "(`protocol`, `port`)",
         parity::Dialect::SingBox => "(`type`, `listen_port`)",
-        parity::Dialect::Leaf => "(`protocol`, `address`, `port`)",
     }
 }
 
@@ -1274,8 +1273,8 @@ fn carries(engine: &str, carrier: &str) -> bool {
     !matches!(
         (engine, carrier),
         ("xray-rust" | "zeronet", "kcp" | "hysteria")
-            | ("sing-box" | "leaf", "kcp" | "hysteria" | "xhttp")
-            | ("xray-core" | "xray-rust" | "zeronet" | "leaf", "quic")
+            | ("sing-box", "kcp" | "hysteria" | "xhttp")
+            | ("xray-core" | "xray-rust" | "zeronet", "quic")
     )
 }
 
@@ -2172,7 +2171,6 @@ mod tests {
         let engines = vec![
             dialect_engine("xray-core", parity::Dialect::Xray),
             dialect_engine("sing-box", parity::Dialect::SingBox),
-            dialect_engine("leaf", parity::Dialect::Leaf),
         ];
         let mut custom = Workload {
             outbound_config: r#"{"outbounds":[]}"#.into(),
@@ -2180,7 +2178,7 @@ mod tests {
         };
         let (names, skipped) = participant_names(&engines, &custom);
         assert_eq!(names, vec!["xray-core"]);
-        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped.len(), 1);
         assert!(skipped.iter().all(|(engine, _)| engine != "xray-core"));
         assert!(
             skipped
@@ -2196,11 +2194,10 @@ mod tests {
             vec!["xray-core", "sing-box"],
             "a translated non-Xray dialect joins a custom scenario"
         );
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].0, "leaf");
+        assert!(skipped.is_empty());
 
         let (names, skipped) = participant_names(&engines, &workload());
-        assert_eq!(names, vec!["xray-core", "sing-box", "leaf"]);
+        assert_eq!(names, vec!["xray-core", "sing-box"]);
         assert_eq!(skipped, Vec::new());
     }
 
@@ -2341,17 +2338,16 @@ mod tests {
             dialect_engine("xray-rust", parity::Dialect::Xray),
             dialect_engine("zeronet", parity::Dialect::Xray),
             dialect_engine("sing-box", parity::Dialect::SingBox),
-            dialect_engine("leaf", parity::Dialect::Leaf),
             dialect_engine("xray-core", parity::Dialect::Xray),
         ];
         let (names, skipped) = participant_names(&engines, &scenario_workload("vless-kcp-down-8"));
         assert_eq!(names, vec!["xray-core"]);
-        assert_eq!(skipped.len(), 4);
+        assert_eq!(skipped.len(), 3);
         assert!(skipped.iter().all(|(_, reason)| reason.contains("kcp")));
         let (names, skipped) =
             participant_names(&engines, &scenario_workload("vless-hysteria-down-8"));
         assert_eq!(names, vec!["xray-core"]);
-        assert_eq!(skipped.len(), 4);
+        assert_eq!(skipped.len(), 3);
         assert!(
             skipped
                 .iter()
@@ -2360,13 +2356,12 @@ mod tests {
         let (names, skipped) =
             participant_names(&engines, &scenario_workload("vless-xhttp-down-8"));
         assert_eq!(names, vec!["xray-rust", "zeronet", "xray-core"]);
-        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped.len(), 1);
         assert!(skipped.iter().any(|(engine, _)| engine == "sing-box"));
-        assert!(skipped.iter().any(|(engine, _)| engine == "leaf"));
         assert!(skipped.iter().all(|(_, reason)| reason.contains("xhttp")));
         let (names, skipped) = participant_names(&engines, &scenario_workload("vless-quic-down-8"));
         assert_eq!(names, vec!["sing-box"]);
-        assert_eq!(skipped.len(), 4);
+        assert_eq!(skipped.len(), 3);
         assert!(skipped.iter().all(|(_, reason)| reason.contains("quic")));
     }
 
