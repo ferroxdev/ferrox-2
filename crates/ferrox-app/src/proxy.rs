@@ -8287,7 +8287,7 @@ fn serve_vless_httpupgrade(
         return;
     }
     reader.set_poll(Some(RELAY_POLL));
-    crate::proxy::relay_carried(reader, &write, &uplink);
+    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
 }
 
 fn serve_vless_grpc(
@@ -17106,7 +17106,11 @@ fn dial_vless_rung(
             }
             note_success(ladder, rung, Stage::FirstByte, attempt.explicit);
             reader.set_poll(Some(RELAY_POLL));
-            crate::proxy::relay_carried(reader, &write, client);
+            if vless.splice {
+                crate::proxy::relay_upgraded(&reader, client, client, &write);
+            } else {
+                crate::proxy::relay_carried(reader, &write, client);
+            }
             true
         }
         Rung::Grpc => {
@@ -25471,7 +25475,7 @@ fn dial_trojan_rung(
             };
             note_success(ladder, rung, Stage::RequestSent, attempt.explicit);
             reader.set_poll(Some(RELAY_POLL));
-            crate::proxy::relay_carried(reader, &write, client);
+            crate::proxy::relay_upgraded(&reader, client, client, &write);
             true
         }
         Rung::Grpc => {
@@ -29792,7 +29796,7 @@ fn serve_trojan_httpupgrade(
         return;
     };
     reader.set_poll(Some(RELAY_POLL));
-    crate::proxy::relay_carried(reader, &write, &uplink);
+    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
 }
 
 fn serve_trojan_grpc(
@@ -37373,6 +37377,26 @@ fn relay_handoff_answering(
         Some(AnswerHooks { success, refused }),
         splice,
     );
+}
+
+/// Hand a plaintext upgrade carrier to the descriptor pump: the octets that rode in behind the
+/// upgrade head go to the far side first, then the two sockets splice with no userspace copy.
+pub(crate) fn relay_upgraded(
+    reader: &crate::httpupgrade::UpReader,
+    sink: &Connection,
+    client: &Connection,
+    target: &Connection,
+) {
+    let riding = reader.riding();
+    if !riding.is_empty() {
+        let mut out = sink;
+        if out.write_all(riding).is_err() {
+            return;
+        }
+    }
+    let _ = client.set_read_timeout(None);
+    let _ = target.set_read_timeout(None);
+    relay_handoff(client, target);
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
