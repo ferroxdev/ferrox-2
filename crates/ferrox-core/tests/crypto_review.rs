@@ -45,3 +45,87 @@ fn a_panicking_measurement_does_not_poison_the_next_window() {
         "the next window counts its own closure, not the failed one"
     );
 }
+
+#[test]
+fn the_shadowsocks_cipher_debug_output_redacts_the_subkey() {
+    let cipher = ferrox_core::shadowsocks::Cipher::new(
+        ferrox_core::shadowsocks::Method::Aes256Gcm,
+        "pw",
+        &[7u8; 32],
+    )
+    .expect("a key and salt of the method length build a cipher");
+    let shown = format!("{cipher:?}");
+    assert!(
+        shown.contains("<redacted>") && !shown.contains("key: ["),
+        "the session subkey is secret state, not a Debug field: {shown}"
+    );
+}
+
+#[test]
+fn the_rc4_debug_output_redacts_the_schedule() {
+    let rc4 =
+        ferrox_core::shadowsocks::Rc4::new(b"a secret key").expect("a non-empty key builds RC4");
+    let shown = format!("{rc4:?}");
+    assert!(
+        shown.contains("<redacted>") && !shown.contains("s: ["),
+        "the RC4 schedule is the key, not a Debug field: {shown}"
+    );
+}
+
+#[test]
+fn the_shadowsocks2022_cipher_debug_output_redacts_the_subkey() {
+    let cipher = ferrox_core::shadowsocks2022::Cipher::from_subkey(
+        ferrox_core::shadowsocks2022::Method::Aes256Gcm,
+        &[3u8; 32],
+    )
+    .expect("a subkey of the method length builds a cipher");
+    let shown = format!("{cipher:?}");
+    assert!(
+        shown.contains("<redacted>") && !shown.contains("key: ["),
+        "the 2022 session subkey is secret state, not a Debug field: {shown}"
+    );
+}
+
+fn test_identity() -> ferrox_core::tls::CertEntry {
+    ferrox_core::tls::CertEntry {
+        cert_chain: vec![vec![0x30, 0x82]],
+        key_der: vec![0x11, 0x22, 0x33, 0x44],
+        key_kind: ferrox_core::tls::ServerKeyKind::Pkcs8,
+        reload: None,
+        ocsp: None,
+    }
+}
+
+#[test]
+fn the_cert_entry_debug_output_redacts_the_private_key() {
+    let shown = format!("{:?}", test_identity());
+    assert!(
+        shown.contains("<redacted>") && !shown.contains("key_der: ["),
+        "the private key bytes are secret state, not a Debug field: {shown}"
+    );
+}
+
+#[test]
+fn the_tls_server_config_debug_output_redacts_ech_keys() {
+    let config = ferrox_core::tls::TlsServerConfig {
+        certs: vec![test_identity()],
+        alpn: Vec::new(),
+        min_version: None,
+        max_version: None,
+        cipher_suites: Vec::new(),
+        curves: Vec::new(),
+        send_tickets: true,
+        reject_unknown_sni: false,
+        server_config_cache: std::sync::Arc::default(),
+        issuer: None,
+        ech_server_keys: Some(std::sync::Arc::from(&[0xABu8; 32][..])),
+        master_key_log: None,
+        kernel_tx: false,
+        kernel_rx: false,
+    };
+    let shown = format!("{config:?}");
+    assert!(
+        !shown.contains("ech_server_keys: Some([") && !shown.contains("key_der: ["),
+        "the ECH server keys and identity key bytes are secret state, not Debug fields: {shown}"
+    );
+}

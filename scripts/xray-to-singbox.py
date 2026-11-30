@@ -180,7 +180,7 @@ def _wireguard_server(inbound):
 
 
 def _tls(stream):
-    security = stream.get("security", "none")
+    security = str(stream.get("security", "none")).lower()
     if security not in ("tls", "reality"):
         return None
     settings = stream.get("tlsSettings" if security == "tls" else "realitySettings") or {}
@@ -372,7 +372,7 @@ def _certificate(settings):
 
 
 def _server_tls(stream):
-    security = stream.get("security")
+    security = str(stream.get("security", "none")).lower()
     if security == "reality":
         settings = stream.get("realitySettings") or {}
         short_ids = settings.get("shortIds") or []
@@ -419,12 +419,28 @@ def _server_tls(stream):
 def _server_inbound(inbound):
     protocol = inbound.get("protocol")
     if protocol == "socks":
-        return {
+        settings = inbound.get("settings") or {}
+        converted = {
             "type": "socks",
             "tag": inbound.get("tag", "socks-in"),
             "listen": inbound.get("listen", "127.0.0.1"),
             "listen_port": inbound["port"],
         }
+        if str(settings.get("auth", "noauth")).lower() == "password":
+            accounts = settings.get("users") or settings.get("accounts")
+            if not isinstance(accounts, list) or not accounts:
+                raise ValueError("the SOCKS inbound asks for a password but names no account")
+            users = []
+            for account in accounts:
+                if not isinstance(account, dict):
+                    raise ValueError("a SOCKS account must be an object")
+                username = account.get("user", account.get("username"))
+                password = account.get("pass", account.get("password"))
+                if not username or not password:
+                    raise ValueError("a SOCKS account needs a user and a pass")
+                users.append({"username": username, "password": password})
+            converted["users"] = users
+        return converted
     if protocol == "tuic":
         settings = inbound.get("settings") or {}
         users = settings.get("users") or settings.get("clients")

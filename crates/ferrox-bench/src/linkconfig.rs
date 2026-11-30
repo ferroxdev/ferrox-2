@@ -88,13 +88,8 @@ fn check_supported(link: &VlessLink, engine: EngineFamily) -> Result<(), String>
 }
 
 pub fn redacted_label(link: &VlessLink, index: usize) -> String {
-    let remark = if link.name.is_empty() {
-        "-".to_owned()
-    } else {
-        link.name.clone()
-    };
     format!(
-        "#{index} {remark} | type={} security={} flow={}",
+        "#{index} type={} security={} flow={}",
         link.param("type"),
         link.param("security"),
         link.flow(),
@@ -444,8 +439,13 @@ mod tests {
 
     #[test]
     fn the_redacted_label_names_no_secret() {
-        let link = reality_link();
+        let mut link = reality_link();
+        link.name = "canary\nremark".to_owned();
         let label = redacted_label(&link, 3);
+        assert!(
+            !label.contains("canary"),
+            "the free-form remark is left out: {label}"
+        );
         assert!(label.starts_with("#3"), "{label}");
         for secret in secret_tokens(&link) {
             assert!(!label.contains(&secret), "the label leaks a secret");

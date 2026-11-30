@@ -295,11 +295,7 @@ fn cmd_check(link_str: &str, opt_in: UnsafeOptIn) {
     let link = Link::parse(link_str);
     println!("{}", link.describe(opt_in));
     let hdr = link.header();
-    println!(
-        "header_len={} header_prefix={:02x?}",
-        hdr.len(),
-        &hdr[..8.min(hdr.len())]
-    );
+    println!("header_len={}", hdr.len());
     match link.support_opted(opt_in) {
         Support::Implemented { method } => {
             println!("diallable: {method} (run checks tcp reachability; sends nothing)");

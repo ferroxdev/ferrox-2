@@ -594,9 +594,11 @@ fn answer(
 /// The edge's image captcha: decoded and answered by a vision endpoint when one is configured, else typed at a terminal.
 fn captcha_answer(endpoint: &Endpoint, image: &str) -> Result<Json, Challenge> {
     let bytes = captcha_image(image).ok_or(Challenge::Absent)?;
+    let extension = captcha_extension(image);
+    let data_url = captcha_data_url(&bytes, extension);
     let answer = vision_from_env()
-        .and_then(|vision| ask_vision(&vision, image, &endpoint.roots))
-        .or_else(|| ask_human(&bytes, captcha_extension(image)))
+        .and_then(|vision| ask_vision(&vision, &data_url, &endpoint.roots))
+        .or_else(|| ask_human(&bytes, extension))
         .ok_or(Challenge::Unsupported("captcha"))?;
     Ok(Json::Obj(vec![
         ("ty".to_owned(), Json::Str("captcha".to_owned())),
@@ -612,6 +614,13 @@ fn captcha_image(data: &str) -> Option<Vec<u8>> {
         .trim();
     let bytes = ferrox_core::b64::decode(coded.as_bytes())?;
     (!bytes.is_empty()).then_some(bytes)
+}
+
+fn captcha_data_url(bytes: &[u8], extension: &str) -> String {
+    format!(
+        "data:image/{extension};base64,{}",
+        ferrox_core::b64::encode(bytes)
+    )
 }
 
 fn captcha_extension(data: &str) -> &'static str {
@@ -1140,6 +1149,15 @@ mod tests {
         assert_eq!(captcha_extension(&data), "png");
         assert_eq!(captcha_extension(&coded), "jpg");
         assert_eq!(captcha_image("!!!"), None);
+    }
+
+    #[test]
+    fn a_vision_request_gets_a_data_url_even_from_bare_base64() {
+        let raw = [0xde, 0xad, 0xbe, 0xef];
+        let coded = ferrox_core::b64::encode(&raw);
+        let bytes = captcha_image(&coded).expect("base64 decodes");
+        let url = captcha_data_url(&bytes, captcha_extension(&coded));
+        assert_eq!(url, format!("data:image/jpg;base64,{coded}"));
     }
 
     #[test]

@@ -63,7 +63,6 @@ impl std::fmt::Display for Method {
     }
 }
 
-#[derive(Debug)]
 pub struct Cipher {
     method: Method,
     key: Key,
@@ -94,6 +93,17 @@ impl std::fmt::Debug for Aead {
 }
 
 type Key = [u8; 32];
+
+impl std::fmt::Debug for Cipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cipher")
+            .field("method", &self.method)
+            .field("key", &"<redacted>")
+            .field("counter", &self.counter)
+            .field("aead", &self.aead)
+            .finish()
+    }
+}
 
 impl Cipher {
     #[must_use]
@@ -271,11 +281,17 @@ const BLOCK: usize = 16;
 /// RC4 as the stream ciphers use it: the state is the whole schedule, so a
 /// direction costs 258 bytes on the stack, and crypting folds one keystream
 /// block at a time over the caller's buffer with no heap buffer anywhere.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Rc4 {
     s: [u8; 256],
     i: u8,
     j: u8,
+}
+
+impl std::fmt::Debug for Rc4 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rc4").field("state", &"<redacted>").finish()
+    }
 }
 
 impl Rc4 {
