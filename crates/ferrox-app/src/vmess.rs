@@ -3197,6 +3197,11 @@ mod tests {
     /// that found the silence.
     #[test]
     fn a_cone_mode_datagram_rides_a_vmess_mux_carrier() {
+        if !crate::conn::in_a_quiet_process(
+            "vmess::tests::a_cone_mode_datagram_rides_a_vmess_mux_carrier",
+        ) {
+            return;
+        }
         let first_port = udp_echo();
         let second_port = udp_echo();
         let id = [0x5au8; 16];
