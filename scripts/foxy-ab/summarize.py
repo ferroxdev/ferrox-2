@@ -12,7 +12,7 @@ import sys
 from collections import defaultdict
 
 
-def read_legs(path):
+def read_legs(path, keep_drifted=False):
     rates = defaultdict(list)
     with open(path, encoding="utf-8") as handle:
         for number, line in enumerate(handle, 1):
@@ -29,7 +29,8 @@ def read_legs(path):
                 seconds = float(raw_seconds)
             except ValueError as exc:
                 raise SystemExit(f"{path}:{number}: {line!r}: {exc}") from exc
-            if same_ip == "no":
+            # Shared mode shares one owner egress, so a drifted leg is still one path; direct mode's differing exit is two.
+            if same_ip == "no" and not keep_drifted:
                 continue
             if size > 0 and seconds > 0:
                 rates[(carrier, engine, direction)].append(size / seconds)
@@ -193,7 +194,7 @@ def main():
     parser.add_argument("--json", default="target/foxy-ab/summary.json")
     args = parser.parse_args()
 
-    rates = read_legs(args.legs)
+    rates = read_legs(args.legs, keep_drifted=args.mode == "shared")
     resources = read_resources(args.resources)
     probes = read_probes(args.probes)
     sessions = read_sessions(args.sessions)
@@ -295,7 +296,9 @@ def main():
         lines.append("")
         lines.append(
             f"Shared mode: one {args.owner} session carries both relays, so the cell "
-            "compares the local relay and holds the Foxy transport constant."
+            "compares the local relay and holds the Foxy transport constant. A leg whose "
+            "exit drifted mid-run is kept here: both relays ride the same owner, so they "
+            "saw the same drift, and dropping it would leave a median of one session."
         )
 
     if sessions:
