@@ -485,6 +485,9 @@ impl Connection {
                         .unwrap()
                         .process_segment(current, &a, rto);
                     self.data_output.signal();
+                    // An ack slides the window; wake the flush now instead of waiting out the tick for the pump's write.
+                    self.flush_pending.store(true, Ordering::SeqCst);
+                    Self::wake_update();
                     // The socket thread that parsed this ack is the thread that reaches here, so its number list returns to that thread's pool.
                     super::segment::reclaim_ack_numbers(a.numbers);
                 }
@@ -1432,6 +1435,43 @@ mod tests {
         assert!(
             next.saturating_duration_since(Instant::now()) >= Duration::from_millis(4000),
             "a flushed connection did not park for the tick"
+        );
+    }
+
+    #[test]
+    fn an_ack_wakes_the_flush_before_the_tick() {
+        let local = ([127, 0, 0, 1], 1).into();
+        let config = Config {
+            tti: 5000,
+            ..Config::default()
+        };
+        let conn = Connection::new_unstarted(
+            ConnMetadata {
+                local,
+                remote: local,
+                conversation: 4,
+            },
+            Box::new(|_| Ok(())),
+            Box::new(|| {}),
+            config,
+        );
+        let _ = conn.write(&[0u8; 3000]);
+        conn.flush_pending.store(false, Ordering::SeqCst);
+        *conn.last_flush.lock().unwrap() = Instant::now();
+        let mut ack = super::AckSegment::new(16);
+        ack.conv = 4;
+        ack.numbers.push(0);
+        conn.input(&mut vec![Segment::Ack(ack)]);
+        assert!(
+            conn.flush_pending.load(Ordering::SeqCst),
+            "an ack did not wake the flush clock"
+        );
+        let before = conn.flush_calls();
+        conn.poll(Instant::now());
+        assert_eq!(
+            conn.flush_calls(),
+            before + 1,
+            "the ack did not flush before the tick"
         );
     }
 
