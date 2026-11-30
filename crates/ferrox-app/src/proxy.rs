@@ -37649,14 +37649,9 @@ fn relay_handoff_with(
         relay_vectored_direct(client_read, target_write, target_read, client_write);
         return;
     }
-    // A descriptor fast path cannot cross the mask, a copy-mode outbound keeps the lane pool, and only the Linux pump strips the answer the raw VLESS dial has not seen.
+    // A descriptor fast path cannot cross the mask or a copy-mode outbound, and only the Linux pump strips the answer the raw VLESS dial has not seen; a metered leg splices there because the pump adds the bytes it moves to the meter.
     #[cfg(target_os = "linux")]
-    let fast = splice
-        && !target_write.masked()
-        && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
-        && poll_available();
+    let fast = splice && !target_write.masked() && !client_write.masked() && poll_available();
     #[cfg(not(target_os = "linux"))]
     let fast = splice
         && answer.is_none()
@@ -37672,7 +37667,7 @@ fn relay_handoff_with(
         let _ends = poll_handoff(client_read, target_write, target_read, client_write);
         return;
     }
-    // A masked or metered leg needs the buffered copy, and a host without a descriptor pump keeps the lane pool.
+    // A masked leg needs the buffered copy, and a host without a descriptor pump keeps the lane pool.
     let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
     relay_lanes(
         client_read,
@@ -53910,7 +53905,7 @@ mod tests {
     }
 
     #[test]
-    fn a_metered_tcp_flow_relays_over_the_lane_pool() {
+    fn a_metered_tcp_flow_relays_and_counts_its_bytes() {
         let front = crate::conn::test_bind(("127.0.0.1", 0)).expect("binds the front");
         let edge = crate::conn::test_bind(("127.0.0.1", 0)).expect("binds the edge");
         let mut client = Connection::connect(front.local_addr().expect("front address"))
@@ -53942,6 +53937,60 @@ mod tests {
         drop(client);
         drop(peer);
         relay.join().expect("the relay call returns");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (read.value(), write.value()) != (5, 5) {
+            assert!(
+                Instant::now() < deadline,
+                "the relay counters saw {} read and {} written bytes",
+                read.value(),
+                write.value()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A metered leg keeps its counters while the pump moves its bytes: the hand-off must
+    /// allocate the splice pipes, not fall back to the lane pool's user-space copy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_metered_tcp_flow_splices_and_counts_its_bytes() {
+        let front = crate::conn::test_bind(("127.0.0.1", 0)).expect("binds the front");
+        let edge = crate::conn::test_bind(("127.0.0.1", 0)).expect("binds the edge");
+        let mut client = Connection::connect(front.local_addr().expect("front address"))
+            .expect("connects the client");
+        let (accepted, _) = front.accept().expect("accepts the client");
+        let (meter, read, write) = crate::stats::counting();
+        let client_local = accepted.with_meter(meter);
+        let mut peer = Connection::connect(edge.local_addr().expect("edge address"))
+            .expect("connects the peer");
+        let (accepted, _) = edge.accept().expect("accepts the peer");
+        let target_local = accepted;
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("client timeout");
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("peer timeout");
+        let pipes = splice_pipes_allocated();
+        relay_handoff(&client_local, &target_local);
+        let allocated = splice_pipes_allocated().saturating_sub(pipes);
+        assert!(
+            allocated >= 2,
+            "the metered hand-off allocated {allocated} splice pipes: it is still copying \
+             every byte through the lane pool"
+        );
+        client.write_all(b"hello").expect("writes forward");
+        let mut got = [0u8; 5];
+        peer.read_exact(&mut got).expect("reads forward");
+        assert_eq!(&got, b"hello");
+        peer.write_all(b"world").expect("writes back");
+        client.read_exact(&mut got).expect("reads back");
+        assert_eq!(&got, b"world");
+        client
+            .shutdown(Shutdown::Write)
+            .expect("finishes the client");
+        peer.shutdown(Shutdown::Write).expect("finishes the peer");
+        drop(client);
+        drop(peer);
         let deadline = Instant::now() + Duration::from_secs(10);
         while (read.value(), write.value()) != (5, 5) {
             assert!(
@@ -91464,6 +91513,9 @@ mod poll_relay {
     struct Direction {
         src: Connection,
         dst: Connection,
+        /// The counters the splice bypasses, credited with the bytes each side moves.
+        read_meter: Option<crate::stats::Meter>,
+        write_meter: Option<crate::stats::Meter>,
         pipe: Option<SplicePipe>,
         pending: usize,
         /// A pending answer the pipe must not drain past.
@@ -91491,9 +91543,13 @@ mod poll_relay {
             pipe: Option<SplicePipe>,
             stall_budget: Duration,
         ) -> Self {
+            let read_meter = src.meter();
+            let write_meter = dst.meter();
             Self {
                 src,
                 dst,
+                read_meter,
+                write_meter,
                 pipe,
                 pending: 0,
                 answer: None,
@@ -91606,6 +91662,9 @@ mod poll_relay {
                     };
                     if moved > 0 {
                         self.pending += moved as usize;
+                        if let Some(meter) = &self.read_meter {
+                            meter.read(moved as usize);
+                        }
                         note_spliced(moved as usize);
                         self.ingest_stalled = false;
                         progressed = true;
@@ -91635,6 +91694,9 @@ mod poll_relay {
                     };
                     if moved > 0 {
                         self.pending -= moved as usize;
+                        if let Some(meter) = &self.write_meter {
+                            meter.write(moved as usize);
+                        }
                         self.ingest_stalled = false;
                         self.stalled = None;
                         progressed = true;

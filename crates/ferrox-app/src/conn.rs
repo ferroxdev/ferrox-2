@@ -1145,6 +1145,16 @@ impl Connection {
         }
     }
 
+    /// The counters above this stream, whose reads and writes a descriptor path would bypass.
+    pub(crate) fn meter(&self) -> Option<crate::stats::Meter> {
+        match self {
+            Connection::Metered(metered) if metered.meter.counts() => Some(metered.meter.clone()),
+            Connection::Metered(metered) => metered.inner.meter(),
+            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => inner.meter(),
+            _ => None,
+        }
+    }
+
     /// Whether a descriptor-level fast path would skip the meter above this stream.
     pub(crate) fn metered(&self) -> bool {
         match self {
