@@ -12160,6 +12160,110 @@ fn recv_mux_udp(
 
 type UdpTable = HashMap<u16, Arc<UdpMux>>;
 
+/// The downlink half every mux datagram flow shares: one thread polls all live associations and
+/// writes their `Keep`s, so a cell costs a session rather than a lane per destination.
+#[cfg(target_os = "linux")]
+struct MuxUdpReactor {
+    sessions: Mutex<Vec<Arc<UdpMux>>>,
+    start: std::sync::Once,
+}
+
+#[cfg(target_os = "linux")]
+static MUX_UDP_REACTOR: OnceLock<MuxUdpReactor> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+impl MuxUdpReactor {
+    fn global() -> &'static Self {
+        MUX_UDP_REACTOR.get_or_init(|| Self {
+            sessions: Mutex::new(Vec::new()),
+            start: std::sync::Once::new(),
+        })
+    }
+
+    fn register(&'static self, session: Arc<UdpMux>) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.push(session);
+        }
+        self.start.call_once(|| {
+            let _ = thread::Builder::new()
+                .name("ferrox-mux-udp".to_owned())
+                .spawn(move || self.run());
+        });
+    }
+
+    fn run(&'static self) {
+        use std::os::fd::AsRawFd as _;
+        let mut buf = udp_buffer();
+        let mut staging = Vec::with_capacity(8192);
+        let mut sessions: Vec<Arc<UdpMux>> = Vec::new();
+        loop {
+            if let Ok(mut live) = self.sessions.lock() {
+                live.retain(|session| !session.done.load(Ordering::Relaxed));
+                sessions.clone_from(&live);
+            }
+            if sessions.is_empty() {
+                thread::sleep(RELAY_POLL);
+                continue;
+            }
+            let mut fds: Vec<libc::pollfd> = sessions
+                .iter()
+                .map(|session| libc::pollfd {
+                    fd: session.socket.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
+            let ready = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+                    libc::c_int::try_from(RELAY_POLL.as_millis()).unwrap_or(libc::c_int::MAX),
+                )
+            };
+            if ready <= 0 {
+                continue;
+            }
+            for (at, fd) in fds.iter().enumerate() {
+                if fd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let session = &sessions[at];
+                if session.done.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match recv_mux_udp(&session.socket, session.routed, &mut buf) {
+                    Ok((start, len, source)) => {
+                        let _order = session
+                            .order
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if session.done.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let keep = ferrox_core::mux::Outgoing {
+                            id: session.id.load(Ordering::Relaxed),
+                            status: ferrox_core::mux::Status::Keep,
+                            options: ferrox_core::mux::DATA,
+                            target: Some(mux_target_of(source)),
+                            global_id: None,
+                        };
+                        if !session.wire.write_frame(
+                            &mut staging,
+                            keep,
+                            Some(&buf[start..start + len]),
+                        ) {
+                            session.retire();
+                        }
+                    }
+                    Err(error) if is_timeout(&error) || is_udp_gone(&error) => {}
+                    Err(_) => session.retire(),
+                }
+            }
+        }
+    }
+}
+
 type UdpGlobal = HashMap<[u8; ferrox_core::mux::GLOBAL_ID], u16>;
 
 /// Whether the session that owns this table has stopped reading; a poisoned table reads as gone.
@@ -12890,6 +12994,7 @@ fn handle_mux_udp_new(
             (socket, None)
         };
         let dual_stack = !routed && socket.local_addr().is_ok_and(|address| address.is_ipv6());
+        let _ = socket.set_read_timeout(Some(RELAY_POLL));
         let (stop, stopped) = std::sync::mpsc::channel();
         let connection = out.worker.map(crate::reverse::WorkerState::note_connection);
         let order = previous
@@ -12909,12 +13014,20 @@ fn handle_mux_udp_new(
             wire: out.wire.clone(),
             _connection: connection,
         });
-        let Some(reader) = spawn_mux_udp_reader(&session, stopped) else {
-            session.retire();
-            send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
-            return;
-        };
-        out.handles.push(reader);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = stopped;
+            MuxUdpReactor::global().register(Arc::clone(&session));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Some(reader) = spawn_mux_udp_reader(&session, stopped) else {
+                session.retire();
+                send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
+                return;
+            };
+            out.handles.push(reader);
+        }
         session
     };
     let _ = udp.insert(frame.id, Arc::clone(&session));
@@ -13084,6 +13197,7 @@ fn retire_bridge_lane(
     None
 }
 
+#[cfg(not(target_os = "linux"))]
 fn spawn_mux_udp_reader(
     session: &Arc<UdpMux>,
     stopped: std::sync::mpsc::Receiver<()>,
