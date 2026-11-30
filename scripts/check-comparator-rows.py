@@ -86,6 +86,8 @@ def deficits(cells_dir):
             comparator = comparator_of(label)
             if comparator:
                 paired.add((scenario, comparator))
+            if row.get("gates") is False:
+                continue
             if not row.get("deficit"):
                 continue
             if isinstance(ratio, (int, float)) and ratio >= THRESHOLD:
@@ -158,14 +160,14 @@ def report(found, paired, baseline, stream=sys.stderr):
     return 1 if new else 0
 
 
-def write_fixture(cells, scenario, comparator, ratio, deficit=True, runner_bound=False):
+def write_fixture(cells, scenario, comparator, ratio, deficit=True, runner_bound=False, gates=True):
     own = ratio * 1000.0
     doc = {
         "scenario": scenario,
         "rows": [
             {
                 "label": f"throughput (ferrox vs {comparator})",
-                "gates": True,
+                "gates": gates,
                 "never_below": True,
                 "own_mib_s": own,
                 "comparator_mib_s": 1000.0,
@@ -209,6 +211,14 @@ def selftest():
         proc = run_self(above, None)
         if proc.returncode != 0:
             return f"a deficit above the 0.90 floor failed: {proc.stderr}"
+
+        pinned = Path(temp) / "pinned"
+        write_fixture(
+            pinned, "vless-raw-up-1--srv-xray-core", "clash-rs", 0.24, gates=False
+        )
+        proc = run_self(pinned, None)
+        if proc.returncode != 0:
+            return f"a pinned opt-in comparator failed: {proc.stderr}"
 
         baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|0.20|359\n")
         proc = run_self(cells, baseline)

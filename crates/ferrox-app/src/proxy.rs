@@ -46429,11 +46429,11 @@ fn find_masque_outbound(root: &Json) -> Result<Option<crate::masque::MasqueOut>,
     Ok(None)
 }
 
-/// Leaf names the redirect target on the outbound itself; the xray-shaped `settings` spelling
-/// reads too, so one config serves under either reference. An absent port keeps the requested
+/// A redirect outbound names its target on the outbound itself; the xray-shaped `settings`
+/// spelling reads too, so one config serves under either. An absent port keeps the requested
 /// one, as freedom's override does; a target with no address or a port that is not an integer
 /// is refused rather than dialled.
-fn leaf_redirect_lane(outbound: &Json, settings: Option<&Json>) -> Result<FreedomOut, String> {
+fn redirect_outbound_lane(outbound: &Json, settings: Option<&Json>) -> Result<FreedomOut, String> {
     let field = |key| {
         settings
             .and_then(|settings| settings.get(key))
@@ -46480,14 +46480,14 @@ pub(crate) fn find_freedom_outbound(root: &Json) -> Result<Option<FreedomOut>, S
             .get("protocol")
             .and_then(Json::as_str)
             .unwrap_or("");
-        let leaf_redirect = protocol == "redirect";
-        if canonical_protocol(protocol) != "freedom" && !leaf_redirect {
+        let redirect_protocol = protocol == "redirect";
+        if canonical_protocol(protocol) != "freedom" && !redirect_protocol {
             continue;
         }
         let settings = outbound.get("settings");
         let mut freedom = FreedomOut::default();
-        if leaf_redirect {
-            return leaf_redirect_lane(outbound, settings).map(Some);
+        if redirect_protocol {
+            return redirect_outbound_lane(outbound, settings).map(Some);
         }
         if let Some(redirect) = settings
             .and_then(|s| s.get("redirect"))
@@ -83402,15 +83402,17 @@ mod tests {
         );
     }
 
-    /// Leaf names the redirect target on the outbound itself; the xray-shaped `settings`
+    /// A redirect outbound names its target on the outbound itself; the xray-shaped `settings`
     /// spelling reads the same, and a target with no address is refused rather than dialled.
     #[test]
-    fn a_leaf_redirect_outbound_names_its_target() {
-        let leaf = crate::json::parse(
+    fn a_redirect_outbound_names_its_target() {
+        let direct = crate::json::parse(
             r#"{"outbounds":[{"protocol":"redirect","address":"127.0.0.1","port":9}]}"#,
         )
-        .expect("leaf");
-        let freedom = find_freedom_outbound(&leaf).expect("reads").expect("lane");
+        .expect("direct");
+        let freedom = find_freedom_outbound(&direct)
+            .expect("reads")
+            .expect("lane");
         assert_eq!(
             freedom.redirect,
             Some(FreedomRedirect::Address("127.0.0.1".to_owned(), 9))

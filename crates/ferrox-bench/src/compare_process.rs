@@ -335,6 +335,11 @@ fn row_json(row: &stats::Row) -> Json {
     item
 }
 
+/// The matrix runs these only when a cell names them, so their verdict is published without deciding the gated engine's job.
+fn opt_in_comparator(engine: &str) -> bool {
+    matches!(engine, "clash-rs" | "corduit")
+}
+
 impl Comparison {
     fn throughput_cells(&self, engine: &str) -> Vec<Cell> {
         self.runs(engine)
@@ -650,7 +655,7 @@ impl Comparison {
             .filter(|entry| entry.engine != gated && Some(entry.engine) != self.reference())
             .filter(|entry| !entry.runs.is_empty())
             .map(|entry| {
-                stats::Row::never_below(
+                let row = stats::Row::never_below(
                     format!("throughput ({gated} vs {})", entry.engine),
                     stats::bootstrap_ci(&stats::paired_ratios(
                         &self.throughput_cells(gated),
@@ -660,7 +665,12 @@ impl Comparison {
                     own.throughput,
                     self.medians(entry.engine).throughput,
                     ceiling,
-                )
+                );
+                if opt_in_comparator(entry.engine) {
+                    row.pinned()
+                } else {
+                    row
+                }
             })
             .collect()
     }
@@ -3232,6 +3242,39 @@ mod tests {
             row.get("comparator_mib_s").and_then(Json::as_num),
             Some(1210.0)
         );
+    }
+
+    /// The opt-in comparators are measured and published, but a cell does not fail on them.
+    #[test]
+    fn an_opt_in_comparator_is_published_without_deciding_the_job() {
+        let mut comparison = three_engine_comparison("upload");
+        for entry in &mut comparison.by_engine {
+            if entry.engine == "zeronet" {
+                entry.engine = "clash-rs";
+            }
+        }
+        let row = comparison
+            .rows()
+            .into_iter()
+            .find(|row| row.label == "throughput (ferrox vs clash-rs)")
+            .expect("the opt-in comparator is priced");
+        assert!(!row.gates, "an opt-in comparator must not gate: {row:?}");
+        assert!(row.against.is_some(), "it still publishes its medians");
+        assert!(comparison.gate().passed, "{:?}", comparison.gate().lines);
+        let root = json::parse(&comparison.comparison_json("t").expect("serialises"))
+            .expect("the document parses");
+        let rows = match root.get("rows").expect("rows") {
+            Json::Arr(items) => items.clone(),
+            other => panic!("rows is an array, got {other:?}"),
+        };
+        let row = rows
+            .iter()
+            .find(|row| {
+                row.get("label").and_then(Json::as_str) == Some("throughput (ferrox vs clash-rs)")
+            })
+            .expect("the row travels in the document");
+        assert_eq!(row.get("gates").and_then(Json::as_bool), Some(false));
+        assert_eq!(row.get("never_below").and_then(Json::as_bool), Some(true));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 - symbols: serve_hc_inbound, HcHandler, hc_content_length
 - scenarios: vless-raw, vmess-raw, trojan-raw, shadowsocks-raw
 <!-- scope:end -->
-Row 131's front half: an `hc` inbound answers one HTTP path with one fixed body, so a remote urltest or `leastPing` probe can ask whether the server is up without a real destination. The config is Leaf's shape:
+Row 131's front half: an `hc` inbound answers one HTTP path with one fixed body, so a remote urltest or `leastPing` probe can ask whether the server is up without a real destination. The config shape:
 
 ```json
 {"protocol": "hc", "settings": {"path": "/health", "request": "optional body", "response": "ok"}}
@@ -76,16 +76,8 @@ No duration is claimed. The answer is one write of a fixed string; benchmarks ar
 
 The two probe pairs on `ops.yml` `40883882281` (x86_64 Linux, `method-ops`, this branch): `the_front_scan_costs_every_window_it_has_already_walked` retires **35 909 473** instructions vs `the_seam_scan_costs_the_bytes_it_has_not_walked`'s **2 022 915** for the same 8 KiB head in sixteen windows, answered 64 times, at the same offset — 0.056×, **17.8×** fewer. Neither is a gate; the gate is `an_hc_head_is_found_at_every_split_of_its_arrival`, which drives every arrival width and asserts offset, handed-on octets and terminator, so the count reads against a scan already bit-identical.
 
-## Pins
-
-| what | where |
-| --- | --- |
-| settings shape, request parsing, body rule, response bytes, refusal delay | `upstream/leaf/leaf/src/proxy/hc/inbound/{mod.rs,stream.rs}` |
-| JSON settings | `upstream/leaf/leaf/src/config/common.rs` |
-| registration | `upstream/leaf/leaf/src/app/inbound/manager.rs` |
-
 ## CI scope
 
 What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
 
-No pinned suite drives a `hc` inbound: Leaf's tests are in-process and no `testing/scenarios` cell names it. The scenarios above are the relay cells that must keep starting while the front exists; the exact answer and refusal are local tests.
+No pinned suite drives a `hc` inbound: the reference's tests are in-process and no `testing/scenarios` cell names it. The scenarios above are the relay cells that must keep starting while the front exists; the exact answer and refusal are local tests.
