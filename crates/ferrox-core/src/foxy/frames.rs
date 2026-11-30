@@ -320,6 +320,9 @@ pub const DEFAULT_WINDOW: u32 = 65_535;
 /// The frame size the reference asks the edge to use.
 pub const MAX_FRAME: u32 = 256 * 1024;
 
+/// The protocol's own default, which a session sends by until the edge's settings name a larger one.
+pub const DEFAULT_MAX_FRAME: u32 = 16 * 1024;
+
 /// What a CONNECT lane asks for at the start: a window big enough that a tunnel is not paced by a round trip, the largest frame the edge may send, and no push. Every dial asks for the same eighteen octets, so they are written down once instead of built per open.
 pub const CLIENT_SETTINGS: [u8; 24] = client_settings();
 

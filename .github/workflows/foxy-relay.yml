@@ -54,6 +54,17 @@ on:
         description: also run the ferrox-vs-arman A/B on ubuntu (same pass, same edge and edge IP)
         type: boolean
         default: false
+      shared:
+        description: run the A/B through one shared tunnel so both relays share one egress
+        type: boolean
+        default: false
+      owner:
+        description: engine that owns the one shared session (arman or ferrox); only used when shared is true
+        type: choice
+        options:
+          - arman
+          - ferrox
+        default: arman
 
 # One account, so every relay and the allowance probe take turns: a second
 # client downloading while a transfer is bracketed is charged to the bracket.
@@ -1024,11 +1035,15 @@ jobs:
           ROUNDS: '3'
           DOWN_BYTES: '20971520'
           UP_BYTES: '16777216'
+          SHARED: ${{ inputs.shared }}
+          OWNER: ${{ inputs.owner || 'arman' }}
+          MODE: ${{ inputs.shared && 'shared' || 'direct' }}
         run: |
           BIN="$PWD/target/release/ferrox-app"
           : > target/foxy-ab/legs.tsv
           : > target/foxy-ab/resources.tsv
           : > target/foxy-ab/probes.tsv
+          : > target/foxy-ab/sessions.tsv
           for carrier in h2 h3; do
             CARRIER="$carrier" python3 -c 'import json,os; doc={"inbounds":[],"outbounds":[{"protocol":"foxy","settings":{"email":os.environ["FOXY_EMAIL"],"password":os.environ["FOXY_PASS"],"code":os.environ.get("FOXY_CODE",""),"country":os.environ["FOXY_COUNTRY"],"carrier":os.environ["CARRIER"]}}]}; json.dump(doc, open("foxy-mint.json","w"))'
             chmod 600 foxy-mint.json
@@ -1044,6 +1059,8 @@ jobs:
               OUT="$PWD/target/foxy-ab/legs.tsv" \
               RES_OUT="$PWD/target/foxy-ab/resources.tsv" \
               PROBES_OUT="$PWD/target/foxy-ab/probes.tsv" \
+              SESS_OUT="$PWD/target/foxy-ab/sessions.tsv" \
+              SHARED="$SHARED" \
               ROUNDS="$ROUNDS" LATENCY_PROBES=20 \
               scripts/foxy-ab/run.sh || echo "::warning::the $carrier session $session did not finish"
               if [ -z "$EDGE_USED" ]; then
@@ -1055,6 +1072,9 @@ jobs:
             --legs target/foxy-ab/legs.tsv \
             --resources target/foxy-ab/resources.tsv \
             --probes target/foxy-ab/probes.tsv \
+            --sessions target/foxy-ab/sessions.tsv \
+            --mode "$MODE" \
+            --owner "$OWNER" \
             --json target/foxy-ab/summary.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the A/B evidence
         if: always() && steps.secrets.outputs.present == 'true'
@@ -1065,9 +1085,11 @@ jobs:
             target/foxy-ab/legs.tsv
             target/foxy-ab/resources.tsv
             target/foxy-ab/probes.tsv
+            target/foxy-ab/sessions.tsv
             target/foxy-ab/summary.json
             target/foxy-ab/work-*/ferrox.log
             target/foxy-ab/work-*/arman.log
+            target/foxy-ab/work-*/owner.log
           if-no-files-found: ignore
 
   result:
