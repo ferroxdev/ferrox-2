@@ -1749,6 +1749,7 @@ fn spawn_sampler(
     std::thread::spawn(move || {
         let host = Host::current();
         let start = Instant::now();
+        let mut peak = 0;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(SAMPLE_INTERVAL);
             if stop.load(Ordering::Relaxed) {
@@ -1756,6 +1757,17 @@ fn spawn_sampler(
             }
             match ps::sample(host, pid, start.elapsed().as_millis()) {
                 Ok(sample) => {
+                    if let Some(threads) = sample.threads
+                        && threads > peak
+                    {
+                        peak = threads;
+                        let names = ps::thread_names(pid);
+                        eprintln!(
+                            "server threads peak {threads} at {}ms: {}",
+                            sample.elapsed_ms,
+                            names.join(",")
+                        );
+                    }
                     if tx.send((Phase::Traffic, sample)).is_err() {
                         break;
                     }
