@@ -38461,6 +38461,14 @@ fn serve_vless_udp(mut stream: Connection, target: &SocketAddr, carried: Vec<u8>
     if stream.write_all(&[0, 0]).is_err() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(poll_read), Ok(poll_write)) = (read.try_clone(), stream.try_clone())
+            && poll_relay::handoff_udp(poll_read, poll_write, target, carried.clone(), &close)
+        {
+            return;
+        }
+    }
     serve_udp_stream(read, stream, target, carried, &close);
 }
 
@@ -38522,6 +38530,10 @@ impl<R: Read> UdpFrames<R> {
         self.head_len = 0;
         self.filled = 0;
         Ok(len)
+    }
+
+    fn payload(&self, len: usize) -> &[u8] {
+        &self.payload[..len]
     }
 }
 
@@ -91340,6 +91352,8 @@ mod poll_copy {
 #[cfg(target_os = "linux")]
 mod poll_relay {
     use super::{AnswerHooks, Connection, Shutdown, SplicePipe};
+    use std::io::Write;
+    use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -91775,8 +91789,259 @@ mod poll_relay {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum UdpRow {
+        ClientRead,
+        UdpWrite,
+        UdpRead,
+        ClientWrite,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Owner {
+        Wake,
+        Splice(usize, usize),
+        Udp(usize, UdpRow),
+    }
+
+    enum Job {
+        Splice(Flow),
+        Udp(UdpFlow),
+    }
+
+    impl Job {
+        fn finished(&self) -> bool {
+            match self {
+                Job::Splice(flow) => flow.finished(),
+                Job::Udp(flow) => flow.done,
+            }
+        }
+    }
+
+    fn would_block(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::WouldBlock
+    }
+
+    /// A datagram association on the same worker as the splice flows: the client half is the
+    /// VLESS stream and the target half a connected socket, both nonblocking, so the threads a
+    /// cell costs are its flows rather than one pool per shape.
+    struct UdpFlow {
+        input: super::UdpFrames<Connection>,
+        read_fd: libc::c_int,
+        write: Connection,
+        write_fd: libc::c_int,
+        udp: UdpSocket,
+        finish: Arc<super::RelayFinish>,
+        awaiting: usize,
+        up_pending: Vec<u8>,
+        out: Vec<u8>,
+        out_at: usize,
+        buf: Vec<u8>,
+        uplink_ended: bool,
+        forward_done: bool,
+        reply_done: bool,
+        done: bool,
+    }
+
+    impl UdpFlow {
+        fn can_client_read(&self) -> bool {
+            !self.done && !self.uplink_ended && self.up_pending.is_empty()
+        }
+
+        fn can_udp_write(&self) -> bool {
+            !self.done && !self.up_pending.is_empty()
+        }
+
+        fn can_udp_read(&self) -> bool {
+            !self.done && self.out.is_empty()
+        }
+
+        fn can_client_write(&self) -> bool {
+            !self.done && !self.out.is_empty()
+        }
+
+        fn arm(&self, pfds: &mut Vec<libc::pollfd>, owners: &mut Vec<Owner>, job: usize) {
+            let mut row = |fd, events, row| {
+                pfds.push(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                });
+                owners.push(Owner::Udp(job, row));
+            };
+            if self.can_client_read() {
+                row(self.read_fd, libc::POLLIN, UdpRow::ClientRead);
+            }
+            if self.can_udp_write() {
+                row(self.udp.as_raw_fd(), libc::POLLOUT, UdpRow::UdpWrite);
+            }
+            if self.can_udp_read() {
+                row(self.udp.as_raw_fd(), libc::POLLIN, UdpRow::UdpRead);
+            }
+            if self.can_client_write() {
+                row(self.write_fd, libc::POLLOUT, UdpRow::ClientWrite);
+            }
+        }
+
+        fn advance(&mut self, row: UdpRow) {
+            match row {
+                UdpRow::ClientRead => self.read_client(MAX_SPLICE_ROUNDS),
+                UdpRow::UdpWrite => {
+                    self.try_send();
+                    self.read_client(MAX_SPLICE_ROUNDS);
+                }
+                UdpRow::UdpRead => self.read_udp(MAX_SPLICE_ROUNDS),
+                UdpRow::ClientWrite => self.write_client(),
+            }
+            self.settle();
+        }
+
+        fn read_client(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                if self.done || !self.up_pending.is_empty() {
+                    return;
+                }
+                match self.input.take() {
+                    Ok(0) => {
+                        self.mark_uplink_end();
+                        return;
+                    }
+                    Ok(n) => {
+                        self.awaiting += 1;
+                        self.up_pending.extend_from_slice(self.input.payload(n));
+                        if !self.try_send() {
+                            return;
+                        }
+                    }
+                    Err(error) if would_block(&error) => return,
+                    Err(_) => {
+                        self.end();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn try_send(&mut self) -> bool {
+            if self.up_pending.is_empty() {
+                return true;
+            }
+            match self.udp.send(&self.up_pending) {
+                Ok(_) => {
+                    self.up_pending.clear();
+                    true
+                }
+                Err(error) if would_block(&error) => false,
+                Err(_) => {
+                    self.end();
+                    false
+                }
+            }
+        }
+
+        fn read_udp(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                if self.done || !self.out.is_empty() {
+                    return;
+                }
+                match self.udp.recv(&mut self.buf) {
+                    Ok(n) => {
+                        self.awaiting = self.awaiting.saturating_sub(1);
+                        if n > 0 && n <= u16::MAX as usize {
+                            self.out.extend_from_slice(&(n as u16).to_be_bytes());
+                            self.out.extend_from_slice(&self.buf[..n]);
+                            self.out_at = 0;
+                            self.write_client();
+                        }
+                        if self.awaiting == 0 && self.uplink_ended {
+                            return;
+                        }
+                    }
+                    Err(error) if would_block(&error) => return,
+                    Err(_) => {
+                        self.end();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn write_client(&mut self) {
+            while !self.out.is_empty() {
+                match self.write.write(&self.out[self.out_at..]) {
+                    Ok(0) => {
+                        self.end();
+                        return;
+                    }
+                    Ok(n) => {
+                        self.out_at += n;
+                        self.finish.mark_progress();
+                        if self.out_at >= self.out.len() {
+                            self.out.clear();
+                            self.out_at = 0;
+                        }
+                    }
+                    Err(error) if would_block(&error) => return,
+                    Err(_) => {
+                        self.end();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn mark_uplink_end(&mut self) {
+            if self.uplink_ended {
+                return;
+            }
+            self.uplink_ended = true;
+            self.finish.mark_ended();
+            if !self.forward_done {
+                self.forward_done = true;
+                self.finish.lane_done();
+            }
+        }
+
+        fn settle(&mut self) {
+            if self.done {
+                return;
+            }
+            if self.uplink_ended && self.awaiting == 0 && self.out.is_empty() {
+                self.end();
+            } else if self.uplink_ended
+                && self
+                    .finish
+                    .ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE)
+            {
+                self.end();
+            }
+        }
+
+        fn end(&mut self) {
+            if self.done {
+                return;
+            }
+            self.done = true;
+            self.finish.mark_ended();
+            if !self.forward_done {
+                self.forward_done = true;
+                self.finish.lane_done();
+            }
+            if !self.reply_done {
+                self.reply_done = true;
+                self.finish.lane_done();
+            }
+        }
+    }
+
+    impl Drop for UdpFlow {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
     struct Worker {
-        queue: Mutex<Vec<Flow>>,
+        queue: Mutex<Vec<Job>>,
         wake: [libc::c_int; 2],
         active: AtomicUsize,
     }
@@ -91814,9 +92079,9 @@ mod poll_relay {
             Some(worker)
         }
 
-        fn push(&self, flow: Flow) {
+        fn push(&self, job: Job) {
             if let Ok(mut queue) = self.queue.lock() {
-                queue.push(flow);
+                queue.push(job);
             }
             let byte = 1u8;
             unsafe {
@@ -91824,7 +92089,7 @@ mod poll_relay {
             }
         }
 
-        fn take(&self) -> Vec<Flow> {
+        fn take(&self) -> Vec<Job> {
             let mut queue = match self.queue.lock() {
                 Ok(queue) => queue,
                 Err(poisoned) => poisoned.into_inner(),
@@ -91846,23 +92111,40 @@ mod poll_relay {
 
     /// The wake the pump must not sleep through: a drain waiting on room and an answer waiting
     /// on a sibling's close are both bounded, so `poll` gets the nearer deadline.
-    fn poll_timeout(flows: &[Flow]) -> i32 {
+    fn poll_timeout(jobs: &[Job]) -> i32 {
         let mut timeout = -1;
-        for flow in flows {
-            for (index, direction) in flow.directions.iter().enumerate() {
-                let left = match direction.stalled {
-                    Some(since) => Some(direction.stall_budget.saturating_sub(since.elapsed())),
-                    None => flow
-                        .answer_since(index)
-                        .map(|since| direction.stall_budget.saturating_sub(since.elapsed())),
-                };
-                if let Some(left) = left {
-                    let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
-                    timeout = if timeout < 0 {
-                        millis
-                    } else {
-                        timeout.min(millis)
-                    };
+        for job in jobs {
+            match job {
+                Job::Splice(flow) => {
+                    for (index, direction) in flow.directions.iter().enumerate() {
+                        let left = match direction.stalled {
+                            Some(since) => {
+                                Some(direction.stall_budget.saturating_sub(since.elapsed()))
+                            }
+                            None => flow.answer_since(index).map(|since| {
+                                direction.stall_budget.saturating_sub(since.elapsed())
+                            }),
+                        };
+                        if let Some(left) = left {
+                            let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+                            timeout = if timeout < 0 {
+                                millis
+                            } else {
+                                timeout.min(millis)
+                            };
+                        }
+                    }
+                }
+                Job::Udp(flow) => {
+                    if flow.uplink_ended && !flow.done {
+                        let millis = i32::try_from(crate::budgets::RELAY_RESPONSE_IDLE.as_millis())
+                            .unwrap_or(i32::MAX);
+                        timeout = if timeout < 0 {
+                            millis
+                        } else {
+                            timeout.min(millis)
+                        };
+                    }
                 }
             }
         }
@@ -91871,41 +92153,50 @@ mod poll_relay {
 
     /// A half still owing an answer whose sibling has closed for the whole grace is refused
     /// here, the same verdict the lane path reaches when its idle bound passes.
-    fn expire_answers(flows: &mut [Flow]) {
-        for flow in flows {
-            for index in 0..flow.directions.len() {
-                let budget = flow.directions[index].stall_budget;
-                if flow
-                    .answer_since(index)
-                    .is_some_and(|since| since.elapsed() >= budget)
-                {
-                    flow.directions[index].expire_unanswered();
+    fn expire_answers(jobs: &mut [Job]) {
+        for job in jobs {
+            if let Job::Splice(flow) = job {
+                for index in 0..flow.directions.len() {
+                    let budget = flow.directions[index].stall_budget;
+                    if flow
+                        .answer_since(index)
+                        .is_some_and(|since| since.elapsed() >= budget)
+                    {
+                        flow.directions[index].expire_unanswered();
+                    }
                 }
             }
         }
     }
 
     fn run(worker: &Worker) {
-        let mut flows: Vec<Flow> = Vec::new();
+        let mut jobs: Vec<Job> = Vec::new();
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(64);
-        let mut owners: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let mut owners: Vec<Owner> = Vec::with_capacity(64);
         loop {
-            flows.extend(worker.take());
-            if flows.iter().any(Flow::finished) {
-                let before = flows.len();
-                flows.retain(|flow| !flow.finished());
+            jobs.extend(worker.take());
+            for job in &mut jobs {
+                if let Job::Udp(flow) = job {
+                    flow.settle();
+                }
+            }
+            expire_answers(&mut jobs);
+            if jobs.iter().any(Job::finished) {
+                let before = jobs.len();
+                jobs.retain(|job| !job.finished());
                 worker
                     .active
-                    .fetch_sub(before - flows.len(), Ordering::Relaxed);
+                    .fetch_sub(before - jobs.len(), Ordering::Relaxed);
             }
-            for flow in &mut flows {
-                for direction in &mut flow.directions {
-                    if direction.can_drain() && direction.stalled.is_none() {
-                        direction.stalled = Some(std::time::Instant::now());
+            for job in &mut jobs {
+                if let Job::Splice(flow) = job {
+                    for direction in &mut flow.directions {
+                        if direction.can_drain() && direction.stalled.is_none() {
+                            direction.stalled = Some(std::time::Instant::now());
+                        }
                     }
                 }
             }
-            expire_answers(&mut flows);
             pfds.clear();
             owners.clear();
             pfds.push(libc::pollfd {
@@ -91913,38 +92204,45 @@ mod poll_relay {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            owners.push((usize::MAX, usize::MAX));
-            for (flow_index, flow) in flows.iter().enumerate() {
-                for (direction_index, direction) in flow.directions.iter().enumerate() {
-                    if direction.ended {
-                        continue;
+            owners.push(Owner::Wake);
+            for (job_index, job) in jobs.iter().enumerate() {
+                match job {
+                    Job::Splice(flow) => {
+                        for (direction_index, direction) in flow.directions.iter().enumerate() {
+                            if direction.ended {
+                                continue;
+                            }
+                            if direction.can_ingest() {
+                                pfds.push(libc::pollfd {
+                                    fd: direction.src.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                });
+                                owners.push(Owner::Splice(job_index, direction_index));
+                            }
+                            if direction.can_drain() {
+                                pfds.push(libc::pollfd {
+                                    fd: direction.dst.as_raw_fd(),
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                });
+                                owners.push(Owner::Splice(job_index, direction_index));
+                            }
+                        }
                     }
-                    if direction.can_ingest() {
-                        pfds.push(libc::pollfd {
-                            fd: direction.src.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        });
-                        owners.push((flow_index, direction_index));
-                    }
-                    if direction.can_drain() {
-                        pfds.push(libc::pollfd {
-                            fd: direction.dst.as_raw_fd(),
-                            events: libc::POLLOUT,
-                            revents: 0,
-                        });
-                        owners.push((flow_index, direction_index));
-                    }
+                    Job::Udp(flow) => flow.arm(&mut pfds, &mut owners, job_index),
                 }
             }
-            let timeout = poll_timeout(&flows);
+            let timeout = poll_timeout(&jobs);
             let answered =
                 unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
             if answered < 0 {
                 continue;
             }
-            for flow in &mut flows {
-                if flow.directions.iter().any(Direction::stalled_for_budget) {
+            for job in &mut jobs {
+                if let Job::Splice(flow) = job
+                    && flow.directions.iter().any(Direction::stalled_for_budget)
+                {
                     flow.give_up();
                 }
             }
@@ -91952,16 +92250,20 @@ mod poll_relay {
                 if entry.revents == 0 {
                     continue;
                 }
-                let (flow_index, direction_index) = owners[index];
-                if flow_index == usize::MAX {
-                    worker.drain_wake();
-                    continue;
-                }
-                if let Some(direction) = flows
-                    .get_mut(flow_index)
-                    .and_then(|flow| flow.directions.get_mut(direction_index))
-                {
-                    direction.advance();
+                match owners[index] {
+                    Owner::Wake => worker.drain_wake(),
+                    Owner::Splice(job, direction) => {
+                        if let Some(Job::Splice(flow)) = jobs.get_mut(job)
+                            && let Some(direction) = flow.directions.get_mut(direction)
+                        {
+                            direction.advance();
+                        }
+                    }
+                    Owner::Udp(job, row) => {
+                        if let Some(Job::Udp(flow)) = jobs.get_mut(job) {
+                            flow.advance(row);
+                        }
+                    }
                 }
             }
         }
@@ -92041,11 +92343,11 @@ mod poll_relay {
             let first = Direction::new(client_read, target_write, Some(first_pipe), forward_stall);
             let second = Direction::new(target_read, client_write, Some(second_pipe), reply_stall)
                 .answering(answer);
-            worker.push(Flow {
+            worker.push(Job::Splice(Flow {
                 directions: vec![first, second],
                 guards: Some(guards),
                 done: vec![first_tx, second_tx],
-            });
+            }));
             return (first_rx, second_rx);
         }
         let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
@@ -92056,6 +92358,59 @@ mod poll_relay {
             let _ = second_tx.send(Ok(()));
         });
         (first_rx, second_rx)
+    }
+
+    /// A datagram association joins the same workers as the splice flows: the client half is
+    /// framed on the stream, the target half a connected socket, and neither owns a thread.
+    pub(super) fn handoff_udp(
+        client_read: Connection,
+        client_write: Connection,
+        target: &std::net::SocketAddr,
+        carried: Vec<u8>,
+        close: &Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let bind = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let Ok(udp) = UdpSocket::bind(bind) else {
+            return false;
+        };
+        if udp.connect(target).is_err() || udp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let Some(worker) = next() else {
+            return false;
+        };
+        if client_read.set_nonblocking(true).is_err() || client_write.set_nonblocking(true).is_err()
+        {
+            let _ = client_read.set_nonblocking(false);
+            let _ = client_write.set_nonblocking(false);
+            worker.active.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        let read_fd = client_read.as_raw_fd();
+        let write_fd = client_write.as_raw_fd();
+        let flow = UdpFlow {
+            input: super::UdpFrames::new(carried, client_read),
+            read_fd,
+            write: client_write,
+            write_fd,
+            udp,
+            finish: super::RelayFinish::new(false, Arc::clone(close), None),
+            awaiting: 0,
+            up_pending: Vec::new(),
+            out: Vec::new(),
+            out_at: 0,
+            buf: super::udp_buffer(),
+            uplink_ended: false,
+            forward_done: false,
+            reply_done: false,
+            done: false,
+        };
+        worker.push(Job::Udp(flow));
+        true
     }
 
     /// The arm's truth table, in the two units it mixes: `pending` counts bytes and the
