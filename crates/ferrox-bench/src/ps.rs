@@ -178,6 +178,23 @@ pub fn resolution_millis() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+pub fn process_cmdline(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|raw| {
+            raw.split(|byte| *byte == 0)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_cmdline(_pid: u32) -> String {
+    String::new()
+}
+
+#[cfg(target_os = "linux")]
 pub fn thread_names(pid: u32) -> Vec<String> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
