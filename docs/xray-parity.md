@@ -68,7 +68,7 @@ What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BIN
 | OCSP, antireplay, time-window caches | implemented (row 49): OCSP fetch and staple on every lane, plus the VMess session-history cache |
 | Freedom fragment, VLESS encryption fragment | freedom fragment implemented (row 45); VLESS encryption implemented (row 37) |
 | Sniffer (HTTP/TLS/QUIC/bittorrent) + dispatcher sniffer | implemented (engine-sniffing: HTTP/TLS/QUIC/FakeDNS, bittorrent, UDP, plain-HTTP protocol, loopback outbound sniffing and the named inbound's second routing pass are carried) |
-| Config schema for every protocol (`infra/conf`) | ferrox-app's own JSON dialect; the protobuf `xray.core.Config` covers the shapes the http, dokodemo, vmess, vless, trojan, shadowsocks, shadowsocks_2022 and loopback scenarios write (`xray_pb.rs`), every other field refused by number or name |
+| Config schema for every protocol (`infra/conf`) | ferrox-app's own JSON dialect; the protobuf `xray.core.Config` covers the shapes the http, dokodemo, vmess, vless, trojan, shadowsocks, shadowsocks_2022 and loopback scenarios write, plus the HTTPUpgrade transport (`xray_pb.rs`), every other field refused by number or name |
 | finalmask: fragment, header/custom, noise, realm, salamander, sudoku, udphop, xdns, xicmp, xmc | `fragment`, `sudoku`, `header-custom` and `xmc` implemented (row 34), salamander on hysteria, mkcp-legacy on KCP; the rest planned (`obfs-finalmask`) |
 
 ## What to build next
