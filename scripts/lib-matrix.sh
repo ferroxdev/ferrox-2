@@ -220,10 +220,6 @@ matrix_engine_skip_reason() {
     printf '%s\n' "ZeroNet at this pin drops ADDRESS_ASSIGN and dials from its configured address, which a shared WARP server has already assigned to another tunnel"
     return 0
   fi
-  if [[ "$engine" == "leaf" && "$id" == vless-* && "$id" != *-vision-* ]]; then
-    printf '%s\n' "leaf at this pin only sends VLESS with the Vision flow, which this scenario does not configure"
-    return 0
-  fi
   if [[ "$engine" == sing-box && "$id" == shadowsocks* && "$id" != shadowsocks-raw-* && "$id" != shadowsocks2022-raw-* ]]; then
     printf '%s\n' "sing-box at this pin has no stream layer on a Shadowsocks outbound"
     return 0
@@ -251,8 +247,6 @@ matrix_engine_skip_reason() {
   case "$engine:$id" in
     sing-box:*-mux-*)
       printf '%s\n' "sing-box at this pin has no Mux.Cool carrier" ;;
-    leaf:*-mux-*)
-      printf '%s\n' "leaf at this pin has no Mux.Cool carrier" ;;
     zeronet:vmess-*-mux-*|zeronet:trojan-*-mux-*|zeronet:shadowsocks*-mux-*)
       printf '%s\n' "zeronet at this pin supports Mux.Cool for VLESS only" ;;
     sing-box:*-quic-*)
@@ -273,10 +267,6 @@ matrix_engine_skip_reason() {
       printf '%s\n' "xray-rust has no QUIC transport at this pin" ;;
     zeronet:*-quic-*)
       printf '%s\n' "zeronet at this pin has no VLESS over QUIC transport" ;;
-    leaf:*-quic-*)
-      printf '%s\n' "leaf at this pin has no QUIC transport" ;;
-    leaf:*-xhttp-*)
-      printf '%s\n' "leaf at this pin has no xhttp transport" ;;
     xray-core:*-xhttp-h2c-*)
       printf '%s\n' "xray-core at this pin speaks cleartext xhttp as HTTP/1.1, not h2c" ;;
     xray-core-rust:*-xhttp-h2c-*|xray-rust:*-xhttp-h2c-*|zeronet:*-xhttp-h2c-*)
@@ -289,25 +279,11 @@ matrix_engine_skip_reason() {
       fi ;;
     aether:masque-h1-*|aether:masque-h2c-*)
       printf '%s\n' "Aether at this pin dials MASQUE over h3/h2, not h1/h2c" ;;
-    leaf:*-kcp-*)
-      printf '%s\n' "leaf at this pin has no KCP transport" ;;
-    leaf:*-hysteria-*|leaf:hysteria-v1-*)
-      printf '%s\n' "leaf at this pin has no Hysteria transport" ;;
-    leaf:*-encryption-*)
-      printf '%s\n' "leaf at this pin has no VLESS encryption" ;;
-    leaf:*-grpc-*)
-      printf '%s\n' "leaf at this pin has no gRPC transport" ;;
-    leaf:*-httpupgrade-*)
-      printf '%s\n' "leaf at this pin has no HTTPUpgrade transport" ;;
-    leaf:http-*)
-      printf '%s\n' "leaf at this pin has no HTTP proxy outbound" ;;
-    leaf:shadowsocks2022-*)
-      printf '%s\n' "leaf at this pin has no Shadowsocks 2022" ;;
-    xray-core-rust:wireguard-*|zeronet:wireguard-*|xray-rust:wireguard-*|leaf:wireguard-*)
+    xray-core-rust:wireguard-*|zeronet:wireguard-*|xray-rust:wireguard-*)
       printf '%s\n' "$engine at this pin has no WireGuard handler" ;;
     xray-rust:*-hysteria-*)
       printf '%s\n' "xray-rust at this pin has no VLESS over Hysteria; its Hysteria outbound is the native proxy protocol" ;;
-    xray-core-rust:masque-*|zeronet:masque-*|sing-box:masque-*|xray-rust:masque-*|leaf:masque-*)
+    xray-core-rust:masque-*|zeronet:masque-*|sing-box:masque-*|xray-rust:masque-*)
       printf '%s\n' "$engine at this pin has no MASQUE CONNECT-IP outbound" ;;
     xray-core:warp-*)
       if [[ "$role" == server ]]; then
@@ -315,7 +291,7 @@ matrix_engine_skip_reason() {
       else
         printf '%s\n' "xray-core at this pin has no WARP carrier"
       fi ;;
-    xray-core-rust:warp-*|sing-box:warp-*|xray-rust:warp-*|leaf:warp-*)
+    xray-core-rust:warp-*|sing-box:warp-*|xray-rust:warp-*)
       printf '%s\n' "$engine at this pin has no WARP carrier" ;;
     *)
       return 1 ;;

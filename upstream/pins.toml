@@ -147,15 +147,23 @@ test_enabled  = false
 ferrox_binary = ""
 note          = "Cloudflare QUIC + HTTP/3 stack (BSD-2.0); the default QUIC for MASQUE/H3 rungs — never a preference, always the measured choice"
 
-[sources.leaf]
-repo          = "https://github.com/eycorsican/leaf"
-rev           = "5e8d94759ce983eb8ac226c315024b55ff2bb7b0"
-topics        = "tun2socks, geosite, balancer, fakedns, simple-obfs, smux, yamux, h2mux, detour, proxy chain"
+[sources.clash-rs]
+repo          = "https://github.com/ibigbug/clash-rs"
+rev           = "6d148a58eae61fcdfb36a10bd8484538248860ab"
+topics        = "clash, tun2socks, rules, dns, proxy group, mixed"
 default_branch = "master"
-path          = "leaf/src"
 test_enabled  = false
 ferrox_binary = ""
-note          = "Rust proxy framework (Apache-2.0), the same-language line the engine descends from: vmess, vless, trojan, shadowsocks, socks/http front, ws/h2/grpc/quic carriers, tun2socks over smoltcp, routing and DNS in one tree; no suite seam injects ferrox-app, so it is a reading reference and a benchmark comparator, not a conformance pin"
+note          = "Rust Clash/Mihomo-style proxy core: a rule engine, DNS, TUN/tun2socks, proxy groups and a mixed inbound in one tree; a reading reference for the routing and TUN rows, not a conformance pin"
+
+[sources.corduit]
+repo          = "https://github.com/blueokanna/Corduit"
+rev           = "31323cbbb63be51ad436c5ea4e2f6300129e25d6"
+topics        = "routing, rules, dns, transparent proxy"
+default_branch = "main"
+test_enabled  = false
+ferrox_binary = ""
+note          = "Memory-safe Rust network-routing proxy core; a reading reference for the routing, rule and DNS rows, not a conformance pin"
 
 [sources.lxbox]
 repo          = "https://github.com/Leadaxe/LxBox"

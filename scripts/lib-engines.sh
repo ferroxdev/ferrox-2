@@ -165,14 +165,6 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
       mv -f "$part" "$binary" || return 1
       chmod +x "$binary" 2>/dev/null || true
       ;;
-    leaf)
-      note "building the pinned leaf at $rev (long: aws-lc-rs, quinn, tungstenite)"
-      (cd "upstream/$name" && CARGO_TARGET_DIR="$OLDPWD/$engine_dir/leaf-target" \
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo build --release -p leaf-cli --bin leaf) || return 1
-      local leaf_cli
-      leaf_cli="$(built "$engine_dir/leaf-target/release/leaf")" || return 1
-      cp "$leaf_cli" "$binary" || return 1
-      ;;
     aether)
       case "$(uname -s)" in
         Linux | Darwin) ;;
@@ -200,7 +192,6 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$part")" || 
 config_arg_for() {
   case "$1" in
     sing-box) echo short ;;
-    leaf) echo dash-c ;;
     *) echo long ;;
   esac
 }
@@ -208,7 +199,6 @@ config_arg_for() {
 dialect_for() {
   case "$1" in
     sing-box) echo sing-box ;;
-    leaf) echo leaf ;;
     *) echo xray ;;
   esac
 }

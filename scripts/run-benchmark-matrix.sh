@@ -230,7 +230,7 @@ if [[ -z "$engines_list" ]]; then
   if [[ "$tier" == "smoke" ]]; then
     engines_list="ferrox,xray-core,xray-core-rust,sing-box"
   else
-    engines_list="ferrox,xray-core,aether,xray-core-rust,sing-box,xray-rust,leaf"
+    engines_list="ferrox,xray-core,aether,xray-core-rust,sing-box,xray-rust"
   fi
 fi
 if [[ -z "$repeats" ]]; then
@@ -290,7 +290,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox aether xray-core-rust sing-box xray-rust leaf; do
+for want in xray-core ferrox aether xray-core-rust sing-box xray-rust; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -348,7 +348,7 @@ manifest() {
       label="${have%%=*}"
       echo "engine $label: ${have#*=} sha256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${have#*=}") mib=$(python3 -c 'import os,sys;print(f"{os.path.getsize(sys.argv[1]) / 1048576:.1f}")' "${have#*=}")"
     done
-    for pin in xray-core xray-core-rust sing-box xray-rust leaf aether; do
+    for pin in xray-core xray-core-rust sing-box xray-rust aether; do
       echo "pin $pin: $(pin_of "$pin")"
     done
   } >"$out/manifest.txt"
@@ -769,15 +769,6 @@ PY
             }
           fi
           client_args+=(--outbound-config-for "sing-box=$(cat "$celldir/client-sing-box.json")")
-          ;;
-        leaf)
-          python3 scripts/xray-to-leaf.py \
-            "$celldir/client.json" "$celldir/client-leaf.json" || {
-            cells_failed+=("$cell (could not translate the client config for leaf)")
-            status=1
-            continue 2
-          }
-          client_args+=(--outbound-config-for "leaf=$(cat "$celldir/client-leaf.json")")
           ;;
         xray-core-rust)
           matrix_xray_core_rust_config \

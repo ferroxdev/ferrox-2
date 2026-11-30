@@ -74,7 +74,6 @@ impl ConfigArg {
 pub enum Dialect {
     Xray,
     SingBox,
-    Leaf,
 }
 
 impl Dialect {
@@ -82,12 +81,10 @@ impl Dialect {
         match raw {
             "xray" | "protocol" => Ok(Self::Xray),
             "sing-box" | "singbox" | "type" => Ok(Self::SingBox),
-            "leaf" => Ok(Self::Leaf),
             other => Err(Error::Invalid(format!(
                 "unknown config dialect `{other}`. Expected one of: `xray` \
-                 (`protocol`-keyed, `port`), `sing-box` (`type`-keyed, \
-                 `listen_port`), `leaf` (`protocol`-keyed, `address` and `port` \
-                 on the inbound itself)"
+                 (`protocol`-keyed, `port`) or `sing-box` (`type`-keyed, \
+                 `listen_port`)"
             ))),
         }
     }
@@ -103,17 +100,10 @@ impl Dialect {
                 inbound.insert("type", Json::Str("socks".into()));
                 inbound.insert("tag", Json::Str("socks-in".into()));
             }
-            Self::Leaf => {
-                inbound.insert("tag", Json::Str("socks-in".into()));
-                inbound.insert("protocol", Json::Str("socks".into()));
-            }
         }
+        inbound.insert("listen", Json::Str(listen.to_string()));
         match self {
-            Self::Leaf => inbound.insert("address", Json::Str(listen.to_string())),
-            _ => inbound.insert("listen", Json::Str(listen.to_string())),
-        }
-        match self {
-            Self::Xray | Self::Leaf => {
+            Self::Xray => {
                 inbound.insert("port", Json::Num(f64::from(port)));
             }
             Self::SingBox => {
@@ -131,9 +121,6 @@ impl Dialect {
                 let _ = settings;
                 inbound.insert("users", Json::Arr(Vec::new()));
             }
-            Self::Leaf => {
-                let _ = settings;
-            }
         }
         inbound
     }
@@ -148,9 +135,6 @@ impl Dialect {
                 outbound.insert("type", Json::Str("direct".into()));
                 outbound.insert("tag", Json::Str("direct-out".into()));
             }
-            Self::Leaf => {
-                outbound.insert("protocol", Json::Str("direct".into()));
-            }
         }
         outbound
     }
@@ -159,7 +143,7 @@ impl Dialect {
         let mut root = Json::object();
         root.insert("outbounds", Json::Arr(vec![self.direct_outbound()]));
         match self {
-            Self::Xray | Self::Leaf => {}
+            Self::Xray => {}
             Self::SingBox => {
                 root.insert("route", Json::object());
             }
@@ -4760,7 +4744,7 @@ mod tests {
 
     #[test]
     fn each_dialect_writes_the_fields_that_engine_actually_reads() {
-        for dialect in [Dialect::Xray, Dialect::SingBox, Dialect::Leaf] {
+        for dialect in [Dialect::Xray, Dialect::SingBox] {
             let base = dialect.base_config().to_string().expect("serialises");
             let out = inject_inbound(&base, Ipv4Addr::new(192, 0, 2, 7), 1080, dialect, false)
                 .expect("injectable");
@@ -4777,7 +4761,6 @@ mod tests {
             let (type_key, type_value) = match dialect {
                 Dialect::Xray => ("protocol", "freedom"),
                 Dialect::SingBox => ("type", "direct"),
-                Dialect::Leaf => ("protocol", "direct"),
             };
             assert_eq!(
                 outbound.get(type_key).and_then(Json::as_str),
@@ -4786,13 +4769,13 @@ mod tests {
             );
             let (in_key, in_value) = match dialect {
                 Dialect::SingBox => ("type", "socks"),
-                Dialect::Xray | Dialect::Leaf => ("protocol", "socks"),
+                Dialect::Xray => ("protocol", "socks"),
             };
             assert_eq!(inbound.get(in_key).and_then(Json::as_str), Some(in_value));
 
             let (port_key, port_value) = match dialect {
                 Dialect::SingBox => ("listen_port", 1080.0),
-                Dialect::Xray | Dialect::Leaf => ("port", 1080.0),
+                Dialect::Xray => ("port", 1080.0),
             };
             assert_eq!(
                 inbound.get(port_key).and_then(Json::as_num),
@@ -4800,11 +4783,8 @@ mod tests {
                 "{dialect:?} listens on `{port_key}`"
             );
 
-            // leaf binds the address under `address`, not `listen`; the other two carry none. Witness each engine's own field name.
-            let (addr_key, addr_value) = match dialect {
-                Dialect::Leaf => ("address", "192.0.2.7"),
-                _ => ("listen", "192.0.2.7"),
-            };
+            // Both bind the address under `listen`; witness each engine's own field name.
+            let (addr_key, addr_value) = ("listen", "192.0.2.7");
             assert_eq!(
                 inbound.get(addr_key).and_then(Json::as_str),
                 Some(addr_value),
@@ -4812,7 +4792,7 @@ mod tests {
             );
 
             let foreign = match dialect {
-                Dialect::Xray | Dialect::Leaf => ("type", "socks"),
+                Dialect::Xray => ("type", "socks"),
                 Dialect::SingBox => ("protocol", "socks"),
             };
             assert!(
@@ -4821,17 +4801,14 @@ mod tests {
                 foreign.0
             );
             let foreign_port = match dialect {
-                Dialect::Xray | Dialect::Leaf => "listen_port",
+                Dialect::Xray => "listen_port",
                 Dialect::SingBox => "port",
             };
             assert!(
                 inbound.get(foreign_port).is_none(),
                 "{dialect:?} must not carry a `{foreign_port}` key"
             );
-            let foreign_address = match dialect {
-                Dialect::Leaf => "listen",
-                _ => "address",
-            };
+            let foreign_address = "address";
             assert!(
                 inbound.get(foreign_address).is_none(),
                 "{dialect:?} must not carry a `{foreign_address}` key"
@@ -4846,7 +4823,6 @@ mod tests {
         assert_eq!(ok("protocol"), Some(Dialect::Xray));
         assert_eq!(ok("sing-box"), Some(Dialect::SingBox));
         assert_eq!(ok("singbox"), Some(Dialect::SingBox));
-        assert_eq!(ok("leaf"), Some(Dialect::Leaf));
         assert_eq!(ok("v2ray"), None);
         assert_eq!(ok(""), None);
     }
