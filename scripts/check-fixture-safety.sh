@@ -37,6 +37,11 @@ DEFAULT_DNS = {
     "dist/ferrox-cli.sh",
     "dist/USAGE.md",
 }
+CLIENT_DNS = {
+    "vpn-client/crates/ferrox-client/src/model.rs",
+    "vpn-client/crates/ferrox-gui-native/src/macos.rs",
+    "vpn-client/crates/ferrox-gui-slint/ui/app.slint",
+}
 def allowed(a, b, c, d, f):
     if (a, b, c, d) == (0, 0, 0, 0) or (a, b, c, d) == (0, 0, 0, 1) or (a, b, c, d) == (255, 255, 255, 255):
         # 0.0.0.0 is "this network" and 0.0.0.1 is the SOCKS4a marker a client
@@ -57,6 +62,13 @@ def allowed(a, b, c, d, f):
     if (a, b, c, d) in ((1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4)) and f in DEFAULT_DNS:
         # The TUN and Psiphon resolver defaults are runtime data in the flags
         # and their help text, not fixtures.
+        return True
+    if (a, b, c, d) in (
+        (1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4),
+        (9, 9, 9, 9), (149, 112, 112, 112),
+    ) and f in CLIENT_DNS:
+        # The client's DNS presets and the fields that start at them are runtime
+        # data, not test material.
         return True
     if (a, b, c, d) == (1, 1, 1, 1) or (a, b) == (162, 159):
         # Cloudflare's WARP plane: resolvers and the edge the WARP lane dials

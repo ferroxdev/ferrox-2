@@ -1,0 +1,17 @@
+[package]
+name = "ferrox-gui-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferrox-client = { path = "../ferrox-client" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry", "NSTimer", "NSObject", "NSURL", "NSData"] }
+objc2-quartz-core = { version = "0.3", features = ["objc2-core-graphics", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWindow", "NSView", "NSButton", "NSButtonCell", "NSCell", "NSTextField", "NSText", "NSTextView", "NSScrollView", "NSPopUpButton", "NSControl", "NSGraphics", "NSFont", "NSColor", "NSImage", "NSImageView", "NSImageCell", "NSResponder", "NSRunningApplication", "NSEvent", "NSAlert", "NSMenu", "NSMenuItem", "NSSearchField", "NSPasteboard", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSSavePanel", "NSOpenPanel", "NSAppearance", "NSVisualEffectView", "NSBox"] }
+
+[lints]
+workspace = true

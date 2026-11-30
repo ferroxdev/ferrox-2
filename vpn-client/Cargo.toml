@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/ferrox-client",
+  "crates/ferrox-gui-slint",
+  "crates/ferrox-gui-native",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ferrox-core = { path = "../crates/ferrox-core" }
+
+[workspace.lints.rust]
+missing_docs = "allow"
+missing_debug_implementations = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+mismatched_lifetime_syntaxes = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "allow"
+missing_safety_doc = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+
+[profile.dev]
+debug = 0
+incremental = false
+# A debug Slint window renders every frame through unoptimized Skia; one
+# opt-level for the app keeps hovers and clicks responsive without a release
+# build.
+opt-level = 1
+
+[profile.dev.package."*"]
+debug = false
+# Rendering, font shaping and the event loop are the hot path of a GUI and the
+# worst place to run at opt-level 0.
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

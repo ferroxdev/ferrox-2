@@ -1,0 +1,339 @@
+//! Operating-system integration that is not the engine: the system proxy
+//! switch, login autostart, and the two "show me this" verbs.
+//!
+//! Every call is best-effort and returns the platform's own error text, because
+//! these switches need permissions the app may not have. A failure is reported
+//! in the UI; it never takes the tunnel down.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn run(program: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{program}: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+        if text.trim().is_empty() {
+            text = String::from_utf8_lossy(&output.stdout).into_owned();
+        }
+        Err(format!("{program}: {}", text.trim()))
+    }
+}
+
+/// Points the system's HTTP, HTTPS and SOCKS proxy at the local front.
+pub fn enable_proxy(http_port: u16, socks_port: u16) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        for service in mac_services()? {
+            let http = http_port.to_string();
+            let socks = socks_port.to_string();
+            run(
+                "networksetup",
+                &["-setwebproxy", &service, "127.0.0.1", &http],
+            )?;
+            run(
+                "networksetup",
+                &["-setsecurewebproxy", &service, "127.0.0.1", &http],
+            )?;
+            run(
+                "networksetup",
+                &["-setsocksfirewallproxy", &service, "127.0.0.1", &socks],
+            )?;
+            let _ = run("networksetup", &["-setwebproxystate", &service, "on"]);
+            let _ = run("networksetup", &["-setsecurewebproxystate", &service, "on"]);
+            let _ = run(
+                "networksetup",
+                &["-setsocksfirewallproxystate", &service, "on"],
+            );
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let http = http_port.to_string();
+        let socks = socks_port.to_string();
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy", "mode", "manual"],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy.http", "port", &http],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy.https", "port", &http],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"],
+        )?;
+        run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy.socks", "port", &socks],
+        )?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let server = format!(
+            "http=127.0.0.1:{http_port};https=127.0.0.1:{http_port};socks=127.0.0.1:{socks_port}"
+        );
+        run(
+            "reg",
+            &[
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                "/v",
+                "ProxyEnable",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "1",
+                "/f",
+            ],
+        )?;
+        run(
+            "reg",
+            &[
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                "/v",
+                "ProxyServer",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &server,
+                "/f",
+            ],
+        )?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (http_port, socks_port);
+        Err("the system proxy switch is not implemented on this platform".to_owned())
+    }
+}
+
+/// Removes the proxy the app installed. A previous manual proxy is not restored:
+/// the app did not capture it, and guessing would be worse than off.
+pub fn disable_proxy() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        for service in mac_services()? {
+            let _ = run("networksetup", &["-setwebproxystate", &service, "off"]);
+            let _ = run(
+                "networksetup",
+                &["-setsecurewebproxystate", &service, "off"],
+            );
+            let _ = run(
+                "networksetup",
+                &["-setsocksfirewallproxystate", &service, "off"],
+            );
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return run(
+            "gsettings",
+            &["set", "org.gnome.system.proxy", "mode", "none"],
+        )
+        .map(|_| ());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        run(
+            "reg",
+            &[
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                "/v",
+                "ProxyEnable",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "0",
+                "/f",
+            ],
+        )?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Err("the system proxy switch is not implemented on this platform".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_services() -> Result<Vec<String>, String> {
+    let output = run("networksetup", &["-listallnetworkservices"])?;
+    let services: Vec<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("An asterisk"))
+        .filter(|line| !line.starts_with('*'))
+        .map(str::to_owned)
+        .collect();
+    if services.is_empty() {
+        return Err("no network service to point at the proxy".to_owned());
+    }
+    Ok(services)
+}
+
+/// Writes or removes the login item. The path is this executable, so the item
+/// starts the same build the user launched.
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("current executable: {error}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::env::var_os("HOME")
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join("Library")
+                    .join("LaunchAgents")
+                    .join("com.ferrox.client.plist")
+            })
+            .ok_or_else(|| "HOME is not set".to_owned())?;
+        if !enabled {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("{}: {error}", path.display())),
+            };
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.ferrox.client</string>
+<key>ProgramArguments</key><array><string>{}</string><string>--minimized</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+"#,
+            exe.display()
+        );
+        fs::write(&path, plist).map_err(|error| format!("{}: {error}", path.display()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+            })
+            .map(|base| base.join("autostart").join("ferrox.desktop"))
+            .ok_or_else(|| "neither XDG_CONFIG_HOME nor HOME is set".to_owned())?;
+        if !enabled {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("{}: {error}", path.display())),
+            };
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+        }
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Ferrox\nExec={} --minimized\nX-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+        return fs::write(&path, entry).map_err(|error| format!("{}: {error}", path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if enabled {
+            run(
+                "reg",
+                &[
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Ferrox",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &exe.display().to_string(),
+                    "/f",
+                ],
+            )?;
+        } else {
+            let _ = run(
+                "reg",
+                &[
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Ferrox",
+                    "/f",
+                ],
+            );
+        }
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (enabled, exe);
+        Err("autostart is not implemented on this platform".to_owned())
+    }
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        run("open", &[url]).map(|_| ())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return run("xdg-open", &[url]).map(|_| ());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return run("cmd", &["/C", "start", "", url]).map(|_| ());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = url;
+        Err("opening a URL is not implemented on this platform".to_owned())
+    }
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+    let text = path.display().to_string();
+    #[cfg(target_os = "macos")]
+    {
+        run("open", &["-R", &text]).map(|_| ())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = path.parent().unwrap_or(path).display().to_string();
+        return run("xdg-open", &[&parent]).map(|_| ());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return run("explorer", &[&format!("/select,{text}")]).map(|_| ());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = text;
+        Err("revealing a path is not implemented on this platform".to_owned())
+    }
+}

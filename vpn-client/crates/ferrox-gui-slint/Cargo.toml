@@ -1,0 +1,17 @@
+[package]
+name = "ferrox-gui-slint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+arboard = { version = "3.7.0", default-features = false }
+ferrox-client = { path = "../ferrox-client" }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "system-tray"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[lints]
+workspace = true

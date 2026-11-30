@@ -48,3 +48,4 @@ __pycache__/
 /pass.json
 launch-qoder.sh
 .local/
+/vpn-client/target

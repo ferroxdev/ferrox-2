@@ -1,0 +1,1802 @@
+//! Builds the JSON an engine process reads from a profile and the app settings.
+//!
+//! The primary engine is `ferrox-app`, which speaks xray's config shape. A
+//! profile whose outbound is already a sing-box object, or whose protocol this
+//! builder does not translate, is sent to the optional sing-box sidecar rather
+//! than being dialled as direct: a missing translation is never a silent bypass.
+
+use crate::import::{ImportError, Share, split_share};
+use crate::model::{
+    DnsSettings, FoxyAccount, LaneKind, LaneRegion, LaneSettings, Profile, Protocol, RouteAction,
+    RouteKind, RoutingRule, Settings, now_ms,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Map, Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineKind {
+    Ferrox,
+    SingBox,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub kind: EngineKind,
+    pub json: String,
+    pub protocol: Protocol,
+}
+
+/// Builds the engine document for `profile`. `socks_port` is the loopback port
+/// the metering front will dial, so the engine's inbound and the front agree
+/// without a second source of truth.
+pub fn build(
+    profile: &Profile,
+    settings: &Settings,
+    socks_port: u16,
+) -> Result<EngineConfig, String> {
+    if let Some(raw) = &profile.raw {
+        return build_raw(raw, profile.protocol, settings, socks_port);
+    }
+    let link = profile.link.as_deref().ok_or_else(|| {
+        format!(
+            "profile `{}` has neither a link nor a raw outbound",
+            profile.name
+        )
+    })?;
+    if !profile.protocol.native() {
+        return Err(format!(
+            "protocol `{}` is not carried by ferrox-app; configure a sing-box path",
+            profile.protocol.label()
+        ));
+    }
+    let outbound = outbound_from_link(link, profile.protocol)?;
+    let document = xray_document(outbound, settings, socks_port);
+    Ok(EngineConfig {
+        kind: EngineKind::Ferrox,
+        json: serde_json::to_string_pretty(&document)
+            .map_err(|error| format!("config: {error}"))?,
+        protocol: profile.protocol,
+    })
+}
+
+/// Builds the engine document for a lane. A lane is a connection type the
+/// engine carries itself, so it does not need a profile or a share link.
+pub fn build_lane(
+    lane: &LaneSettings,
+    settings: &Settings,
+    socks_port: u16,
+) -> Result<EngineConfig, String> {
+    if lane.kind.is_off() {
+        return Err("no lane selected".to_owned());
+    }
+    let chained = lane.chain_warp && lane.kind != LaneKind::Warp;
+    let hidden_port = if chained {
+        Some(ephemeral_port())
+    } else {
+        None
+    };
+    let upstream = hidden_port.map(|port| format!("socks5://127.0.0.1:{port}"));
+    let outbound = lane_outbound(lane, upstream.as_deref())?;
+    let mut outbounds = vec![tagged(outbound, "proxy")];
+    let mut rules = Vec::new();
+    let mut inbounds = vec![json!({
+        "tag": "ferrox-client-in",
+        "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "port": socks_port,
+        "protocol": "socks",
+        "settings": {"auth": "noauth", "udp": true}
+    })];
+    if settings.tun {
+        inbounds.push(tun_inbound(&settings.tun_exclude));
+    }
+    apply_fake_sniffing(&mut inbounds, &settings.dns);
+    if let Some(port) = hidden_port {
+        inbounds.push(json!({
+            "tag": WARP_HOP_TAG,
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "socks"
+        }));
+        outbounds.push(tagged(warp_outbound(lane)?, "warp"));
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": [WARP_HOP_TAG],
+            "outboundTag": "warp"
+        }));
+    }
+    if lane.kind != LaneKind::Warp {
+        apply_udp_via(lane, &mut outbounds, &mut rules)?;
+    }
+    outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {}}));
+    outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
+    rules.extend(routing_rules(&settings.routing));
+    let mut document = json!({
+        "log": {"loglevel": settings.log_level.label()},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"domainStrategy": "AsIs", "rules": rules}
+    });
+    if let Some(dns) = dns_block(&settings.dns) {
+        document["dns"] = dns;
+    }
+    if let Some(fake) = fake_dns_block(&settings.dns) {
+        document["fakeDns"] = fake;
+    }
+    Ok(EngineConfig {
+        kind: EngineKind::Ferrox,
+        json: serde_json::to_string_pretty(&document)
+            .map_err(|error| format!("config: {error}"))?,
+        protocol: Protocol::Unknown,
+    })
+}
+
+const WARP_HOP_TAG: &str = "ferrox-warp-hop";
+
+fn lane_dir() -> Result<std::path::PathBuf, String> {
+    let dir = crate::storage::data_dir().join("lane-accounts");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    Ok(dir)
+}
+
+fn lane_outbound(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, String> {
+    match lane.kind {
+        LaneKind::Off => Err("no lane selected".to_owned()),
+        LaneKind::Foxy => foxy_lane(lane, upstream),
+        LaneKind::Veepn => veepn_lane(lane, upstream),
+        LaneKind::Psiphon | LaneKind::PsiphonCdn => psiphon_lane(lane, upstream, false),
+        LaneKind::Warp => warp_outbound(lane),
+    }
+}
+
+fn foxy_lane(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, String> {
+    let (email, password) = foxy_account()?;
+    let mut settings = Map::new();
+    settings.insert("email".to_owned(), json!(email));
+    settings.insert("password".to_owned(), json!(password));
+    settings.insert("country".to_owned(), json!(lane.region.to_uppercase()));
+    settings.insert("carrier".to_owned(), json!(lane.carrier));
+    if !lane.city.is_empty() {
+        settings.insert("city".to_owned(), json!(lane.city.to_uppercase()));
+    }
+    if let Some(token) = foxy_token()? {
+        settings.insert(
+            "tokenFile".to_owned(),
+            json!(token.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(upstream) = upstream {
+        settings.insert("upstreamProxy".to_owned(), json!(upstream));
+    }
+    Ok(json!({"protocol": "foxy", "settings": settings}))
+}
+
+fn veepn_lane(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, String> {
+    let mut settings = Map::new();
+    if !lane.region.is_empty() {
+        settings.insert("region".to_owned(), json!(lane.region.to_lowercase()));
+    }
+    let udid = stable_udid()?;
+    if !udid.is_empty() {
+        settings.insert("udid".to_owned(), json!(udid));
+    }
+    if let Some(upstream) = upstream {
+        settings.insert("upstreamProxy".to_owned(), json!(upstream));
+    }
+    Ok(json!({"protocol": "veepn", "settings": settings}))
+}
+
+fn psiphon_lane(lane: &LaneSettings, upstream: Option<&str>, udp: bool) -> Result<Value, String> {
+    let mut settings = Map::new();
+    settings.insert(
+        "dataRootDirectory".to_owned(),
+        json!(lane_dir()?.join("psiphon").to_string_lossy().into_owned()),
+    );
+    if udp {
+        settings.insert("listen".to_owned(), json!("127.0.0.1:0"));
+    }
+    if !lane.region.is_empty() {
+        settings.insert("region".to_owned(), json!(lane.region.to_uppercase()));
+    }
+    if lane.kind == LaneKind::PsiphonCdn {
+        settings.insert("protocolSelection".to_owned(), json!("cdn_fronting"));
+    }
+    if let Some(upstream) = upstream {
+        settings.insert("upstreamProxy".to_owned(), json!(upstream));
+    }
+    Ok(json!({"protocol": "psiphon", "settings": settings}))
+}
+
+fn warp_outbound(lane: &LaneSettings) -> Result<Value, String> {
+    let identity = lane_dir()?.join("warp-identity.json");
+    let mode = if lane.warp_mode.is_empty() {
+        "auto"
+    } else {
+        lane.warp_mode.as_str()
+    };
+    let mut settings = json!({
+        "identityFile": identity.to_string_lossy(),
+        "register": true,
+        "mode": mode
+    });
+    if mode == "gool-classic" {
+        settings["scan"] = json!("balanced");
+    }
+    Ok(json!({"protocol": "warp", "settings": settings}))
+}
+
+fn apply_udp_via(
+    lane: &LaneSettings,
+    outbounds: &mut Vec<Value>,
+    rules: &mut Vec<Value>,
+) -> Result<(), String> {
+    match lane.udp_via.as_str() {
+        "" | "foxy" => Ok(()),
+        "direct" => {
+            outbounds.push(json!({"tag": "udp-direct", "protocol": "freedom"}));
+            rules.insert(
+                0,
+                json!({"type": "field", "network": "udp", "outboundTag": "udp-direct"}),
+            );
+            Ok(())
+        }
+        "block" => {
+            outbounds.push(json!({"tag": "udp-block", "protocol": "blackhole"}));
+            rules.insert(
+                0,
+                json!({"type": "field", "network": "udp", "outboundTag": "udp-block"}),
+            );
+            Ok(())
+        }
+        "warp" => {
+            if !outbounds.iter().any(|outbound| outbound["tag"] == "warp") {
+                outbounds.push(tagged(warp_outbound(lane)?, "warp"));
+            }
+            rules.insert(
+                0,
+                json!({"type": "field", "network": "udp", "outboundTag": "warp"}),
+            );
+            Ok(())
+        }
+        "psiphon" | "psiphon-cdn" => {
+            let mut udp_lane = lane.clone();
+            udp_lane.kind = if lane.udp_via == "psiphon-cdn" {
+                LaneKind::PsiphonCdn
+            } else {
+                LaneKind::Psiphon
+            };
+            let tag = format!("udp-{}", lane.udp_via);
+            outbounds.push(tagged(psiphon_lane(&udp_lane, None, true)?, &tag));
+            rules.insert(
+                0,
+                json!({"type": "field", "network": "udp", "outboundTag": tag}),
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown UDP lane `{other}`")),
+    }
+}
+
+fn cli_conf_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("FERROX_CONF_DIR") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("APPDATA") {
+        return Some(std::path::PathBuf::from(base).join("ferrox"));
+    }
+    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(std::path::PathBuf::from(base).join("ferrox"));
+    }
+    std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home)
+            .join(".config")
+            .join("ferrox")
+    })
+}
+
+/// A foxy account imported from a JSON config, a `foxy://` link, or a
+/// credentials file. The token, when present, is the browser grant JSON.
+#[derive(Clone, Debug)]
+pub struct FoxyImport {
+    pub account: FoxyAccount,
+    pub lane: Option<LaneSettings>,
+    pub token: Option<String>,
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn field(object: &Value, name: &str) -> Option<String> {
+    object.get(name).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn token_email(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    value
+        .get("email")
+        .and_then(Value::as_str)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned)
+}
+
+fn foxy_settings(value: &Value) -> Option<&Value> {
+    let is_foxy = |object: &Value| {
+        matches!(object.get("protocol").and_then(Value::as_str), Some("foxy"))
+            || matches!(object.get("type").and_then(Value::as_str), Some("foxy"))
+    };
+    if is_foxy(value) {
+        return value.get("settings").or(Some(value));
+    }
+    if let Some(outbounds) = value.get("outbounds").and_then(Value::as_array) {
+        return outbounds
+            .iter()
+            .find(|outbound| is_foxy(outbound))
+            .map(|outbound| outbound.get("settings").unwrap_or(outbound));
+    }
+    if value.get("email").and_then(Value::as_str).is_some()
+        && (value.get("password").and_then(Value::as_str).is_some()
+            || value.get("tokenFile").and_then(Value::as_str).is_some())
+    {
+        return Some(value);
+    }
+    value.get("foxy")
+}
+
+fn foxy_lane_from(settings: &Value) -> LaneSettings {
+    let mut lane = LaneSettings {
+        kind: LaneKind::Foxy,
+        ..LaneSettings::default()
+    };
+    if let Some(country) = field(settings, "country") {
+        lane.region = country;
+    }
+    if let Some(city) = field(settings, "city") {
+        lane.city = city;
+    }
+    if let Some(carrier) = field(settings, "carrier") {
+        lane.carrier = carrier;
+    }
+    lane
+}
+
+fn foxy_grant(text: &str, value: &Value) -> Option<FoxyImport> {
+    let access = value.get("access_token").and_then(Value::as_str)?;
+    if access.is_empty() {
+        return None;
+    }
+    Some(FoxyImport {
+        account: FoxyAccount {
+            email: field(value, "email").unwrap_or_default(),
+            password: String::new(),
+        },
+        lane: Some(LaneSettings {
+            kind: LaneKind::Foxy,
+            ..LaneSettings::default()
+        }),
+        token: Some(text.to_owned()),
+    })
+}
+
+fn parse_foxy_settings(settings: &Value) -> Result<FoxyImport, String> {
+    let mut account = FoxyAccount {
+        email: field(settings, "email").unwrap_or_default(),
+        password: field(settings, "password").unwrap_or_default(),
+    };
+    let token = field(settings, "tokenFile")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .filter(|text| !text.trim().is_empty());
+    if account.email.is_empty() {
+        account.email = token.as_deref().and_then(token_email).unwrap_or_default();
+    }
+    if account.email.is_empty() {
+        return Err("the foxy config has no account email".to_owned());
+    }
+    if account.password.is_empty() && token.is_none() {
+        return Err("the foxy config has no password or token".to_owned());
+    }
+    Ok(FoxyImport {
+        account,
+        lane: Some(foxy_lane_from(settings)),
+        token,
+    })
+}
+
+fn decode_url_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            index += 3;
+            continue;
+        }
+        out.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_foxy_url(rest: &str) -> Result<FoxyImport, String> {
+    let (head, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let userinfo = head.rsplit_once('@').map_or(head, |(userinfo, _)| userinfo);
+    let (email, password) = userinfo.split_once(':').ok_or_else(|| {
+        "a foxy link wants foxy://EMAIL:PASSWORD?country=US&city=SFO&carrier=auto".to_owned()
+    })?;
+    let account = FoxyAccount {
+        email: decode_url_component(email),
+        password: decode_url_component(password),
+    };
+    if account.email.is_empty() || account.password.is_empty() {
+        return Err("a foxy link needs a non-empty email and password".to_owned());
+    }
+    let mut lane = LaneSettings {
+        kind: LaneKind::Foxy,
+        ..LaneSettings::default()
+    };
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = decode_url_component(value);
+        match key {
+            "country" | "region" => lane.region = value,
+            "city" => lane.city = value,
+            "carrier" => lane.carrier = value,
+            _ => {}
+        }
+    }
+    Ok(FoxyImport {
+        account,
+        lane: Some(lane),
+        token: None,
+    })
+}
+
+fn parse_foxy_credentials(text: &str) -> Result<FoxyImport, String> {
+    let mut email = String::new();
+    let mut password = String::new();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("FOXY_EMAIL=") {
+            email = unquote(value);
+        } else if let Some(value) = line.strip_prefix("FOXY_PASS=") {
+            password = unquote(value);
+        }
+    }
+    if email.is_empty() {
+        return Err("the foxy credentials have no FOXY_EMAIL".to_owned());
+    }
+    if password.is_empty() {
+        return Err("the foxy credentials have no FOXY_PASS".to_owned());
+    }
+    Ok(FoxyImport {
+        account: FoxyAccount { email, password },
+        lane: Some(LaneSettings {
+            kind: LaneKind::Foxy,
+            ..LaneSettings::default()
+        }),
+        token: None,
+    })
+}
+
+/// Reads a pasted foxy account. A JSON config, a `foxy://` link, and the
+/// two-line credentials file are understood; anything else is not a foxy
+/// account and is left to the normal profile importer.
+pub fn parse_foxy_account(text: &str) -> Result<Option<FoxyImport>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            return Ok(None);
+        };
+        if let Some(settings) = foxy_settings(&value) {
+            return parse_foxy_settings(settings).map(Some);
+        }
+        return Ok(foxy_grant(trimmed, &value));
+    }
+    if let Some(rest) = trimmed.strip_prefix("foxy://") {
+        return parse_foxy_url(rest).map(Some);
+    }
+    if trimmed.contains("FOXY_EMAIL=") || trimmed.contains("FOXY_PASS=") {
+        return parse_foxy_credentials(trimmed).map(Some);
+    }
+    Ok(None)
+}
+
+/// Writes the foxy account owner-only. A token, when given, replaces the
+/// stored browser grant; otherwise the old grant is removed because a new
+/// password invalidates it.
+pub fn save_foxy_account(account: &FoxyAccount, token: Option<&str>) -> Result<(), String> {
+    if account.email.trim().is_empty() && token.is_none() {
+        return Err("a foxy account needs an email".to_owned());
+    }
+    if account.password.is_empty() && token.is_none() {
+        return Err("a foxy account needs a password or a token".to_owned());
+    }
+    let dir = lane_dir()?;
+    let body = format!(
+        "FOXY_EMAIL={}\nFOXY_PASS={}\n",
+        quote(&account.email),
+        quote(&account.password)
+    );
+    crate::storage::write_private(&dir.join("credentials"), body.as_bytes())
+        .map_err(|error| format!("cannot save the foxy account: {error}"))?;
+    let token_path = dir.join("foxy-token.json");
+    match token {
+        Some(text) if !text.trim().is_empty() => {
+            crate::storage::write_private(&token_path, text.as_bytes())
+                .map_err(|error| format!("cannot save the foxy token: {error}"))?;
+        }
+        _ => {
+            let _ = std::fs::remove_file(&token_path);
+        }
+    }
+    Ok(())
+}
+
+/// The email a saved account names, for pre-filling the GUI. The password is
+/// never read out of the service.
+pub fn foxy_account_email() -> Option<String> {
+    let dir = lane_dir().ok()?;
+    let mut credentials = vec![dir.join("credentials")];
+    if let Some(dir) = cli_conf_dir() {
+        credentials.push(dir.join("credentials"));
+    }
+    for path in credentials {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("FOXY_EMAIL=") {
+                let email = unquote(value);
+                if !email.is_empty() {
+                    return Some(email);
+                }
+            }
+        }
+    }
+    let mut tokens = vec![dir.join("foxy-token.json")];
+    if let Some(dir) = cli_conf_dir() {
+        tokens.push(dir.join("foxy-token.json"));
+    }
+    tokens.into_iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| token_email(&text))
+    })
+}
+
+fn unquote(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn foxy_account() -> Result<(String, String), String> {
+    let mut email = std::env::var("FOXY_EMAIL").unwrap_or_default();
+    let mut password = std::env::var("FOXY_PASS").unwrap_or_default();
+    let mut paths = vec![lane_dir()?.join("credentials")];
+    if let Some(dir) = cli_conf_dir() {
+        paths.push(dir.join("credentials"));
+    }
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("FOXY_EMAIL=")
+                && email.is_empty()
+            {
+                email = unquote(value);
+            } else if let Some(value) = line.strip_prefix("FOXY_PASS=")
+                && password.is_empty()
+            {
+                password = unquote(value);
+            }
+        }
+        if !email.is_empty() && !password.is_empty() {
+            break;
+        }
+    }
+    if email.is_empty()
+        && let Some(token) = foxy_token()?
+        && let Ok(text) = std::fs::read_to_string(token)
+    {
+        email = token_email(&text).unwrap_or_default();
+    }
+    if email.is_empty() {
+        return Err(
+            "Foxy needs a Firefox account: run 'ferrox-cli login --browser' first".to_owned(),
+        );
+    }
+    if password.is_empty() && foxy_token()?.is_none() {
+        return Err("Foxy needs a password or a stored browser grant".to_owned());
+    }
+    Ok((email, password))
+}
+
+fn foxy_token() -> Result<Option<std::path::PathBuf>, String> {
+    let mut candidates = vec![lane_dir()?.join("foxy-token.json")];
+    if let Some(dir) = cli_conf_dir() {
+        candidates.push(dir.join("foxy-token.json"));
+    }
+    Ok(candidates.into_iter().find(|path| path.is_file()))
+}
+
+fn stable_udid() -> Result<String, String> {
+    let path = lane_dir()?.join("veepn.udid");
+    if let Ok(value) = std::fs::read_to_string(&path) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Ok(value.to_owned());
+        }
+    }
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| format!("cannot mint a device id: {error}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let value = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    );
+    std::fs::write(&path, format!("{value}\n"))
+        .map_err(|error| format!("cannot save the device id: {error}"))?;
+    Ok(value)
+}
+
+/// Reads the exit list a lane publishes. An empty list is a lane with no
+/// country choice, not an error.
+pub fn lane_regions(kind: LaneKind, settings: &Settings) -> Result<Vec<LaneRegion>, String> {
+    match kind {
+        LaneKind::Off | LaneKind::Warp => Ok(Vec::new()),
+        LaneKind::Foxy => foxy_regions(settings),
+        LaneKind::Veepn => veepn_regions(),
+        LaneKind::Psiphon | LaneKind::PsiphonCdn => psiphon_regions(settings),
+    }
+}
+
+fn foxy_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {
+    let binary = crate::engine::resolve_binary(EngineKind::Ferrox, settings)?;
+    let output = std::process::Command::new(binary)
+        .arg("edges")
+        .output()
+        .map_err(|error| format!("cannot read the Foxy catalogue: {error}"))?;
+    if !output.status.success() {
+        return Err("the Foxy catalogue did not answer".to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut regions = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let code = value
+            .get("country")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_uppercase();
+        if !code.is_empty() && seen.insert(code.clone()) {
+            regions.push(LaneRegion {
+                name: code.clone(),
+                code,
+            });
+        }
+    }
+    Ok(regions)
+}
+
+fn veepn_regions() -> Result<Vec<LaneRegion>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut response = agent
+        .get("https://antpeak.com/v3/location/extension/")
+        .call()
+        .map_err(|error| format!("cannot read the VeePN list: {error}"))?;
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| format!("cannot read the VeePN list: {error}"))?;
+    let document: Value =
+        serde_json::from_str(&text).map_err(|_| "the VeePN list was not JSON".to_owned())?;
+    let mut regions = Vec::new();
+    for location in document
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let code = location
+            .get("region")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if code.is_empty() {
+            continue;
+        }
+        let name = location
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        regions.push(LaneRegion {
+            code: code.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    regions.sort_by(|left, right| left.code.cmp(&right.code));
+    regions.dedup_by(|left, right| left.code == right.code);
+    Ok(regions)
+}
+
+fn psiphon_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {
+    let binary = crate::engine::resolve_binary(EngineKind::Ferrox, settings)?;
+    let lane = LaneSettings {
+        kind: LaneKind::Psiphon,
+        ..LaneSettings::default()
+    };
+    let outbound = psiphon_lane(&lane, None, false);
+    let document = json!({"inbounds": [], "outbounds": [outbound]});
+    let path =
+        crate::storage::runtime_dir().join(format!("psiphon-regions-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&document).map_err(|error| format!("config: {error}"))?,
+    )
+    .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    let output = std::process::Command::new(binary)
+        .arg("psiphon-regions")
+        .arg("-c")
+        .arg(&path)
+        .output();
+    let _ = std::fs::remove_file(&path);
+    let output = output.map_err(|error| format!("cannot read the Psiphon list: {error}"))?;
+    if !output.status.success() {
+        return Err("the Psiphon list did not answer".to_owned());
+    }
+    let mut regions = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let (code, count) = line.split_once('\t').unwrap_or((line, "0"));
+        let code = code.trim().to_uppercase();
+        if code.is_empty() {
+            continue;
+        }
+        regions.push(LaneRegion {
+            name: format!("{} entries", count.trim()),
+            code,
+        });
+    }
+    Ok(regions)
+}
+
+fn build_raw(
+    raw: &str,
+    protocol: Protocol,
+    settings: &Settings,
+    socks_port: u16,
+) -> Result<EngineConfig, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|error| format!("raw outbound is not JSON: {error}"))?;
+    if value.get("inbounds").is_some() || value.get("outbounds").is_some() {
+        let mut document = value;
+        prepare_document(&mut document, settings, socks_port)?;
+        return Ok(EngineConfig {
+            kind: EngineKind::Ferrox,
+            json: serde_json::to_string_pretty(&document)
+                .map_err(|error| format!("config: {error}"))?,
+            protocol,
+        });
+    }
+    if value.get("type").is_some() {
+        let document = singbox_document(&value, settings, socks_port);
+        return Ok(EngineConfig {
+            kind: EngineKind::SingBox,
+            json: serde_json::to_string_pretty(&document)
+                .map_err(|error| format!("config: {error}"))?,
+            protocol,
+        });
+    }
+    if value.get("protocol").is_some() {
+        let document = xray_document(value, settings, socks_port);
+        return Ok(EngineConfig {
+            kind: EngineKind::Ferrox,
+            json: serde_json::to_string_pretty(&document)
+                .map_err(|error| format!("config: {error}"))?,
+            protocol,
+        });
+    }
+    Err("raw outbound has neither `protocol` (xray) nor `type` (sing-box)".to_owned())
+}
+
+/// Wraps one xray outbound in the document the app serves, with routing and the
+/// loopback inbound the front uses.
+fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
+    let outbounds = vec![
+        tagged(proxy, "proxy"),
+        json!({"tag": "direct", "protocol": "freedom", "settings": {}}),
+        json!({"tag": "block", "protocol": "blackhole", "settings": {}}),
+    ];
+    let mut inbounds = vec![json!({
+        "tag": "ferrox-client-in",
+        "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "port": socks_port,
+        "protocol": "socks",
+        "settings": {"auth": "noauth", "udp": true}
+    })];
+    if settings.tun {
+        inbounds.push(tun_inbound(&settings.tun_exclude));
+    }
+    apply_fake_sniffing(&mut inbounds, &settings.dns);
+    let mut document = json!({
+        "log": {"loglevel": settings.log_level.label()},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"domainStrategy": "AsIs", "rules": routing_rules(&settings.routing)}
+    });
+    if let Some(dns) = dns_block(&settings.dns) {
+        document["dns"] = dns;
+    }
+    if let Some(fake) = fake_dns_block(&settings.dns) {
+        document["fakeDns"] = fake;
+    }
+    document
+}
+
+/// A full document from the user keeps its own outbounds and routing; only the
+/// loopback inbound is made explicit so the front has a socket to dial.
+fn prepare_document(
+    document: &mut Value,
+    settings: &Settings,
+    socks_port: u16,
+) -> Result<(), String> {
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| "raw config is not an object".to_owned())?;
+    if !object.contains_key("log") {
+        object.insert(
+            "log".to_owned(),
+            json!({"loglevel": settings.log_level.label()}),
+        );
+    }
+    if !object.contains_key("outbounds") {
+        return Err("raw config has no `outbounds`".to_owned());
+    }
+    object.insert(
+        "inbounds".to_owned(),
+        json!([{
+            "tag": "ferrox-client-in",
+            "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": true}
+        }]),
+    );
+    Ok(())
+}
+
+fn tagged(mut value: Value, tag: &str) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("tag".to_owned(), Value::String(tag.to_owned()));
+    }
+    value
+}
+
+fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.enabled && !rule.value.is_empty())
+    {
+        let mut object = Map::new();
+        match rule.kind {
+            RouteKind::Domain => {
+                object.insert("domain".to_owned(), json!([format!("full:{}", rule.value)]));
+            }
+            RouteKind::DomainSuffix => {
+                object.insert(
+                    "domain".to_owned(),
+                    json!([format!("domain:{}", rule.value)]),
+                );
+            }
+            RouteKind::DomainKeyword => {
+                object.insert(
+                    "domain".to_owned(),
+                    json!([format!("keyword:{}", rule.value)]),
+                );
+            }
+            RouteKind::Ip => {
+                object.insert("ip".to_owned(), json!([rule.value]));
+            }
+            RouteKind::GeoIp => {
+                object.insert("ip".to_owned(), json!([format!("geoip:{}", rule.value)]));
+            }
+            RouteKind::Geosite => {
+                object.insert(
+                    "domain".to_owned(),
+                    json!([format!("geosite:{}", rule.value)]),
+                );
+            }
+            RouteKind::Port => {
+                if let Ok(port) = rule.value.parse::<u16>() {
+                    object.insert("port".to_owned(), json!(port.to_string()));
+                }
+            }
+            RouteKind::Process => {
+                object.insert("process".to_owned(), json!([rule.value]));
+            }
+            RouteKind::Network => {
+                object.insert("network".to_owned(), Value::String(rule.value.clone()));
+            }
+        }
+        let tag = match rule.action {
+            RouteAction::Proxy => "proxy",
+            RouteAction::Direct => "direct",
+            RouteAction::Block => "block",
+        };
+        object.insert("outboundTag".to_owned(), Value::String(tag.to_owned()));
+        out.push(Value::Object(object));
+    }
+    out
+}
+
+fn tun_inbound(exclude: &[String]) -> Value {
+    let mut settings = json!({
+        "name": "",
+        "mtu": 1500,
+        "address": ["10.0.0.1/24", "fc00::1/64"],
+        "auto_route": true,
+        "stack": "gvisor"
+    });
+    if !exclude.is_empty() {
+        settings["route_exclude_address"] = json!(exclude);
+    }
+    json!({
+        "tag": "tun-in",
+        "protocol": "tun",
+        "settings": settings
+    })
+}
+
+fn dns_block(dns: &DnsSettings) -> Option<Value> {
+    if dns.servers.is_empty()
+        && dns.doh_servers.is_empty()
+        && dns.dot_servers.is_empty()
+        && !dns.fake_dns
+    {
+        return None;
+    }
+    let mut servers = Vec::new();
+    if dns.split {
+        servers.push(json!({
+            "address": "localhost",
+            "domains": ["domain:local", "domain:lan", "domain:home.arpa", "domain:localhost"]
+        }));
+    }
+    if dns.fake_dns {
+        servers.push(json!({"address": "fakedns"}));
+    }
+    for server in &dns.servers {
+        servers.push(json!({"address": server}));
+    }
+    for server in &dns.doh_servers {
+        let address = if server.starts_with("https://") {
+            server.clone()
+        } else {
+            format!("https://{server}/dns-query")
+        };
+        servers.push(json!({"address": address}));
+    }
+    for server in &dns.dot_servers {
+        let address = if server.starts_with("tcp://") || server.starts_with("tls://") {
+            server.clone()
+        } else {
+            format!("tls://{server}")
+        };
+        servers.push(json!({"address": address}));
+    }
+    Some(json!({
+        "servers": servers,
+        "queryStrategy": "UseIP",
+        "disableCache": !dns.cache
+    }))
+}
+
+fn fake_dns_block(dns: &DnsSettings) -> Option<Value> {
+    dns.fake_dns
+        .then(|| json!({"ipPool": "198.18.0.0/15", "poolSize": 32768}))
+}
+
+fn apply_fake_sniffing(inbounds: &mut [Value], dns: &DnsSettings) {
+    if !dns.fake_dns {
+        return;
+    }
+    for inbound in inbounds {
+        inbound["sniffing"] = json!({"enabled": true, "destOverride": ["fakedns"]});
+    }
+}
+
+fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> Value {
+    let mut outbounds = vec![outbound.clone()];
+    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    outbounds.push(json!({"type": "block", "tag": "block"}));
+    let rules: Vec<Value> = settings
+        .routing
+        .iter()
+        .filter(|rule| rule.enabled && !rule.value.is_empty())
+        .map(|rule| {
+            let mut object = Map::new();
+            match rule.kind {
+                RouteKind::Domain => {
+                    object.insert("domain".to_owned(), json!([rule.value]));
+                }
+                RouteKind::DomainSuffix => {
+                    object.insert("domain_suffix".to_owned(), json!([rule.value]));
+                }
+                RouteKind::DomainKeyword => {
+                    object.insert("domain_keyword".to_owned(), json!([rule.value]));
+                }
+                RouteKind::Ip => {
+                    object.insert("ip_cidr".to_owned(), json!([rule.value]));
+                }
+                RouteKind::GeoIp => {
+                    object.insert("geoip".to_owned(), json!([rule.value]));
+                }
+                RouteKind::Geosite => {
+                    object.insert("geosite".to_owned(), json!([rule.value]));
+                }
+                RouteKind::Port => {
+                    if let Ok(port) = rule.value.parse::<u16>() {
+                        object.insert("port".to_owned(), json!([port]));
+                    }
+                }
+                RouteKind::Process => {
+                    object.insert("process_name".to_owned(), json!([rule.value]));
+                }
+                RouteKind::Network => {
+                    object.insert("network".to_owned(), json!([rule.value]));
+                }
+            }
+            let outbound = match rule.action {
+                RouteAction::Proxy => "proxy",
+                RouteAction::Direct => "direct",
+                RouteAction::Block => "block",
+            };
+            object.insert("outbound".to_owned(), Value::String(outbound.to_owned()));
+            Value::Object(object)
+        })
+        .collect();
+    let mut inbounds = vec![json!({
+        "type": "socks",
+        "tag": "ferrox-client-in",
+        "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "listen_port": socks_port
+    })];
+    if settings.tun {
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "address": ["10.0.0.1/24", "fc00::1/64"],
+            "auto_route": true,
+            "stack": "gvisor",
+            "mtu": 1500,
+            "route_exclude_address": settings.tun_exclude
+        }));
+    }
+    json!({
+        "log": {"level": settings.log_level.label()},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"rules": rules, "final": "proxy"}
+    })
+}
+
+fn get<'a>(share: &'a Share, key: &str) -> Option<&'a str> {
+    share
+        .params
+        .get(key)
+        .or_else(|| {
+            share
+                .params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn truthy(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "yes"))
+}
+
+fn userinfo(share: &Share) -> (&str, Option<&str>) {
+    match share.userinfo.split_once(':') {
+        Some((user, pass)) => (user, Some(pass)),
+        None => (share.userinfo.as_str(), None),
+    }
+}
+
+/// Translates one share link into an xray outbound object.
+pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, String> {
+    let share = split_share(link).map_err(|error: ImportError| error.0)?;
+    match protocol {
+        Protocol::Vless => Ok(vless_outbound(&share)),
+        Protocol::Vmess => vmess_outbound(link),
+        Protocol::Trojan => Ok(trojan_outbound(&share)),
+        Protocol::Shadowsocks | Protocol::Shadowsocks2022 => Ok(shadowsocks_outbound(&share)),
+        Protocol::Socks => Ok(server_outbound("socks", &share)),
+        Protocol::Http => Ok(server_outbound("http", &share)),
+        Protocol::Hysteria | Protocol::Hysteria2 => Ok(hysteria_outbound(&share, protocol)),
+        Protocol::Tuic => Ok(tuic_outbound(&share)),
+        Protocol::Wireguard => wireguard_outbound(&share),
+        Protocol::Unknown => Err("an unknown protocol needs a raw outbound".to_owned()),
+    }
+}
+
+fn stream_from_share(share: &Share) -> Value {
+    let network = get(share, "type")
+        .or_else(|| get(share, "network"))
+        .unwrap_or("tcp");
+    let security = get(share, "security").unwrap_or_else(|| {
+        if get(share, "pbk").is_some() {
+            "reality"
+        } else if truthy(get(share, "tls")) {
+            "tls"
+        } else {
+            "none"
+        }
+    });
+    let sni = get(share, "sni")
+        .or_else(|| get(share, "host"))
+        .unwrap_or(share.host.as_str());
+    let mut stream = json!({"network": network, "security": security});
+    match security {
+        "tls" => {
+            let mut tls = json!({"serverName": sni});
+            if truthy(get(share, "allowinsecure").or_else(|| get(share, "insecure"))) {
+                tls["allowInsecure"] = Value::Bool(true);
+            }
+            if let Some(alpn) = get(share, "alpn") {
+                tls["alpn"] = json!(alpn.split(',').collect::<Vec<_>>());
+            }
+            if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
+                tls["fingerprint"] = Value::String(fp.to_owned());
+            }
+            stream["tlsSettings"] = tls;
+        }
+        "reality" => {
+            let mut reality = json!({"serverName": sni});
+            if let Some(pbk) = get(share, "pbk").or_else(|| get(share, "publickey")) {
+                reality["publicKey"] = Value::String(pbk.to_owned());
+            }
+            if let Some(sid) = get(share, "sid").or_else(|| get(share, "shortid")) {
+                reality["shortId"] = Value::String(sid.to_owned());
+            }
+            if let Some(spx) = get(share, "spx").or_else(|| get(share, "spiderx")) {
+                reality["spiderX"] = Value::String(spx.to_owned());
+            }
+            if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
+                reality["fingerprint"] = Value::String(fp.to_owned());
+            }
+            stream["realitySettings"] = reality;
+        }
+        _ => {}
+    }
+    match network {
+        "ws" | "websocket" => {
+            let mut ws = json!({"path": get(share, "path").unwrap_or("/")});
+            if let Some(host) = get(share, "host") {
+                ws["headers"] = json!({"Host": host});
+            }
+            stream["wsSettings"] = ws;
+        }
+        "grpc" => {
+            stream["grpcSettings"] = json!({"serviceName": get(share, "servicename").or_else(|| get(share, "path")).unwrap_or("")});
+        }
+        "httpupgrade" => {
+            stream["httpupgradeSettings"] = json!({
+                "path": get(share, "path").unwrap_or("/"),
+                "host": get(share, "host").unwrap_or("")
+            });
+        }
+        "xhttp" | "splithttp" => {
+            stream["xhttpSettings"] = json!({
+                "path": get(share, "path").unwrap_or("/"),
+                "host": get(share, "host").unwrap_or(""),
+                "mode": get(share, "mode").unwrap_or("auto")
+            });
+        }
+        "kcp" | "mkcp" => {
+            stream["kcpSettings"] = json!({
+                "header": {"type": get(share, "headertype").unwrap_or("none")},
+                "seed": get(share, "seed").unwrap_or("")
+            });
+        }
+        "quic" => {
+            stream["quicSettings"] = json!({
+                "security": get(share, "quicsecurity").unwrap_or("none"),
+                "key": get(share, "key").unwrap_or(""),
+                "header": {"type": get(share, "headertype").unwrap_or("none")}
+            });
+        }
+        "tcp" if get(share, "headertype") == Some("http") => {
+            stream["tcpSettings"] = json!({
+                "header": {
+                    "type": "http",
+                    "request": {
+                        "path": [get(share, "path").unwrap_or("/")],
+                        "headers": {"Host": [get(share, "host").unwrap_or(share.host.as_str())]}
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+    stream
+}
+
+fn vless_outbound(share: &Share) -> Value {
+    let (uuid, _) = userinfo(share);
+    let mut user = json!({"id": uuid, "encryption": get(share, "encryption").unwrap_or("none")});
+    if let Some(flow) = get(share, "flow") {
+        user["flow"] = Value::String(flow.to_owned());
+    }
+    json!({
+        "protocol": "vless",
+        "settings": {"vnext": [{
+            "address": &share.host,
+            "port": share.port,
+            "users": [user]
+        }]},
+        "streamSettings": stream_from_share(share)
+    })
+}
+
+fn vmess_outbound(link: &str) -> Result<Value, String> {
+    let body = link.trim_start_matches("vmess://");
+    let body = body.split('#').next().unwrap_or(body);
+    let bytes = STANDARD
+        .decode(body.trim())
+        .map_err(|_| "vmess: body is not base64".to_owned())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| format!("vmess: {error}"))?;
+    let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+    let port = value
+        .get("port")
+        .and_then(|port| {
+            port.as_u64()
+                .or_else(|| port.as_str().and_then(|s| s.parse().ok()))
+        })
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(0);
+    let net = text("net");
+    let mut stream = json!({
+        "network": if net.is_empty() { "tcp" } else { net },
+        "security": if text("tls") == "tls" { "tls" } else { "none" }
+    });
+    if text("tls") == "tls" {
+        let mut tls =
+            json!({"serverName": if text("sni").is_empty() { text("host") } else { text("sni") }});
+        if !text("alpn").is_empty() {
+            tls["alpn"] = json!(text("alpn").split(',').collect::<Vec<_>>());
+        }
+        if !text("fp").is_empty() {
+            tls["fingerprint"] = Value::String(text("fp").to_owned());
+        }
+        stream["tlsSettings"] = tls;
+    }
+    match net {
+        "ws" => {
+            stream["wsSettings"] = json!({
+                "path": if text("path").is_empty() { "/" } else { text("path") },
+                "headers": {"Host": text("host")}
+            });
+        }
+        "grpc" => {
+            stream["grpcSettings"] = json!({"serviceName": text("path")});
+        }
+        "httpupgrade" => {
+            stream["httpupgradeSettings"] = json!({"path": text("path"), "host": text("host")});
+        }
+        "kcp" => {
+            stream["kcpSettings"] = json!({"header": {"type": text("type")}});
+        }
+        "quic" => {
+            stream["quicSettings"] = json!({
+                "security": text("host"),
+                "key": text("path"),
+                "header": {"type": text("type")}
+            });
+        }
+        _ => {}
+    }
+    Ok(json!({
+        "protocol": "vmess",
+        "settings": {"vnext": [{
+            "address": text("add"),
+            "port": port,
+            "users": [{
+                "id": text("id"),
+                "alterId": value.get("aid").and_then(Value::as_u64).unwrap_or(0),
+                "security": if text("scy").is_empty() { "auto" } else { text("scy") }
+            }]
+        }]},
+        "streamSettings": stream
+    }))
+}
+
+fn trojan_outbound(share: &Share) -> Value {
+    let (password, _) = userinfo(share);
+    json!({
+        "protocol": "trojan",
+        "settings": {"servers": [{
+            "address": &share.host,
+            "port": share.port,
+            "password": password
+        }]},
+        "streamSettings": stream_from_share(share)
+    })
+}
+
+fn shadowsocks_outbound(share: &Share) -> Value {
+    let (userinfo, host, port) = if share.host.is_empty() {
+        let decoded = STANDARD
+            .decode(share.userinfo.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default();
+        let (credentials, hostport) = decoded.rsplit_once('@').unwrap_or(("", ""));
+        let (host, port) = hostport.rsplit_once(':').unwrap_or(("", "0"));
+        (
+            credentials.to_owned(),
+            host.to_owned(),
+            port.parse().unwrap_or(0),
+        )
+    } else {
+        let decoded = STANDARD
+            .decode(share.userinfo.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| share.userinfo.clone());
+        (decoded, share.host.clone(), share.port)
+    };
+    let (method, password) = userinfo.split_once(':').unwrap_or(("", ""));
+    json!({
+        "protocol": "shadowsocks",
+        "settings": {"servers": [{
+            "address": host,
+            "port": port,
+            "method": method,
+            "password": password
+        }]},
+        "streamSettings": stream_from_share(share)
+    })
+}
+
+fn server_outbound(protocol: &str, share: &Share) -> Value {
+    let (user, pass) = userinfo(share);
+    let mut server = json!({"address": &share.host, "port": share.port});
+    if !user.is_empty() {
+        server["users"] = json!([{"user": user, "pass": pass.unwrap_or("")}]);
+    }
+    json!({"protocol": protocol, "settings": {"servers": [server]}})
+}
+
+fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
+    let (auth, _) = userinfo(share);
+    let version = if protocol == Protocol::Hysteria { 1 } else { 2 };
+    let mut settings = json!({
+        "version": version,
+        "address": &share.host,
+        "port": share.port,
+        "auth": auth
+    });
+    if let Some(up) = get(share, "up") {
+        settings["up"] = Value::String(up.to_owned());
+    }
+    if let Some(down) = get(share, "down") {
+        settings["down"] = Value::String(down.to_owned());
+    }
+    let sni = get(share, "sni")
+        .or_else(|| get(share, "peer"))
+        .unwrap_or(share.host.as_str());
+    let mut tls = json!({"serverName": sni, "alpn": ["h3"]});
+    if truthy(get(share, "insecure").or_else(|| get(share, "allowinsecure"))) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    if let Some(obfs) = get(share, "obfs") {
+        tls["obfs"] = Value::String(obfs.to_owned());
+    }
+    json!({
+        "protocol": "hysteria",
+        "settings": settings,
+        "streamSettings": {
+            "network": "hysteria",
+            "security": "tls",
+            "tlsSettings": tls,
+            "hysteriaSettings": {"version": version}
+        }
+    })
+}
+
+fn tuic_outbound(share: &Share) -> Value {
+    let (uuid, password) = userinfo(share);
+    let mut settings = json!({
+        "address": &share.host,
+        "port": share.port,
+        "uuid": uuid,
+        "password": password.unwrap_or("")
+    });
+    if let Some(mode) = get(share, "udp_relay_mode").or_else(|| get(share, "udp-relay-mode")) {
+        settings["udp_relay_mode"] = Value::String(mode.to_owned());
+    }
+    if let Some(congestion) = get(share, "congestion_control").or_else(|| get(share, "congestion"))
+    {
+        settings["congestion_control"] = Value::String(congestion.to_owned());
+    }
+    if truthy(get(share, "zero_rtt_handshake").or_else(|| get(share, "zero-rtt"))) {
+        settings["zero_rtt_handshake"] = Value::Bool(true);
+    }
+    let sni = get(share, "sni").unwrap_or(share.host.as_str());
+    let mut tls = json!({"serverName": sni, "alpn": ["h3"]});
+    if truthy(get(share, "allow_insecure").or_else(|| get(share, "insecure"))) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    json!({
+        "protocol": "tuic",
+        "settings": settings,
+        "streamSettings": {"security": "tls", "tlsSettings": tls}
+    })
+}
+
+fn wireguard_outbound(share: &Share) -> Result<Value, String> {
+    let secret = share.userinfo.as_str();
+    if secret.is_empty() {
+        return Err("wireguard: a private key is required in the link".to_owned());
+    }
+    let public = get(share, "publickey")
+        .or_else(|| get(share, "public-key"))
+        .or_else(|| get(share, "peer"))
+        .ok_or_else(|| "wireguard: `publickey` is required".to_owned())?;
+    let endpoint = get(share, "endpoint")
+        .map_or_else(|| format!("{}:{}", share.host, share.port), str::to_owned);
+    let mut settings = json!({
+        "secretKey": secret,
+        "address": get(share, "address").map_or_else(|| vec!["10.0.0.2/32".to_owned()], |value| value.split(',').map(str::to_owned).collect::<Vec<_>>()),
+        "peers": [{"publicKey": public, "endpoint": endpoint}]
+    });
+    if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
+        settings["mtu"] = json!(mtu);
+    }
+    if let Some(keepalive) = get(share, "persistentkeepalive")
+        .or_else(|| get(share, "keepalive"))
+        .and_then(|value| value.parse::<u16>().ok())
+    {
+        settings["peers"][0]["keepAlive"] = json!(keepalive);
+    }
+    Ok(json!({"protocol": "wireguard", "settings": settings}))
+}
+
+/// A loopback port nobody is using right now. The engine binds it moments later;
+/// the window is small and the front retries a refused dial.
+pub fn ephemeral_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map_or(0, |addr| addr.port())
+}
+
+pub fn config_filename() -> String {
+    format!("ferrox-client-{}.json", now_ms())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Profile;
+
+    fn settings() -> Settings {
+        Settings::default()
+    }
+
+    #[test]
+    fn a_vless_link_becomes_a_vnext_outbound() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws&path=%2Fws&host=cdn.example#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 12345).expect("config");
+        assert_eq!(config.kind, EngineKind::Ferrox);
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let outbound = &value["outbounds"][0];
+        assert_eq!(outbound["protocol"], "vless");
+        assert_eq!(outbound["settings"]["vnext"][0]["address"], "example.com");
+        assert_eq!(outbound["streamSettings"]["network"], "ws");
+        assert_eq!(outbound["streamSettings"]["security"], "tls");
+        assert_eq!(value["inbounds"][0]["port"], 12345);
+    }
+
+    #[test]
+    fn a_trojan_link_becomes_a_server_outbound() {
+        let profile = Profile {
+            link: Some("trojan://secret@example.com:443#T".to_owned()),
+            protocol: Protocol::Trojan,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["servers"][0]["password"],
+            "secret"
+        );
+    }
+
+    #[test]
+    fn tun_bypass_prefixes_reach_the_tun_inbound() {
+        let mut settings = settings();
+        settings.tun = true;
+        settings.tun_exclude = vec!["192.168.1.0/24".to_owned()];
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["inbounds"][1]["settings"]["route_exclude_address"][0],
+            "192.168.1.0/24"
+        );
+    }
+
+    #[test]
+    fn split_dns_answers_local_names_before_the_catch_all() {
+        let mut settings = settings();
+        settings.dns.split = true;
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["servers"][0]["address"], "localhost");
+        assert_eq!(value["dns"]["servers"][0]["domains"][0], "domain:local");
+        assert_eq!(
+            value["dns"]["servers"][1]["address"],
+            settings.dns.servers[0].as_str()
+        );
+    }
+
+    #[test]
+    fn fake_dns_adds_its_server_and_pool() {
+        let mut settings = settings();
+        settings.dns.fake_dns = true;
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["dns"]["servers"][0]["address"], "fakedns");
+        assert_eq!(value["fakeDns"]["ipPool"], "198.18.0.0/15");
+        assert_eq!(value["fakeDns"]["poolSize"], 32768);
+        assert_eq!(
+            value["inbounds"][0]["sniffing"]["destOverride"][0],
+            "fakedns"
+        );
+    }
+
+    #[test]
+    fn routing_rules_translate_to_xray_fields() {
+        let rules = vec![
+            RoutingRule::new(RouteKind::DomainSuffix, "example.com", RouteAction::Direct),
+            RoutingRule::new(RouteKind::GeoIp, "ir", RouteAction::Proxy),
+            RoutingRule::new(RouteKind::Port, "443", RouteAction::Block),
+        ];
+        let out = routing_rules(&rules);
+        assert_eq!(out[0]["domain"][0], "domain:example.com");
+        assert_eq!(out[0]["outboundTag"], "direct");
+        assert_eq!(out[1]["ip"][0], "geoip:ir");
+        assert_eq!(out[2]["port"], "443");
+        assert_eq!(out[2]["outboundTag"], "block");
+    }
+
+    #[test]
+    fn a_foxy_config_imports_its_account_and_exit() {
+        let text = r#"{"outbounds":[{"protocol":"foxy","settings":{"email":"a@b.test","password":"p","country":"us","city":"sfo","carrier":"h2"}}]}"#;
+        let import = parse_foxy_account(text)
+            .expect("foxy import")
+            .expect("foxy");
+        assert_eq!(import.account.email, "a@b.test");
+        assert_eq!(import.account.password, "p");
+        let lane = import.lane.expect("lane");
+        assert_eq!(lane.kind, LaneKind::Foxy);
+        assert_eq!(lane.region, "us");
+        assert_eq!(lane.city, "sfo");
+        assert_eq!(lane.carrier, "h2");
+    }
+
+    #[test]
+    fn a_foxy_link_carries_credentials_and_exit() {
+        let import =
+            parse_foxy_account("foxy://a%40b.test:p%3Ass@edge.test?country=NL&city=AMS&carrier=h3")
+                .expect("foxy import")
+                .expect("foxy");
+        assert_eq!(import.account.email, "a@b.test");
+        assert_eq!(import.account.password, "p:ss");
+        let lane = import.lane.expect("lane");
+        assert_eq!(lane.region, "NL");
+        assert_eq!(lane.city, "AMS");
+        assert_eq!(lane.carrier, "h3");
+    }
+
+    #[test]
+    fn foxy_credentials_lines_are_not_a_profile() {
+        let import = parse_foxy_account("FOXY_EMAIL='a@b.test'\nFOXY_PASS='it'\\''s'\n")
+            .expect("foxy import")
+            .expect("foxy");
+        assert_eq!(import.account.email, "a@b.test");
+        assert_eq!(import.account.password, "it's");
+        assert_eq!(import.lane.expect("lane").kind, LaneKind::Foxy);
+    }
+
+    #[test]
+    fn a_foxy_browser_grant_is_an_account() {
+        let text = r#"{"email":"a@b.test","access_token":"grant","expires_at":0}"#;
+        let import = parse_foxy_account(text)
+            .expect("foxy import")
+            .expect("foxy");
+        assert_eq!(import.account.email, "a@b.test");
+        assert_eq!(import.account.password, "");
+        assert_eq!(import.token.as_deref(), Some(text));
+        assert_eq!(import.lane.expect("lane").kind, LaneKind::Foxy);
+    }
+
+    #[test]
+    fn a_non_foxy_config_is_left_to_the_profile_importer() {
+        let text = r#"{"outbounds":[{"protocol":"vless","settings":{}}]}"#;
+        assert!(parse_foxy_account(text).expect("not foxy").is_none());
+    }
+
+    #[test]
+    fn lane_state_never_uses_the_cli_lanes_registry_path() {
+        let dir = lane_dir().expect("lane dir");
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("lane-accounts")
+        );
+        assert_ne!(dir, crate::storage::data_dir().join("lanes"));
+    }
+
+    #[test]
+    fn a_psiphon_cdn_lane_selects_cdn_fronting() {
+        let lane = LaneSettings {
+            kind: LaneKind::PsiphonCdn,
+            region: "nl".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["outbounds"][0]["protocol"], "psiphon");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["protocolSelection"],
+            "cdn_fronting"
+        );
+        assert_eq!(value["outbounds"][0]["settings"]["region"], "NL");
+    }
+
+    #[test]
+    fn a_chained_lane_adds_a_hidden_front_and_a_warp_outbound() {
+        let lane = LaneSettings {
+            kind: LaneKind::Psiphon,
+            region: "US".to_owned(),
+            chain_warp: true,
+            warp_mode: "gool".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        let hidden = value["inbounds"]
+            .as_array()
+            .expect("inbounds")
+            .iter()
+            .find(|inbound| inbound["tag"] == WARP_HOP_TAG)
+            .expect("hidden front");
+        assert!(hidden["port"].as_u64().is_some_and(|port| port > 0));
+        assert_eq!(value["outbounds"][1]["protocol"], "warp");
+        assert_eq!(value["outbounds"][1]["settings"]["mode"], "gool");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["upstreamProxy"],
+            format!(
+                "socks5://127.0.0.1:{}",
+                hidden["port"].as_u64().unwrap_or(0)
+            )
+        );
+        assert_eq!(value["routing"]["rules"][0]["outboundTag"], "warp");
+    }
+
+    #[test]
+    fn a_warp_lane_builds_every_mode() {
+        for mode in ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"] {
+            let lane = LaneSettings {
+                kind: LaneKind::Warp,
+                warp_mode: mode.to_owned(),
+                ..LaneSettings::default()
+            };
+            let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            assert_eq!(value["outbounds"][0]["protocol"], "warp");
+            assert_eq!(value["outbounds"][0]["settings"]["mode"], mode);
+            assert_eq!(value["outbounds"][0]["settings"]["register"], true);
+        }
+    }
+
+    #[test]
+    fn udp_via_direct_adds_a_tagged_rule() {
+        let lane = LaneSettings {
+            kind: LaneKind::Psiphon,
+            udp_via: "direct".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["routing"]["rules"][0]["network"], "udp");
+        assert_eq!(value["routing"]["rules"][0]["outboundTag"], "udp-direct");
+        assert!(
+            value["outbounds"]
+                .as_array()
+                .expect("outbounds")
+                .iter()
+                .any(|outbound| outbound["tag"] == "udp-direct")
+        );
+    }
+
+    #[test]
+    fn an_untranslated_protocol_is_refused_not_dialled_direct() {
+        let profile = Profile {
+            protocol: Protocol::Unknown,
+            link: Some("unknown://x@y:1".to_owned()),
+            ..Profile::default()
+        };
+        assert!(build(&profile, &settings(), 1).is_err());
+    }
+}

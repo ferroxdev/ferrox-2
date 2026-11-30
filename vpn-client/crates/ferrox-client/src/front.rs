@@ -1,0 +1,735 @@
+//! The metering front: a loopback SOCKS5/HTTP proxy that sits between the
+//! system and the engine's own SOCKS inbound.
+//!
+//! The front exists for one reason the engine cannot supply cheaply from
+//! outside: per-flow byte counts. Every relayed byte passes through this loop,
+//! so totals, live speed and per-connection rows are exact rather than sampled
+//! from an operating-system counter that cannot attribute a flow.
+//!
+//! One thread per flow, a 64 KiB stack and a 16 KiB buffer per direction. The
+//! accept loops are non-blocking so shutdown is a flag and a short poll, and a
+//! flow cap keeps a runaway client from exhausting the process.
+
+use crate::model::{ConnectionStat, Stats, now_ms};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const BUFFER: usize = 16 * 1024;
+const MAX_FLOWS: usize = 2048;
+const BUFFER_POOL: usize = 64;
+
+#[derive(Debug, Default)]
+struct Counters {
+    up: AtomicU64,
+    down: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Live {
+    target: String,
+    started_ms: u64,
+    counters: Arc<Counters>,
+}
+
+/// The shared counters every flow updates.
+#[derive(Debug, Default)]
+pub struct Meter {
+    up: AtomicU64,
+    down: AtomicU64,
+    total: AtomicU64,
+    active: AtomicUsize,
+    started_ms: AtomicU64,
+    live: Mutex<BTreeMap<u64, Live>>,
+    pool: Mutex<Vec<Vec<u8>>>,
+    next_id: AtomicU64,
+}
+
+impl Meter {
+    fn begin(&self, target: String) -> (u64, Arc<Counters>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let counters = Arc::new(Counters::default());
+        if self.started_ms.load(Ordering::Relaxed) == 0 {
+            self.started_ms.store(now_ms(), Ordering::Relaxed);
+        }
+        if let Ok(mut live) = self.live.lock() {
+            live.insert(
+                id,
+                Live {
+                    target,
+                    started_ms: now_ms(),
+                    counters: Arc::clone(&counters),
+                },
+            );
+        }
+        self.active.fetch_add(1, Ordering::Relaxed);
+        self.total.fetch_add(1, Ordering::Relaxed);
+        (id, counters)
+    }
+
+    fn end(&self, id: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(&id);
+        }
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn add_up(&self, counters: &Counters, bytes: u64) {
+        counters.up.fetch_add(bytes, Ordering::Relaxed);
+        self.up.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn add_down(&self, counters: &Counters, bytes: u64) {
+        counters.down.fetch_add(bytes, Ordering::Relaxed);
+        self.down.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn totals(&self) -> (u64, u64, usize, u64) {
+        (
+            self.up.load(Ordering::Relaxed),
+            self.down.load(Ordering::Relaxed),
+            self.active.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+
+    fn take_buffer(&self) -> Vec<u8> {
+        self.pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_else(|| vec![0u8; BUFFER])
+    }
+
+    fn give_buffer(&self, buffer: Vec<u8>) {
+        if buffer.len() == BUFFER
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.len() < BUFFER_POOL
+        {
+            pool.push(buffer);
+        }
+    }
+
+    pub fn reset(&self) {
+        self.up.store(0, Ordering::Relaxed);
+        self.down.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.started_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, up_speed: u64, down_speed: u64, include_connections: bool) -> Stats {
+        let (up, down, active, total) = self.totals();
+        let mut connections = Vec::new();
+        if include_connections && let Ok(live) = self.live.lock() {
+            connections.reserve(live.len());
+            for (id, entry) in live.iter() {
+                connections.push(ConnectionStat {
+                    id: *id,
+                    target: entry.target.clone(),
+                    started_ms: entry.started_ms,
+                    up_bytes: entry.counters.up.load(Ordering::Relaxed),
+                    down_bytes: entry.counters.down.load(Ordering::Relaxed),
+                });
+            }
+        }
+        Stats {
+            up_bytes: up,
+            down_bytes: down,
+            up_speed,
+            down_speed,
+            active_connections: active,
+            total_connections: total,
+            connections,
+            started_ms: self.started_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Front {
+    socks_port: u16,
+    http_port: u16,
+    stop: Arc<AtomicBool>,
+    meter: Arc<Meter>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Front {
+    /// Binds both listeners and starts the accept loops. A port of `0` asks the
+    /// system for one; the chosen value is available from the accessors.
+    pub fn start(
+        socks_port: u16,
+        http_port: u16,
+        allow_lan: bool,
+        upstream_port: u16,
+    ) -> io::Result<Self> {
+        let bind = if allow_lan {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        let socks_listener = TcpListener::bind((bind, socks_port))?;
+        let http_listener = TcpListener::bind((bind, http_port))?;
+        socks_listener.set_nonblocking(true)?;
+        http_listener.set_nonblocking(true)?;
+        let socks_port = socks_listener.local_addr()?.port();
+        let http_port = http_listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let meter = Arc::new(Meter::default());
+        let threads = vec![
+            accept_loop(
+                socks_listener,
+                Arc::clone(&stop),
+                Arc::clone(&meter),
+                upstream_port,
+                Kind::Socks,
+            ),
+            accept_loop(
+                http_listener,
+                Arc::clone(&stop),
+                Arc::clone(&meter),
+                upstream_port,
+                Kind::Http,
+            ),
+        ];
+        Ok(Self {
+            socks_port,
+            http_port,
+            stop,
+            meter,
+            threads,
+        })
+    }
+
+    pub fn socks_port(&self) -> u16 {
+        self.socks_port
+    }
+
+    pub fn http_port(&self) -> u16 {
+        self.http_port
+    }
+
+    pub fn meter(&self) -> Arc<Meter> {
+        Arc::clone(&self.meter)
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Socks,
+    Http,
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    meter: Arc<Meter>,
+    upstream_port: u16,
+    kind: Kind,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name(match kind {
+            Kind::Socks => "ferrox-front-socks".to_owned(),
+            Kind::Http => "ferrox-front-http".to_owned(),
+        })
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if meter.active.load(Ordering::Relaxed) >= MAX_FLOWS {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        let meter = Arc::clone(&meter);
+                        let _ = thread::Builder::new()
+                            .name("ferrox-front-flow".to_owned())
+                            .stack_size(64 * 1024)
+                            .spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_nodelay(true);
+                                let _ = match kind {
+                                    Kind::Socks => serve_socks(stream, upstream_port, &meter),
+                                    Kind::Http => serve_http(stream, upstream_port, &meter),
+                                };
+                            });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(80)),
+                }
+            }
+        })
+        .expect("spawn front accept loop")
+}
+
+#[derive(Clone, Debug)]
+enum Target {
+    Ip(SocketAddr),
+    Domain(String, u16),
+}
+
+impl Target {
+    fn label(&self) -> String {
+        match self {
+            Self::Ip(addr) => addr.to_string(),
+            Self::Domain(host, port) => format!("{host}:{port}"),
+        }
+    }
+}
+
+fn read_exact_into(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<()> {
+    stream.read_exact(buffer)
+}
+
+fn serve_socks(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
+    let mut greeting = [0u8; 2];
+    read_exact_into(&mut client, &mut greeting)?;
+    if greeting[0] != 5 {
+        return Ok(());
+    }
+    let mut methods = [0u8; 255];
+    read_exact_into(&mut client, &mut methods[..greeting[1] as usize])?;
+    client.write_all(&[5, 0])?;
+
+    let mut head = [0u8; 4];
+    read_exact_into(&mut client, &mut head)?;
+    if head[0] != 5 {
+        return Ok(());
+    }
+    let Ok(target) = read_target(&mut client, head[3]) else {
+        let _ = client.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return Ok(());
+    };
+    if head[1] != 1 {
+        let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return Ok(());
+    }
+    let Ok(upstream) = socks_connect(upstream_port, &target) else {
+        let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return Ok(());
+    };
+    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    relay(client, upstream, target.label(), meter)
+}
+
+fn read_target(stream: &mut TcpStream, atyp: u8) -> io::Result<Target> {
+    match atyp {
+        1 => {
+            let mut bytes = [0u8; 4];
+            read_exact_into(stream, &mut bytes)?;
+            let mut port = [0u8; 2];
+            read_exact_into(stream, &mut port)?;
+            Ok(Target::Ip(SocketAddr::from((
+                Ipv4Addr::from(bytes),
+                u16::from_be_bytes(port),
+            ))))
+        }
+        4 => {
+            let mut bytes = [0u8; 16];
+            read_exact_into(stream, &mut bytes)?;
+            let mut port = [0u8; 2];
+            read_exact_into(stream, &mut port)?;
+            Ok(Target::Ip(SocketAddr::from((
+                Ipv6Addr::from(bytes),
+                u16::from_be_bytes(port),
+            ))))
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            read_exact_into(stream, &mut length)?;
+            let mut host = [0u8; 255];
+            let host = &mut host[..length[0] as usize];
+            read_exact_into(stream, host)?;
+            let mut port = [0u8; 2];
+            read_exact_into(stream, &mut port)?;
+            let host = std::str::from_utf8(host)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "host is not UTF-8"))?
+                .to_owned();
+            Ok(Target::Domain(host, u16::from_be_bytes(port)))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unknown address type",
+        )),
+    }
+}
+
+fn encode_target(target: &Target, out: &mut Vec<u8>) {
+    match target {
+        Target::Ip(SocketAddr::V4(addr)) => {
+            out.push(1);
+            out.extend_from_slice(&addr.ip().octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        Target::Ip(SocketAddr::V6(addr)) => {
+            out.push(4);
+            out.extend_from_slice(&addr.ip().octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        Target::Domain(host, port) => {
+            out.push(3);
+            out.push(host.len().min(255) as u8);
+            out.extend_from_slice(&host.as_bytes()[..host.len().min(255)]);
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+    }
+}
+
+fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, upstream_port)),
+        Duration::from_secs(4),
+    )?;
+    stream.set_nodelay(true)?;
+    stream.write_all(&[5, 1, 0])?;
+    let mut reply = [0u8; 2];
+    read_exact_into(&mut stream, &mut reply)?;
+    if reply != [5, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the engine refused the SOCKS greeting",
+        ));
+    }
+    let mut request = vec![5, 1, 0];
+    encode_target(target, &mut request);
+    stream.write_all(&request)?;
+    let mut head = [0u8; 4];
+    read_exact_into(&mut stream, &mut head)?;
+    if head[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("the engine answered SOCKS status {}", head[1]),
+        ));
+    }
+    // Drain the bound address so the stream starts at the tunnel payload.
+    match head[3] {
+        1 => {
+            let mut skip = [0u8; 6];
+            read_exact_into(&mut stream, &mut skip)?;
+        }
+        4 => {
+            let mut skip = [0u8; 18];
+            read_exact_into(&mut stream, &mut skip)?;
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            read_exact_into(&mut stream, &mut length)?;
+            let mut skip = vec![0u8; length[0] as usize + 2];
+            read_exact_into(&mut stream, &mut skip)?;
+        }
+        _ => {}
+    }
+    Ok(stream)
+}
+
+fn serve_http(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
+    let mut head = Vec::with_capacity(1024);
+    let mut extra = Vec::new();
+    let mut buf = [0u8; 4096];
+    while head.len() < 64 * 1024 {
+        let read = client.read(&mut buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        head.extend_from_slice(&buf[..read]);
+        if let Some(position) = head.windows(4).position(|window| window == b"\r\n\r\n") {
+            let end = position + 4;
+            if head.len() > end {
+                extra.extend_from_slice(&head[end..]);
+                head.truncate(end);
+            }
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let mut lines = text.split("\r\n");
+    let request = lines.next().unwrap_or_default();
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let uri = parts.next().unwrap_or_default();
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let target = parse_authority(uri)?;
+        let mut upstream = socks_connect(upstream_port, &target)?;
+        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        if !extra.is_empty() {
+            upstream.write_all(&extra)?;
+        }
+        return relay(client, upstream, target.label(), meter);
+    }
+    let host_header = lines
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        })
+        .map(|(_, value)| value.trim().to_owned());
+    let (target, path) = if let Some(rest) = uri.strip_prefix("http://") {
+        match rest.split_once('/') {
+            Some((authority, path)) => (parse_authority(authority)?, format!("/{path}")),
+            None => (parse_authority(rest)?, "/".to_owned()),
+        }
+    } else {
+        let authority = host_header.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no Host header and no absolute URI",
+            )
+        })?;
+        (parse_authority(&authority)?, uri.to_owned())
+    };
+    let mut upstream = socks_connect(upstream_port, &target)?;
+    let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+            continue;
+        }
+        rewritten.push_str(line);
+        rewritten.push_str("\r\n");
+    }
+    rewritten.push_str("\r\n");
+    client.write_all(rewritten.as_bytes())?;
+    if !extra.is_empty() {
+        upstream.write_all(&extra)?;
+    }
+    relay(client, upstream, target.label(), meter)
+}
+
+fn parse_authority(text: &str) -> io::Result<Target> {
+    let (host, port) = text
+        .rsplit_once(':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "authority has no port"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "authority port"))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Ok(Target::Ip(SocketAddr::from((ip, port))));
+    }
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        return Ok(Target::Ip(SocketAddr::from((ip, port))));
+    }
+    Ok(Target::Domain(host.to_owned(), port))
+}
+
+fn relay(
+    client: TcpStream,
+    upstream: TcpStream,
+    label: String,
+    meter: &Arc<Meter>,
+) -> io::Result<()> {
+    let (id, counters) = meter.begin(label);
+    let mut client_read = client.try_clone()?;
+    let mut client_write = client;
+    let mut upstream_read = upstream.try_clone()?;
+    let mut upstream_write = upstream;
+    let up_meter = Arc::clone(meter);
+    let up_counters = Arc::clone(&counters);
+    let up = thread::Builder::new()
+        .name("ferrox-front-up".to_owned())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let moved = pump(
+                &mut client_read,
+                &mut upstream_write,
+                &up_counters,
+                &up_meter,
+                true,
+            );
+            let _ = upstream_write.shutdown(Shutdown::Write);
+            moved
+        });
+    let moved_down = pump(
+        &mut upstream_read,
+        &mut client_write,
+        &counters,
+        meter,
+        false,
+    );
+    let _ = client_write.shutdown(Shutdown::Write);
+    if let Ok(handle) = up {
+        let _ = handle.join();
+    }
+    meter.end(id);
+    moved_down
+}
+
+fn pump(
+    from: &mut TcpStream,
+    to: &mut TcpStream,
+    counters: &Counters,
+    meter: &Meter,
+    up: bool,
+) -> io::Result<()> {
+    let mut buffer = meter.take_buffer();
+    let result = pump_loop(from, to, counters, meter, up, &mut buffer);
+    meter.give_buffer(buffer);
+    result
+}
+
+fn pump_loop(
+    from: &mut TcpStream,
+    to: &mut TcpStream,
+    counters: &Counters,
+    meter: &Meter,
+    up: bool,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    loop {
+        let read = match from.read(buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let bytes = read as u64;
+        if up {
+            meter.add_up(counters, bytes);
+        } else {
+            meter.add_down(counters, bytes);
+        }
+        to.write_all(&buffer[..read])?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn an_http_connect_flow_forwards_pipelined_bytes() {
+        let echo = TcpListener::bind(("127.0.0.1", 0)).expect("echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let mut buffer = [0u8; 64];
+                if let Ok(read) = stream.read(&mut buffer) {
+                    let _ = stream.write_all(&buffer[..read]);
+                }
+            }
+        });
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut skip = [0u8; 4 + 2];
+                let _ = stream.read_exact(&mut skip);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let mut target = TcpStream::connect(("127.0.0.1", echo_port)).expect("echo");
+                let mut ping = [0u8; 4];
+                if stream.read_exact(&mut ping).is_ok() {
+                    let _ = target.write_all(&ping);
+                    let mut echoed = [0u8; 4];
+                    if target.read_exact(&mut echoed).is_ok() {
+                        let _ = stream.write_all(&echoed);
+                    }
+                }
+            }
+        });
+
+        let front = Front::start(0, 0, false, upstream_port).expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nping")
+                    .as_bytes(),
+            )
+            .expect("request");
+        let mut response = [0u8; 39];
+        client.read_exact(&mut response).expect("response");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).expect("echo");
+        assert_eq!(&echoed, b"ping");
+    }
+
+    #[test]
+    fn a_socks_flow_is_metered_and_relayed() {
+        let echo = TcpListener::bind(("127.0.0.1", 0)).expect("echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let mut buffer = [0u8; 64];
+                if let Ok(read) = stream.read(&mut buffer) {
+                    let _ = stream.write_all(&buffer[..read]);
+                }
+            }
+        });
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            // A one-shot SOCKS5 server that connects every request to the echo port.
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut skip = [0u8; 4 + 2];
+                let _ = stream.read_exact(&mut skip);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let mut target = TcpStream::connect(("127.0.0.1", echo_port)).expect("echo");
+                let mut ping = [0u8; 4];
+                if stream.read_exact(&mut ping).is_ok() {
+                    let _ = target.write_all(&ping);
+                    let mut echoed = [0u8; 4];
+                    if target.read_exact(&mut echoed).is_ok() {
+                        let _ = stream.write_all(&echoed);
+                    }
+                }
+            }
+        });
+
+        let front = Front::start(0, 0, false, upstream_port).expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.socks_port())).expect("client");
+        client.write_all(&[5, 1, 0]).expect("greeting");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("reply");
+        let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&echo_port.to_be_bytes());
+        client.write_all(&request).expect("request");
+        let mut head = [0u8; 10];
+        client.read_exact(&mut head).expect("head");
+        client.write_all(b"ping").expect("write");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).expect("echo");
+        assert_eq!(&echoed, b"ping");
+        let meter = front.meter();
+        let mut waited = 0;
+        while meter.totals().0 < 4 && waited < 100 {
+            thread::sleep(Duration::from_millis(20));
+            waited += 1;
+        }
+        assert!(meter.totals().0 >= 4);
+    }
+}
