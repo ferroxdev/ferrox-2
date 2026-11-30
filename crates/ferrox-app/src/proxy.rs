@@ -38444,6 +38444,7 @@ fn read_trojan_datagram(stream: &mut dyn Read, buf: &mut [u8]) -> Option<(Socket
 }
 
 fn serve_vless_udp(mut stream: Connection, target: &SocketAddr, carried: Vec<u8>) {
+    eprintln!("vless-udp start target {target}");
     let Ok(read) = stream.try_clone() else {
         return;
     };
@@ -38453,10 +38454,13 @@ fn serve_vless_udp(mut stream: Connection, target: &SocketAddr, carried: Vec<u8>
     }
     #[cfg(target_os = "linux")]
     {
-        if let (Ok(poll_read), Ok(poll_write)) = (read.try_clone(), stream.try_clone())
-            && poll_relay::handoff_udp(poll_read, poll_write, target, carried.clone(), &close)
-        {
-            return;
+        if let (Ok(poll_read), Ok(poll_write)) = (read.try_clone(), stream.try_clone()) {
+            let ok =
+                poll_relay::handoff_udp(poll_read, poll_write, target, carried.clone(), &close);
+            eprintln!("vless-udp handoff {ok} target {target}");
+            if ok {
+                return;
+            }
         }
     }
     serve_udp_stream(read, stream, target, carried, &close);
@@ -92364,16 +92368,20 @@ mod poll_relay {
             "0.0.0.0:0"
         };
         let Ok(udp) = UdpSocket::bind(bind) else {
+            eprintln!("udp handoff: bind");
             return false;
         };
         if udp.connect(target).is_err() || udp.set_nonblocking(true).is_err() {
+            eprintln!("udp handoff: connect/nonblocking");
             return false;
         }
         let Some(worker) = next() else {
+            eprintln!("udp handoff: no worker");
             return false;
         };
         if client_read.set_nonblocking(true).is_err() || client_write.set_nonblocking(true).is_err()
         {
+            eprintln!("udp handoff: client nonblocking");
             let _ = client_read.set_nonblocking(false);
             let _ = client_write.set_nonblocking(false);
             worker.active.fetch_sub(1, Ordering::Relaxed);
