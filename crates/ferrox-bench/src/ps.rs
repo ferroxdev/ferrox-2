@@ -177,6 +177,25 @@ pub fn resolution_millis() -> u64 {
     CpuSource::current().resolution_millis()
 }
 
+#[cfg(target_os = "linux")]
+pub fn thread_names(pid: u32) -> Vec<String> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = tasks
+        .flatten()
+        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
+        .map(|name| name.trim().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn thread_names(_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
 pub fn sample(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleError> {
     #[cfg(target_os = "windows")]
     if host == Host::Windows {
