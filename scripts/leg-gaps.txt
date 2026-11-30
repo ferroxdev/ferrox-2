@@ -82,13 +82,6 @@ vmess-tls-grpc-down-8|server-threads|1.14|696
 # The xray client's 65_535-byte stream window makes the muxed hunk writer flush four messages at a time; the server pays the round trips.
 vmess-grpc-down-8|server-cpu|1.30|696
 vmess-reality-raw-down-8|server-threads|1.08|696
-# 1.21 predates the window that ends at the sink's last byte. The corrected window reads 19-23
-# threads against the reference's 13-15, so the medians land at 1.27, 1.36, 1.50 and 1.53 across
-# four runs; the worst pairing of the observed medians is 23/14, filed here because the peak's
-# spread is wider than the 0.10 tolerance. The gap itself is the one its grpc siblings file at
-# 1.54-1.67.
-vless-grpc-duplex-8|server-threads|1.64|1276
-vless-grpc-duplex-8|server-cpu|5.77|1276
 # Trojan over REALITY loses only to the Go xray client: it reads 0.56 on EPYC and 0.78 on Xeon,
 # so the worse pairing is filed.
 trojan-reality-raw-down-8|server|0.56|486|ceiling
