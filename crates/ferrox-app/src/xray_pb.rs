@@ -1125,7 +1125,7 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
     }
     if !matches!(
         network.as_str(),
-        "tcp" | "raw" | "masque" | "kcp" | "mkcp" | "ws" | "grpc"
+        "tcp" | "raw" | "masque" | "kcp" | "mkcp" | "ws" | "grpc" | "httpupgrade"
     ) {
         return Err(format!("network `{network}` is not carried"));
     }
@@ -1152,6 +1152,7 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
             "kcp" | "mkcp" => "kcpSettings",
             "ws" => "wsSettings",
             "grpc" => "grpcSettings",
+            "httpupgrade" => "httpupgradeSettings",
             _ => "tcpSettings",
         };
         pairs.push((key, settings));
@@ -1249,6 +1250,12 @@ fn transport_payload(settings: &[u8], mut name: String) -> Result<(Option<Json>,
                 "grpc".clone_into(&mut name);
             }
             grpc_transport(value).map(|json| (Some(json), name))
+        }
+        "xray.transport.internet.httpupgrade.Config" => {
+            if name.is_empty() || name == "tcp" {
+                "httpupgrade".clone_into(&mut name);
+            }
+            httpupgrade_transport(value).map(|json| (Some(json), name))
         }
         "xray.transport.internet.masque.Config" => {
             if name.is_empty() || name == "tcp" {
@@ -1640,7 +1647,10 @@ fn ws_transport(bytes: &[u8]) -> Result<Json, String> {
             (1, 2) => host = account_text(&mut reader)?,
             (2, 2) => path = account_text(&mut reader)?,
             (3, 2) => {
-                let (name, value) = map_text(reader.bytes()?)?;
+                let (name, value) = map_text(
+                    reader.bytes()?,
+                    "xray.transport.internet.websocket.Config.header",
+                )?;
                 if let Some(slot) = headers.iter_mut().find(|(held, _)| *held == name) {
                     slot.1 = Json::Str(value);
                 } else {
@@ -1671,6 +1681,54 @@ fn ws_transport(bytes: &[u8]) -> Result<Json, String> {
     }
     if heartbeat != 0 {
         pairs.push(("heartbeatPeriod", Json::Num(f64::from(heartbeat))));
+    }
+    Ok(object(pairs))
+}
+
+/// One `HTTPUpgrade` settings message: the host, path, header map, proxy-protocol verdict and
+/// early-data value the reference's `httpupgrade.Config` carries.
+fn httpupgrade_transport(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.httpupgrade.Config");
+    let mut host = String::new();
+    let mut path = String::new();
+    let mut headers = Vec::new();
+    let mut proxy_protocol = false;
+    let mut ed = 0;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => host = account_text(&mut reader)?,
+            (2, 2) => path = account_text(&mut reader)?,
+            (3, 2) => {
+                let (name, value) = map_text(
+                    reader.bytes()?,
+                    "xray.transport.internet.httpupgrade.Config.header",
+                )?;
+                if let Some(slot) = headers.iter_mut().find(|(held, _)| *held == name) {
+                    slot.1 = Json::Str(value);
+                } else {
+                    headers.push((name, Json::Str(value)));
+                }
+            }
+            (4, 0) => proxy_protocol = reader.varint()? != 0,
+            (5, 0) => ed = u32_value(reader.varint()?, "httpupgrade early data")?,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if !host.is_empty() {
+        pairs.push(("host", Json::Str(host)));
+    }
+    if !path.is_empty() {
+        pairs.push(("path", Json::Str(path)));
+    }
+    if !headers.is_empty() {
+        pairs.push(("headers", Json::Obj(headers)));
+    }
+    if proxy_protocol {
+        pairs.push(("acceptProxyProtocol", Json::Bool(true)));
+    }
+    if ed != 0 {
+        pairs.push(("ed", Json::Num(f64::from(ed))));
     }
     Ok(object(pairs))
 }
@@ -1741,8 +1799,8 @@ fn grpc_positive(pairs: &mut Vec<(&str, Json)>, key: &'static str, value: i32) {
 }
 
 /// One protobuf map entry whose key and value are strings.
-fn map_text(bytes: &[u8]) -> Result<(String, String), String> {
-    let mut reader = Reader::new(bytes, "xray.transport.internet.websocket.Config.header");
+fn map_text(bytes: &[u8], message: &'static str) -> Result<(String, String), String> {
+    let mut reader = Reader::new(bytes, message);
     let mut key = String::new();
     let mut value = String::new();
     while let Some((field, wire)) = reader.field()? {
@@ -10430,6 +10488,78 @@ mod tests {
                 ("value", Json::Str("Basic x".to_owned())),
             ])]))
         );
+    }
+
+    #[test]
+    fn an_httpupgrade_transport_carries_its_host_path_headers_proxy_protocol_and_ed() {
+        let header = message(&[
+            bytes_field(1, b"X-Forwarded-For"),
+            bytes_field(2, b"192.0.2.1"),
+        ]);
+        let settings = message(&[
+            bytes_field(1, b"example.com"),
+            bytes_field(2, b"/upgrade"),
+            bytes_field(3, &header),
+            varint_field(4, 1),
+            varint_field(5, 2048),
+        ]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.httpupgrade.Config", &settings),
+            ),
+            bytes_field(3, b"httpupgrade"),
+        ]);
+        let (json, name) = transport_config(&raw).expect("the transport decodes");
+        assert_eq!(name, "httpupgrade");
+        let json = json.expect("httpupgrade settings");
+        assert_eq!(json.get("host").and_then(Json::as_str), Some("example.com"));
+        assert_eq!(json.get("path").and_then(Json::as_str), Some("/upgrade"));
+        assert_eq!(
+            json.get("headers"),
+            Some(&Json::Obj(vec![(
+                "X-Forwarded-For".to_owned(),
+                Json::Str("192.0.2.1".to_owned())
+            )]))
+        );
+        assert_eq!(
+            json.get("acceptProxyProtocol").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(json.get("ed").and_then(Json::as_u32), Some(2048));
+    }
+
+    #[test]
+    fn an_httpupgrade_stream_selects_the_carrier_key() {
+        let settings = message(&[bytes_field(1, b"example.com"), bytes_field(2, b"upgrade")]);
+        let transport = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.httpupgrade.Config", &settings),
+            ),
+            bytes_field(3, b"httpupgrade"),
+        ]);
+        let stream = message(&[bytes_field(2, &transport), bytes_field(5, b"httpupgrade")]);
+        let json = stream_settings(&stream).expect("the stream decodes");
+        assert_eq!(
+            json.get("network").and_then(Json::as_str),
+            Some("httpupgrade")
+        );
+        let settings = json
+            .get("httpupgradeSettings")
+            .expect("the carrier key is the dialect's");
+        assert_eq!(
+            settings.get("host").and_then(Json::as_str),
+            Some("example.com")
+        );
+        assert_eq!(settings.get("path").and_then(Json::as_str), Some("upgrade"));
+        let crate::config::Carrier::HttpUpgrade { path, host } =
+            crate::config::stream_carrier(Some(&json))
+        else {
+            panic!("the bridge output selects the httpupgrade carrier");
+        };
+        assert_eq!(path, "/upgrade");
+        assert_eq!(host, "example.com");
     }
 
     #[test]
