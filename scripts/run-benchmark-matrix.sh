@@ -204,6 +204,19 @@ selftest_gaps() {
     && { echo "selftest: the clash-rs VLESS upload client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason clash-rs vless-raw-duplex-8 client >/dev/null \
     && { echo "selftest: the clash-rs VLESS duplex client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs vless-raw-idle-100 client \
+    | grep -q "first client write" \
+    || { echo "selftest: the clash-rs VLESS held-open skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs shadowsocks-raw-down-8 client \
+    | grep -q "first client write" \
+    || { echo "selftest: the clash-rs Shadowsocks download skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs shadowsocks-raw-up-1 client >/dev/null \
+    && { echo "selftest: the clash-rs Shadowsocks upload client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs shadowsocks2022-raw-down-8 client \
+    | grep -q "first client write" \
+    || { echo "selftest: the clash-rs Shadowsocks 2022 download skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason clash-rs shadowsocks2022-raw-duplex-8 client >/dev/null \
+    && { echo "selftest: the clash-rs Shadowsocks 2022 duplex client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason clash-rs vless-kcp-down-8 client \
     | grep -q "KCP" \
     || { echo "selftest: the clash-rs KCP skip lost its reason" >&2; failed=1; }

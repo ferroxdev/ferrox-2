@@ -205,8 +205,10 @@ matrix_engine_skip_reason() {
         printf '%s\n' "clash-rs's WebSocket early data is not wired in this matrix"; return 0 ;;
       *reality-edge-*|*reality-ios-*|*reality-android-*|*reality-random-*|*reality-randomized-*|*reality-firefox-*|*reality-safari-*)
         printf '%s\n' "clash-rs ignores client-fingerprint, so it cannot dial this uTLS REALITY preset"; return 0 ;;
-      vless-*-down-*)
-        printf '%s\n' "clash-rs's VLESS writes its request header on the first client write, and a download row never writes"; return 0 ;;
+      vless-*-down-*|vless-*-idle-*)
+        printf '%s\n' "clash-rs's VLESS writes its request header on the first client write, and a download or held-open row never writes"; return 0 ;;
+      shadowsocks-*-down-*|shadowsocks-*-idle-*|shadowsocks2022-*-down-*|shadowsocks2022-*-idle-*)
+        printf '%s\n' "clash-rs's Shadowsocks writes its target address on the first client write, and a download or held-open row never writes"; return 0 ;;
       shadowsocks-*|shadowsocks2022-*)
         case "$id" in
           shadowsocks-raw-*|shadowsocks2022-raw-*) ;;
