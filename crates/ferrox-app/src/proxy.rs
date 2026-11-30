@@ -39636,6 +39636,43 @@ pub(crate) mod lane_pool {
         write: bool,
     }
 
+    /// A multiply-mix hasher for the reactor's descriptor and lane ids, so a wake does not pay `SipHash` per key.
+    #[derive(Default)]
+    struct IdHasher(u64);
+
+    impl IdHasher {
+        fn mix(&mut self, n: u64) {
+            self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            self.0 ^= self.0 >> 29;
+        }
+    }
+
+    impl std::hash::Hasher for IdHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.mix(u64::from(byte));
+            }
+        }
+
+        fn write_u32(&mut self, n: u32) {
+            self.mix(u64::from(n));
+        }
+
+        fn write_i32(&mut self, n: i32) {
+            self.mix(n as u64);
+        }
+
+        fn write_u64(&mut self, n: u64) {
+            self.mix(n);
+        }
+    }
+
+    type IdMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+
     /// A parked lane's descriptor wait. The epoll/kqueue shape returns only the descriptors that
     /// are ready, so a wake costs the set's ready lines instead of rebuilding a row per parked lane;
     /// `WSAPoll` keeps the rows and reports which of them are ready.
@@ -39648,8 +39685,8 @@ pub(crate) mod lane_pool {
         wake: libc::c_int,
         #[cfg(windows)]
         wake: WaitFd,
-        fds: std::collections::HashMap<WaitFd, Vec<u64>>,
-        slots: std::collections::HashMap<u64, std::sync::Arc<ReadySlot>>,
+        fds: IdMap<WaitFd, Vec<u64>>,
+        slots: IdMap<u64, std::sync::Arc<ReadySlot>>,
         due: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::Instant, u64)>>,
         #[cfg(target_os = "linux")]
         events: Vec<libc::epoll_event>,
@@ -39668,8 +39705,8 @@ pub(crate) mod lane_pool {
             }
             let mut reactor = Self {
                 ep,
-                fds: std::collections::HashMap::new(),
-                slots: std::collections::HashMap::new(),
+                fds: IdMap::default(),
+                slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
                 events: Vec::new(),
             };
@@ -39690,8 +39727,8 @@ pub(crate) mod lane_pool {
             }
             let mut reactor = Self {
                 kq,
-                fds: std::collections::HashMap::new(),
-                slots: std::collections::HashMap::new(),
+                fds: IdMap::default(),
+                slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
                 events: Vec::new(),
             };
@@ -39716,8 +39753,8 @@ pub(crate) mod lane_pool {
         fn new(wake: WaitFd) -> Option<Self> {
             Some(Self {
                 wake,
-                fds: std::collections::HashMap::new(),
-                slots: std::collections::HashMap::new(),
+                fds: IdMap::default(),
+                slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
             })
         }
@@ -39945,8 +39982,8 @@ pub(crate) mod lane_pool {
         fn new(wake: WaitFd) -> Option<Self> {
             Some(Self {
                 wake,
-                fds: std::collections::HashMap::new(),
-                slots: std::collections::HashMap::new(),
+                fds: IdMap::default(),
+                slots: IdMap::default(),
                 due: std::collections::BinaryHeap::new(),
                 rows: Vec::new(),
             })
@@ -40088,7 +40125,7 @@ pub(crate) mod lane_pool {
         /// Level-triggered, so a lane that parks again after leaving a partial frame re-arms and
         /// fires at once.
         fn wake(&mut self, fd: WaitFd, ready: Ready, lanes: &mut Vec<Lane>) {
-            let Some(ids) = self.fds.get(&fd).cloned() else {
+            let Some(ids) = self.fds.remove(&fd) else {
                 return;
             };
             let mut remaining = Vec::with_capacity(ids.len());
@@ -40113,7 +40150,6 @@ pub(crate) mod lane_pool {
                 lanes.push(lane);
             }
             if remaining.is_empty() {
-                self.fds.remove(&fd);
                 self.del(fd);
             } else {
                 self.fds.insert(fd, remaining);
@@ -40520,6 +40556,25 @@ pub(crate) mod lane_pool {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
+
+        /// The reactor's id maps must keep every descriptor and lane apart, so a wake lands on the lane that parked.
+        #[test]
+        fn the_reactor_id_map_keeps_every_key_apart() {
+            let mut fds: IdMap<WaitFd, Vec<u64>> = IdMap::default();
+            for fd in 0..4096 {
+                fds.insert(fd as WaitFd, vec![fd as u64]);
+            }
+            for fd in 0..4096 {
+                assert_eq!(fds.get(&(fd as WaitFd)), Some(&vec![fd as u64]));
+            }
+            let mut slots: IdMap<u64, u64> = IdMap::default();
+            for id in 0..4096u64 {
+                slots.insert(id, id);
+            }
+            for id in 0..4096u64 {
+                assert_eq!(slots.get(&id), Some(&id));
+            }
+        }
 
         struct TestPool(Arc<Pool>);
 
