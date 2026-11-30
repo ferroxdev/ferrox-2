@@ -267,7 +267,7 @@ impl Against {
         interval.is_some_and(|i| self.below() && !self.runner_bound() && i.high < 1.0)
     }
 
-    fn line(&self, label: &str, interval: Option<Interval>) -> (bool, String) {
+    fn line(&self, label: &str, interval: Option<Interval>, gates: bool) -> (bool, String) {
         let Some(interval) = interval else {
             return (
                 false,
@@ -295,13 +295,16 @@ impl Against {
             _ => ", the cell measured no one-hop ceiling".to_owned(),
         };
         if self.deficit(Some(interval)) {
+            let tail = if gates {
+                "The whole interval is under the ratio rule's 1.00x floor, so a comparator's \
+                 median above this engine's is a defect to root-cause, not a variance to note"
+            } else {
+                "This is an opt-in comparator, so the verdict is published and does not decide \
+                 the job"
+            };
             (
                 false,
-                format!(
-                    "{label}: BELOW THE COMPARATOR, {evidence}{ceiling}. The whole interval is \
-                     under the ratio rule's 1.00x floor, so a comparator's median above this \
-                     engine's is a defect to root-cause, not a variance to note"
-                ),
+                format!("{label}: BELOW THE COMPARATOR, {evidence}{ceiling}. {tail}"),
             )
         } else if self.below() && !self.runner_bound() {
             (
@@ -418,6 +421,12 @@ impl Row {
         self.runner_blamed = true;
         self
     }
+
+    /// A comparator the matrix offers opt-in: its verdict is published, but it does not decide the job.
+    pub fn pinned(mut self) -> Self {
+        self.gates = false;
+        self
+    }
 }
 
 /// Why a reported row does not decide the job, and why an inconclusive one may not be the engines'
@@ -464,8 +473,10 @@ pub fn gate_rows(rows: &[Row]) -> Gate {
     }
     for row in rows {
         if let Some(against) = row.against {
-            let (ok, line) = against.line(&row.label, row.interval);
-            passed &= ok;
+            let (ok, line) = against.line(&row.label, row.interval, row.gates);
+            if row.gates {
+                passed &= ok;
+            }
             lines.push(line);
             continue;
         }
@@ -1179,6 +1190,34 @@ mod tests {
         )]);
         assert!(!gate.passed);
         assert!(gate.lines[0].contains("UNPROVEN"), "{:?}", gate.lines);
+    }
+
+    #[test]
+    fn a_pinned_comparator_reports_below_the_floor_without_deciding_the_job() {
+        let gate = gate_rows(&[
+            Row::gating(
+                "throughput (ferrox vs xray-core)",
+                Direction::Higher,
+                Some(interval(1.02, 1.08, 1.14)),
+            ),
+            Row::never_below(
+                "throughput (ferrox vs clash-rs)",
+                Some(interval(0.90, 0.93, 0.99)),
+                1200.0,
+                1300.0,
+                None,
+            )
+            .pinned(),
+        ]);
+        assert!(gate.passed, "{:?}", gate.lines);
+        let line = gate
+            .lines
+            .iter()
+            .find(|line| line.contains("clash-rs"))
+            .expect("the pinned comparator is published");
+        assert!(line.contains("BELOW THE COMPARATOR"), "{line}");
+        assert!(line.contains("opt-in comparator"), "{line}");
+        assert!(line.contains("does not decide the job"), "{line}");
     }
 
     #[test]
