@@ -68860,26 +68860,7 @@ mod tests {
     fn vless_udp_reaches_echo_over_raw_tcp() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
@@ -69571,26 +69552,7 @@ mod tests {
     fn socks_associate_reaches_udp_echo_via_vless() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
@@ -69660,26 +69622,7 @@ mod tests {
     fn socks_associate_reaches_udp_echo_via_encrypted_vless() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let (client_string, server_string) =
             ferrox_core::vless_encryption::generate_pair(true, "native", "1rtt", "600");
         let client = vless_client_encryption(Some(&client_string))
@@ -69769,26 +69712,7 @@ mod tests {
     fn socks_associate_over_a_freedom_hop_reaches_an_udp_echo() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let front_port = front.local_addr().expect("addr").port();
         thread::spawn(move || {
@@ -69833,26 +69757,7 @@ mod tests {
     fn a_freedom_udp_name_takes_the_outbound_target_strategy() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let name_frame = |port: u16| {
             let mut frame = vec![0, 0, 0, 3, 9];
             frame.extend_from_slice(b"127.0.0.1");
@@ -69912,26 +69817,7 @@ mod tests {
     fn a_freedom_udp_redirect_is_applied_before_the_target_strategy() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let out = freedom_out(&format!(
             r#"{{"outbounds":[{{"protocol":"freedom","targetStrategy":"forceipv6","settings":{{"redirect":"127.0.0.1:{echo_port}"}}}}]}}"#
         ));
@@ -70056,26 +69942,7 @@ mod tests {
     fn a_sniffed_udp_association_keeps_an_empty_domain_destination() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let value =
             crate::json::parse(r#"{"enabled":true,"destOverride":["bittorrent"]}"#).expect("json");
         let sniffing = crate::sniff::parse(Some(&value)).expect("sniffing");
@@ -70253,26 +70120,7 @@ mod tests {
     fn socks_associate_reaches_udp_echo_via_trojan() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
         thread::spawn(move || {
@@ -70339,26 +70187,7 @@ mod tests {
     fn vmess_udp_reaches_echo_over_raw_tcp() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = [0x5au8; 16];
         let users = crate::vmess::Users::single(id);
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -70707,26 +70536,7 @@ mod tests {
     fn shadowsocks_udp_reaches_echo() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let front = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let front_port = front.local_addr().expect("addr").port();
         let password = "an-example-shared-password";
@@ -71450,35 +71260,14 @@ mod tests {
                             return;
                         }
                     }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => return,
                 }
             }
         });
         let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let second_port = second.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                match second.recv_from(&mut buf) {
-                    Ok((n, src)) => {
-                        if second.send_to(&buf[..n], src).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) => {}
-                    Err(_) => return,
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(second));
         let users = crate::shadowsocks::account("an-example-shared-password", "aes-256-gcm");
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
@@ -71827,26 +71616,7 @@ mod tests {
     fn socks_associate_reaches_udp_echo_via_shadowsocks() {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         // Bound here: a datagram that reaches the port before its bind gets ICMP unreachable.
         let tunnel = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
@@ -72130,26 +71900,7 @@ mod tests {
     fn mux_test_udp_echo() -> u16 {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         port
     }
 
@@ -75551,26 +75302,7 @@ mod tests {
         let _serial = quic_serial();
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let (addr, roots, stop, driver) = quic_serve_loopback(id);
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
@@ -75624,26 +75356,7 @@ mod tests {
         let _serial = quic_serial();
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let key = trojan_key("secret");
         let serve_key = [key];
         let (addr, roots, stop, driver) = quic_serve_with(Arc::new(move |stream| {
@@ -77195,26 +76908,7 @@ mod tests {
         let _serial = quic_serial();
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let (addr, roots, stop, driver) = quic_serve_loopback(id);
         let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -77315,26 +77009,7 @@ mod tests {
     fn mux_udp_gap_attempt(budget: Duration, serve: bool) -> Result<(), String> {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let (addr, roots, stop, driver) = quic_serve_loopback(id);
         if !serve {
@@ -77561,26 +77236,7 @@ mod tests {
         let _serial = quic_serial();
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let (engine, decryption) = quic_encryption_pair();
         let (addr, roots, stop, driver) = quic_serve_encrypted(id, decryption);
@@ -82233,23 +81889,25 @@ mod tests {
     fn udp_echo_loop() -> u16 {
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = [0u8; 2048];
-            loop {
-                match echo.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        let _ = echo.send_to(&buf[..n], from);
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) => {}
-                    Err(_) => return,
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         port
+    }
+
+    fn echo_forever(socket: UdpSocket) {
+        let mut buf = vec![0u8; UDP_BUF];
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    let _ = socket.send_to(&buf[..n], from);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => return,
+            }
+        }
     }
 
     fn echo_loop() -> u16 {
@@ -86048,26 +85706,7 @@ mod tests {
         let id_bytes = uuid_bytes(id).expect("id");
         let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
-        thread::spawn(move || {
-            let mut buf = vec![0u8; UDP_BUF];
-            loop {
-                let (n, src) = match echo.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                if echo.send_to(&buf[..n], src).is_err() {
-                    return;
-                }
-            }
-        });
+        thread::spawn(move || echo_forever(echo));
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
         thread::spawn(move || {
