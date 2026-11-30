@@ -39636,7 +39636,7 @@ pub(crate) mod lane_pool {
         write: bool,
     }
 
-    /// A multiply-mix hasher for the reactor's descriptor and lane ids, so a wake does not pay SipHash per key.
+    /// A multiply-mix hasher for the reactor's descriptor and lane ids, so a wake does not pay `SipHash` per key.
     #[derive(Default)]
     struct IdHasher(u64);
 
