@@ -15,6 +15,7 @@ on:
         type: choice
         options:
           - ferrox
+          - xray-core
       tier:
         description: "Matrix tier the cell lives in"
         required: true
