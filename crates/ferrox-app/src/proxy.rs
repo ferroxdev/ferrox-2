@@ -37642,8 +37642,8 @@ fn relay_handoff_with(
     if answer.is_none()
         && !target_write.masked()
         && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
+        && client_read.meter().is_none()
+        && target_read.meter().is_none()
     {
         let _cancel = watch_relay_cancel(&client_read, &target_read);
         relay_vectored_direct(client_read, target_write, target_read, client_write);
@@ -37657,8 +37657,8 @@ fn relay_handoff_with(
         && answer.is_none()
         && !target_write.masked()
         && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
+        && client_read.meter().is_none()
+        && target_read.meter().is_none()
         && poll_available();
     if fast {
         #[cfg(target_os = "linux")]

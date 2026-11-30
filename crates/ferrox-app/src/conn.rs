@@ -1155,20 +1155,6 @@ impl Connection {
         }
     }
 
-    /// Whether a descriptor-level fast path would skip the meter above this stream.
-    pub(crate) fn metered(&self) -> bool {
-        match self {
-            Connection::Metered(metered) => metered.meter.counts(),
-            Connection::Proxied { inner, .. } | Connection::Policied { inner, .. } => {
-                inner.metered()
-            }
-            Connection::Masked(_) => false,
-            Connection::Tcp(_) => false,
-            #[cfg(any(unix, windows))]
-            Connection::Unix(_) => false,
-        }
-    }
-
     /// Put this flow's counters above the stream. A stream that already carries a meter keeps
     /// every counter and adds the newer one's, so the inbound and the account both count.
     pub(crate) fn with_meter(self, meter: crate::stats::Meter) -> Self {
@@ -5296,7 +5282,7 @@ mod tests {
         let (server, _) = listener.accept().expect("accepts");
         let stream = Connection::Tcp(server).with_policy(Some(crate::policy::flow(0)));
         assert!(stream.policy().is_some());
-        assert!(!stream.metered());
+        assert!(stream.meter().is_none());
         drop(client);
     }
 
