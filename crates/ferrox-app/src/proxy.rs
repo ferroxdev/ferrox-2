@@ -42867,13 +42867,13 @@ impl SplicePipe {
     }
 }
 
-#[cfg(target_os = "linux")]
-const DEFAULT_SPLICE_PIPE_BYTES: usize = 1024 * 1024;
-
 /// A splice is capped by whichever is smaller, the ring's room or what the socket holds, so a
 /// socket whose kernel buffer is below the ring turns one ring into many wakes and syscalls.
 #[cfg(target_os = "linux")]
-const SPLICE_SOCKET_BYTES: libc::c_int = DEFAULT_SPLICE_PIPE_BYTES as libc::c_int;
+const SPLICE_SOCKET_BYTES: libc::c_int = 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const DEFAULT_SPLICE_PIPE_BYTES: usize = SPLICE_SOCKET_BYTES as usize;
 
 #[cfg(target_os = "linux")]
 fn widen_splice_socket(socket: &Connection, option: libc::c_int) {
