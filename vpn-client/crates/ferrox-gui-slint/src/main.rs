@@ -11,7 +11,7 @@ use slint::{Color, ModelRc, VecModel};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Shared<T> = Arc<Mutex<T>>;
 
@@ -198,10 +198,24 @@ fn tray_icon() -> slint::Image {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = Client::start()?;
-    let handle = client.handle().clone();
+    let started = Instant::now();
     let ui = AppWindow::new()?;
     let state = State::new();
+    ui.window()
+        .set_position(slint::PhysicalPosition::new(120, 80));
+    ui.show()?;
+    eprintln!(
+        "ferrox-gui-slint ready in {} ms",
+        started.elapsed().as_millis()
+    );
+
+    let client_started = Instant::now();
+    let mut client = Client::start()?;
+    let handle = client.handle().clone();
+    eprintln!(
+        "ferrox-gui-slint client in {} ms",
+        client_started.elapsed().as_millis()
+    );
 
     if let Some(events) = client.take_events() {
         let ui_weak = ui.as_weak();
@@ -249,10 +263,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     wire(&ui, &handle, &state);
-    ui.window()
-        .set_position(slint::PhysicalPosition::new(120, 80));
-    ui.show()?;
-    eprintln!("ferrox-gui-slint ready");
     ui.run()?;
     drop(tray);
     client.shutdown();
