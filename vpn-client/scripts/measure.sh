@@ -31,7 +31,7 @@ measure() {
         if ! kill -0 "$pid" 2>/dev/null; then
             break
         fi
-        sleep 0.05
+        sleep 0.001
     done
     if [ "$ready" -ne 1 ]; then
         echo "measure: $name did not become ready" >&2

@@ -26,12 +26,15 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSData, NSObject, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString,
+    NSString, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 const LOG_LINES: usize = 1000;
 
@@ -3492,11 +3495,105 @@ fn page_menu_entries() -> Vec<MenuEntry> {
     ]
 }
 
+struct LauncherIvars {
+    handle: ClientHandle,
+    events: RefCell<Option<Receiver<Event>>>,
+    inbox: Arc<Mutex<VecDeque<Event>>>,
+    window: Retained<NSWindow>,
+    content: Retained<NSView>,
+    loading: Retained<NSTextField>,
+    controller: RefCell<Option<Retained<Controller>>>,
+    worker: RefCell<Option<JoinHandle<()>>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = LauncherIvars]
+    struct Launcher;
+
+    unsafe impl NSObjectProtocol for Launcher {}
+
+    impl Launcher {
+        #[unsafe(method(build:))]
+        fn build(&self, _sender: *mut AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let Some(events) = self.ivars().events.borrow_mut().take() else {
+                return;
+            };
+            let controller = Controller::new(
+                mtm,
+                self.ivars().handle.clone(),
+                Arc::clone(&self.ivars().inbox),
+                &self.ivars().content,
+                &self.ivars().window,
+            );
+            let app = NSApplication::sharedApplication(mtm);
+            install_menu(&app, &controller, mtm);
+            install_tray(&controller, mtm);
+            let target = MainThreadTarget(Retained::as_ptr(&controller) as usize);
+            self.ivars().controller.replace(Some(controller));
+            let inbox = Arc::clone(&self.ivars().inbox);
+            match std::thread::Builder::new()
+                .name("ferrox-native-events".to_owned())
+                .spawn(move || {
+                    while let Ok(event) = events.recv() {
+                        inbox.lock().unwrap().push_back(event);
+                        unsafe {
+                            let controller = &*(target.0 as *const NSObject);
+                            controller.performSelectorOnMainThread_withObject_waitUntilDone(
+                                sel!(tick:),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                }) {
+                Ok(worker) => {
+                    self.ivars().worker.replace(Some(worker));
+                }
+                Err(error) => eprintln!("cannot start the event thread: {error}"),
+            }
+            self.ivars().loading.removeFromSuperview();
+            self.ivars().window.makeKeyAndOrderFront(None);
+        }
+    }
+);
+
+impl Launcher {
+    fn new(
+        mtm: MainThreadMarker,
+        handle: ClientHandle,
+        events: Receiver<Event>,
+        inbox: Arc<Mutex<VecDeque<Event>>>,
+        window: Retained<NSWindow>,
+        content: Retained<NSView>,
+        loading: Retained<NSTextField>,
+    ) -> Retained<Self> {
+        let ivars = LauncherIvars {
+            handle,
+            events: RefCell::new(Some(events)),
+            inbox,
+            window,
+            content,
+            loading,
+            controller: RefCell::new(None),
+            worker: RefCell::new(None),
+        };
+        let this = Self::alloc(mtm).set_ivars(ivars);
+        let launcher: Retained<Self> = unsafe { msg_send![super(this), init] };
+        launcher
+    }
+}
+
 pub fn run() {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("the native frontend must start on the main thread");
         return;
     };
+    let started = Instant::now();
     let mut client = match ferrox_client::Client::start() {
         Ok(client) => client,
         Err(error) => {
@@ -3528,45 +3625,44 @@ pub fn run() {
         eprintln!("the window has no content view");
         return;
     };
+    let loading = NSTextField::labelWithString(&NSString::from_str("Loading…"), mtm);
+    loading.setFrame(rect(0.0, 320.0, 1000.0, 24.0));
+    loading.setAlignment(NSTextAlignment::Center);
+    loading.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+    loading.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    content.addSubview(&loading);
+
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
-    let controller = Controller::new(
+    let launcher = Launcher::new(
         mtm,
         client.handle().clone(),
-        Arc::clone(&inbox),
-        &content,
-        &window,
+        events,
+        inbox,
+        window.clone(),
+        content.clone(),
+        loading,
     );
-    install_menu(&app, &controller, mtm);
-    install_tray(&controller, mtm);
-
-    let target = MainThreadTarget(Retained::as_ptr(&controller) as usize);
-    let worker = match std::thread::Builder::new()
-        .name("ferrox-native-events".to_owned())
-        .spawn(move || {
-            while let Ok(event) = events.recv() {
-                inbox.lock().unwrap().push_back(event);
-                unsafe {
-                    let controller = &*(target.0 as *const NSObject);
-                    controller.performSelectorOnMainThread_withObject_waitUntilDone(
-                        sel!(tick:),
-                        None,
-                        false,
-                    );
-                }
-            }
-        }) {
-        Ok(worker) => worker,
-        Err(error) => {
-            eprintln!("cannot start the event thread: {error}");
-            return;
-        }
+    let _timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            0.05,
+            &*launcher,
+            sel!(build:),
+            None,
+            false,
+        )
     };
 
     window.center();
     window.makeKeyAndOrderFront(None);
     app.activate();
     eprintln!("ferrox-gui-native ready");
+    eprintln!(
+        "ferrox-gui-native ready in {} ms",
+        started.elapsed().as_millis()
+    );
     app.run();
     client.shutdown();
-    let _ = worker.join();
+    if let Some(worker) = launcher.ivars().worker.borrow_mut().take() {
+        let _ = worker.join();
+    }
 }
