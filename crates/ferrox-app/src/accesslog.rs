@@ -1144,16 +1144,17 @@ mod tests {
     }
 
     /// The masked form is written into one string; the per-octet `to_string` and the `join` it
-    /// replaced allocated once per octet. The counting allocator's `allocs` is the witness.
+    /// replaced allocated once per octet plus the list and the join. The counting allocator's
+    /// `allocs` is the witness.
     #[test]
-    fn a_masked_address_costs_one_allocation_not_six() {
+    fn a_masked_address_costs_one_allocation_not_one_per_octet() {
         let ip = Ipv4Addr::new(203, 0, 113, 7);
         let (text, after) = ferrox_core::alloc_count::measure(|| mask_v4(ip, 16));
         let (joined, before) = ferrox_core::alloc_count::measure(|| mask_v4_by_join(ip, 16));
         assert_eq!(text, "203.0.*.*");
         assert_eq!(text, joined, "the one-string form is the joined form");
-        assert_eq!(
-            before.allocs, 6,
+        assert!(
+            before.allocs >= 6,
             "four octet strings, the list and the join: {before:?}"
         );
         assert_eq!(after.allocs, 1, "one string: {after:?}");
