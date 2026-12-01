@@ -16,13 +16,14 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAppearance,
     NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSFont, NSImage,
-    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard,
-    NSPasteboardTypeString, NSPopUpButton, NSSavePanel, NSScrollView, NSSearchField,
-    NSSecureTextField, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTextView,
-    NSTitlePosition, NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
+    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSEventModifierFlags, NSFont, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
+    NSSavePanel, NSScrollView, NSSearchField, NSSecureTextField, NSStatusBar, NSStatusItem,
+    NSTextAlignment, NSTextField, NSTextView, NSTitlePosition, NSVariableStatusItemLength, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSData, NSObject, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -1087,39 +1088,46 @@ impl Controller {
         sidebar.setMaterial(NSVisualEffectMaterial::Sidebar);
         sidebar.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         sidebar.setState(NSVisualEffectState::Active);
+        stretch_height(&sidebar);
         content.addSubview(&sidebar);
 
         let header =
-            NSVisualEffectView::initWithFrame(mtm.alloc(), rect(200.0, 570.0, 800.0, 110.0));
+            NSVisualEffectView::initWithFrame(mtm.alloc(), rect(200.0, 570.0, 920.0, 110.0));
         header.setMaterial(NSVisualEffectMaterial::HeaderView);
         header.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
         header.setState(NSVisualEffectState::Active);
+        stretch_width(&header);
         content.addSubview(&header);
 
         let status = NSTextField::labelWithString(&NSString::from_str("Home"), mtm);
-        status.setFrame(rect(220.0, 628.0, 420.0, 26.0));
-        status.setFont(Some(&NSFont::boldSystemFontOfSize(18.0)));
+        status.setFrame(rect(220.0, 628.0, 620.0, 26.0));
+        status.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
+        stretch_width(&status);
 
         let connection = NSTextField::labelWithString(&NSString::from_str("Disconnected"), mtm);
-        connection.setFrame(rect(220.0, 606.0, 420.0, 18.0));
+        connection.setFrame(rect(220.0, 606.0, 620.0, 18.0));
         connection.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         connection.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        stretch_width(&connection);
 
         let engine = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        engine.setFrame(rect(220.0, 588.0, 420.0, 16.0));
+        engine.setFrame(rect(220.0, 588.0, 620.0, 16.0));
         engine.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         engine.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        stretch_width(&engine);
 
         let traffic = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        traffic.setFrame(rect(220.0, 570.0, 560.0, 16.0));
+        traffic.setFrame(rect(220.0, 570.0, 680.0, 16.0));
         traffic.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         traffic.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        stretch_width(&traffic);
 
         let connect = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Connect"), None, None, mtm)
         };
-        connect.setFrame(rect(820.0, 618.0, 150.0, 36.0));
+        connect.setFrame(rect(940.0, 618.0, 150.0, 36.0));
         style_primary(&connect, &NSColor::controlAccentColor());
+        anchor_right(&connect);
 
         let brand = NSTextField::labelWithString(&NSString::from_str("Ferrox"), mtm);
         brand.setFrame(rect(18.0, 640.0, 170.0, 28.0));
@@ -1168,23 +1176,55 @@ impl Controller {
         footer.setFrame(rect(18.0, 20.0, 170.0, 18.0));
         footer.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
-        let home_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
-        let profiles_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
+        let home_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let profiles_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
         let subscriptions_panel =
-            NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
-        let traffic_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
-        let routing_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
-        let logs_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
-        let settings_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 800.0, 570.0));
+            NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let traffic_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let routing_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let logs_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let settings_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
 
-        home_panel.addSubview(&card(mtm, rect(10.0, 260.0, 780.0, 250.0)));
-        profiles_panel.addSubview(&card(mtm, rect(10.0, 10.0, 780.0, 180.0)));
-        home_panel.addSubview(&card(mtm, rect(10.0, 10.0, 780.0, 240.0)));
-        subscriptions_panel.addSubview(&card(mtm, rect(10.0, 290.0, 780.0, 250.0)));
-        routing_panel.addSubview(&card(mtm, rect(10.0, 420.0, 780.0, 140.0)));
-        settings_panel.addSubview(&card(mtm, rect(10.0, 340.0, 780.0, 220.0)));
-        settings_panel.addSubview(&card(mtm, rect(10.0, 90.0, 780.0, 220.0)));
-        settings_panel.addSubview(&card(mtm, rect(10.0, 0.0, 780.0, 90.0)));
+        for panel in [
+            &home_panel,
+            &profiles_panel,
+            &subscriptions_panel,
+            &traffic_panel,
+            &routing_panel,
+            &logs_panel,
+            &settings_panel,
+        ] {
+            stretch_width(panel);
+        }
+
+        let home_top = card(mtm, rect(10.0, 260.0, 900.0, 250.0));
+        let home_bottom = card(mtm, rect(10.0, 10.0, 900.0, 240.0));
+        let profiles_card = card(mtm, rect(10.0, 10.0, 900.0, 180.0));
+        let subscriptions_card = card(mtm, rect(10.0, 290.0, 900.0, 250.0));
+        let routing_card = card(mtm, rect(10.0, 420.0, 900.0, 140.0));
+        let settings_dns = card(mtm, rect(10.0, 340.0, 900.0, 220.0));
+        let settings_connection = card(mtm, rect(10.0, 90.0, 900.0, 220.0));
+        let settings_startup = card(mtm, rect(10.0, 0.0, 900.0, 90.0));
+        for card in [
+            &home_top,
+            &home_bottom,
+            &profiles_card,
+            &subscriptions_card,
+            &routing_card,
+            &settings_dns,
+            &settings_connection,
+            &settings_startup,
+        ] {
+            stretch_width(card);
+        }
+        home_panel.addSubview(&home_top);
+        home_panel.addSubview(&home_bottom);
+        profiles_panel.addSubview(&profiles_card);
+        subscriptions_panel.addSubview(&subscriptions_card);
+        routing_panel.addSubview(&routing_card);
+        settings_panel.addSubview(&settings_dns);
+        settings_panel.addSubview(&settings_connection);
+        settings_panel.addSubview(&settings_startup);
 
         let hint = NSTextField::labelWithString(
             &NSString::from_str("Paste a share link, subscription URL, or config document."),
@@ -1199,10 +1239,12 @@ impl Controller {
         popup_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
         let popup = NSPopUpButton::new(mtm);
-        popup.setFrame(rect(20.0, 490.0, 420.0, 30.0));
+        popup.setFrame(rect(20.0, 490.0, 520.0, 30.0));
+        stretch_width(&popup);
 
         let profile_search = NSSearchField::new(mtm);
-        profile_search.setFrame(rect(450.0, 530.0, 330.0, 28.0));
+        profile_search.setFrame(rect(550.0, 530.0, 360.0, 28.0));
+        anchor_right(&profile_search);
         profile_search.setSendsSearchStringImmediately(true);
         profile_search.setPlaceholderString(Some(&NSString::from_str("Search profiles")));
 
@@ -1404,11 +1446,13 @@ impl Controller {
         };
         show_qr.setFrame(rect(190.0, 210.0, 90.0, 30.0));
         let config_status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        config_status.setFrame(rect(290.0, 216.0, 470.0, 18.0));
+        config_status.setFrame(rect(290.0, 216.0, 610.0, 18.0));
+        stretch_width(&config_status);
         config_status.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
         let traffic_totals = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        traffic_totals.setFrame(rect(20.0, 540.0, 620.0, 26.0));
+        traffic_totals.setFrame(rect(20.0, 540.0, 720.0, 26.0));
+        stretch_width(&traffic_totals);
         traffic_totals.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
 
         let reset_stats = unsafe {
@@ -1417,25 +1461,30 @@ impl Controller {
         reset_stats.setFrame(rect(660.0, 536.0, 120.0, 30.0));
 
         let traffic_spark = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        traffic_spark.setFrame(rect(20.0, 508.0, 760.0, 20.0));
+        traffic_spark.setFrame(rect(20.0, 508.0, 880.0, 20.0));
+        stretch_width(&traffic_spark);
         traffic_spark.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
         traffic_spark.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let traffic_scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 760.0, 480.0));
+            NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 880.0, 480.0));
         traffic_scroll.setHasVerticalScroller(true);
-        let connections_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 760.0, 500.0));
+        let connections_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 500.0));
         connections_view.setEditable(false);
         connections_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
         traffic_scroll.setDocumentView(Some(&connections_view));
+        fill(&traffic_scroll);
+        fill(&connections_view);
 
         let routing_title = NSTextField::labelWithString(&NSString::from_str("ROUTING RULES"), mtm);
         routing_title.setFrame(rect(20.0, 540.0, 300.0, 18.0));
         routing_title.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let routing_popup = NSPopUpButton::new(mtm);
-        routing_popup.setFrame(rect(20.0, 500.0, 760.0, 30.0));
+        routing_popup.setFrame(rect(20.0, 500.0, 880.0, 30.0));
+        stretch_width(&routing_popup);
         let routing_summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        routing_summary.setFrame(rect(20.0, 470.0, 760.0, 20.0));
+        routing_summary.setFrame(rect(20.0, 470.0, 880.0, 20.0));
+        stretch_width(&routing_summary);
         routing_summary.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let add_route = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Add"), None, None, mtm)
@@ -1546,12 +1595,14 @@ impl Controller {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Copy"), None, None, mtm)
         };
         copy_logs.setFrame(rect(410.0, 528.0, 90.0, 30.0));
-        let logs_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 760.0, 490.0));
+        let logs_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 880.0, 490.0));
         logs_scroll.setHasVerticalScroller(true);
-        let log_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 760.0, 490.0));
+        let log_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 490.0));
         log_view.setEditable(false);
         log_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
         logs_scroll.setDocumentView(Some(&log_view));
+        fill(&logs_scroll);
+        fill(&log_view);
 
         let proxy = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1614,19 +1665,22 @@ impl Controller {
         plain_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let plain_field =
             NSTextField::textFieldWithString(&NSString::from_str("1.1.1.1, 8.8.8.8"), mtm);
-        plain_field.setFrame(rect(20.0, 270.0, 620.0, 26.0));
+        plain_field.setFrame(rect(20.0, 270.0, 740.0, 26.0));
+        stretch_width(&plain_field);
 
         let https_caption = NSTextField::labelWithString(&NSString::from_str("DOH SERVERS"), mtm);
         https_caption.setFrame(rect(20.0, 240.0, 300.0, 16.0));
         https_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let https_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        https_field.setFrame(rect(20.0, 210.0, 620.0, 26.0));
+        https_field.setFrame(rect(20.0, 210.0, 740.0, 26.0));
+        stretch_width(&https_field);
 
         let tls_caption = NSTextField::labelWithString(&NSString::from_str("DOT SERVERS"), mtm);
         tls_caption.setFrame(rect(20.0, 180.0, 300.0, 16.0));
         tls_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let tls_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tls_field.setFrame(rect(20.0, 150.0, 620.0, 26.0));
+        tls_field.setFrame(rect(20.0, 150.0, 740.0, 26.0));
+        stretch_width(&tls_field);
 
         let dns_fake = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1705,7 +1759,8 @@ impl Controller {
         update_label.setFrame(rect(20.0, 38.0, 240.0, 16.0));
         update_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let update_url = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        update_url.setFrame(rect(20.0, 8.0, 460.0, 26.0));
+        update_url.setFrame(rect(20.0, 8.0, 560.0, 26.0));
+        stretch_width(&update_url);
         let check_update = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Check updates"),
@@ -1714,7 +1769,8 @@ impl Controller {
                 mtm,
             )
         };
-        check_update.setFrame(rect(490.0, 6.0, 140.0, 30.0));
+        check_update.setFrame(rect(590.0, 6.0, 140.0, 30.0));
+        anchor_right(&check_update);
 
         let save_dns = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1724,35 +1780,42 @@ impl Controller {
                 mtm,
             )
         };
-        save_dns.setFrame(rect(650.0, 270.0, 130.0, 32.0));
+        save_dns.setFrame(rect(770.0, 270.0, 130.0, 32.0));
+        anchor_right(&save_dns);
 
         let home_status = NSTextField::labelWithString(&NSString::from_str("NOT PROTECTED"), mtm);
-        home_status.setFrame(rect(20.0, 488.0, 760.0, 16.0));
+        home_status.setFrame(rect(20.0, 488.0, 880.0, 16.0));
+        stretch_width(&home_status);
         home_status.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
         home_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_profile =
             NSTextField::labelWithString(&NSString::from_str("No profile selected"), mtm);
-        home_profile.setFrame(rect(20.0, 452.0, 760.0, 32.0));
+        home_profile.setFrame(rect(20.0, 452.0, 880.0, 32.0));
+        stretch_width(&home_profile);
         home_profile.setFont(Some(&NSFont::boldSystemFontOfSize(26.0)));
 
         let home_endpoint = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        home_endpoint.setFrame(rect(20.0, 426.0, 760.0, 20.0));
+        home_endpoint.setFrame(rect(20.0, 426.0, 880.0, 20.0));
+        stretch_width(&home_endpoint);
         home_endpoint.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         home_endpoint.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_rates =
             NSTextField::labelWithString(&NSString::from_str("↑ 0 B/s   ↓ 0 B/s"), mtm);
-        home_rates.setFrame(rect(20.0, 394.0, 760.0, 22.0));
+        home_rates.setFrame(rect(20.0, 394.0, 880.0, 22.0));
+        stretch_width(&home_rates);
         home_rates.setFont(Some(&NSFont::systemFontOfSize(13.0)));
 
         let home_uptime = NSTextField::labelWithString(&NSString::from_str("Uptime 0s"), mtm);
-        home_uptime.setFrame(rect(20.0, 370.0, 760.0, 18.0));
+        home_uptime.setFrame(rect(20.0, 370.0, 880.0, 18.0));
+        stretch_width(&home_uptime);
         home_uptime.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         home_uptime.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_log = NSTextField::labelWithString(&NSString::from_str("No activity yet."), mtm);
-        home_log.setFrame(rect(20.0, 344.0, 760.0, 18.0));
+        home_log.setFrame(rect(20.0, 344.0, 880.0, 18.0));
+        stretch_width(&home_log);
         home_log.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         home_log.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
@@ -1763,10 +1826,10 @@ impl Controller {
         home_activity_title.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_activity_scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 30.0, 760.0, 184.0));
+            NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 30.0, 880.0, 184.0));
         home_activity_scroll.setHasVerticalScroller(true);
         home_activity_scroll.setDrawsBackground(false);
-        let home_activity = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 760.0, 184.0));
+        let home_activity = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 184.0));
         home_activity.setEditable(false);
         home_activity.setDrawsBackground(false);
         home_activity.setString(&NSString::from_str(
@@ -1775,6 +1838,7 @@ impl Controller {
         home_activity.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
         home_activity.setTextContainerInset(NSSize::new(8.0, 8.0));
         home_activity_scroll.setDocumentView(Some(&home_activity));
+        fill(&home_activity_scroll);
 
         let home_connect = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Connect"), None, None, mtm)
@@ -1815,10 +1879,12 @@ impl Controller {
         subscription_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
         let subscription = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        subscription.setFrame(rect(20.0, 376.0, 620.0, 28.0));
+        subscription.setFrame(rect(20.0, 376.0, 760.0, 28.0));
+        stretch_width(&subscription);
 
         let subscription_count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        subscription_count.setFrame(rect(20.0, 346.0, 760.0, 18.0));
+        subscription_count.setFrame(rect(20.0, 346.0, 880.0, 18.0));
+        stretch_width(&subscription_count);
         subscription_count.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
         let subscription_button = unsafe {
@@ -3312,6 +3378,24 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }
 
+fn stretch_width(view: &NSView) {
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+}
+
+fn stretch_height(view: &NSView) {
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+}
+
+fn anchor_right(view: &NSView) {
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+}
+
+fn fill(view: &NSView) {
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+}
+
 fn card(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSBox> {
     let card = NSBox::initWithFrame(mtm.alloc(), frame);
     card.setBoxType(NSBoxType::Custom);
@@ -3612,14 +3696,17 @@ pub fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
-            rect(100.0, 100.0, 1000.0, 680.0),
+            rect(100.0, 100.0, 1120.0, 680.0),
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Miniaturizable,
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable,
             NSBackingStoreType::Buffered,
             false,
         )
     };
+    window.setContentMinSize(NSSize::new(980.0, 680.0));
+    window.setContentMaxSize(NSSize::new(1600.0, 680.0));
     window.setTitle(&NSString::from_str("Ferrox VPN"));
     let Some(content) = window.contentView() else {
         eprintln!("the window has no content view");
