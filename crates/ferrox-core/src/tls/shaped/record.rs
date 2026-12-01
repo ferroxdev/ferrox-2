@@ -1171,4 +1171,31 @@ mod tests {
         let (cipher, ..) = direction.ktls_material().expect("the next TLS 1.3 secret");
         assert_eq!(cipher, crate::tls::ktls::Cipher::ChaCha20Poly1305);
     }
+
+    #[test]
+    fn a_valid_mac_behind_bad_padding_is_refused() {
+        let suite = Suite::EcdheAes128CbcSha;
+        let (key, mac_key) = ([7u8; 16], [8u8; 20]);
+        let mac = suite.mac().expect("a CBC suite");
+        let payload = b"padding";
+        let header = [23, 0x03, 0x03, 0, payload.len() as u8];
+        let seq = 0u64.to_be_bytes();
+        let tag = kdf::sign(&mac.key(&mac_key), &[&seq, &header, payload]);
+        let mut content = payload.to_vec();
+        content.extend_from_slice(tag.as_ref());
+        content.push(0xff);
+        let mut direction = Cbc::<Aes>::new(mac, &key, &mac_key);
+        assert!(
+            direction.authenticate(23, &content).is_err(),
+            "a MAC over the payload does not make the padding valid"
+        );
+
+        content.pop();
+        content.push(0);
+        let mut direction = Cbc::<Aes>::new(mac, &key, &mac_key);
+        assert_eq!(
+            direction.authenticate(23, &content).expect("valid pad"),
+            payload.len()
+        );
+    }
 }

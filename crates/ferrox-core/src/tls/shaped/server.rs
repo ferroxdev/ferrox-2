@@ -1436,4 +1436,23 @@ mod tests {
             Err(TlsError::Other(why)) if why.contains("identity")
         ));
     }
+
+    #[test]
+    fn null_compression_is_found_among_other_offers() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x44; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x3c]);
+        body.push(2);
+        body.extend_from_slice(&[0, 1]);
+        assert_eq!(hello(&body).ciphers, vec![0x003c]);
+    }
+
+    #[test]
+    fn a_1024_bit_rsa_key_skips_sha512_pss() {
+        let key = PKey::from_rsa(boring::rsa::Rsa::generate(1024).expect("a key")).expect("pkey");
+        assert_eq!(pick_sigalg(&key, &[0x0806, 0x0401]), Some(0x0401));
+    }
 }

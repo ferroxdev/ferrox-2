@@ -2446,4 +2446,52 @@ mod tests {
             }
         }
     }
+
+    fn offered_ciphers(message: &[u8]) -> Vec<u16> {
+        let body = &message[4..];
+        let at = 2 + 32;
+        let at = at + 1 + usize::from(body[at]);
+        let len = usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+        body[at + 2..at + 2 + len]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn a_live_360_hello_only_offers_suites_it_can_key() {
+        let profile = Fingerprint::resolve("360")
+            .expect("a preset name resolves")
+            .profile()
+            .expect("a shaped profile");
+        let hello = Hello::build(profile, "example.com", &[], false, &[], None)
+            .expect("a shaped dial hello");
+        let offered = offered_ciphers(&hello.msg);
+        assert!(
+            !offered.contains(&0x006b),
+            "an unsupported suite is omitted"
+        );
+        assert!(!offered.contains(&0xc011), "an RC4 suite is omitted");
+        assert!(offered.contains(&0xc014), "a keyable suite stays");
+        assert!(!hello.offers_cipher(0x006b));
+        assert!(!hello.offers_cipher(0xc011));
+        assert!(hello.offers_cipher(0xc014));
+
+        let fixture = Hello::canonical(profile, "example.com");
+        assert!(fixture.offers_cipher(0x006b));
+        assert!(fixture.offers_cipher(0xc011));
+    }
+
+    #[test]
+    fn an_invalid_alpn_name_does_not_rebuild_the_hello() {
+        let profile = Fingerprint::default().profile().expect("profile");
+        let mut hello =
+            Hello::build(profile, "example.com", &[], false, &[], None).expect("builds");
+        let before = hello.msg.clone();
+        let _ = hello.set_alpn(&[vec![b'a'; 256]]);
+        assert_eq!(hello.msg, before, "an overlong name is not encoded");
+        let before = hello.msg.clone();
+        let _ = hello.set_alpn(&[Vec::new()]);
+        assert_eq!(hello.msg, before, "an empty name is not encoded");
+    }
 }
