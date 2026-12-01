@@ -91780,7 +91780,9 @@ mod poll_copy {
                     self.answer = Some(answer);
                     return true;
                 }
-                self.answer = Some(answer);
+                if let Some(hooks) = answer.hooks.take() {
+                    (hooks.refused)();
+                }
                 self.abandon();
                 return false;
             }
@@ -91792,7 +91794,9 @@ mod poll_copy {
                 }
                 return true;
             }
-            self.answer = Some(answer);
+            if let Some(hooks) = answer.hooks.take() {
+                (hooks.refused)();
+            }
             self.abandon();
             false
         }
