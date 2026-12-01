@@ -888,6 +888,20 @@ impl Edns {
     pub fn is_some(&self) -> bool {
         self.client_ip.is_some() || self.padding != 0
     }
+
+    /// The OPT option bytes this carries: one ECS option (a 4-byte header plus the 3- or 12-byte mask) and/or one padding option (a 4-byte header plus its pad).
+    fn rdata_len(&self) -> usize {
+        let ecs = match self.client_ip {
+            Some(std::net::IpAddr::V4(_)) => 8 + 3,
+            Some(std::net::IpAddr::V6(_)) => 8 + 12,
+            None => 0,
+        };
+        ecs + if self.padding == 0 {
+            0
+        } else {
+            4 + self.padding
+        }
+    }
 }
 
 /// One question packed the way the reference's `dnsmessage.Message.Pack`
@@ -899,7 +913,10 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
     if name.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(HEADER + name.len() + 16);
+    let opt_len = edns
+        .filter(Edns::is_some)
+        .map_or(0, |edns| 11 + edns.rdata_len());
+    let mut out = Vec::with_capacity(HEADER + name.len() + 16 + opt_len);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&0x0100u16.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
@@ -910,17 +927,8 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
     let Some(edns) = edns.filter(Edns::is_some) else {
         return Some(out);
     };
-    // The RDATA length is known before its options, so they go straight into `out` with no staging vec.
-    let ecs_len = edns.client_ip.map_or(0, |ip| match ip {
-        std::net::IpAddr::V4(_) => 8 + 3,
-        std::net::IpAddr::V6(_) => 8 + 12,
-    });
-    let padding_len = if edns.padding == 0 {
-        0
-    } else {
-        4 + edns.padding
-    };
-    let body_len = ecs_len + padding_len;
+    // The capacity above already covers the answer and its options, so the query is one allocation.
+    let body_len = edns.rdata_len();
     out[10..12].copy_from_slice(&1u16.to_be_bytes());
     out.push(0);
     out.extend_from_slice(&41u16.to_be_bytes());
@@ -1091,6 +1099,31 @@ mod resolver_wire_tests {
         assert_eq!(
             &query[root + 11..],
             &[0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2, 0, 12, 0, 3, 0, 0, 0]
+        );
+    }
+
+    /// One buffer sized for the question and every option: the query used to stage its OPT body and its ECS octets in three more.
+    #[test]
+    fn an_edns_query_is_one_allocation_sized_for_its_options() {
+        let (query, counts) = crate::alloc_count::measure(|| {
+            build_query(
+                0,
+                b"example.com.",
+                28,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                    padding: 16,
+                }),
+            )
+        });
+        assert!(query.is_some(), "the query packs");
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer for the question and its options"
+        );
+        assert_eq!(
+            counts.zeroed, 0,
+            "the padding is written into that buffer, not a fresh zeroed one"
         );
     }
 
