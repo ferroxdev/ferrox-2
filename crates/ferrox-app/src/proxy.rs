@@ -53772,6 +53772,65 @@ mod tests {
         drop(clients);
     }
 
+    /// A setup burst queues on the reusable overflow pool, so the process grows to a fixed ceiling
+    /// rather than by one thread per handshake, and every lane still runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setup_burst_queues_on_a_bounded_pool() {
+        if !crate::conn::in_a_quiet_process("proxy::tests::a_setup_burst_queues_on_a_bounded_pool")
+        {
+            return;
+        }
+        // Four times the ceiling leaves no ambiguity between a bounded pool and a thread per lane.
+        let ceiling = 64usize;
+        let burst = ceiling * 4;
+        let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let done = Arc::new(AtomicUsize::new(0));
+        let before = crate::conn::live_threads();
+        for _ in 0..burst {
+            let open = Arc::clone(&open);
+            let done = Arc::clone(&done);
+            lane_pool::submit_setup(
+                Box::new(move || {
+                    let (state, wake) = &*open;
+                    let mut started = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*started {
+                        started = wake
+                            .wait(started)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    lane_pool::Next::Done
+                }),
+                Box::new(move || {
+                    done.fetch_add(1, Ordering::Relaxed);
+                }),
+            );
+        }
+        // Every lane blocks, so the burst's threads and its standing queue both survive this window.
+        thread::sleep(Duration::from_millis(300));
+        let grown = crate::conn::live_threads().saturating_sub(before);
+        let (state, wake) = &*open;
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+        let until = Instant::now() + Duration::from_secs(10);
+        while done.load(Ordering::Relaxed) < burst && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            done.load(Ordering::Relaxed),
+            burst,
+            "a setup lane was refused or dropped"
+        );
+        assert!(
+            grown <= ceiling,
+            "a {burst}-lane setup burst grew the process by {grown} threads, past {ceiling}: one thread per handshake"
+        );
+    }
+
     #[test]
     fn the_cover_origin_splice_carries_the_reply_back_to_the_peer() {
         let peer_side = crate::conn::test_bind("127.0.0.1:0").expect("binds");
