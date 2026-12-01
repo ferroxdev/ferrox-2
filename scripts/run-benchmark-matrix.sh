@@ -817,18 +817,18 @@ while read -r id traffic connections iterations payload duration_ms; do
         ferrox)
           # Splice wins against our own server, whose handoff already splices; a copy client
           # starves that server's reply and loses. Every other server cell keeps the copy default.
-          mux_client="$(python3 - "$celldir/client.json" "$server" <<'PY'
+          if [[ "$server" == ferrox ]]; then
+            splice_client="$(python3 - "$celldir/client.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1]))
 for outbound in doc.get("outbounds", []):
     if outbound.get("protocol") == "vless":
-        outbound["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 2, "xudpProxyUDP443": "reject"}
-        if sys.argv[2] == "ferrox":
-            outbound["relay"] = "splice"
+        outbound["relay"] = "splice"
 print(json.dumps(doc, separators=(",", ":")))
 PY
 )"
-          client_args+=(--outbound-config-for "ferrox=$mux_client")
+            client_args+=(--outbound-config-for "ferrox=$splice_client")
+          fi
           ;;
         sing-box)
           if [[ "$id" == wireguard-raw-* ]]; then

@@ -1546,6 +1546,7 @@ standard_scenarios() {
   echo "vless-raw-mux-up-1 upload 1 2048 65536"
   echo "vless-raw-mux-duplex-8 full-duplex 8 128 65536"
   echo "vless-raw-mux-udp-8 udp 8 64 1200 0"
+  echo "vless-raw-mux-mixed-8 mixed 8 16 1200 0"
   echo "vmess-raw-mux-down-8 download 8 256 65536"
   echo "trojan-raw-mux-down-8 download 8 256 65536"
   echo "shadowsocks-raw-mux-down-8 download 8 256 65536"
