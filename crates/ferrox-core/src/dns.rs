@@ -159,9 +159,8 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
 }
 
 fn read_u16(msg: &[u8], at: usize) -> Option<u16> {
-    let a = *msg.get(at)?;
-    let b = *msg.get(at.checked_add(1)?)?;
-    Some(u16::from_be_bytes([a, b]))
+    let bytes = msg.get(at..at.checked_add(2)?)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 /// The name packed the way the reference's builder packs it: a root one zero
@@ -911,34 +910,43 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
     let Some(edns) = edns.filter(Edns::is_some) else {
         return Some(out);
     };
+    // The RDATA length is known before its options, so they go straight into `out` with no staging vec.
+    let ecs_len = edns.client_ip.map_or(0, |ip| match ip {
+        std::net::IpAddr::V4(_) => 8 + 3,
+        std::net::IpAddr::V6(_) => 8 + 12,
+    });
+    let padding_len = if edns.padding == 0 {
+        0
+    } else {
+        4 + edns.padding
+    };
+    let body_len = ecs_len + padding_len;
     out[10..12].copy_from_slice(&1u16.to_be_bytes());
     out.push(0);
     out.extend_from_slice(&41u16.to_be_bytes());
     out.extend_from_slice(&1350u16.to_be_bytes());
     out.extend_from_slice(&0xfe00_8000u32.to_be_bytes());
-    let mut body = Vec::new();
+    out.extend_from_slice(&(body_len as u16).to_be_bytes());
     if let Some(ip) = edns.client_ip {
-        body.extend_from_slice(&8u16.to_be_bytes());
-        let (family, bytes, mask) = match ip {
-            std::net::IpAddr::V4(ip) => (1u16, ip.octets().to_vec(), 24u8),
-            std::net::IpAddr::V6(ip) => (2u16, ip.octets().to_vec(), 96u8),
+        let (family, mask, need): (u16, u8, usize) = match ip {
+            std::net::IpAddr::V4(_) => (1, 24, 3),
+            std::net::IpAddr::V6(_) => (2, 96, 12),
         };
-        let need = usize::from(mask).div_ceil(8);
-        let mut data = Vec::with_capacity(4 + need);
-        data.extend_from_slice(&family.to_be_bytes());
-        data.push(mask);
-        data.push(0);
-        data.extend_from_slice(&bytes[..need]);
-        body.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        body.extend_from_slice(&data);
+        out.extend_from_slice(&8u16.to_be_bytes());
+        out.extend_from_slice(&((4 + need) as u16).to_be_bytes());
+        out.extend_from_slice(&family.to_be_bytes());
+        out.push(mask);
+        out.push(0);
+        match ip {
+            std::net::IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()[..need]),
+            std::net::IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()[..need]),
+        }
     }
     if edns.padding != 0 {
-        body.extend_from_slice(&12u16.to_be_bytes());
-        body.extend_from_slice(&(edns.padding as u16).to_be_bytes());
-        body.resize(body.len() + edns.padding, 0);
+        out.extend_from_slice(&12u16.to_be_bytes());
+        out.extend_from_slice(&(edns.padding as u16).to_be_bytes());
+        out.resize(out.len() + edns.padding, 0);
     }
-    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-    out.extend_from_slice(&body);
     Some(out)
 }
 
