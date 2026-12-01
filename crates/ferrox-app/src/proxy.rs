@@ -13836,7 +13836,7 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     decryption: Option<&Arc<ferrox_core::vless_encryption::Server>>,
     arm: impl FnMut(&R, Option<Duration>) -> bool,
 ) {
-    let Some((chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
+    let Some((mut chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
         crate::xhttp_h2::trace(format_args!("sniff-none path={}", settings.path));
         return;
     };
