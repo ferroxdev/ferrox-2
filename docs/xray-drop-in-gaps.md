@@ -47,10 +47,10 @@ shapes below:
 | --- | --- | --- |
 | inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`), hysteria (`:223`) | **tun** |
 | outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`), hysteria (`:347`) | **tun** |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1375`), `httpupgrade` (`:1381`), `hysteria` (`:1387`), `xdrive` (`:1393`) | **http (h2)**, **quic**, **splithttp/xhttp** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1378`), `httpupgrade` (`:1384`), `hysteria` (`:1396`), `xdrive` (`:1402`), `splithttp/xhttp` (`:1390`) | **http (h2)**, **quic** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
-a tun inbound/outbound, or any of the three missing carriers is refused,
+a tun inbound/outbound, or either missing carrier is refused,
 while the same config in JSON runs. That is a drop-in divergence in
 the config path, not in the engine. Trojan is carried on both sides, gated by
 `xray_pb::tests::a_trojan_scenario_decodes_both_sides`; HTTPUpgrade is carried
@@ -70,6 +70,16 @@ keeps the low 16 bits as `net.Port` does.
 Xdrive is carried beyond the scenario shapes, gated by
 `xray_pb::tests::an_xdrive_transport_carries_its_store_and_budgets` and
 `xray_pb::tests::an_xdrive_transport_carries_its_s3_addressing_mode`.
+XHTTP is carried, gated by
+`xray_pb::tests::a_splithttp_transport_carries_its_host_path_mode_headers_and_budgets`,
+`xray_pb::tests::a_splithttp_stream_selects_the_carrier_key`,
+`xray_pb::tests::a_splithttp_download_settings_keep_the_auto_mode_signal` and
+`xray_pb::tests::a_splithttp_transport_drops_the_server_tunings_the_json_parser_ignores`;
+`host`, `path`, `mode`, `headers`, padding, session/seq/uplink placements, the post
+pacing and `xmux` decode; `downloadSettings` keeps its presence as the auto-mode
+signal, while its settings, `scStreamUpServerSecs`, `serverMaxHeaderBytes` and
+`h2Params` are named on stderr and dropped, as the JSON dialect drops them
+(`docs/function/carrier-xhttp.md` Open rows).
 This table is the exact boundary.
 
 ## 3. Feature-depth gaps inside carried protocols
@@ -138,9 +148,8 @@ Each item names the checker that proves it:
 2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
    `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
    review.
-3. **Extend the protobuf bridge**: the tun protocol; `http`, `quic` and
-   `splithttp/xhttp` carriers. Checker: a decode test per shape in
-   `xray_pb.rs`.
+3. **Extend the protobuf bridge**: the tun protocol; `http` and `quic`
+   carriers. Checker: a decode test per shape in `xray_pb.rs`.
 4. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
    accepts each and a wire test against the reference.
 5. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.

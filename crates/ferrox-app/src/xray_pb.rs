@@ -1251,6 +1251,7 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
             | "httpupgrade"
             | "hysteria"
             | "xdrive"
+            | "xhttp"
     ) {
         return Err(format!("network `{network}` is not carried"));
     }
@@ -1280,6 +1281,7 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
             "httpupgrade" => "httpupgradeSettings",
             "hysteria" => "hysteriaSettings",
             "xdrive" => "xdriveSettings",
+            "xhttp" => "xhttpSettings",
             _ => "tcpSettings",
         };
         pairs.push((key, settings));
@@ -1318,10 +1320,11 @@ fn security_settings_exists(name: &str) -> Result<(), String> {
     security_kind(name).map(|_| ())
 }
 
-/// The dialect's name for a transport a config spells with xray's own `websocket`.
+/// The dialect's name for a transport a config spells with xray's own `websocket` or `splithttp`.
 fn transport_kind(name: &str) -> &str {
     match name {
         "websocket" => "ws",
+        "splithttp" => "xhttp",
         _ => name,
     }
 }
@@ -1383,6 +1386,12 @@ fn transport_payload(settings: &[u8], mut name: String) -> Result<(Option<Json>,
                 "httpupgrade".clone_into(&mut name);
             }
             httpupgrade_transport(value).map(|json| (Some(json), name))
+        }
+        "xray.transport.internet.splithttp.Config" => {
+            if name.is_empty() || name == "tcp" {
+                "xhttp".clone_into(&mut name);
+            }
+            splithttp_transport(value).map(|json| (Some(json), name))
         }
         "xray.transport.internet.hysteria.Config" => {
             if name.is_empty() || name == "tcp" {
@@ -2139,6 +2148,226 @@ fn map_text(bytes: &[u8], message: &'static str) -> Result<(String, String), Str
         }
     }
     Ok((key, value))
+}
+
+/// One `splithttp.Config` as this tree's `xhttpSettings` read it: the host, path, mode and
+/// header map, both padding and session-placement blocks, the uplink split, and the xmux
+/// bounds. `downloadSettings` keeps its presence as the auto-mode signal; its settings,
+/// `scStreamUpServerSecs`, `serverMaxHeaderBytes` and `h2Params` are named on stderr and
+/// dropped, as the JSON parser drops them.
+#[allow(clippy::too_many_lines)]
+fn splithttp_transport(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.splithttp.Config");
+    let mut host = String::new();
+    let mut path = String::new();
+    let mut mode = String::new();
+    let mut headers = Vec::new();
+    let mut x_padding_bytes = (0, 0);
+    let mut no_grpc_header = false;
+    let mut no_sse_header = false;
+    let mut sc_max_each_post = (0, 0);
+    let mut sc_min_posts_interval = (0, 0);
+    let mut sc_max_buffered = 0u32;
+    let mut xmux = None;
+    let mut download = false;
+    let mut x_padding_obfs = false;
+    let mut x_padding_key = String::new();
+    let mut x_padding_header = String::new();
+    let mut x_padding_placement = String::new();
+    let mut x_padding_method = String::new();
+    let mut uplink_method = String::new();
+    let mut session_placement = String::new();
+    let mut session_key = String::new();
+    let mut seq_placement = String::new();
+    let mut seq_key = String::new();
+    let mut uplink_data_placement = String::new();
+    let mut uplink_data_key = String::new();
+    let mut uplink_chunk = (0, 0);
+    let mut session_table = String::new();
+    let mut session_length = (0, 0);
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => host = account_text(&mut reader)?,
+            (2, 2) => path = account_text(&mut reader)?,
+            (3, 2) => mode = account_text(&mut reader)?,
+            (4, 2) => {
+                let (name, value) = map_text(
+                    reader.bytes()?,
+                    "xray.transport.internet.splithttp.Config.header",
+                )?;
+                if let Some(slot) = headers.iter_mut().find(|(held, _)| *held == name) {
+                    slot.1 = Json::Str(value);
+                } else {
+                    headers.push((name, Json::Str(value)));
+                }
+            }
+            (5, 2) => x_padding_bytes = range_config(reader.bytes()?)?,
+            (6, 0) => no_grpc_header = reader.varint()? != 0,
+            (7, 0) => no_sse_header = reader.varint()? != 0,
+            (8, 2) => sc_max_each_post = range_config(reader.bytes()?)?,
+            (9, 2) => sc_min_posts_interval = range_config(reader.bytes()?)?,
+            (10, 0) => {
+                let value = reader.varint()?.cast_signed();
+                if value < 0 || value > i64::from(u32::MAX) {
+                    return Err(reader.uncarried("scMaxBufferedPosts outside u32"));
+                }
+                sc_max_buffered = u32::try_from(value).expect("the range was checked");
+            }
+            (11, 2) => {
+                if range_config(reader.bytes()?)? != (0, 0) {
+                    eprintln!("xhttp: scStreamUpServerSecs is not carried; the default applies");
+                }
+            }
+            (12, 2) => xmux = Some(xmux_config(reader.bytes()?)?),
+            (13, 2) => {
+                if !reader.bytes()?.is_empty() {
+                    eprintln!(
+                        "xhttp: downloadSettings is not carried; its presence still selects the auto mode"
+                    );
+                }
+                download = true;
+            }
+            (14, 0) => x_padding_obfs = reader.varint()? != 0,
+            (15, 2) => x_padding_key = account_text(&mut reader)?,
+            (16, 2) => x_padding_header = account_text(&mut reader)?,
+            (17, 2) => x_padding_placement = account_text(&mut reader)?,
+            (18, 2) => x_padding_method = account_text(&mut reader)?,
+            (19, 2) => uplink_method = account_text(&mut reader)?,
+            (20, 2) => session_placement = account_text(&mut reader)?,
+            (21, 2) => session_key = account_text(&mut reader)?,
+            (22, 2) => seq_placement = account_text(&mut reader)?,
+            (23, 2) => seq_key = account_text(&mut reader)?,
+            (24, 2) => uplink_data_placement = account_text(&mut reader)?,
+            (25, 2) => uplink_data_key = account_text(&mut reader)?,
+            (26, 2) => uplink_chunk = range_config(reader.bytes()?)?,
+            (27, 0) => {
+                if int32(reader.varint()?) != 0 {
+                    eprintln!(
+                        "xhttp: serverMaxHeaderBytes is not carried; the fixed limit applies"
+                    );
+                }
+            }
+            (28, 2) => session_table = account_text(&mut reader)?,
+            (29, 2) => session_length = range_config(reader.bytes()?)?,
+            (30, 2) => {
+                if !reader.bytes()?.is_empty() {
+                    eprintln!("xhttp: h2Params is not carried; the defaults apply");
+                }
+            }
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if !host.is_empty() {
+        pairs.push(("host", Json::Str(host)));
+    }
+    if !path.is_empty() {
+        pairs.push(("path", Json::Str(path)));
+    }
+    if !mode.is_empty() {
+        pairs.push(("mode", Json::Str(mode)));
+    }
+    if !headers.is_empty() {
+        pairs.push(("headers", Json::Obj(headers)));
+    }
+    splithttp_padding_range("xPaddingBytes", x_padding_bytes, &mut pairs)?;
+    if no_grpc_header {
+        pairs.push(("noGRPCHeader", Json::Bool(true)));
+    }
+    if no_sse_header {
+        pairs.push(("noSSEHeader", Json::Bool(true)));
+    }
+    splithttp_range("scMaxEachPostBytes", sc_max_each_post, &mut pairs)?;
+    splithttp_range("scMinPostsIntervalMs", sc_min_posts_interval, &mut pairs)?;
+    if sc_max_buffered > 0 {
+        pairs.push(("scMaxBufferedPosts", Json::Num(f64::from(sc_max_buffered))));
+    }
+    if let Some(xmux) = xmux {
+        pairs.push(("xmux", xmux));
+    }
+    if download {
+        pairs.push(("downloadSettings", Json::Obj(Vec::new())));
+    }
+    if x_padding_obfs {
+        pairs.push(("xPaddingObfsMode", Json::Bool(true)));
+    }
+    if !x_padding_key.is_empty() {
+        pairs.push(("xPaddingKey", Json::Str(x_padding_key)));
+    }
+    if !x_padding_header.is_empty() {
+        pairs.push(("xPaddingHeader", Json::Str(x_padding_header)));
+    }
+    if !x_padding_placement.is_empty() {
+        pairs.push(("xPaddingPlacement", Json::Str(x_padding_placement)));
+    }
+    if !x_padding_method.is_empty() {
+        pairs.push(("xPaddingMethod", Json::Str(x_padding_method)));
+    }
+    if !uplink_method.is_empty() {
+        pairs.push(("uplinkHTTPMethod", Json::Str(uplink_method)));
+    }
+    if !session_placement.is_empty() {
+        pairs.push(("sessionIDPlacement", Json::Str(session_placement)));
+    }
+    if !session_key.is_empty() {
+        pairs.push(("sessionIDKey", Json::Str(session_key)));
+    }
+    if !seq_placement.is_empty() {
+        pairs.push(("seqPlacement", Json::Str(seq_placement)));
+    }
+    if !seq_key.is_empty() {
+        pairs.push(("seqKey", Json::Str(seq_key)));
+    }
+    if !uplink_data_placement.is_empty() {
+        pairs.push(("uplinkDataPlacement", Json::Str(uplink_data_placement)));
+    }
+    if !uplink_data_key.is_empty() {
+        pairs.push(("uplinkDataKey", Json::Str(uplink_data_key)));
+    }
+    splithttp_range("uplinkChunkSize", uplink_chunk, &mut pairs)?;
+    if !session_table.is_empty() {
+        pairs.push(("sessionIDTable", Json::Str(session_table)));
+    }
+    splithttp_range("sessionIDLength", session_length, &mut pairs)?;
+    Ok(object(pairs))
+}
+
+/// A signed range the dialect reads; a zero `to` is the reference's default and stays unwritten,
+/// while a negative bound is refused because the JSON parser would silently replace it.
+fn splithttp_range(
+    key: &'static str,
+    (from, to): (i32, i32),
+    pairs: &mut Vec<(&'static str, Json)>,
+) -> Result<(), String> {
+    if to == 0 {
+        return Ok(());
+    }
+    if from < 0 || to < 0 {
+        return Err(format!(
+            "xray.transport.internet.splithttp.Config: {key} is negative"
+        ));
+    }
+    pairs.push((key, Json::Str(format!("{from}-{to}"))));
+    Ok(())
+}
+
+/// `xPaddingBytes` defaults when its `to` is zero; a written range with a non-positive bound
+/// is the reference's own refusal, not a value the dialect could carry.
+fn splithttp_padding_range(
+    key: &'static str,
+    (from, to): (i32, i32),
+    pairs: &mut Vec<(&'static str, Json)>,
+) -> Result<(), String> {
+    if from == 0 && to == 0 {
+        return Ok(());
+    }
+    if from <= 0 || to <= 0 {
+        return Err(format!(
+            "xray.transport.internet.splithttp.Config: {key} cannot be disabled"
+        ));
+    }
+    pairs.push((key, Json::Str(format!("{from}-{to}"))));
+    Ok(())
 }
 
 fn masque_transport(bytes: &[u8]) -> Result<Json, String> {
@@ -11019,6 +11248,220 @@ mod tests {
         };
         assert_eq!(path, "/upgrade");
         assert_eq!(host, "example.com");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_splithttp_transport_carries_its_host_path_mode_headers_and_budgets() {
+        let header = message(&[
+            bytes_field(1, b"X-Forwarded-For"),
+            bytes_field(2, b"192.0.2.1"),
+        ]);
+        let padding = message(&[varint_field(1, 100), varint_field(2, 200)]);
+        let each_post = message(&[varint_field(1, 4096), varint_field(2, 8192)]);
+        let interval = message(&[varint_field(1, 15), varint_field(2, 25)]);
+        let max_connections = message(&[varint_field(1, 2), varint_field(2, 4)]);
+        let xmux = message(&[bytes_field(2, &max_connections), varint_field(6, 15)]);
+        let chunk = message(&[varint_field(1, 64), varint_field(2, 128)]);
+        let session_length = message(&[varint_field(1, 8), varint_field(2, 16)]);
+        let settings = message(&[
+            bytes_field(1, b"example.com"),
+            bytes_field(2, b"/up?token=1"),
+            bytes_field(3, b"packet-up"),
+            bytes_field(4, &header),
+            bytes_field(5, &padding),
+            varint_field(6, 1),
+            varint_field(7, 1),
+            bytes_field(8, &each_post),
+            bytes_field(9, &interval),
+            varint_field(10, 64),
+            bytes_field(12, &xmux),
+            varint_field(14, 1),
+            bytes_field(15, b"x_pad"),
+            bytes_field(16, b"X-Pad"),
+            bytes_field(17, b"header"),
+            bytes_field(18, b"tokenish"),
+            bytes_field(19, b"GET"),
+            bytes_field(20, b"cookie"),
+            bytes_field(21, b"x_session"),
+            bytes_field(22, b"header"),
+            bytes_field(23, b"X-Seq"),
+            bytes_field(24, b"header"),
+            bytes_field(25, b"X-Data"),
+            bytes_field(26, &chunk),
+            bytes_field(28, b"BASE36"),
+            bytes_field(29, &session_length),
+        ]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.splithttp.Config", &settings),
+            ),
+            bytes_field(3, b"splithttp"),
+        ]);
+        let (json, name) = transport_config(&raw).expect("the transport decodes");
+        assert_eq!(name, "splithttp");
+        let json = json.expect("splithttp settings");
+        assert_eq!(json.get("host").and_then(Json::as_str), Some("example.com"));
+        assert_eq!(json.get("path").and_then(Json::as_str), Some("/up?token=1"));
+        assert_eq!(json.get("mode").and_then(Json::as_str), Some("packet-up"));
+        assert_eq!(
+            json.get("headers"),
+            Some(&Json::Obj(vec![(
+                "X-Forwarded-For".to_owned(),
+                Json::Str("192.0.2.1".to_owned())
+            )]))
+        );
+        assert_eq!(
+            json.get("xPaddingBytes").and_then(Json::as_str),
+            Some("100-200")
+        );
+        assert_eq!(json.get("noGRPCHeader").and_then(Json::as_bool), Some(true));
+        assert_eq!(json.get("noSSEHeader").and_then(Json::as_bool), Some(true));
+        assert_eq!(
+            json.get("scMaxEachPostBytes").and_then(Json::as_str),
+            Some("4096-8192")
+        );
+        assert_eq!(
+            json.get("scMinPostsIntervalMs").and_then(Json::as_str),
+            Some("15-25")
+        );
+        assert_eq!(
+            json.get("scMaxBufferedPosts").and_then(Json::as_u32),
+            Some(64)
+        );
+        assert_eq!(
+            json.get("xmux"),
+            Some(&object(vec![
+                ("maxConnections", Json::Str("2-4".to_owned())),
+                ("hKeepAlivePeriod", Json::Num(15.0))
+            ]))
+        );
+        assert_eq!(
+            json.get("xPaddingObfsMode").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            json.get("xPaddingKey").and_then(Json::as_str),
+            Some("x_pad")
+        );
+        assert_eq!(
+            json.get("xPaddingPlacement").and_then(Json::as_str),
+            Some("header")
+        );
+        assert_eq!(
+            json.get("xPaddingMethod").and_then(Json::as_str),
+            Some("tokenish")
+        );
+        assert_eq!(
+            json.get("uplinkHTTPMethod").and_then(Json::as_str),
+            Some("GET")
+        );
+        assert_eq!(
+            json.get("sessionIDPlacement").and_then(Json::as_str),
+            Some("cookie")
+        );
+        assert_eq!(
+            json.get("seqPlacement").and_then(Json::as_str),
+            Some("header")
+        );
+        assert_eq!(
+            json.get("uplinkDataPlacement").and_then(Json::as_str),
+            Some("header")
+        );
+        assert_eq!(
+            json.get("uplinkChunkSize").and_then(Json::as_str),
+            Some("64-128")
+        );
+        assert_eq!(
+            json.get("sessionIDTable").and_then(Json::as_str),
+            Some("BASE36")
+        );
+        assert_eq!(
+            json.get("sessionIDLength").and_then(Json::as_str),
+            Some("8-16")
+        );
+    }
+
+    #[test]
+    fn a_splithttp_stream_selects_the_carrier_key() {
+        let settings = message(&[
+            bytes_field(1, b"example.com"),
+            bytes_field(2, b"/up"),
+            bytes_field(3, b"stream-one"),
+        ]);
+        let transport = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.splithttp.Config", &settings),
+            ),
+            bytes_field(3, b"splithttp"),
+        ]);
+        let stream = message(&[bytes_field(2, &transport), bytes_field(5, b"splithttp")]);
+        let json = stream_settings(&stream).expect("the stream decodes");
+        assert_eq!(json.get("network").and_then(Json::as_str), Some("xhttp"));
+        let settings = json
+            .get("xhttpSettings")
+            .expect("the carrier key is the dialect's");
+        assert_eq!(
+            settings.get("host").and_then(Json::as_str),
+            Some("example.com")
+        );
+        assert_eq!(settings.get("path").and_then(Json::as_str), Some("/up"));
+        let crate::config::Carrier::Xhttp { settings } = crate::config::stream_carrier(Some(&json))
+        else {
+            panic!("the bridge output selects the xhttp carrier");
+        };
+        assert_eq!(settings.path, "/up");
+        assert_eq!(settings.mode, crate::xhttp::XhttpMode::StreamOne);
+        let outbound = object(vec![("streamSettings", json)]);
+        let (_, host) = crate::config::outbound_carrier(&outbound, "fallback.example");
+        assert_eq!(host, "example.com");
+    }
+
+    #[test]
+    fn a_splithttp_download_settings_keep_the_auto_mode_signal() {
+        let settings = message(&[bytes_field(13, b"")]);
+        let transport = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.splithttp.Config", &settings),
+            ),
+            bytes_field(3, b"splithttp"),
+        ]);
+        let stream = message(&[
+            bytes_field(2, &transport),
+            bytes_field(3, b"xray.transport.internet.reality.Config"),
+            bytes_field(5, b"splithttp"),
+        ]);
+        let json = stream_settings(&stream).expect("the stream decodes");
+        let crate::config::Carrier::Xhttp { settings } = crate::config::stream_carrier(Some(&json))
+        else {
+            panic!("the bridge output selects the xhttp carrier");
+        };
+        assert_eq!(settings.mode, crate::xhttp::XhttpMode::StreamUp);
+    }
+
+    #[test]
+    fn a_splithttp_transport_drops_the_server_tunings_the_json_parser_ignores() {
+        let streaming = message(&[varint_field(1, 20), varint_field(2, 80)]);
+        let settings = message(&[
+            bytes_field(11, &streaming),
+            varint_field(27, 8192),
+            bytes_field(30, b"h2"),
+        ]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.splithttp.Config", &settings),
+            ),
+            bytes_field(3, b"splithttp"),
+        ]);
+        let (json, _) = transport_config(&raw).expect("the transport decodes");
+        let json = json.expect("splithttp settings");
+        for key in ["scStreamUpServerSecs", "serverMaxHeaderBytes", "h2Params"] {
+            assert_eq!(json.get(key), None);
+        }
     }
 
     #[test]
