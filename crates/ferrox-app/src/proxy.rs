@@ -1655,6 +1655,44 @@ impl Drop for SessionScope {
     }
 }
 
+thread_local! {
+    static FRONT_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the bounded setup lane a front's accept runs on, so a relay that would pin its thread hands the flow to one instead.
+struct FrontLane;
+
+impl FrontLane {
+    fn enter() -> Self {
+        FRONT_LANE.with(|lane| lane.set(true));
+        Self
+    }
+}
+
+impl Drop for FrontLane {
+    fn drop(&mut self) {
+        FRONT_LANE.with(|lane| lane.set(false));
+    }
+}
+
+fn on_front_lane() -> bool {
+    FRONT_LANE.with(std::cell::Cell::get)
+}
+
+/// Runs a relay that pins the calling thread on a thread of its own when that caller is a bounded
+/// setup lane, so the lane returns to the pool; off a front lane the relay keeps the caller as before.
+fn pin_off_lane(relay: impl FnOnce() + Send + 'static) {
+    if !on_front_lane() {
+        relay();
+        return;
+    }
+    let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
+    spawn_carried(move || {
+        let _session = SessionScope::install(session);
+        relay();
+    });
+}
+
 impl Stop {
     pub(crate) fn new() -> Self {
         Self {
@@ -7692,26 +7730,22 @@ fn accept_listener(
         }
         let tag = tag.map(str::to_owned);
         let accepted_at = Instant::now();
-        if role.tcp_stream() {
-            let session = stop.as_ref().and_then(|stop| stop.track_session(&stream));
-            let mut work = Some((stream, role, tag, sniffing, session));
-            lane_pool::submit_setup(
-                Box::new(move || {
-                    if let Some((stream, role, tag, sniffing, session)) = work.take() {
-                        let _session = SessionScope::install(session);
-                        serve_accepted(stream, role, tag.as_deref(), sniffing, accepted_at);
-                    }
-                    lane_pool::Next::Done
-                }),
-                Box::new(|| {}),
-            );
-        } else {
-            let session = stop.as_ref().and_then(|stop| stop.track_session(&stream));
-            thread::spawn(move || {
-                let _session = SessionScope::install(session);
-                serve_accepted(stream, role, tag.as_deref(), sniffing, accepted_at);
-            });
-        }
+        // A front runs on a bounded lane too: its handshake is as short as a protocol's, and a
+        // relay that would pin hands the flow to a thread instead of parking the lane on it.
+        let front = !role.tcp_stream();
+        let session = stop.as_ref().and_then(|stop| stop.track_session(&stream));
+        let mut work = Some((stream, role, tag, sniffing, session));
+        lane_pool::submit_setup(
+            Box::new(move || {
+                if let Some((stream, role, tag, sniffing, session)) = work.take() {
+                    let _session = SessionScope::install(session);
+                    let _lane = front.then(FrontLane::enter);
+                    serve_accepted(stream, role, tag.as_deref(), sniffing, accepted_at);
+                }
+                lane_pool::Next::Done
+            }),
+            Box::new(|| {}),
+        );
     }
     drop(listener);
     if let Some(stop) = stop {
@@ -31822,6 +31856,18 @@ fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Han
             .with_policy(Some(crate::policy::flow(account.level)));
     }
     if handshake.cmd == 3 {
+        // A UDP association parks its thread on the socket pair for the flow's life, so a front
+        // lane hands it to a thread and returns the lane to the pool.
+        if on_front_lane() {
+            let lane = (*out).clone();
+            let user = user.map(str::to_owned);
+            let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
+            spawn_carried(move || {
+                let _session = SessionScope::install(session);
+                serve_socks_udp(client, &lane, user.as_deref(), level);
+            });
+            return;
+        }
         return serve_socks_udp(client, out, user, level);
     }
     // The rules decide the lane first; a blocked flow is granted before it closes, so the front's reply is read.
@@ -38296,6 +38342,7 @@ fn watch_relay_cancel(client: &Connection, target: &Connection) -> Option<DialCa
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn relay_handoff_with(
     client: &Connection,
     target: &Connection,
@@ -38314,65 +38361,89 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
-    // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
+    // The pump paths pin the calling thread for the flow's life, so a front lane hands the whole
+    // relay to a thread of its own; the lane pool keeps the calling thread and returns at once.
+    let plain = !target_write.masked()
+        && !client_write.masked()
+        && !client_read.metered()
+        && !target_read.metered();
     #[cfg(windows)]
-    if answer.is_none()
-        && !target_write.masked()
-        && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
-    {
-        let _cancel = watch_relay_cancel(&client_read, &target_read);
-        relay_vectored_direct(client_read, target_write, target_read, client_write);
-        return;
-    }
-    // A descriptor fast path cannot cross the mask, and only the Linux pump strips the answer the raw VLESS dial has not seen.
+    let pins = answer.is_none() && plain;
     #[cfg(target_os = "linux")]
-    let fast = splice
-        && !target_write.masked()
-        && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
-        && poll_available();
-    #[cfg(not(target_os = "linux"))]
-    let fast = splice
-        && answer.is_none()
-        && !target_write.masked()
-        && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
-        && poll_available();
-    if fast {
+    let pins = plain && poll_available();
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    let pins = splice && answer.is_none() && plain && poll_available();
+    let relay = move || {
+        // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
+        #[cfg(windows)]
+        if answer.is_none()
+            && !target_write.masked()
+            && !client_write.masked()
+            && !client_read.metered()
+            && !target_read.metered()
+        {
+            let _cancel = watch_relay_cancel(&client_read, &target_read);
+            relay_vectored_direct(client_read, target_write, target_read, client_write);
+            return;
+        }
+        // A descriptor fast path cannot cross the mask, and only the Linux pump strips the answer the raw VLESS dial has not seen.
         #[cfg(target_os = "linux")]
-        let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
+        let fast = splice
+            && !target_write.masked()
+            && !client_write.masked()
+            && !client_read.metered()
+            && !target_read.metered()
+            && poll_available();
         #[cfg(not(target_os = "linux"))]
-        let _ends = poll_handoff(client_read, target_write, target_read, client_write);
-        return;
+        let fast = splice
+            && answer.is_none()
+            && !target_write.masked()
+            && !client_write.masked()
+            && !client_read.metered()
+            && !target_read.metered()
+            && poll_available();
+        if fast {
+            #[cfg(target_os = "linux")]
+            let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
+            #[cfg(not(target_os = "linux"))]
+            let _ends = poll_handoff(client_read, target_write, target_read, client_write);
+            return;
+        }
+        // Copy keeps the upload that feeds a latency-sensitive server; the bulk reply needs no copy.
+        #[cfg(target_os = "linux")]
+        let reply_splice = !splice
+            && !target_write.masked()
+            && !client_write.masked()
+            && !client_read.metered()
+            && !target_read.metered()
+            && poll_available();
+        #[cfg(target_os = "linux")]
+        if reply_splice {
+            let _ends = poll_handoff_copy_reply(
+                client_read,
+                target_write,
+                target_read,
+                client_write,
+                answer,
+            );
+            return;
+        }
+        // A masked or metered leg, a host without the pump, or a pump that cannot arm keeps the lane pool.
+        let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
+        relay_lanes(
+            client_read,
+            target_write,
+            target_read,
+            client_write,
+            answer,
+            session,
+        );
+    };
+    if pins {
+        pin_off_lane(relay);
+    } else {
+        relay();
     }
-    // Copy keeps the upload that feeds a latency-sensitive server; the bulk reply needs no copy.
-    #[cfg(target_os = "linux")]
-    let reply_splice = !splice
-        && !target_write.masked()
-        && !client_write.masked()
-        && !client_read.metered()
-        && !target_read.metered()
-        && poll_available();
-    #[cfg(target_os = "linux")]
-    if reply_splice {
-        let _ends =
-            poll_handoff_copy_reply(client_read, target_write, target_read, client_write, answer);
-        return;
-    }
-    // A masked or metered leg, a host without the pump, or a pump that cannot arm keeps the lane pool.
-    let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
-    relay_lanes(
-        client_read,
-        target_write,
-        target_read,
-        client_write,
-        answer,
-        session,
-    );
 }
 
 /// One direction of a TCP relay as a lane step: the descriptor pump's buffer and nonblocking
@@ -53879,6 +53950,69 @@ mod tests {
             grown <= ceiling,
             "a {burst}-lane setup burst grew the process by {grown} threads, past {ceiling}: one thread per handshake"
         );
+    }
+
+    #[test]
+    fn a_pinning_relay_leaves_a_front_lane_with_its_own_thread() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+        let wait = Duration::from_secs(10);
+        let caller = std::thread::current().id();
+        // Off a front lane the helper must keep the caller, or every relay would move to a thread.
+        let ran = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&ran);
+        pin_off_lane(move || {
+            *seen.lock().unwrap() = Some(std::thread::current().id());
+        });
+        let inline = *ran.lock().unwrap();
+        assert_eq!(
+            inline,
+            Some(caller),
+            "a relay off a front lane must keep the caller's thread"
+        );
+        // On a front lane the helper returns the lane and runs the relay on a thread of its own.
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let ran = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&ran);
+        let go = Arc::clone(&started);
+        let hold = Arc::clone(&release);
+        {
+            let _lane = FrontLane::enter();
+            pin_off_lane(move || {
+                *seen.lock().unwrap() = Some(std::thread::current().id());
+                let (flag, wake) = &*go;
+                *flag.lock().unwrap() = true;
+                wake.notify_all();
+                let (flag, wake) = &*hold;
+                let mut set = flag.lock().unwrap();
+                while !*set {
+                    let (next, timed) = wake.wait_timeout(set, wait).unwrap();
+                    set = next;
+                    if timed.timed_out() {
+                        break;
+                    }
+                }
+            });
+            let (flag, wake) = &*started;
+            let mut set = flag.lock().unwrap();
+            while !*set {
+                let (next, timed) = wake.wait_timeout(set, wait).unwrap();
+                set = next;
+                if timed.timed_out() {
+                    break;
+                }
+            }
+        }
+        let moved = *ran.lock().unwrap();
+        assert_ne!(
+            moved,
+            Some(caller),
+            "a front-lane relay must run on a thread of its own"
+        );
+        let (flag, wake) = &*release;
+        *flag.lock().unwrap() = true;
+        wake.notify_all();
     }
 
     #[test]
