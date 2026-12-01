@@ -20713,7 +20713,20 @@ fn serve_vmess_xhttp_carrier<
             crate::vmess::serve_xhttp_accepted(reader, writer, &users, freedom, &close);
         }),
     );
-    crate::xhttp_h2::serve_h2_service(chained, write, &service, None);
+    // The demux parks on the dedicated pool between frames, so it holds no setup worker that its own accept_core would queue behind.
+    let until = Instant::now() + crate::budgets::handshake();
+    let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut step = crate::xhttp_h2::h2_lane(chained, write, service, None, Some((until, opened)));
+    let sniffing = crate::sniff::current();
+    let access = crate::accesslog::snapshot();
+    lane_pool::submit_demux(
+        Box::new(move || {
+            crate::sniff::install_current(sniffing.clone());
+            let _flow = crate::accesslog::install_snapshot(access.clone());
+            step()
+        }),
+        Box::new(|| {}),
+    );
 }
 
 /// The session a `VMess` listener that declares `security: tls` answers, over raw and every carried carrier.
