@@ -304,9 +304,6 @@ impl Webhook {
         let mut body = body;
         for _ in 0..=10 {
             url.userinfo.clone_from(&credentials);
-            if !url.tls {
-                headers.clear();
-            }
             if url.userinfo.is_some() && !url.tls {
                 return Err("refuses URL credentials over plaintext http".to_owned());
             }
