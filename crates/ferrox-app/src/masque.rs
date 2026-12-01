@@ -1467,6 +1467,19 @@ impl ClientSpec {
             .or_else(|| warp.as_ref().map(|_| WARP_HOST.to_owned()));
         let mut headers = client_headers(transport);
         credentials(user, pass, &mut headers)?;
+        if tls.is_none()
+            && headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            && !address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+        {
+            return Err(
+                "masque: `security: none` cannot carry an Authorization header off loopback"
+                    .to_owned(),
+            );
+        }
         let xmux = Xmux::from(transport)?;
         let remote_dns = remote_dns(settings)?;
         let large_segments = settings
@@ -6314,6 +6327,17 @@ mod tests {
                 "the tunnel ended before the echo"
             );
         }
+    }
+
+    #[test]
+    fn cleartext_authorization_is_refused_off_loopback() {
+        let remote = crate::json::parse(
+            r#"{"settings":{"address":"203.0.113.1","port":443},"streamSettings":{"network":"masque","security":"none","masqueSettings":{"headers":{"Authorization":"Basic dUBleGFtcGxlLmNvbTpw"}}}}"#,
+        )
+        .expect("an outbound");
+        assert!(ClientSpec::from(&remote).is_err());
+        let local = outbound_h2c(443);
+        assert!(ClientSpec::from(&local).is_ok());
     }
 
     fn serve_h2c(redirect: &str) -> (Json, u16) {

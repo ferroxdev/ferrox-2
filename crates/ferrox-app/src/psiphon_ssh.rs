@@ -3867,15 +3867,27 @@ fn tls_tunnel(
         .and_then(|()| local.set_read_timeout(Some(loopback_timeout)))
         .and_then(|()| local.set_write_timeout(Some(loopback_timeout)))
         .map_err(|error| format!("psiphon tls loopback: {error}"))?;
+    let expected = local
+        .local_addr()
+        .map_err(|error| format!("psiphon tls loopback: {error}"))?;
     std::thread::Builder::new()
         .name("psiphon-tls".to_owned())
-        .spawn(move || match listener.accept() {
-            Ok((peer, _)) => {
-                if let Err(error) = relay_tls(tls, peer) {
-                    eprintln!("psiphon: tls relay {name}: {error}");
+        .spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((peer, _)) if peer == expected => {
+                        if let Err(error) = relay_tls(tls, peer) {
+                            eprintln!("psiphon: tls relay {name}: {error}");
+                        }
+                        return;
+                    }
+                    Ok(_) => continue,
+                    Err(error) => {
+                        eprintln!("psiphon: tls accept: {error}");
+                        return;
+                    }
                 }
             }
-            Err(error) => eprintln!("psiphon: tls accept: {error}"),
         })
         .map_err(|error| format!("psiphon tls thread: {error}"))?;
     Ok(Stream::Tcp(local))
@@ -5913,7 +5925,7 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             let Some(state) = by_local(inner, local) else {
                 return Dispatch::Recycle(packet.buffer);
             };
-            let compact = (data_len < PACKET_CHUNK / 4).then(|| data.to_vec());
+            let compact = (data_len < CHANNEL_PACKET as usize / 4).then(|| data.to_vec());
             let mut recv = lock(&state.recv);
             let allowance = u64::from(state.window) + u64::from(CHANNEL_PACKET);
             if recv.queued.saturating_add(data_len as u64) > allowance {
