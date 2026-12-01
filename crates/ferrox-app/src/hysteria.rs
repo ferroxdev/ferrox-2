@@ -80,6 +80,8 @@ impl Drop for Session {
 pub(crate) struct StreamWake {
     generation: Mutex<u64>,
     cv: Condvar,
+    /// The listener's relay count, carried from the served set to the flow so its lanes can be waited on without the handler thread.
+    drain: Option<Arc<RelayDrain>>,
 }
 
 impl StreamWake {
@@ -87,6 +89,15 @@ impl StreamWake {
         Arc::new(Self {
             generation: Mutex::new(0),
             cv: Condvar::new(),
+            drain: None,
+        })
+    }
+
+    fn with_drain(drain: Arc<RelayDrain>) -> Arc<Self> {
+        Arc::new(Self {
+            generation: Mutex::new(0),
+            cv: Condvar::new(),
+            drain: Some(drain),
         })
     }
 }
@@ -119,16 +130,33 @@ pub(crate) struct Driver {
     stop: AtomicBool,
     streams: Mutex<HashMap<u64, Arc<StreamWake>>>,
     send: Arc<StreamWake>,
+    drain: Option<Arc<RelayDrain>>,
 }
 
 impl Driver {
     pub(crate) fn new() -> Arc<Self> {
+        Self::make(None)
+    }
+
+    fn with_drain(drain: Arc<RelayDrain>) -> Arc<Self> {
+        Self::make(Some(drain))
+    }
+
+    fn make(drain: Option<Arc<RelayDrain>>) -> Arc<Self> {
         Arc::new(Self {
             alive: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             streams: Mutex::new(HashMap::new()),
             send: StreamWake::new(),
+            drain,
         })
+    }
+
+    fn stream_wake(&self) -> Arc<StreamWake> {
+        match &self.drain {
+            Some(drain) => StreamWake::with_drain(Arc::clone(drain)),
+            None => StreamWake::new(),
+        }
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -144,11 +172,11 @@ impl Driver {
             if let Some(wake) = streams.get(&stream) {
                 return Arc::clone(wake);
             }
-            let wake = StreamWake::new();
+            let wake = self.stream_wake();
             streams.insert(stream, Arc::clone(&wake));
             return wake;
         }
-        StreamWake::new()
+        self.stream_wake()
     }
 
     /// The wake of a stream this driver has not seen, or `None` when one is already registered: the served side uses the map itself as its served set, so a packet that names an already-running stream costs one probe, not a separate set's probe and then this map's.
@@ -159,7 +187,7 @@ impl Driver {
         match streams.entry(stream) {
             std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let wake = StreamWake::new();
+                let wake = self.stream_wake();
                 slot.insert(Arc::clone(&wake));
                 Some(wake)
             }
@@ -763,6 +791,52 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     Some(session)
 }
 
+/// The relays a listener's flows handed to the lane pool: shutdown waits on this count after it
+/// closes every connection, so the lanes that still hold the listener's socket have left it.
+struct RelayDrain {
+    active: Mutex<usize>,
+    drained: Condvar,
+}
+
+impl RelayDrain {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+            drained: Condvar::new(),
+        })
+    }
+
+    fn enter(&self) {
+        if let Ok(mut active) = self.active.lock() {
+            *active += 1;
+        }
+    }
+
+    fn leave(&self) {
+        if let Ok(mut active) = self.active.lock() {
+            *active -= 1;
+            if *active == 0 {
+                self.drained.notify_all();
+            }
+        }
+    }
+
+    fn wait_empty(&self) {
+        let Ok(mut active) = self.active.lock() else {
+            return;
+        };
+        while *active > 0 {
+            let Ok(next) = self
+                .drained
+                .wait_timeout(active, Duration::from_millis(100))
+            else {
+                return;
+            };
+            active = next.0;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Flow {
     session: Session,
@@ -778,6 +852,8 @@ pub(crate) struct Flow {
     /// The peer's FIN arrived, possibly with the last bytes: the next read after the backlog ends reports EOF instead of waiting for a connection close.
     peer_fin: bool,
     meter: crate::stats::Meter,
+    /// The listener's in-flight relay count; `None` on a dial's flow, whose caller owns the wait.
+    drain: Option<Arc<RelayDrain>>,
 }
 
 impl Flow {
@@ -794,6 +870,11 @@ impl Flow {
 
     pub(crate) fn with_send_wake(mut self, wake: Arc<StreamWake>) -> Self {
         self.session.send_wake = Some(wake);
+        self
+    }
+
+    fn with_drain(mut self, drain: Arc<RelayDrain>) -> Self {
+        self.drain = Some(drain);
         self
     }
 
@@ -839,6 +920,7 @@ impl Flow {
             reply: 0,
             peer_fin,
             meter: crate::stats::Meter::default(),
+            drain: None,
         }
     }
 
@@ -1054,6 +1136,7 @@ fn open_flow_with_reply(
         reply,
         peer_fin: false,
         meter: crate::stats::Meter::default(),
+        drain: None,
     })
 }
 
@@ -1321,6 +1404,22 @@ pub(crate) fn dial_header(client: &Connection, dial: &Dial, header: &[u8], reply
     relay(client, &flow);
 }
 
+/// The close a relay runs when both lanes end, and the listener count it leaves so shutdown stops
+/// waiting only once the lanes that still hold its socket are gone.
+fn relay_finish(flow: &Flow) -> Box<dyn FnOnce() + Send> {
+    let closer = flow.clone();
+    match flow.drain.clone() {
+        Some(drain) => {
+            drain.enter();
+            Box::new(move || {
+                closer.close();
+                drain.leave();
+            })
+        }
+        None => Box::new(move || closer.close()),
+    }
+}
+
 pub(crate) fn relay(tcp: &Connection, flow: &Flow) {
     let Ok(mut tcp_read) = tcp.try_clone() else {
         return;
@@ -1332,15 +1431,10 @@ pub(crate) fn relay(tcp: &Connection, flow: &Flow) {
     if tcp_read.read_timeout().ok().flatten().is_none() {
         let _ = tcp_read.set_read_timeout(Some(crate::budgets::RELAY_POLL));
     }
-    let done = crate::proxy::RelayFinish::new(
-        false,
-        Arc::new(|| {}),
-        Some(Box::new({
-            let flow = flow.clone();
-            move || flow.close()
-        })),
-    );
-    crate::proxy::track_relay(&done);
+    let done = crate::proxy::RelayFinish::new(false, Arc::new(|| {}), Some(relay_finish(flow)));
+    if flow.drain.is_none() {
+        crate::proxy::track_relay(&done);
+    }
 
     let mut up = flow.clone();
     let forward = Arc::clone(&done);
@@ -1593,6 +1687,9 @@ fn serve_stream(
         false,
         peer_fin,
     );
+    if let Some(drain) = wake.drain.clone() {
+        flow = flow.with_drain(drain);
+    }
     flow.wake = Some(wake);
     flow = flow.with_send_wake(send_wake);
     // The prefix stays in the buffer and the cursor steps over it, so no payload byte is moved.
@@ -2512,6 +2609,8 @@ struct Router<'a> {
     cc_rx: u64,
     /// Whether an accepted connection advertises the token a peer resets it with; the reference's default, off only when `disableStatelessReset` names it.
     stateless_reset: bool,
+    /// The relays this listener's flows handed to the lane pool; shutdown waits for it before the socket is released.
+    drain: Arc<RelayDrain>,
     routes: HashMap<Vec<u8>, Inbound>,
     /// The route each client CID and initial DCID names, so an Initial's retransmit finds its lane in one probe instead of walking every route.
     by_client_cid: HashMap<Vec<u8>, Vec<u8>>,
@@ -2705,7 +2804,7 @@ impl Router<'_> {
             settings_done: false,
             auth_buf: Vec::new(),
             auth_fin: false,
-            wakes: Driver::new(),
+            wakes: Driver::with_drain(Arc::clone(&self.drain)),
             udp: HashMap::new(),
             cc_rx: self.cc_rx,
         };
@@ -2865,7 +2964,13 @@ impl Router<'_> {
     }
 
     fn wake(&mut self) {
-        let Self { routes, sock, .. } = self;
+        let Self {
+            routes,
+            sock,
+            streams,
+            ..
+        } = self;
+        streams.retain(|stream| !stream.is_finished());
         for inbound in routes.values() {
             let Ok(mut conn) = inbound.conn.lock() else {
                 continue;
@@ -3099,6 +3204,7 @@ pub(crate) fn serve_prepared(
         udp_idle,
         cc_rx: quic.map_or(0, |params| params.brutal_down),
         stateless_reset: quic.is_none_or(|params| !params.disable_stateless_reset),
+        drain: RelayDrain::new(),
         routes: HashMap::new(),
         by_client_cid: HashMap::new(),
         by_initial_dcid: HashMap::new(),
@@ -3203,6 +3309,7 @@ pub(crate) fn serve_prepared(
     for stream in router.streams.drain(..) {
         let _ = stream.join();
     }
+    router.drain.wait_empty();
     if let Some(worker) = realm_worker {
         let _ = worker.join();
     }
@@ -3945,6 +4052,7 @@ mod tests {
                 udp_idle,
                 cc_rx: 0,
                 stateless_reset: false,
+                drain: RelayDrain::new(),
                 routes: by_scid,
                 by_client_cid: HashMap::new(),
                 by_initial_dcid: HashMap::new(),
@@ -3985,6 +4093,7 @@ mod tests {
             udp_idle: Duration::from_secs(60),
             cc_rx: 0,
             stateless_reset: false,
+            drain: RelayDrain::new(),
             routes: HashMap::new(),
             by_client_cid: HashMap::new(),
             by_initial_dcid: HashMap::new(),
@@ -4105,6 +4214,7 @@ mod tests {
             udp_idle: Duration::from_secs(60),
             cc_rx: 0,
             stateless_reset: false,
+            drain: RelayDrain::new(),
             routes: HashMap::from([(
                 key.clone(),
                 Inbound {
