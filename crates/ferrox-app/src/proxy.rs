@@ -36938,6 +36938,12 @@ fn serve_socks_udp_vless(relay: &UdpSocket, vless: &VlessOut, peer: Option<IpAdd
     if vless.mux.udp_manager().is_some() {
         return serve_socks_udp_vless_xudp(relay, vless, peer);
     }
+    #[cfg(unix)]
+    {
+        if vless_udp_plain(vless) {
+            return serve_socks_udp_vless_plain(relay, vless, peer);
+        }
+    }
     let source: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let mut uplink: Option<UdpUplink> = None;
     let mut buf = udp_buffer();
@@ -36983,6 +36989,191 @@ fn serve_socks_udp_vless(relay: &UdpSocket, vless: &VlessOut, peer: Option<IpAdd
     if let Some(old) = uplink.take() {
         (old.close)();
         join(&old.done);
+    }
+}
+
+/// A plain-Raw association carries no mask and no session, so its uplink read half is the bare
+/// socket a single poll loop can share with the relay.
+#[cfg(unix)]
+fn vless_udp_plain(vless: &VlessOut) -> bool {
+    matches!(vless.carrier, Carrier::Raw(_))
+        && vless.reality.is_none()
+        && vless.encryption.is_none()
+        && vless.carrier.tcp_mask().is_none()
+}
+
+#[cfg(unix)]
+struct PlainUdp {
+    read: Connection,
+    write: Connection,
+    close: Arc<dyn Fn() + Send + Sync>,
+    target: SocketAddr,
+}
+
+/// The relay's own receive timeout, so the poll loop ends when the socket would have.
+#[cfg(unix)]
+fn relay_idle_timeout(relay: &UdpSocket) -> Option<Duration> {
+    use std::os::fd::AsRawFd as _;
+    let mut timeval: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            relay.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            std::ptr::addr_of_mut!(timeval).cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let secs = u64::try_from(timeval.tv_sec).ok()?;
+    let micros = u64::try_from(timeval.tv_usec).ok()?;
+    Some(Duration::from_secs(secs) + Duration::from_micros(micros)).filter(|idle| !idle.is_zero())
+}
+
+#[cfg(unix)]
+fn dial_plain_udp(vless: &VlessOut, dest: &SocketAddr) -> Option<PlainUdp> {
+    let server = resolve_outbound(&vless.address, vless.port)?;
+    let header = vless_header(&vless.id, 2, &Destination::from(*dest));
+    let mut uplink = dial_or_report(&server)?.with_mask(vless.carrier.tcp_mask());
+    uplink.write_all(&header).ok()?;
+    let read = uplink.try_clone().ok()?;
+    let close = connection_closer(&uplink);
+    Some(PlainUdp {
+        read,
+        write: uplink,
+        close,
+        target: *dest,
+    })
+}
+
+/// A plain-Raw association served by one thread that polls the relay and the uplink together.
+///
+/// The reply rides the uplink its request left on, so reading it here instead of on a parked
+/// reader makes a round-trip wake one thread, not two.
+#[cfg(unix)]
+fn serve_socks_udp_vless_plain(relay: &UdpSocket, vless: &VlessOut, peer: Option<IpAddr>) {
+    use std::os::fd::AsRawFd as _;
+    enum Step {
+        Answered,
+        Got(usize),
+        Ended,
+    }
+    let idle = relay_idle_timeout(relay).unwrap_or_else(budgets::udp_idle);
+    let mut buf = udp_buffer();
+    let mut room: Vec<u8> = Vec::new();
+    let mut reply = Vec::with_capacity(UDP_BUF);
+    let mut pinned: Option<SocketAddr> = None;
+    let mut uplink: Option<PlainUdp> = None;
+    let mut answer = false;
+    let mut deadline = Instant::now() + idle;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        let uplink_fd = uplink.as_ref().map_or(-1, |up| up.read.as_raw_fd());
+        let mut pfds = [
+            libc::pollfd {
+                fd: relay.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: uplink_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let watched = if uplink.is_some() { 2 } else { 1 };
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), watched, timeout) };
+        if ready <= 0 {
+            break;
+        }
+        // Drain the uplink before the relay so a buffered reply never queues behind a fresh request.
+        if uplink.is_some() && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            let step = {
+                let up = uplink.as_mut().expect("the uplink was polled");
+                if answer {
+                    if read_vless_response(&mut up.read).is_some() {
+                        Step::Answered
+                    } else {
+                        Step::Ended
+                    }
+                } else {
+                    match read_datagram_room(&mut up.read, &mut room) {
+                        Some(n) => Step::Got(n),
+                        None => Step::Ended,
+                    }
+                }
+            };
+            match step {
+                Step::Answered => answer = false,
+                Step::Got(n) => {
+                    if let (Some(dest), Some(up)) = (pinned, uplink.as_ref()) {
+                        let out = socks_udp_frame(&mut reply, &up.target, &room[..n]);
+                        let _ = relay.send_to(out, dest);
+                    }
+                }
+                Step::Ended => {
+                    answer = false;
+                    if let Some(up) = uplink.take() {
+                        (up.close)();
+                    }
+                }
+            }
+        }
+        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            break;
+        }
+        if pfds[0].revents & libc::POLLIN == 0 {
+            continue;
+        }
+        let (n, src) = match relay.recv_from(&mut buf) {
+            Ok(read) => read,
+            Err(error) if is_timeout(&error) => break,
+            Err(_) => continue,
+        };
+        deadline = Instant::now() + idle;
+        if !source_admitted(peer, pinned, src) {
+            continue;
+        }
+        let Some((dest, payload)) = parse_socks_udp_dest(&buf[..n]) else {
+            continue;
+        };
+        let Some(dest) = pool_dest(dest) else {
+            continue;
+        };
+        if payload.is_empty() || !vless_udp_target_allowed(vless, &dest) {
+            continue;
+        }
+        pin_address(&mut pinned, src);
+        if uplink.as_ref().is_none_or(|up| up.target != dest) {
+            if let Some(up) = uplink.take() {
+                (up.close)();
+            }
+            uplink = dial_plain_udp(vless, &dest);
+            answer = uplink.is_some();
+        }
+        let sent = match &mut uplink {
+            Some(up) => write_udp_datagram(&mut up.write, payload),
+            None => false,
+        };
+        if !sent {
+            if let Some(up) = uplink.take() {
+                (up.close)();
+            }
+            answer = false;
+        }
+    }
+    if let Some(up) = uplink.take() {
+        (up.close)();
     }
 }
 
