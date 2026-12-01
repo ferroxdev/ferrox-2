@@ -12267,6 +12267,437 @@ impl MuxUdpReactor {
     }
 }
 
+/// The classic VLESS association's shared reactor: one thread polls every live association's
+/// relay socket and VLESS stream, so eight associations cost one poller instead of eight lanes
+/// and eight reader threads. The dial itself still runs on the relay pool, so a cold association
+/// does not park the poller behind a handshake.
+#[cfg(target_os = "linux")]
+struct ClassicUdpReactor {
+    associations: Mutex<Vec<Arc<ClassicUdpAssociation>>>,
+    start: std::sync::Once,
+}
+
+#[cfg(target_os = "linux")]
+static CLASSIC_UDP_REACTOR: OnceLock<ClassicUdpReactor> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+struct ClassicUdpAssociation {
+    relay: UdpSocket,
+    control: Mutex<Connection>,
+    vless: VlessOut,
+    peer: Option<IpAddr>,
+    send_through: Option<SendThrough>,
+    sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
+    strategy: Option<FreedomDomain>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    source: Arc<Mutex<Option<SocketAddr>>>,
+    state: Mutex<ClassicUdpState>,
+}
+
+#[cfg(target_os = "linux")]
+type ClassicUdpDial = std::sync::mpsc::Receiver<Option<(SocketAddr, UdpParts)>>;
+
+#[cfg(target_os = "linux")]
+struct ClassicUdpState {
+    uplink: Option<ClassicUdpUplink>,
+    current: Option<Destination>,
+    dial: Option<ClassicUdpDial>,
+    pending: Vec<Vec<u8>>,
+    pending_dest: Option<Destination>,
+    pinned: Option<SocketAddr>,
+    last: Instant,
+    retired: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct ClassicUdpUplink {
+    read: UdpRead,
+    write: Box<dyn Write + Send>,
+    close: Arc<dyn Fn() + Send + Sync>,
+    fd: std::os::fd::RawFd,
+    target: SocketAddr,
+    answer: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ClassicUdpUplink {
+    fn drop(&mut self) {
+        (self.close)();
+    }
+}
+
+/// Restores the worker's own dial-cancel slot, so a borrowed pool thread cannot carry a TUN flow's stop flag into the next task.
+#[cfg(target_os = "linux")]
+struct ClassicDialCancel(Option<Arc<std::sync::atomic::AtomicBool>>);
+
+#[cfg(target_os = "linux")]
+impl ClassicDialCancel {
+    fn set(cancel: Option<&Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        let previous =
+            DIAL_CANCEL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), cancel.cloned()));
+        Self(previous)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ClassicDialCancel {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        DIAL_CANCEL.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClassicUdpUplink {
+    fn new(parts: UdpParts, target: SocketAddr) -> Option<Self> {
+        let fd = parts.read.raw_fd()?;
+        Some(Self {
+            read: parts.read,
+            write: parts.write,
+            close: parts.close,
+            fd,
+            target,
+            answer: parts.answer,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClassicUdpReactor {
+    fn global() -> &'static Self {
+        CLASSIC_UDP_REACTOR.get_or_init(|| Self {
+            associations: Mutex::new(Vec::new()),
+            start: std::sync::Once::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &'static self,
+        relay: UdpSocket,
+        control: Connection,
+        vless: VlessOut,
+        peer: Option<IpAddr>,
+        send_through: Option<SendThrough>,
+        sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
+        strategy: Option<FreedomDomain>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        let _ = control.set_read_timeout(Some(UDP_POLL));
+        let association = Arc::new(ClassicUdpAssociation {
+            relay,
+            control: Mutex::new(control),
+            vless,
+            peer,
+            send_through,
+            sockopts,
+            strategy,
+            cancel,
+            source: Arc::new(Mutex::new(None)),
+            state: Mutex::new(ClassicUdpState {
+                uplink: None,
+                current: None,
+                dial: None,
+                pending: Vec::new(),
+                pending_dest: None,
+                pinned: None,
+                last: Instant::now(),
+                retired: false,
+            }),
+        });
+        if let Ok(mut live) = self.associations.lock() {
+            live.push(association);
+        }
+        self.start.call_once(|| {
+            let _ = thread::Builder::new()
+                .name("ferrox-classic-udp".to_owned())
+                .spawn(move || self.run());
+        });
+    }
+
+    fn start_dial(association: &Arc<ClassicUdpAssociation>, dest: Destination) -> ClassicUdpDial {
+        let vless = association.vless.clone();
+        let send_through = association.send_through;
+        let sockopts = association.sockopts.clone();
+        let strategy = association.strategy;
+        let cancel = association.cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        RelayPool::global().run(move || {
+            let _source = SendThroughGuard::enter(send_through);
+            let _sockopts = DialSockoptsGuard::enter(sockopts);
+            let _target = TargetStrategyGuard::enter(strategy);
+            let _cancel = ClassicDialCancel::set(cancel.as_ref());
+            let opened = pool_dest(dest)
+                .filter(|target| vless_udp_target_allowed(&vless, target))
+                .and_then(|target| {
+                    dial_udp_uplink_parts(&vless, &target).map(|parts| (target, parts))
+                });
+            let _ = tx.send(opened);
+        });
+        rx
+    }
+
+    fn settle_dial(association: &Arc<ClassicUdpAssociation>) {
+        let Ok(mut state) = association.state.lock() else {
+            return;
+        };
+        if state.retired {
+            return;
+        }
+        let received = state.dial.as_ref().map(std::sync::mpsc::Receiver::try_recv);
+        let Some(received) = received else {
+            return;
+        };
+        match received {
+            Ok(Some((target, parts))) => {
+                state.dial = None;
+                let Some(dest) = state.pending_dest.take() else {
+                    state.pending.clear();
+                    return;
+                };
+                let Some(uplink) = ClassicUdpUplink::new(parts, target) else {
+                    state.pending.clear();
+                    return;
+                };
+                state.uplink = Some(uplink);
+                state.current = Some(dest);
+                let pending: Vec<Vec<u8>> = state.pending.drain(..).collect();
+                for payload in pending {
+                    if state.uplink.is_none() {
+                        break;
+                    }
+                    let failed = state
+                        .uplink
+                        .as_mut()
+                        .is_some_and(|uplink| !write_udp_datagram(&mut *uplink.write, &payload));
+                    if failed {
+                        state.uplink = None;
+                        state.current = None;
+                        break;
+                    }
+                }
+                state.last = Instant::now();
+            }
+            Ok(None) => {
+                state.dial = None;
+                state.pending.clear();
+                state.pending_dest = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.dial = None;
+                state.pending.clear();
+                state.pending_dest = None;
+            }
+        }
+    }
+
+    fn read_relay(association: &Arc<ClassicUdpAssociation>, buf: &mut Vec<u8>) {
+        let Ok(mut state) = association.state.lock() else {
+            return;
+        };
+        if state.retired {
+            return;
+        }
+        let (n, src) = match association.relay.recv_from(buf) {
+            Ok(read) => read,
+            Err(error) if is_timeout(&error) => return,
+            Err(_) => {
+                state.retired = true;
+                return;
+            }
+        };
+        if !source_admitted(association.peer, state.pinned, src) {
+            return;
+        }
+        let Some((dest, payload)) = parse_socks_udp_dest(&buf[..n]) else {
+            return;
+        };
+        if payload.is_empty() {
+            return;
+        }
+        pin_source(&mut state.pinned, &association.source, src);
+        state.last = Instant::now();
+        if state.current.as_ref() == Some(&dest) {
+            let failed = state.uplink.is_none()
+                || state
+                    .uplink
+                    .as_mut()
+                    .is_some_and(|uplink| !write_udp_datagram(&mut *uplink.write, payload));
+            if failed {
+                state.uplink = None;
+                state.current = None;
+            }
+            return;
+        }
+        let dialing = state.dial.is_some() && state.pending_dest.as_ref() == Some(&dest);
+        if dialing {
+            state.pending.push(payload.to_vec());
+            return;
+        }
+        state.uplink = None;
+        state.current = None;
+        state.dial = None;
+        state.pending.clear();
+        state.pending.push(payload.to_vec());
+        state.pending_dest = Some(dest.clone());
+        state.dial = Some(Self::start_dial(association, dest));
+    }
+
+    fn read_uplink(
+        association: &Arc<ClassicUdpAssociation>,
+        buf: &mut Vec<u8>,
+        reply: &mut Vec<u8>,
+    ) {
+        let Ok(mut state) = association.state.lock() else {
+            return;
+        };
+        if state.retired {
+            return;
+        }
+        let Some(mut uplink) = state.uplink.take() else {
+            return;
+        };
+        if uplink.answer {
+            if read_vless_response(&mut uplink.read).is_none() {
+                state.current = None;
+                return;
+            }
+            uplink.answer = false;
+            state.uplink = Some(uplink);
+            return;
+        }
+        let Some(n) = read_udp_datagram(&mut uplink.read, buf) else {
+            state.current = None;
+            return;
+        };
+        let source = association.source.lock().ok().and_then(|slot| *slot);
+        if let Some(source) = source {
+            reply.clear();
+            let out = socks_udp_frame(reply, &uplink.target, &buf[..n]);
+            let _ = association.relay.send_to(out, source);
+        }
+        state.uplink = Some(uplink);
+    }
+
+    fn retire(association: &Arc<ClassicUdpAssociation>) {
+        if let Ok(mut state) = association.state.lock() {
+            state.retired = true;
+            state.uplink = None;
+            state.current = None;
+            state.pending.clear();
+            state.pending_dest = None;
+            state.dial = None;
+        }
+    }
+
+    fn run(&'static self) {
+        use std::os::fd::AsRawFd as _;
+        let mut buf = udp_buffer();
+        let mut reply = Vec::with_capacity(UDP_BUF);
+        let mut associations: Vec<Arc<ClassicUdpAssociation>> = Vec::new();
+        loop {
+            if let Ok(mut live) = self.associations.lock() {
+                live.retain(|association| {
+                    association.state.lock().is_ok_and(|state| !state.retired)
+                });
+                associations.clone_from(&live);
+            }
+            if associations.is_empty() {
+                thread::sleep(RELAY_POLL);
+                continue;
+            }
+            for association in &associations {
+                Self::settle_dial(association);
+            }
+            let mut fds: Vec<libc::pollfd> = Vec::new();
+            let mut owners: Vec<(usize, u8)> = Vec::new();
+            let mut dialing = false;
+            for (at, association) in associations.iter().enumerate() {
+                let Ok(state) = association.state.lock() else {
+                    continue;
+                };
+                dialing |= state.dial.is_some();
+                fds.push(libc::pollfd {
+                    fd: association.relay.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                owners.push((at, 0));
+                let Ok(control) = association.control.lock() else {
+                    continue;
+                };
+                fds.push(libc::pollfd {
+                    fd: control.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                owners.push((at, 1));
+                if let Some(uplink) = state.uplink.as_ref() {
+                    fds.push(libc::pollfd {
+                        fd: uplink.fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    owners.push((at, 2));
+                }
+            }
+            let timeout = if dialing { RELAY_POLL } else { UDP_POLL };
+            // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
+            let ready = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+                    libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX),
+                )
+            };
+            if ready > 0 {
+                for (at, fd) in fds.iter().enumerate() {
+                    if fd.revents == 0 {
+                        continue;
+                    }
+                    let (index, kind) = owners[at];
+                    let association = &associations[index];
+                    if kind != 2
+                        && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                    {
+                        Self::retire(association);
+                        continue;
+                    }
+                    match kind {
+                        0 if fd.revents & libc::POLLIN != 0 => {
+                            Self::read_relay(association, &mut buf);
+                        }
+                        1 => {
+                            let left = association
+                                .control
+                                .lock()
+                                .is_ok_and(|control| peer_left(&control));
+                            if left {
+                                Self::retire(association);
+                            }
+                        }
+                        2 => {
+                            Self::read_uplink(association, &mut buf, &mut reply);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for association in &associations {
+                if let Ok(mut state) = association.state.lock()
+                    && !state.retired
+                    && state.last.elapsed() >= crate::budgets::udp_idle()
+                {
+                    state.retired = true;
+                    state.uplink = None;
+                    state.current = None;
+                }
+            }
+        }
+    }
+}
+
 type UdpGlobal = HashMap<[u8; ferrox_core::mux::GLOBAL_ID], u16>;
 
 /// Whether the session that owns this table has stopped reading; a poisoned table reads as gone.
@@ -22211,17 +22642,63 @@ struct UdpUplink {
     done: RelayEnd,
 }
 
+enum UdpRead {
+    Raw(Connection),
+    Boxed(Box<dyn Read + Send>),
+}
+
+impl Read for UdpRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(read) => read.read(buf),
+            Self::Boxed(read) => read.read(buf),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl UdpRead {
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd as _;
+        match self {
+            Self::Raw(read) => Some(read.as_raw_fd()),
+            Self::Boxed(_) => None,
+        }
+    }
+}
+
+struct UdpParts {
+    read: UdpRead,
+    write: Box<dyn Write + Send>,
+    close: Arc<dyn Fn() + Send + Sync>,
+    answer: bool,
+}
+
 fn dial_udp_uplink(
     vless: &VlessOut,
     dest: &SocketAddr,
     relay: &UdpSocket,
     source: Arc<Mutex<Option<SocketAddr>>>,
 ) -> Option<UdpUplink> {
-    if !vless_udp_target_allowed(vless, dest) {
-        return None;
-    }
     if matches!(vless.carrier, Carrier::Quic) {
         return dial_quic_udp_uplink(vless, dest, relay, source);
+    }
+    let parts = dial_udp_uplink_parts(vless, dest)?;
+    let Ok(udp_send) = relay.try_clone() else {
+        return None;
+    };
+    let done = spawn_udp_uplink_reader(parts.read, udp_send, source, *dest, parts.answer);
+    Some(UdpUplink {
+        write: parts.write,
+        close: parts.close,
+        target: *dest,
+        done,
+    })
+}
+
+fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts> {
+    if !vless_udp_target_allowed(vless, dest) {
+        return None;
     }
     if !matches!(vless.carrier, Carrier::Raw(_) | Carrier::Xhttp { .. }) {
         return None;
@@ -22229,7 +22706,7 @@ fn dial_udp_uplink(
     let server = resolve_outbound(&vless.address, vless.port)?;
     let mask = vless.carrier.tcp_mask();
     let header = vless_header(&vless.id, 2, &Destination::from(*dest));
-    let (read, write, close, deferred): (Box<dyn Read + Send>, Box<dyn Write + Send>, _, bool) =
+    let (read, write, close, deferred): (UdpRead, Box<dyn Write + Send>, _, bool) =
         if let Carrier::Raw(_) = &vless.carrier {
             let uplink = dial_or_report(&server)?.with_mask(mask);
             if let Some(reality) = vless.reality.as_deref() {
@@ -22246,13 +22723,13 @@ fn dial_udp_uplink(
                 raw.set_read_timeout(Some(SESSION_POLL)).ok()?;
                 session.write_all(&header).ok()?;
                 let close = connection_closer(&raw);
-                let (read, write): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
+                let (read, write): (UdpRead, Box<dyn Write + Send>) =
                     match driven_halves_answering(session, RELAY_POLL, Arc::new(|| {})) {
                         Ok(Half::Split { read, write }) => (
-                            Box::new(
+                            UdpRead::Boxed(Box::new(
                                 read.into_inner()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            ),
+                            )),
                             Box::new(
                                 write
                                     .into_inner()
@@ -22273,13 +22750,18 @@ fn dial_udp_uplink(
                 };
                 sealed.write_all(&header).ok()?;
                 let (reader, writer) = sealed.into_split()?;
-                (Box::new(reader), Box::new(writer), close, true)
+                (
+                    UdpRead::Boxed(Box::new(reader)),
+                    Box::new(writer),
+                    close,
+                    true,
+                )
             } else {
                 let mut uplink = uplink;
                 uplink.write_all(&header).ok()?;
                 let read = uplink.try_clone().ok()?;
                 let close = connection_closer(&uplink);
-                (Box::new(read), Box::new(uplink), close, true)
+                (UdpRead::Raw(read), Box::new(uplink), close, true)
             }
         } else {
             // An association rides the same xHTTP session a flow would, and the handshake's ALPN picks the head.
@@ -22307,17 +22789,13 @@ fn dial_udp_uplink(
             };
             // The reply is the association's acceptance; a datagram read here would eat it.
             read_vless_response(&mut *read)?;
-            (read, write, close, false)
+            (UdpRead::Boxed(read), write, close, false)
         };
-    let Ok(udp_send) = relay.try_clone() else {
-        return None;
-    };
-    let done = spawn_udp_uplink_reader(read, udp_send, source, *dest, deferred);
-    Some(UdpUplink {
+    Some(UdpParts {
+        read,
         write,
         close,
-        target: *dest,
-        done,
+        answer: deferred,
     })
 }
 
@@ -22514,7 +22992,7 @@ fn dial_quic_udp_uplink(
         pooled.cancel();
         return None;
     };
-    let done = spawn_udp_uplink_reader(read, udp_send, source, *dest, false);
+    let done = spawn_udp_uplink_reader(UdpRead::Boxed(read), udp_send, source, *dest, false);
     let close_stream = pooled.stream_handle();
     let pooled = Mutex::new(Some(pooled));
     let close = Arc::new(move || {
@@ -22531,7 +23009,7 @@ fn dial_quic_udp_uplink(
 
 /// `answer` is true when the response header is still unread by the dial, as on the raw carrier whose server may hold it until the first datagram; the xhttp and QUIC carriers read it before dialing returns and pass false.
 fn spawn_udp_uplink_reader(
-    read: Box<dyn Read + Send>,
+    read: UdpRead,
     udp: UdpSocket,
     source: Arc<Mutex<Option<SocketAddr>>>,
     target: SocketAddr,
@@ -34555,15 +35033,15 @@ fn serve_udp_lane_with(
         }
         // Every carrier whose mux pool is open takes the same datagram lane: one XUDP flow per destination, framed by the carrier the opener dialled.
         Outbound::Vless(vless) if vless.mux.udp_manager().is_some() => {
-            serve_socks_udp_vless(relay, vless, peer);
+            serve_socks_udp_vless(relay, vless, peer, associate);
         }
         Outbound::Vless(vless) if matches!(vless.carrier, Carrier::Quic) => {
-            serve_socks_udp_vless(relay, vless, peer);
+            serve_socks_udp_vless(relay, vless, peer, associate);
         }
         Outbound::Vless(vless)
             if matches!(vless.carrier, Carrier::Raw(_)) && vless.tls.is_none() =>
         {
-            serve_socks_udp_vless(relay, vless, peer);
+            serve_socks_udp_vless(relay, vless, peer, associate);
         }
         Outbound::Vless(vless) if matches!(vless.carrier, Carrier::Hysteria(_)) => {
             // The datagram lane carries UDP flows the same way it carries TCP ones: one association per destination, ids never reused on the connection.
@@ -37075,10 +37553,43 @@ fn vless_udp_target_allowed(vless: &VlessOut, dest: &SocketAddr) -> bool {
     allowed
 }
 
-fn serve_socks_udp_vless(relay: &UdpSocket, vless: &VlessOut, peer: Option<IpAddr>) {
+fn serve_socks_udp_vless(
+    relay: &UdpSocket,
+    vless: &VlessOut,
+    peer: Option<IpAddr>,
+    associate: Option<&Connection>,
+) {
     if vless.mux.udp_manager().is_some() {
         return serve_socks_udp_vless_xudp(relay, vless, peer);
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(associate) = associate
+            && matches!(vless.carrier, Carrier::Raw(_))
+            && vless.tls.is_none()
+            && vless.reality.is_none()
+            && vless.encryption.is_none()
+            && let (Ok(relay), Ok(control)) = (relay.try_clone(), associate.try_clone())
+        {
+            let send_through = SEND_THROUGH.with(std::cell::Cell::get);
+            let sockopts = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
+            let strategy = TARGET_STRATEGY.with(std::cell::Cell::get);
+            let cancel = DIAL_CANCEL.with(|cell| cell.borrow().clone());
+            ClassicUdpReactor::global().register(
+                relay,
+                control,
+                vless.clone(),
+                peer,
+                send_through,
+                sockopts,
+                strategy,
+                cancel,
+            );
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = associate;
     let source: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let mut uplink: Option<UdpUplink> = None;
     let mut buf = udp_buffer();
@@ -63668,7 +64179,7 @@ mod tests {
     fn assert_vless_udp_echo_with(tag: &str, vless: &VlessOut, udp: &UdpSocket) {
         let vless = vless.clone();
         assert_udp_echo_association(tag, udp, move |relay| {
-            serve_socks_udp_vless(relay, &vless, None);
+            serve_socks_udp_vless(relay, &vless, None, None);
         });
     }
 
@@ -69446,7 +69957,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -69548,7 +70059,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -69621,7 +70132,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -69862,7 +70373,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let attacker = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let mut head = Vec::new();
