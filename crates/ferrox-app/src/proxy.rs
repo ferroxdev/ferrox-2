@@ -38295,26 +38295,39 @@ fn relay_handoff_with(
         relay_vectored_direct(client_read, target_write, target_read, client_write);
         return;
     }
-    // A descriptor fast path cannot cross the mask, a copy-mode outbound keeps the lane pool, and only the Linux pump strips the answer the raw VLESS dial has not seen.
+    // On Linux the pump carries splice and the readiness seam carries the buffered copy, so a metered leg keeps the lane pool.
     #[cfg(target_os = "linux")]
-    let fast = splice
-        && !target_write.masked()
+    if !target_write.masked()
         && !client_write.masked()
         && !client_read.metered()
         && !target_read.metered()
-        && poll_available();
+    {
+        if splice && poll_available() {
+            let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
+            return;
+        }
+        if !splice && poll_copy::available() {
+            let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
+            let _ends = poll_copy::handoff(
+                client_read,
+                target_write,
+                target_read,
+                client_write,
+                answer,
+                session,
+            );
+            return;
+        }
+    }
     #[cfg(not(target_os = "linux"))]
-    let fast = splice
+    if splice
         && answer.is_none()
         && !target_write.masked()
         && !client_write.masked()
         && !client_read.metered()
         && !target_read.metered()
-        && poll_available();
-    if fast {
-        #[cfg(target_os = "linux")]
-        let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
-        #[cfg(not(target_os = "linux"))]
+        && poll_available()
+    {
         let _ends = poll_handoff(client_read, target_write, target_read, client_write);
         return;
     }
@@ -38594,7 +38607,14 @@ fn poll_handoff(
     target_read: Connection,
     client_write: Connection,
 ) -> (RelayEnd, RelayEnd) {
-    poll_copy::handoff(client_read, target_write, target_read, client_write)
+    poll_copy::handoff(
+        client_read,
+        target_write,
+        target_read,
+        client_write,
+        None,
+        None,
+    )
 }
 
 /// The direct Windows relay moves a pooled window batch through one `WSARecv` and one `WSASend`.
@@ -91447,10 +91467,9 @@ end
 /// The readiness seam on the hosts without `splice`: the same fixed worker set and the same
 /// one-wake drives-both-legs shape as the Linux pump, with a buffered copy where the descriptor
 /// cannot cross a pipe. A leg parks in `poll`, not in `read`, so the thread a flow costs is the
-/// worker that has work, not one per direction.
-#[cfg(not(target_os = "linux"))]
+/// worker that has work, not one per direction. A copy-mode relay uses it on every host.
 mod poll_copy {
-    use super::{Connection, RelayBuf, RelayEnd, Shutdown};
+    use super::{AnswerHooks, Connection, RelayBuf, RelayEnd, Shutdown, TrackedSession};
     use std::io::{self, Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -91677,6 +91696,25 @@ mod poll_copy {
         }
     }
 
+    /// The VLESS `[version, 0]` answer, held out of the copy before the first payload byte
+    /// leaves: the buffered leg strips it from the read that first carries it, so an upload-only
+    /// flow relays at once and a server that withholds its answer holds no thread of the dial's.
+    struct StripAnswer {
+        head: [u8; 2],
+        filled: usize,
+        hooks: Option<AnswerHooks>,
+    }
+
+    impl StripAnswer {
+        fn new(hooks: AnswerHooks) -> Self {
+            Self {
+                head: [0; 2],
+                filled: 0,
+                hooks: Some(hooks),
+            }
+        }
+    }
+
     struct Direction {
         src: Connection,
         dst: Connection,
@@ -91685,6 +91723,8 @@ mod poll_copy {
         off: usize,
         src_at_eof: bool,
         ended: bool,
+        /// A pending answer the copy must not drain past.
+        answer: Option<StripAnswer>,
         /// The stall budget this direction was born with, as the copying leg read it once per leg.
         stall_budget: Duration,
         /// The first write that found no room, cleared by the next byte the destination takes.
@@ -91701,9 +91741,16 @@ mod poll_copy {
                 off: 0,
                 src_at_eof: false,
                 ended: false,
+                answer: None,
                 stall_budget: crate::budgets::relay_stall(),
                 stalled: None,
             }
+        }
+
+        /// Hand this direction the answer a lane would have stripped before relaying.
+        fn answering(mut self, answer: Option<AnswerHooks>) -> Self {
+            self.answer = answer.map(StripAnswer::new);
+            self
         }
 
         fn can_ingest(&self) -> bool {
@@ -91711,7 +91758,43 @@ mod poll_copy {
         }
 
         fn can_drain(&self) -> bool {
-            !self.ended && self.off < self.filled
+            !self.ended && self.off < self.filled && self.answer.is_none()
+        }
+
+        /// Strip the answer the copy holds before the first payload byte drains. Returns false
+        /// when the flow must stop: the peer closed or refused before its answer was whole.
+        fn strip_answer(&mut self) -> bool {
+            let Some(mut answer) = self.answer.take() else {
+                return true;
+            };
+            while answer.filled < answer.head.len() && self.off < self.filled {
+                let at = answer.filled;
+                let take = (answer.head.len() - at).min(self.filled - self.off);
+                answer.head[at..at + take]
+                    .copy_from_slice(&self.bytes.prefix(self.filled)[self.off..self.off + take]);
+                self.off += take;
+                answer.filled += take;
+            }
+            if answer.filled < answer.head.len() {
+                if !self.src_at_eof {
+                    self.answer = Some(answer);
+                    return true;
+                }
+                self.answer = Some(answer);
+                self.abandon();
+                return false;
+            }
+            let acceptable = answer.hooks.is_none()
+                || ferrox_core::vless::VlessLink::decode_response_header(&answer.head).is_ok();
+            if acceptable {
+                if let Some(hooks) = answer.hooks.take() {
+                    (hooks.success)();
+                }
+                return true;
+            }
+            self.answer = Some(answer);
+            self.abandon();
+            false
         }
 
         fn advance(&mut self) {
@@ -91738,6 +91821,9 @@ mod poll_copy {
                             return;
                         }
                     }
+                }
+                if !self.strip_answer() {
+                    return;
                 }
                 while self.off < self.filled {
                     match self.dst.write(&self.bytes.prefix(self.filled)[self.off..]) {
@@ -91800,6 +91886,9 @@ mod poll_copy {
     struct Flow {
         directions: Vec<Direction>,
         done: Vec<mpsc::Sender<Result<(), ()>>>,
+        /// The accepted session the lane path would hold for the relay's life, so a shutdown can
+        /// still shut this socket down after the setup thread returns.
+        session: Option<TrackedSession>,
     }
 
     impl Flow {
@@ -91816,6 +91905,7 @@ mod poll_copy {
 
     impl Drop for Flow {
         fn drop(&mut self) {
+            let _ = self.session.take();
             // Restore blocking before the joiner wakes; a duplicate shares the descriptor's status flags.
             for direction in &self.directions {
                 let _ = direction.src.set_nonblocking(false);
@@ -91971,6 +92061,8 @@ mod poll_copy {
         target_write: Connection,
         target_read: Connection,
         client_write: Connection,
+        answer: Option<AnswerHooks>,
+        session: Option<TrackedSession>,
     ) -> (RelayEnd, RelayEnd) {
         let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
         let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
@@ -91979,7 +92071,8 @@ mod poll_copy {
                 let _ = connection.set_nonblocking(false);
             }
             std::thread::spawn(move || {
-                super::relay_owned(client_read, target_write, target_read, client_write, None);
+                let _session = session;
+                super::relay_owned(client_read, target_write, target_read, client_write, answer);
                 let _ = first_tx.send(Ok(()));
                 let _ = second_tx.send(Ok(()));
             });
@@ -91987,10 +92080,11 @@ mod poll_copy {
         }
         let worker = next();
         let first = Direction::new(client_read, target_write);
-        let second = Direction::new(target_read, client_write);
+        let second = Direction::new(target_read, client_write).answering(answer);
         worker.push(Flow {
             directions: vec![first, second],
             done: vec![first_tx, second_tx],
+            session,
         });
         (first_rx, second_rx)
     }
