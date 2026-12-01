@@ -12194,6 +12194,7 @@ impl MuxUdpReactor {
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run(&'static self) {
         use std::os::fd::AsRawFd as _;
         let mut buf = udp_buffer();
@@ -12461,7 +12462,7 @@ impl ClassicUdpReactor {
                 };
                 state.uplink = Some(uplink);
                 state.current = Some(dest);
-                let pending: Vec<Vec<u8>> = state.pending.drain(..).collect();
+                let pending = std::mem::take(&mut state.pending);
                 for payload in pending {
                     if state.uplink.is_none() {
                         break;
@@ -12478,21 +12479,16 @@ impl ClassicUdpReactor {
                 }
                 state.last = Instant::now();
             }
-            Ok(None) => {
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 state.dial = None;
                 state.pending.clear();
                 state.pending_dest = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                state.dial = None;
-                state.pending.clear();
-                state.pending_dest = None;
-            }
         }
     }
 
-    fn read_relay(association: &Arc<ClassicUdpAssociation>, buf: &mut Vec<u8>) {
+    fn read_relay(association: &Arc<ClassicUdpAssociation>, buf: &mut [u8]) {
         let Ok(mut state) = association.state.lock() else {
             return;
         };
@@ -12544,11 +12540,7 @@ impl ClassicUdpReactor {
         state.dial = Some(Self::start_dial(association, dest));
     }
 
-    fn read_uplink(
-        association: &Arc<ClassicUdpAssociation>,
-        buf: &mut Vec<u8>,
-        reply: &mut Vec<u8>,
-    ) {
+    fn read_uplink(association: &Arc<ClassicUdpAssociation>, buf: &mut [u8], reply: &mut Vec<u8>) {
         let Ok(mut state) = association.state.lock() else {
             return;
         };
