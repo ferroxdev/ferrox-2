@@ -111,24 +111,18 @@ fn huffman() -> &'static Huffman {
     &HUFFMAN
 }
 
-/// Decodes one Huffman-coded string: the 257th entry is the EOS code rather than a symbol, so a block decoding one is malformed, and only the all-ones prefix under eight bits may follow the last symbol. The unread bits sit in one register, refilled a whole word when the register is empty enough, so a symbol costs a shift and a load of the 4096-entry static table beside the probe rows — it answers every code of length `PEEK` or shorter, which is most of the printable ASCII range — and a miss hands the register's high bits to the same serial probe the pre-table decoder ran, for the 13..30-bit codes, without reading a byte for it.
+/// Decodes one Huffman-coded string: the 257th entry is the EOS code rather than a symbol, so a block decoding one is malformed, and only the all-ones prefix under eight bits may follow the last symbol. The unread bits sit in one register, refilled a byte at a time, so a symbol costs a shift and a load of the 4096-entry static table beside the probe rows — it answers every code of length `PEEK` or shorter, which is most of the printable ASCII range — and a miss hands the register's high bits to the same serial probe the pre-table decoder ran, for the 13..30-bit codes, without reading a byte for it.
 pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let table = huffman();
-    out.reserve(decoded_bound(code.len()));
     // The register is left-justified at the next unread bit, so consuming a symbol is one shift, and `held + 8 * (code.len() - cursor)` is the string's remaining bit count at every point of the walk.
     let mut held = 0u64;
     let mut bits = 0usize;
     let mut cursor = 0usize;
     'symbol: loop {
         while bits <= 56 && cursor < code.len() {
-            let space = 64 - bits;
-            let take = (space / 8).min(code.len() - cursor);
-            let mut word = [0u8; 8];
-            word[..take].copy_from_slice(&code[cursor..cursor + take]);
-            let loaded = u64::from_be_bytes(word);
-            held |= (loaded >> (64 - 8 * take)) << (space - 8 * take);
-            bits += 8 * take;
-            cursor += take;
+            held |= u64::from(code[cursor]) << (56 - bits);
+            bits += 8;
+            cursor += 1;
         }
         if bits < PEEK {
             break;
