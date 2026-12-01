@@ -4280,10 +4280,9 @@ mod tests {
         }
     }
 
-    /// One shaped dial per TLS 1.2 record shape — an AEAD, a CBC block, an RC4 stream — each relayed
-    /// one frame both ways. The RC4 preset carries no `key_share`, so its point is drawn at the
-    /// curve the `ServerKeyExchange` names, from that hello's `supported_groups`, and the CBC dial
-    /// also asks for a client certificate, which the walk answers with an empty one.
+    /// One dial per TLS 1.2 record shape — an AEAD, a CBC block, an RC4 stream — each relayed one
+    /// frame both ways. RC4 rides the stock hello because no live preset offers it any more, and
+    /// the CBC dial also asks for a client certificate, which the walk answers with an empty one.
     #[cfg_attr(miri, ignore = "assembles real handshake bytes through ring")]
     #[test]
     fn a_shaped_dial_finishes_every_tls12_record_shape() {
@@ -4296,13 +4295,13 @@ mod tests {
             let mut cfg = client("tls.test", &[]);
             cfg.fingerprint =
                 Some(crate::tls::Fingerprint::resolve(preset).expect("a preset name"));
-            if suite == 0xc007 {
+            let server = Tls12Server::new(suite, group, ask_cert);
+            let mut session = if suite == 0xc007 {
                 cfg.cipher_suites = vec![suite].into();
+                crate::tls::shaped::Session::connect_stock(&cfg, server)
+            } else {
+                crate::tls::shaped::Session::connect(&cfg, server)
             }
-            let mut session = crate::tls::shaped::Session::connect(
-                &cfg,
-                Tls12Server::new(suite, group, ask_cert),
-            )
             .unwrap_or_else(|e| panic!("{preset} at {suite:#06x}: {e}"));
             session
                 .handshake()
