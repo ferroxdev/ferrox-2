@@ -809,6 +809,21 @@ pub fn qpack_connect(target: &str, bearer: &str, out: &mut Vec<u8>) {
 mod tests {
     use super::*;
 
+    /// A Huffman-decoded literal is moved into its field, not copied again: the field's buffer is the decoder's own, where `as_bytes().to_vec()` reallocated it.
+    #[test]
+    fn a_decoded_literal_is_moved_into_its_field() {
+        let literal = Literal::Owned(b"CONNECT".to_vec());
+        let base = {
+            let Literal::Owned(run) = &literal else {
+                unreachable!("built as an owned literal");
+            };
+            run.as_ptr()
+        };
+        let value = literal.into_vec();
+        assert_eq!(value, b"CONNECT".to_vec());
+        assert_eq!(value.as_ptr(), base, "the decoded run moves into the field");
+    }
+
     /// One QPACK literal field line, written the way a peer would write it.
     fn qpack_literal_coded(block: &mut Vec<u8>, name: &str, value: &[u8]) {
         if block.is_empty() {

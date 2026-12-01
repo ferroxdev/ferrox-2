@@ -1159,6 +1159,24 @@ mod tests {
         }
     }
 
+    /// The target is parsed once: the length is read off the address the write already holds, where it used to scan the host again through `request_command_len`.
+    #[test]
+    fn the_request_parses_its_target_once() {
+        let l = VlessLink::parse(BRIEF_LINK).expect("parses");
+        let need = l.request_command_len(Command::Tcp, "192.0.2.53");
+        crate::addr::reset_of_calls();
+        let mut buf = vec![0u8; need];
+        assert_eq!(
+            l.encode_request_into(Command::Tcp, "192.0.2.53", 80, &mut buf),
+            need
+        );
+        assert_eq!(
+            crate::addr::of_calls(),
+            1,
+            "the length and the write share one parse of the target"
+        );
+    }
+
     #[test]
     fn non_vision_header_carries_empty_addons() {
         let l = VlessLink::parse(

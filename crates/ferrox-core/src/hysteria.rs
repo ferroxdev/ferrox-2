@@ -1459,6 +1459,16 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// A field that is already UTF-8 is moved into its header string: the string reuses the run's own buffer, where `from_utf8_lossy(..).into_owned()` copied it even when nothing needed replacing.
+    #[test]
+    fn a_utf8_field_run_is_moved_not_copied() {
+        let bytes = b"curl/8".to_vec();
+        let base = bytes.as_ptr();
+        let text = owned_lossy(bytes);
+        assert_eq!(text.as_str(), "curl/8");
+        assert_eq!(text.as_ptr(), base, "the valid run moves into the string");
+    }
+
     #[test]
     fn the_tcp_frame_type_is_two_bytes_on_the_wire() {
         let mut out = Vec::new();

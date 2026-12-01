@@ -4,6 +4,21 @@ pub const IPV6: u8 = 0x03;
 
 pub const MAX_DOMAIN: usize = 255;
 
+#[cfg(test)]
+std::thread_local! {
+    static ADDR_OF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_of_calls() {
+    ADDR_OF_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn of_calls() -> usize {
+    ADDR_OF_CALLS.with(std::cell::Cell::get)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FamilyError {
     Unknown(u8),
@@ -20,6 +35,8 @@ pub enum Addr<'a> {
 impl<'a> Addr<'a> {
     #[must_use]
     pub fn of(host: &'a str) -> Self {
+        #[cfg(test)]
+        ADDR_OF_CALLS.with(|calls| calls.set(calls.get() + 1));
         let bytes = host.as_bytes();
         // One pass: a ':' selects the IPv6 branch and stops as `contains` did; only an all-`[0-9.]` host can ever parse as IPv4, so a domain skips that doomed call.
         let (mut colon, mut non_v4) = (false, false);
