@@ -6333,13 +6333,13 @@ mod tests {
     /// The reference client pools its xhttp uplink into one h2 connection, and REALITY with no
     /// download settings resolves to `stream-one`: one POST per flow, the same `/share` path, the
     /// request body kept open and the response body carrying the downlink, distinguished only by the
-    /// h2 stream id. The benchmark's `down-8` cell is eight of those streams on one connection, so
-    /// every flow has to be served. The per-connection window bounds the batch below the client's
-    /// 65535 initial connection credit, so a stalled flow is a stream that was never served, not one
-    /// waiting on a grant this client never sends.
+    /// h2 stream id. The benchmark's `down-8` cell is eight of those streams on one connection, and
+    /// the batch crosses the connection's 65535-byte initial window many times, so the peer has to
+    /// replenish the shared connection window as it reads every stream — exactly what a real Go
+    /// client does. A flow that never reaches the bulk is a stream the connection window left behind.
     #[test]
-    fn eight_stream_one_h2_requests_on_one_connection_each_drain_their_downlink() {
-        const BULK: usize = 6000;
+    fn eight_stream_one_h2_downloads_cross_the_shared_connection_window() {
+        const BULK: usize = 200_000;
         const FLOWS: usize = 8;
         let sink = test_bind("127.0.0.1:0").expect("binds sink");
         let sink_addr: SocketAddr = sink.local_addr().expect("addr");
@@ -6374,19 +6374,48 @@ mod tests {
             client.data(up, &header, false);
             flows.push(up);
         }
-        let mut moved = Vec::with_capacity(FLOWS);
-        for (i, up) in flows.into_iter().enumerate() {
-            assert_eq!(client.response_head(up), 200, "flow {i}: no response head");
-            let got = client.response_data(up, BULK);
-            eprintln!("flow {i}: {} of {BULK} bytes", got.len());
-            moved.push(got.len());
+        // Read every stream as its DATA arrives and hand both windows back for the wire bytes just
+        // taken: one blocked stream must never hold the credit the others need to finish.
+        let mut moved = vec![0usize; FLOWS];
+        let mut done = 0;
+        while done < FLOWS {
+            let (len, kind, flags, sid) = read_head_bounded(&mut client.stream)
+                .expect("the server went quiet with streams unserved");
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                client.stream.read_exact(&mut body).expect("body");
+            }
+            match kind {
+                T_PING if flags & F_ACK == 0 && body.len() == 8 => {
+                    write_frame(&mut client.stream, T_PING, F_ACK, 0, &body);
+                    client.stream.flush().expect("flushes");
+                }
+                T_DATA => {
+                    if let Some(i) = flows.iter().position(|flow| *flow == sid)
+                        && moved[i] < BULK
+                    {
+                        let take = (BULK - moved[i]).min(body.len());
+                        moved[i] += take;
+                        if moved[i] == BULK {
+                            done += 1;
+                        }
+                    }
+                    if !body.is_empty() {
+                        let inc = u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes();
+                        write_frame(&mut client.stream, T_WINDOW, 0, sid, &inc);
+                        write_frame(&mut client.stream, T_WINDOW, 0, 0, &inc);
+                        client.stream.flush().expect("flushes");
+                    }
+                }
+                _ => {}
+            }
         }
         drop(client);
         server.join().expect("joins");
         assert_eq!(
             moved,
             vec![BULK; FLOWS],
-            "a pooled stream-one connection left flows unserved: {moved:?}"
+            "the shared connection window left streams behind: {moved:?}"
         );
     }
 
