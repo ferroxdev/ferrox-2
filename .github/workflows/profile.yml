@@ -49,6 +49,7 @@ jobs:
         shell: bash
         env:
           CELL: ${{ inputs.cell }}
+          WIRE_CLIENTS: xray-core
         run: |
           set -uo pipefail
           mkdir -p wire
@@ -56,7 +57,7 @@ jobs:
           tp=$!
           sleep 2
           timeout --kill-after=30s 1200 ./scripts/run-benchmark-matrix.sh \
-            --tier standard --only "$CELL" --engines xray-core \
+            --tier standard --only "$CELL" --engines xray-core,ferrox \
             --repeats 3 --no-build --out wire/out > wire/bench.log 2>&1 || true
           sleep 1
           sudo kill "$tp" 2>/dev/null || true

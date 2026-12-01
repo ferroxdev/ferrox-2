@@ -724,6 +724,12 @@ while read -r id traffic connections iterations payload duration_ms; do
     continue
   }
   cell_engines=(${engines[@]+"${engines[@]}"})
+  if [[ -n "${WIRE_CLIENTS:-}" ]]; then
+    cell_engines=()
+    for wc in ${WIRE_CLIENTS//,/ }; do
+      for have in "${engines[@]}"; do [[ "${have%%=*}" == "$wc" ]] && cell_engines+=("$have"); done
+    done
+  fi
   if [[ "$id" == hysteria-v1-* ]]; then
     cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
   fi
