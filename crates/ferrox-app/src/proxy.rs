@@ -21886,9 +21886,17 @@ fn serve_tun_inbound(
     if spec.tap() && spec.queues() > 1 {
         eprintln!("tun inbound: a `feth` pair carries one queue, so `queues` is ignored");
     }
-    let Ok(devices) = crate::tun::Device::open_all(spec) else {
-        eprintln!("tun inbound: {}", crate::tun::refusal_reason(spec));
-        return None;
+    let devices = match crate::tun::Device::open_all(spec) {
+        Ok(devices) => devices,
+        Err(error) => {
+            eprintln!("tun inbound: could not open the device: {error}");
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!(
+                    "tun inbound: opening a TUN and installing routes needs root (Unix) or Administrator (Windows)"
+                );
+            }
+            return None;
+        }
     };
     let interface = devices
         .first()

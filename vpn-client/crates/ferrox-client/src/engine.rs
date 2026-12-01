@@ -12,6 +12,8 @@
 use crate::bus::EventSink;
 use crate::config::EngineKind;
 use crate::model::{LogLevel, Settings};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +33,7 @@ pub struct Engine {
     socks_port: u16,
     kind: EngineKind,
     config_path: PathBuf,
+    stop_path: PathBuf,
     stopped: AtomicBool,
     recent: Arc<Mutex<Vec<String>>>,
 }
@@ -63,16 +66,31 @@ impl Engine {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        terminate(&mut self.child);
+        let _ = fs::write(&self.stop_path, b"stop");
         let deadline = Instant::now() + STOP_TIMEOUT;
+        let mut exited = false;
         while Instant::now() < deadline {
             match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(_)) | Err(_) => {
+                    exited = true;
+                    break;
+                }
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        if !exited {
+            terminate(&mut self.child);
+            let grace = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < grace {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
             }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = fs::remove_file(&self.stop_path);
         let _ = fs::remove_file(&self.config_path);
     }
 }
@@ -112,9 +130,14 @@ pub fn start(
     let config_path = crate::storage::runtime_dir().join(crate::config::config_filename());
     write_private(&config_path, config_json.as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", config_path.display()))?;
-
-    let mut command = Command::new(&binary);
-    command.arg("run").arg("-c").arg(&config_path);
+    let stop_path = crate::storage::runtime_dir()
+        .join(format!("engine-{}-{socks_port}.stop", std::process::id()));
+    let _ = fs::remove_file(&stop_path);
+    let (mut command, helper) = engine_command(&binary, &config_path, &stop_path, settings)
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&config_path);
+        })?;
+    command.env("FERROX_STOP_FILE", &stop_path);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -125,7 +148,11 @@ pub fn start(
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|error| {
+        let _ = fs::remove_file(&stop_path);
         let _ = fs::remove_file(&config_path);
+        if let Some(helper) = &helper {
+            let _ = fs::remove_file(helper);
+        }
         format!("cannot start {}: {error}", binary.display())
     })?;
     let pid = child.id();
@@ -137,13 +164,22 @@ pub fn start(
         pump(stderr, events.clone(), Arc::clone(&recent), true);
     }
 
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let ready_timeout = if settings.tun {
+        Duration::from_secs(120)
+    } else {
+        READY_TIMEOUT
+    };
+    let deadline = Instant::now() + ready_timeout;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             let tail = recent
                 .lock()
                 .map_or_else(|_| String::new(), |lines| lines.join("\n"));
+            let _ = fs::remove_file(&stop_path);
             let _ = fs::remove_file(&config_path);
+            if let Some(helper) = &helper {
+                let _ = fs::remove_file(helper);
+            }
             return Err(format!(
                 "the engine exited before serving ({status}){}{tail}",
                 if tail.is_empty() { "" } else { ":\n" }
@@ -156,15 +192,22 @@ pub fn start(
         if Instant::now() >= deadline {
             terminate(&mut child);
             let _ = child.wait();
+            let _ = fs::remove_file(&stop_path);
             let _ = fs::remove_file(&config_path);
+            if let Some(helper) = &helper {
+                let _ = fs::remove_file(helper);
+            }
             return Err(format!(
                 "the engine did not answer on 127.0.0.1:{socks_port} within {} s",
-                READY_TIMEOUT.as_secs()
+                ready_timeout.as_secs()
             ));
         }
         thread::sleep(Duration::from_millis(40));
     }
 
+    if let Some(helper) = &helper {
+        let _ = fs::remove_file(helper);
+    }
     events.log(
         LogLevel::Info,
         "engine",
@@ -176,9 +219,130 @@ pub fn start(
         socks_port,
         kind,
         config_path,
+        stop_path,
         stopped: AtomicBool::new(false),
         recent,
     })
+}
+
+/// Builds the engine command. A TUN lane opens a device and edits the host route table, so a GUI
+/// that runs as a normal user asks `sudo` through a graphical askpass instead of failing at `EPERM`.
+fn engine_command(
+    binary: &Path,
+    config_path: &Path,
+    stop_path: &Path,
+    settings: &Settings,
+) -> Result<(Command, Option<PathBuf>), String> {
+    if !settings.tun || already_root() {
+        let mut command = Command::new(binary);
+        command
+            .arg("run")
+            .arg("-c")
+            .arg(config_path)
+            .env("FERROX_STOP_FILE", stop_path);
+        return Ok((command, None));
+    }
+    #[cfg(unix)]
+    {
+        let askpass = write_askpass()?;
+        let sudo = ["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("sudo"));
+        let mut command = Command::new(sudo);
+        command.arg("-A").arg("--").arg("/usr/bin/env");
+        for key in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "FERROX_HOME",
+            "FERROX_CLIENT_DIR",
+            "FERROX_ASSET_DIR",
+            "FERROX_CONF_DIR",
+            "AETHER_PSIPHON_SERVER_ENTRIES",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                push_env(&mut command, key, &value);
+            }
+        }
+        push_env(&mut command, "FERROX_STOP_FILE", stop_path.as_os_str());
+        command.arg(binary).arg("run").arg("-c").arg(config_path);
+        command.env("SUDO_ASKPASS", &askpass);
+        Ok((command, Some(askpass)))
+    }
+    #[cfg(not(unix))]
+    {
+        Err("TUN mode needs administrator rights; restart Ferrox as administrator".to_owned())
+    }
+}
+
+#[cfg(unix)]
+fn push_env(command: &mut Command, key: &str, value: &std::ffi::OsStr) {
+    let mut pair = OsString::from(key);
+    pair.push("=");
+    pair.push(value);
+    command.arg(pair);
+}
+
+#[cfg(unix)]
+fn already_root() -> bool {
+    // SAFETY: `geteuid` takes no arguments and only reads the process credential.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(windows)]
+fn already_root() -> bool {
+    Command::new("net")
+        .arg("session")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn already_root() -> bool {
+    false
+}
+
+/// The graphical password prompt `sudo -A` runs. A headless Unix host has no askpass, so that
+/// case names the terminal command rather than opening a device the engine cannot own.
+#[cfg(unix)]
+fn write_askpass() -> Result<PathBuf, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = crate::storage::runtime_dir().join(format!("askpass-{}.sh", std::process::id()));
+    let script = askpass_script();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    options.mode(0o700);
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    file.write_all(script.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn askpass_script() -> &'static str {
+    "#!/bin/sh
+exec /usr/bin/osascript -e 'display dialog \"Ferrox needs administrator access to open the TUN device.\" default answer \"\" with hidden answer buttons {\"Cancel\", \"OK\"} default button \"OK\"' -e 'text returned of result'
+"
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn askpass_script() -> &'static str {
+    "#!/bin/sh
+if command -v zenity >/dev/null 2>&1; then exec zenity --password --title=\"Ferrox\"; fi
+if command -v kdialog >/dev/null 2>&1; then exec kdialog --password \"Ferrox needs administrator access\"; fi
+printf '%s\n' \"no graphical password prompt is installed; run Ferrox with sudo\" >&2
+exit 1
+"
 }
 
 fn pump<R: std::io::Read + Send + 'static>(
