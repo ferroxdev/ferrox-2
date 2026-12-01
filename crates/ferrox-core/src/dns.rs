@@ -148,8 +148,7 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
         name[0] = b'.';
         len = 1;
     }
-    let qtype = read_u16(msg, at)?;
-    read_u16(msg, at + 2)?;
+    let qtype = (read_u32(msg, at)? >> 16) as u16;
     Some(Question {
         id,
         qtype,
@@ -456,12 +455,12 @@ pub fn reject(id: u16, qtype: u16, name: &[u8], rcode: u16) -> Option<Vec<u8>> {
 /// beneath the rcode's own bits, the way the reference's builder packs its
 /// flags — a rule's rcode past the four flag bits rides into the whole word.
 fn write_header(out: &mut Vec<u8>, id: u16, rcode: u16, questions: u16, answers: u16) {
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&(0x8000u16 | 0x0400 | 0x0100 | 0x0080 | rcode).to_be_bytes());
-    out.extend_from_slice(&questions.to_be_bytes());
-    out.extend_from_slice(&answers.to_be_bytes());
-    out.extend_from_slice(&u16::to_be_bytes(0));
-    out.extend_from_slice(&u16::to_be_bytes(0));
+    let mut head = [0u8; HEADER];
+    head[..2].copy_from_slice(&id.to_be_bytes());
+    head[2..4].copy_from_slice(&(0x8000u16 | 0x0400 | 0x0100 | 0x0080 | rcode).to_be_bytes());
+    head[4..6].copy_from_slice(&questions.to_be_bytes());
+    head[6..8].copy_from_slice(&answers.to_be_bytes());
+    out.extend_from_slice(&head);
 }
 
 #[cfg(test)]
@@ -922,10 +921,11 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
         .filter(Edns::is_some)
         .map_or(0, |edns| 11 + edns.rdata_len());
     let mut out = Vec::with_capacity(HEADER + name.len() + 16 + opt_len);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100u16.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&[0; 6]);
+    let mut head = [0u8; HEADER];
+    head[..2].copy_from_slice(&id.to_be_bytes());
+    head[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+    head[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&head);
     pack_name(&mut out, name)?;
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
