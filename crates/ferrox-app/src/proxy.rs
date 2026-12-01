@@ -40147,8 +40147,8 @@ pub(crate) mod lane_pool {
     /// the cap, not one thread per handshake. Past the queue, or with no worker, a thread carries it.
     const SETUP_OVERFLOW_QUEUE: usize = 4096;
 
-    /// The overflow ceiling: enough handshakes in flight for a burst, four times below the peak a
-    /// thread-per-handshake burst reached, and reused across it.
+    /// The overflow ceiling: twice the cores, floored at eight and capped at thirty-two, so a burst
+    /// reuses a small fixed set of workers instead of one thread per handshake.
     fn setup_burst_cap() -> usize {
         match std::thread::available_parallelism() {
             Ok(count) => (count.get() * 2).clamp(8, 32),
