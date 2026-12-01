@@ -40071,6 +40071,7 @@ pub(crate) mod lane_pool {
 
     static POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static SETUP_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
+    static OVERFLOW_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static DEMUX_POOL: OnceLock<std::sync::Arc<Pool>> = OnceLock::new();
     static BORROWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -40133,14 +40134,27 @@ pub(crate) mod lane_pool {
     #[cfg(not(target_os = "linux"))]
     pub(crate) const SETUP_LANES: usize = 2;
 
-    /// Accepted work past the setup workers waits in this queue; past it the handshake runs on its
-    /// own thread, so a burst is slower, not refused.
+    /// Accepted work past the setup workers waits in this queue; past it the lane joins the bounded
+    /// overflow pool, so a burst is slower, not refused.
     const SETUP_PENDING: usize = 8;
 
     /// Handshakes past the dedicated setup lanes may borrow a relay worker, so a burst keeps four
     /// handshakes in flight without adding threads to the peak; two borrowed lanes leave four relay
     /// workers for the flows behind them.
     const SETUP_BORROW_LANES: usize = 2;
+
+    /// A setup lane the fast pool refuses queues here and reuses these workers, so a burst's peak is
+    /// the cap, not one thread per handshake. Past the queue, or with no worker, a thread carries it.
+    const SETUP_OVERFLOW_QUEUE: usize = 4096;
+
+    /// The overflow ceiling: twice the cores, floored at eight and capped at thirty-two, so a burst
+    /// reuses a small fixed set of workers instead of one thread per handshake.
+    fn setup_burst_cap() -> usize {
+        match std::thread::available_parallelism() {
+            Ok(count) => (count.get() * 2).clamp(8, 32),
+            Err(_) => 8,
+        }
+    }
 
     /// How many steps a lane may take back to back before it rejoins the queue. A cell queues two
     /// lanes per stream against fewer threads, so a lane that never parks while it has bytes holds
@@ -40179,6 +40193,14 @@ pub(crate) mod lane_pool {
     fn setup_pool() -> std::sync::Arc<Pool> {
         std::sync::Arc::clone(
             SETUP_POOL.get_or_init(|| spawn_pool_full(SETUP_LANES, Some(SETUP_PENDING), true)),
+        )
+    }
+
+    fn overflow_pool() -> std::sync::Arc<Pool> {
+        std::sync::Arc::clone(
+            OVERFLOW_POOL.get_or_init(|| {
+                spawn_pool_full(setup_burst_cap(), Some(SETUP_OVERFLOW_QUEUE), true)
+            }),
         )
     }
 
@@ -41254,6 +41276,14 @@ pub(crate) mod lane_pool {
         }
     }
 
+    /// A setup lane the fast pool refuses queues on the bounded overflow pool; only a full queue,
+    /// no worker to start, or a spawn failure leaves it to a thread.
+    fn overflow_lane(lane: Lane) {
+        if let Err(lane) = submit_lane(&overflow_pool(), lane) {
+            spawn_off_pool(lane);
+        }
+    }
+
     /// A setup lane the pool cannot take runs on its own thread; a thread that cannot start completes
     /// the lane where it stands instead of panicking the caller or dropping the rest of its batch.
     fn spawn_off_pool(lane: Lane) {
@@ -41333,8 +41363,8 @@ pub(crate) mod lane_pool {
         submit_to(&demux_pool(), step, complete);
     }
 
-    /// A muxed stream's handshake: queued behind the accept path's setup lanes instead of taking a
-    /// thread of its own for every stream the peer opens.
+    /// A muxed stream's handshake: queued behind the accept path's setup lanes, and its overflow on
+    /// the bounded pool, instead of a thread for every stream the peer opens.
     pub(crate) fn submit_stream_setup(body: impl FnOnce() + Send + 'static) {
         #[cfg(test)]
         let body = crate::budgets::carrying(body);
@@ -41347,13 +41377,13 @@ pub(crate) mod lane_pool {
         });
         let setup = setup_pool();
         if let Err(lane) = submit_to_with(&setup, step, Box::new(|| {}), false) {
-            spawn_off_pool(lane);
+            overflow_lane(lane);
         }
     }
 
     /// A setup lane: the accept path's handshake and dispatch, run once on a pooled worker. It does
     /// not enter `RelayStep`, because its waits are bounded by the handshake budget, not the relay clock.
-    /// A queue that is full runs the lane on its own thread rather than refusing the connection.
+    /// A queue that is full hands the lane to the bounded overflow pool rather than refusing it.
     pub(crate) fn submit_setup(step: Step, complete: Complete) {
         use std::sync::atomic::Ordering::Relaxed;
         let setup = setup_pool();
@@ -41370,12 +41400,12 @@ pub(crate) mod lane_pool {
                 complete();
             });
             if let Err(lane) = submit_to_with(&pool(), step, complete, false) {
-                spawn_off_pool(lane);
+                overflow_lane(lane);
             }
             return;
         }
         if let Err(lane) = submit_to_with(&setup, step, complete, false) {
-            spawn_off_pool(lane);
+            overflow_lane(lane);
         }
     }
 
@@ -41389,13 +41419,20 @@ pub(crate) mod lane_pool {
         complete: Complete,
         relay: bool,
     ) -> Result<(), Lane> {
+        submit_lane(
+            pool,
+            Lane {
+                step,
+                complete: Some(complete),
+                idle: 0,
+                relay,
+            },
+        )
+    }
+
+    fn submit_lane(pool: &std::sync::Arc<Pool>, lane: Lane) -> Result<(), Lane> {
         use std::sync::atomic::Ordering::Relaxed;
-        let lane = Lane {
-            step,
-            complete: Some(complete),
-            idle: 0,
-            relay,
-        };
+        let relay = lane.relay;
         let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.pending.is_some_and(|pending| ready.len() >= pending) {
             return Err(lane);
@@ -41431,7 +41468,7 @@ pub(crate) mod lane_pool {
             } else {
                 // A setup lane reads the body its caller demuxes, so it leaves the caller's thread.
                 for lane in orphaned {
-                    spawn_off_pool(lane);
+                    overflow_lane(lane);
                 }
             }
             return Ok(());
@@ -53783,6 +53820,65 @@ mod tests {
         wake_listener(&stop, &address);
         serving.join().expect("the accept loop stops");
         drop(clients);
+    }
+
+    /// A setup burst queues on the reusable overflow pool, so the process grows to a fixed ceiling
+    /// rather than by one thread per handshake, and every lane still runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setup_burst_queues_on_a_bounded_pool() {
+        if !crate::conn::in_a_quiet_process("proxy::tests::a_setup_burst_queues_on_a_bounded_pool")
+        {
+            return;
+        }
+        // Four times the ceiling leaves no ambiguity between a bounded pool and a thread per lane.
+        let ceiling = 64usize;
+        let burst = ceiling * 4;
+        let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let done = Arc::new(AtomicUsize::new(0));
+        let before = crate::conn::live_threads();
+        for _ in 0..burst {
+            let open = Arc::clone(&open);
+            let done = Arc::clone(&done);
+            lane_pool::submit_setup(
+                Box::new(move || {
+                    let (state, wake) = &*open;
+                    let mut started = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*started {
+                        started = wake
+                            .wait(started)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    lane_pool::Next::Done
+                }),
+                Box::new(move || {
+                    done.fetch_add(1, Ordering::Relaxed);
+                }),
+            );
+        }
+        // Every lane blocks, so the burst's threads and its standing queue both survive this window.
+        thread::sleep(Duration::from_millis(300));
+        let grown = crate::conn::live_threads().saturating_sub(before);
+        let (state, wake) = &*open;
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        wake.notify_all();
+        let until = Instant::now() + Duration::from_secs(10);
+        while done.load(Ordering::Relaxed) < burst && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            done.load(Ordering::Relaxed),
+            burst,
+            "a setup lane was refused or dropped"
+        );
+        assert!(
+            grown <= ceiling,
+            "a {burst}-lane setup burst grew the process by {grown} threads, past {ceiling}: one thread per handshake"
+        );
     }
 
     #[test]
