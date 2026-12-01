@@ -64,10 +64,9 @@ vless-xhttp-down-8|server-threads|1.27|696
 vless-xhttp-streamup-down-8|server-threads|1.29|696
 # Stream-one relays now that the poll is armed, but an idle xray client still leaves the server leg at 0.59x of its ceiling.
 vless-xhttp-streamone-down-8|server|0.59|486|ceiling
-vless-tls-xhttp-h2-down-8|server-threads|1.85|696
-# Serving the xray client's shared stream over the muxed h2 demux leaves the same #696/#486 cost its stream-one and h2 siblings file: the ferrox server itself carries 274 MiB/s under the ferrox client.
-vless-tls-xhttp-h2-streamone-mux-down-8|server|0.46|486|ceiling
-vless-tls-xhttp-h2-streamone-mux-down-8|server-threads|1.70|696
+# The h2 demux parks on its own pool so a full relay cannot starve it (stream-one downlink went 273 to 1211 MiB/s); that pool's two parked lanes raise the server peak, the #696 cost its siblings that share the relay pool avoid by losing the dual-stream leg.
+vless-tls-xhttp-h2-down-8|server-threads|2.07|696
+vless-tls-xhttp-h2-streamone-mux-down-8|server-threads|2.14|696
 # The muxed gRPC server starts one h2 control thread per connection and pays the xray client's small stream window, the same #696 cost its vless and vmess siblings file.
 trojan-grpc-down-8|server-cpu|1.30|696
 trojan-grpc-down-8|server-threads|1.08|696
