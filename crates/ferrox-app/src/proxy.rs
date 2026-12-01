@@ -38295,7 +38295,7 @@ fn relay_handoff_with(
         relay_vectored_direct(client_read, target_write, target_read, client_write);
         return;
     }
-    // A descriptor fast path cannot cross the mask, a copy-mode outbound keeps the lane pool, and only the Linux pump strips the answer the raw VLESS dial has not seen.
+    // A descriptor fast path cannot cross the mask, and only the Linux pump strips the answer the raw VLESS dial has not seen.
     #[cfg(target_os = "linux")]
     let fast = splice
         && !target_write.masked()
@@ -38318,7 +38318,21 @@ fn relay_handoff_with(
         let _ends = poll_handoff(client_read, target_write, target_read, client_write);
         return;
     }
-    // A masked or metered leg needs the buffered copy, and a host without a descriptor pump keeps the lane pool.
+    // Copy keeps the upload that feeds a latency-sensitive server; the bulk reply needs no copy.
+    #[cfg(target_os = "linux")]
+    let reply_splice = !splice
+        && !target_write.masked()
+        && !client_write.masked()
+        && !client_read.metered()
+        && !target_read.metered()
+        && poll_available();
+    #[cfg(target_os = "linux")]
+    if reply_splice {
+        let _ends =
+            poll_handoff_copy_reply(client_read, target_write, target_read, client_write, answer);
+        return;
+    }
+    // A masked or metered leg, a host without the pump, or a pump that cannot arm keeps the lane pool.
     let session = ACCEPTED_SESSION.with(|slot| slot.borrow_mut().take());
     relay_lanes(
         client_read,
@@ -38585,6 +38599,17 @@ fn poll_handoff(
     answer: Option<AnswerHooks>,
 ) -> (RelayEnd, RelayEnd) {
     poll_relay::handoff(client_read, target_write, target_read, client_write, answer)
+}
+
+#[cfg(target_os = "linux")]
+fn poll_handoff_copy_reply(
+    client_read: Connection,
+    target_write: Connection,
+    target_read: Connection,
+    client_write: Connection,
+    answer: Option<AnswerHooks>,
+) -> (RelayEnd, RelayEnd) {
+    poll_relay::handoff_copy_reply(client_read, target_write, target_read, client_write, answer)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -42720,6 +42745,7 @@ fn relay_stream_handoff<A: Read + Write + Send + 'static, B: Read + Write + Send
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn copy_all_memcpy(from: &mut Connection, to: &mut Connection) {
     // Once per leg, outside the byte loop: a budget read per buffer would price the copy.
@@ -91999,7 +92025,7 @@ mod poll_copy {
 #[cfg(target_os = "linux")]
 mod poll_relay {
     use super::{AnswerHooks, Connection, Shutdown, SplicePipe};
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92010,6 +92036,9 @@ mod poll_relay {
     /// Sixteen rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
     /// burst while the sibling direction and a worker's other flows still turn between wakes.
     const MAX_SPLICE_ROUNDS: usize = 16;
+    /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
+    /// holding the worker while its sibling and the other flows wait a turn.
+    const MAX_COPY_ROUNDS: usize = 16;
 
     fn retryable() -> bool {
         matches!(
@@ -92098,12 +92127,11 @@ mod poll_relay {
         }
     }
 
-    /// Every socket the flow splices, not only the half a wake reported: one wake drives
-    /// both legs. Armed while both directions hold a pipe, because a direction without one
-    /// hands its sockets to `copy_all_memcpy`, which ends on the first error and would read
-    /// `EAGAIN` as EOF. Descriptors shared by two directions arm once. A socket that was
-    /// already nonblocking needs no guard; one whose flags cannot be read or written refuses
-    /// the splice and lets the caller fall back to the buffered relay.
+    /// Every socket the flow drives, not only the half a wake reported: one wake moves both
+    /// legs, and a copy-mode upload reads and writes nonblocking on the same pump. Descriptors
+    /// shared by two directions arm once. A socket that was already nonblocking needs no guard;
+    /// one whose flags cannot be read or written refuses the pump and lets the caller fall back
+    /// to the lane pool.
     fn arm_flow(
         client_read: &Connection,
         target_write: &Connection,
@@ -92143,6 +92171,12 @@ mod poll_relay {
         src: Connection,
         dst: Connection,
         pipe: Option<SplicePipe>,
+        /// The user-space window a direction with no pipe copies through: the upload leg of a
+        /// reply-spliced flow keeps the copy that feeds a latency-sensitive server, while the
+        /// bulk reply is the one that crosses zero times.
+        copy: Option<super::RelayBuf>,
+        filled: usize,
+        off: usize,
         pending: usize,
         /// A pending answer the pipe must not drain past.
         answer: Option<StripAnswer>,
@@ -92173,6 +92207,9 @@ mod poll_relay {
                 src,
                 dst,
                 pipe,
+                copy: None,
+                filled: 0,
+                off: 0,
                 pending: 0,
                 answer: None,
                 ingest_stalled: false,
@@ -92189,6 +92226,9 @@ mod poll_relay {
         /// byte capacity is certainly available. With `pending` held the drain keeps
         /// `POLLOUT` armed, which is the wake that frees a slot and re-arms this half.
         fn can_ingest(&self) -> bool {
+            if self.pipe.is_none() {
+                return !self.src_at_eof && self.filled == 0;
+            }
             let has_room = match &self.pipe {
                 Some(pipe) => self.pending < pipe.capacity,
                 None => true,
@@ -92197,6 +92237,9 @@ mod poll_relay {
         }
 
         fn can_drain(&self) -> bool {
+            if self.pipe.is_none() {
+                return self.filled > 0;
+            }
             self.pending > 0 && self.answer.is_none()
         }
 
@@ -92257,15 +92300,91 @@ mod poll_relay {
             false
         }
 
+        /// One turn of a direction with no pipe: read into its own window and write that prefix,
+        /// both nonblocking, so the flow's worker keeps driving its sibling and the other flows.
+        fn advance_copy(&mut self) {
+            if self.pipe.is_some() {
+                return;
+            }
+            if self.copy.is_none() {
+                self.copy = Some(super::RelayBuf::new());
+            }
+            for _ in 0..MAX_COPY_ROUNDS {
+                let mut moved = false;
+                if self.off == self.filled {
+                    self.off = 0;
+                    self.filled = 0;
+                }
+                if self.filled == 0 && !self.src_at_eof {
+                    let read = {
+                        let copy = self.copy.as_mut().expect("a copy direction holds a window");
+                        self.src.read(copy.as_mut())
+                    };
+                    match read {
+                        Ok(0) => self.src_at_eof = true,
+                        Ok(n) => {
+                            if let Some(copy) = self.copy.as_mut() {
+                                let _ = copy.filled(n);
+                            }
+                            self.filled = n;
+                            moved = true;
+                        }
+                        Err(_) if retryable() => {}
+                        Err(_) => {
+                            self.end();
+                            return;
+                        }
+                    }
+                }
+                while self.off < self.filled {
+                    let written = {
+                        let copy = self.copy.as_ref().expect("a copy direction holds a window");
+                        self.dst.write(&copy.prefix(self.filled)[self.off..])
+                    };
+                    match written {
+                        Ok(0) => {
+                            self.end();
+                            return;
+                        }
+                        Ok(n) => {
+                            self.off += n;
+                            self.stalled = None;
+                            moved = true;
+                        }
+                        Err(_) if retryable() => {
+                            self.stalled.get_or_insert_with(std::time::Instant::now);
+                            return;
+                        }
+                        Err(_) => {
+                            self.end();
+                            return;
+                        }
+                    }
+                }
+                if self.off == self.filled {
+                    self.off = 0;
+                    self.filled = 0;
+                    self.stalled = None;
+                }
+                if self.src_at_eof && self.filled == 0 {
+                    self.end();
+                    return;
+                }
+                if !moved {
+                    return;
+                }
+            }
+        }
+
         fn advance(&mut self) {
             if self.ended {
                 return;
             }
-            let Some(pipe) = self.pipe.as_ref() else {
-                super::copy_all_memcpy(&mut self.src, &mut self.dst);
-                self.end();
+            if self.pipe.is_none() {
+                self.advance_copy();
                 return;
-            };
+            }
+            let pipe = self.pipe.as_ref().expect("a piped direction holds a pipe");
             let capacity = pipe.capacity;
             let pipe_read = pipe.fds[0];
             let pipe_write = pipe.fds[1];
@@ -93066,6 +93185,51 @@ mod poll_relay {
         true
     }
 
+    /// Splice the reply and copy the upload: the bulk direction crosses no user-space buffer
+    /// while the direction that feeds a latency-sensitive server keeps the copy default.
+    pub(super) fn handoff_copy_reply(
+        client_read: Connection,
+        target_write: Connection,
+        target_read: Connection,
+        client_write: Connection,
+        answer: Option<super::AnswerHooks>,
+    ) -> (super::RelayEnd, super::RelayEnd) {
+        if let Some(reply_pipe) = SplicePipe::new()
+            && let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
+            && let Some(worker) = next()
+        {
+            let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
+            let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
+            let forward_stall = client_read
+                .policy()
+                .or_else(|| target_write.policy())
+                .and_then(|flow| flow.conn_idle())
+                .unwrap_or_else(crate::budgets::relay_stall);
+            let reply_stall = target_read
+                .policy()
+                .or_else(|| client_write.policy())
+                .and_then(|flow| flow.conn_idle())
+                .unwrap_or_else(crate::budgets::relay_stall);
+            let first = Direction::new(client_read, target_write, None, forward_stall);
+            let second = Direction::new(target_read, client_write, Some(reply_pipe), reply_stall)
+                .answering(answer);
+            worker.push(Job::Splice(Flow {
+                directions: vec![first, second],
+                guards: Some(guards),
+                done: vec![first_tx, second_tx],
+            }));
+            return (first_rx, second_rx);
+        }
+        let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
+        let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
+        std::thread::spawn(move || {
+            super::relay_owned(client_read, target_write, target_read, client_write, answer);
+            let _ = first_tx.send(Ok(()));
+            let _ = second_tx.send(Ok(()));
+        });
+        (first_rx, second_rx)
+    }
+
     /// The arm's truth table, in the two units it mixes: `pending` counts bytes and the
     /// kernel's `EAGAIN` from `splice_to_pipe` counts slots, so a ring that holds bytes with a
     /// stall recorded has byte room and nowhere to put anything. That is the wake the pump must
@@ -93860,6 +94024,65 @@ mod relay_tests {
         let mut up = [0u8; 4];
         peer.read_exact(&mut up)
             .expect("the server reads the upload");
+        assert_eq!(&up, b"ping");
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = peer.shutdown(Shutdown::Both);
+    }
+
+    /// Copy is the default because it feeds a latency-sensitive server, but a download is the
+    /// reply direction and need cross no user-space buffer: the copy dial now splices its reply
+    /// while the upload keeps the copy. Before the reply-splice hand-off this was red — the copy
+    /// dial allocated no pipe at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_dial_splices_the_reply_it_would_have_copied() {
+        let (mut client, client_local, target_local, mut peer) = raw_answer_pair();
+        let succeeded = Arc::new(AtomicBool::new(false));
+        let refused = Arc::new(AtomicBool::new(false));
+        let pipes = splice_pipes_allocated();
+        let spliced = poll_relay::spliced_bytes();
+        relay_handoff_answering(
+            &client_local,
+            &target_local,
+            Box::new({
+                let flag = Arc::clone(&succeeded);
+                move || flag.store(true, Ordering::SeqCst)
+            }),
+            Arc::new({
+                let flag = Arc::clone(&refused);
+                move || flag.store(true, Ordering::SeqCst)
+            }),
+            false,
+        );
+        let allocated = splice_pipes_allocated() - pipes;
+        assert!(
+            allocated >= 1,
+            "the copy dial allocated {allocated} splice pipes: its reply is still copying every \
+             byte through a user-space buffer"
+        );
+        peer.write_all(b"\x00\x00hello")
+            .expect("the server answers with payload");
+        let mut down = [0u8; 5];
+        client
+            .read_exact(&mut down)
+            .expect("the client reads the payload");
+        assert_eq!(&down, b"hello", "the answer reached the client as payload");
+        assert!(
+            poll_relay::spliced_bytes() - spliced >= 7,
+            "the reply crossed the pipe rather than the buffer"
+        );
+        assert!(
+            succeeded.load(Ordering::SeqCst),
+            "a valid answer never reported success"
+        );
+        assert!(
+            !refused.load(Ordering::SeqCst),
+            "a valid answer reported a refusal"
+        );
+        client.write_all(b"ping").expect("the client uploads");
+        let mut up = [0u8; 4];
+        peer.read_exact(&mut up)
+            .expect("the server reads the copy leg's upload");
         assert_eq!(&up, b"ping");
         let _ = client.shutdown(Shutdown::Both);
         let _ = peer.shutdown(Shutdown::Both);
