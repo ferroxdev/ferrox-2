@@ -7464,21 +7464,38 @@ enum PooledReplies {
 }
 
 struct PooledReply {
-    data: Vec<u8>,
+    data: PooledData,
     end: bool,
     credit: usize,
+}
+
+/// A Cool reply is a range into the demux's shared read window; a Sing reply owns its own frame.
+enum PooledData {
+    Cool(crate::muxpool::Slice),
+    Sing(Vec<u8>),
+}
+
+impl std::ops::Deref for PooledData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Cool(slice) => slice,
+            Self::Sing(buf) => buf,
+        }
+    }
 }
 
 impl PooledReplies {
     fn recv(&self) -> Result<PooledReply, std::sync::mpsc::RecvError> {
         match self {
             Self::Cool(replies) => replies.recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: PooledData::Cool(msg.data),
                 end: msg.end,
                 credit: 0,
             }),
             Self::Sing(replies) => replies.recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: PooledData::Sing(msg.data),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -7488,29 +7505,23 @@ impl PooledReplies {
     fn try_recv(&self) -> Option<PooledReply> {
         match self {
             Self::Cool(replies) => replies.try_recv().ok().map(|msg| PooledReply {
-                data: msg.data,
+                data: PooledData::Cool(msg.data),
                 end: msg.end,
                 credit: 0,
             }),
             Self::Sing(replies) => replies.try_recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: PooledData::Sing(msg.data),
                 end: msg.end,
                 credit: msg.credit,
             }),
         }
     }
 
-    /// Hands a written reply's window back to the peer; the Cool carrier has no window to return.
+    /// Hands a written reply's window back to the peer; a Cool window returns itself when its
+    /// last range drops, and a Sing one has nothing to return here.
     fn settle(&self, credit: usize) {
         if let Self::Sing(replies) = self {
             replies.settle(credit);
-        }
-    }
-
-    /// A Cool payload's window is the demux's pooled buffer, so it returns for the next frame.
-    fn recycle(&self, reply: PooledReply) {
-        if let Self::Cool(_) = self {
-            crate::muxpool::give_msg_buf(reply.data);
         }
     }
 }
@@ -25528,14 +25539,12 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
         let mut written = true;
         if !batch.is_empty() {
             let parts: [&[u8]; MUX_DOWN_BATCH] =
-                std::array::from_fn(|at| batch.get(at).map_or(&[][..], |reply| &reply.data[..]));
+                std::array::from_fn(|at| batch.get(at).map_or(&[][..], |reply| &*reply.data));
             written = write_all_parts::<MUX_DOWN_BATCH>(&mut *down, &parts[..batch.len()]).is_ok();
             for reply in &batch {
                 replies.settle(reply.credit);
             }
-            for reply in batch.drain(..) {
-                replies.recycle(reply);
-            }
+            batch.clear();
         }
         for credit in empty.drain(..) {
             replies.settle(credit);
@@ -74650,8 +74659,11 @@ mod tests {
             let data = vec![at; 8 * 1024];
             bases.push(data.as_ptr() as usize);
             want.extend_from_slice(&data);
-            tx.send(crate::muxpool::Msg { data, end: false })
-                .expect("the reply is queued");
+            tx.send(crate::muxpool::Msg {
+                data: data.into(),
+                end: false,
+            })
+            .expect("the reply is queued");
         }
         drop(tx);
         let mut sink = Parts::default();

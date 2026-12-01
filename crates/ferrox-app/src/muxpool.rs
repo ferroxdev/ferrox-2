@@ -33,45 +33,96 @@ pub(crate) struct Uplink {
 
 /// What one demuxed frame hands its flow.
 pub(crate) struct Msg {
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Slice,
     pub(crate) end: bool,
 }
 
-/// A reply's payload leaves the demux thread and returns from the downlink worker, so the same
-/// window is refilled for the next frame instead of asking the allocator for every one.
-const MSG_BUF_MAX: usize = mux::CHUNK_MAX;
-const MSG_POOL_MAX: usize = 64;
-static MSG_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-
-fn take_msg_buf(len: usize) -> Vec<u8> {
-    take_msg_buf_from(&MSG_POOL, len)
+/// A read's whole batch, shared by every reply in it until each writer has drained its range; the
+/// last reference returns the window for the next read. `init` is the watermark
+/// `read_into_tail_room` left, so a reused window zero-fills only what it has not already zeroed.
+struct Arena {
+    buf: Vec<u8>,
+    init: usize,
 }
 
-fn take_msg_buf_from(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
-    if len <= MSG_BUF_MAX
-        && let Ok(mut pool) = pool.lock()
-        && let Some(mut buf) = pool.pop()
-    {
-        buf.clear();
-        return buf;
+impl Drop for Arena {
+    fn drop(&mut self) {
+        give_arena(std::mem::take(&mut self.buf), self.init);
     }
-    Vec::with_capacity(len)
 }
 
-/// Hands a written reply's window back for the next frame; a worker that ended early simply drops it.
-pub(crate) fn give_msg_buf(buf: Vec<u8>) {
-    give_msg_buf_to(&MSG_POOL, buf);
+/// A demuxed payload as the range one read filled for it.
+pub(crate) struct Slice {
+    arena: Arc<Arena>,
+    range: std::ops::Range<usize>,
 }
 
-fn give_msg_buf_to(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
-    if buf.capacity() == 0 || buf.capacity() > MSG_BUF_MAX {
+impl Slice {
+    fn empty() -> Self {
+        static EMPTY: OnceLock<Arc<Arena>> = OnceLock::new();
+        Self {
+            arena: EMPTY
+                .get_or_init(|| {
+                    Arc::new(Arena {
+                        buf: Vec::new(),
+                        init: 0,
+                    })
+                })
+                .clone(),
+            range: 0..0,
+        }
+    }
+}
+
+impl std::ops::Deref for Slice {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.arena.buf[self.range.clone()]
+    }
+}
+
+impl From<Vec<u8>> for Slice {
+    fn from(buf: Vec<u8>) -> Self {
+        let init = buf.len();
+        Self {
+            range: 0..buf.len(),
+            arena: Arc::new(Arena { buf, init }),
+        }
+    }
+}
+
+/// One read window is a whole batch; the pool keeps the largest live windows so the demux does not
+/// ask the allocator once per read.
+const ARENA_POOL_MAX: usize = 8;
+static ARENA_POOL: Mutex<Vec<(Vec<u8>, usize)>> = Mutex::new(Vec::new());
+
+fn take_arena() -> (Vec<u8>, usize) {
+    take_arena_from(&ARENA_POOL)
+}
+
+fn take_arena_from(pool: &Mutex<Vec<(Vec<u8>, usize)>>) -> (Vec<u8>, usize) {
+    if let Ok(mut pool) = pool.lock()
+        && let Some(item) = pool.pop()
+    {
+        return item;
+    }
+    (Vec::with_capacity(READ_ROOM), 0)
+}
+
+fn give_arena(buf: Vec<u8>, init: usize) {
+    give_arena_to(&ARENA_POOL, buf, init);
+}
+
+fn give_arena_to(pool: &Mutex<Vec<(Vec<u8>, usize)>>, mut buf: Vec<u8>, init: usize) {
+    if buf.capacity() < READ_ROOM || buf.capacity() > 4 * READ_ROOM {
         return;
     }
     buf.clear();
     if let Ok(mut pool) = pool.lock()
-        && pool.len() < MSG_POOL_MAX
+        && pool.len() < ARENA_POOL_MAX
     {
-        pool.push(buf);
+        pool.push((buf, init.min(buf.capacity())));
     }
 }
 
@@ -432,7 +483,7 @@ impl Carrier {
         for (_, sink) in table.sinks.drain() {
             if let Sink::Tcp(sender, _) = sink {
                 let _ = sender.try_send(Msg {
-                    data: Vec::new(),
+                    data: Slice::empty(),
                     end: true,
                 });
             }
@@ -447,11 +498,33 @@ impl Carrier {
     }
 
     fn demux(self: Arc<Self>, mut read: Box<dyn Read + Send>) {
-        let mut buf: Vec<u8> = Vec::with_capacity(READ_ROOM);
-        let mut buf_init = 0usize;
-        let mut at = 0;
+        let (mut carry, mut carry_init) = take_arena();
+        let mut pending: Vec<Pending> = Vec::with_capacity(BATCH);
         loop {
-            let mut progressed = false;
+            let mut buf = carry;
+            let mut init = carry_init;
+            // SAFETY: `init` describes `buf`, whose tail this loop owns.
+            match unsafe {
+                crate::proxy::read_into_tail_room(&mut read, &mut buf, &mut init, READ_ROOM)
+            } {
+                Ok(0) => {
+                    self.retire();
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) if crate::proxy::is_timeout(&error) => {
+                    carry = buf;
+                    carry_init = init;
+                    continue;
+                }
+                Err(_) => {
+                    self.retire();
+                    return;
+                }
+            }
+            let origin = buf.as_ptr() as usize;
+            let mut at = 0;
+            pending.clear();
             loop {
                 match mux::decode(&buf[at..], NewTail::Forward) {
                     Err(mux::Error::Short { .. }) => break,
@@ -460,39 +533,41 @@ impl Carrier {
                         return;
                     }
                     Ok((frame, used)) => {
+                        let (off, len) = match frame.data {
+                            Some(data) if !data.is_empty() => {
+                                (data.as_ptr() as usize - origin, data.len())
+                            }
+                            _ => (0, 0),
+                        };
+                        pending.push(Pending {
+                            id: frame.id,
+                            status: frame.status,
+                            target: frame.target.as_ref().and_then(sockaddr),
+                            off,
+                            len,
+                            has_data: frame.data.is_some(),
+                        });
                         at += used;
-                        progressed = true;
-                        self.dispatch(&frame);
                     }
                 }
             }
-            if progressed {
-                if at >= buf.len() {
-                    buf.clear();
-                } else if at > 0 {
-                    buf.drain(..at);
+            if pending.is_empty() {
+                carry = buf;
+                carry_init = init;
+            } else {
+                let (mut next, next_init) = take_arena();
+                next.extend_from_slice(&buf[at..]);
+                let arena = Arc::new(Arena { buf, init });
+                for frame in &pending {
+                    self.deliver(&arena, frame);
                 }
-                at = 0;
-            }
-            // SAFETY: `buf_init` describes `buf`, whose tail this loop owns.
-            match unsafe {
-                crate::proxy::read_into_tail_room(&mut read, &mut buf, &mut buf_init, READ_ROOM)
-            } {
-                Ok(0) => {
-                    self.retire();
-                    return;
-                }
-                Ok(_) => {}
-                Err(error) if crate::proxy::is_timeout(&error) => {}
-                Err(_) => {
-                    self.retire();
-                    return;
-                }
+                carry = next;
+                carry_init = next_init;
             }
         }
     }
 
-    fn dispatch(&self, frame: &mux::Incoming<'_>) {
+    fn deliver(&self, arena: &Arc<Arena>, frame: &Pending) {
         let sink = self
             .table
             .lock()
@@ -501,14 +576,13 @@ impl Carrier {
         let Some(sink) = sink else {
             return;
         };
-        let target = frame.target.as_ref().and_then(sockaddr);
         match sink {
             Sink::Tcp(sender, closed) => {
-                let data = frame.data.unwrap_or(&[]);
-                let mut buf = take_msg_buf(data.len());
-                buf.extend_from_slice(data);
                 let msg = Msg {
-                    data: buf,
+                    data: Slice {
+                        arena: Arc::clone(arena),
+                        range: frame.off..frame.off + frame.len,
+                    },
                     end: frame.status == mux::Status::End,
                 };
                 // A full channel is the app not draining yet: park the demux, so the carrier's own window carries the back-pressure instead of a dropped reply ending the download.
@@ -526,12 +600,22 @@ impl Carrier {
                     self.release(frame.id);
                     return;
                 }
-                if let Some(data) = frame.data {
-                    deliver(data, target);
+                if frame.has_data {
+                    deliver(&arena.buf[frame.off..frame.off + frame.len], frame.target);
                 }
             }
         }
     }
+}
+
+/// A frame decoded from one read, kept until the window that holds it is shared.
+struct Pending {
+    id: u16,
+    status: mux::Status,
+    target: Option<SocketAddr>,
+    off: usize,
+    len: usize,
+    has_data: bool,
 }
 
 /// A frame target as the SOCKS reply header can name it; a name has no address to report.
@@ -786,15 +870,73 @@ mod tests {
     #[test]
     fn a_reply_buffer_returns_to_the_pool() {
         let pool = Mutex::new(Vec::new());
-        let mut buf = take_msg_buf_from(&pool, 64);
+        let (mut buf, init) = take_arena_from(&pool);
         buf.extend_from_slice(&[7u8; 64]);
         let base = buf.as_ptr() as usize;
         let capacity = buf.capacity();
-        give_msg_buf_to(&pool, buf);
-        let got = take_msg_buf_from(&pool, 64);
+        give_arena_to(&pool, buf, init.max(64));
+        let (got, _) = take_arena_from(&pool);
         assert_eq!(got.as_ptr() as usize, base);
         assert_eq!(got.capacity(), capacity);
         assert_eq!(got.len(), 0);
+    }
+
+    /// A read fills one window and every reply it held keeps a range into it, so the payload reaches
+    /// the app without the copy a per-frame buffer paid: the two payloads are `first_len` apart, the
+    /// exact wire distance between them, and not two separate allocations.
+    #[test]
+    fn a_demuxed_batch_hands_one_window_by_pointer() {
+        let peers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&peers);
+        let manager = Manager::with_lifetime(2, LIFETIME, move || {
+            let (mine, peer) = UnixStream::pair().ok()?;
+            let read = mine.try_clone().ok()?;
+            held.lock().ok()?.push(peer);
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(mine),
+                close: Arc::new(|| {}),
+            })
+        });
+        let mut flow = manager.dial(&target()).expect("a flow");
+        let id = flow.id;
+        let replies = flow.take_replies().expect("the flow's replies");
+        let mut wire = Vec::new();
+        let mut first_len = 0;
+        for (at, byte) in [1u8, 2u8].iter().copied().enumerate() {
+            let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
+            let mut frame = Vec::new();
+            let head = keep.encode_header_into(&mut frame);
+            keep.patch_payload_len(&mut frame, head, 64);
+            frame.extend_from_slice(&[byte; 64]);
+            if at == 0 {
+                first_len = frame.len();
+            }
+            wire.extend_from_slice(&frame);
+        }
+        peers
+            .lock()
+            .expect("the peer")
+            .last_mut()
+            .expect("a peer")
+            .write_all(&wire)
+            .expect("the reply burst");
+        let first = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first reply never arrived");
+        let second = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second reply never arrived");
+        let a = first.data.as_ptr() as usize;
+        let b = second.data.as_ptr() as usize;
+        assert_eq!(&first.data[..], &[1u8; 64]);
+        assert_eq!(&second.data[..], &[2u8; 64]);
+        assert!(b > a, "the second frame follows the first in one window");
+        assert_eq!(
+            b - a,
+            first_len,
+            "both payloads are ranges into the one window the read filled"
+        );
     }
 
     fn target() -> mux::Target<'static> {
@@ -1200,7 +1342,7 @@ mod tests {
             let msg = replies
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap_or_else(|_| panic!("reply {at} of {over} never arrived"));
-            assert_eq!(msg.data, vec![at as u8], "reply {at} crossed in order");
+            assert_eq!(&msg.data[..], &[at as u8], "reply {at} crossed in order");
             assert!(!msg.end, "a keep is not an end");
         }
     }
@@ -1253,6 +1395,6 @@ mod tests {
         let msg = other_replies
             .recv_timeout(Duration::from_secs(5))
             .expect("the other flow's reply never arrived");
-        assert_eq!(msg.data, vec![9], "the demux resumed for the other flow");
+        assert_eq!(&msg.data[..], &[9], "the demux resumed for the other flow");
     }
 }
