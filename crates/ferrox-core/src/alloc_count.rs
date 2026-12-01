@@ -47,9 +47,10 @@ pub struct Counts {
 
 /// Counts what the closure allocates on this thread, and only that.
 pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Counts) {
-    if MEASURING.with(|measuring| measuring.replace(true)) {
-        panic!("alloc_count::measure cannot nest on one thread");
-    }
+    assert!(
+        !MEASURING.with(|measuring| measuring.replace(true)),
+        "alloc_count::measure cannot nest on one thread"
+    );
     let _reentry = Reentry;
     let one_at_a_time = BUSY
         .lock()
