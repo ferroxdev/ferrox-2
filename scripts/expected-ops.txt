@@ -204,7 +204,11 @@ append_pem 562
 # (aa2db45, feb11e7): the added code moved this test binary's thin-LTO layout;
 # dns.rs is untouched and the five decisions still walk 4096 times. ops.yml run
 # 44015809956.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 52835258 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 51147698 by math-slice-2: dns.rs packs a query into one buffer,
+# reads its question type and its answer fields through one bounds check, and
+# writes the reply header in one append; the five decisions still walk 4096
+# times and do strictly less work. ops.yml run 46676564979.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 51147698 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
