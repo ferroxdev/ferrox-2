@@ -86,7 +86,7 @@ pub fn enable_proxy(http_port: u16, socks_port: u16) -> Result<(), String> {
             "gsettings",
             &["set", "org.gnome.system.proxy.socks", "port", &socks],
         )?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -121,7 +121,7 @@ pub fn enable_proxy(http_port: u16, socks_port: u16) -> Result<(), String> {
                 "/f",
             ],
         )?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -150,11 +150,11 @@ pub fn disable_proxy() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        return run(
+        run(
             "gsettings",
             &["set", "org.gnome.system.proxy", "mode", "none"],
         )
-        .map(|_| ());
+        .map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {
@@ -172,7 +172,7 @@ pub fn disable_proxy() -> Result<(), String> {
                 "/f",
             ],
         )?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -256,7 +256,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
             "[Desktop Entry]\nType=Application\nName=Ferrox\nExec={} --minimized\nX-GNOME-Autostart-enabled=true\n",
             exe.display()
         );
-        return fs::write(&path, entry).map_err(|error| format!("{}: {error}", path.display()));
+        fs::write(&path, entry).map_err(|error| format!("{}: {error}", path.display()))
     }
     #[cfg(target_os = "windows")]
     {
@@ -287,7 +287,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
                 ],
             );
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -303,11 +303,11 @@ pub fn open_url(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        return run("xdg-open", &[url]).map(|_| ());
+        run("xdg-open", &[url]).map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {
-        return run("cmd", &["/C", "start", "", url]).map(|_| ());
+        run("cmd", &["/C", "start", "", url]).map(|_| ())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -317,23 +317,24 @@ pub fn open_url(url: &str) -> Result<(), String> {
 }
 
 pub fn reveal(path: &Path) -> Result<(), String> {
-    let text = path.display().to_string();
     #[cfg(target_os = "macos")]
     {
+        let text = path.display().to_string();
         run("open", &["-R", &text]).map(|_| ())
     }
     #[cfg(target_os = "linux")]
     {
         let parent = path.parent().unwrap_or(path).display().to_string();
-        return run("xdg-open", &[&parent]).map(|_| ());
+        run("xdg-open", &[&parent]).map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {
-        return run("explorer", &[&format!("/select,{text}")]).map(|_| ());
+        let text = path.display().to_string();
+        run("explorer", &[&format!("/select,{text}")]).map(|_| ())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = text;
+        let _ = path;
         Err("revealing a path is not implemented on this platform".to_owned())
     }
 }
