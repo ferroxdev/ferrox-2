@@ -12267,10 +12267,13 @@ impl MuxUdpReactor {
     }
 }
 
-/// The classic VLESS association's shared reactor: one thread polls every live association's
-/// relay socket and VLESS stream, so eight associations cost one poller instead of eight lanes
+/// The classic VLESS association's shared reactor: a few threads poll every live association's
+/// relay socket and VLESS stream, so eight associations cost four pollers instead of eight lanes
 /// and eight reader threads. The dial itself still runs on the relay pool, so a cold association
-/// does not park the poller behind a handshake.
+/// does not park a poller behind a handshake.
+#[cfg(target_os = "linux")]
+const CLASSIC_UDP_SHARDS: usize = 4;
+
 #[cfg(target_os = "linux")]
 struct ClassicUdpReactor {
     associations: Mutex<Vec<Arc<ClassicUdpAssociation>>>,
@@ -12278,7 +12281,10 @@ struct ClassicUdpReactor {
 }
 
 #[cfg(target_os = "linux")]
-static CLASSIC_UDP_REACTOR: OnceLock<ClassicUdpReactor> = OnceLock::new();
+static CLASSIC_UDP_REACTORS: OnceLock<[ClassicUdpReactor; CLASSIC_UDP_SHARDS]> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static CLASSIC_UDP_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(target_os = "linux")]
 struct ClassicUdpAssociation {
@@ -12364,11 +12370,16 @@ impl ClassicUdpUplink {
 
 #[cfg(target_os = "linux")]
 impl ClassicUdpReactor {
-    fn global() -> &'static Self {
-        CLASSIC_UDP_REACTOR.get_or_init(|| Self {
+    fn new() -> Self {
+        Self {
             associations: Mutex::new(Vec::new()),
             start: std::sync::Once::new(),
-        })
+        }
+    }
+
+    fn global() -> &'static Self {
+        let shards = CLASSIC_UDP_REACTORS.get_or_init(|| std::array::from_fn(|_| Self::new()));
+        &shards[CLASSIC_UDP_NEXT.fetch_add(1, Ordering::Relaxed) % shards.len()]
     }
 
     #[allow(clippy::too_many_arguments)]
