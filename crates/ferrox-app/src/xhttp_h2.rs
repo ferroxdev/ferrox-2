@@ -6330,6 +6330,94 @@ mod tests {
         server.join().expect("joins");
     }
 
+    /// The reference client pools its xhttp uplink into one h2 connection, and REALITY with no
+    /// download settings resolves to `stream-one`: one POST per flow, the same `/share` path, the
+    /// request body kept open and the response body carrying the downlink, distinguished only by the
+    /// h2 stream id. The benchmark's `down-8` cell is eight of those streams on one connection, and
+    /// the batch crosses the connection's 65535-byte initial window many times, so the peer has to
+    /// replenish the shared connection window as it reads every stream — exactly what a real Go
+    /// client does. A flow that never reaches the bulk is a stream the connection window left behind.
+    #[test]
+    fn eight_stream_one_h2_downloads_cross_the_shared_connection_window() {
+        const BULK: usize = 200_000;
+        const FLOWS: usize = 8;
+        let sink = test_bind("127.0.0.1:0").expect("binds sink");
+        let sink_addr: SocketAddr = sink.local_addr().expect("addr");
+        thread::spawn(move || {
+            for _ in 0..FLOWS {
+                let (mut stream, _) = sink.accept().expect("accepts sink");
+                thread::spawn(move || {
+                    let chunk = vec![0x7eu8; BULK];
+                    stream.write_all(&chunk).expect("writes the bulk");
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let mut rest = [0u8; 256];
+                    while stream.read(&mut rest).unwrap_or(0) != 0 {}
+                });
+            }
+        });
+        let (addr, server) = serve_one(test_settings("stream-one"), [0xaau8; 16], 1);
+        let mut client = H2Client::connect(addr);
+        let pad = padding();
+        let header = vless_header(sink_addr.port());
+        let mut flows = Vec::with_capacity(FLOWS);
+        for _ in 0..FLOWS {
+            let up = client.headers(
+                "POST",
+                "/up/",
+                &[
+                    ("referer", pad.as_str()),
+                    ("content-type", "application/grpc"),
+                ],
+                false,
+            );
+            // stream-one keeps the request body open for the tunnel's life; only the downlink ends.
+            client.data(up, &header, false);
+            flows.push(up);
+        }
+        // Hand both windows back for the bytes taken; one blocked stream never holds the others' credit.
+        let mut moved = vec![0usize; FLOWS];
+        let mut done = 0;
+        while done < FLOWS {
+            let (len, kind, flags, sid) = read_head_bounded(&mut client.stream)
+                .expect("the server went quiet with streams unserved");
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                client.stream.read_exact(&mut body).expect("body");
+            }
+            match kind {
+                T_PING if flags & F_ACK == 0 && body.len() == 8 => {
+                    write_frame(&mut client.stream, T_PING, F_ACK, 0, &body);
+                    client.stream.flush().expect("flushes");
+                }
+                T_DATA => {
+                    if let Some(i) = flows.iter().position(|flow| *flow == sid)
+                        && moved[i] < BULK
+                    {
+                        let take = (BULK - moved[i]).min(body.len());
+                        moved[i] += take;
+                        if moved[i] == BULK {
+                            done += 1;
+                        }
+                    }
+                    if !body.is_empty() {
+                        let inc = u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes();
+                        write_frame(&mut client.stream, T_WINDOW, 0, sid, &inc);
+                        write_frame(&mut client.stream, T_WINDOW, 0, 0, &inc);
+                        client.stream.flush().expect("flushes");
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(client);
+        server.join().expect("joins");
+        assert_eq!(
+            moved,
+            vec![BULK; FLOWS],
+            "the shared connection window left streams behind: {moved:?}"
+        );
+    }
+
     /// A session that refuses the dial still owns the downlink stream its carrier opened: leaving that stream open parks the client's next read on a reply that can no longer arrive.
     #[test]
     fn a_refused_session_ends_the_stream_it_parked() {
