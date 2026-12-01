@@ -8872,7 +8872,7 @@ mod tests {
             self.slots
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(id.clone(), (name.to_owned(), String::new(), Vec::new()));
+                .insert(id.clone(), (flatten(name), String::new(), Vec::new()));
             Ok(id)
         }
 
