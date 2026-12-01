@@ -1599,6 +1599,7 @@ struct PeerServer {
 
 pub(crate) struct Datagrams {
     sealed: Vec<u8>,
+    usable: bool,
     session: u64,
     packet: u64,
     sessions: HashMap<u64, ServerUdp>,
@@ -1666,8 +1667,10 @@ impl Datagrams {
 
     pub(crate) fn new() -> Self {
         let mut session = [0u8; 8];
-        let _ = getrandom::fill(&mut session);
-        Self::with_client_session(u64::from_be_bytes(session))
+        let usable = getrandom::fill(&mut session).is_ok();
+        let mut datagrams = Self::with_client_session(u64::from_be_bytes(session));
+        datagrams.usable = usable;
+        datagrams
     }
     /// The client's identity session: `seal` puts it on every request and the server echoes it back, so a reply reader must know it.
     pub(crate) fn client_session(&self) -> u64 {
@@ -1677,6 +1680,7 @@ impl Datagrams {
     pub(crate) fn with_client_session(session: u64) -> Self {
         Self {
             sealed: Vec::new(),
+            usable: true,
             session,
             packet: 0,
             sessions: HashMap::new(),
@@ -1700,6 +1704,9 @@ impl Datagrams {
         dest: &SocketAddr,
         payload: &[u8],
     ) -> Option<&[u8]> {
+        if !self.usable {
+            return None;
+        }
         let key_len = method.key_len();
         if psk.len() != key_len {
             return None;
@@ -1764,6 +1771,9 @@ impl Datagrams {
         dest: &SocketAddr,
         payload: &[u8],
     ) -> Option<&[u8]> {
+        if !self.usable {
+            return None;
+        }
         let final_psk = psks.last()?;
         if method.is_chacha() || psks.len() < 2 {
             return None;
@@ -2033,6 +2043,9 @@ impl Datagrams {
         dest: &SocketAddr,
         payload: &[u8],
     ) -> Option<&[u8]> {
+        if !self.usable {
+            return None;
+        }
         if user_psk.len() != method.key_len() {
             return None;
         }

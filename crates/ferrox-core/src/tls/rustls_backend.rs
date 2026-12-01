@@ -2946,6 +2946,14 @@ fn server_settings(
     if !cfg.send_tickets {
         builder.set_options(boring::ssl::SslOptions::NO_TICKET);
     }
+    if !cfg.cipher_suites.is_empty() {
+        let list = crate::tls::legacy::cipher_list(&cfg.cipher_suites);
+        if !list.is_empty() {
+            builder
+                .set_cipher_list(&list)
+                .map_err(|error| boring_error(&error))?;
+        }
+    }
     if let Some(log) = cfg.master_key_log.clone() {
         builder.set_keylog_callback(move |_, line| log.log_line(line));
     }
