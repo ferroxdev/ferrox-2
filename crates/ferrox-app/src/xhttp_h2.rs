@@ -6330,14 +6330,15 @@ mod tests {
         server.join().expect("joins");
     }
 
-    /// The reference client pools its xhttp uplink into one h2 connection, so the benchmark's
-    /// `down-8` cell is eight request streams on that one connection, not eight connections. Every
-    /// flow has to be served: one session per stream dials its own target and its downlink returns
-    /// the bulk. The per-connection window bounds the whole batch below the client's 65535 initial
-    /// connection credit, so a stalled flow is a stream that was never served, not one waiting on a
-    /// grant this client never sends.
+    /// The reference client pools its xhttp uplink into one h2 connection, and REALITY with no
+    /// download settings resolves to `stream-one`: one POST per flow, the same `/share` path, the
+    /// request body kept open and the response body carrying the downlink, distinguished only by the
+    /// h2 stream id. The benchmark's `down-8` cell is eight of those streams on one connection, so
+    /// every flow has to be served. The per-connection window bounds the batch below the client's
+    /// 65535 initial connection credit, so a stalled flow is a stream that was never served, not one
+    /// waiting on a grant this client never sends.
     #[test]
-    fn eight_vless_h2_streams_on_one_connection_each_drain_their_downlink() {
+    fn eight_stream_one_h2_requests_on_one_connection_each_drain_their_downlink() {
         const BULK: usize = 6000;
         const FLOWS: usize = 8;
         let sink = test_bind("127.0.0.1:0").expect("binds sink");
@@ -6354,31 +6355,29 @@ mod tests {
                 });
             }
         });
-        let (addr, server) = serve_one(test_settings("stream-up"), [0xaau8; 16], 1);
+        let (addr, server) = serve_one(test_settings("stream-one"), [0xaau8; 16], 1);
         let mut client = H2Client::connect(addr);
         let pad = padding();
         let header = vless_header(sink_addr.port());
         let mut flows = Vec::with_capacity(FLOWS);
-        for i in 0..FLOWS {
-            let path = format!("/up/stream-{i}");
-            let down = client.headers("GET", &path, &[("referer", pad.as_str())], true);
-            assert_eq!(client.response_head(down), 200, "flow {i}: no downlink head");
+        for _ in 0..FLOWS {
             let up = client.headers(
                 "POST",
-                &path,
+                "/up/",
                 &[
                     ("referer", pad.as_str()),
                     ("content-type", "application/grpc"),
                 ],
                 false,
             );
-            client.data(up, &header, true);
-            assert_eq!(client.response_head(up), 200, "flow {i}: no uplink head");
-            flows.push(down);
+            // stream-one keeps the request body open for the tunnel's life; only the downlink ends.
+            client.data(up, &header, false);
+            flows.push(up);
         }
         let mut moved = Vec::with_capacity(FLOWS);
-        for (i, down) in flows.into_iter().enumerate() {
-            let got = client.response_data(down, BULK);
+        for (i, up) in flows.into_iter().enumerate() {
+            assert_eq!(client.response_head(up), 200, "flow {i}: no response head");
+            let got = client.response_data(up, BULK);
             eprintln!("flow {i}: {} of {BULK} bytes", got.len());
             moved.push(got.len());
         }
@@ -6387,7 +6386,7 @@ mod tests {
         assert_eq!(
             moved,
             vec![BULK; FLOWS],
-            "a pooled h2 connection left flows unserved: {moved:?}"
+            "a pooled stream-one connection left flows unserved: {moved:?}"
         );
     }
 
