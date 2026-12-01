@@ -13846,14 +13846,14 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
         if let Ok(mut paths) = H2_DIAL_WITNESS.lock() {
             paths.push(settings.path.clone());
         }
-        return crate::xhttp_h2::serve_h2(
-            chained,
-            write,
-            settings,
-            users,
-            freedom,
-            decryption.cloned(),
-        );
+        // The demux outlives the handshake: off the setup lane, so its own accept_core is not queued behind it.
+        let settings = settings.clone();
+        let users = users.to_vec();
+        let decryption = decryption.cloned();
+        spawn_carried(move || {
+            crate::xhttp_h2::serve_h2(chained, write, &settings, &users, freedom, decryption);
+        });
+        return;
     }
     serve_session_xhttp(
         chained,
