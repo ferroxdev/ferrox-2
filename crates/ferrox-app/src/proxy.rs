@@ -91346,9 +91346,9 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// One splice per wake, so a full-duplex flow's sibling direction and a worker's other flows run
-    /// between turns; a burst here starves them for its whole length.
-    const MAX_SPLICE_ROUNDS: usize = 1;
+    /// A pipe the drain empties each round is a sink keeping up, so splicing it again amortizes the
+    /// wake; one that leaves `pending` behind is behind its sink and yields after the first round.
+    const MAX_SPLICE_ROUNDS: usize = 8;
 
     fn retryable() -> bool {
         matches!(
@@ -91676,6 +91676,9 @@ mod poll_relay {
                     return;
                 }
                 if !progressed {
+                    break;
+                }
+                if self.pending > 0 {
                     break;
                 }
             }
