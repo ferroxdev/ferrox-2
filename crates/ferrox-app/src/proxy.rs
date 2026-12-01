@@ -41266,10 +41266,9 @@ pub(crate) mod lane_pool {
     /// A setup lane the fast pool refuses queues on the bounded overflow pool, which reuses its
     /// workers across the burst; only a full queue or a spawn failure starts a thread.
     fn overflow_lane(lane: Lane) {
-        if submit_lane(&overflow_pool(), lane).is_ok() {
-            return;
+        if let Err(lane) = submit_lane(&overflow_pool(), lane) {
+            spawn_off_pool(lane);
         }
-        spawn_off_pool(lane);
     }
 
     /// A setup lane the pool cannot take runs on its own thread; a thread that cannot start completes
