@@ -1010,7 +1010,13 @@ fn allocate_port_range(count: usize) -> Result<Vec<TcpListener>, Error> {
     let ip = local_non_loopback_ipv4()?;
     let mut listeners = Vec::with_capacity(count);
     for _ in 0..count {
-        listeners.push(TcpListener::bind((ip, 0)).map_err(io("allocating a sink port"))?);
+        let listener = TcpListener::bind((ip, 0)).map_err(io("allocating a sink port"))?;
+        if std::env::var_os("FERROX_BENCH_TRACE").is_some() {
+            if let Ok(addr) = listener.local_addr() {
+                eprintln!("bench-trace: sink bind {addr}");
+            }
+        }
+        listeners.push(listener);
     }
     Ok(listeners)
 }
@@ -1204,6 +1210,9 @@ fn measure_once(
     sink_ports.extend(&udp_ports);
     let tcp_targets = sink_targets(ip, &tcp_ports);
     let udp_targets = sink_targets(ip, &udp_ports);
+    if std::env::var_os("FERROX_BENCH_TRACE").is_some() {
+        eprintln!("bench-trace: ip {ip} tcp targets {tcp_targets:?}");
+    }
     // The SOCKS door is loopback: the sinks stay on the non-loopback path, and no unauthenticated proxy is exposed on a LAN address.
     let probe = allocate_port_excluding(Ipv4Addr::LOCALHOST, &sink_ports)?;
     let engine_port = bound_port(&probe)?;
