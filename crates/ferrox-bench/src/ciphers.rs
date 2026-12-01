@@ -62,11 +62,12 @@ fn check_and_time(method: Method, len: usize, plain: &[u8], windows: &mut Vec<Wi
 
 fn round_trip(method: Method, plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let salt = [0x24u8; 32];
-    let mut send = Cipher::new(method, "an-example-shared-password", &salt).expect("derives");
+    let salt = &salt[..method.key_len()];
+    let mut send = Cipher::new(method, "an-example-shared-password", salt).expect("derives");
     let mut sealed = Vec::with_capacity(plain.len() + ferrox_core::shadowsocks::TAG_LEN);
     send.seal_into(plain, &mut sealed).expect("seals");
 
-    let mut recv = Cipher::new(method, "an-example-shared-password", &salt).expect("derives");
+    let mut recv = Cipher::new(method, "an-example-shared-password", salt).expect("derives");
     let mut wire = sealed.clone();
     let opened = recv.open_in_place(&mut wire).expect("opens");
     (sealed, wire[..opened].to_vec())
@@ -74,9 +75,10 @@ fn round_trip(method: Method, plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 fn check_allocs(method: Method, len: usize, plain: &[u8], windows: &mut Vec<Window>) {
     let salt = [0x24u8; 32];
+    let salt = &salt[..method.key_len()];
     let mut staging = Vec::with_capacity(plain.len() + ferrox_core::shadowsocks::TAG_LEN);
-    let mut send = Cipher::new(method, "an-example-shared-password", &salt).expect("derives");
-    let mut recv = Cipher::new(method, "an-example-shared-password", &salt).expect("derives");
+    let mut send = Cipher::new(method, "an-example-shared-password", salt).expect("derives");
+    let mut recv = Cipher::new(method, "an-example-shared-password", salt).expect("derives");
     send.seal_into(plain, &mut staging).expect("seals");
     recv.open_in_place(&mut staging).expect("opens");
 
@@ -107,9 +109,10 @@ fn check_allocs(method: Method, len: usize, plain: &[u8], windows: &mut Vec<Wind
 
 fn time_chunks(method: Method, plain: &[u8]) -> f64 {
     let salt = [0x24u8; 32];
+    let salt = &salt[..method.key_len()];
     let mut staging = Vec::with_capacity(plain.len() + ferrox_core::shadowsocks::TAG_LEN);
-    let mut send = Cipher::new(method, "an-example-shared-password", &salt).expect("derives");
-    let mut recv = Cipher::new(method, "an-example-shared-password", &salt).expect("derives");
+    let mut send = Cipher::new(method, "an-example-shared-password", salt).expect("derives");
+    let mut recv = Cipher::new(method, "an-example-shared-password", salt).expect("derives");
     best_of(ITERS, &mut || {
         staging.clear();
         send.seal_into(

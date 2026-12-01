@@ -476,6 +476,7 @@ pub fn parse_datagram(packet: &[u8]) -> Option<(Bound<'_>, &[u8])> {
 mod tests {
     use std::fmt::Write as _;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
 
@@ -596,6 +597,62 @@ mod tests {
                 &too_long,
                 None,
                 &mut [0u8; 600],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_empty_or_oversized_credential_is_refused() {
+        assert!(catch_unwind(AssertUnwindSafe(|| user_pass(b"", b"p"))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| user_pass(b"u", b""))).is_err());
+        let long = vec![b'u'; NAME4_MAX + 1];
+        assert!(catch_unwind(AssertUnwindSafe(|| user_pass(&long, b"p"))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| user_pass(b"u", &long))).is_err());
+        assert_eq!(user_pass(b"u", b"p"), vec![1, 1, b'u', 1, b'p']);
+    }
+
+    #[test]
+    fn a_nul_in_a_socks4_credential_is_refused() {
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| request4(
+                CMD4_CONNECT,
+                80,
+                [0, 0, 0, 1],
+                b"u\0x",
+                None
+            )))
+            .is_err()
+        );
+        assert!(
+            request4_into(
+                CMD4_CONNECT,
+                80,
+                [0, 0, 0, 1],
+                b"u\0x",
+                None,
+                &mut [0u8; 64],
+            )
+            .is_none()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| request4(
+                CMD4_CONNECT,
+                80,
+                [0, 0, 0, 1],
+                b"u",
+                Some(b"a\0b")
+            )))
+            .is_err()
+        );
+        assert!(
+            request4_into(
+                CMD4_CONNECT,
+                80,
+                [0, 0, 0, 1],
+                b"u",
+                Some(b"a\0b"),
+                &mut [0u8; 64],
             )
             .is_none()
         );

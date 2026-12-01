@@ -515,7 +515,7 @@ fn previous_encode_into(link: &VlessLink, host: &str, port: u16, out: &mut [u8])
     let mut o = 0;
     out[o] = 0;
     o += 1;
-    out[o..o + 16].copy_from_slice(&previous_uuid_bytes(&link.uuid));
+    out[o..o + 16].copy_from_slice(&previous_uuid_bytes(link.uuid()));
     o += 16;
     if is_vision {
         out[o] = PREV_ADDONS.len() as u8;
