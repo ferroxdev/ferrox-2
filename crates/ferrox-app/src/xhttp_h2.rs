@@ -9805,7 +9805,8 @@ mod tests {
     #[test]
     fn the_response_fields_cost_one_pass() {
         let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\nconnection: close\r\n\r\n";
-        assert_eq!(response_fields(head).len(), 3);
+        // `content-length` is hop-by-hop for HTTP/2, so the pair keeps only the status and content-type.
+        assert_eq!(response_fields(head).len(), 2);
         assert_eq!(fields_probe(head, 4), fields_fold(head, 4));
     }
 }
