@@ -163,6 +163,11 @@ fn read_u16(msg: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
+fn read_u32(msg: &[u8], at: usize) -> Option<u32> {
+    let bytes = msg.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// The name packed the way the reference's builder packs it: a root one zero
 /// byte, otherwise every label prefixed and a zero byte after the last.
 fn pack_name(out: &mut Vec<u8>, name: &[u8]) -> Option<()> {
@@ -1000,12 +1005,7 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
         skip_wire_name(msg, &mut at)?;
         let kind = read_u16(msg, at)?;
         read_u16(msg, at.checked_add(2)?)?;
-        let ttl = u32::from_be_bytes([
-            *msg.get(at.checked_add(4)?)?,
-            *msg.get(at.checked_add(5)?)?,
-            *msg.get(at.checked_add(6)?)?,
-            *msg.get(at.checked_add(7)?)?,
-        ]);
+        let ttl = read_u32(msg, at.checked_add(4)?)?;
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
