@@ -927,7 +927,7 @@ define_class!(
                 mtm,
             );
             note.setFrame(rect(0.0, 18.0, 400.0, 18.0));
-            note.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+            note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
             for view in [
                 &kind_label as &NSView,
                 &kind,
@@ -1115,7 +1115,7 @@ impl Controller {
 
         let engine = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         engine.setFrame(rect(220.0, 588.0, 620.0, 16.0));
-        engine.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        engine.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         engine.setTextColor(Some(&NSColor::secondaryLabelColor()));
         stretch_width(&engine);
 
@@ -1137,7 +1137,7 @@ impl Controller {
         brand.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
         let tagline = NSTextField::labelWithString(&NSString::from_str("fast · synchronous"), mtm);
         tagline.setFrame(rect(18.0, 622.0, 170.0, 16.0));
-        tagline.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        tagline.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let mut nav = Vec::new();
         let mut nav_y = 570.0;
@@ -1177,7 +1177,7 @@ impl Controller {
 
         let footer = NSTextField::labelWithString(&NSString::from_str("ferrox-client 0.1"), mtm);
         footer.setFrame(rect(18.0, 20.0, 170.0, 18.0));
-        footer.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        footer.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let home_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
         let profiles_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
@@ -1254,7 +1254,7 @@ impl Controller {
         let popup_label =
             NSTextField::labelWithString(&NSString::from_str("SELECTED PROFILE"), mtm);
         popup_label.setFrame(rect(20.0, 495.0, 300.0, 16.0));
-        popup_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        popup_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let popup = NSPopUpButton::new(mtm);
         popup.setFrame(rect(20.0, 462.0, 450.0, 30.0));
@@ -1285,7 +1285,7 @@ impl Controller {
         ] {
             let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
             label.setFrame(rect(x, y, width, 16.0));
-            label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+            label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
             label.setTextColor(Some(&NSColor::secondaryLabelColor()));
             lane_labels.push(label);
         }
@@ -1407,7 +1407,7 @@ impl Controller {
             mtm,
         );
         foxy_hint.setFrame(rect(20.0, 66.0, 600.0, 18.0));
-        foxy_hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        foxy_hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         foxy_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let favorite = unsafe {
@@ -1485,7 +1485,7 @@ impl Controller {
         let config_status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         config_status.setFrame(rect(450.0, 372.0, 440.0, 18.0));
         stretch_width(&config_status);
-        config_status.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        config_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let traffic_totals = NSTextField::labelWithString(
             &NSString::from_str("0 B uploaded   ·   0 B downloaded   ·   0 connections"),
@@ -1520,14 +1520,14 @@ impl Controller {
 
         let routing_title = NSTextField::labelWithString(&NSString::from_str("ROUTING RULES"), mtm);
         routing_title.setFrame(rect(20.0, 540.0, 300.0, 18.0));
-        routing_title.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        routing_title.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let routing_popup = NSPopUpButton::new(mtm);
         routing_popup.setFrame(rect(20.0, 500.0, 880.0, 30.0));
         stretch_width(&routing_popup);
         let routing_summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         routing_summary.setFrame(rect(20.0, 470.0, 880.0, 20.0));
         stretch_width(&routing_summary);
-        routing_summary.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        routing_summary.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let add_route = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Add"), None, None, mtm)
         };
@@ -1571,7 +1571,7 @@ impl Controller {
         }
         let language_label = NSTextField::labelWithString(&NSString::from_str("LANGUAGE"), mtm);
         language_label.setFrame(rect(20.0, 528.0, 140.0, 16.0));
-        language_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        language_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let theme_popup = NSPopUpButton::new(mtm);
         theme_popup.setFrame(rect(180.0, 500.0, 130.0, 26.0));
         for label in ["System", "Light", "Dark"] {
@@ -1579,7 +1579,7 @@ impl Controller {
         }
         let theme_label = NSTextField::labelWithString(&NSString::from_str("THEME"), mtm);
         theme_label.setFrame(rect(180.0, 528.0, 130.0, 16.0));
-        theme_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        theme_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let mode_popup = NSPopUpButton::new(mtm);
         mode_popup.setFrame(rect(340.0, 500.0, 130.0, 26.0));
         for label in ["System", "TUN", "Manual"] {
@@ -1587,7 +1587,7 @@ impl Controller {
         }
         let mode_label = NSTextField::labelWithString(&NSString::from_str("MODE"), mtm);
         mode_label.setFrame(rect(340.0, 528.0, 130.0, 16.0));
-        mode_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        mode_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let allow_lan = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Allow LAN"),
@@ -1600,7 +1600,7 @@ impl Controller {
         allow_lan.setFrame(rect(660.0, 500.0, 140.0, 24.0));
         let log_level_label = NSTextField::labelWithString(&NSString::from_str("LOG LEVEL"), mtm);
         log_level_label.setFrame(rect(500.0, 528.0, 140.0, 16.0));
-        log_level_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        log_level_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let log_level_popup = NSPopUpButton::new(mtm);
         log_level_popup.setFrame(rect(500.0, 500.0, 130.0, 26.0));
         for level in ["error", "warn", "info", "debug", "trace"] {
@@ -1672,26 +1672,26 @@ impl Controller {
         let tun_exclude_label =
             NSTextField::labelWithString(&NSString::from_str("TUN BYPASS (CIDR)"), mtm);
         tun_exclude_label.setFrame(rect(20.0, 344.0, 400.0, 16.0));
-        tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         tun_exclude.setFrame(rect(20.0, 318.0, 860.0, 26.0));
         tun_exclude.setPlaceholderString(Some(&NSString::from_str("192.168.0.0/16, 10.0.0.0/8")));
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
         socks_label.setFrame(rect(20.0, 400.0, 140.0, 16.0));
-        socks_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        socks_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let socks_port = NSTextField::textFieldWithString(&NSString::from_str("10808"), mtm);
         socks_port.setFrame(rect(20.0, 372.0, 140.0, 26.0));
 
         let http_label = NSTextField::labelWithString(&NSString::from_str("HTTP PORT"), mtm);
         http_label.setFrame(rect(180.0, 400.0, 140.0, 16.0));
-        http_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        http_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let http_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
         http_port.setFrame(rect(180.0, 372.0, 140.0, 26.0));
 
         let latency_label = NSTextField::labelWithString(&NSString::from_str("LATENCY URL"), mtm);
         latency_label.setFrame(rect(340.0, 400.0, 320.0, 16.0));
-        latency_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        latency_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let latency_url = NSTextField::textFieldWithString(
             &NSString::from_str("http://www.gstatic.com/generate_204"),
             mtm,
@@ -1705,7 +1705,7 @@ impl Controller {
 
         let plain_caption = NSTextField::labelWithString(&NSString::from_str("DNS SERVERS"), mtm);
         plain_caption.setFrame(rect(20.0, 270.0, 300.0, 16.0));
-        plain_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        plain_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let plain_field =
             NSTextField::textFieldWithString(&NSString::from_str("1.1.1.1, 8.8.8.8"), mtm);
         plain_field.setFrame(rect(20.0, 244.0, 740.0, 26.0));
@@ -1713,14 +1713,14 @@ impl Controller {
 
         let https_caption = NSTextField::labelWithString(&NSString::from_str("DOH SERVERS"), mtm);
         https_caption.setFrame(rect(20.0, 214.0, 300.0, 16.0));
-        https_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        https_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let https_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         https_field.setFrame(rect(20.0, 188.0, 740.0, 26.0));
         stretch_width(&https_field);
 
         let tls_caption = NSTextField::labelWithString(&NSString::from_str("DOT SERVERS"), mtm);
         tls_caption.setFrame(rect(20.0, 158.0, 300.0, 16.0));
-        tls_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        tls_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tls_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         tls_field.setFrame(rect(20.0, 132.0, 740.0, 26.0));
         stretch_width(&tls_field);
@@ -1794,13 +1794,13 @@ impl Controller {
         let auto_update_label =
             NSTextField::labelWithString(&NSString::from_str("AUTO UPDATE (MIN)"), mtm);
         auto_update_label.setFrame(rect(20.0, 52.0, 120.0, 16.0));
-        auto_update_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        auto_update_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let auto_update = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
         auto_update.setFrame(rect(20.0, 24.0, 80.0, 26.0));
         let update_label =
             NSTextField::labelWithString(&NSString::from_str("UPDATE MANIFEST URL"), mtm);
         update_label.setFrame(rect(150.0, 52.0, 310.0, 16.0));
-        update_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        update_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let update_url = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         update_url.setFrame(rect(150.0, 24.0, 310.0, 26.0));
         stretch_width(&update_url);
@@ -1919,7 +1919,7 @@ impl Controller {
         let subscription_label =
             NSTextField::labelWithString(&NSString::from_str("ADD SUBSCRIPTION URL"), mtm);
         subscription_label.setFrame(rect(20.0, 476.0, 300.0, 16.0));
-        subscription_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        subscription_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let subscription = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         subscription.setFrame(rect(20.0, 440.0, 620.0, 30.0));
@@ -1927,7 +1927,7 @@ impl Controller {
         let subscription_count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         subscription_count.setFrame(rect(20.0, 414.0, 880.0, 18.0));
         stretch_width(&subscription_count);
-        subscription_count.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        subscription_count.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let subscription_button = unsafe {
             NSButton::buttonWithTitle_target_action(
