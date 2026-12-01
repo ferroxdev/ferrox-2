@@ -5081,6 +5081,52 @@ pub(crate) fn add_domain(
     Ok(())
 }
 
+fn add_private_sites(matcher: &mut DomainMatcher, assets: &mut Assets) -> Result<(), String> {
+    for rule in PRIVATE_SITE_RULES {
+        add_domain(matcher, rule, assets)?;
+    }
+    for third in 16..=31 {
+        add_domain(matcher, &format!("domain:{third}.172.in-addr.arpa"), assets)?;
+    }
+    for third in 64..=127 {
+        add_domain(matcher, &format!("domain:{third}.100.in-addr.arpa"), assets)?;
+    }
+    for zone in [
+        "domain:2.0.192.in-addr.arpa",
+        "domain:10.in-addr.arpa",
+        "domain:100.51.198.in-addr.arpa",
+        "domain:113.0.203.in-addr.arpa",
+        "domain:127.in-addr.arpa",
+        "domain:168.192.in-addr.arpa",
+        "domain:254.169.in-addr.arpa",
+        "domain:255.255.255.255.in-addr.arpa",
+        concat!(
+            "domain:1",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0.0.0",
+            ".0",
+            ".ip6.arpa"
+        ),
+        concat!("domain:8.b.d", ".0.1", ".0.0", ".2.ip6.arpa"),
+        "domain:8.e.f.ip6.arpa",
+        "domain:9.e.f.ip6.arpa",
+        "domain:a.e.f.ip6.arpa",
+        "domain:b.e.f.ip6.arpa",
+        "domain:d.e.f.ip6.arpa",
+    ] {
+        add_domain(matcher, zone, assets)?;
+    }
+    Ok(())
+}
+
 fn add_geosite(
     matcher: &mut DomainMatcher,
     file: &str,
@@ -5103,7 +5149,14 @@ fn add_geosite(
         return Err(format!("domain rule `{file}:` names an empty code"));
     }
     let attrs = attrs.to_ascii_lowercase();
-    for entry in assets.site(file, code, &attrs)?.iter() {
+    let private_fallback =
+        file.eq_ignore_ascii_case("geosite.dat") && code.eq_ignore_ascii_case("private");
+    let entries = match assets.site(file, code, &attrs) {
+        Ok(entries) => entries,
+        Err(_) if private_fallback => return add_private_sites(matcher, assets),
+        Err(error) => return Err(error),
+    };
+    for entry in entries.iter() {
         if let Err(error) = matcher.add(entry.kind, Arc::clone(&entry.value)) {
             eprintln!("routing: ignoring an invalid geosite regex: {error}");
         }
@@ -5239,6 +5292,49 @@ const PRIVATE_IPV6_RULES: &[&str] = &[
     "fc00::/7",
     "fe80::/10",
     "ff00::/8",
+];
+
+/// The built-in `geosite:private` names: the special-use domains every resolver serves locally,
+/// the reverse zones for private address space, and the vendor router names that resolve on a LAN.
+const PRIVATE_SITE_RULES: &[&str] = &[
+    "domain:lan",
+    "domain:localdomain",
+    "domain:example",
+    "domain:invalid",
+    "domain:localhost",
+    "domain:test",
+    "domain:local",
+    "domain:home.arpa",
+    "domain:internal",
+    "full:instant.arubanetworks.com",
+    "full:setmeup.arubanetworks.com",
+    "full:asusrouter.com",
+    "full:router.asus.com",
+    "full:www.asusrouter.com",
+    "full:oasisauth.h3c.com",
+    "full:routerlogin.com",
+    "full:www.routerlogin.com",
+    "domain:hiwifi.com",
+    "domain:leike.cc",
+    "domain:my.router",
+    "domain:peiluyou.com",
+    "domain:phicomm.me",
+    "domain:router.ctc",
+    "domain:plex.direct",
+    "domain:localhost.sec.qq.com",
+    "domain:localhost.ptlogin2.qq.com",
+    "full:localhost.weixin.qq.com",
+    "full:localhost.work.weixin.qq.com",
+    "domain:tendawifi.com",
+    "domain:tplinkwifi.net",
+    "full:tplogin.cn",
+    "full:miwifi.com",
+    "full:www.miwifi.com",
+    "domain:zte.home",
+    "domain:ts.net",
+    "full:local.adguard.org",
+    "domain:kis.v2.scr.kaspersky-labs.com",
+    "regexp:^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$",
 ];
 
 fn add_private(
@@ -5702,26 +5798,44 @@ pub(crate) fn is_local_asset(file: &str) -> bool {
 
 pub(crate) fn asset_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    match std::env::var_os("xray.location.asset")
-        .or_else(|| std::env::var_os("XRAY_LOCATION_ASSET"))
-    {
-        Some(dir) => dirs.push(PathBuf::from(dir)),
-        None => {
-            if let Some(parent) = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf))
-            {
-                dirs.push(parent);
-            }
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
         }
+    };
+    if let Some(dir) = std::env::var_os("FERROX_ASSET_DIR") {
+        push(PathBuf::from(dir));
     }
+    if let Some(parent) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        push(parent.clone());
+        #[cfg(target_os = "macos")]
+        push(parent.join("../Resources"));
+    }
+    if let Some(dir) =
+        std::env::var_os("xray.location.asset").or_else(|| std::env::var_os("XRAY_LOCATION_ASSET"))
+    {
+        push(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("FERROX_CONF_DIR") {
+        push(PathBuf::from(dir));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        push(PathBuf::from(home).join(".config").join("ferrox"));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        push(PathBuf::from(dir).join("ferrox"));
+    }
+    push(PathBuf::from("."));
     for fallback in [
         "/usr/local/share/xray/",
         "/usr/share/xray/",
         "/opt/share/xray/",
     ] {
-        dirs.push(PathBuf::from(fallback));
+        push(PathBuf::from(fallback));
     }
+    drop(push);
     dirs
 }
 
@@ -6454,6 +6568,49 @@ mod tests {
             process: None,
         };
         assert_eq!(routing.route(&flow), Some("first"));
+    }
+
+    #[test]
+    fn geosite_private_is_built_in() {
+        let root = object(vec![(
+            "routing",
+            routing(vec![rule(
+                "direct",
+                vec![("domain", array(vec![text("geosite:private")]))],
+            )]),
+        )]);
+        let routing = Routing::parse_in(&root, Vec::new())
+            .expect("parses")
+            .expect("routing");
+        let flow = |domain| Flow {
+            network: Network::Tcp,
+            domain: Some(domain),
+            ip: None,
+            port: Some(443),
+            source: None,
+            source_port: 0,
+            local: None,
+            local_port: 0,
+            vless_route: 0,
+            inbound_tag: None,
+            protocol: None,
+            user: None,
+            attrs: None,
+            process: None,
+        };
+        for name in [
+            "localhost",
+            "printer.lan",
+            "router.local",
+            "host.home.arpa",
+            "10.in-addr.arpa",
+            "routerlogin.com",
+            "foo.test",
+        ] {
+            assert_eq!(routing.route(&flow(name)), Some("direct"), "{name}");
+        }
+        assert_eq!(routing.route(&flow("example.com")), None);
+        assert_eq!(routing.route(&flow("one.one.one.one")), None);
     }
 
     #[test]

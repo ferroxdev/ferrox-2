@@ -3712,6 +3712,7 @@ impl Outbound {
                     }
                 }
             }
+            Self::Psiphon(lane) => lane.edges(&mut edges),
             Self::Foxy(foxy) => {
                 for address in foxy
                     .account_edges
@@ -4857,6 +4858,7 @@ impl RoutePlan {
                     }
                 }
             }
+            Outbound::Psiphon(lane) => lane.edges(edges),
             Outbound::Foxy(foxy) => {
                 for address in foxy
                     .account_edges

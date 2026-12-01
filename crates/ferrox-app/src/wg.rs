@@ -9,7 +9,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _, UdpSocket,
+};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -419,7 +421,7 @@ impl WireGuardOut {
         }
         let destinations = self.destinations(asked);
         if destinations.is_empty() {
-            eprintln!("wireguard: no peer allows `{asked:?}`");
+            Self::missing_destination(asked);
             return;
         }
         if self
@@ -509,7 +511,7 @@ impl WireGuardOut {
     ) {
         let allowed = self.destinations(asked);
         if allowed.is_empty() {
-            eprintln!("wireguard: no peer allows `{asked:?}`");
+            Self::missing_destination(asked);
             return;
         }
         let mut destinations = allowed;
@@ -721,6 +723,18 @@ impl WireGuardOut {
         }
     }
 
+    /// Name the missing half: a name with no routed answer is a DNS failure, not a routing one.
+    fn missing_destination(asked: &Destination) {
+        match asked {
+            Destination::Name(host, _) => eprintln!(
+                "wireguard: no routed address for `{host}`: the tunnel DNS returned nothing this peer carries"
+            ),
+            Destination::Address(address) => {
+                eprintln!("wireguard: no peer allows `{address}`");
+            }
+        }
+    }
+
     /// The addresses to race: a literal stands, and a name becomes every answer
     /// a peer routes. The stack caps how many it dials at once.
     fn destinations(&self, asked: &Destination) -> Vec<SocketAddr> {
@@ -757,6 +771,14 @@ impl WireGuardOut {
             .collect()
     }
 
+    /// A last answer when the tunnel's resolver is silent: the host's own resolver, so a name
+    /// still reaches the peer that routes it on a network that drops the tunnel's DNS.
+    fn host_resolve(host: &str) -> Vec<IpAddr> {
+        (host, 0)
+            .to_socket_addrs()
+            .map_or_default(|addrs| addrs.map(|address| address.ip()).collect())
+    }
+
     /// Answers a name through the kernel when Linux exposes one, and through the tunnel's DNS exchange otherwise.
     fn lookup(&self, host: &str) -> Arc<[IpAddr]> {
         let trimmed = host.strip_suffix('.').unwrap_or(host);
@@ -779,7 +801,19 @@ impl WireGuardOut {
         };
         #[cfg(not(target_os = "linux"))]
         let answer = self.query(host);
-        let (addrs, ttl) = answer.unwrap_or_else(|| (Vec::new(), DNS_NEGATIVE_TTL));
+        let (addrs, ttl) = answer.unwrap_or_else(|| {
+            let addrs = Self::host_resolve(host);
+            if addrs.is_empty() {
+                eprintln!(
+                    "wireguard: the tunnel DNS did not answer `{host}` and the host resolver has no address"
+                );
+            } else {
+                eprintln!(
+                    "wireguard: the tunnel DNS did not answer `{host}`; using the host resolver"
+                );
+            }
+            (addrs, DNS_NEGATIVE_TTL)
+        });
         let addrs: Arc<[IpAddr]> = addrs.into();
         if let Ok(mut cache) = self.resolved.lock() {
             if cache.len() >= DNS_CACHE {

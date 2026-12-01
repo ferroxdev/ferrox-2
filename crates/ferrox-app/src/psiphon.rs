@@ -20,7 +20,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _,
+    UdpSocket,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -137,7 +138,7 @@ const DIAL_ATTEMPTS: usize = 64;
 const DIAL_WORKERS: usize = 10;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
-const FLOW_STACK: usize = 512 * 1024;
+const FLOW_STACK: usize = 2 * 1024 * 1024;
 
 static NO_CREDENTIAL: Credential = Credential {
     user: String::new(),
@@ -989,6 +990,60 @@ impl std::fmt::Debug for PsiphonOut {
 }
 
 impl PsiphonOut {
+    /// Every server address the lane may dial, so a TUN capture pins each one instead of
+    /// swallowing the handshake the tunnel needs to come up.
+    pub(crate) fn edges(&self, edges: &mut Vec<SocketAddr>) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut push = |address: SocketAddr| {
+            if !edges.contains(&address) {
+                edges.push(address);
+            }
+        };
+        let entries = lock(&inner.entries);
+        let mut fronts = HashSet::new();
+        for server in entries.iter() {
+            push(SocketAddr::new(server.address, server.port));
+            for port in [
+                server.ssh_port,
+                server.quic_port,
+                server.tls_port,
+                server.web_server_port,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                push(SocketAddr::new(server.address, port));
+            }
+            for meek in [
+                server.meek.as_ref(),
+                server.unfronted_meek.as_ref(),
+                server.inproxy_meek.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for (host, port) in &meek.fronts {
+                    fronts.insert((host.clone(), *port));
+                }
+                if let Ok(address) = meek.dial.parse::<IpAddr>() {
+                    push(SocketAddr::new(address, meek.port));
+                }
+            }
+        }
+        for (host, port) in fronts {
+            if let Ok(addresses) = (host.as_str(), port).to_socket_addrs() {
+                for address in addresses {
+                    push(address);
+                }
+            }
+        }
+        if let Some(http) = inner.http_endpoint {
+            push(http);
+        }
+    }
+
     /// Start the native tunnel and its loopback SOCKS edge.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn new(settings: Option<&Json>) -> Result<Self, String> {
@@ -12544,6 +12599,11 @@ pub(crate) fn psiphon_outbound(root: &Json, test: bool) -> Result<Option<Psiphon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flow_thread_has_the_default_dial_stack() {
+        const { assert!(FLOW_STACK >= 2 * 1024 * 1024) };
+    }
 
     #[test]
     fn the_in_proxy_rate_limit_reads_config_millis_and_tactics_duration() {
