@@ -168,8 +168,8 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
     }
 }
 
-/// One inbound handler decodes to one JSON inbound per port it names: xray carries a whole
-/// range in one handler, and this tree binds one port per inbound.
+/// One inbound handler decodes to one JSON inbound per port it names, or one
+/// device inbound for a tun, which names no port.
 pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
     let mut reader = Reader::new(bytes, "xray.core.InboundHandlerConfig");
     let mut receiver = None;
