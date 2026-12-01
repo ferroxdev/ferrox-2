@@ -309,7 +309,7 @@ impl Rc4 {
         Some(Self { s, i: 0, j: 0 })
     }
 
-    /// One PRGA step per payload byte, XORed where the caller keeps it: the
+    /// Mixes one PRGA step into each payload byte where the caller keeps it: the
     /// keystream never lands in a block buffer, so a byte is one store, not a
     /// store into a block and a load back out of it.
     pub fn crypt(&mut self, buf: &mut [u8]) {

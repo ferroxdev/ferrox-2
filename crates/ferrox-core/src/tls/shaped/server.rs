@@ -211,7 +211,7 @@ pub(crate) fn peek_hello<R: Read>(io: &mut R) -> Result<(Vec<u8>, bool), TlsErro
     }
 }
 
-/// Whether a ClientHello offers a version newer than TLS 1.2; a hello this peek cannot read is
+/// Whether a `ClientHello` offers a version newer than TLS 1.2; a hello this peek cannot read is
 /// replayed to the engine that owned the connection before.
 fn offers_tls13(body: &[u8]) -> bool {
     match Hello::parse(body) {
