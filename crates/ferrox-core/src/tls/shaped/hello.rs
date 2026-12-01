@@ -2484,10 +2484,8 @@ mod tests {
         let at = 2 + 32;
         let at = at + 1 + usize::from(body[at]);
         let len = usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
-        body[at + 2..at + 2 + len]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect()
+        let pairs = body[at + 2..at + 2 + len].as_chunks::<2>().0;
+        pairs.iter().map(|pair| u16::from_be_bytes(*pair)).collect()
     }
 
     #[test]
