@@ -245,6 +245,7 @@ pub(crate) struct Server<S: Stream> {
     client_version: u16,
     ems: bool,
     own_random: [u8; 32],
+    downgrade: bool,
     share: Option<keys::Share>,
     master: Option<Vec<u8>>,
 }
@@ -279,6 +280,7 @@ impl<S: Stream> Server<S> {
             client_version: 0,
             ems: false,
             own_random: [0u8; 32],
+            downgrade: false,
             share: None,
             master: None,
         }
@@ -366,6 +368,9 @@ impl<S: Stream> Server<S> {
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| TlsError::Other("server random".to_owned()))?;
+        if self.downgrade {
+            random[24..].copy_from_slice(b"DOWNGRD\x01");
+        }
 
         let share = if suite.is_rsa() {
             None
@@ -519,6 +524,12 @@ impl<S: Stream> Server<S> {
             ));
         }
         Ok(0)
+    }
+
+    /// A listener that also offers TLS 1.3 must mark a TLS 1.2 answer so a client can tell the
+    /// downgrade from an honest TLS 1.2 peer.
+    pub(crate) fn mark_downgrade(&mut self) {
+        self.downgrade = true;
     }
 
     fn server_hello(
