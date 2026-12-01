@@ -10969,9 +10969,13 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn an_xdrive_transport_carries_its_store_and_budgets() {
         let max_connections = message(&[varint_field(1, 2), varint_field(2, 4)]);
+        let c_max_reuse = message(&[varint_field(1, 5), varint_field(2, 7)]);
+        let h_max_requests = message(&[varint_field(1, 600), varint_field(2, 900)]);
         let reusable = message(&[varint_field(1, 60), varint_field(2, 60)]);
         let xmux = message(&[
             bytes_field(2, &max_connections),
+            bytes_field(3, &c_max_reuse),
+            bytes_field(4, &h_max_requests),
             bytes_field(5, &reusable),
             varint_field(6, 15),
         ]);
@@ -11058,6 +11062,14 @@ mod tests {
             Some("2-4")
         );
         assert_eq!(
+            xmux.get("cMaxReuseTimes").and_then(Json::as_str),
+            Some("5-7")
+        );
+        assert_eq!(
+            xmux.get("hMaxRequestTimes").and_then(Json::as_str),
+            Some("600-900")
+        );
+        assert_eq!(
             xmux.get("hMaxReusableSecs").and_then(Json::as_str),
             Some("60-60")
         );
@@ -11073,20 +11085,24 @@ mod tests {
         assert_eq!(config.remote_folder, "/tmp/xdrive");
         assert_eq!(config.service, "local");
         assert_eq!(config.secrets, vec!["user".to_owned(), "pass".to_owned()]);
+        assert_eq!(
+            config
+                .template
+                .as_ref()
+                .and_then(|root| root.get("concurrency"))
+                .and_then(Json::as_u32),
+            Some(2)
+        );
     }
 
     #[test]
-    fn an_xdrive_transport_carries_its_s3_addressing_mode() {
-        let s3 = message(&[
-            bytes_field(1, b"https://s3.example"),
-            bytes_field(2, b"us-east-1"),
-            bytes_field(3, b"bucket"),
-            varint_field(4, 0),
-        ]);
+    fn an_xdrive_transport_carries_the_concurrency_range() {
+        let concurrency = message(&[varint_field(1, 2), varint_field(2, 6)]);
+        let xmux = message(&[bytes_field(1, &concurrency)]);
         let settings = message(&[
-            bytes_field(1, b"prefix"),
-            bytes_field(2, b"s3"),
-            bytes_field(14, &s3),
+            bytes_field(1, b"/tmp/xdrive"),
+            bytes_field(2, b"local"),
+            bytes_field(13, &xmux),
         ]);
         let raw = message(&[
             bytes_field(
@@ -11097,14 +11113,12 @@ mod tests {
         ]);
         let (json, _) = transport_config(&raw).expect("the transport decodes");
         let json = json.expect("xdrive settings");
-        let s3 = json.get("s3").expect("s3");
         assert_eq!(
-            s3.get("endpoint").and_then(Json::as_str),
-            Some("https://s3.example")
+            json.get("xmux")
+                .and_then(|xmux| xmux.get("maxConcurrency"))
+                .and_then(Json::as_str),
+            Some("2-6")
         );
-        assert_eq!(s3.get("region").and_then(Json::as_str), Some("us-east-1"));
-        assert_eq!(s3.get("bucket").and_then(Json::as_str), Some("bucket"));
-        assert_eq!(s3.get("pathStyle"), Some(&Json::Bool(false)));
         let stream = object(vec![
             ("network", Json::Str("xdrive".to_owned())),
             ("xdriveSettings", json),
@@ -11114,7 +11128,51 @@ mod tests {
         else {
             panic!("the bridge output selects the xdrive carrier");
         };
-        assert_eq!(config.service, "s3");
+        assert_eq!(config.remote_folder, "/tmp/xdrive");
+    }
+
+    #[test]
+    fn an_xdrive_transport_carries_its_s3_addressing_mode() {
+        for (wire, expected) in [(0, false), (1, true)] {
+            let s3 = message(&[
+                bytes_field(1, b"https://s3.example"),
+                bytes_field(2, b"us-east-1"),
+                bytes_field(3, b"bucket"),
+                varint_field(4, wire),
+            ]);
+            let settings = message(&[
+                bytes_field(1, b"prefix"),
+                bytes_field(2, b"s3"),
+                bytes_field(14, &s3),
+            ]);
+            let raw = message(&[
+                bytes_field(
+                    2,
+                    &typed("xray.transport.internet.xdrive.Config", &settings),
+                ),
+                bytes_field(3, b"xdrive"),
+            ]);
+            let (json, _) = transport_config(&raw).expect("the transport decodes");
+            let json = json.expect("xdrive settings");
+            let s3 = json.get("s3").expect("s3");
+            assert_eq!(
+                s3.get("endpoint").and_then(Json::as_str),
+                Some("https://s3.example")
+            );
+            assert_eq!(s3.get("region").and_then(Json::as_str), Some("us-east-1"));
+            assert_eq!(s3.get("bucket").and_then(Json::as_str), Some("bucket"));
+            assert_eq!(s3.get("pathStyle"), Some(&Json::Bool(expected)));
+            let stream = object(vec![
+                ("network", Json::Str("xdrive".to_owned())),
+                ("xdriveSettings", json),
+            ]);
+            let crate::config::Carrier::Xdrive { settings: config } =
+                crate::config::stream_carrier(Some(&stream))
+            else {
+                panic!("the bridge output selects the xdrive carrier");
+            };
+            assert_eq!(config.service, "s3");
+        }
     }
 
     #[test]

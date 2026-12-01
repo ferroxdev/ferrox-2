@@ -384,7 +384,7 @@ fn params_of(number: &impl Fn(&str) -> u32) -> (Params, Params) {
 }
 
 impl Settings {
-    /// An empty folder or an unknown service is a refusal by the caller, not a silent default: a carrier pointed at nowhere must not start polling.
+    /// An empty folder is refused for every service but `template`, whose placeholders may name the folder; an unknown service is refused rather than defaulted, because a carrier pointed at nowhere must not start polling.
     pub(crate) fn from_json(stream: Option<&Json>) -> Option<Self> {
         let stream = stream?;
         let drive = stream.get("xdriveSettings")?;
@@ -401,11 +401,10 @@ impl Settings {
             "Google Drive" | "google-drive" => "google-drive".to_owned(),
             other => other.to_owned(),
         };
-        if remote_folder.is_empty()
-            || !matches!(
-                service.as_str(),
-                "local" | "template" | "google-drive" | "s3"
-            )
+        if !matches!(
+            service.as_str(),
+            "local" | "template" | "google-drive" | "s3"
+        ) || (remote_folder.is_empty() && service != "template")
         {
             return None;
         }
@@ -613,6 +612,16 @@ fn xmux_of(drive: &Json) -> Option<XmuxSettings> {
     };
     if !matches!(node, Json::Obj(_) | Json::Null) {
         return None;
+    }
+    if node
+        .get("hKeepAlivePeriod")
+        .or_else(|| node.get("h_keep_alive_period"))
+        .and_then(Json::as_i64)
+        .is_some_and(|period| period != 0)
+    {
+        eprintln!(
+            "xdrive: xmux.hKeepAlivePeriod is read, but the HTTP/1.1 lane has no h2 ping to apply it"
+        );
     }
     let field = |name: &str| -> Option<u32> {
         match node.get(name).or_else(|| node.get(&snake_case(name))) {
@@ -8547,6 +8556,11 @@ mod tests {
             named(r#"{"xdriveSettings":{"service":"local","remoteFolder":"/tmp/x","xmux":{"maxConnections":3,"maxConcurrency":"-2"}}}"#).is_some(),
             "a negative bound is a sentinel, not a second bound"
         );
+        let template = named(
+            r#"{"xdriveSettings":{"service":"template","template":{"put":{"url":"u"},"get":{"url":"u"},"delete":{"url":"u"},"list":{"url":"u","namesRegex":"(a)"}}}}"#,
+        )
+        .expect("a template may leave the folder empty");
+        assert_eq!(template.remote_folder, "");
         let s3 = named(
             r#"{"xdriveSettings":{"service":"s3","remoteFolder":"root","secrets":["ak","sk"],"s3":{"endpoint":"https://s3.example","bucket":"store"}}}"#,
         )
