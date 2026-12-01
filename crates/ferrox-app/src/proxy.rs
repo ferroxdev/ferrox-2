@@ -37022,7 +37022,7 @@ fn relay_idle_timeout(relay: &UdpSocket) -> Option<Duration> {
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
             std::ptr::addr_of_mut!(timeval).cast(),
-            &mut len,
+            &raw mut len,
         )
     };
     if status != 0 {
@@ -37054,6 +37054,7 @@ fn dial_plain_udp(vless: &VlessOut, dest: &SocketAddr) -> Option<PlainUdp> {
 /// The reply rides the uplink its request left on, so reading it here instead of on a parked
 /// reader makes a round-trip wake one thread, not two.
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 fn serve_socks_udp_vless_plain(relay: &UdpSocket, vless: &VlessOut, peer: Option<IpAddr>) {
     use std::os::fd::AsRawFd as _;
     enum Step {
