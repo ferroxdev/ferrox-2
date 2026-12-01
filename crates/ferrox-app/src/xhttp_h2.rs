@@ -6374,8 +6374,7 @@ mod tests {
             client.data(up, &header, false);
             flows.push(up);
         }
-        // Read every stream as its DATA arrives and hand both windows back for the wire bytes just
-        // taken: one blocked stream must never hold the credit the others need to finish.
+        // Hand both windows back for the bytes taken; one blocked stream never holds the others' credit.
         let mut moved = vec![0usize; FLOWS];
         let mut done = 0;
         while done < FLOWS {
