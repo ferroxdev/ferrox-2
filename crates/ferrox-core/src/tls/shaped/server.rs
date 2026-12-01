@@ -712,6 +712,11 @@ impl<S: Stream> Server<S> {
     }
 
     fn expect_ccs(&mut self) -> Result<(), TlsError> {
+        if self.hs.len() != self.hs_at {
+            return Err(TlsError::Other(
+                "unread handshake bytes at change cipher spec".to_owned(),
+            ));
+        }
         let (kind, body) = self.record()?;
         match kind {
             CCS if body == [1] => Ok(()),
@@ -741,6 +746,12 @@ impl<S: Stream> Server<S> {
             }
         }
         let len = usize::from(u16::from_be_bytes([self.rec[3], self.rec[4]]));
+        if self.read.is_some() && (self.rec[1] != 3 || self.rec[2] != 3) {
+            self.rec_have = 0;
+            return Err(TlsError::Other(
+                "protected record version is not TLS 1.2".to_owned(),
+            ));
+        }
         if len > MAX_RECORD {
             self.rec_have = 0;
             return Err(TlsError::Other(
