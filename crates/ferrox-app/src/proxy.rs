@@ -42870,6 +42870,27 @@ impl SplicePipe {
 #[cfg(target_os = "linux")]
 const DEFAULT_SPLICE_PIPE_BYTES: usize = 1024 * 1024;
 
+/// A splice is capped by whichever is smaller, the ring's room or what the socket holds, so a
+/// socket whose kernel buffer is below the ring turns one ring into many wakes and syscalls.
+#[cfg(target_os = "linux")]
+const SPLICE_SOCKET_BYTES: libc::c_int = DEFAULT_SPLICE_PIPE_BYTES as libc::c_int;
+
+#[cfg(target_os = "linux")]
+fn widen_splice_socket(socket: &Connection, option: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    let bytes = SPLICE_SOCKET_BYTES;
+    // SAFETY: `bytes` outlives the call and the length is its own; a refusal only keeps the default.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            std::ptr::addr_of!(bytes).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 static SPLICE_PIPE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -93130,6 +93151,10 @@ mod poll_relay {
             && let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
             && let Some(worker) = next()
         {
+            super::widen_splice_socket(&client_read, libc::SO_RCVBUF);
+            super::widen_splice_socket(&target_read, libc::SO_RCVBUF);
+            super::widen_splice_socket(&target_write, libc::SO_SNDBUF);
+            super::widen_splice_socket(&client_write, libc::SO_SNDBUF);
             let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
             let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
             let forward_stall = client_read
@@ -93229,6 +93254,8 @@ mod poll_relay {
             && let Some(guards) = arm_flow(&client_read, &target_write, &target_read, &client_write)
             && let Some(worker) = next()
         {
+            super::widen_splice_socket(&target_read, libc::SO_RCVBUF);
+            super::widen_splice_socket(&client_write, libc::SO_SNDBUF);
             let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
             let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
             let forward_stall = client_read
