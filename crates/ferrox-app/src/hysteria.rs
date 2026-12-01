@@ -2828,8 +2828,7 @@ impl Router<'_> {
                 let Some(wake) = inbound.wakes.claim(id) else {
                     continue;
                 };
-                let thread_shared = Arc::clone(&shared);
-                let thread_sock = Arc::clone(sock);
+                let (thread_shared, thread_sock) = (Arc::clone(&shared), Arc::clone(sock));
                 let cover = inbound.standing == Standing::Cover;
                 let thread_serve = (!cover).then(|| Arc::clone(serve));
                 let slot = if cover {
@@ -2845,7 +2844,6 @@ impl Router<'_> {
                 let thread_masq = Arc::clone(masq);
                 let thread_send = Arc::clone(&inbound.wakes.send);
                 let local = *local;
-                let peer = from;
                 streams.push(std::thread::spawn(move || {
                     let _slot = slot;
                     serve_stream(
@@ -2854,7 +2852,7 @@ impl Router<'_> {
                         local,
                         id,
                         thread_serve.as_ref(),
-                        peer,
+                        from,
                         &thread_masq,
                         wake,
                         thread_send,
