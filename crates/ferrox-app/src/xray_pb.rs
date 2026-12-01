@@ -1125,7 +1125,16 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
     }
     if !matches!(
         network.as_str(),
-        "tcp" | "raw" | "masque" | "kcp" | "mkcp" | "ws" | "grpc" | "httpupgrade" | "hysteria"
+        "tcp"
+            | "raw"
+            | "masque"
+            | "kcp"
+            | "mkcp"
+            | "ws"
+            | "grpc"
+            | "httpupgrade"
+            | "hysteria"
+            | "xdrive"
     ) {
         return Err(format!("network `{network}` is not carried"));
     }
@@ -1154,6 +1163,7 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
             "grpc" => "grpcSettings",
             "httpupgrade" => "httpupgradeSettings",
             "hysteria" => "hysteriaSettings",
+            "xdrive" => "xdriveSettings",
             _ => "tcpSettings",
         };
         pairs.push((key, settings));
@@ -1263,6 +1273,12 @@ fn transport_payload(settings: &[u8], mut name: String) -> Result<(Option<Json>,
                 "hysteria".clone_into(&mut name);
             }
             hysteria_transport(value).map(|json| (Some(json), name))
+        }
+        "xray.transport.internet.xdrive.Config" => {
+            if name.is_empty() || name == "tcp" {
+                "xdrive".clone_into(&mut name);
+            }
+            xdrive_transport(value).map(|json| (Some(json), name))
         }
         "xray.transport.internet.masque.Config" => {
             if name.is_empty() || name == "tcp" {
@@ -1836,6 +1852,99 @@ fn hysteria_transport(bytes: &[u8]) -> Result<Json, String> {
     Ok(object(pairs))
 }
 
+/// One xdrive settings message, keyed by the `xdriveSettings` names this tree parses.
+fn xdrive_transport(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.xdrive.Config");
+    let mut remote_folder = String::new();
+    let mut service = String::new();
+    let mut secrets = Vec::new();
+    let mut numbers = [0u32; 8];
+    let mut template = String::new();
+    let mut xmux = None;
+    let mut s3 = None;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => remote_folder = account_text(&mut reader)?,
+            (2, 2) => service = account_text(&mut reader)?,
+            (3, 2) => secrets.push(Json::Str(account_text(&mut reader)?)),
+            (4..=11, 0) => {
+                numbers[field as usize - 4] =
+                    u32_value(reader.varint()?, "xray.transport.internet.xdrive.Config")?;
+            }
+            (12, 2) => template = account_text(&mut reader)?,
+            (13, 2) => xmux = Some(xmux_config(reader.bytes()?)?),
+            (14, 2) => s3 = Some(xdrive_s3(reader.bytes()?)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let names = [
+        "segmentBytes",
+        "flushIntervalMs",
+        "pollIntervalMs",
+        "maxPollIntervalMs",
+        "sessionTtlSeconds",
+        "concurrency",
+        "eagerWindowMs",
+        "holeTimeoutMs",
+    ];
+    let mut pairs = Vec::new();
+    if !remote_folder.is_empty() {
+        pairs.push(("remoteFolder", Json::Str(remote_folder)));
+    }
+    if !service.is_empty() {
+        pairs.push(("service", Json::Str(service)));
+    }
+    if !secrets.is_empty() {
+        pairs.push(("secrets", Json::Arr(secrets)));
+    }
+    for (name, value) in names.into_iter().zip(numbers) {
+        if value != 0 {
+            pairs.push((name, Json::Num(f64::from(value))));
+        }
+    }
+    if !template.is_empty() {
+        pairs.push(("template", Json::Str(template)));
+    }
+    if let Some(xmux) = xmux {
+        pairs.push(("xmux", xmux));
+    }
+    if let Some(s3) = s3 {
+        pairs.push(("s3", s3));
+    }
+    Ok(object(pairs))
+}
+
+/// One xdrive `S3Config`: the endpoint, region and bucket, and the addressing mode the proto's
+/// zero value still names.
+fn xdrive_s3(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.xdrive.S3Config");
+    let mut endpoint = String::new();
+    let mut region = String::new();
+    let mut bucket = String::new();
+    let mut path_style = false;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => endpoint = account_text(&mut reader)?,
+            (2, 2) => region = account_text(&mut reader)?,
+            (3, 2) => bucket = account_text(&mut reader)?,
+            (4, 0) => path_style = reader.varint()? != 0,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if !endpoint.is_empty() {
+        pairs.push(("endpoint", Json::Str(endpoint)));
+    }
+    if !region.is_empty() {
+        pairs.push(("region", Json::Str(region)));
+    }
+    if !bucket.is_empty() {
+        pairs.push(("bucket", Json::Str(bucket)));
+    }
+    pairs.push(("pathStyle", Json::Bool(path_style)));
+    Ok(object(pairs))
+}
+
 /// One gRPC settings message, keyed by the `grpcSettings` names this tree parses.
 fn grpc_transport(bytes: &[u8]) -> Result<Json, String> {
     let mut reader = Reader::new(bytes, "xray.transport.internet.grpc.encoding.Config");
@@ -1929,7 +2038,7 @@ fn masque_transport(bytes: &[u8]) -> Result<Json, String> {
             (2, 2) => path = account_text(&mut reader)?,
             (3, 2) => headers.push(masque_header(reader.bytes()?)?),
             (4, 2) => warp = Some(masque_warp(reader.bytes()?)?),
-            (5, 2) => xmux = Some(masque_xmux(reader.bytes()?)?),
+            (5, 2) => xmux = Some(xmux_config(reader.bytes()?)?),
             _ => return Err(reader.refuse(field, wire)),
         }
     }
@@ -1954,7 +2063,7 @@ fn masque_transport(bytes: &[u8]) -> Result<Json, String> {
 
 /// `splithttp.XmuxConfig`: the lane pool's ranges, each an `Int32Range`, and the keepalive.
 #[allow(clippy::cast_precision_loss)]
-fn masque_xmux(bytes: &[u8]) -> Result<Json, String> {
+fn xmux_config(bytes: &[u8]) -> Result<Json, String> {
     let mut reader = Reader::new(bytes, "xray.transport.internet.splithttp.XmuxConfig");
     let mut ranges = [None; 5];
     let mut keepalive = 0i64;
@@ -1962,7 +2071,7 @@ fn masque_xmux(bytes: &[u8]) -> Result<Json, String> {
         match (field, wire) {
             (1..=5, 2) => {
                 let slot = usize::try_from(field - 1).expect("a range field is 1..=5");
-                ranges[slot] = Some(masque_range(reader.bytes()?)?);
+                ranges[slot] = Some(range_config(reader.bytes()?)?);
             }
             (6, 0) => keepalive = reader.varint()?.cast_signed(),
             _ => return Err(reader.refuse(field, wire)),
@@ -1989,7 +2098,7 @@ fn masque_xmux(bytes: &[u8]) -> Result<Json, String> {
     Ok(object(pairs))
 }
 
-fn masque_range(bytes: &[u8]) -> Result<(i32, i32), String> {
+fn range_config(bytes: &[u8]) -> Result<(i32, i32), String> {
     let mut reader = Reader::new(bytes, "xray.transport.internet.splithttp.RangeConfig");
     let mut from = 0i32;
     let mut to = 0i32;
@@ -10854,6 +10963,248 @@ mod tests {
         assert_eq!(config.version, 2);
         assert_eq!(config.auth, "");
         assert_eq!(config.udp_idle, 60);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn an_xdrive_transport_carries_its_store_and_budgets() {
+        let max_connections = message(&[varint_field(1, 2), varint_field(2, 4)]);
+        let c_max_reuse = message(&[varint_field(1, 5), varint_field(2, 7)]);
+        let h_max_requests = message(&[varint_field(1, 600), varint_field(2, 900)]);
+        let reusable = message(&[varint_field(1, 60), varint_field(2, 60)]);
+        let xmux = message(&[
+            bytes_field(2, &max_connections),
+            bytes_field(3, &c_max_reuse),
+            bytes_field(4, &h_max_requests),
+            bytes_field(5, &reusable),
+            varint_field(6, 15),
+        ]);
+        let settings = message(&[
+            bytes_field(1, b"/tmp/xdrive"),
+            bytes_field(2, b"local"),
+            bytes_field(3, b"user"),
+            bytes_field(3, b"pass"),
+            varint_field(4, 65536),
+            varint_field(5, 25),
+            varint_field(6, 30),
+            varint_field(7, 750),
+            varint_field(8, 600),
+            varint_field(9, 4),
+            varint_field(10, 1000),
+            varint_field(11, 40000),
+            bytes_field(12, br#"{"concurrency":2}"#),
+            bytes_field(13, &xmux),
+        ]);
+        let transport = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.xdrive.Config", &settings),
+            ),
+            bytes_field(3, b"xdrive"),
+        ]);
+        let stream = message(&[bytes_field(2, &transport), bytes_field(5, b"xdrive")]);
+        let json = stream_settings(&stream).expect("the stream decodes");
+        assert_eq!(json.get("network").and_then(Json::as_str), Some("xdrive"));
+        let settings = json
+            .get("xdriveSettings")
+            .expect("the carrier key is the dialect's");
+        assert_eq!(
+            settings.get("remoteFolder").and_then(Json::as_str),
+            Some("/tmp/xdrive")
+        );
+        assert_eq!(
+            settings.get("service").and_then(Json::as_str),
+            Some("local")
+        );
+        assert_eq!(
+            settings.get("secrets"),
+            Some(&Json::Arr(vec![
+                Json::Str("user".to_owned()),
+                Json::Str("pass".to_owned())
+            ]))
+        );
+        assert_eq!(
+            settings.get("segmentBytes").and_then(Json::as_u32),
+            Some(65536)
+        );
+        assert_eq!(
+            settings.get("flushIntervalMs").and_then(Json::as_u32),
+            Some(25)
+        );
+        assert_eq!(
+            settings.get("pollIntervalMs").and_then(Json::as_u32),
+            Some(30)
+        );
+        assert_eq!(
+            settings.get("maxPollIntervalMs").and_then(Json::as_u32),
+            Some(750)
+        );
+        assert_eq!(
+            settings.get("sessionTtlSeconds").and_then(Json::as_u32),
+            Some(600)
+        );
+        assert_eq!(settings.get("concurrency").and_then(Json::as_u32), Some(4));
+        assert_eq!(
+            settings.get("eagerWindowMs").and_then(Json::as_u32),
+            Some(1000)
+        );
+        assert_eq!(
+            settings.get("holeTimeoutMs").and_then(Json::as_u32),
+            Some(40000)
+        );
+        assert_eq!(
+            settings.get("template").and_then(Json::as_str),
+            Some(r#"{"concurrency":2}"#)
+        );
+        let xmux = settings.get("xmux").expect("xmux");
+        assert_eq!(
+            xmux.get("maxConnections").and_then(Json::as_str),
+            Some("2-4")
+        );
+        assert_eq!(
+            xmux.get("cMaxReuseTimes").and_then(Json::as_str),
+            Some("5-7")
+        );
+        assert_eq!(
+            xmux.get("hMaxRequestTimes").and_then(Json::as_str),
+            Some("600-900")
+        );
+        assert_eq!(
+            xmux.get("hMaxReusableSecs").and_then(Json::as_str),
+            Some("60-60")
+        );
+        assert_eq!(
+            xmux.get("hKeepAlivePeriod").and_then(Json::as_i64),
+            Some(15)
+        );
+        let crate::config::Carrier::Xdrive { settings: config } =
+            crate::config::stream_carrier(Some(&json))
+        else {
+            panic!("the bridge output selects the xdrive carrier");
+        };
+        assert_eq!(config.remote_folder, "/tmp/xdrive");
+        assert_eq!(config.service, "local");
+        assert_eq!(config.secrets, vec!["user".to_owned(), "pass".to_owned()]);
+        assert_eq!(
+            config
+                .template
+                .as_ref()
+                .and_then(|root| root.get("concurrency"))
+                .and_then(Json::as_u32),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn an_xdrive_transport_carries_the_concurrency_range() {
+        let concurrency = message(&[varint_field(1, 2), varint_field(2, 6)]);
+        let xmux = message(&[bytes_field(1, &concurrency)]);
+        let settings = message(&[
+            bytes_field(1, b"/tmp/xdrive"),
+            bytes_field(2, b"local"),
+            bytes_field(13, &xmux),
+        ]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.xdrive.Config", &settings),
+            ),
+            bytes_field(3, b"xdrive"),
+        ]);
+        let (json, _) = transport_config(&raw).expect("the transport decodes");
+        let json = json.expect("xdrive settings");
+        assert_eq!(
+            json.get("xmux")
+                .and_then(|xmux| xmux.get("maxConcurrency"))
+                .and_then(Json::as_str),
+            Some("2-6")
+        );
+        let stream = object(vec![
+            ("network", Json::Str("xdrive".to_owned())),
+            ("xdriveSettings", json),
+        ]);
+        let crate::config::Carrier::Xdrive { settings: config } =
+            crate::config::stream_carrier(Some(&stream))
+        else {
+            panic!("the bridge output selects the xdrive carrier");
+        };
+        assert_eq!(config.remote_folder, "/tmp/xdrive");
+    }
+
+    #[test]
+    fn an_xdrive_transport_carries_its_s3_addressing_mode() {
+        for (wire, expected) in [(0, false), (1, true)] {
+            let s3 = message(&[
+                bytes_field(1, b"https://s3.example"),
+                bytes_field(2, b"us-east-1"),
+                bytes_field(3, b"bucket"),
+                varint_field(4, wire),
+            ]);
+            let settings = message(&[
+                bytes_field(1, b"prefix"),
+                bytes_field(2, b"s3"),
+                bytes_field(14, &s3),
+            ]);
+            let raw = message(&[
+                bytes_field(
+                    2,
+                    &typed("xray.transport.internet.xdrive.Config", &settings),
+                ),
+                bytes_field(3, b"xdrive"),
+            ]);
+            let (json, _) = transport_config(&raw).expect("the transport decodes");
+            let json = json.expect("xdrive settings");
+            let s3 = json.get("s3").expect("s3");
+            assert_eq!(
+                s3.get("endpoint").and_then(Json::as_str),
+                Some("https://s3.example")
+            );
+            assert_eq!(s3.get("region").and_then(Json::as_str), Some("us-east-1"));
+            assert_eq!(s3.get("bucket").and_then(Json::as_str), Some("bucket"));
+            assert_eq!(s3.get("pathStyle"), Some(&Json::Bool(expected)));
+            let stream = object(vec![
+                ("network", Json::Str("xdrive".to_owned())),
+                ("xdriveSettings", json),
+            ]);
+            let crate::config::Carrier::Xdrive { settings: config } =
+                crate::config::stream_carrier(Some(&stream))
+            else {
+                panic!("the bridge output selects the xdrive carrier");
+            };
+            assert_eq!(config.service, "s3");
+        }
+    }
+
+    #[test]
+    fn an_xdrive_transport_refuses_a_reserved_field() {
+        let settings = message(&[
+            bytes_field(1, b"/tmp/xdrive"),
+            bytes_field(2, b"local"),
+            varint_field(15, 1),
+        ]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.xdrive.Config", &settings),
+            ),
+            bytes_field(3, b"xdrive"),
+        ]);
+        assert!(transport_config(&raw).is_err());
+
+        let s3 = message(&[varint_field(5, 1)]);
+        let settings = message(&[
+            bytes_field(1, b"prefix"),
+            bytes_field(2, b"s3"),
+            bytes_field(14, &s3),
+        ]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.xdrive.Config", &settings),
+            ),
+            bytes_field(3, b"xdrive"),
+        ]);
+        assert!(transport_config(&raw).is_err());
     }
 
     #[test]

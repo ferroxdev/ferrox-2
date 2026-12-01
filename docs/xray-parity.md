@@ -48,7 +48,7 @@ What runs against what: `xray-rust` interop (24 tests, seam `XRAY_VLESS_FULL_BIN
 | KCP/mKCP + FinalMask (aes128gcm, header, original) | core implemented; finalmask `fragment` implemented (row 34), other mask types planned |
 | Hysteria v2 transport (network `hysteria`, masquerade surface) | implemented as `vless-hysteria` / `protocol: hysteria` over quiche, both roles (row 20); datagrams, salamander obfs, masquerade site; the protobuf `hysteria` transport decodes to `hysteriaSettings` |
 | MASQUE transport | CONNECT-IP client and terminating server over h3/h2/h1/h2c (rows 21, 83, 84); a shared TLS port selects h3, h2 or h1 by ALPN, and cleartext h2c when `security: none` is explicit |
-| XDrive (remote-storage carrier) | implemented, both roles (row 35): four services, Drive `slotStore`/spares, XMUX limits and h3 `quicParams` |
+| XDrive (remote-storage carrier) | implemented, both roles (row 35): four services, Drive `slotStore`/spares, XMUX limits and h3 `quicParams`; the protobuf `xdrive` transport decodes to `xdriveSettings` |
 | Browser dialer | implemented (row 50): WebSocket and packet-up xhttp for VLESS, VMess, Trojan and Shadowsocks |
 | Tagged connections | implemented (row 133, [engine-tagged](function/engine-tagged.md)); observatory webhooks planned |
 | UDP `transport/internet/udp` fullcone/NAT behavior | mux-cool carries XUDP; standalone UDP transport planned |
