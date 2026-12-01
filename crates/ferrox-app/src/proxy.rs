@@ -34056,9 +34056,7 @@ fn header_names_are_tokens(head: &[u8]) -> bool {
             at = end + 1;
             continue;
         }
-        let valid = line
-            .iter()
-            .position(|byte| *byte == b':')
+        let valid = ferrox_core::foxy::octet_in(line, 0, b':')
             .is_some_and(|colon| header_name_is_token(&line[..colon]));
         if !valid {
             return false;
@@ -34094,9 +34092,7 @@ fn drop_invalid_header_names(head: &mut Vec<u8>) {
             head.truncate(head.len() - (end + 1 - at));
             continue;
         }
-        let valid = line
-            .iter()
-            .position(|byte| *byte == b':')
+        let valid = ferrox_core::foxy::octet_in(line, 0, b':')
             .is_some_and(|colon| header_name_is_token(&line[..colon]));
         if valid {
             dropped = false;
@@ -97778,5 +97774,114 @@ mod datagram_room_tests {
             wire.extend_from_slice(&[5u8; 10]);
         }
         wire
+    }
+}
+
+#[cfg(test)]
+mod scan_cost {
+    #[inline(never)]
+    fn newline_probe(buf: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if let Some(at) = ferrox_core::foxy::octet_in(std::hint::black_box(buf), 0, b'\n') {
+                hits = hits.wrapping_add(at);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn newline_fold(buf: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if let Some(at) = std::hint::black_box(buf)
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                hits = hits.wrapping_add(at);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn colon_probe(buf: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if let Some(at) = ferrox_core::foxy::octet_in(std::hint::black_box(buf), 0, b':') {
+                hits = hits.wrapping_add(at);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn colon_fold(buf: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if let Some(at) = std::hint::black_box(buf)
+                .iter()
+                .position(|byte| *byte == b':')
+            {
+                hits = hits.wrapping_add(at);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn crlf_probe(prefix: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let window = std::hint::black_box(prefix);
+            let end = window.len();
+            let mut from = 0usize;
+            while let Some(cr) = ferrox_core::foxy::octet_in(window, from, b'\r') {
+                if cr + 1 >= end {
+                    break;
+                }
+                if window[cr + 1] == b'\n' {
+                    hits = hits.wrapping_add(cr);
+                    break;
+                }
+                from = cr + 1;
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn crlf_fold(prefix: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let window = std::hint::black_box(prefix);
+            let end = window.len();
+            let mut i = 0usize;
+            while i + 1 < end {
+                if window[i] == b'\r' && window[i + 1] == b'\n' {
+                    hits = hits.wrapping_add(i);
+                    break;
+                }
+                i += 1;
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_octet_scan_costs_one_mask_a_word() {
+        let mut line = vec![b'a'; 200];
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(newline_probe(&line, 4), newline_fold(&line, 4));
+        assert_eq!(newline_probe(&line, 1), 201);
+        let mut header = vec![b'x'; 60];
+        header.push(b':');
+        header.extend_from_slice(b" y");
+        assert_eq!(colon_probe(&header, 4), colon_fold(&header, 4));
+        assert_eq!(colon_probe(&header, 1), 60);
+        let mut chunk = vec![b'f'; 100];
+        chunk.extend_from_slice(b"\r\n");
+        assert_eq!(crlf_probe(&chunk, 4), crlf_fold(&chunk, 4));
+        assert_eq!(crlf_probe(&chunk, 1), 100);
     }
 }

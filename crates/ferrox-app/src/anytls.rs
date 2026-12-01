@@ -1790,37 +1790,40 @@ fn read_address_from(
 ) -> std::io::Result<Address> {
     let mut kind = [0u8; 1];
     read(&mut kind)?;
-    let host = match kind[0] {
+    match kind[0] {
         1 => {
             let mut octets = [0u8; 4];
             read(&mut octets)?;
-            std::net::IpAddr::V4(octets.into()).to_string()
+            let mut port = [0u8; 2];
+            read(&mut port)?;
+            Ok(Address::Address(SocketAddr::new(
+                std::net::IpAddr::V4(octets.into()),
+                u16::from_be_bytes(port),
+            )))
         }
         4 => {
             let mut octets = [0u8; 16];
             read(&mut octets)?;
-            std::net::IpAddr::V6(octets.into()).to_string()
+            let mut port = [0u8; 2];
+            read(&mut port)?;
+            Ok(Address::Address(SocketAddr::new(
+                std::net::IpAddr::V6(octets.into()),
+                u16::from_be_bytes(port),
+            )))
         }
         3 => {
             let mut len = [0u8; 1];
             read(&mut len)?;
             let mut name = vec![0u8; usize::from(len[0])];
             read(&mut name)?;
-            String::from_utf8(name)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?
+            let host = String::from_utf8(name)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            let mut port = [0u8; 2];
+            read(&mut port)?;
+            Ok(Address::Name(host, u16::from_be_bytes(port)))
         }
-        _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
-    };
-    let mut port = [0u8; 2];
-    read(&mut port)?;
-    let port = u16::from_be_bytes(port);
-    if kind[0] == 3 {
-        return Ok(Address::Name(host, port));
+        _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
     }
-    let ip = host
-        .parse()
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
-    Ok(Address::Address(SocketAddr::new(ip, port)))
 }
 
 fn read_address_stream(stream: &AnyTlsStream, deadline: Instant) -> std::io::Result<Address> {
@@ -2540,6 +2543,78 @@ mod tests {
             }
         }
     }
+    /// The formatter and parser the address read used to run: one `String` per literal destination, then a parse back to the same bytes.
+    #[inline(never)]
+    fn address_read_fold(bytes: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let mut at = 0usize;
+            let mut read = |buf: &mut [u8]| -> std::io::Result<()> {
+                buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                at += buf.len();
+                Ok(())
+            };
+            let mut kind = [0u8; 1];
+            read(&mut kind).expect("kind");
+            let host = match kind[0] {
+                1 => {
+                    let mut octets = [0u8; 4];
+                    read(&mut octets).expect("v4");
+                    std::net::IpAddr::V4(octets.into()).to_string()
+                }
+                4 => {
+                    let mut octets = [0u8; 16];
+                    read(&mut octets).expect("v6");
+                    std::net::IpAddr::V6(octets.into()).to_string()
+                }
+                _ => panic!("the sample is a literal address"),
+            };
+            let mut port = [0u8; 2];
+            read(&mut port).expect("port");
+            let socket = SocketAddr::new(host.parse().expect("parses"), u16::from_be_bytes(port));
+            hits = hits.wrapping_add(usize::from(socket.port()));
+        }
+        hits
+    }
+
+    /// The address read as it stands: the octets go straight into a `SocketAddr`.
+    #[inline(never)]
+    fn address_read_probe(bytes: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let mut at = 0usize;
+            let address = read_address_from(|buf| {
+                buf.copy_from_slice(&bytes[at..at + buf.len()]);
+                at += buf.len();
+                Ok(())
+            })
+            .expect("the sample address reads");
+            if let Address::Address(socket) = address {
+                hits = hits.wrapping_add(usize::from(socket.port()));
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_address_read_costs_the_octets_and_nothing_else() {
+        let mut v4 = vec![1];
+        v4.extend_from_slice(&[192, 0, 2, 1]);
+        v4.extend_from_slice(&443u16.to_be_bytes());
+        let mut v6 = vec![4];
+        v6.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.extend_from_slice(&53u16.to_be_bytes());
+        assert_eq!(address_read_probe(&v4, 1), address_read_fold(&v4, 1));
+        assert_eq!(address_read_probe(&v6, 1), address_read_fold(&v6, 1));
+        let (_, fresh) = ferrox_core::alloc_count::measure(|| address_read_probe(&v4, 1));
+        let (_, folded) = ferrox_core::alloc_count::measure(|| address_read_fold(&v4, 1));
+        assert_eq!(fresh.allocs, 0, "an IPv4 destination allocates nothing");
+        assert!(
+            folded.allocs > fresh.allocs,
+            "the formatter and parser allocate where the direct read does not"
+        );
+    }
+
     #[test]
     fn an_admission_slot_is_released_when_its_worker_exits() {
         let live = Arc::new(AtomicUsize::new(0));

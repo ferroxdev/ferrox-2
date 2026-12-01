@@ -242,7 +242,7 @@ fn response_body(head: &[u8], status: u16) -> Option<Body> {
         if line.is_empty() {
             break;
         }
-        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
             continue;
         };
         let (name, value) = line.split_at(colon);
@@ -536,7 +536,7 @@ impl<'a, R: Read + crate::proxy::RelayPoll> Chunked<'a, R> {
         loop {
             let start = self.at;
             let room = self.pending.get(self.scan..)?;
-            if let Some(rel) = room.iter().position(|byte| *byte == b'\n') {
+            if let Some(rel) = ferrox_core::foxy::octet_in(room, 0, b'\n') {
                 let end = self.scan + rel;
                 if end - start > HEAD_LIMIT {
                     return None;

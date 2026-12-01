@@ -3474,9 +3474,8 @@ impl Lane {
     /// One `CRLF`-terminated line as a slice of the lane's own buffer: a head is read out of the buffer it arrived in, and the bytes past the line stay there for the next one.
     fn line(&mut self) -> io::Result<&[u8]> {
         loop {
-            if let Some(step) = self.buf[self.at..].iter().position(|byte| *byte == b'\n') {
+            if let Some(stop) = ferrox_core::foxy::octet_in(&self.buf, self.at, b'\n') {
                 let start = self.at;
-                let stop = start + step;
                 let end = (stop > start && self.buf[stop - 1] == b'\r').then_some(stop - 1);
                 self.at = stop + 1;
                 return Ok(&self.buf[start..end.unwrap_or(stop)]);
@@ -3556,7 +3555,7 @@ impl Lane {
             if line.is_empty() {
                 break;
             }
-            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
                 continue;
             };
             // The name and the value are read where they lie: a head the service does not read costs no buffer, and the three names it does read are compared in place rather than built.

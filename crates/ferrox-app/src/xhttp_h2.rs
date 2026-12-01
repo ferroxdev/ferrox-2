@@ -1469,7 +1469,7 @@ pub(crate) fn lower_field_names(head: &mut [u8]) {
         None => return,
     };
     while at < head.len() && !head[at..].starts_with(b"\r\n") {
-        let Some(colon) = head[at..].iter().position(|&b| b == b':') else {
+        let Some(colon) = ferrox_core::foxy::octet_in(&head[at..], 0, b':') else {
             return;
         };
         head[at..at + colon].make_ascii_lowercase();
@@ -1483,7 +1483,7 @@ pub(crate) fn lower_field_names(head: &mut [u8]) {
 /// A response head's fields, status first: one pass and one list, and a hop-by-hop name is
 /// recognised in place where the lowercase form it replaces allocated a `String` per line.
 fn response_fields(head: &str) -> Vec<(&str, &str)> {
-    let mut fields = Vec::with_capacity(1 + head.matches("\r\n").count());
+    let mut fields = Vec::with_capacity(16);
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
@@ -9759,5 +9759,53 @@ mod tests {
             1,
             "a lane turn must return after one read"
         );
+    }
+
+    #[inline(never)]
+    fn fields_probe(head: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            hits = hits.wrapping_add(response_fields(std::hint::black_box(head)).len());
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn fields_fold(head: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let head = std::hint::black_box(head);
+            let mut fields = Vec::with_capacity(1 + head.matches("\r\n").count());
+            let mut lines = head.split("\r\n");
+            let status = lines
+                .next()
+                .unwrap_or_default()
+                .split_ascii_whitespace()
+                .nth(1)
+                .unwrap_or("200");
+            fields.push((":status", status));
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim();
+                if hop_by_hop(name) {
+                    continue;
+                }
+                fields.push((name, value.trim()));
+            }
+            hits = hits.wrapping_add(fields.len());
+        }
+        hits
+    }
+
+    #[test]
+    fn the_response_fields_cost_one_pass() {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\nconnection: close\r\n\r\n";
+        assert_eq!(response_fields(head).len(), 3);
+        assert_eq!(fields_probe(head, 4), fields_fold(head, 4));
     }
 }
