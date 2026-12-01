@@ -1125,17 +1125,38 @@ mod tests {
         assert_eq!(address(peer, 32, 128), "192.0.2.10:443");
     }
 
+    /// The mask the per-octet `to_string` and `join` form built, kept as the comparator that prices
+    /// the one-string form.
+    fn mask_v4_by_join(ip: Ipv4Addr, mask: u8) -> String {
+        let keep = usize::from(mask / 8);
+        ip.octets()
+            .iter()
+            .enumerate()
+            .map(|(at, octet)| {
+                if at < keep {
+                    octet.to_string()
+                } else {
+                    "*".to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
     /// The masked form is written into one string; the per-octet `to_string` and the `join` it
     /// replaced allocated once per octet. The counting allocator's `allocs` is the witness.
     #[test]
-    fn a_masked_address_is_built_with_one_allocation() {
-        let (text, counts) =
-            ferrox_core::alloc_count::measure(|| mask_v4(Ipv4Addr::new(203, 0, 113, 7), 16));
+    fn a_masked_address_costs_one_allocation_not_six() {
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let (text, after) = ferrox_core::alloc_count::measure(|| mask_v4(ip, 16));
+        let (joined, before) = ferrox_core::alloc_count::measure(|| mask_v4_by_join(ip, 16));
         assert_eq!(text, "203.0.*.*");
+        assert_eq!(text, joined, "the one-string form is the joined form");
         assert_eq!(
-            counts.allocs, 1,
-            "one string, not one per octet: {counts:?}"
+            before.allocs, 6,
+            "four octet strings, the list and the join: {before:?}"
         );
+        assert_eq!(after.allocs, 1, "one string: {after:?}");
     }
 
     #[cfg(unix)]

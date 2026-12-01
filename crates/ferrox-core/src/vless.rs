@@ -1079,6 +1079,24 @@ mod tests {
         assert_eq!(header.len(), link.request_header_len("example.com"));
     }
 
+    /// A one-byte varint stops after its byte; a continued one folds every 7-bit group, and a
+    /// continuation with nothing behind it is not a value.
+    #[test]
+    fn a_varint_reads_one_byte_or_many() {
+        let mut at = 0;
+        assert_eq!(read_varint(&[0x7f, 0xaa], &mut at), Some(0x7f));
+        assert_eq!(at, 1, "the one-byte form reads nothing else");
+        let mut at = 0;
+        assert_eq!(read_varint(&[0xac, 0x02], &mut at), Some(0x012c));
+        assert_eq!(at, 2);
+        let mut at = 0;
+        assert_eq!(
+            read_varint(&[0x80], &mut at),
+            None,
+            "a continuation with no next byte has no value"
+        );
+    }
+
     #[test]
     fn parses_the_brief_link() {
         let l = VlessLink::parse(BRIEF_LINK).expect("brief link parses");

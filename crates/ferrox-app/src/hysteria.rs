@@ -3855,10 +3855,13 @@ mod tests {
     /// allocated a `String` per header line. The counting allocator's `allocs` is the witness.
     #[test]
     fn a_hop_by_hop_name_is_matched_without_a_lowercase_copy() {
-        let (hit, counts) =
-            ferrox_core::alloc_count::measure(|| is_hop_by_hop("Transfer-Encoding"));
+        let name = "Transfer-Encoding";
+        let (hit, after) = ferrox_core::alloc_count::measure(|| is_hop_by_hop(name));
+        let (lower, before) = ferrox_core::alloc_count::measure(|| name.to_ascii_lowercase());
         assert!(hit, "a mixed-case hop-by-hop name is recognised");
-        assert_eq!(counts.allocs, 0, "no lowercase copy: {counts:?}");
+        assert_eq!(lower, "transfer-encoding");
+        assert_eq!(before.allocs, 1, "the lowercase copy: {before:?}");
+        assert_eq!(after.allocs, 0, "no lowercase copy: {after:?}");
         assert!(is_hop_by_hop("connection"));
         assert!(!is_hop_by_hop("Transfer-Encodings"), "a near miss is kept");
     }

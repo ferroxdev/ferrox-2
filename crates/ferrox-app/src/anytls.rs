@@ -2219,12 +2219,13 @@ mod tests {
         );
         let packet = b"abc".to_vec();
         let at = packet.as_ptr();
-        let encoded = shared.encode_packet(packet);
+        let (encoded, counts) = ferrox_core::alloc_count::measure(|| shared.encode_packet(packet));
         assert_eq!(
             encoded.as_ptr(),
             at,
             "the packet is handed back, not copied"
         );
+        assert_eq!(counts.allocs, 0, "no second frame is allocated: {counts:?}");
     }
 
     #[test]
