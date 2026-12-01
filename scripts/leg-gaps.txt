@@ -19,7 +19,8 @@ shadowsocks-raw-duplex-8|client|0.84|696
 shadowsocks-grpc-down-8|server-cpu|1.50|696
 shadowsocks-grpc-down-8|server-threads|1.08|696
 shadowsocks2022-raw-up-1|server|0.72|696
-vless-hysteria-down-8|server-threads|1.50|696
+# Run 46605969972 (2db964d3) serves each relay without pinning a handler thread: down-8's server peaks at 16 vs 11 (1.45x).
+vless-hysteria-down-8|server-threads|1.45|696
 vless-hysteria-duplex-8|server-cpu|1.11|696
 vless-hysteria-duplex-8|server-threads|1.15|696
 vless-grpc-down-8|server-threads|1.14|696

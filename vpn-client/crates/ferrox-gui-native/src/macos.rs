@@ -32,7 +32,6 @@ use objc2_foundation::{
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -3580,8 +3579,7 @@ fn page_menu_entries() -> Vec<MenuEntry> {
 }
 
 struct LauncherIvars {
-    handle: ClientHandle,
-    events: RefCell<Option<Receiver<Event>>>,
+    client: RefCell<Option<ferrox_client::Client>>,
     inbox: Arc<Mutex<VecDeque<Event>>>,
     window: Retained<NSWindow>,
     content: Retained<NSView>,
@@ -3604,12 +3602,34 @@ define_class!(
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            let Some(events) = self.ivars().events.borrow_mut().take() else {
+            let client_started = Instant::now();
+            let mut client = match ferrox_client::Client::start() {
+                Ok(client) => client,
+                Err(error) => {
+                    let message = format!("Cannot start the service: {error}");
+                    self.ivars()
+                        .loading
+                        .setStringValue(&NSString::from_str(&message));
+                    return;
+                }
+            };
+            let events = client.take_events();
+            let handle = client.handle().clone();
+            self.ivars().client.replace(Some(client));
+            eprintln!(
+                "ferrox-gui-native client in {} ms",
+                client_started.elapsed().as_millis()
+            );
+            let Some(events) = events else {
+                let message = "The service has no event stream";
+                self.ivars()
+                    .loading
+                    .setStringValue(&NSString::from_str(message));
                 return;
             };
             let controller = Controller::new(
                 mtm,
-                self.ivars().handle.clone(),
+                handle,
                 Arc::clone(&self.ivars().inbox),
                 &self.ivars().content,
                 &self.ivars().window,
@@ -3649,16 +3669,13 @@ define_class!(
 impl Launcher {
     fn new(
         mtm: MainThreadMarker,
-        handle: ClientHandle,
-        events: Receiver<Event>,
         inbox: Arc<Mutex<VecDeque<Event>>>,
         window: Retained<NSWindow>,
         content: Retained<NSView>,
         loading: Retained<NSTextField>,
     ) -> Retained<Self> {
         let ivars = LauncherIvars {
-            handle,
-            events: RefCell::new(Some(events)),
+            client: RefCell::new(None),
             inbox,
             window,
             content,
@@ -3678,18 +3695,6 @@ pub fn run() {
         return;
     };
     let started = Instant::now();
-    let mut client = match ferrox_client::Client::start() {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("cannot start the service: {error}");
-            return;
-        }
-    };
-    let Some(events) = client.take_events() else {
-        eprintln!("the service has no event stream");
-        return;
-    };
-
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
@@ -3720,19 +3725,11 @@ pub fn run() {
     content.addSubview(&loading);
 
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
-    let launcher = Launcher::new(
-        mtm,
-        client.handle().clone(),
-        events,
-        inbox,
-        window.clone(),
-        content.clone(),
-        loading,
-    );
+    let launcher = Launcher::new(mtm, inbox, window.clone(), content.clone(), loading);
     let _timer = unsafe {
         NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
             0.05,
-            &*launcher,
+            &launcher,
             sel!(build:),
             None,
             false,
@@ -3748,7 +3745,9 @@ pub fn run() {
         started.elapsed().as_millis()
     );
     app.run();
-    client.shutdown();
+    if let Some(client) = launcher.ivars().client.borrow_mut().take() {
+        client.shutdown();
+    }
     if let Some(worker) = launcher.ivars().worker.borrow_mut().take() {
         let _ = worker.join();
     }
