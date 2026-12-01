@@ -3996,6 +3996,13 @@ fn serve_stream(
     );
 }
 
+/// Diagnostics for the h2 xhttp serve path, gated on `FERROX_XHTTP_TRACE` so a normal run stays quiet.
+pub(crate) fn trace(args: std::fmt::Arguments<'_>) {
+    if std::env::var_os("FERROX_XHTTP_TRACE").is_some() {
+        eprintln!("[xh2] {args}");
+    }
+}
+
 /// Opens one H2 request stream and hands its body to the session, choosing the frame window when the request carries no sequence. The handshake rides the setup pool, so eight streams peak at its lanes instead of one thread each.
 #[allow(clippy::too_many_lines)]
 fn open_stream(
@@ -4054,16 +4061,24 @@ fn open_stream(
             || !crate::xhttp_h3::h1_token(&target)
         {
             conn.reset_stream(sid);
+            trace(format_args!("reject-decode sid={sid}"));
             return false;
         }
         (method, target, lines)
     };
+    trace(format_args!(
+        "open sid={sid} end={end_stream} {} {}",
+        String::from_utf8_lossy(&method),
+        String::from_utf8_lossy(&target)
+    ));
     if conn.goaway.load(Ordering::SeqCst) {
         conn.reset_stream(sid);
+        trace(format_args!("reject-goaway sid={sid}"));
         return false;
     }
     let Some(state) = conn.attach_stream(sid, end_stream) else {
         conn.reset_stream(sid);
+        trace(format_args!("reject-attach sid={sid}"));
         return false;
     };
     let head = synth_head(&method, &target, &lines, end_stream);
@@ -4115,12 +4130,21 @@ fn open_stream(
         ) {
             crate::xhttp::Served::Session(ureader, xwriter) => {
                 // The handshake rode the setup lane; the served session is long-lived and takes its own thread, so a companion stream's handshake is not queued behind it.
+                trace(format_args!("served sid={sid}"));
                 let serve = Arc::clone(&serve);
                 crate::budgets::spawn(move || serve(ureader, xwriter, decryption));
             }
-            crate::xhttp::Served::Refused => h2out.reset(),
-            crate::xhttp::Served::Deferred => {}
-            _ => h2out.end(),
+            crate::xhttp::Served::Refused => {
+                trace(format_args!("refused sid={sid}"));
+                h2out.reset();
+            }
+            crate::xhttp::Served::Deferred => {
+                trace(format_args!("deferred sid={sid}"));
+            }
+            _ => {
+                trace(format_args!("closed sid={sid}"));
+                h2out.end();
+            }
         }
     });
     true
@@ -4135,11 +4159,18 @@ pub(crate) fn serve_h2<R: Read + Send + 'static, W: crate::proxy::FrameWrite + S
     decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
 ) {
     let users: VlessUsers = Arc::from(users);
+    let sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let service = XhttpService {
         settings: settings.clone(),
-        serve: Arc::new(move |reader, writer, decryption| {
-            serve_stream(reader, writer, &users, freedom, decryption);
-        }),
+        serve: {
+            let sessions = Arc::clone(&sessions);
+            Arc::new(move |reader, writer, decryption| {
+                let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                trace(format_args!("session #{n} start"));
+                serve_stream(reader, writer, &users, freedom, decryption);
+                trace(format_args!("session #{n} end"));
+            })
+        },
         decryption: decryption.clone(),
     };
     serve_h2_service(read, write, &service, decryption);
@@ -6374,8 +6405,7 @@ mod tests {
             client.data(up, &header, false);
             flows.push(up);
         }
-        // Read every stream as its DATA arrives and hand both windows back for the wire bytes just
-        // taken: one blocked stream must never hold the credit the others need to finish.
+        // Read every stream as its DATA arrives and hand both windows back for the wire bytes taken, so one blocked stream never holds the others' credit.
         let mut moved = vec![0usize; FLOWS];
         let mut done = 0;
         while done < FLOWS {

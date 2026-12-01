@@ -46,6 +46,10 @@ engine_dir="target/parity-engines"
 source "$(dirname "$0")/lib-engines.sh"
 source "$(dirname "$0")/lib-matrix.sh"
 
+export FERROX_XHTTP_TRACE="${FERROX_XHTTP_TRACE:-1}"
+RUN_LIMIT=()
+command -v timeout >/dev/null 2>&1 && RUN_LIMIT=(timeout -k 20 240)
+
 gap_bases=()
 
 # The tier's scenario ids, once, so --gaps can name a filed gap it cannot reach.
@@ -951,7 +955,7 @@ PY
       fi
       if wait "$bench_pid"; then code=0; else code=$?; fi
     else
-      if "${bench_cmd[@]}" >>"$celldir/stdout.log" 2>&1; then code=0; else code=$?; fi
+      if ${RUN_LIMIT[@]+"${RUN_LIMIT[@]}"} "${bench_cmd[@]}" >>"$celldir/stdout.log" 2>&1; then code=0; else code=$?; fi
     fi
     if ((code == 0)); then
       cells_run=$((cells_run + 1))
@@ -962,6 +966,10 @@ PY
       {
         echo "=== $cell failed (exit $code): $celldir/stdout.log (last 40 lines) ==="
         tail -n 40 "$celldir/stdout.log" 2>/dev/null || true
+        echo "=== $cell: $server server.log (last 40 lines) ==="
+        tail -n 40 "$celldir/server.log" 2>/dev/null || true
+        echo "=== $cell: $server server.log [xh2] (last 200 lines) ==="
+        grep -F '[xh2]' "$celldir/server.log" 2>/dev/null | tail -n 200 || true
         echo "=== $cell: panic frames in engine stderr ==="
         grep -rhE "panicked at|panic:|memory allocation|index out of bounds|attempt to .* zero|stack overflow" \
           "$celldir/runs" 2>/dev/null | sort -u | head -20 || true

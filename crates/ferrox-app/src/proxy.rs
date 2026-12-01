@@ -13834,8 +13834,10 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     arm: impl FnMut(&R, Option<Duration>) -> bool,
 ) {
     let Some((chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
+        crate::xhttp_h2::trace(format_args!("sniff-none path={}", settings.path));
         return;
     };
+    crate::xhttp_h2::trace(format_args!("carrier path={} h2={h2}", settings.path));
     if h2 {
         #[cfg(test)]
         if let Ok(mut paths) = H2_DIAL_WITNESS.lock() {
