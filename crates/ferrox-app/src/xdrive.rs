@@ -8637,8 +8637,10 @@ mod tests {
         let mut checked = templated(SIDES, 9);
         checked.tls = Some(Arc::new(TlsConfig::default()));
         let mut insecure = checked.clone();
-        let mut loose = TlsConfig::default();
-        loose.insecure = true;
+        let loose = TlsConfig {
+            insecure: true,
+            ..Default::default()
+        };
         insecure.tls = Some(Arc::new(loose));
         assert_ne!(
             share_key(&checked, None, DEFAULT_INFLIGHT),
@@ -8851,8 +8853,10 @@ mod tests {
     }
     /// An id-addressed store in memory, so the slot ring can be exercised without an HTTP origin.
     #[derive(Default)]
+    type MemSlot = (String, String, Vec<u8>);
+
     struct SlotMem {
-        slots: Mutex<HashMap<String, (String, String, Vec<u8>)>>,
+        slots: Mutex<HashMap<String, MemSlot>>,
         next: AtomicU64,
     }
 
