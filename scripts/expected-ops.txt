@@ -208,7 +208,10 @@ append_pem 562
 # into one buffer, reads its question type and its answer fields through one
 # bounds check, and writes the reply header in one append; the five decisions
 # still walk 4096 times and do strictly less work. ops.yml run 46688802253.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 51147718 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 51147698 by math-30: main's 2af17e4d changes the EDNS extended
+# rcode byte from 0xfe to 0xe0, and the decide probe follows 20 fewer
+# instructions; dns.rs is otherwise this slice's base. ops.yml run 46761128343.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 51147698 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
@@ -341,7 +344,10 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # Re-blessed 49775923 on 9725582 by the QUIC send-buffer pass: the same
 # ferrox-app thin-LTO layout moved 349 instructions; psiphon_shadowsocks.rs
 # is untouched. ops.yml run 45014795044.
-ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49812779 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
+# Re-blessed 49816888 by math-30: main's 2af17e4d changes the psiphon broker and
+# its tests, and the same ferrox-app thin-LTO layout moved the flattened write
+# 4109 instructions; psiphon_shadowsocks.rs is untouched. ops.yml run 46761128343.
+ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49816888 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
 # The fused size-line walk: 256 turns over a twelve-byte line, the first digit
 # changed each turn so the call is not hoisted. The hex run is parsed in place
 # and only a non-closing terminator pays a second, CRLF-only pass; the line is

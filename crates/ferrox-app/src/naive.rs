@@ -1591,7 +1591,7 @@ fn verified(value: Option<&[u8]>, users: &Users) -> bool {
     let Some(decoded) = value.and_then(parse_basic) else {
         return false;
     };
-    let Some(colon) = decoded.iter().position(|byte| *byte == b':') else {
+    let Some(colon) = ferrox_core::foxy::octet_in(&decoded, 0, b':') else {
         return false;
     };
     let (user, password) = (&decoded[..colon], &decoded[colon + 1..]);
@@ -1609,10 +1609,8 @@ fn head_field<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
         if line.is_empty() {
             break;
         }
-        let Some((field, value)) = line
-            .iter()
-            .position(|byte| *byte == b':')
-            .map(|at| (&line[..at], &line[at + 1..]))
+        let Some((field, value)) =
+            ferrox_core::foxy::octet_in(line, 0, b':').map(|at| (&line[..at], &line[at + 1..]))
         else {
             continue;
         };

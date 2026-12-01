@@ -485,18 +485,22 @@ impl<R: Read> Reader<R> {
     fn line_in_prefix(&mut self, out: &mut [u8; 130]) -> Option<usize> {
         let start = self.at;
         let end = self.prefix.len().min(start + 130);
-        let mut i = start;
-        while i + 1 < end {
-            if self.prefix[i] == b'\r' && self.prefix[i + 1] == b'\n' {
-                let end_pos = i - start;
+        let window = &self.prefix[..end];
+        let mut from = start;
+        while let Some(cr) = ferrox_core::foxy::octet_in(window, from, b'\r') {
+            if cr + 1 >= end {
+                return None;
+            }
+            if self.prefix[cr + 1] == b'\n' {
+                let end_pos = cr - start;
                 if end_pos > 127 {
                     return None;
                 }
-                out[..end_pos].copy_from_slice(&self.prefix[start..i]);
-                self.at = i + 2;
+                out[..end_pos].copy_from_slice(&self.prefix[start..cr]);
+                self.at = cr + 2;
                 return Some(end_pos);
             }
-            i += 1;
+            from = cr + 1;
         }
         None
     }
