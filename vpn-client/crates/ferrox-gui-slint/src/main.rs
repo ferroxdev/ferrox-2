@@ -265,8 +265,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let shutdown = batch.iter().any(|event| matches!(event, Event::Shutdown));
                         let posted = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
+                                let mut logs_changed = false;
                                 for event in batch {
-                                    apply_event(&ui, event, &state);
+                                    logs_changed |= apply_event(&ui, event, &state);
+                                }
+                                if logs_changed {
+                                    refresh_logs_for_page(&ui, &state);
                                 }
                             }
                         });
@@ -486,10 +490,12 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let weak = ui.as_weak();
     ui.on_page_changed(move |page| {
         h.post(Command::SetStatsDetail(page == 3));
-        if page == 7
-            && let Some(ui) = weak.upgrade()
-        {
-            s.refresh_logs(&ui);
+        if let Some(ui) = weak.upgrade() {
+            if page == 7 {
+                s.refresh_logs(&ui);
+            } else if page == 0 {
+                s.refresh_recent_logs(&ui);
+            }
         }
     });
 
@@ -852,7 +858,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_event(ui: &AppWindow, event: Event, state: &State) {
+fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
+    let mut logs_changed = false;
     match event {
         Event::Ready => {
             let language = current_language(state);
@@ -890,8 +897,7 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) {
             if logs.len() > 600 {
                 logs.remove(0);
             }
-            drop(logs);
-            refresh_logs_for_page(ui, state);
+            logs_changed = true;
         }
         Event::Logs(list) => {
             let mut rows: Vec<LogItem> = list.iter().map(log_item).collect();
@@ -899,11 +905,11 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) {
                 rows.drain(..rows.len() - 600);
             }
             *state.logs.lock().expect("logs lock") = rows;
-            refresh_logs_for_page(ui, state);
+            logs_changed = true;
         }
         Event::LogsCleared => {
             state.logs.lock().expect("logs lock").clear();
-            state.refresh_logs(ui);
+            logs_changed = true;
         }
         Event::Toast { level, message } => {
             let prefix = match level {
@@ -956,6 +962,7 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) {
             ui.set_status(ferrox_client::i18n::t(language, "stopped").into());
         }
     }
+    logs_changed
 }
 
 fn apply_update(ui: &AppWindow, current: &str, latest: &str, url: &str, state: &State) {
@@ -972,10 +979,10 @@ fn apply_update(ui: &AppWindow, current: &str, latest: &str, url: &str, state: &
 }
 
 fn refresh_logs_for_page(ui: &AppWindow, state: &State) {
-    if ui.get_page() == 7 {
-        state.refresh_logs(ui);
-    } else {
-        state.refresh_recent_logs(ui);
+    match ui.get_page() {
+        0 => state.refresh_recent_logs(ui),
+        7 => state.refresh_logs(ui),
+        _ => {}
     }
 }
 
@@ -994,9 +1001,11 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
     ui.set_uptime(uptime.into());
     push_history(&state.down_history, snapshot.down_speed);
     push_history(&state.up_history, snapshot.up_speed);
-    let (down, up) = normalized_histories(&state.down_history, &state.up_history);
-    ui.set_down_history(ModelRc::new(VecModel::from(down)));
-    ui.set_up_history(ModelRc::new(VecModel::from(up)));
+    if ui.get_page() == 0 {
+        let (down, up) = normalized_histories(&state.down_history, &state.up_history);
+        ui.set_down_history(ModelRc::new(VecModel::from(down)));
+        ui.set_up_history(ModelRc::new(VecModel::from(up)));
+    }
     if ui.get_page() == 3 {
         let rows: Vec<ConnectionRow> = snapshot.connections.iter().map(connection_row).collect();
         ui.set_connections_model(ModelRc::new(VecModel::from(rows)));

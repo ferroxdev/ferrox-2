@@ -54,6 +54,7 @@ struct ControllerIvars {
     language: RefCell<Language>,
     state: RefCell<ConnectionState>,
     logs: RefCell<VecDeque<String>>,
+    log_dirty: Cell<bool>,
     log_filter: RefCell<String>,
     status: Retained<NSTextField>,
     connection: Retained<NSTextField>,
@@ -177,6 +178,9 @@ define_class!(
                     Some(event) => self.apply(event),
                     None => break,
                 }
+            }
+            if self.ivars().log_dirty.replace(false) {
+                self.flush_logs();
             }
         }
 
@@ -1198,18 +1202,28 @@ impl Controller {
 
         let home_top = card(mtm, rect(10.0, 260.0, 900.0, 250.0));
         let home_bottom = card(mtm, rect(10.0, 10.0, 900.0, 240.0));
-        let profiles_card = card(mtm, rect(10.0, 10.0, 900.0, 180.0));
-        let subscriptions_card = card(mtm, rect(10.0, 290.0, 900.0, 250.0));
+        let profiles_card = card(mtm, rect(10.0, 10.0, 900.0, 270.0));
+        let profiles_toolbar = card(mtm, rect(10.0, 300.0, 900.0, 260.0));
+        let subscriptions_card = card(mtm, rect(10.0, 290.0, 900.0, 210.0));
         let routing_card = card(mtm, rect(10.0, 420.0, 900.0, 140.0));
-        let settings_dns = card(mtm, rect(10.0, 340.0, 900.0, 220.0));
-        let settings_connection = card(mtm, rect(10.0, 90.0, 900.0, 220.0));
+        let traffic_stats_card = card(mtm, rect(10.0, 468.0, 900.0, 102.0));
+        let traffic_card = card(mtm, rect(10.0, 10.0, 900.0, 448.0));
+        let logs_card = card(mtm, rect(10.0, 10.0, 900.0, 490.0));
+        let settings_appearance = card(mtm, rect(10.0, 470.0, 900.0, 90.0));
+        let settings_dns = card(mtm, rect(10.0, 100.0, 900.0, 200.0));
+        let settings_connection = card(mtm, rect(10.0, 310.0, 900.0, 150.0));
         let settings_startup = card(mtm, rect(10.0, 0.0, 900.0, 90.0));
         for card in [
             &home_top,
             &home_bottom,
             &profiles_card,
+            &profiles_toolbar,
             &subscriptions_card,
             &routing_card,
+            &traffic_stats_card,
+            &traffic_card,
+            &logs_card,
+            &settings_appearance,
             &settings_dns,
             &settings_connection,
             &settings_startup,
@@ -1219,8 +1233,13 @@ impl Controller {
         home_panel.addSubview(&home_top);
         home_panel.addSubview(&home_bottom);
         profiles_panel.addSubview(&profiles_card);
+        profiles_panel.addSubview(&profiles_toolbar);
         subscriptions_panel.addSubview(&subscriptions_card);
         routing_panel.addSubview(&routing_card);
+        traffic_panel.addSubview(&traffic_card);
+        traffic_panel.addSubview(&traffic_stats_card);
+        logs_panel.addSubview(&logs_card);
+        settings_panel.addSubview(&settings_appearance);
         settings_panel.addSubview(&settings_dns);
         settings_panel.addSubview(&settings_connection);
         settings_panel.addSubview(&settings_startup);
@@ -1229,31 +1248,50 @@ impl Controller {
             &NSString::from_str("Paste a share link, subscription URL, or config document."),
             mtm,
         );
-        hint.setFrame(rect(20.0, 540.0, 760.0, 18.0));
+        hint.setFrame(rect(20.0, 525.0, 520.0, 18.0));
         hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let popup_label =
             NSTextField::labelWithString(&NSString::from_str("SELECTED PROFILE"), mtm);
-        popup_label.setFrame(rect(20.0, 526.0, 300.0, 16.0));
+        popup_label.setFrame(rect(20.0, 495.0, 300.0, 16.0));
         popup_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
         let popup = NSPopUpButton::new(mtm);
-        popup.setFrame(rect(20.0, 490.0, 520.0, 30.0));
+        popup.setFrame(rect(20.0, 462.0, 450.0, 30.0));
         stretch_width(&popup);
 
         let profile_search = NSSearchField::new(mtm);
-        profile_search.setFrame(rect(550.0, 530.0, 360.0, 28.0));
+        profile_search.setFrame(rect(550.0, 520.0, 360.0, 28.0));
         anchor_right(&profile_search);
         profile_search.setSendsSearchStringImmediately(true);
         profile_search.setPlaceholderString(Some(&NSString::from_str("Search profiles")));
 
         let lane_title = NSTextField::labelWithString(&NSString::from_str("CONNECTION LANE"), mtm);
-        lane_title.setFrame(rect(20.0, 160.0, 300.0, 16.0));
+        lane_title.setFrame(rect(20.0, 240.0, 300.0, 16.0));
         lane_title.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
         lane_title.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
+        let mut lane_labels = Vec::new();
+        for (text, x, y, width) in [
+            ("LANE", 20.0, 222.0, 180.0),
+            ("REGION / COUNTRY", 210.0, 222.0, 150.0),
+            ("AVAILABLE REGIONS", 370.0, 222.0, 190.0),
+            ("CITY", 570.0, 222.0, 120.0),
+            ("CARRIER", 700.0, 222.0, 80.0),
+            ("WARP MODE", 200.0, 178.0, 140.0),
+            ("UDP VIA", 350.0, 178.0, 160.0),
+            ("FOXY EMAIL", 20.0, 124.0, 210.0),
+            ("FOXY PASSWORD", 240.0, 124.0, 210.0),
+        ] {
+            let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+            label.setFrame(rect(x, y, width, 16.0));
+            label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+            label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            lane_labels.push(label);
+        }
+
         let lane_kind = NSPopUpButton::new(mtm);
-        lane_kind.setFrame(rect(20.0, 128.0, 180.0, 28.0));
+        lane_kind.setFrame(rect(20.0, 194.0, 180.0, 28.0));
         for label in [
             "Profiles",
             "Foxy",
@@ -1266,18 +1304,18 @@ impl Controller {
         }
 
         let lane_region = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        lane_region.setFrame(rect(210.0, 128.0, 150.0, 28.0));
+        lane_region.setFrame(rect(210.0, 194.0, 150.0, 28.0));
         lane_region.setPlaceholderString(Some(&NSString::from_str("region / country")));
 
         let lane_regions = NSPopUpButton::new(mtm);
-        lane_regions.setFrame(rect(370.0, 128.0, 190.0, 28.0));
+        lane_regions.setFrame(rect(370.0, 194.0, 190.0, 28.0));
 
         let lane_city = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        lane_city.setFrame(rect(570.0, 128.0, 120.0, 28.0));
+        lane_city.setFrame(rect(570.0, 194.0, 120.0, 28.0));
         lane_city.setPlaceholderString(Some(&NSString::from_str("city")));
 
         let lane_carrier = NSPopUpButton::new(mtm);
-        lane_carrier.setFrame(rect(700.0, 128.0, 80.0, 28.0));
+        lane_carrier.setFrame(rect(700.0, 194.0, 80.0, 28.0));
         for label in ["auto", "h2", "h1", "h3"] {
             lane_carrier.addItemWithTitle(&NSString::from_str(label));
         }
@@ -1291,16 +1329,16 @@ impl Controller {
             )
         };
         lane_chain.setButtonType(NSButtonType::Switch);
-        lane_chain.setFrame(rect(20.0, 96.0, 170.0, 24.0));
+        lane_chain.setFrame(rect(20.0, 150.0, 170.0, 24.0));
 
         let lane_warp_mode = NSPopUpButton::new(mtm);
-        lane_warp_mode.setFrame(rect(200.0, 96.0, 140.0, 28.0));
+        lane_warp_mode.setFrame(rect(200.0, 150.0, 140.0, 28.0));
         for label in ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"] {
             lane_warp_mode.addItemWithTitle(&NSString::from_str(label));
         }
 
         let lane_udp = NSPopUpButton::new(mtm);
-        lane_udp.setFrame(rect(350.0, 96.0, 160.0, 28.0));
+        lane_udp.setFrame(rect(350.0, 150.0, 160.0, 28.0));
         for label in [
             "Lane default",
             "direct",
@@ -1320,7 +1358,7 @@ impl Controller {
                 mtm,
             )
         };
-        lane_refresh.setFrame(rect(520.0, 94.0, 130.0, 30.0));
+        lane_refresh.setFrame(rect(520.0, 149.0, 130.0, 30.0));
 
         let lane_apply = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1330,15 +1368,15 @@ impl Controller {
                 mtm,
             )
         };
-        lane_apply.setFrame(rect(660.0, 94.0, 120.0, 30.0));
+        lane_apply.setFrame(rect(660.0, 149.0, 120.0, 30.0));
         style_primary(&lane_apply, &NSColor::controlAccentColor());
 
         let foxy_email = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        foxy_email.setFrame(rect(20.0, 62.0, 210.0, 28.0));
+        foxy_email.setFrame(rect(20.0, 96.0, 210.0, 28.0));
         foxy_email.setPlaceholderString(Some(&NSString::from_str("Foxy email")));
 
         let foxy_password =
-            NSSecureTextField::initWithFrame(mtm.alloc(), rect(240.0, 62.0, 210.0, 28.0));
+            NSSecureTextField::initWithFrame(mtm.alloc(), rect(240.0, 96.0, 210.0, 28.0));
         foxy_password.setPlaceholderString(Some(&NSString::from_str("Foxy password")));
 
         let foxy_save = unsafe {
@@ -1349,7 +1387,7 @@ impl Controller {
                 mtm,
             )
         };
-        foxy_save.setFrame(rect(460.0, 60.0, 120.0, 30.0));
+        foxy_save.setFrame(rect(460.0, 95.0, 120.0, 30.0));
 
         let foxy_clipboard = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1359,7 +1397,7 @@ impl Controller {
                 mtm,
             )
         };
-        foxy_clipboard.setFrame(rect(590.0, 60.0, 170.0, 30.0));
+        foxy_clipboard.setFrame(rect(590.0, 95.0, 170.0, 30.0));
         foxy_clipboard.setToolTip(Some(&NSString::from_str(
             "Connect with a copied foxy:// link, Foxy JSON config, or FOXY_EMAIL/FOXY_PASS credentials.",
         )));
@@ -1368,7 +1406,7 @@ impl Controller {
             &NSString::from_str("Save email+password, or paste one link/config into Import."),
             mtm,
         );
-        foxy_hint.setFrame(rect(20.0, 36.0, 600.0, 18.0));
+        foxy_hint.setFrame(rect(20.0, 66.0, 600.0, 18.0));
         foxy_hint.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         foxy_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
@@ -1381,12 +1419,12 @@ impl Controller {
             )
         };
         favorite.setButtonType(NSButtonType::Switch);
-        favorite.setFrame(rect(20.0, 400.0, 140.0, 24.0));
+        favorite.setFrame(rect(20.0, 368.0, 140.0, 24.0));
 
         let test_profile = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Test"), None, None, mtm)
         };
-        test_profile.setFrame(rect(450.0, 488.0, 60.0, 32.0));
+        test_profile.setFrame(rect(490.0, 460.0, 60.0, 32.0));
 
         let test = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1396,30 +1434,30 @@ impl Controller {
                 mtm,
             )
         };
-        test.setFrame(rect(516.0, 488.0, 84.0, 32.0));
+        test.setFrame(rect(556.0, 460.0, 84.0, 32.0));
 
         let copy_link = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Copy"), None, None, mtm)
         };
-        copy_link.setFrame(rect(606.0, 488.0, 90.0, 32.0));
+        copy_link.setFrame(rect(646.0, 460.0, 90.0, 32.0));
 
         let edit_profile = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Edit"), None, None, mtm)
         };
-        edit_profile.setFrame(rect(702.0, 488.0, 86.0, 32.0));
+        edit_profile.setFrame(rect(742.0, 460.0, 96.0, 32.0));
 
         let import = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        import.setFrame(rect(20.0, 442.0, 420.0, 28.0));
+        import.setFrame(rect(20.0, 414.0, 420.0, 28.0));
 
         let paste_import = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Paste"), None, None, mtm)
         };
-        paste_import.setFrame(rect(450.0, 440.0, 90.0, 32.0));
+        paste_import.setFrame(rect(450.0, 412.0, 90.0, 32.0));
 
         let import_button = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Import"), None, None, mtm)
         };
-        import_button.setFrame(rect(550.0, 440.0, 100.0, 32.0));
+        import_button.setFrame(rect(548.0, 412.0, 100.0, 32.0));
 
         let open_file = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1429,7 +1467,7 @@ impl Controller {
                 mtm,
             )
         };
-        open_file.setFrame(rect(660.0, 440.0, 140.0, 32.0));
+        open_file.setFrame(rect(656.0, 412.0, 140.0, 32.0));
 
         let raw_config = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1439,38 +1477,43 @@ impl Controller {
                 mtm,
             )
         };
-        raw_config.setFrame(rect(20.0, 210.0, 160.0, 30.0));
+        raw_config.setFrame(rect(180.0, 366.0, 160.0, 30.0));
         let show_qr = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("QR"), None, None, mtm)
         };
-        show_qr.setFrame(rect(190.0, 210.0, 90.0, 30.0));
+        show_qr.setFrame(rect(350.0, 366.0, 90.0, 30.0));
         let config_status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        config_status.setFrame(rect(290.0, 216.0, 610.0, 18.0));
+        config_status.setFrame(rect(450.0, 372.0, 440.0, 18.0));
         stretch_width(&config_status);
         config_status.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
-        let traffic_totals = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        traffic_totals.setFrame(rect(20.0, 540.0, 720.0, 26.0));
+        let traffic_totals = NSTextField::labelWithString(
+            &NSString::from_str("0 B uploaded   ·   0 B downloaded   ·   0 connections"),
+            mtm,
+        );
+        traffic_totals.setFrame(rect(30.0, 536.0, 700.0, 26.0));
         stretch_width(&traffic_totals);
         traffic_totals.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
 
         let reset_stats = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Reset"), None, None, mtm)
         };
-        reset_stats.setFrame(rect(660.0, 536.0, 120.0, 30.0));
+        reset_stats.setFrame(rect(770.0, 534.0, 120.0, 30.0));
 
-        let traffic_spark = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        traffic_spark.setFrame(rect(20.0, 508.0, 880.0, 20.0));
+        let traffic_spark =
+            NSTextField::labelWithString(&NSString::from_str("No traffic yet."), mtm);
+        traffic_spark.setFrame(rect(30.0, 504.0, 860.0, 20.0));
         stretch_width(&traffic_spark);
         traffic_spark.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
         traffic_spark.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let traffic_scroll =
-            NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 880.0, 480.0));
+            NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 880.0, 430.0));
         traffic_scroll.setHasVerticalScroller(true);
-        let connections_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 500.0));
+        let connections_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 430.0));
         connections_view.setEditable(false);
         connections_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+        connections_view.setString(&NSString::from_str("Connect to start metering traffic."));
         traffic_scroll.setDocumentView(Some(&connections_view));
         fill(&traffic_scroll);
         fill(&connections_view);
@@ -1507,43 +1550,43 @@ impl Controller {
         route_down.setFrame(rect(500.0, 430.0, 90.0, 32.0));
 
         let subscription_list = NSPopUpButton::new(mtm);
-        subscription_list.setFrame(rect(20.0, 268.0, 520.0, 28.0));
+        subscription_list.setFrame(rect(20.0, 344.0, 520.0, 28.0));
         let edit_sub = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Edit"), None, None, mtm)
         };
-        edit_sub.setFrame(rect(550.0, 266.0, 75.0, 30.0));
+        edit_sub.setFrame(rect(550.0, 342.0, 75.0, 30.0));
         let remove_sub = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Remove"), None, None, mtm)
         };
-        remove_sub.setFrame(rect(635.0, 266.0, 80.0, 30.0));
+        remove_sub.setFrame(rect(635.0, 342.0, 80.0, 30.0));
         let update_sub = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Refresh"), None, None, mtm)
         };
-        update_sub.setFrame(rect(725.0, 266.0, 75.0, 30.0));
+        update_sub.setFrame(rect(725.0, 342.0, 75.0, 30.0));
 
         let language_popup = NSPopUpButton::new(mtm);
-        language_popup.setFrame(rect(360.0, 500.0, 140.0, 26.0));
+        language_popup.setFrame(rect(20.0, 500.0, 140.0, 26.0));
         for language in Language::ALL {
             language_popup.addItemWithTitle(&NSString::from_str(language.label()));
         }
         let language_label = NSTextField::labelWithString(&NSString::from_str("LANGUAGE"), mtm);
-        language_label.setFrame(rect(360.0, 528.0, 140.0, 16.0));
+        language_label.setFrame(rect(20.0, 528.0, 140.0, 16.0));
         language_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let theme_popup = NSPopUpButton::new(mtm);
-        theme_popup.setFrame(rect(510.0, 500.0, 130.0, 26.0));
+        theme_popup.setFrame(rect(180.0, 500.0, 130.0, 26.0));
         for label in ["System", "Light", "Dark"] {
             theme_popup.addItemWithTitle(&NSString::from_str(label));
         }
         let theme_label = NSTextField::labelWithString(&NSString::from_str("THEME"), mtm);
-        theme_label.setFrame(rect(510.0, 528.0, 130.0, 16.0));
+        theme_label.setFrame(rect(180.0, 528.0, 130.0, 16.0));
         theme_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let mode_popup = NSPopUpButton::new(mtm);
-        mode_popup.setFrame(rect(650.0, 500.0, 130.0, 26.0));
+        mode_popup.setFrame(rect(340.0, 500.0, 130.0, 26.0));
         for label in ["System", "TUN", "Manual"] {
             mode_popup.addItemWithTitle(&NSString::from_str(label));
         }
         let mode_label = NSTextField::labelWithString(&NSString::from_str("MODE"), mtm);
-        mode_label.setFrame(rect(650.0, 528.0, 130.0, 16.0));
+        mode_label.setFrame(rect(340.0, 528.0, 130.0, 16.0));
         mode_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let allow_lan = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1554,12 +1597,12 @@ impl Controller {
             )
         };
         allow_lan.setButtonType(NSButtonType::Switch);
-        allow_lan.setFrame(rect(360.0, 448.0, 140.0, 24.0));
+        allow_lan.setFrame(rect(660.0, 500.0, 140.0, 24.0));
         let log_level_label = NSTextField::labelWithString(&NSString::from_str("LOG LEVEL"), mtm);
-        log_level_label.setFrame(rect(360.0, 416.0, 140.0, 16.0));
+        log_level_label.setFrame(rect(500.0, 528.0, 140.0, 16.0));
         log_level_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let log_level_popup = NSPopUpButton::new(mtm);
-        log_level_popup.setFrame(rect(360.0, 388.0, 130.0, 26.0));
+        log_level_popup.setFrame(rect(500.0, 500.0, 130.0, 26.0));
         for level in ["error", "warn", "info", "debug", "trace"] {
             log_level_popup.addItemWithTitle(&NSString::from_str(level));
         }
@@ -1567,15 +1610,15 @@ impl Controller {
         let backup = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Backup"), None, None, mtm)
         };
-        backup.setFrame(rect(610.0, 354.0, 80.0, 32.0));
+        backup.setFrame(rect(600.0, 24.0, 80.0, 28.0));
         let restore = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Restore"), None, None, mtm)
         };
-        restore.setFrame(rect(700.0, 354.0, 85.0, 32.0));
+        restore.setFrame(rect(690.0, 24.0, 85.0, 28.0));
         let export = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Export"), None, None, mtm)
         };
-        export.setFrame(rect(610.0, 318.0, 80.0, 30.0));
+        export.setFrame(rect(785.0, 24.0, 80.0, 28.0));
 
         let log_search = NSSearchField::new(mtm);
         log_search.setFrame(rect(20.0, 530.0, 280.0, 28.0));
@@ -1594,11 +1637,12 @@ impl Controller {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Copy"), None, None, mtm)
         };
         copy_logs.setFrame(rect(410.0, 528.0, 90.0, 30.0));
-        let logs_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 880.0, 490.0));
+        let logs_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(20.0, 20.0, 880.0, 470.0));
         logs_scroll.setHasVerticalScroller(true);
-        let log_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 490.0));
+        let log_view = NSTextView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 880.0, 470.0));
         log_view.setEditable(false);
         log_view.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, 0.0)));
+        log_view.setString(&NSString::from_str("No logs yet."));
         logs_scroll.setDocumentView(Some(&log_view));
         fill(&logs_scroll);
         fill(&log_view);
@@ -1612,7 +1656,7 @@ impl Controller {
             )
         };
         proxy.setButtonType(NSButtonType::Switch);
-        proxy.setFrame(rect(20.0, 540.0, 180.0, 24.0));
+        proxy.setFrame(rect(20.0, 430.0, 180.0, 24.0));
 
         let tun = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1623,62 +1667,62 @@ impl Controller {
             )
         };
         tun.setButtonType(NSButtonType::Switch);
-        tun.setFrame(rect(210.0, 540.0, 140.0, 24.0));
+        tun.setFrame(rect(210.0, 430.0, 140.0, 24.0));
 
         let tun_exclude_label =
             NSTextField::labelWithString(&NSString::from_str("TUN BYPASS (CIDR)"), mtm);
-        tun_exclude_label.setFrame(rect(510.0, 472.0, 270.0, 16.0));
+        tun_exclude_label.setFrame(rect(20.0, 344.0, 400.0, 16.0));
         tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tun_exclude.setFrame(rect(510.0, 448.0, 270.0, 26.0));
+        tun_exclude.setFrame(rect(20.0, 318.0, 860.0, 26.0));
         tun_exclude.setPlaceholderString(Some(&NSString::from_str("192.168.0.0/16, 10.0.0.0/8")));
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
-        socks_label.setFrame(rect(20.0, 448.0, 140.0, 16.0));
+        socks_label.setFrame(rect(20.0, 400.0, 140.0, 16.0));
         socks_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let socks_port = NSTextField::textFieldWithString(&NSString::from_str("10808"), mtm);
-        socks_port.setFrame(rect(20.0, 418.0, 140.0, 26.0));
+        socks_port.setFrame(rect(20.0, 372.0, 140.0, 26.0));
 
         let http_label = NSTextField::labelWithString(&NSString::from_str("HTTP PORT"), mtm);
-        http_label.setFrame(rect(180.0, 448.0, 140.0, 16.0));
+        http_label.setFrame(rect(180.0, 400.0, 140.0, 16.0));
         http_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let http_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
-        http_port.setFrame(rect(180.0, 418.0, 140.0, 26.0));
+        http_port.setFrame(rect(180.0, 372.0, 140.0, 26.0));
 
         let latency_label = NSTextField::labelWithString(&NSString::from_str("LATENCY URL"), mtm);
-        latency_label.setFrame(rect(20.0, 388.0, 300.0, 16.0));
+        latency_label.setFrame(rect(340.0, 400.0, 320.0, 16.0));
         latency_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let latency_url = NSTextField::textFieldWithString(
             &NSString::from_str("http://www.gstatic.com/generate_204"),
             mtm,
         );
-        latency_url.setFrame(rect(20.0, 358.0, 460.0, 26.0));
+        latency_url.setFrame(rect(340.0, 372.0, 400.0, 26.0));
 
         let save_settings = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Save"), None, None, mtm)
         };
-        save_settings.setFrame(rect(490.0, 354.0, 110.0, 32.0));
+        save_settings.setFrame(rect(760.0, 372.0, 120.0, 28.0));
 
         let plain_caption = NSTextField::labelWithString(&NSString::from_str("DNS SERVERS"), mtm);
-        plain_caption.setFrame(rect(20.0, 300.0, 300.0, 16.0));
+        plain_caption.setFrame(rect(20.0, 270.0, 300.0, 16.0));
         plain_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let plain_field =
             NSTextField::textFieldWithString(&NSString::from_str("1.1.1.1, 8.8.8.8"), mtm);
-        plain_field.setFrame(rect(20.0, 270.0, 740.0, 26.0));
+        plain_field.setFrame(rect(20.0, 244.0, 740.0, 26.0));
         stretch_width(&plain_field);
 
         let https_caption = NSTextField::labelWithString(&NSString::from_str("DOH SERVERS"), mtm);
-        https_caption.setFrame(rect(20.0, 240.0, 300.0, 16.0));
+        https_caption.setFrame(rect(20.0, 214.0, 300.0, 16.0));
         https_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let https_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        https_field.setFrame(rect(20.0, 210.0, 740.0, 26.0));
+        https_field.setFrame(rect(20.0, 188.0, 740.0, 26.0));
         stretch_width(&https_field);
 
         let tls_caption = NSTextField::labelWithString(&NSString::from_str("DOT SERVERS"), mtm);
-        tls_caption.setFrame(rect(20.0, 180.0, 300.0, 16.0));
+        tls_caption.setFrame(rect(20.0, 158.0, 300.0, 16.0));
         tls_caption.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let tls_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tls_field.setFrame(rect(20.0, 150.0, 740.0, 26.0));
+        tls_field.setFrame(rect(20.0, 132.0, 740.0, 26.0));
         stretch_width(&tls_field);
 
         let dns_fake = unsafe {
@@ -1690,12 +1734,12 @@ impl Controller {
             )
         };
         dns_fake.setButtonType(NSButtonType::Switch);
-        dns_fake.setFrame(rect(20.0, 110.0, 130.0, 24.0));
+        dns_fake.setFrame(rect(20.0, 104.0, 130.0, 24.0));
         let dns_cache = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Cache"), None, None, mtm)
         };
         dns_cache.setButtonType(NSButtonType::Switch);
-        dns_cache.setFrame(rect(160.0, 110.0, 110.0, 24.0));
+        dns_cache.setFrame(rect(160.0, 104.0, 110.0, 24.0));
         let dns_split = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Split DNS"),
@@ -1705,7 +1749,7 @@ impl Controller {
             )
         };
         dns_split.setButtonType(NSButtonType::Switch);
-        dns_split.setFrame(rect(280.0, 110.0, 140.0, 24.0));
+        dns_split.setFrame(rect(280.0, 104.0, 140.0, 24.0));
 
         let autostart = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1716,7 +1760,7 @@ impl Controller {
             )
         };
         autostart.setButtonType(NSButtonType::Switch);
-        autostart.setFrame(rect(20.0, 70.0, 140.0, 24.0));
+        autostart.setFrame(rect(20.0, 66.0, 140.0, 24.0));
         let start_minimized = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Start minimized"),
@@ -1726,7 +1770,7 @@ impl Controller {
             )
         };
         start_minimized.setButtonType(NSButtonType::Switch);
-        start_minimized.setFrame(rect(170.0, 70.0, 140.0, 24.0));
+        start_minimized.setFrame(rect(170.0, 66.0, 140.0, 24.0));
         let auto_connect = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Connect on launch"),
@@ -1736,7 +1780,7 @@ impl Controller {
             )
         };
         auto_connect.setButtonType(NSButtonType::Switch);
-        auto_connect.setFrame(rect(320.0, 70.0, 160.0, 24.0));
+        auto_connect.setFrame(rect(320.0, 66.0, 160.0, 24.0));
         let auto_reconnect = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Reconnect automatically"),
@@ -1746,19 +1790,19 @@ impl Controller {
             )
         };
         auto_reconnect.setButtonType(NSButtonType::Switch);
-        auto_reconnect.setFrame(rect(490.0, 70.0, 190.0, 24.0));
+        auto_reconnect.setFrame(rect(490.0, 66.0, 190.0, 24.0));
         let auto_update_label =
             NSTextField::labelWithString(&NSString::from_str("AUTO UPDATE (MIN)"), mtm);
-        auto_update_label.setFrame(rect(690.0, 88.0, 100.0, 16.0));
+        auto_update_label.setFrame(rect(20.0, 52.0, 120.0, 16.0));
         auto_update_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let auto_update = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
-        auto_update.setFrame(rect(690.0, 60.0, 80.0, 26.0));
+        auto_update.setFrame(rect(20.0, 24.0, 80.0, 26.0));
         let update_label =
             NSTextField::labelWithString(&NSString::from_str("UPDATE MANIFEST URL"), mtm);
-        update_label.setFrame(rect(20.0, 38.0, 240.0, 16.0));
+        update_label.setFrame(rect(150.0, 52.0, 310.0, 16.0));
         update_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
         let update_url = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        update_url.setFrame(rect(20.0, 8.0, 560.0, 26.0));
+        update_url.setFrame(rect(150.0, 24.0, 310.0, 26.0));
         stretch_width(&update_url);
         let check_update = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1768,7 +1812,7 @@ impl Controller {
                 mtm,
             )
         };
-        check_update.setFrame(rect(590.0, 6.0, 140.0, 30.0));
+        check_update.setFrame(rect(470.0, 24.0, 120.0, 28.0));
         anchor_right(&check_update);
 
         let save_dns = unsafe {
@@ -1779,7 +1823,7 @@ impl Controller {
                 mtm,
             )
         };
-        save_dns.setFrame(rect(770.0, 270.0, 130.0, 32.0));
+        save_dns.setFrame(rect(760.0, 104.0, 120.0, 28.0));
         anchor_right(&save_dns);
 
         let home_status = NSTextField::labelWithString(&NSString::from_str("NOT PROTECTED"), mtm);
@@ -1874,15 +1918,14 @@ impl Controller {
 
         let subscription_label =
             NSTextField::labelWithString(&NSString::from_str("ADD SUBSCRIPTION URL"), mtm);
-        subscription_label.setFrame(rect(20.0, 410.0, 300.0, 16.0));
+        subscription_label.setFrame(rect(20.0, 476.0, 300.0, 16.0));
         subscription_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
         let subscription = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        subscription.setFrame(rect(20.0, 376.0, 760.0, 28.0));
-        stretch_width(&subscription);
+        subscription.setFrame(rect(20.0, 440.0, 620.0, 30.0));
 
         let subscription_count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        subscription_count.setFrame(rect(20.0, 346.0, 880.0, 18.0));
+        subscription_count.setFrame(rect(20.0, 414.0, 880.0, 18.0));
         stretch_width(&subscription_count);
         subscription_count.setFont(Some(&NSFont::systemFontOfSize(10.0)));
 
@@ -1894,7 +1937,8 @@ impl Controller {
                 mtm,
             )
         };
-        subscription_button.setFrame(rect(650.0, 374.0, 150.0, 32.0));
+        subscription_button.setFrame(rect(650.0, 438.0, 230.0, 34.0));
+        stretch_width(&subscription_button);
         let update_subs = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Update all"),
@@ -1903,7 +1947,7 @@ impl Controller {
                 mtm,
             )
         };
-        update_subs.setFrame(rect(20.0, 308.0, 160.0, 30.0));
+        update_subs.setFrame(rect(20.0, 380.0, 160.0, 30.0));
 
         for view in [
             &*brand as &NSView,
@@ -1967,6 +2011,9 @@ impl Controller {
         profiles_panel.addSubview(&foxy_save);
         profiles_panel.addSubview(&foxy_clipboard);
         profiles_panel.addSubview(&foxy_hint);
+        for label in &lane_labels {
+            profiles_panel.addSubview(label);
+        }
         subscriptions_panel.addSubview(&subscription_label);
         subscriptions_panel.addSubview(&subscription);
         subscriptions_panel.addSubview(&subscription_button);
@@ -2043,6 +2090,7 @@ impl Controller {
         for panel in [
             &home_panel,
             &profiles_panel,
+            &subscriptions_panel,
             &traffic_panel,
             &routing_panel,
             &logs_panel,
@@ -2068,6 +2116,7 @@ impl Controller {
             language: RefCell::new(Language::English),
             state: RefCell::new(ConnectionState::Disconnected),
             logs: RefCell::new(VecDeque::new()),
+            log_dirty: Cell::new(false),
             log_filter: RefCell::new(String::new()),
             status,
             connection,
@@ -2324,6 +2373,84 @@ impl Controller {
             for (button, action) in self.ivars().nav.iter().zip(actions) {
                 button.setTarget(Some(target));
                 button.setAction(Some(action));
+            }
+            for (button, tip) in self.ivars().nav.iter().zip([
+                "Connection status and live throughput",
+                "Manage profiles and connection lanes",
+                "Fetch and refresh profile subscriptions",
+                "Per-connection traffic and totals",
+                "Rules that decide what bypasses the proxy",
+                "Search and filter connection logs",
+                "Connection, DNS, lane, and startup settings",
+            ]) {
+                button.setToolTip(Some(&NSString::from_str(tip)));
+            }
+            for (button, tip) in [
+                (
+                    &self.ivars().connect,
+                    "Connect or disconnect the selected profile",
+                ),
+                (
+                    &self.ivars().proxy,
+                    "Toggle the system proxy without a profile",
+                ),
+                (&self.ivars().tun, "Toggle TUN mode"),
+                (&self.ivars().reset_stats, "Reset traffic totals"),
+                (
+                    &self.ivars().copy_link,
+                    "Copy the selected profile share link",
+                ),
+                (
+                    &self.ivars().show_qr,
+                    "Show the selected profile as a QR code",
+                ),
+                (
+                    &self.ivars().test_profile,
+                    "Measure latency for the selected profile",
+                ),
+                (&self.ivars().favorite, "Pin the selected profile"),
+                (
+                    &self.ivars().edit_profile,
+                    "Edit or delete the selected profile",
+                ),
+                (&self.ivars().paste_import, "Import from the clipboard"),
+                (
+                    &self.ivars().subscription_button,
+                    "Add the pasted subscription URL",
+                ),
+                (&self.ivars().update_subs, "Refresh every subscription"),
+                (
+                    &self.ivars().lane_refresh,
+                    "Reload regions from the lane service",
+                ),
+                (&self.ivars().lane_apply, "Apply the lane settings"),
+                (
+                    &self.ivars().save_settings,
+                    "Save connection and startup settings",
+                ),
+                (&self.ivars().save_dns, "Save DNS servers and toggles"),
+                (&self.ivars().backup, "Write a settings backup"),
+                (&self.ivars().restore, "Restore a settings backup"),
+                (&self.ivars().export, "Export profiles"),
+                (&self.ivars().clear_logs, "Clear the log buffer"),
+                (&self.ivars().copy_logs, "Copy the visible log lines"),
+                (
+                    &self.ivars().add_route,
+                    "Add the rule from the fields above",
+                ),
+                (&self.ivars().remove_route, "Remove the selected rule"),
+                (
+                    &self.ivars().toggle_route,
+                    "Enable or disable the selected rule",
+                ),
+                (&self.ivars().edit_sub, "Edit the selected subscription"),
+                (&self.ivars().remove_sub, "Remove the selected subscription"),
+                (
+                    &self.ivars().update_sub,
+                    "Refresh the selected subscription",
+                ),
+            ] {
+                button.setToolTip(Some(&NSString::from_str(tip)));
             }
         }
     }
@@ -2831,9 +2958,19 @@ impl Controller {
         if logs.len() == LOG_LINES {
             logs.pop_front();
         }
-        let latest = line.clone();
         logs.push_back(line);
         drop(logs);
+        self.ivars().log_dirty.set(true);
+    }
+
+    fn flush_logs(&self) {
+        let latest = self
+            .ivars()
+            .logs
+            .borrow()
+            .back()
+            .cloned()
+            .unwrap_or_else(|| "No activity yet.".to_owned());
         self.ivars()
             .home_log
             .setStringValue(&NSString::from_str(&latest));
@@ -2871,7 +3008,12 @@ impl Controller {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n");
-        self.ivars().log_view.setString(&NSString::from_str(&text));
+        let shown = if text.is_empty() {
+            "No logs yet."
+        } else {
+            &text
+        };
+        self.ivars().log_view.setString(&NSString::from_str(shown));
     }
 
     fn update_home_profile(&self) {
