@@ -279,6 +279,14 @@ impl Literal<'_> {
         }
     }
 
+    /// The literal as an owned run: a Huffman-decoded value is moved out, not copied again.
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed(bytes) => bytes.to_vec(),
+            Self::Owned(bytes) => bytes,
+        }
+    }
+
     fn is_status(&self) -> bool {
         self.as_bytes() == b":status"
     }
@@ -759,11 +767,11 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             let index = read_integer(block, &mut at, 4)?;
             let (name, _) = QPACK_STATIC.get(index)?;
             let value = string_literal(block, &mut at)?;
-            fields.push((name.to_vec(), value.as_bytes().to_vec()));
+            fields.push((name.to_vec(), value.into_vec()));
         } else if first & 0xE0 == 0x20 {
             let name = qpack_name(block, &mut at)?;
             let value = string_literal(block, &mut at)?;
-            fields.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+            fields.push((name.into_vec(), value.into_vec()));
         } else {
             return None;
         }
