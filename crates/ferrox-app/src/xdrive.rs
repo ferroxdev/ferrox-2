@@ -878,11 +878,7 @@ fn unix_nanos(now: SystemTime) -> i64 {
 fn session_id() -> io::Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|error| io::Error::other(error.to_string()))?;
-    let mut hex = String::with_capacity(32);
-    for byte in raw {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(ferrox_core::foxy::account::hex_encode(&raw))
 }
 
 /// A failure the lane reports as its own end: an object the store refused to hold, a segment that never arrived while later ones did, or a peer that marked one lost.
@@ -3300,11 +3296,7 @@ fn first_step(rest: &str) -> &str {
 fn drive_boundary() -> io::Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|error| io::Error::other(error.to_string()))?;
-    let mut hex = String::with_capacity(32);
-    for byte in raw {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(ferrox_core::foxy::account::hex_encode(&raw))
 }
 
 /// A random boundary whose delimiter does not occur in either part of the body.
@@ -3325,17 +3317,17 @@ fn pick_boundary(text: &[u8], data: &[u8]) -> io::Result<String> {
 /// The multipart body the reference sends: metadata first, then the payload, framed by the chosen boundary.
 fn multipart(boundary: &str, text: &[u8], data: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(text.len() + data.len() + 128);
-    let _ = write!(
-        body,
-        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
-    );
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
     body.extend_from_slice(text);
-    let _ = write!(
-        body,
-        "\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
-    );
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"\r\nContent-Type: application/octet-stream\r\n\r\n");
     body.extend_from_slice(data);
-    let _ = write!(body, "\r\n--{boundary}--\r\n");
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
     body
 }
 

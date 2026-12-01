@@ -470,18 +470,33 @@ fn mask_v4(ip: Ipv4Addr, mask: u8) -> String {
         return "[Masked IPv4]".to_owned();
     }
     let keep = usize::from(mask / 8);
-    ip.octets()
-        .iter()
-        .enumerate()
-        .map(|(at, octet)| {
-            if at < keep {
-                octet.to_string()
-            } else {
-                "*".to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut out = String::with_capacity(15);
+    for (at, &octet) in ip.octets().iter().enumerate() {
+        if at > 0 {
+            out.push('.');
+        }
+        if at < keep {
+            push_octet(&mut out, octet);
+        } else {
+            out.push('*');
+        }
+    }
+    out
+}
+
+/// Writes one octet's decimal digits without the formatting machinery a per-octet `to_string` pays.
+fn push_octet(out: &mut String, octet: u8) {
+    if octet >= 100 {
+        let rest = octet % 100;
+        out.push(char::from(b'0' + octet / 100));
+        out.push(char::from(b'0' + rest / 10));
+        out.push(char::from(b'0' + rest % 10));
+    } else if octet >= 10 {
+        out.push(char::from(b'0' + octet / 10));
+        out.push(char::from(b'0' + octet % 10));
+    } else {
+        out.push(char::from(b'0' + octet));
+    }
 }
 
 fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
@@ -1108,6 +1123,19 @@ mod tests {
         assert_eq!(address(peer, 16, 128), "192.0.*.*:443");
         assert_eq!(address(peer, 0, 128), "[Masked IPv4]:443");
         assert_eq!(address(peer, 32, 128), "192.0.2.10:443");
+    }
+
+    /// The masked form is written into one string; the per-octet `to_string` and the `join` it
+    /// replaced allocated once per octet. The counting allocator's `allocs` is the witness.
+    #[test]
+    fn a_masked_address_is_built_with_one_allocation() {
+        let (text, counts) =
+            ferrox_core::alloc_count::measure(|| mask_v4(Ipv4Addr::new(203, 0, 113, 7), 16));
+        assert_eq!(text, "203.0.*.*");
+        assert_eq!(
+            counts.allocs, 1,
+            "one string, not one per octet: {counts:?}"
+        );
     }
 
     #[cfg(unix)]

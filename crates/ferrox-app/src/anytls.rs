@@ -458,9 +458,9 @@ impl Shared {
         result
     }
 
-    fn encode_packet(&self, packet: &[u8]) -> Vec<u8> {
+    fn encode_packet(&self, packet: Vec<u8>) -> Vec<u8> {
         if !self.send_padding.load(Ordering::Relaxed) {
-            return packet.to_vec();
+            return packet;
         }
         let count = self.packet_count.fetch_add(1, Ordering::Relaxed) + 1;
         let padding = {
@@ -469,10 +469,10 @@ impl Shared {
         };
         if count >= padding.stop {
             self.send_padding.store(false, Ordering::Relaxed);
-            return packet.to_vec();
+            return packet;
         }
         let mut out = Vec::new();
-        let mut data = packet;
+        let mut data = packet.as_slice();
         for size in padding.steps(count) {
             let size = match size {
                 PaddingSize::Check => {
@@ -868,7 +868,7 @@ impl proxy::LaneWrite for AnyTlsStream {
                 }
             }
             let packet = self.data_packet(data);
-            self.pending = self.session.shared.encode_packet(&packet);
+            self.pending = self.session.shared.encode_packet(packet);
             self.pending_input = data.len();
             self.pending_done.store(false, Ordering::SeqCst);
         }
@@ -2189,7 +2189,7 @@ mod tests {
             padding,
             false,
         );
-        let encoded = shared.encode_packet(b"abc");
+        let encoded = shared.encode_packet(b"abc".to_vec());
         assert!(
             encoded.len() <= PADDING_LIMIT + 3,
             "one peer-scheduled packet retained {} bytes",
@@ -2201,10 +2201,29 @@ mod tests {
             padding,
             false,
         );
-        let encoded = shared.encode_packet(b"abc");
+        let encoded = shared.encode_packet(b"abc".to_vec());
         assert!(
             encoded.ends_with(b"abc"),
             "the rejected padding record dropped the payload: {encoded:?}"
+        );
+    }
+
+    /// With padding off the frame is the caller's own buffer, so it is returned rather than
+    /// copied again; the packet's pointer is the witness.
+    #[test]
+    fn a_frame_without_padding_is_the_packet_it_was_given() {
+        let shared = Shared::new(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=1\n1=100-100").expect("parses"),
+            false,
+        );
+        let packet = b"abc".to_vec();
+        let at = packet.as_ptr();
+        let encoded = shared.encode_packet(packet);
+        assert_eq!(
+            encoded.as_ptr(),
+            at,
+            "the packet is handed back, not copied"
         );
     }
 
