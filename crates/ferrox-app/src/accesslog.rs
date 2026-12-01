@@ -470,18 +470,33 @@ fn mask_v4(ip: Ipv4Addr, mask: u8) -> String {
         return "[Masked IPv4]".to_owned();
     }
     let keep = usize::from(mask / 8);
-    ip.octets()
-        .iter()
-        .enumerate()
-        .map(|(at, octet)| {
-            if at < keep {
-                octet.to_string()
-            } else {
-                "*".to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut out = String::with_capacity(15);
+    for (at, &octet) in ip.octets().iter().enumerate() {
+        if at > 0 {
+            out.push('.');
+        }
+        if at < keep {
+            push_octet(&mut out, octet);
+        } else {
+            out.push('*');
+        }
+    }
+    out
+}
+
+/// Writes one octet's decimal digits without the formatting machinery a per-octet `to_string` pays.
+fn push_octet(out: &mut String, octet: u8) {
+    if octet >= 100 {
+        let rest = octet % 100;
+        out.push(char::from(b'0' + octet / 100));
+        out.push(char::from(b'0' + rest / 10));
+        out.push(char::from(b'0' + rest % 10));
+    } else if octet >= 10 {
+        out.push(char::from(b'0' + octet / 10));
+        out.push(char::from(b'0' + octet % 10));
+    } else {
+        out.push(char::from(b'0' + octet));
+    }
 }
 
 fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
@@ -1108,6 +1123,41 @@ mod tests {
         assert_eq!(address(peer, 16, 128), "192.0.*.*:443");
         assert_eq!(address(peer, 0, 128), "[Masked IPv4]:443");
         assert_eq!(address(peer, 32, 128), "192.0.2.10:443");
+    }
+
+    /// The mask the per-octet `to_string` and `join` form built, kept as the comparator that prices
+    /// the one-string form.
+    fn mask_v4_by_join(ip: Ipv4Addr, mask: u8) -> String {
+        let keep = usize::from(mask / 8);
+        ip.octets()
+            .iter()
+            .enumerate()
+            .map(|(at, octet)| {
+                if at < keep {
+                    octet.to_string()
+                } else {
+                    "*".to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// The masked form is written into one string; the per-octet `to_string` and the `join` it
+    /// replaced allocated once per octet plus the list and the join. The counting allocator's
+    /// `allocs` is the witness.
+    #[test]
+    fn a_masked_address_costs_one_allocation_not_one_per_octet() {
+        let ip = Ipv4Addr::new(203, 0, 113, 7);
+        let (text, after) = ferrox_core::alloc_count::measure(|| mask_v4(ip, 16));
+        let (joined, before) = ferrox_core::alloc_count::measure(|| mask_v4_by_join(ip, 16));
+        assert_eq!(text, "203.0.*.*");
+        assert_eq!(text, joined, "the one-string form is the joined form");
+        assert!(
+            before.allocs >= 6,
+            "four octet strings, the list and the join: {before:?}"
+        );
+        assert_eq!(after.allocs, 1, "one string: {after:?}");
     }
 
     #[cfg(unix)]

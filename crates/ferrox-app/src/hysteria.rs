@@ -2163,18 +2163,22 @@ fn origin_request(
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
 fn is_hop_by_hop(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
+    for hop in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        if name.eq_ignore_ascii_case(hop) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Reads an origin's whole HTTP/1.1 reply to its close, then reduces it to status, headers, and body; the buffered bytes stop at the cover's cap so a runaway origin never exhausts memory.
@@ -3845,6 +3849,21 @@ mod tests {
         }
         assert!(client.is_established() && server.is_established());
         (client, server, client_addr, server_addr)
+    }
+
+    /// A hop-by-hop name is matched where it sits, in any spelling: the lowercase copy it replaced
+    /// allocated a `String` per header line. The counting allocator's `allocs` is the witness.
+    #[test]
+    fn a_hop_by_hop_name_is_matched_without_a_lowercase_copy() {
+        let name = "Transfer-Encoding";
+        let (hit, after) = ferrox_core::alloc_count::measure(|| is_hop_by_hop(name));
+        let (lower, before) = ferrox_core::alloc_count::measure(|| name.to_ascii_lowercase());
+        assert!(hit, "a mixed-case hop-by-hop name is recognised");
+        assert_eq!(lower, "transfer-encoding");
+        assert_eq!(before.allocs, 1, "the lowercase copy: {before:?}");
+        assert_eq!(after.allocs, 0, "no lowercase copy: {after:?}");
+        assert!(is_hop_by_hop("connection"));
+        assert!(!is_hop_by_hop("Transfer-Encodings"), "a near miss is kept");
     }
 
     #[test]

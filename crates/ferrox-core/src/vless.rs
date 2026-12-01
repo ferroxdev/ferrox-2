@@ -591,8 +591,13 @@ fn flow_of(body: &[u8]) -> Flow {
 }
 
 fn read_varint(body: &[u8], at: &mut usize) -> Option<u32> {
-    let mut word = 0u32;
-    for shift in (0..32).step_by(7) {
+    let first = *body.get(*at)?;
+    *at += 1;
+    if first & 0x80 == 0 {
+        return Some(u32::from(first));
+    }
+    let mut word = u32::from(first & 0x7f);
+    for shift in (7..32).step_by(7) {
         let byte = *body.get(*at)?;
         *at += 1;
         word |= u32::from(byte & 0x7f) << shift;
@@ -1072,6 +1077,24 @@ mod tests {
         assert_eq!(counts.zeroed, 0, "the header is not zeroed");
         assert_eq!(counts.allocs, 1, "the header is one buffer");
         assert_eq!(header.len(), link.request_header_len("example.com"));
+    }
+
+    /// A one-byte varint stops after its byte; a continued one folds every 7-bit group, and a
+    /// continuation with nothing behind it is not a value.
+    #[test]
+    fn a_varint_reads_one_byte_or_many() {
+        let mut at = 0;
+        assert_eq!(read_varint(&[0x7f, 0xaa], &mut at), Some(0x7f));
+        assert_eq!(at, 1, "the one-byte form reads nothing else");
+        let mut at = 0;
+        assert_eq!(read_varint(&[0xac, 0x02], &mut at), Some(0x012c));
+        assert_eq!(at, 2);
+        let mut at = 0;
+        assert_eq!(
+            read_varint(&[0x80], &mut at),
+            None,
+            "a continuation with no next byte has no value"
+        );
     }
 
     #[test]

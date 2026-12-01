@@ -183,7 +183,19 @@ pub(crate) fn peek_hello<R: Read>(io: &mut R) -> Result<(Vec<u8>, bool), TlsErro
         }
         raw.resize(at + 5 + len, 0);
         super::client::exact_until(io, &mut raw[at + 5..], until)?;
-        handshake.extend_from_slice(&raw[at + 5..]);
+        let record = &raw[at + 5..];
+        // A hello confined to one record is parsed where it landed, so the common handshake copies no bytes.
+        if handshake.is_empty() && record.len() >= 4 {
+            let body = u32::from_be_bytes([0, record[1], record[2], record[3]]) as usize;
+            if body > MAX_HANDSHAKE {
+                return Ok((raw, true));
+            }
+            if record.len() >= 4 + body {
+                let tls13 = offers_tls13(&record[4..4 + body]);
+                return Ok((raw, tls13));
+            }
+        }
+        handshake.extend_from_slice(record);
         if handshake.len() < 4 {
             continue;
         }
@@ -194,18 +206,24 @@ pub(crate) fn peek_hello<R: Read>(io: &mut R) -> Result<(Vec<u8>, bool), TlsErro
         if handshake.len() < 4 + body {
             continue;
         }
-        return match Hello::parse(&handshake[4..4 + body]) {
-            Ok(hello) => Ok((
-                raw,
-                hello.version >= 0x0304
-                    || hello.versions.as_ref().is_some_and(|versions| {
-                        versions.iter().any(|&id| {
-                            id >= 0x0304 && !(id & 0x0f0f == 0x0a0a && id >> 8 == id & 0x00ff)
-                        })
-                    }),
-            )),
-            Err(_) => Ok((raw, true)),
-        };
+        let tls13 = offers_tls13(&handshake[4..4 + body]);
+        return Ok((raw, tls13));
+    }
+}
+
+/// Whether a `ClientHello` offers a version newer than TLS 1.2; a hello this peek cannot read is
+/// replayed to the engine that owned the connection before.
+fn offers_tls13(body: &[u8]) -> bool {
+    match Hello::parse(body) {
+        Ok(hello) => {
+            hello.version >= 0x0304
+                || hello.versions.as_ref().is_some_and(|versions| {
+                    versions.iter().any(|&id| {
+                        id >= 0x0304 && !(id & 0x0f0f == 0x0a0a && id >> 8 == id & 0x00ff)
+                    })
+                })
+        }
+        Err(_) => true,
     }
 }
 
@@ -1229,6 +1247,55 @@ mod tests {
         let mut io = std::io::Cursor::new(client_hello(&[0x0a0a, 0x0304, 0x0303]));
         let (_, delegate) = peek_hello(&mut io).expect("peek");
         assert!(delegate);
+    }
+
+    fn split_across_records(hello: &[u8]) -> Vec<u8> {
+        let message = &hello[5..];
+        let (head, tail) = message.split_at(message.len() / 2);
+        let mut records = vec![HANDSHAKE, 3, 3];
+        records.extend_from_slice(&(head.len() as u16).to_be_bytes());
+        records.extend_from_slice(head);
+        records.extend_from_slice(&[HANDSHAKE, 3, 3]);
+        records.extend_from_slice(&(tail.len() as u16).to_be_bytes());
+        records.extend_from_slice(tail);
+        records
+    }
+
+    /// The fast path reads a single-record hello where it landed; a hello that spans records still
+    /// goes through the assembling path, and both put the same bytes back on the wire.
+    #[test]
+    fn a_hello_split_across_two_records_is_assembled_and_replayed() {
+        for (versions, want) in [(&[0x0303u16][..], false), (&[0x0304u16, 0x0303][..], true)] {
+            let hello = client_hello(versions);
+            let records = split_across_records(&hello);
+            let mut io = std::io::Cursor::new(records.clone());
+            let (raw, delegate) = peek_hello(&mut io).expect("peek");
+            assert_eq!(
+                raw, records,
+                "both records are replayed to the other engine"
+            );
+            assert_eq!(delegate, want, "versions {versions:?}");
+        }
+    }
+
+    /// The common single-record hello is parsed where it landed, so it allocates less than the same
+    /// hello split across two records, which pays for the `handshake` buffer the fast path skips.
+    #[test]
+    fn a_single_record_hello_is_not_copied_out() {
+        let hello = client_hello(&[0x0303]);
+        let mut one = std::io::Cursor::new(hello.clone());
+        let ((raw, delegate), in_place) =
+            crate::alloc_count::measure(|| peek_hello(&mut one).expect("peek"));
+        assert_eq!(raw.len(), hello.len(), "the whole record is buffered");
+        assert!(!delegate);
+
+        let mut two = std::io::Cursor::new(split_across_records(&hello));
+        let ((_, _), assembled) =
+            crate::alloc_count::measure(|| peek_hello(&mut two).expect("peek"));
+        assert!(
+            in_place.allocs < assembled.allocs,
+            "parsing in place skips the handshake copy: {in_place:?} vs {assembled:?}"
+        );
     }
 
     enum Step {
