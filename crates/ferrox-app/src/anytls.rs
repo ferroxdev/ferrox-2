@@ -34,6 +34,12 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_QUEUE_LIMIT: usize = 64 * 1024;
 const QUEUE_CHUNKS: usize = 16;
 const SESSION_QUEUE_LIMIT: usize = 8 * 1024 * 1024;
+/// Connection workers one listener admits before any password is checked.
+const MAX_SESSIONS: usize = 256;
+/// Stream workers one authenticated session admits at once.
+const MAX_SESSION_STREAMS: usize = 128;
+/// Stream workers every session on one listener admits together.
+const MAX_LISTENER_STREAMS: usize = 1024;
 
 const DEFAULT_PADDING: &[u8] = b"stop=8
 0=30-30
@@ -371,6 +377,7 @@ struct Shared {
     packet_count: AtomicU32,
     send_padding: AtomicBool,
     queue_budget: Arc<QueueBudget>,
+    stream_slots: Arc<AtomicUsize>,
     shutdown: Option<Connection>,
 }
 
@@ -397,6 +404,7 @@ impl Shared {
             packet_count: AtomicU32::new(0),
             send_padding: AtomicBool::new(!server),
             queue_budget: Arc::new(QueueBudget::new(SESSION_QUEUE_LIMIT)),
+            stream_slots: Arc::new(AtomicUsize::new(0)),
             shutdown,
         }
     }
@@ -1212,19 +1220,12 @@ pub(crate) fn serve_inbound(
         eprintln!("anytls inbound in {path} names no password: serves nothing");
         return false;
     }
-    let security = crate::config::stream_security(inbound);
-    let tls = if security == "tls" {
-        if let Some(identity) = crate::config::inbound_tls_identity(inbound) {
-            Some(identity)
-        } else {
-            eprintln!("unreadable anytls tls identity in {path}: serves nothing");
+    let tls = match inbound_tls(inbound) {
+        Ok(tls) => tls,
+        Err(why) => {
+            eprintln!("anytls inbound in {path} {why}: serves nothing");
             return false;
         }
-    } else if security.is_empty() || security == "none" {
-        None
-    } else {
-        eprintln!("anytls inbound in {path} asks for `{security}`: serves nothing");
-        return false;
     };
     let padding = settings
         .and_then(|node| {
@@ -1249,6 +1250,8 @@ pub(crate) fn serve_inbound(
         }
     };
     let halted = stop.as_ref().map(|stop| stop.shared());
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let stream_live = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if halted
@@ -1260,11 +1263,16 @@ pub(crate) fn serve_inbound(
             let Ok(stream) = stream else {
                 continue;
             };
+            let Some(slot) = admit_slot(&sessions, MAX_SESSIONS) else {
+                continue;
+            };
             let tls = tls.clone();
             let passwords = passwords.clone();
             let padding = padding.clone();
+            let stream_live = Arc::clone(&stream_live);
             std::thread::spawn(move || {
-                serve_connection(stream, tls, &passwords, padding, freedom);
+                let _slot = slot;
+                serve_connection(stream, tls, &passwords, padding, freedom, &stream_live);
             });
         }
         drop(listener);
@@ -1275,6 +1283,35 @@ pub(crate) fn serve_inbound(
     true
 }
 
+struct WorkerSlot(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Take one worker slot, or nothing when the cap is already held.
+fn admit_slot(live: &Arc<AtomicUsize>, cap: usize) -> Option<WorkerSlot> {
+    live.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        (current < cap).then_some(current + 1)
+    })
+    .ok()
+    .map(|_| WorkerSlot(Arc::clone(live)))
+}
+
+/// The transport an `AnyTLS` listener serves: TLS when named, plaintext only when `none` is named.
+fn inbound_tls(inbound: &Json) -> Result<Option<ServerIdentity>, String> {
+    match crate::config::stream_security(inbound) {
+        "tls" => crate::config::inbound_tls_identity(inbound)
+            .map(Some)
+            .ok_or_else(|| "unreadable tls identity".to_owned()),
+        "none" => Ok(None),
+        "" => Err("names no `security`: name `tls`, or `none` to opt into plaintext".to_owned()),
+        other => Err(format!("asks for `{other}`; name `tls` or `none`")),
+    }
+}
+
 type ServerIdentity = Arc<ferrox_core::tls::TlsServerConfig>;
 
 fn serve_connection(
@@ -1283,6 +1320,7 @@ fn serve_connection(
     passwords: &[[u8; PASSWORD_LEN]],
     padding: Padding,
     freedom: bool,
+    stream_live: &Arc<AtomicUsize>,
 ) {
     let deadline = Instant::now() + crate::budgets::handshake();
     let Ok(raw) = stream.try_clone() else {
@@ -1361,14 +1399,19 @@ fn serve_connection(
         owner: None,
     });
     let context = Arc::new(ServerContext { freedom });
-    read_server(&mut *reader, &session, &context);
+    read_server(&mut *reader, &session, &context, stream_live);
 }
 
 struct ServerContext {
     freedom: bool,
 }
 
-fn read_server(reader: &mut dyn Read, session: &Arc<Session>, context: &Arc<ServerContext>) {
+fn read_server(
+    reader: &mut dyn Read,
+    session: &Arc<Session>,
+    context: &Arc<ServerContext>,
+    stream_live: &Arc<AtomicUsize>,
+) {
     let shared = Arc::clone(&session.shared);
     while let Ok(Some(frame)) = read_frame(reader, &shared.alive) {
         if !shared.alive() {
@@ -1392,29 +1435,7 @@ fn read_server(reader: &mut dyn Read, session: &Arc<Session>, context: &Arc<Serv
                         shared.write_frame(ALERT, 0, b"anytls: client did not send its settings");
                     break;
                 }
-                if shared
-                    .streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .contains_key(&frame.stream)
-                {
-                    continue;
-                }
-                let state = Arc::new(shared.stream_state());
-                shared.insert_stream(frame.stream, &state);
-                let stream = AnyTlsStream {
-                    session: Arc::clone(session),
-                    id: frame.stream,
-                    state,
-                    fin_sent: Arc::new(AtomicBool::new(false)),
-                    closed: Arc::new(AtomicBool::new(false)),
-                    holders: Arc::new(AtomicUsize::new(1)),
-                    pending: Vec::new(),
-                    pending_input: 0,
-                    pending_done: Arc::new(AtomicBool::new(false)),
-                };
-                let context = Arc::clone(context);
-                std::thread::spawn(move || serve_stream(stream, &context));
+                open_stream(session, &shared, stream_live, context, frame.stream);
             }
             FIN => {
                 let state = shared
@@ -1459,6 +1480,56 @@ fn read_server(reader: &mut dyn Read, session: &Arc<Session>, context: &Arc<Serv
         }
     }
     shared.shutdown("anytls session ended");
+}
+
+/// Admit one stream before its worker exists: per-session and listener-wide slots bound the
+/// threads an authenticated client can open independently of the bytes it queues.
+fn open_stream(
+    session: &Arc<Session>,
+    shared: &Arc<Shared>,
+    stream_live: &Arc<AtomicUsize>,
+    context: &Arc<ServerContext>,
+    id: u32,
+) {
+    if shared
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&id)
+    {
+        return;
+    }
+    let Some(session_slot) = admit_slot(&shared.stream_slots, MAX_SESSION_STREAMS) else {
+        refuse_stream(shared, id);
+        return;
+    };
+    let Some(global_slot) = admit_slot(stream_live, MAX_LISTENER_STREAMS) else {
+        refuse_stream(shared, id);
+        return;
+    };
+    let state = Arc::new(shared.stream_state());
+    shared.insert_stream(id, &state);
+    let stream = AnyTlsStream {
+        session: Arc::clone(session),
+        id,
+        state,
+        fin_sent: Arc::new(AtomicBool::new(false)),
+        closed: Arc::new(AtomicBool::new(false)),
+        holders: Arc::new(AtomicUsize::new(1)),
+        pending: Vec::new(),
+        pending_input: 0,
+        pending_done: Arc::new(AtomicBool::new(false)),
+    };
+    let context = Arc::clone(context);
+    std::thread::spawn(move || {
+        let _slots = (session_slot, global_slot);
+        serve_stream(stream, &context);
+    });
+}
+
+fn refuse_stream(shared: &Shared, id: u32) {
+    let _ = shared.write_frame(SYNACK, id, b"anytls: too many streams");
+    let _ = shared.write_frame(FIN, id, &[]);
 }
 
 fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
@@ -2448,5 +2519,38 @@ mod tests {
                 _ => panic!("the address family changed"),
             }
         }
+    }
+    #[test]
+    fn an_admission_slot_is_released_when_its_worker_exits() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let first = admit_slot(&live, 1).expect("the first worker fits");
+        assert!(
+            admit_slot(&live, 1).is_none(),
+            "a second worker is refused at the cap"
+        );
+        drop(first);
+        assert!(
+            admit_slot(&live, 1).is_some(),
+            "a released slot is reusable"
+        );
+    }
+
+    #[test]
+    fn an_anytls_inbound_needs_tls_unless_it_names_none() {
+        let absent = crate::json::parse("{}").expect("parses");
+        assert!(
+            inbound_tls(&absent).is_err(),
+            "an omitted security is refused, not plaintext"
+        );
+        let none = crate::json::parse(r#"{"streamSettings":{"security":"none"}}"#).expect("parses");
+        assert!(
+            inbound_tls(&none).is_ok_and(|tls| tls.is_none()),
+            "none is the explicit plaintext opt-in"
+        );
+        let tls = crate::json::parse(r#"{"streamSettings":{"security":"tls"}}"#).expect("parses");
+        assert!(
+            inbound_tls(&tls).is_err(),
+            "tls without an identity is refused"
+        );
     }
 }
