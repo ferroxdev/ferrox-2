@@ -172,27 +172,25 @@ pub(crate) fn serve(mut stream: Connection, users: &[SsUser], freedom: bool) {
     pump_relay(&uplink, &stream, Uplink::Aead(send), Recv::Ready(recv));
 }
 
-/// Salts already accepted under their master key, so a captured legacy request cannot be forwarded twice. Bounded: at the cap the oldest history is dropped rather than growing without limit.
-const SEEN_SALTS: usize = 8192;
+/// Salts already accepted under their master key, so a captured legacy request cannot be forwarded twice. Each master keeps its own bounded, oldest-first history.
+fn seen_salts() -> &'static std::sync::Mutex<crate::replay::Set> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<crate::replay::Set>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(crate::replay::Set::default()))
+}
+
+fn salt_seen(master: &MasterKey, salt: &[u8]) -> bool {
+    seen_salts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(master.as_bytes(), salt)
+}
 
 fn fresh_salt(master: &MasterKey, salt: &[u8]) -> bool {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<u8>>>> =
-        std::sync::OnceLock::new();
-    let mut key = Vec::with_capacity(master.as_bytes().len() + salt.len());
-    key.extend_from_slice(master.as_bytes());
-    key.extend_from_slice(salt);
-    let mut seen = SEEN
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    seen_salts()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.contains(&key) {
-        return false;
-    }
-    if seen.len() >= SEEN_SALTS {
-        seen.clear();
-    }
-    seen.insert(key);
-    true
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fresh(master.as_bytes(), salt)
 }
 
 /// The first chunk's length frame opened against every client: the salts are tried smallest first, so a match never reads past the salt that matched.
@@ -2197,23 +2195,25 @@ fn open_datagram_watching<'a>(
     if packet.len() < salt_len + TAG_LEN + 1 {
         return None;
     }
-    if !fresh_salt(master, &packet[..salt_len]) {
+    let mut salt = [0u8; SALT_LEN];
+    salt[..salt_len].copy_from_slice(&packet[..salt_len]);
+    if salt_seen(master, &salt[..salt_len]) {
         return None;
     }
     // The first datagram on the chain builds the engine; every one after rekeys it: the salt is the key, so the HKDF and the schedule run again and the heap holds still.
     let cipher: &mut Cipher = match hop {
         Some(cipher) => {
-            cipher.rekey(master, &packet[..salt_len])?;
+            cipher.rekey(master, &salt[..salt_len])?;
             cipher
         }
-        None => hop.insert(Cipher::from_master_key(
-            method,
-            master,
-            &packet[..salt_len],
-        )?),
+        None => hop.insert(Cipher::from_master_key(method, master, &salt[..salt_len])?),
     };
     let body = &mut packet[salt_len..];
     let len = cipher.open_in_place(body)?;
+    // Only an authenticated salt enters the history: an unauthenticated datagram must not poison a later valid one, and a replayed packet leaves the buffer untouched above.
+    if !fresh_salt(master, &salt[..salt_len]) {
+        return None;
+    }
     let (target, used) = parse_addr_header_watching(&body[..len], stop)?;
     Some((target, &body[used..len]))
 }
@@ -3755,6 +3755,25 @@ mod tests {
         assert!(
             open_from_wire(&master, method, &packet).is_none(),
             "a captured datagram must not open twice"
+        );
+    }
+
+    #[test]
+    fn an_unauthenticated_datagram_does_not_poison_its_salt() {
+        let method = Method::Aes256Gcm;
+        let master = MasterKey::new("a-poisoned-salt-password", 32);
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let packet = seal_to_wire(&master, method, &target, b"ping");
+        let mut damaged = packet.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        assert!(
+            open_from_wire(&master, method, &damaged).is_none(),
+            "the damaged tag is refused"
+        );
+        assert!(
+            open_from_wire(&master, method, &packet).is_some(),
+            "a forged datagram must not claim the salt of a later valid one"
         );
     }
 

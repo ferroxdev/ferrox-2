@@ -3492,7 +3492,13 @@ fn bind_unix(path: &std::path::Path) -> io::Result<Listener> {
             staged: Some(staged),
         });
     }
-    // The directory leaves no room for a staged name, so the mode goes on the path itself.
+    // The directory leaves no room for a staged name, so the mode goes on the path itself; without a private parent another writer can swap the entry between bind and chmod.
+    if !parent_is_trusted(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refuses to bind a unix socket in a directory another user can write",
+        ));
+    }
     take_stale(path, stale)?;
     let listener = UnixListener::bind(path)?;
     let bound = std::fs::symlink_metadata(path)?;
@@ -3626,6 +3632,21 @@ fn chmod_pinned(path: &std::path::Path, mode: u32) -> io::Result<()> {
     }
 }
 
+/// Whether the socket's directory admits no other writer: owned by this euid, with no group or
+/// other write bit, or sticky so only an entry's owner may remove it.
+#[cfg(unix)]
+fn parent_is_trusted(path: &std::path::Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    let meta = std::fs::symlink_metadata(parent)?;
+    // SAFETY: `geteuid` reads this process's effective user id and touches no memory.
+    let euid = unsafe { libc::geteuid() };
+    Ok(meta.mode() & 0o1000 != 0 || (meta.uid() == euid && meta.mode() & 0o022 == 0))
+}
+
 /// Remove the socket the initial check saw, only while the same inode is still at the path, so two
 /// starts racing for one path leave the winner's listener alone and the loser refuses.
 #[cfg(unix)]
@@ -3634,6 +3655,12 @@ fn take_stale(path: &std::path::Path, stale: Option<(u64, u64)>) -> io::Result<(
     let Some((dev, ino)) = stale else {
         return Ok(());
     };
+    if !parent_is_trusted(path)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refuses to remove a stale socket in a directory another user can write",
+        ));
+    }
     // The inode check and unlink are not atomic across processes, so a replacement can slip between them.
     match std::fs::symlink_metadata(path) {
         Ok(meta) if (meta.dev(), meta.ino()) == (dev, ino) => std::fs::remove_file(path),
@@ -5532,6 +5559,38 @@ mod tests {
             &byte, b"s",
             "the mode is a listener spelling, never part of the dialed name"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A directory another user can write is not trusted for a stale unlink or a mode fallback,
+    /// while a sticky directory is, because only an entry's owner may remove it there.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_in_a_shared_directory_is_not_trusted() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ferrox-unix-trust-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("shared mode");
+        let path = dir.join("sock");
+        assert!(!parent_is_trusted(&path).expect("reads the parent"));
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("binds");
+        let meta = std::fs::symlink_metadata(&path).expect("socket");
+        drop(listener);
+        let error =
+            take_stale(&path, Some((meta.dev(), meta.ino()))).expect_err("refuses the unlink");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(path.exists(), "the stale socket is left alone");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777))
+            .expect("sticky mode");
+        assert!(parent_is_trusted(&path).expect("reads the parent"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private mode");
+        assert!(parent_is_trusted(&path).expect("reads the parent"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

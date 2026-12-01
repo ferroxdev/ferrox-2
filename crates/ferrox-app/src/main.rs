@@ -79,6 +79,7 @@ mod psiphon_tactics;
 mod psiphon_user_agent;
 mod psiphon_webrtc;
 mod quic;
+mod replay;
 mod reverse;
 mod router;
 mod router_script;

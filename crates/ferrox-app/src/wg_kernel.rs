@@ -222,6 +222,7 @@ impl KernelWireGuard {
         }
         let socket = Socket::new(domain(target), Type::STREAM, Some(Protocol::TCP))?;
         set_mark(&socket, self.mark)?;
+        bind_device(&socket, &self.name)?;
         socket.set_tcp_nodelay(true)?;
         let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
         let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
@@ -246,6 +247,7 @@ impl KernelWireGuard {
         }
         let socket = Socket::new(domain(target), Type::DGRAM, Some(Protocol::UDP))?;
         set_mark(&socket, self.mark)?;
+        bind_device(&socket, &self.name)?;
         socket.connect(&target.into())?;
         Ok(socket.into())
     }
@@ -260,6 +262,28 @@ fn set_mark(socket: &Socket, mark: u32) -> io::Result<()> {
             libc::SO_MARK,
             std::ptr::from_ref(&mark).cast(),
             size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if set == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Pin egress to the link, so a socket cannot fall back to the host's default route if the mark
+/// rule is missing. The kernel needs `CAP_NET_RAW` for this, and a refusal is a failure, never a
+/// silent unbound socket.
+fn bind_device(socket: &Socket, name: &str) -> io::Result<()> {
+    let text = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the link name has a NUL"))?;
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            text.as_ptr().cast(),
+            text.as_bytes_with_nul().len() as libc::socklen_t,
         )
     };
     if set == 0 {
@@ -1082,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs CAP_NET_ADMIN and the wireguard module"]
+    #[ignore = "needs CAP_NET_ADMIN, CAP_NET_RAW and the wireguard module"]
     fn the_kernel_device_is_created_and_removed() {
         let config = config();
         let kernel = KernelWireGuard::new(&config).expect("kernel wireguard");

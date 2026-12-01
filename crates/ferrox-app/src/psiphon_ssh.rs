@@ -1347,6 +1347,20 @@ impl Proxy {
         })
     }
 
+    /// Whether the proxy carries a username or password that a plaintext hop would expose.
+    pub(crate) fn has_credentials(&self) -> bool {
+        !self.user.is_empty() || !self.pass.is_empty()
+    }
+
+    /// Whether the proxy stays on this host, where a plaintext hop does not put the credentials on the network.
+    pub(crate) fn host_is_loopback(&self) -> bool {
+        let bare = self.host.trim_matches(['[', ']']);
+        bare.eq_ignore_ascii_case("localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    }
+
     #[must_use]
     pub(crate) fn display(&self) -> String {
         format!(

@@ -1294,10 +1294,16 @@ fn parse_reply(
             .filter(|at| *at <= reply.len())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS question"))?;
     }
+    let queried = match (question_match, sent_name) {
+        (QuestionMatch::None, _) | (_, None) => None,
+        (_, Some(wire)) => Some(decode_name(wire, 0)?.0),
+    };
     let mut addresses = Vec::new();
+    let mut cnames: Vec<Vec<u8>> = Vec::new();
     let mut ttl = Duration::MAX;
     for _ in 0..answers {
-        skip_name(reply, &mut at)?;
+        let (owner, next) = decode_name(reply, at)?;
+        at = next;
         let head = reply
             .get(at..at + 10)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS answer"))?;
@@ -1306,14 +1312,21 @@ fn parse_reply(
         let seconds = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
         let length = usize::from(u16::from_be_bytes([head[8], head[9]]));
         at += 10;
+        let data_start = at;
         let data = reply
             .get(at..at + length)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS record"))?;
         at += length;
-        if class == 1 && (kind == record || kind == 5) {
+        let same_owner = queried.as_ref().is_none_or(|name| &owner == name)
+            || cnames.iter().any(|name| name == &owner);
+        if class == 1 && same_owner && (kind == record || kind == 5) {
             ttl = ttl.min(Duration::from_secs(u64::from(seconds)));
         }
-        if kind != record || class != 1 {
+        if kind == 5 && class == 1 && same_owner {
+            cnames.push(decode_name(reply, data_start)?.0);
+            continue;
+        }
+        if kind != record || class != 1 || !same_owner {
             continue;
         }
         match (kind, data) {
@@ -1332,6 +1345,55 @@ fn parse_reply(
         ttl
     };
     Ok((addresses, ttl))
+}
+
+/// Decode a name, following compression pointers, into lowercase labels joined by dots with a trailing dot. The second value is the offset just past the name as it was written, so a caller can read the record head that follows.
+fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut at = at;
+    let mut next = None;
+    let mut hops = 0;
+    loop {
+        let length = usize::from(
+            *msg.get(at)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS name"))?,
+        );
+        if length & 0xc0 == 0xc0 {
+            let low = *msg
+                .get(at + 1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS name"))?;
+            let pointer = ((length & 0x3f) << 8) | usize::from(low);
+            if next.is_none() {
+                next = Some(at + 2);
+            }
+            hops += 1;
+            if hops > 10 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS name loops"));
+            }
+            at = pointer;
+            continue;
+        }
+        if length & 0xc0 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad DNS name"));
+        }
+        if length == 0 {
+            if next.is_none() {
+                next = Some(at + 1);
+            }
+            break;
+        }
+        let end = at
+            .checked_add(1 + length)
+            .filter(|end| *end <= msg.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS label"))?;
+        if !out.is_empty() {
+            out.push(b'.');
+        }
+        out.extend(msg[at + 1..end].iter().map(u8::to_ascii_lowercase));
+        at = end;
+    }
+    out.push(b'.');
+    Ok((out, next.unwrap_or(at)))
 }
 
 /// Skip a DNS name, including compression pointers.
@@ -1771,6 +1833,57 @@ mod tests {
             super::parse_reply(id, &reply, 1, None, super::QuestionMatch::CaseInsensitive).is_err()
         );
         assert!(super::parse_reply(id, &reply, 1, None, super::QuestionMatch::None).is_ok());
+    }
+
+    #[test]
+    /// An answer only counts when its owner is the queried name or a CNAME target reached from it.
+    fn an_unowned_answer_is_ignored() {
+        let name = b"\x07psiphon\x04test\x00";
+        let evil = b"\x04evil\x04test\x00";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 1, 0, 1]);
+        reply.extend_from_slice(evil);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 99]);
+        let (addresses, _) = super::parse_reply(
+            [0x12, 0x34],
+            &reply,
+            1,
+            Some(name),
+            super::QuestionMatch::Exact,
+        )
+        .expect("parses");
+        assert!(addresses.is_empty(), "a foreign owner answered the query");
+    }
+
+    #[test]
+    /// A CNAME the question owns extends the set of owners whose addresses count.
+    fn a_cname_chain_carries_its_answer() {
+        let name = b"\x07psiphon\x04test\x00";
+        let cdn = b"\x03cdn\x04test\x00";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 1, 0, 1]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 60]);
+        reply.extend_from_slice(&(cdn.len() as u16).to_be_bytes());
+        reply.extend_from_slice(cdn);
+        reply.extend_from_slice(cdn);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7]);
+        let (addresses, _) = super::parse_reply(
+            [0x12, 0x34],
+            &reply,
+            1,
+            Some(name),
+            super::QuestionMatch::Exact,
+        )
+        .expect("parses");
+        assert_eq!(
+            addresses,
+            vec!["192.0.2.7".parse::<IpAddr>().expect("address")]
+        );
     }
 
     #[test]
