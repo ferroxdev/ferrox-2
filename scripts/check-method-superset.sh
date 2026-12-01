@@ -30,6 +30,8 @@ matrix = os.path.join(root, "docs/method-superset.md")
 vless = os.path.join(root, "crates/ferrox-core/src/vless.rs")
 pages = os.path.join(root, "docs/function")
 pins = os.path.join(root, "upstream/pins.toml")
+readme = os.path.join(root, "README.md")
+parity = os.path.join(root, "docs/xray-parity.md")
 
 STATES = {"implemented", "partial", "planned", "refused", "not-scheduled"}
 LAYERS = {
@@ -140,6 +142,121 @@ def check_in_flight():
                          "matrix row is named for it")
 
 
+def read_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def readme_rows():
+    if not os.path.isfile(readme):
+        fails.append("README.md is missing, so its rows cannot be reconciled")
+        return {}
+    found = {}
+    for line in read_text(readme).splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip().replace("\\|", "|")
+                 for c in re.split(r"(?<!\\)\|", line)[1:-1]]
+        if len(cells) < 5 or not re.fullmatch(r"\d+", cells[0]):
+            continue
+        if cells[0] in found:
+            fails.append(f"README.md row {cells[0]} is declared twice")
+            continue
+        state = re.match(r"[a-z-]+", cells[2])
+        found[cells[0]] = {
+            "state": state.group(0) if state else "",
+            "note": cells[3],
+        }
+    return found
+
+
+def check_prose():
+    documented = readme_rows()
+    code_rows = {
+        "169": [
+            ("crates/ferrox-app/src/conn.rs", "read_proxy_header"),
+            ("crates/ferrox-app/src/config.rs",
+             "accept_proxy_protocol_reads_the_carrier_and_sockopt_spellings"),
+        ],
+        "170": [
+            ("crates/ferrox-app/src/proxy.rs",
+             "a_freedom_proxy_protocol_writes_the_v2_header"),
+        ],
+        "172": [
+            ("crates/ferrox-app/src/sockopt.rs", "custom_options_are_typed"),
+        ],
+    }
+    for number, evidence in code_rows.items():
+        row = documented.get(number)
+        if row is None:
+            fails.append(f"README.md has no row {number}, so its state is "
+                         "unverified")
+            continue
+        if row["state"] != "implemented":
+            fails.append(f"README.md row {number} is {row['state']!r}, but the "
+                         "code and its test exist")
+        for path, needle in evidence:
+            full = os.path.join(root, path)
+            if not os.path.isfile(full):
+                fails.append(f"README.md row {number}: {path} is missing")
+            elif needle not in read_text(full):
+                fails.append(f"README.md row {number}: {path} does not contain "
+                             f"`{needle}`")
+    row34 = documented.get("34")
+    if row34 is None:
+        fails.append("README.md has no row 34, so the finalmask list is "
+                     "unverified")
+    elif "`filter`" not in row34["note"]:
+        fails.append("README.md row 34 does not name `filter`")
+    finalmask = rows.get("finalmask")
+    if finalmask is None:
+        fails.append("docs/method-superset.md has no finalmask row")
+    else:
+        if "`filter`" not in finalmask["note"]:
+            fails.append("docs/method-superset.md finalmask row does not name "
+                         "`filter`")
+        if row34 is not None and row34["state"] != finalmask["state"]:
+            fails.append("README.md row 34 is "
+                         f"{row34['state']!r}, but docs/method-superset.md "
+                         f"finalmask is {finalmask['state']!r}")
+    row54 = documented.get("54")
+    if row54 is None:
+        fails.append("README.md has no row 54, so the engine ledger is "
+                     "unverified")
+    else:
+        for name in ("engine-stats", "engine-policy"):
+            row = rows.get(name)
+            if row is None:
+                fails.append(f"docs/method-superset.md has no {name} row")
+            elif row["state"] != row54["state"]:
+                fails.append(f"docs/method-superset.md row {name} is "
+                             f"{row['state']!r}, but README row 54 is "
+                             f"{row54['state']!r}")
+    row128 = documented.get("128")
+    if row128 is None:
+        fails.append("README.md has no row 128, so the API ledger is "
+                     "unverified")
+    else:
+        row = rows.get("engine-api")
+        if row is None:
+            fails.append("docs/method-superset.md has no engine-api row")
+        elif row["state"] != row128["state"]:
+            fails.append("docs/method-superset.md row engine-api is "
+                         f"{row['state']!r}, but README row 128 is "
+                         f"{row128['state']!r}")
+    obfs = rows.get("obfs-finalmask")
+    if obfs is not None:
+        for mask in ("noise", "udphop", "xdns", "xicmp"):
+            if mask not in obfs["note"]:
+                fails.append("docs/method-superset.md obfs-finalmask row does "
+                             f"not name `{mask}`")
+    if not os.path.isfile(parity):
+        fails.append("docs/xray-parity.md is missing, so its finalmask list is "
+                     "unverified")
+    elif "`filter`" not in read_text(parity):
+        fails.append("docs/xray-parity.md finalmask row does not name `filter`")
+
+
 def pinned_sources():
     names = []
     if not os.path.isfile(pins):
@@ -198,6 +315,7 @@ load_rows()
 sources = pinned_sources()
 check_rows(sources)
 check_in_flight()
+check_prose()
 catalogues = check_upstream(sources)
 
 checked = 0
@@ -227,7 +345,7 @@ EOF
 selftest="$(mktemp -d)"
 trap 'rm -rf "$selftest"' EXIT
 mkdir -p "$selftest/docs/function" "$selftest/crates/ferrox-core/src" \
-    "$selftest/upstream"
+    "$selftest/crates/ferrox-app/src" "$selftest/upstream"
 for catalogue in upstream/xray-core/proxy \
     upstream/xray-core/transport/internet \
     upstream/sing-box/protocol \
@@ -243,9 +361,19 @@ printf '[sources.xray-core]\n[sources.sing-box]\n[sources.xray-rust]\n' \
 printf 'let support = Support::Implemented { method: "vless-probe" };\n#[cfg(test)]\n' \
     > "$selftest/crates/ferrox-core/src/vless.rs"
 printf '# page\n' > "$selftest/docs/function/probe-page.md"
+printf 'fn read_proxy_header() {}\n' > "$selftest/crates/ferrox-app/src/conn.rs"
+printf 'fn accept_proxy_protocol_reads_the_carrier_and_sockopt_spellings() {}\n' \
+    > "$selftest/crates/ferrox-app/src/config.rs"
+printf 'fn a_freedom_proxy_protocol_writes_the_v2_header() {}\n' \
+    > "$selftest/crates/ferrox-app/src/proxy.rs"
+printf 'fn custom_options_are_typed() {}\n' \
+    > "$selftest/crates/ferrox-app/src/sockopt.rs"
+printf '| # | method | state | notes | supported today by |\n| --- | --- | --- | --- | --- |\n| 34 | finalmask | implemented | `filter` | — |\n| 54 | stats | implemented | — | — |\n| 128 | api | implemented | — | — |\n| 169 | proxy | implemented | — | — |\n| 170 | proxy | implemented | — | — |\n| 172 | sockopt | implemented | — | — |\n' \
+    > "$selftest/README.md"
+printf '| finalmask | `filter` |\n' > "$selftest/docs/xray-parity.md"
 refs="upstream/xray-core/proxy/probe, upstream/xray-core/transport/internet/probe, upstream/sing-box/protocol/probe, upstream/sing-box/transport/probe, upstream/xray-rust/crates/probe, upstream/xray-rust/fuzz, crates/ferrox-core/src/vless.rs"
 matrix="$selftest/docs/method-superset.md"
-printf '<!-- matrix:begin -->\n| row | layer | state | references | note |\n| --- | --- | --- | --- | --- |\n| probe-page | surface | implemented | %s | carries `vless-probe` |\n<!-- matrix:end -->\n' \
+printf '<!-- matrix:begin -->\n| row | layer | state | references | note |\n| --- | --- | --- | --- | --- |\n| probe-page | surface | implemented | %s | carries `vless-probe` |\n| finalmask | obfuscation | implemented | upstream/xray-core/transport/internet/probe, docs/function/probe-page.md | `filter` |\n| obfs-finalmask | obfuscation | planned | upstream/xray-core/transport/internet/probe | noise, udphop, xdns, xicmp |\n| engine-api | engine | implemented | upstream/xray-core/proxy/probe, docs/function/probe-page.md | api |\n| engine-stats | engine | implemented | upstream/xray-core/proxy/probe, docs/function/probe-page.md | stats |\n| engine-policy | engine | implemented | upstream/xray-core/proxy/probe, docs/function/probe-page.md | policy |\n<!-- matrix:end -->\n' \
     "$refs" > "$matrix"
 
 expect() {
@@ -271,9 +399,23 @@ if ! grep -q 'crates/ferrox-core/src/missing.rs` does not exist' <<<"$out"; then
   echo "::error::self-test: the local-reference mutation failed for the wrong reason: $out"
   exit 1
 fi
+sed -i.bak 's/| 169 | proxy | implemented |/| 169 | proxy | planned |/' \
+    "$selftest/README.md"
+expect "README.md row 169 is 'planned'" "planned README row"
+sed -i.bak 's/| engine-api | engine | implemented |/| engine-api | engine | planned |/' \
+    "$matrix"
+expect "docs/method-superset.md row engine-api is 'planned'" \
+    "planned engine row"
+sed -i.bak 's/`filter`/`fragment`/' "$selftest/README.md"
+expect 'README.md row 34 does not name `filter`' "missing filter"
+sed -i.bak 's/`filter`/`fragment`/' "$selftest/docs/xray-parity.md"
+expect 'docs/xray-parity.md finalmask row does not name `filter`' \
+    "missing parity filter"
+sed -i.bak 's/udphop/udp-hop/' "$matrix"
+expect 'obfs-finalmask row does not name `udphop`' "missing finalmask type"
 sed -i.bak 's/| implemented |/| maybe |/' "$matrix"
 expect "state 'maybe' is not one of" "unknown state"
 sed -i.bak 's/| probe-page |/| probe |/' "$matrix"
 expect "no matrix row is named for it" "renamed row"
-printf '%s\n' 'check-method-superset: self-test passed (four mutations refused)'
+printf '%s\n' 'check-method-superset: self-test passed (nine mutations refused)'
 

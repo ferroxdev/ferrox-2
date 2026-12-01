@@ -47,11 +47,12 @@ shapes below:
 | --- | --- | --- |
 | inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`), hysteria (`:223`), tun | — |
 | outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`), hysteria (`:347`) | — (xray registers tun inbound only) |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1378`), `httpupgrade` (`:1384`), `hysteria` (`:1396`), `xdrive` (`:1402`), `splithttp/xhttp` (`:1390`) | **http (h2)**, **quic** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1378`), `httpupgrade` (`:1384`), `hysteria` (`:1396`), `xdrive` (`:1402`), `splithttp/xhttp` (`:1390`) | `http`/`h2`/`h3` and `quic` — xray removed these at this pin, so JSON refuses them too |
 
-Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
-either missing carrier is refused, while the same config in JSON runs. That is
-a drop-in divergence in the config path, not in the engine. A tun inbound is
+Consequence: the only protobuf carrier divergence was the tun inbound, now
+carried. The `http`/`h2`/`h3` and `quic` names are refused by both paths because
+the pinned reference removed them (`transport_internet.go:35`), so the protobuf
+refusal is parity, not a gap. A tun inbound is
 carried, gated by
 `xray_pb::tests::a_tun_inbound_carries_its_device_and_auto_system_settings`,
 `xray_pb::tests::a_tun_inbound_without_a_port_or_settings_is_a_device` and
@@ -92,11 +93,11 @@ This table is the exact boundary.
 
 These are rows the matrix marks partial or that code shows are incomplete:
 
-- **finalmask.** Shipped: `fragment`, `sudoku`, `header-custom`, `xmc`, `filter`
+- **finalmask.** Shipped: `fragment`, `filter`, `sudoku`, `header-custom`, `xmc`
   on TCP (`config.rs:2516`–`2538`), and `salamander`, `filter`, `mkcp-legacy`
-  on UDP/KCP (`config.rs:2323`–`2346`). Missing xray types: **`noise`**,
-  **`udphop`**, **`xdns`**, **`xicmp`**. (Freedom's separate `noises` field does
-  ship at `proxy.rs:31606`; the parity table omits `filter`, which also ships.)
+  on UDP/KCP (`config.rs:2323`–`2346`); `realm` rides hysteria's rendezvous.
+  Missing xray types: **`noise`**, **`udphop`**, **`xdns`**, **`xicmp`**.
+  Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
   applied (`crates/ferrox-app/src/sockopt.rs:124`, `apply` at `:912`, `apply_custom`
@@ -127,22 +128,24 @@ and the `psiphon-*` commands. Xray's utility subcommands are absent: **`api`**,
 config, so they do not break drop-in execution; they are a drop-in *CLI*
 surface gap.
 
-## 5. Repository prose that code contradicts
+## 5. Repository prose reconciled
 
-These are not engine gaps, but they make any gap list unreliable until fixed:
+These were prose contradictions, not engine gaps. They are fixed, and
+`scripts/check-method-superset.sh` now fails when the README or this page drifts
+back:
 
-- `README.md:350`–`354` still marks rows **169** (`acceptProxyProtocol`),
-  **170** (freedom `proxyProtocol` send) and **172** (`customSockopt`) as
-  `planned`. Code implements all three: inbound PROXY v1/v2 is parsed in
-  `crates/ferrox-app/src/conn.rs:2291` and wrapped at `proxy.rs:1930`; freedom
-  writes the header at `proxy.rs:31606`; `customSockopt` is applied at
-  `sockopt.rs:965`. Row **173** is implemented for `happyEyeballs`; `tcpMptcp`
-  and `penetrate` still warn and fall back.
-- `docs/method-superset.md` marks `engine-api`, `engine-stats` and
-  `engine-policy` planned while `README.md:174`/`:289` and
-  `docs/xray-parity.md` mark the same apps implemented. `check-method-superset.sh`
-  does not reconcile the two.
-- The conformance counts in §1 are now reconciled to 74/0/0 across `README.md`,
+- README rows **169** (`acceptProxyProtocol`), **170** (freedom `proxyProtocol`
+  send) and **172** (`customSockopt`) now read `implemented`. The code paths are
+  `crates/ferrox-app/src/conn.rs` (inbound PROXY v1/v2), `proxy.rs` (freedom
+  send) and `sockopt.rs` (`customSockopt`), each with its named test.
+- `docs/method-superset.md` now marks `engine-api`, `engine-stats` and
+  `engine-policy` implemented, matching README row 54 and
+  `docs/xray-parity.md`.
+- The finalmask rows in `README.md`, `docs/xray-parity.md` and
+  `docs/method-superset.md` now name `filter` beside the other shipped masks.
+- §2 records that pinned xray refuses `http`/`h2`/`h3` and `quic` in JSON too,
+  so the protobuf refusal is parity, not a gap.
+- The conformance counts in §1 are reconciled to 74/0/0 across `README.md`,
   `upstream/pins.toml` and `docs/xray-parity.md`.
 
 ## 6. Ordered work to close the gap
@@ -151,14 +154,12 @@ Each item names the checker that proves it:
 
 1. **Hold the gate at 74**: the pprof handlers, the reverse nonce wrap and the
    portal drain/rotation are gated. Checker: `conformance.yml` (CI only).
-2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
-   `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
-   review.
-3. **Extend the protobuf bridge**: the `http` and `quic` carriers; the tun
-   inbound is carried. Checker: a decode test per shape in `xray_pb.rs`.
-4. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
+2. **Reconciled: the prose and the protobuf table.** Checker:
+   `scripts/check-method-superset.sh`, the `xray_pb.rs` tun tests and the
+   `transport_internet.go` removed-feature verdict; no work remains.
+3. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
    accepts each and a wire test against the reference.
-5. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
-6. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
-7. **CLI utility subcommands.** Checker: a `version`/`-test`-style smoke test per
+4. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
+5. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
+6. **CLI utility subcommands.** Checker: a `version`/`-test`-style smoke test per
    command; none gates config execution.
