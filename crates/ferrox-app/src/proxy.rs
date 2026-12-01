@@ -2954,9 +2954,6 @@ pub(crate) fn dial_or_report(target: &SocketAddr) -> Option<Connection> {
     match dial(target) {
         Ok(stream) => {
             DIAL_REPORT.with(|slot| slot.set(Some(true)));
-            if echo_trace_on() {
-                echo_trace(&format!("dial {target} ok"));
-            }
             Some(stream)
         }
         Err(failure) => {
@@ -13837,10 +13834,8 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     arm: impl FnMut(&R, Option<Duration>) -> bool,
 ) {
     let Some((mut chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
-        crate::xhttp_h2::trace(format_args!("sniff-none path={}", settings.path));
         return;
     };
-    crate::xhttp_h2::trace(format_args!("carrier path={} h2={h2}", settings.path));
     if h2 {
         #[cfg(test)]
         if let Ok(mut paths) = H2_DIAL_WITNESS.lock() {
@@ -13947,8 +13942,6 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
     freedom: bool,
 ) {
     // Every refusal ends the carrier's stream: a session that answers nothing leaves its reader parked on a reply that will never come.
-    echo_trace("session xhttp enter");
-    let decode_at = std::time::Instant::now();
     let Some((got, flow, cmd, target, kind)) = decode_request_gated(
         &mut creader,
         |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, true),
@@ -13958,11 +13951,6 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
         cwriter.finish();
         return;
     };
-    let decoded = format!(
-        "session xhttp decoded in {}ms target={target:?}",
-        decode_at.elapsed().as_millis()
-    );
-    echo_trace(&decoded);
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer = cwriter.clone();
