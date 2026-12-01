@@ -12269,15 +12269,12 @@ impl MuxUdpReactor {
 
 /// The classic VLESS association's shared reactor: one thread polls every live association's
 /// relay socket and VLESS stream, so eight associations cost one poller instead of eight lanes
-/// and eight reader threads. The dial still runs on the relay pool, so a cold association does
-/// not park the poller behind a handshake, and a pipe wakes the poller when a registration or a
-/// finished dial lands, so no association waits out the poll timeout for its first datagram.
+/// and eight reader threads. The dial itself still runs on the relay pool, so a cold association
+/// does not park the poller behind a handshake.
 #[cfg(target_os = "linux")]
 struct ClassicUdpReactor {
     associations: Mutex<Vec<Arc<ClassicUdpAssociation>>>,
     start: std::sync::Once,
-    wake_read: std::os::fd::RawFd,
-    wake_write: std::os::fd::RawFd,
 }
 
 #[cfg(target_os = "linux")]
@@ -12294,7 +12291,6 @@ struct ClassicUdpAssociation {
     strategy: Option<FreedomDomain>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     source: Arc<Mutex<Option<SocketAddr>>>,
-    wake: std::os::fd::RawFd,
     state: Mutex<ClassicUdpState>,
 }
 
@@ -12367,50 +12363,12 @@ impl ClassicUdpUplink {
 }
 
 #[cfg(target_os = "linux")]
-fn classic_udp_wake(fd: std::os::fd::RawFd) {
-    if fd < 0 {
-        return;
-    }
-    let byte = 1u8;
-    // SAFETY: a one-byte write to a nonblocking pipe; a full pipe returns EAGAIN, ignored.
-    let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast(), 1) };
-}
-
-#[cfg(target_os = "linux")]
-fn classic_udp_drain(fd: std::os::fd::RawFd) {
-    if fd < 0 {
-        return;
-    }
-    let mut sink = [0u8; 64];
-    loop {
-        // SAFETY: reading into a live 64-byte buffer.
-        let read = unsafe { libc::read(fd, sink.as_mut_ptr().cast(), sink.len()) };
-        if read <= 0 {
-            break;
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 impl ClassicUdpReactor {
-    fn new() -> Self {
-        let mut fds: [libc::c_int; 2] = [0; 2];
-        // SAFETY: `fds` is a live two-element array the call fills.
-        let (wake_read, wake_write) =
-            match unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } {
-                0 => (fds[0], fds[1]),
-                _ => (-1, -1),
-            };
-        Self {
+    fn global() -> &'static Self {
+        CLASSIC_UDP_REACTOR.get_or_init(|| Self {
             associations: Mutex::new(Vec::new()),
             start: std::sync::Once::new(),
-            wake_read,
-            wake_write,
-        }
-    }
-
-    fn global() -> &'static Self {
-        CLASSIC_UDP_REACTOR.get_or_init(Self::new)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12436,7 +12394,6 @@ impl ClassicUdpReactor {
             strategy,
             cancel,
             source: Arc::new(Mutex::new(None)),
-            wake: self.wake_write,
             state: Mutex::new(ClassicUdpState {
                 uplink: None,
                 current: None,
@@ -12451,7 +12408,6 @@ impl ClassicUdpReactor {
         if let Ok(mut live) = self.associations.lock() {
             live.push(association);
         }
-        classic_udp_wake(self.wake_write);
         self.start.call_once(|| {
             let _ = thread::Builder::new()
                 .name("ferrox-classic-udp".to_owned())
@@ -12465,7 +12421,6 @@ impl ClassicUdpReactor {
         let sockopts = association.sockopts.clone();
         let strategy = association.strategy;
         let cancel = association.cancel.clone();
-        let wake = association.wake;
         let (tx, rx) = std::sync::mpsc::channel();
         RelayPool::global().run(move || {
             let _source = SendThroughGuard::enter(send_through);
@@ -12478,7 +12433,6 @@ impl ClassicUdpReactor {
                     dial_udp_uplink_parts(&vless, &target).map(|parts| (target, parts))
                 });
             let _ = tx.send(opened);
-            classic_udp_wake(wake);
         });
         rx
     }
@@ -12642,18 +12596,7 @@ impl ClassicUdpReactor {
                 associations.clone_from(&live);
             }
             if associations.is_empty() {
-                if self.wake_read >= 0 {
-                    let mut idle = libc::pollfd {
-                        fd: self.wake_read,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    // SAFETY: one live descriptor for the call; a negative timeout parks until a registration wakes it.
-                    let _ = unsafe { libc::poll(&mut idle, 1, -1) };
-                    classic_udp_drain(self.wake_read);
-                } else {
-                    thread::sleep(RELAY_POLL);
-                }
+                thread::sleep(RELAY_POLL);
                 continue;
             }
             for association in &associations {
@@ -12691,14 +12634,6 @@ impl ClassicUdpReactor {
                     owners.push((at, 2));
                 }
             }
-            if self.wake_read >= 0 {
-                fds.push(libc::pollfd {
-                    fd: self.wake_read,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                owners.push((usize::MAX, 3));
-            }
             let timeout = if dialing { RELAY_POLL } else { UDP_POLL };
             // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
             let ready = unsafe {
@@ -12714,10 +12649,6 @@ impl ClassicUdpReactor {
                         continue;
                     }
                     let (index, kind) = owners[at];
-                    if kind == 3 {
-                        classic_udp_drain(self.wake_read);
-                        continue;
-                    }
                     let association = &associations[index];
                     if kind != 2
                         && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
