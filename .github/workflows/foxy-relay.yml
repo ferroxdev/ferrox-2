@@ -138,10 +138,6 @@ jobs:
             echo "::error::ref carries a character a branch or tag may not"
             exit 1
           fi
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.ref || github.sha }}
       - name: Check secrets present
         id: secrets
         env:
@@ -158,8 +154,18 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: foxy-relay-${{ matrix.os }}
-      - name: Build ferrox-app
+      # The mint receives the account secrets, so the binary that runs it is built
+      # from the default branch and never from the ref chosen at dispatch.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+      - name: Build ferrox-app from the default branch
         if: steps.secrets.outputs.present == 'true'
+        working-directory: trusted
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: cargo build --locked -p ferrox-app
       # One login per job, not one per leg: the account plane rate-limits
       # rapid sign-ins (429), and every leg after the first would fail with a
@@ -184,6 +190,14 @@ jobs:
       # the leg below cannot tell a refused tunnel from a runner that cannot
       # carry a megabyte, and the macos leg has been red for both reasons
       # across this workflow's history. This control names which one it is.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+          clean: false
+      - name: Build ferrox-app from the requested ref
+        if: steps.secrets.outputs.present == 'true'
+        run: cargo build --locked -p ferrox-app
       - name: Egress control - 1 MB with no lane
         if: steps.secrets.outputs.present == 'true'
         run: |

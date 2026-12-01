@@ -5086,10 +5086,7 @@ fn vless_inbound_settings(bytes: &[u8]) -> Result<Json, String> {
             };
             let full = vless_stripped_encryption(&keys, xor_mode, &seconds, padding.as_deref())?;
             if ferrox_core::vless_encryption::ServerConfig::parse(&full).is_err() {
-                return Err(format!(
-                    r#"VLESS settings: unsupported "decryption": {}"#,
-                    String::from_utf8_lossy(&keys)
-                ));
+                return Err(r#"VLESS settings: unsupported "decryption""#.to_owned());
             }
             Some(full)
         }
@@ -8535,9 +8532,10 @@ mod tests {
             &freedom_outbound(),
         ))
         .expect_err("refused");
+        assert!(error.contains(r#"unsupported "decryption""#), "{error}");
         assert!(
-            error.contains(r#"unsupported "decryption": always"#),
-            "{error}"
+            !error.contains("always"),
+            "the refused decryption value must not reach diagnostics: {error}"
         );
     }
 

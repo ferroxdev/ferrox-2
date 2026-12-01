@@ -207,6 +207,13 @@ impl KernelWireGuard {
         target: SocketAddr,
         timeout: Duration,
     ) -> io::Result<TcpStream> {
+        let target = unmap(target);
+        if !self.families.contains(&family(target.ip())) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel wireguard: the destination family has no marked route",
+            ));
+        }
         if host_local(target.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -224,6 +231,13 @@ impl KernelWireGuard {
 
     /// A connected UDP socket that leaves through the marked table.
     pub(crate) fn udp_socket(&self, target: SocketAddr) -> io::Result<UdpSocket> {
+        let target = unmap(target);
+        if !self.families.contains(&family(target.ip())) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel wireguard: the destination family has no marked route",
+            ));
+        }
         if host_local(target.ip()) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -348,6 +362,20 @@ fn rollback(route: &mut Netlink, name: &str, table: u32, mark: u32, attempt: &At
     } else if attempt.link_created {
         let _ = route.request(delete_link_name_message(name));
     }
+}
+
+/// An IPv4-mapped IPv6 destination travels as IPv4, so authorize and socket it as IPv4 rather than as the `::/0` the mapped form names.
+fn unmap(target: SocketAddr) -> SocketAddr {
+    match target.ip() {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(target, |v4| SocketAddr::new(IpAddr::V4(v4), target.port())),
+        IpAddr::V4(_) => target,
+    }
+}
+
+fn family(ip: IpAddr) -> u8 {
+    if ip.is_ipv4() { AF_INET } else { AF_INET6 }
 }
 
 fn domain(target: SocketAddr) -> Domain {

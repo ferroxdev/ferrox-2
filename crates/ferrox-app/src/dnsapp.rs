@@ -1303,6 +1303,9 @@ impl Resolver {
             }
             Transport::Local | Transport::Fake => return Lookup::Failed,
         };
+        if !ferrox_core::dns::answer_matches_question(&response, name.as_bytes(), qtype) {
+            return Lookup::Failed;
+        }
         let Some(answer) = parse_answer(&response) else {
             return Lookup::Failed;
         };

@@ -154,6 +154,11 @@ impl Hello {
     }
 }
 
+/// RFC 8446's marker in the last eight bytes of a ServerHello.random when a listener that offers TLS 1.3 answers with TLS 1.2.
+fn downgrade_random(random: &mut [u8; 32]) {
+    random[24..].copy_from_slice(b"DOWNGRD\x01");
+}
+
 /// The pre-master secret a TLS 1.2 RSA key exchange always carries.
 const PRE_MASTER: usize = 48;
 
@@ -217,6 +222,10 @@ enum Phase {
 
 /// One listener session: the handshake is driven on the first read or write, then every
 /// record seals and opens here, because this lane owns its transport like the Boring one.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent wire fact a single handshake records, not a state machine"
+)]
 pub(crate) struct Server<S: Stream> {
     io: S,
     cfg: TlsServerConfig,
@@ -245,6 +254,7 @@ pub(crate) struct Server<S: Stream> {
     client_version: u16,
     ems: bool,
     own_random: [u8; 32],
+    downgrade: bool,
     share: Option<keys::Share>,
     master: Option<Vec<u8>>,
 }
@@ -279,6 +289,7 @@ impl<S: Stream> Server<S> {
             client_version: 0,
             ems: false,
             own_random: [0u8; 32],
+            downgrade: false,
             share: None,
             master: None,
         }
@@ -366,6 +377,9 @@ impl<S: Stream> Server<S> {
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| TlsError::Other("server random".to_owned()))?;
+        if self.downgrade {
+            downgrade_random(&mut random);
+        }
 
         let share = if suite.is_rsa() {
             None
@@ -519,6 +533,12 @@ impl<S: Stream> Server<S> {
             ));
         }
         Ok(0)
+    }
+
+    /// A listener that also offers TLS 1.3 must mark a TLS 1.2 answer so a client can tell the
+    /// downgrade from an honest TLS 1.2 peer.
+    pub(crate) fn mark_downgrade(&mut self) {
+        self.downgrade = true;
     }
 
     fn server_hello(
@@ -701,6 +721,11 @@ impl<S: Stream> Server<S> {
     }
 
     fn expect_ccs(&mut self) -> Result<(), TlsError> {
+        if self.hs.len() != self.hs_at {
+            return Err(TlsError::Other(
+                "unread handshake bytes at change cipher spec".to_owned(),
+            ));
+        }
         let (kind, body) = self.record()?;
         match kind {
             CCS if body == [1] => Ok(()),
@@ -730,6 +755,12 @@ impl<S: Stream> Server<S> {
             }
         }
         let len = usize::from(u16::from_be_bytes([self.rec[3], self.rec[4]]));
+        if self.read.is_some() && (self.rec[1] != 3 || self.rec[2] != 3) {
+            self.rec_have = 0;
+            return Err(TlsError::Other(
+                "protected record version is not TLS 1.2".to_owned(),
+            ));
+        }
         if len > MAX_RECORD {
             self.rec_have = 0;
             return Err(TlsError::Other(
@@ -1267,6 +1298,14 @@ mod tests {
             kernel_tx: false,
             kernel_rx: false,
         }
+    }
+
+    #[test]
+    fn a_downgrade_marker_fills_only_the_random_tail() {
+        let mut random = [0xa5u8; 32];
+        downgrade_random(&mut random);
+        assert!(random[..24].iter().all(|byte| *byte == 0xa5));
+        assert_eq!(&random[24..], b"DOWNGRD\x01");
     }
 
     #[test]
