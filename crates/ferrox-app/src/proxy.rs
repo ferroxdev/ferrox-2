@@ -13929,6 +13929,8 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
     freedom: bool,
 ) {
     // Every refusal ends the carrier's stream: a session that answers nothing leaves its reader parked on a reply that will never come.
+    echo_trace("session xhttp enter");
+    let decode_at = std::time::Instant::now();
     let Some((got, flow, cmd, target, kind)) = decode_request_gated(
         &mut creader,
         |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, true),
@@ -13938,6 +13940,11 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
         cwriter.finish();
         return;
     };
+    let decoded = format!(
+        "session xhttp decoded in {}ms target={target:?}",
+        decode_at.elapsed().as_millis()
+    );
+    echo_trace(&decoded);
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer = cwriter.clone();
