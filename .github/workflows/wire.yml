@@ -1,0 +1,141 @@
+name: wire
+
+on:
+  workflow_dispatch:
+    inputs:
+      cell:
+        description: "Scenario id to capture (one standard-tier row)"
+        required: true
+        default: "vless-ws-down-8"
+        type: string
+
+concurrency:
+  group: wire-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-D warnings --cfg aes_armv8 --cfg polyval_armv8"
+
+jobs:
+  wire:
+    name: wire ${{ inputs.cell }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: install capture tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tcpdump tshark protobuf-compiler
+      - name: fetch the reference
+        shell: bash
+        run: ./scripts/fetch-upstream.sh --only xray-core
+      - name: build
+        shell: bash
+        run: cargo build --locked --release -p ferrox-bench -p ferrox-app
+      - name: capture the cell for both servers
+        shell: bash
+        env:
+          CELL: ${{ inputs.cell }}
+        run: |
+          set -uo pipefail
+          mkdir -p wire
+          sudo tcpdump -i lo -s 0 -w wire/cap.pcap 'tcp' 2>wire/tcpdump.log &
+          tp=$!
+          sleep 2
+          timeout --kill-after=30s 1200 ./scripts/run-benchmark-matrix.sh \
+            --tier standard --only "$CELL" --engines xray-core,ferrox \
+            --repeats 1 --no-build --out wire/out > wire/bench.log 2>&1 || true
+          sleep 1
+          sudo kill "$tp" 2>/dev/null || true
+          wait "$tp" 2>/dev/null || true
+          ls -la wire wire/out/cells 2>/dev/null || true
+      - name: analyze the capture
+        shell: bash
+        run: |
+          set -uo pipefail
+          tshark -r wire/cap.pcap -Y 'tcp && tcp.len>0' -T fields \
+            -e frame.time_relative -e ip.src -e tcp.srcport -e ip.dst -e tcp.dstport -e tcp.len \
+            > wire/fields.tsv 2>wire/tshark.log || true
+          wc -l wire/fields.tsv || true
+          python3 - <<'PY' | tee wire/analysis.txt
+          import glob, json, os, collections
+          ports = {}
+          for d in glob.glob('wire/out/cells/*'):
+              sj = os.path.join(d, 'server.json')
+              if not os.path.exists(sj):
+                  continue
+              try:
+                  cfg = json.load(open(sj))
+              except Exception:
+                  continue
+              cell = os.path.basename(d)
+              ps = set()
+              for ib in cfg.get('inbounds', []):
+                  p = ib.get('port')
+                  if isinstance(p, int):
+                      ps.add(p)
+              for p in ps:
+                  ports[p] = cell
+          flows = collections.defaultdict(lambda: {'bytes':0,'pkts':0,'t0':None,'t1':None,'mn':10**9,'mx':0})
+          for line in open('wire/fields.tsv'):
+              parts = line.rstrip('\n').split('\t')
+              if len(parts) < 6:
+                  continue
+              try:
+                  t = float(parts[0]); sp = int(parts[2]); dp = int(parts[4]); n = int(parts[5])
+              except ValueError:
+                  continue
+              key = (parts[1], sp, parts[3], dp)
+              f = flows[key]
+              f['bytes'] += n; f['pkts'] += 1
+              f['mn'] = min(f['mn'], n); f['mx'] = max(f['mx'], n)
+              f['t0'] = t if f['t0'] is None else min(f['t0'], t)
+              f['t1'] = t if f['t1'] is None else max(f['t1'], t)
+          def label(sp, dp):
+              if sp in ports and dp in ports:
+                  return f"{ports[sp]} (server->client)"
+              if sp in ports:
+                  return f"{ports[sp]} (server->client)"
+              if dp in ports:
+                  return f"{ports[dp]} (client->server)"
+              return "unknown"
+          rows = []
+          for (sip, sp, dip, dp), f in flows.items():
+              if f['bytes'] < 1_000_000:
+                  continue
+              dt = max(1e-6, (f['t1'] - f['t0']))
+              rows.append((f['bytes'], dt, label(sp, dp), sp, dp, f['pkts'], f['mn'], f['mx'], f['bytes']/1048576/dt))
+          rows.sort(reverse=True)
+          print(f"{'bytes':>12} {'dur_s':>7} {'MiB/s':>8} {'pkts':>8} {'min':>7} {'max':>7}  flow")
+          for b, dt, lbl, sp, dp, pk, mn, mx, mib in rows:
+              print(f"{b:>12} {dt:>7.2f} {mib:>8.1f} {pk:>8} {mn:>7} {mx:>7}  {lbl} :{sp}->:{dp}")
+          print("\nports:", ports)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wire-${{ github.run_id }}
+          path: wire/
+          retention-days: 14
+          if-no-files-found: warn
+      - name: summary
+        shell: bash
+        if: always()
+        run: |
+          echo '## wire capture' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          head -60 wire/analysis.txt 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
