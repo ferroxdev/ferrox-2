@@ -965,6 +965,7 @@ pub(crate) struct H2Conn {
     session_gate: Mutex<()>,
     send_conn: Mutex<u64>,
     conn_credit: AtomicUsize,
+    recv_held: AtomicUsize,
     /// Readers parked on a stream body, so held connection credit wakes one instead of waiting out
     /// its timeout while a sibling's bytes sit below the batch threshold.
     waiting: AtomicUsize,
@@ -1202,6 +1203,7 @@ impl Read for H2StreamReader {
                 st.queued_bytes = st.queued_bytes.saturating_sub(front.len());
                 let wire = st.credit.pop_front().unwrap_or(front.len() as u32);
                 drop(st);
+                self.conn.release_recv(wire as usize);
                 let done = std::mem::replace(&mut self.cur, front);
                 self.conn.spare_body(done);
                 self.cur_wire = wire;
@@ -1339,6 +1341,7 @@ impl crate::proxy::WindowRead for H2StreamReader {
                 st.queued_bytes = st.queued_bytes.saturating_sub(front.len());
                 let wire = st.credit.pop_front().unwrap_or(front.len() as u32);
                 drop(st);
+                self.conn.release_recv(wire as usize);
                 let done = std::mem::replace(&mut self.cur, front);
                 self.conn.spare_body(done);
                 self.cur_wire = wire;
@@ -2231,6 +2234,36 @@ impl H2Conn {
         }
     }
 
+    /// Takes wire bytes against the shared receive window the peer was given. `false` means the
+    /// frame would overrun it and must be discarded instead of queued.
+    fn hold_recv(&self, n: usize) -> bool {
+        let limit = usize::from(u16::MAX) + self.conn_top_up as usize + MAX_RECV_FRAME;
+        let held = self
+            .recv_held
+            .fetch_add(n, Ordering::SeqCst)
+            .saturating_add(n);
+        if held > limit {
+            let _ = self
+                .recv_held
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                    Some(held.saturating_sub(n))
+                });
+            return false;
+        }
+        true
+    }
+
+    fn release_recv(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let _ = self
+            .recv_held
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                Some(held.saturating_sub(n))
+            });
+    }
+
     /// Connection credit for bytes discarded on an abandoned stream: the shared window must rise or
     /// the peer's later uploads on other streams stall, while the abandoned stream's own window
     /// stays spent so its upload cannot grow.
@@ -2364,6 +2397,7 @@ impl H2Conn {
         };
         self.wake.notify_all();
         drop(credit);
+        self.release_recv(pending as usize);
         if pending > 0 {
             self.replenish_connection(pending as usize);
         }
@@ -2409,6 +2443,7 @@ impl H2Conn {
                 let mut st = state.state.lock().unwrap_or_else(PoisonError::into_inner);
                 take_unread_credit(&mut st)
             };
+            self.release_recv(pending as usize);
             if pending > 0 {
                 self.replenish_connection(pending as usize);
             }
@@ -2496,6 +2531,7 @@ impl H2Conn {
         };
         self.wake.notify_all();
         drop(credit);
+        self.release_recv(pending as usize);
         if pending > 0 {
             self.replenish_connection(pending as usize);
         }
@@ -3318,6 +3354,7 @@ impl H2Client {
             session_gate: Mutex::new(()),
             send_conn: Mutex::new(65_535),
             conn_credit: AtomicUsize::new(0),
+            recv_held: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             batch_gate: Mutex::new(()),
             wake: Condvar::new(),
@@ -3974,8 +4011,19 @@ fn open_stream(
         let (mut method, mut target, mut lines) = (Vec::new(), Vec::new(), Vec::new());
         let (mut have_method, mut have_target) = (false, false);
         let mut safe = true;
+        let mut header_bytes = 0usize;
         let ok = decoder
             .decode(block, &mut |name, value| {
+                if !safe {
+                    return;
+                }
+                header_bytes = header_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if header_bytes > HEAD_CAP {
+                    safe = false;
+                    return;
+                }
                 if name.first() == Some(&b':') {
                     if name.eq_ignore_ascii_case(b":method") && !have_method {
                         have_method = true;
@@ -4354,6 +4402,7 @@ impl<R: Read, W: crate::proxy::FrameWrite + Send + 'static> Frames<R, W> {
                     session_gate: Mutex::new(()),
                     send_conn: Mutex::new(65_535),
                     conn_credit: AtomicUsize::new(0),
+                    recv_held: AtomicUsize::new(0),
                     waiting: AtomicUsize::new(0),
                     batch_gate: Mutex::new(()),
                     wake: Condvar::new(),
@@ -4619,6 +4668,7 @@ fn queue_data(conn: &H2Conn, flags: u8, sid: u32, mut body: Vec<u8>) -> bool {
                 let held = st.queued_bytes.saturating_add(body.len());
                 if st.body.len() >= conn.body_chunks
                     || held > conn.recv_window as usize + MAX_RECV_FRAME
+                    || !conn.hold_recv(wire_len)
                 {
                     overflow = true;
                 } else {
@@ -4822,6 +4872,7 @@ fn pump_frame(
                         let held = st.queued_bytes.saturating_add(body.len());
                         if st.body.len() >= conn.body_chunks
                             || held > conn.recv_window as usize + MAX_RECV_FRAME
+                            || !conn.hold_recv(wire_len)
                         {
                             overflow = true;
                         } else {
@@ -7203,6 +7254,7 @@ mod tests {
             session_gate: Mutex::new(()),
             send_conn: Mutex::new(65_535),
             conn_credit: AtomicUsize::new(0),
+            recv_held: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             batch_gate: Mutex::new(()),
             wake: Condvar::new(),
@@ -7830,6 +7882,7 @@ mod tests {
             session_gate: Mutex::new(()),
             send_conn: Mutex::new(65_535),
             conn_credit: AtomicUsize::new(0),
+            recv_held: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             batch_gate: Mutex::new(()),
             wake: Condvar::new(),
@@ -8106,6 +8159,19 @@ mod tests {
 
     /// A stream's credit is one 13-byte `WINDOW_UPDATE` for that stream; the connection window is
     /// credited separately, so several streams sharing it cannot starve one another.
+    #[test]
+    fn the_shared_receive_window_bounds_queued_data() {
+        let (conn, _, _) = bare_conn();
+        let limit = usize::from(u16::MAX) + conn.conn_top_up as usize + MAX_RECV_FRAME;
+        assert!(conn.hold_recv(limit), "the advertised window is available");
+        assert!(
+            !conn.hold_recv(1),
+            "a frame beyond the advertised connection window is refused"
+        );
+        conn.release_recv(limit);
+        assert!(conn.hold_recv(limit), "consumed credit returns room");
+    }
+
     #[test]
     fn stream_and_connection_credits_are_separate_windows() {
         let increment = 0x1234_5678u32;

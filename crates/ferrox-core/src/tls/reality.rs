@@ -22,6 +22,7 @@ const PKCS8_ED25519_SEED_HEADER: [u8; 16] = [
 ];
 const SIGNATURE_LEN: usize = 64;
 const MAX_RECORD: usize = 16_384 + 2_048;
+const MAX_HANDSHAKE: usize = (1 << 16) + MAX_RECORD;
 const MAX_HELLO: usize = 1 << 16;
 const WAIT_LIMIT: usize = 4096;
 /// The whole hello's budget, so a peer that trickles one byte per wait cannot hold the accept thread.
@@ -722,7 +723,14 @@ fn read_client_hello<S: Read>(
             ));
         }
         let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-        if len > MAX_RECORD {
+        if len == 0 {
+            raw.extend_from_slice(&header);
+            return Err((
+                TlsError::Other("reality: empty handshake record".to_owned()),
+                raw,
+            ));
+        }
+        if len > MAX_RECORD || raw.len().saturating_add(5 + len) > MAX_HANDSHAKE {
             raw.extend_from_slice(&header);
             return Err((
                 TlsError::Other("reality: oversized handshake record".to_owned()),
@@ -1519,27 +1527,33 @@ fn parse_leaf(der: &[u8]) -> Option<([u8; 32], [u8; 64])> {
 /// The signed body and the signature value of an outer `Certificate` sequence.
 fn signed_parts(der: &[u8]) -> Option<(usize, &[u8], [u8; 64])> {
     let (header, len) = der_len(der)?;
-    if der.first() != Some(&0x30) || der.len() < header + len {
+    if der.first() != Some(&0x30) {
         return None;
     }
-    let mut at = header;
-    let (tbs_header, tbs_len) = der_len(&der[at..])?;
+    der.get(header..header.checked_add(len)?)?;
+    let at = header;
+    let (tbs_header, tbs_len) = der_len(der.get(at..)?)?;
     if der.get(at) != Some(&0x30) {
         return None;
     }
-    let tbs = der.get(at..at + tbs_header + tbs_len)?;
-    at += tbs_header + tbs_len;
-    let (alg_header, alg_len) = der_len(&der[at..])?;
-    at += alg_header + alg_len;
-    let (sig_header, sig_len) = der_len(&der[at..])?;
-    if der.get(at) != Some(&0x03) {
+    let tbs_end = at.checked_add(tbs_header)?.checked_add(tbs_len)?;
+    let tbs = der.get(at..tbs_end)?;
+    let alg = tbs_end;
+    let (alg_header, alg_len) = der_len(der.get(alg..)?)?;
+    if der.get(alg) != Some(&0x30) {
         return None;
     }
-    let body = der.get(at + sig_header..at + sig_header + sig_len)?;
+    let sig = alg.checked_add(alg_header)?.checked_add(alg_len)?;
+    let (sig_header, sig_len) = der_len(der.get(sig..)?)?;
+    if der.get(sig) != Some(&0x03) {
+        return None;
+    }
+    let body =
+        der.get(sig.checked_add(sig_header)?..sig.checked_add(sig_header)?.checked_add(sig_len)?)?;
     if body.first() != Some(&0x00) || body.len() != 65 {
         return None;
     }
-    Some((at, tbs, body[1..].try_into().ok()?))
+    Some((sig, tbs, body[1..].try_into().ok()?))
 }
 
 /// The 32-byte key in the first Ed25519 `SubjectPublicKeyInfo` under the signed body.
@@ -3587,6 +3601,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_handshake_record_is_refused() {
+        let bytes = [0x16u8, 0x03, 0x01, 0x00, 0x00];
+        let mut cursor = std::io::Cursor::new(bytes);
+        let outcome = read_client_hello(&mut cursor, Instant::now() + Duration::from_secs(1));
+        assert!(
+            outcome.is_err(),
+            "a zero-length record is not accumulated forever"
+        );
+    }
+
+    #[test]
     fn a_hello_in_two_records_behind_a_timeout_is_read_whole() {
         let bytes = good_hello();
         let body = &bytes[5..];
@@ -3816,6 +3841,22 @@ mod tests {
         assert!(parse_leaf(&[]).is_none());
         assert!(parse_leaf(b"not a certificate").is_none());
         assert!(parse_leaf(&der[..der.len() - 1]).is_none());
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "reaches ring's C and assembly, which Miri cannot interpret"
+    )]
+    #[test]
+    fn a_malformed_algorithm_identifier_is_refused() {
+        let tbs = tlv(0x30, &tlv(0x02, &[1]));
+        let mut body = tbs;
+        body.extend_from_slice(&[0x30, 0x82, 0xff, 0xff]);
+        let der = tlv(0x30, &body);
+        assert!(
+            parse_leaf(&der).is_none(),
+            "an AlgorithmIdentifier longer than the certificate is not sliced"
+        );
     }
 
     #[cfg_attr(

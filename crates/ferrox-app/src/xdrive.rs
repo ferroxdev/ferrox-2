@@ -94,6 +94,8 @@ pub(crate) trait SlotStore: Send + Sync {
     fn set_slot(&self, id: &str, description: &str, body: Option<&[u8]>) -> io::Result<()>;
     fn read_description(&self, id: &str) -> io::Result<String>;
     fn read_body(&self, id: &str) -> io::Result<Vec<u8>>;
+    /// Whether `id` is the slot `name` inside this store's folder, so an announcement cannot name another folder's file.
+    fn owns(&self, id: &str, name: &str) -> io::Result<bool>;
 }
 
 /// What one slot's description says: which segment it holds, and either the bytes or the size and checksum of the body that does.
@@ -479,24 +481,13 @@ impl Settings {
     pub(crate) fn store(&self, front: Option<(&str, u16)>) -> io::Result<Arc<dyn Storage>> {
         match self.service.as_str() {
             "local" => Ok(Arc::new(Local::new(&self.remote_folder)?)),
-            "template" => {
-                let cap = self
-                    .template
-                    .as_ref()
-                    .and_then(|root| root.get("concurrency"))
-                    .and_then(Json::as_u32)
-                    .unwrap_or(0);
-                shared(
-                    self,
-                    front,
-                    count(cap, DEFAULT_INFLIGHT, MAX_INFLIGHT),
-                    |settings, http| Ok(Arc::new(Template::build(settings, http)?)),
-                )
-            }
-            "google-drive" => shared(self, front, DEFAULT_INFLIGHT, |settings, http| {
+            "template" => shared(self, front, self.inflight(), |settings, http| {
+                Ok(Arc::new(Template::build(settings, http)?))
+            }),
+            "google-drive" => shared(self, front, self.inflight(), |settings, http| {
                 Ok(Arc::new(Drive::build(settings, http)?))
             }),
-            "s3" => shared(self, front, DEFAULT_INFLIGHT, |settings, http| {
+            "s3" => shared(self, front, self.inflight(), |settings, http| {
                 Ok(Arc::new(S3::build(settings, http)?))
             }),
             other => Err(carrier_error(format!(
@@ -507,7 +498,7 @@ impl Settings {
 
     /// The store this config names, opened as a client: the session announcement first, then both logs on it.
     pub(crate) fn dial(&self, front: Option<(&str, u16)>) -> io::Result<Conn> {
-        let key = share_key(self, front);
+        let key = share_key(self, front, self.inflight());
         if let Some(spare) = take_spare(&key, &self.slot_params) {
             spare.storage.put(
                 &announce_name(&spare.session, unix_nanos(SystemTime::now())),
@@ -559,6 +550,20 @@ impl Settings {
         } else {
             self.params.clone()
         })
+    }
+
+    /// The base in-flight cap the service names: the template's `concurrency`, or the reference default for the three built-in services.
+    fn inflight(&self) -> usize {
+        if self.service != "template" {
+            return DEFAULT_INFLIGHT;
+        }
+        let cap = self
+            .template
+            .as_ref()
+            .and_then(|root| root.get("concurrency"))
+            .and_then(Json::as_u32)
+            .unwrap_or(0);
+        count(cap, DEFAULT_INFLIGHT, MAX_INFLIGHT)
     }
 
     /// The template as one text, which is what makes two configs the same store.
@@ -2735,6 +2740,31 @@ fn dial_slots(storage: &Arc<dyn Storage>, params: &Arc<Params>) -> io::Result<Co
     Conn::slot(Arc::clone(storage), params, &ring)
 }
 
+/// Whether every id an announcement names is the slot the session's own prefix names, in this store's folder.
+fn authorize_ring(slots: &dyn SlotStore, session: &str, ring: &SlotRing) -> bool {
+    let up = uplink_prefix(session);
+    let down = downlink_prefix(session);
+    let mut checks: Vec<(&str, String)> =
+        Vec::with_capacity(ring.up.slots.len() + ring.down.slots.len() + 2);
+    for (index, id) in ring.up.slots.iter().enumerate() {
+        checks.push((id, format!("{up}/s{index}")));
+    }
+    checks.push((&ring.up.watermark, format!("{up}/w")));
+    for (index, id) in ring.down.slots.iter().enumerate() {
+        checks.push((id, format!("{down}/s{index}")));
+    }
+    checks.push((&ring.down.watermark, format!("{down}/w")));
+    checks.chunks(8).all(|chunk| {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .map(|(id, name)| scope.spawn(move || slots.owns(id, name).unwrap_or(false)))
+                .collect();
+            jobs.into_iter().all(|job| job.join().unwrap_or(false))
+        })
+    })
+}
+
 /// Make every slot and watermark of a session at once, the way the reference does, so a listener sees a complete ring in one announcement.
 fn make_ring(
     storage: &Arc<dyn Storage>,
@@ -2952,25 +2982,25 @@ impl Server {
                 .session()
                 .unwrap_or_else(|| Arc::clone(&rd.storage));
             let conn = if slot && !announced.is_empty() {
-                SlotRing::decode(&announced)
-                    .and_then(|ring| {
-                        Conn::slot(Arc::clone(&session_storage), &rd.params, &ring.flipped()).ok()
-                    })
-                    .unwrap_or_else(|| {
-                        Conn::pair(
-                            session_storage,
-                            &rd.params,
-                            downlink_prefix(session),
-                            uplink_prefix(session),
-                        )
-                    })
+                let ring = SlotRing::decode(&announced).filter(|ring| {
+                    session_storage
+                        .slot_store()
+                        .is_some_and(|slots| authorize_ring(slots, session, ring))
+                });
+                ring.and_then(|ring| {
+                    Conn::slot(Arc::clone(&session_storage), &rd.params, &ring.flipped()).ok()
+                })
             } else {
-                Conn::pair(
+                Some(Conn::pair(
                     session_storage,
                     &rd.params,
                     downlink_prefix(session),
                     uplink_prefix(session),
-                )
+                ))
+            };
+            let Some(conn) = conn else {
+                rd.discard(full);
+                continue;
             };
             rd.discard(full);
             accepted = true;
@@ -3781,6 +3811,15 @@ impl Target {
         )
     }
 
+    /// Whether this target is this machine, where a plaintext fixture is not on a shared network.
+    fn loopback(&self) -> bool {
+        let bare = self.host.trim_start_matches('[').trim_end_matches(']');
+        bare.eq_ignore_ascii_case("localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     /// The `Host` header, whose port only shows when it is not the scheme's own.
     fn authority(&self) -> String {
         let default = !self.named_port && self.port == if self.secure { 443 } else { 80 };
@@ -3958,6 +3997,51 @@ impl Http {
         self.ask_at(method, url, headers, body, limit, None)
     }
 
+    /// A credential-bearing request on a plaintext lane is visible to any observer, so it is refused unless REALITY encrypts the lane or the peer is this machine's own fixture.
+    fn plaintext_credential(
+        &self,
+        target: &Target,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> bool {
+        if target.secure || target.loopback() || self.reality.is_some() {
+            return false;
+        }
+        let named = headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("x-amz-security-token")
+                || name.eq_ignore_ascii_case("x-goog-encryption-key")
+        });
+        let signed = [
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "sig=",
+            "access_token=",
+        ]
+        .iter()
+        .any(|key| target.path.contains(key));
+        let form = body.is_some_and(|bytes| {
+            bytes.len() <= 8192
+                && [
+                    "client_secret=",
+                    "refresh_token=",
+                    "password=",
+                    "grant_type=",
+                ]
+                .iter()
+                .any(|key| {
+                    bytes
+                        .windows(key.len())
+                        .any(|window| window == key.as_bytes())
+                })
+        });
+        named || signed || form
+    }
+
     pub(crate) fn ask_at(
         &self,
         method: &str,
@@ -3969,6 +4053,11 @@ impl Http {
     ) -> io::Result<(u16, Vec<u8>)> {
         let target = Target::parse(url)
             .ok_or_else(|| carrier_error(format!("the service url {url} names no origin")))?;
+        if self.plaintext_credential(&target, headers, body) {
+            return Err(carrier_error(
+                "credentials are refused over a plaintext http origin",
+            ));
+        }
         let head = request_head(
             method,
             &target.authority(),
@@ -4788,6 +4877,15 @@ impl Template {
         let Some(follow_target) = Target::parse(href) else {
             return Err(carrier_error("the store href names no origin"));
         };
+        if self.http.reality.is_none()
+            && !follow_target.secure
+            && !follow_target.loopback()
+            && store.as_ref().is_some_and(|target| target.secure)
+        {
+            return Err(carrier_error(
+                "an https store href may not fall back to a plaintext origin",
+            ));
+        }
         // The store's own endpoint may be loopback when the operator named it; a different local origin may not.
         let same_endpoint = store.as_ref().is_some_and(|target| {
             target.host.eq_ignore_ascii_case(&follow_target.host)
@@ -6169,6 +6267,36 @@ impl SlotStore for Drive {
             ))),
         }
     }
+
+    fn owns(&self, id: &str, name: &str) -> io::Result<bool> {
+        let target = format!(
+            "{}/{id}?fields=name,parents&supportsAllDrives=true",
+            self.files_url,
+            id = path_escape(id)
+        );
+        let (status, payload) = self.ask("GET", &target, "", None)?;
+        if status == 404 {
+            return Ok(false);
+        }
+        if status != 200 {
+            return Err(carrier_error(format!(
+                "Drive slot metadata of {id} answered {status}: {}",
+                String::from_utf8_lossy(&payload)
+            )));
+        }
+        let answer = crate::json::parse(&String::from_utf8_lossy(&payload))
+            .map_err(|why| carrier_error(format!("the slot metadata is not json: {why}")))?;
+        let named = answer.get("name").and_then(Json::as_str) == Some(flatten(name).as_str());
+        let parented = answer
+            .get("parents")
+            .and_then(Json::as_arr)
+            .is_some_and(|parents| {
+                parents
+                    .iter()
+                    .any(|parent| parent.as_str() == Some(self.folder.as_str()))
+            });
+        Ok(named && parented)
+    }
 }
 
 /// A ring made before it is needed: the session id, its two tables, and the store that holds them.
@@ -6251,7 +6379,7 @@ static SHARED: LazyLock<Mutex<HashMap<String, Arc<dyn Storage>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The identity of one service's store, the way the reference keys it: the service, the folder, every secret, the transport's security, and the address it fronts through.
-fn share_key(settings: &Settings, front: Option<(&str, u16)>) -> String {
+fn share_key(settings: &Settings, front: Option<(&str, u16)>, cap: usize) -> String {
     use sha2::Digest as _;
     let mut joined = vec![settings.service.clone(), settings.remote_folder.clone()];
     if let Some(s3) = &settings.s3 {
@@ -6297,6 +6425,41 @@ fn share_key(settings: &Settings, front: Option<(&str, u16)>) -> String {
             format!("tcp:{host}:{port}")
         });
     }
+    let concurrency = if settings.xmux.max_concurrency == 0 {
+        cap
+    } else {
+        cap.min(settings.xmux.max_concurrency as usize).max(1)
+    };
+    let connections = if settings.xmux.max_connections == 0 {
+        usize::MAX
+    } else {
+        settings.xmux.max_connections as usize
+    };
+    joined.push(format!(
+        "xmux:{concurrency}:{connections}:{}:{}:{}",
+        settings.xmux.c_max_reuse, settings.xmux.h_max_requests, settings.xmux.h_max_reusable
+    ));
+    // The effective verification policy, so a store opened insecure cannot answer one that requires verification.
+    if let Some(tls) = &settings.tls {
+        joined.push(format!(
+            "tls:{}:{}:{}:{}:{}:{}:{:?}:{:?}",
+            tls.insecure,
+            tls.server_name,
+            tls.omit_sni,
+            tls.resumption,
+            tls.min_version.unwrap_or(0),
+            tls.max_version.unwrap_or(u16::MAX),
+            tls.pins,
+            tls.cert_pins,
+        ));
+        if let Some(stream) = &settings.tls_stream {
+            let mut text = String::new();
+            crate::json::write(stream, &mut text);
+            joined.push(text);
+        } else {
+            joined.push(format!("{tls:?}"));
+        }
+    }
     joined.push(settings.template_text());
     // The controller and its profile are read per lane, so a store opened under one choice cannot serve another.
     joined.push(format!("{:?}", settings.quic));
@@ -6315,7 +6478,7 @@ fn shared(
     cap: usize,
     build: impl FnOnce(&Settings, Arc<Http>) -> io::Result<Arc<dyn Storage>>,
 ) -> io::Result<Arc<dyn Storage>> {
-    let key = share_key(settings, front);
+    let key = share_key(settings, front, cap);
     let mut pool = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(found) = pool.get(&key) {
         return Ok(Arc::clone(found));
@@ -6607,6 +6770,39 @@ mod tests {
             cfg.alpn.as_ref(),
             [b"http/1.1".to_vec()].as_slice(),
             "the store offers only the protocol it speaks"
+        );
+    }
+
+    /// A credential on a plain remote lane is refused before it is written; a loopback fixture and an encrypted lane keep working.
+    #[test]
+    fn a_plain_remote_lane_refuses_a_credential() {
+        let http = Http::new(None, None, false, None, 8);
+        let remote = Target::parse("http://store.example/o").expect("names an origin");
+        let credential = [("Authorization", "Bearer secret")];
+        assert!(
+            http.plaintext_credential(&remote, &credential, None),
+            "a bearer token is refused over plain HTTP"
+        );
+        let signed =
+            Target::parse("http://store.example/o?X-Amz-Signature=abc").expect("names an origin");
+        assert!(
+            http.plaintext_credential(&signed, &[], None),
+            "a presigned query is refused over plain HTTP"
+        );
+        let form = b"grant_type=refresh_token&refresh_token=secret";
+        assert!(
+            http.plaintext_credential(&remote, &[], Some(form)),
+            "an OAuth grant form is refused over plain HTTP"
+        );
+        let local = Target::parse("http://127.0.0.1:8080/o").expect("names an origin");
+        assert!(
+            !http.plaintext_credential(&local, &credential, None),
+            "the loopback fixture keeps its plaintext path"
+        );
+        let secure = Target::parse("https://store.example/o").expect("names an origin");
+        assert!(
+            !http.plaintext_credential(&secure, &credential, None),
+            "TLS carries the credential"
         );
     }
 
@@ -8332,15 +8528,15 @@ mod tests {
             mldsa65_verify: None,
         }));
         assert_ne!(
-            share_key(&reality, None),
-            share_key(&rotated, None),
+            share_key(&reality, None, DEFAULT_INFLIGHT),
+            share_key(&rotated, None, DEFAULT_INFLIGHT),
             "a rotated REALITY key is a different store"
         );
         let mut other_name = reality.clone();
         other_name.reality_named = true;
         assert_ne!(
-            share_key(&reality, None),
-            share_key(&other_name, None),
+            share_key(&reality, None, DEFAULT_INFLIGHT),
+            share_key(&other_name, None, DEFAULT_INFLIGHT),
             "and so is a named decoy"
         );
         let mut verified = reality.clone();
@@ -8353,8 +8549,8 @@ mod tests {
             mldsa65_verify: Some([3; 1952]),
         }));
         assert_ne!(
-            share_key(&reality, None),
-            share_key(&verified, None),
+            share_key(&reality, None, DEFAULT_INFLIGHT),
+            share_key(&verified, None, DEFAULT_INFLIGHT),
             "and a store that requires the ML-DSA-65 binding"
         );
         let mut disk = settings.clone();
@@ -8406,19 +8602,53 @@ mod tests {
             ..Default::default()
         });
         assert_ne!(
-            share_key(&bbr, None),
-            share_key(&cubic, None),
+            share_key(&bbr, None, DEFAULT_INFLIGHT),
+            share_key(&cubic, None, DEFAULT_INFLIGHT),
             "a different controller is a different store"
         );
         assert_ne!(
-            share_key(&bbr, None),
-            share_key(&templated(SIDES, 9), None),
+            share_key(&bbr, None, DEFAULT_INFLIGHT),
+            share_key(&templated(SIDES, 9), None, DEFAULT_INFLIGHT),
             "and so is a lane that named none"
         );
         assert_eq!(
-            share_key(&bbr, None),
-            share_key(&bbr.clone(), None),
+            share_key(&bbr, None, DEFAULT_INFLIGHT),
+            share_key(&bbr.clone(), None, DEFAULT_INFLIGHT),
             "the same choice reuses itself"
+        );
+    }
+
+    /// A store's identity carries the XMUX limits and the effective TLS policy, so a later session cannot inherit another's gate or trust decision.
+    #[test]
+    fn a_store_names_the_xmux_limits_and_tls_policy_it_opened_under() {
+        let mut four = templated(SIDES, 9);
+        four.xmux.max_connections = 4;
+        let mut one = four.clone();
+        one.xmux.max_connections = 1;
+        assert_ne!(
+            share_key(&four, None, DEFAULT_INFLIGHT),
+            share_key(&one, None, DEFAULT_INFLIGHT),
+            "a different connection bound is a different store"
+        );
+        let mut explicit = templated(SIDES, 9);
+        explicit.xmux.max_concurrency = DEFAULT_INFLIGHT as u32;
+        assert_eq!(
+            share_key(&templated(SIDES, 9), None, DEFAULT_INFLIGHT),
+            share_key(&explicit, None, DEFAULT_INFLIGHT),
+            "an explicit limit equal to the effective one reuses the store"
+        );
+        let mut checked = templated(SIDES, 9);
+        checked.tls = Some(Arc::new(TlsConfig::default()));
+        let mut insecure = checked.clone();
+        let loose = TlsConfig {
+            insecure: true,
+            ..Default::default()
+        };
+        insecure.tls = Some(Arc::new(loose));
+        assert_ne!(
+            share_key(&checked, None, DEFAULT_INFLIGHT),
+            share_key(&insecure, None, DEFAULT_INFLIGHT),
+            "a store opened without verification is not the verified store"
         );
     }
 
@@ -8624,10 +8854,12 @@ mod tests {
         assert!(second.starts_with("PUT /o/abc HTTP/1.1"), "{second}");
         assert!(second.ends_with("\r\n\r\nx"), "{second}");
     }
+    type MemSlot = (String, String, Vec<u8>);
+
     /// An id-addressed store in memory, so the slot ring can be exercised without an HTTP origin.
     #[derive(Default)]
     struct SlotMem {
-        slots: Mutex<HashMap<String, (String, Vec<u8>)>>,
+        slots: Mutex<HashMap<String, MemSlot>>,
         next: AtomicU64,
     }
 
@@ -8638,12 +8870,12 @@ mod tests {
     }
 
     impl SlotStore for SlotMem {
-        fn make_slot(&self, _name: &str) -> io::Result<String> {
+        fn make_slot(&self, name: &str) -> io::Result<String> {
             let id = self.id();
             self.slots
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(id.clone(), (String::new(), Vec::new()));
+                .insert(id.clone(), (flatten(name), String::new(), Vec::new()));
             Ok(id)
         }
 
@@ -8652,9 +8884,9 @@ mod tests {
             let slot = slots
                 .get_mut(id)
                 .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
-            slot.0 = description.to_owned();
+            slot.1 = description.to_owned();
             if let Some(body) = body {
-                slot.1 = body.to_vec();
+                slot.2 = body.to_vec();
             }
             Ok(())
         }
@@ -8664,7 +8896,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(id)
-                .map(|slot| slot.0.clone())
+                .map(|slot| slot.1.clone())
                 .ok_or_else(|| io::Error::from(ErrorKind::NotFound))
         }
 
@@ -8673,8 +8905,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(id)
-                .map(|slot| slot.1.clone())
+                .map(|slot| slot.2.clone())
                 .ok_or_else(|| io::Error::from(ErrorKind::NotFound))
+        }
+
+        fn owns(&self, id: &str, name: &str) -> io::Result<bool> {
+            Ok(self
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(id)
+                .is_some_and(|slot| slot.0 == flatten(name)))
         }
     }
 
@@ -8715,6 +8956,44 @@ mod tests {
         );
         let media = SlotFrame::new(8, SLOT_MEDIA, b"body");
         assert!(SlotFrame::decode(&media.encode()).is_some_and(|f| !f.holds(b"other")));
+    }
+
+    #[test]
+    fn a_ring_is_refused_when_an_id_is_not_the_sessions_own_slot() {
+        let storage = SlotMem::default();
+        let session = "s1";
+        let up = storage
+            .make_slot(&format!("{}/s0", uplink_prefix(session)))
+            .expect("uplink slot");
+        let up_watermark = storage
+            .make_slot(&format!("{}/w", uplink_prefix(session)))
+            .expect("uplink watermark");
+        let down = storage
+            .make_slot(&format!("{}/s0", downlink_prefix(session)))
+            .expect("downlink slot");
+        let down_watermark = storage
+            .make_slot(&format!("{}/w", downlink_prefix(session)))
+            .expect("downlink watermark");
+        let mut ring = SlotRing {
+            up: SlotTable {
+                slots: vec![up],
+                watermark: up_watermark,
+            },
+            down: SlotTable {
+                slots: vec![down],
+                watermark: down_watermark,
+            },
+            first: None,
+        };
+        assert!(
+            authorize_ring(&storage, session, &ring),
+            "the session's own slots are authorized"
+        );
+        ring.down.slots[0] = "another-folder-file".to_owned();
+        assert!(
+            !authorize_ring(&storage, session, &ring),
+            "an id outside the session's prefix is refused"
+        );
     }
 
     #[test]

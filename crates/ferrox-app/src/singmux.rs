@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::h2;
@@ -328,6 +328,20 @@ impl Window {
         self.wake.notify_all();
     }
 
+    fn take_now(&self, size: usize) -> usize {
+        let limit = i64::try_from(size).unwrap_or(i64::MAX);
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.closed {
+            return 0;
+        }
+        let taken = state.value.max(0).min(limit);
+        state.value -= taken;
+        usize::try_from(taken).unwrap_or(usize::MAX)
+    }
+
     fn close(&self) {
         let mut state = match self.state.lock() {
             Ok(state) => state,
@@ -530,11 +544,12 @@ struct Inner {
     pending_credit: AtomicUsize,
     /// Resets queued or draining: admission counts them against the stream cap so churn cannot fill the bounded reset channel and close unrelated streams.
     pending_resets: AtomicUsize,
-    accept_tx: Mutex<Option<Sender<Stream>>>,
+    accept_tx: Mutex<Option<SyncSender<Stream>>>,
     accept_rx: Mutex<Receiver<Stream>>,
     next_id: AtomicU32,
     initial_window: Mutex<i64>,
     connection_window: Window,
+    recv_window: Window,
     dead: AtomicBool,
     finished: AtomicBool,
     close: Arc<dyn Fn() + Send + Sync>,
@@ -550,7 +565,12 @@ impl Inner {
         write: Box<dyn Write + Send>,
         close: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<Arc<Self>> {
-        let (accept_tx, accept_rx) = channel();
+        let cap = if protocol == Protocol::H2Mux {
+            H2_MAX_STREAMS
+        } else {
+            MAX_STREAMS
+        };
+        let (accept_tx, accept_rx) = sync_channel(cap);
         let inner = Arc::new(Self {
             protocol,
             role,
@@ -571,6 +591,11 @@ impl Inner {
             }),
             connection_window: Window::new(if protocol == Protocol::H2Mux {
                 65_535
+            } else {
+                i64::MAX
+            }),
+            recv_window: Window::new(if protocol == Protocol::H2Mux {
+                H2_WINDOW
             } else {
                 i64::MAX
             }),
@@ -638,7 +663,7 @@ impl Inner {
             Protocol::Smux => self.next_id.fetch_add(2, Ordering::Relaxed) + 2,
             Protocol::Yamux | Protocol::H2Mux => self.next_id.fetch_add(2, Ordering::Relaxed),
         };
-        let stream = self.attach(id);
+        let stream = self.attach(id)?;
         if expect_status {
             self.expect_status(id);
         }
@@ -657,7 +682,7 @@ impl Inner {
         Some(stream)
     }
 
-    fn attach(&self, id: u32) -> Stream {
+    fn attach(&self, id: u32) -> Option<Stream> {
         let queue = Queue::new(match self.protocol {
             Protocol::Smux => 64 * 1024,
             Protocol::Yamux => YAMUX_STREAM_WINDOW as usize,
@@ -667,6 +692,9 @@ impl Inner {
             Ok(sinks) => sinks,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if sinks.contains_key(&id) {
+            return None;
+        }
         let initial = match self.initial_window.lock() {
             Ok(window) => window,
             Err(poisoned) => poisoned.into_inner(),
@@ -688,7 +716,7 @@ impl Inner {
         );
         drop(sinks);
         drop(initial);
-        Stream {
+        Some(Stream {
             inner: self.clone_handle(),
             id,
             replies: Some(queue),
@@ -699,7 +727,7 @@ impl Inner {
             window,
             buffer: Mutex::new(ReadState::default()),
             read_done: false,
-        }
+        })
     }
 
     fn clone_handle(&self) -> Arc<Inner> {
@@ -744,7 +772,7 @@ impl Inner {
             Ok(sender) => sender.as_ref().cloned(),
             Err(poisoned) => poisoned.into_inner().as_ref().cloned(),
         };
-        if sender.is_none_or(|sender| sender.send(stream).is_err()) {
+        if sender.is_none_or(|sender| sender.try_send(stream).is_err()) {
             self.release(id);
         }
     }
@@ -962,6 +990,8 @@ impl Inner {
         if self.protocol != Protocol::H2Mux || credit == 0 {
             return;
         }
+        self.recv_window
+            .add(i64::try_from(credit).unwrap_or(i64::MAX));
         self.pending_credit.fetch_add(credit, Ordering::Relaxed);
         let mut credits = match self.credits.lock() {
             Ok(credits) => credits,
@@ -1080,6 +1110,13 @@ impl Inner {
     }
 
     fn deliver_credit(&self, id: u32, data: &[u8], end: bool, credit: usize) {
+        if self.protocol == Protocol::H2Mux
+            && credit > 0
+            && self.recv_window.take_now(credit) != credit
+        {
+            self.dead.store(true, Ordering::Relaxed);
+            return;
+        }
         let (queue, reset_stream, awaiting_status) = {
             let mut sinks = match self.sinks.lock() {
                 Ok(sinks) => sinks,
@@ -1185,6 +1222,8 @@ impl Inner {
         if self.protocol == Protocol::Yamux {
             let _ = self.write_frame(&yamux_head(YAMUX_WINDOW, 0, id, credit as u32), &[]);
         } else if self.protocol == Protocol::H2Mux {
+            self.recv_window
+                .add(i64::try_from(credit).unwrap_or(i64::MAX));
             let mut frames = [0u8; 26];
             frames[..9].copy_from_slice(&h2::frame_head(4, h2::T_WINDOW, 0, id));
             frames[9..13].copy_from_slice(&(credit as u32).to_be_bytes());
@@ -1233,6 +1272,7 @@ impl Inner {
             Err(poisoned) => drop(poisoned.into_inner().take()),
         }
         self.connection_window.close();
+        self.recv_window.close();
         match self.accept_tx.lock() {
             Ok(mut sender) => drop(sender.take()),
             Err(poisoned) => drop(poisoned.into_inner().take()),
@@ -1272,8 +1312,10 @@ impl Inner {
             }
             match head[1] {
                 SMUX_SYN => {
-                    if self.can_attach() {
-                        self.offer(self.attach(id));
+                    if self.can_attach()
+                        && let Some(stream) = self.attach(id)
+                    {
+                        self.offer(stream);
                     } else {
                         self.defer_refusal(id);
                     }
@@ -1320,8 +1362,10 @@ impl Inner {
             match kind {
                 YAMUX_DATA => {
                     if flags & YAMUX_SYN != 0 {
-                        if self.can_attach() {
-                            self.offer(self.attach(id));
+                        if self.can_attach()
+                            && let Some(stream) = self.attach(id)
+                        {
+                            self.offer(stream);
                         } else {
                             self.send_reset(id);
                             continue;
@@ -1335,8 +1379,10 @@ impl Inner {
                 }
                 YAMUX_WINDOW => {
                     if flags & YAMUX_SYN != 0 {
-                        if self.can_attach() {
-                            self.offer(self.attach(id));
+                        if self.can_attach()
+                            && let Some(stream) = self.attach(id)
+                        {
+                            self.offer(stream);
                             let _ =
                                 self.write_frame(&yamux_head(YAMUX_WINDOW, YAMUX_ACK, id, 0), &[]);
                         } else {
@@ -1525,7 +1571,11 @@ impl Inner {
                 if !self.write_headers(id, false) {
                     return;
                 }
-                self.offer(self.attach(id));
+                if let Some(stream) = self.attach(id) {
+                    self.offer(stream);
+                } else {
+                    self.send_reset(id);
+                }
             }
             Role::Client => {
                 if status != Some(200) {
@@ -2159,6 +2209,7 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::mpsc::{Sender, channel};
 
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2166,6 +2217,53 @@ mod tests {
         let client = TcpStream::connect(address).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         (client, server)
+    }
+
+    #[test]
+    fn a_duplicate_stream_id_keeps_the_live_flow() {
+        let session = idle_session(Protocol::Smux, None);
+        assert!(session.attach(2).is_some(), "the first SYN opens the flow");
+        assert!(
+            session.attach(2).is_none(),
+            "a second SYN for a live stream is refused"
+        );
+        assert!(
+            session
+                .sinks
+                .lock()
+                .is_ok_and(|sinks| sinks.contains_key(&2))
+        );
+    }
+
+    #[test]
+    fn a_full_accept_queue_refuses_new_streams_without_retaining_them() {
+        let session = idle_session(Protocol::Smux, None);
+        for at in 0..MAX_STREAMS {
+            let id = u32::try_from(at * 2 + 2).unwrap();
+            let stream = session.attach(id).expect("stream");
+            session.offer(stream);
+        }
+        let extra = u32::try_from(MAX_STREAMS * 2 + 2).unwrap();
+        let stream = session.attach(extra).expect("stream");
+        session.offer(stream);
+        assert!(
+            session
+                .sinks
+                .lock()
+                .is_ok_and(|sinks| !sinks.contains_key(&extra)),
+            "a refused stream releases its sink instead of queueing forever"
+        );
+    }
+
+    #[test]
+    fn an_overdrawn_h2_receive_window_ends_the_session() {
+        let session = idle_session(Protocol::H2Mux, None);
+        session.attach(2).expect("stream");
+        session.deliver_credit(2, b"x", false, H2_WINDOW as usize + 1);
+        assert!(
+            session.dead(),
+            "DATA beyond the advertised connection window closes the carrier"
+        );
     }
 
     fn round_trip(protocol: Protocol, padding: bool) {
@@ -2436,7 +2534,7 @@ mod tests {
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let calls = Arc::new(AtomicUsize::new(0));
         let (session, held) = held_h2_session(Box::new(std::io::sink()));
-        let stream = session.attach(1);
+        let stream = session.attach(1).expect("stream");
         assert_eq!(
             session.take_window(&stream.window, 65_535, &stream.closed),
             Some(65_535),
@@ -2729,7 +2827,7 @@ mod tests {
             gate: Arc::clone(&gate),
             seen: Arc::clone(&seen),
         }));
-        let stream = session.attach(1);
+        let stream = session.attach(1).expect("stream");
         let mut writer = stream.writer();
         let deliver = Arc::clone(&session);
         let (done, waited) = channel();
@@ -2773,7 +2871,7 @@ mod tests {
     #[test]
     fn data_after_a_remote_end_releases_the_waiting_writer() {
         let (session, held) = held_session(Box::new(std::io::sink()));
-        let stream = session.attach(1);
+        let stream = session.attach(1).expect("stream");
         let mut writer = stream.writer();
         session.deliver(1, b"", true);
         session.deliver(1, b"late", false);
@@ -2905,7 +3003,7 @@ mod tests {
     /// A session with no sinks: the loop reads its frames, delivers to nobody, and the frame
     /// buffer is the only thing a frame may touch.
     fn idle_session(protocol: Protocol, credits: Option<SyncSender<()>>) -> Arc<Inner> {
-        let (accept_tx, accept_rx) = channel();
+        let (accept_tx, accept_rx) = sync_channel(MAX_STREAMS);
         let inner = Arc::new(Inner {
             protocol,
             role: Role::Client,
@@ -2921,6 +3019,11 @@ mod tests {
             next_id: AtomicU32::new(1),
             initial_window: Mutex::new(i64::MAX),
             connection_window: Window::new(i64::MAX),
+            recv_window: Window::new(if protocol == Protocol::H2Mux {
+                H2_WINDOW
+            } else {
+                i64::MAX
+            }),
             dead: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             close: Arc::new(|| {}),
@@ -2997,7 +3100,7 @@ mod tests {
         let word = b"pingpong";
         let packets = |count: usize| {
             let session = idle_session(Protocol::Smux, None);
-            let stream = session.attach(1);
+            let stream = session.attach(1).expect("stream");
             let mut script = vec![0u8];
             for _ in 0..count {
                 script.extend_from_slice(&(word.len() as u16).to_be_bytes());
