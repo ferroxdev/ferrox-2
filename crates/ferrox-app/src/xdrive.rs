@@ -552,8 +552,11 @@ impl Settings {
         })
     }
 
-    /// The base in-flight cap the template names, which the XMUX limit then narrows.
+    /// The base in-flight cap the service names: the template's `concurrency`, or the reference default for the three built-in services.
     fn inflight(&self) -> usize {
+        if self.service != "template" {
+            return DEFAULT_INFLIGHT;
+        }
         let cap = self
             .template
             .as_ref()
