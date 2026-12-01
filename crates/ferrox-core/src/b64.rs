@@ -727,6 +727,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if at == text.len() {
         return (!out.is_empty()).then_some(out);
     }
+    let stopped_early = text.len() - at > 8;
     let mut group = [0u8; 4];
     let mut held = 0usize;
     let mut saw = false;
@@ -754,7 +755,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if out.is_empty() && !saw {
         return None;
     }
-    if out.capacity() > out.len().saturating_mul(2).saturating_add(64) {
+    if stopped_early && out.capacity() > out.len().saturating_mul(2).saturating_add(64) {
         out.shrink_to_fit();
     }
     Some(out)
