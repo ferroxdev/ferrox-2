@@ -97,7 +97,7 @@ pub fn redacted_label(link: &VlessLink, index: usize) -> String {
 }
 
 pub fn secret_tokens(link: &VlessLink) -> Vec<String> {
-    let mut out = vec![link.uuid.clone()];
+    let mut out = vec![link.uuid().to_owned()];
     for key in ["pbk", "sid", "spx", "password"] {
         let value = link.param(key);
         if !value.is_empty() {
@@ -132,7 +132,7 @@ fn xray_outbound(link: &VlessLink) -> Json {
     let mut outbound = Json::object();
     outbound.insert("protocol", Json::Str("vless".into()));
     let mut user = Json::object();
-    user.insert("id", Json::Str(link.uuid.clone()));
+    user.insert("id", Json::Str(link.uuid().to_owned()));
     user.insert(
         "encryption",
         Json::Str({
@@ -218,7 +218,7 @@ fn singbox_outbound(link: &VlessLink) -> Json {
     outbound.insert("type", Json::Str("vless".into()));
     outbound.insert("server", Json::Str(link.host.clone()));
     outbound.insert("server_port", Json::Num(f64::from(link.port)));
-    outbound.insert("uuid", Json::Str(link.uuid.clone()));
+    outbound.insert("uuid", Json::Str(link.uuid().to_owned()));
     if link.flow() != "none" {
         outbound.insert("flow", Json::Str(link.flow().into()));
     }

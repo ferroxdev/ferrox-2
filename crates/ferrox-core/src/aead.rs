@@ -429,6 +429,7 @@ mod tests {
             let plain: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
             let mut buf = plain.clone();
             let tag = chacha20_poly1305_seal_in_place(&key, &nonce, b"", &mut buf);
+            let sealed = buf.clone();
             assert_eq!(
                 chacha20_poly1305_decrypt_in_place(&key, &nonce, b"", &mut buf, &tag),
                 Some(len),
@@ -438,8 +439,9 @@ mod tests {
 
             let mut bad = tag;
             bad[0] ^= 1;
+            let mut forged = sealed;
             assert_eq!(
-                chacha20_poly1305_decrypt_in_place(&key, &nonce, b"", &mut buf, &bad),
+                chacha20_poly1305_decrypt_in_place(&key, &nonce, b"", &mut forged, &bad),
                 None,
                 "length {len} refuses a changed tag"
             );

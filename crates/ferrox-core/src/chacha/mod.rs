@@ -224,8 +224,8 @@ fn xor_groups_impl<V: Lanes, const NST: usize, const FROM: bool>(
             base.regs[3].with_counters(start),
         ];
         let state = &mut regs[0];
-        state[0].add(ff[0]).xor_chunk(0, &mut h[0]);
-        state[1].add(ff[1]).xor_chunk(0, &mut h[1]);
+        state[0].add(ff[0]).xor_chunk_from(0, &ZERO16, &mut h[0]);
+        state[1].add(ff[1]).xor_chunk_from(0, &ZERO16, &mut h[1]);
     }
 
     let (blocks, partial) = out.as_chunks_mut::<64>();
@@ -874,6 +874,31 @@ mod tail_store_tests {
 mod from_tests {
     use super::portable::U4;
     use super::{xor_ladder, xor_ladder_from};
+
+    #[test]
+    fn a_head_is_written_not_xored_into_what_was_there() {
+        let key = [0x3cu8; 32];
+        let nonce = [0x91u8; 12];
+        for &len in &[0usize, 1, 15, 16, 32, 63, 64, 65, 1024] {
+            let src: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(197).wrapping_add(13))
+                .collect();
+            let mut clean_head = [0u8; 32];
+            let mut clean = src.clone();
+            xor_ladder::<U4>(&key, &nonce, 7, Some(&mut clean_head), &mut clean);
+            let mut dirty_head = [0xA5u8; 32];
+            let mut dirty = src.clone();
+            xor_ladder::<U4>(&key, &nonce, 7, Some(&mut dirty_head), &mut dirty);
+            assert_eq!(
+                dirty, clean,
+                "len {len}: the head is not a previous message"
+            );
+            assert_eq!(
+                dirty_head, clean_head,
+                "len {len}: the one-time key overwrites the head"
+            );
+        }
+    }
 
     #[test]
     fn the_from_ladder_is_the_in_place_ladder_and_leaves_the_source_alone() {

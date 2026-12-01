@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
 }
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -27,6 +28,15 @@ impl Drop for Window {
     }
 }
 
+/// Refuses a window inside a window before the process-wide lock is taken, and releases the refusal on unwind.
+struct Reentry;
+
+impl Drop for Reentry {
+    fn drop(&mut self) {
+        MEASURING.with(|measuring| measuring.set(false));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
     pub allocs: usize,
@@ -37,6 +47,11 @@ pub struct Counts {
 
 /// Counts what the closure allocates on this thread, and only that.
 pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Counts) {
+    assert!(
+        !MEASURING.with(|measuring| measuring.replace(true)),
+        "alloc_count::measure cannot nest on one thread"
+    );
+    let _reentry = Reentry;
     let one_at_a_time = BUSY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

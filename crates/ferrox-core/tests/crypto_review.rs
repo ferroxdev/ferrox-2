@@ -47,6 +47,17 @@ fn a_panicking_measurement_does_not_poison_the_next_window() {
 }
 
 #[test]
+fn a_nested_window_panics_instead_of_deadlocking() {
+    let outer = catch_unwind(AssertUnwindSafe(|| {
+        measure(|| {
+            let _ = measure(|| {});
+        });
+    }));
+    assert!(outer.is_err(), "a nested window is refused");
+    let ((), _) = measure(|| {});
+}
+
+#[test]
 fn the_shadowsocks_cipher_debug_output_redacts_the_subkey() {
     let cipher = ferrox_core::shadowsocks::Cipher::new(
         ferrox_core::shadowsocks::Method::Aes256Gcm,

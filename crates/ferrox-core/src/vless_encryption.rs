@@ -314,7 +314,15 @@ impl ClientConfig {
         let mut relays_len = 0usize;
         for bytes in &key_bytes {
             if bytes.len() == X25519_LEN {
-                keys.push(NfsKey::X25519(bytes.as_slice().try_into().unwrap()));
+                let public: [u8; X25519_LEN] = bytes.as_slice().try_into().expect("32 bytes");
+                let probe = StaticSecret::from([0x5au8; X25519_LEN]);
+                if !probe
+                    .diffie_hellman(&PublicKey::from(public))
+                    .was_contributory()
+                {
+                    return Err("VLESS encryption X25519 key is degenerate".into());
+                }
+                keys.push(NfsKey::X25519(public));
                 relays_len += X25519_LEN + 32;
             } else {
                 let encoded: MlKemKey<EncapsulationKey768> = bytes
@@ -1015,11 +1023,14 @@ impl Server {
         let seconds = if self.clock.is_none() {
             0
         } else if config.seconds_to == 0 {
-            config.seconds_from * i64::from(rand_between(50, 100)) / 100
+            config
+                .seconds_from
+                .saturating_mul(i64::from(rand_between(50, 100)))
+                / 100
         } else {
             i64::from(rand_between(
-                config.seconds_from as u32,
-                config.seconds_to as u32,
+                config.seconds_from.clamp(0, i64::from(u16::MAX)) as u32,
+                config.seconds_to.clamp(0, i64::from(u16::MAX)) as u32,
             ))
         };
         let seconds = seconds.clamp(0, i64::from(u16::MAX));
@@ -2122,6 +2133,17 @@ mod tests {
     }
 
     #[test]
+    fn a_degenerate_x25519_key_is_refused_at_parse() {
+        use base64::Engine as _;
+        let zero = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; X25519_LEN]);
+        let value = format!("mlkem768x25519plus.native.0rtt.{zero}");
+        assert!(
+            ClientConfig::parse(&value).is_err(),
+            "an all-zero X25519 key is not contributory"
+        );
+    }
+
+    #[test]
     fn pair_round_trips_every_mode() {
         for mlkem in [false, true] {
             for mode in ["native", "xorpub", "random"] {
@@ -2253,9 +2275,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_ticket_lifetime_is_clamped_to_its_two_byte_field() {
-        let (encryption, decryption) = generate_pair(false, "native", "0rtt", "70000-70000");
+    fn ticket_expiry(seconds: &str) -> Option<i64> {
+        let (encryption, decryption) = generate_pair(false, "native", "0rtt", seconds);
         let now = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let clock: Clock = {
             let now = Arc::clone(&now);
@@ -2270,15 +2291,33 @@ mod tests {
             Arc::clone(&clock),
         );
         exchange_clocked(&client, &server);
-        let expiry = server
+        server
             .tickets
             .lock()
             .unwrap()
             .expires
             .iter()
             .map(|std::cmp::Reverse((expires, _))| *expires)
-            .max();
-        assert_eq!(expiry, Some(i64::from(u16::MAX)));
+            .max()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ticket_lifetime_is_clamped_to_its_two_byte_field() {
+        assert_eq!(ticket_expiry("70000-70000"), Some(i64::from(u16::MAX)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ticket_lifetime_past_the_u32_range_is_clamped_too() {
+        assert_eq!(
+            ticket_expiry("4294967296-4294967296"),
+            Some(i64::from(u16::MAX))
+        );
+        assert_eq!(
+            ticket_expiry("9223372036854775807"),
+            Some(i64::from(u16::MAX))
+        );
     }
 
     #[test]

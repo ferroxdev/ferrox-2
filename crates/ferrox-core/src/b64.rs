@@ -727,6 +727,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if at == text.len() {
         return (!out.is_empty()).then_some(out);
     }
+    let stopped_early = text.len() - at > 8;
     let mut group = [0u8; 4];
     let mut held = 0usize;
     let mut saw = false;
@@ -753,6 +754,9 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     }
     if out.is_empty() && !saw {
         return None;
+    }
+    if stopped_early && out.capacity() > out.len().saturating_mul(2).saturating_add(64) {
+        out.shrink_to_fit();
     }
     Some(out)
 }
@@ -928,8 +932,12 @@ mod tests {
         }
         let alphabet =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_= \t\n\r!";
-        let mut word = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut word = 0x1480_u64;
+        let mut non_empty = 0usize;
         for _ in 0..20_000 {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
             let len = (word as usize >> 7) % 41;
             let mut input = Vec::with_capacity(len);
             for _ in 0..len {
@@ -938,8 +946,26 @@ mod tests {
                 word ^= word << 17;
                 input.push(alphabet[(word as usize >> 11) % alphabet.len()]);
             }
+            non_empty += usize::from(!input.is_empty());
             assert_eq!(decode(&input), decode_staged(&input), "{input:?}");
         }
+        assert!(
+            non_empty > 1_000,
+            "the sweep must reach non-empty inputs, not repeat the empty one"
+        );
+    }
+
+    #[test]
+    fn a_padded_payload_does_not_keep_a_capacity_for_its_trailing_bytes() {
+        let mut text = b"Zg==".to_vec();
+        text.resize(4 + (1 << 20), b'A');
+        let out = decode(&text).expect("the bytes before the padding decode");
+        assert_eq!(out, b"f");
+        assert!(
+            out.capacity() <= 64,
+            "a one-byte payload kept {} bytes of capacity",
+            out.capacity()
+        );
     }
 
     /// The wide block and the scalar walk agree on every byte in every lane: a

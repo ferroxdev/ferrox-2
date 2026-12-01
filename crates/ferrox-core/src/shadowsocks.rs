@@ -114,7 +114,7 @@ impl Cipher {
     #[must_use]
     pub fn from_master_key(method: Method, master: &MasterKey, salt: &[u8]) -> Option<Self> {
         let key_len = method.key_len();
-        if master.as_bytes().len() != key_len {
+        if master.as_bytes().len() != key_len || salt.len() != key_len {
             return None;
         }
         let mut key: Key = [0u8; 32];
@@ -209,7 +209,7 @@ impl Cipher {
     }
 
     pub fn seal_tail_in_place(&mut self, out: &mut Vec<u8>, at: usize) -> Option<()> {
-        let tag = self.seal_piece_in_place(&mut out[at..])?;
+        let tag = self.seal_piece_in_place(out.get_mut(at..)?)?;
         out.extend_from_slice(&tag);
         Some(())
     }
@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn aes_128_is_its_own_cipher_and_not_a_widened_key() {
-        let salt = [0x11u8; 32];
+        let salt = [0x11u8; 16];
         let mut ours = Cipher::new(Method::Aes128Gcm, "secret", &salt).expect("derives");
         let narrow_key = ours.key[..16].to_vec();
         let mut mine = Vec::new();
@@ -586,7 +586,7 @@ mod tests {
             .expect("seals");
         assert_eq!(mine[..4], narrow[..4], "this is the 16-byte schedule");
 
-        let other = Cipher::new(Method::Aes256Gcm, "secret", &salt).expect("derives");
+        let other = Cipher::new(Method::Aes256Gcm, "secret", &[0x11u8; 32]).expect("derives");
         let mut widened = b"ping".to_vec();
         Aes256Gcm::new_from_slice(&other.key)
             .expect("takes 32 bytes")
@@ -611,7 +611,7 @@ mod tests {
             Method::Chacha20Poly1305,
             Method::XChacha20Poly1305,
         ] {
-            let salt = [0x77u8; 32];
+            let salt = vec![0x77u8; method.key_len()];
             let mut sender = Cipher::new(method, "secret", &salt).expect("derives");
             let mut receiver = Cipher::new(method, "secret", &salt).expect("derives");
             assert_eq!(sender.method(), method);
@@ -620,9 +620,6 @@ mod tests {
                 let mut wire = Vec::new();
                 sender.seal_into(&plain, &mut wire).expect("seals");
                 assert_eq!(wire.len(), plain.len() + TAG_LEN, "{method} len {len}");
-
-                let opened = receiver.open_in_place(&mut wire).expect("opens");
-                assert_eq!(&wire[..opened], &plain[..], "{method} len {len}");
 
                 let mut forged = wire.clone();
                 forged[0] ^= 1;
@@ -635,6 +632,9 @@ mod tests {
                     forged, as_sent,
                     "{method} len {len}: and a refused chunk is left exactly as it arrived"
                 );
+
+                let opened = receiver.open_in_place(&mut wire).expect("opens");
+                assert_eq!(&wire[..opened], &plain[..], "{method} len {len}");
             }
         }
     }
@@ -652,8 +652,9 @@ mod tests {
             Method::Chacha20Poly1305,
             Method::XChacha20Poly1305,
         ] {
+            let method_salt = &salt[..method.key_len()];
             assert!(
-                Cipher::new(method, "secret", &salt)
+                Cipher::new(method, "secret", method_salt)
                     .expect("derives")
                     .open_in_place(&mut sealed.clone())
                     .is_none(),
@@ -711,9 +712,9 @@ mod tests {
             (Method::XChacha20Poly1305, 0),
         ] {
             let master = MasterKey::new("secret", method.key_len());
-            let (cipher, counts) = crate::alloc_count::measure(|| {
-                Cipher::from_master_key(method, &master, &[0x11; 32])
-            });
+            let salt = vec![0x11u8; method.key_len()];
+            let (cipher, counts) =
+                crate::alloc_count::measure(|| Cipher::from_master_key(method, &master, &salt));
             assert!(cipher.is_some(), "{method} derives");
             assert_eq!(
                 counts.allocs, buffers,
@@ -732,12 +733,14 @@ mod tests {
             Method::XChacha20Poly1305,
         ] {
             let master = MasterKey::new("secret", method.key_len());
-            let mut hop =
-                Some(Cipher::from_master_key(method, &master, &[0x11; 32]).expect("derives"));
+            let salt = vec![0x11u8; method.key_len()];
+            let mut hop = Some(Cipher::from_master_key(method, &master, &salt).expect("derives"));
             let cipher = hop.as_mut().expect("holds");
             for at in 0u8..8 {
                 let salt = vec![0x20 + at; method.key_len()];
-                let (_, counts) = crate::alloc_count::measure(|| cipher.rekey(&master, &salt));
+                let (rekeyed, counts) =
+                    crate::alloc_count::measure(|| cipher.rekey(&master, &salt));
+                assert_eq!(rekeyed, Some(()), "{method} rekeys datagram {at}");
                 assert_eq!(
                     counts.allocs, 0,
                     "{method} rekeys datagram {at} with no heap traffic, counted {counts:?}"
@@ -806,6 +809,28 @@ mod tests {
     }
 
     #[test]
+    fn a_master_key_cipher_refuses_a_salt_that_is_not_the_methods_length() {
+        let master = MasterKey::new("secret", 16);
+        assert!(
+            Cipher::from_master_key(Method::Aes128Gcm, &master, &[0x11; 32]).is_none(),
+            "a 32-byte salt is not an aes-128 salt"
+        );
+        assert!(
+            Cipher::from_master_key(Method::Aes128Gcm, &master, &[0x11; 16]).is_some(),
+            "the method's own salt length derives"
+        );
+    }
+
+    #[test]
+    fn a_tail_offset_past_the_buffer_is_refused_not_a_panic() {
+        let mut cipher =
+            Cipher::new(Method::Chacha20Poly1305, "secret", &[0x33; 32]).expect("derives");
+        let mut out = b"short".to_vec();
+        let at = out.len() + 1;
+        assert!(cipher.seal_tail_in_place(&mut out, at).is_none());
+    }
+
+    #[test]
     fn the_session_key_is_derived_at_the_methods_own_length() {
         for (method, len) in [
             (Method::Aes128Gcm, 16usize),
@@ -813,7 +838,7 @@ mod tests {
             (Method::Chacha20Poly1305, 32),
             (Method::XChacha20Poly1305, 32),
         ] {
-            let salt = [0x09u8; 32];
+            let salt = vec![0x09u8; method.key_len()];
             let cipher = Cipher::new(method, "secret", &salt).expect("derives");
             let master = MasterKey::new("secret", len);
             let mut want = [0u8; 32];

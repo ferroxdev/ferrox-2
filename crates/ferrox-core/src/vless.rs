@@ -9,7 +9,7 @@ use crate::transport::{Security, Support, TransportKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VlessLink {
-    pub uuid: String,
+    uuid: String,
     uuid_bytes: [u8; 16],
     pub host: String,
     pub port: u16,
@@ -69,6 +69,12 @@ impl VlessLink {
             vision,
             name: percent_decode(name_enc),
         })
+    }
+
+    /// The canonical lowercase UUID this link writes, which the cached wire bytes were parsed from.
+    #[must_use]
+    pub fn uuid(&self) -> &str {
+        &self.uuid
     }
 
     /// Sets one query parameter. The flow decides what the header writes, so a link
@@ -542,6 +548,7 @@ enum Body {
 /// The flow the add-ons named, read out of the protobuf without building a string for it.
 fn flow_of(body: &[u8]) -> Flow {
     let mut at = 0;
+    let mut flow = Flow::None;
     while at < body.len() {
         let Some(tag) = read_varint(body, &mut at) else {
             return Flow::None;
@@ -570,9 +577,9 @@ fn flow_of(body: &[u8]) -> Flow {
                     return Flow::None;
                 };
                 if field == 1 {
-                    return match std::str::from_utf8(&body[at..next]) {
+                    flow = match std::str::from_utf8(&body[at..next]) {
                         Ok("") | Err(_) => Flow::None,
-                        Ok(flow) if flow == VISION_FLOW => Flow::Vision,
+                        Ok(name) if name == VISION_FLOW => Flow::Vision,
                         Ok(_) => Flow::Other,
                     };
                 }
@@ -587,7 +594,7 @@ fn flow_of(body: &[u8]) -> Flow {
             _ => return Flow::None,
         }
     }
-    Flow::None
+    flow
 }
 
 fn read_varint(body: &[u8], at: &mut usize) -> Option<u32> {
@@ -1100,7 +1107,7 @@ mod tests {
     #[test]
     fn parses_the_brief_link() {
         let l = VlessLink::parse(BRIEF_LINK).expect("brief link parses");
-        assert_eq!(l.uuid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        assert_eq!(l.uuid(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
         assert_eq!(l.host, "192.0.2.1");
         assert_eq!(l.port, 443);
         assert_eq!(l.param("security"), "reality");
@@ -1136,7 +1143,7 @@ mod tests {
                 0xee, 0xee
             ]
         );
-        assert_eq!(uuid_bytes(&l.uuid), hdr[1..17]);
+        assert_eq!(uuid_bytes(l.uuid()), hdr[1..17]);
         assert_eq!(hdr[17], 18); // addon length: fixed protobuf below
         assert_eq!(&hdr[18..36], b"\x0A\x10xtls-rprx-vision" as &[u8]);
         assert_eq!(hdr[36], 1); // TCP
@@ -1862,7 +1869,7 @@ mod tests {
     /// The add-ons name a flow; the parse says which without building a string for it.
     #[test]
     fn the_flow_is_named_without_building_a_string() {
-        let cases: [(&[u8], Flow); 8] = [
+        let cases: [(&[u8], Flow); 11] = [
             (&[], Flow::None),
             (&b"\x0a\x00"[..], Flow::None),
             (&b"\x0a\x10xtls-rprx-vision"[..], Flow::Vision),
@@ -1874,6 +1881,9 @@ mod tests {
                 &b"\x18\x80\x80\x80\x80\x80\x01\x0a\x10xtls-rprx-vision"[..],
                 Flow::Vision,
             ),
+            (&b"\x0a\x10xtls-rprx-vision\x0a\x00"[..], Flow::None),
+            (&b"\x0a\x00\x0a\x10xtls-rprx-vision"[..], Flow::Vision),
+            (&b"\x0a\x10xtls-rprx-vision\x0a\x03abc"[..], Flow::Other),
         ];
         for (addons, want) in cases {
             assert_eq!(flow_of(addons), want, "{addons:?}");

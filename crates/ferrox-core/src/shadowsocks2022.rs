@@ -92,7 +92,7 @@ fn derive32(context: &str, psk: &[u8], salt: &[u8]) -> Option<[u8; 32]> {
     ))
 }
 
-/// The whole 32-byte session subkey on the stack: every caller hands it straight to `Cipher::from_subkey`, which copies the `key_len` bytes it needs, so the derivation costs no heap buffer.
+/// The whole 32-byte session subkey on the stack: a caller slices it to the method's key length before `Cipher::from_subkey`, so the derivation costs no heap buffer.
 #[must_use]
 pub fn session_subkey(psk: &[u8], salt: &[u8]) -> Option<[u8; 32]> {
     derive32("shadowsocks 2022 session subkey", psk, salt)
