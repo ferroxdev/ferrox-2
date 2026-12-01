@@ -109,35 +109,85 @@ export global Theme {
     in-out property <bool> force-dark: false;
     in-out property <bool> force-light: false;
     out property <bool> dark: force-dark || (!force-light && Palette.color-scheme == ColorScheme.dark);
-    out property <color> bg: dark ? #0b0e14 : #f4f7fc;
-    out property <color> panel: dark ? #121722 : #ffffff;
-    out property <color> panel-alt: dark ? #19202d : #edf2f9;
-    out property <color> text: dark ? #f1f4fb : #111827;
-    out property <color> muted: dark ? #98a3b8 : #667085;
+    out property <color> bg: dark ? #080b11 : #f3f6fb;
+    out property <color> panel: dark ? #10151e : #ffffff;
+    out property <color> panel-alt: dark ? #161d29 : #eef3fa;
+    out property <color> text: dark ? #eef3fb : #101828;
+    out property <color> muted: dark ? #9aa7ba : #55617a;
     out property <color> accent: #5b8cff;
     out property <color> accent-pressed: #3f6fe8;
+    out property <color> accent-soft: dark ? #1a2b4d : #e7efff;
     out property <color> on-accent: #ffffff;
-    out property <color> success: #34d399;
-    out property <color> warning: #fbbf24;
-    out property <color> danger: #f87171;
-    out property <color> border: dark ? #242c3d : #dfe6f1;
-    out property <color> hover: dark ? #1d2536 : #eaf0fa;
-    out property <color> selected: dark ? #1a2740 : #e8f0ff;
-    out property <color> shadow: dark ? #00000044 : #23304a12;
+    out property <color> success: dark ? #36d399 : #0f9d6a;
+    out property <color> warning: dark ? #f4c15d : #b7791f;
+    out property <color> danger: dark ? #fb7185 : #e11d48;
+    out property <color> border: dark ? #202a38 : #dde5f0;
+    out property <color> hover: dark ? #182130 : #edf3fc;
+    out property <color> selected: dark ? #15243a : #e6efff;
+    out property <color> shadow: dark ? #00000055 : #1d2b4412;
+}
+
+export global Icons {
+    out property <string> home: "M 3 10.5 L 12 3 L 21 10.5 V 20 A 1 1 0 0 1 20 21 H 15 V 14 H 9 V 21 H 4 A 1 1 0 0 1 3 20 Z";
+    out property <string> profiles: "M 12 3 L 21 8 L 12 13 L 3 8 Z M 4 12 L 12 16.5 L 20 12 M 4 16 L 12 20.5 L 20 16";
+    out property <string> refresh: "M 20 12 A 8 8 0 1 1 17.7 6.3 M 20 4 V 9 H 15";
+    out property <string> traffic: "M 3 12 H 7 L 10 4 L 14 20 L 17 12 H 21";
+    out property <string> routing: "M 4 21 V 14 M 4 10 V 3 M 12 21 V 12 M 12 8 V 3 M 20 21 V 16 M 20 12 V 3 M 1 14 H 7 M 9 8 H 15 M 17 16 H 23";
+    out property <string> dns: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 3 12 H 21 M 12 3 C 15 6 16 9 16 12 C 16 15 15 18 12 21 C 9 18 8 15 8 12 C 8 9 9 6 12 3 Z";
+    out property <string> settings: "M 4 21 V 14 M 4 10 V 3 M 12 21 V 12 M 12 8 V 3 M 20 21 V 16 M 20 12 V 3 M 1 14 H 7 M 9 8 H 15 M 17 16 H 23";
+    out property <string> logs: "M 9 6 H 21 M 9 12 H 21 M 9 18 H 21 M 3.5 6 H 3.51 M 3.5 12 H 3.51 M 3.5 18 H 3.51";
+    out property <string> power: "M 12 3 V 12 M 7.1 6.1 A 8 8 0 1 0 16.9 6.1";
+    out property <string> search: "M 11 4 A 7 7 0 1 0 11 18 A 7 7 0 1 0 11 4 Z M 16.2 16.2 L 21 21";
+    out property <string> plus: "M 12 5 V 19 M 5 12 H 19";
+    out property <string> edit: "M 4 20 L 8 19 L 19 8 L 16 5 L 5 16 Z";
+    out property <string> trash: "M 4 7 H 20 M 9 7 V 4 H 15 V 7 M 6 7 L 7 21 H 17 L 18 7 M 10 11 V 17 M 14 11 V 17";
+    out property <string> star: "M 12 3 L 14.8 9.2 L 21.5 10.1 L 16.5 14.7 L 17.8 21.3 L 12 18 L 6.2 21.3 L 7.5 14.7 L 2.5 10.1 L 9.2 9.2 Z";
+    out property <string> bolt: "M 13 2 L 4 14 H 11 L 10 22 L 20 9 H 13 Z";
+    out property <string> down: "M 12 5 V 19 M 6 13 L 12 19 L 18 13";
+    out property <string> up: "M 12 19 V 5 M 6 11 L 12 5 L 18 11";
+    out property <string> check: "M 4 12 L 9 17 L 20 6";
+    out property <string> close: "M 6 6 L 18 18 M 18 6 L 6 18";
+    out property <string> copy: "M 9 9 H 20 V 20 H 9 Z M 15 9 V 4 H 4 V 15 H 9";
+    out property <string> play: "M 7 4 L 20 12 L 7 20 Z";
+    out property <string> qr: "M 4 4 H 10 V 10 H 4 Z M 14 4 H 20 V 10 H 14 Z M 4 14 H 10 V 20 H 4 Z M 14 14 H 17 V 17 H 14 Z M 19 19 H 20 V 20 H 19 Z";
+    out property <string> download: "M 12 3 V 15 M 6 9 L 12 15 L 18 9 M 4 21 H 20";
+    out property <string> shield: "M 12 3 L 20 6 V 11 C 20 16 16.5 19.5 12 21 C 7.5 19.5 4 16 4 11 V 6 Z";
+}
+
+component Icon inherits Rectangle {
+    in property <string> commands;
+    in property <color> tint: Theme.text;
+    in property <length> size: 18px;
+    width: root.size;
+    height: root.size;
+    background: transparent;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.commands;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        clip: true;
+    }
 }
 
 component NavButton inherits Rectangle {
     in property <string> label;
-    in property <string> glyph;
+    in property <string> icon;
     in property <bool> active: false;
     in property <bool> compact: false;
     callback clicked();
-    height: 40px;
+    height: 42px;
     border-radius: 10px;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    background: active ? @linear-gradient(135deg, Theme.accent 0%, Theme.accent-pressed 100%) : (touch.has-hover || nav-focus.has-focus ? Theme.hover : transparent);
+    background: active ? Theme.selected : (touch.has-hover || nav-focus.has-focus ? Theme.hover : transparent);
     animate background { duration: 120ms; }
     forward-focus: nav-focus;
     nav-focus := FocusScope {
@@ -154,34 +204,25 @@ component NavButton inherits Rectangle {
         x: 0px;
         y: 9px;
         width: root.active ? 3px : 0px;
-        height: 22px;
+        height: 24px;
         border-radius: 2px;
-        background: Theme.on-accent;
-        opacity: root.active ? 0.9 : 0.0;
+        background: Theme.accent;
+        opacity: root.active ? 1.0 : 0.0;
         animate width { duration: 120ms; }
     }
-    Rectangle {
-        x: root.compact ? (root.width - 26px) / 2 : 12px;
-        y: (root.height - 24px) / 2;
-        width: 26px;
-        height: 24px;
-        border-radius: 7px;
-        background: root.active ? #ffffff2e : Theme.panel-alt;
-        Text {
-            text: root.glyph;
-            color: root.active ? Theme.on-accent : Theme.muted;
-            font-size: 10px;
-            font-weight: 800;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
+    Icon {
+        x: root.compact ? (root.width - 18px) / 2 : 13px;
+        y: (root.height - 18px) / 2;
+        commands: root.icon;
+        tint: root.active ? Theme.accent : Theme.muted;
+        size: 18px;
     }
     if !root.compact : Text {
-        x: 48px;
+        x: 42px;
         text: root.label;
-        color: root.active ? Theme.on-accent : Theme.text;
+        color: root.active ? Theme.text : Theme.muted;
         font-size: 13px;
-        font-weight: 600;
+        font-weight: root.active ? 700 : 500;
         vertical-alignment: center;
     }
     touch := TouchArea { clicked => { root.clicked(); } }
@@ -189,15 +230,18 @@ component NavButton inherits Rectangle {
 
 component PrimaryButton inherits Rectangle {
     in property <string> text;
+    in property <string> icon: "";
     in property <bool> enabled: true;
     in property <bool> danger: false;
     callback clicked();
-    height: 40px;
-    min-width: 96px;
+    height: 38px;
+    min-width: 92px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => { root.clicked(); }
-    border-radius: 10px;
+    border-radius: 9px;
     background: !enabled ? Theme.panel-alt : danger ? (touch.has-hover ? #ef4444 : Theme.danger) : (touch.has-hover ? Theme.accent-pressed : Theme.accent);
     animate background { duration: 120ms; }
     border-width: primary-focus.has-focus ? 2px : 0px;
@@ -214,27 +258,40 @@ component PrimaryButton inherits Rectangle {
             return reject;
         }
     }
-    Text {
-        text: root.text;
-        color: root.enabled ? Theme.on-accent : Theme.muted;
-        font-size: 13px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    HorizontalLayout {
+        width: 100%; height: 100%;
+        spacing: 7px;
+        alignment: center;
+        if root.icon != "" : Icon {
+            commands: root.icon;
+            tint: root.enabled ? Theme.on-accent : Theme.muted;
+            size: 15px;
+        }
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.on-accent : Theme.muted;
+            font-size: 14px;
+            font-weight: 650;
+            horizontal-stretch: 0;
+            vertical-alignment: center;
+        }
     }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
 component GhostButton inherits Rectangle {
     in property <string> text;
+    in property <string> icon: "";
     in property <bool> enabled: true;
     callback clicked();
-    height: 36px;
-    min-width: 80px;
+    height: 34px;
+    min-width: 72px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.text != "" ? root.text : "Action";
     accessible-action-default => { root.clicked(); }
-    border-radius: 9px;
+    border-radius: 8px;
     border-width: 1px;
     border-color: ghost-focus.has-focus ? Theme.accent : Theme.border;
     background: touch.has-hover ? Theme.hover : Theme.panel;
@@ -251,32 +308,75 @@ component GhostButton inherits Rectangle {
             return reject;
         }
     }
-    Text {
-        text: root.text;
-        color: root.enabled ? Theme.text : Theme.muted;
-        font-size: 12px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    HorizontalLayout {
+        width: 100%; height: 100%;
+        spacing: 6px;
+        alignment: center;
+        if root.icon != "" : Icon {
+            commands: root.icon;
+            tint: root.enabled ? Theme.muted : Theme.muted;
+            size: 14px;
+        }
+        if root.text != "" : Text {
+            text: root.text;
+            color: root.enabled ? Theme.text : Theme.muted;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-stretch: 0;
+            vertical-alignment: center;
+        }
     }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
+component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <color> tint: root.active ? Theme.warning : root.danger ? Theme.danger : Theme.muted;
+    callback clicked();
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    background: icon-touch.has-hover ? Theme.hover : transparent;
+    Icon {
+        x: (root.width - 15px) / 2;
+        y: (root.height - 15px) / 2;
+        commands: root.icon;
+        tint: root.enabled ? root.tint : Theme.border;
+        size: 15px;
+    }
+    icon-touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
 component Card inherits Rectangle {
     background: Theme.panel;
-    border-radius: 14px;
+    border-radius: 12px;
     border-width: 1px;
     border-color: Theme.border;
     drop-shadow-color: Theme.shadow;
-    drop-shadow-blur: 18px;
-    drop-shadow-offset-y: 5px;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+}
+
+component SectionTitle inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    vertical-alignment: center;
 }
 
 component FieldLabel inherits Text {
     color: Theme.muted;
     font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.4px;
+    font-weight: 650;
+    letter-spacing: 0.5px;
     vertical-alignment: center;
 }
 
@@ -284,9 +384,9 @@ component Stat inherits VerticalLayout {
     in property <string> caption;
     in property <string> value;
     in property <color> tint: Theme.text;
-    spacing: 3px;
-    Text { text: root.caption; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.7px; }
-    Text { text: root.value; color: root.tint; font-size: 16px; font-weight: 700; }
+    spacing: 2px;
+    Text { text: root.caption; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.7px; }
+    Text { text: root.value; color: root.tint; font-size: 19px; font-weight: 700; }
 }
 
 component EmptyState inherits VerticalLayout {
@@ -294,7 +394,7 @@ component EmptyState inherits VerticalLayout {
     in property <string> detail;
     alignment: center;
     spacing: 6px;
-    Text { text: root.title; color: Theme.text; font-size: 14px; font-weight: 600; horizontal-alignment: center; }
+    Text { text: root.title; color: Theme.text; font-size: 14px; font-weight: 650; horizontal-alignment: center; }
     Text { text: root.detail; color: Theme.muted; font-size: 11px; horizontal-alignment: center; wrap: word-wrap; }
 }
 
@@ -367,12 +467,13 @@ component SpeedChart inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Ferrox VPN";
-    width: 1120px;
-    height: 760px;
+    width: 1160px;
+    height: 800px;
     background: Theme.bg;
 
-    property <bool> compact: root.width < 940px;
-    property <length> sidebar-width: root.compact ? 76px : 232px;
+    property <bool> compact: root.width < 980px;
+    property <length> sidebar-width: root.compact ? 72px : 228px;
+    property <length> header-height: 70px;
 
     in-out property <[ProfileRow]> profiles;
     in-out property <[SubscriptionRow]> subscriptions;
@@ -608,122 +709,150 @@ export component AppWindow inherits Window {
         border-color: Theme.border;
 
         VerticalLayout {
-            padding: root.compact ? 9px : 16px;
-            spacing: 5px;
+            padding: root.compact ? 10px : 14px;
+            spacing: 4px;
 
             HorizontalLayout {
-                spacing: 10px;
-                height: 52px;
-                alignment: center;
+                spacing: 10px; alignment: start;
+                height: 58px;
                 Rectangle {
-                    width: 36px; height: 36px; border-radius: 11px;
-                    background: @linear-gradient(135deg, #5b8cff 0%, #8b5cf6 100%);
-                    drop-shadow-color: #5b8cff55; drop-shadow-blur: 12px;
-                    Text { text: "F"; color: Theme.on-accent; font-size: 18px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                    width: 36px; height: 36px; border-radius: 10px;
+                    background: @linear-gradient(140deg, #5b8cff 0%, #7c5cff 100%);
+                    drop-shadow-color: #5b8cff44; drop-shadow-blur: 14px;
+                    Icon {
+                        x: 9px; y: 9px;
+                        commands: Icons.shield;
+                        tint: Theme.on-accent;
+                        size: 18px;
+                    }
                 }
                 if !root.compact : VerticalLayout {
                     spacing: 0px; alignment: center;
-                    Text { text: "Ferrox"; color: Theme.text; font-size: 18px; font-weight: 800; vertical-alignment: center; }
-                    Text { text: "fast · synchronous"; color: Theme.muted; font-size: 9px; font-weight: 600; letter-spacing: 0.7px; }
+                    Text { text: "Ferrox"; color: Theme.text; font-size: 17px; font-weight: 750; vertical-alignment: center; }
+                    Text { text: "VPN client"; color: Theme.muted; font-size: 10px; font-weight: 500; }
                 }
             }
 
-            Rectangle { height: 10px; background: transparent; }
+            Rectangle { height: 8px; background: transparent; }
 
-            if !root.compact : Text {
-                text: "OVERVIEW"; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.8px;
-                height: 20px; vertical-alignment: center;
+            if !root.compact : SectionTitle {
+                text: "CONNECTION";
+                height: 22px;
             }
-            NavButton { compact: root.compact; glyph: "H"; label: root.label-home; active: root.page == 0; clicked => { root.page = 0; } }
-            NavButton { compact: root.compact; glyph: "P"; label: root.label-profiles; active: root.page == 1; clicked => { root.page = 1; } }
-            NavButton { compact: root.compact; glyph: "S"; label: root.label-subscriptions; active: root.page == 2; clicked => { root.page = 2; } }
-            NavButton { compact: root.compact; glyph: "T"; label: root.label-traffic; active: root.page == 3; clicked => { root.page = 3; } }
-            if !root.compact : Text {
-                text: "CONFIGURE"; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.8px;
-                height: 24px; vertical-alignment: bottom;
+            NavButton { compact: root.compact; icon: Icons.home; label: root.label-home; active: root.page == 0; clicked => { root.page = 0; } }
+            NavButton { compact: root.compact; icon: Icons.profiles; label: root.label-profiles; active: root.page == 1; clicked => { root.page = 1; } }
+            NavButton { compact: root.compact; icon: Icons.traffic; label: root.label-traffic; active: root.page == 3; clicked => { root.page = 3; } }
+            NavButton { compact: root.compact; icon: Icons.logs; label: root.label-logs; active: root.page == 7; clicked => { root.page = 7; } }
+
+            if !root.compact : SectionTitle {
+                text: "LIBRARY";
+                height: 28px;
             }
-            NavButton { compact: root.compact; glyph: "R"; label: root.label-routing; active: root.page == 4; clicked => { root.page = 4; } }
-            NavButton { compact: root.compact; glyph: "D"; label: root.label-dns; active: root.page == 5; clicked => { root.page = 5; } }
-            NavButton { compact: root.compact; glyph: "G"; label: root.label-settings; active: root.page == 6; clicked => { root.page = 6; } }
-            NavButton { compact: root.compact; glyph: "L"; label: root.label-logs; active: root.page == 7; clicked => { root.page = 7; } }
+            NavButton { compact: root.compact; icon: Icons.refresh; label: root.label-subscriptions; active: root.page == 2; clicked => { root.page = 2; } }
+            NavButton { compact: root.compact; icon: Icons.routing; label: root.label-routing; active: root.page == 4; clicked => { root.page = 4; } }
+            NavButton { compact: root.compact; icon: Icons.dns; label: root.label-dns; active: root.page == 5; clicked => { root.page = 5; } }
+            NavButton { compact: root.compact; icon: Icons.settings; label: root.label-settings; active: root.page == 6; clicked => { root.page = 6; } }
 
             Rectangle { vertical-stretch: 1; background: transparent; }
 
-            Rectangle {
-                height: 1px; background: Theme.border;
+            if !root.compact : Rectangle {
+                height: 46px;
+                border-radius: 9px;
+                background: Theme.panel-alt;
+                border-width: 1px;
+                border-color: Theme.border;
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px;
+                    spacing: 8px;
+                    alignment: center;
+                    Rectangle {
+                        width: 8px; height: 8px; border-radius: 4px;
+                        background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
+                        animate background { duration: 180ms; }
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        alignment: center;
+                        Text {
+                            text: root.connected ? root.label-connected : root.connecting ? root.label-connecting : root.label-disconnected;
+                            color: Theme.text; font-size: 11px; font-weight: 600;
+                        }
+                        Text { text: "ferrox-client 0.1"; color: Theme.muted; font-size: 9px; }
+                    }
+                }
             }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: root.compact ? center : start;
+            if root.compact : Rectangle {
+                height: 34px;
                 Rectangle {
+                    x: (parent.width - 8px) / 2; y: 13px;
                     width: 8px; height: 8px; border-radius: 4px;
                     background: root.connected ? Theme.success : root.connecting ? Theme.warning : Theme.muted;
-                    animate background { duration: 180ms; }
                 }
-                if !root.compact : Text {
-                    text: root.connected ? root.label-connected : root.connecting ? root.label-connecting : root.label-disconnected;
-                    color: Theme.muted; font-size: 11px; vertical-alignment: center;
-                }
-            }
-            if !root.compact : Text {
-                text: "ferrox-client 0.1";
-                color: Theme.muted; font-size: 10px;
-            }
-            if !root.compact : Text {
-                text: "Ctrl/⌘ 1–8 pages · Ctrl/⌘ ↵ connect";
-                color: Theme.muted; font-size: 9px;
-                wrap: word-wrap;
             }
         }
     }
 
     Rectangle {
-        x: root.sidebar-width; y: 0; width: parent.width - root.sidebar-width; height: 76px;
+        x: root.sidebar-width; y: 0; width: parent.width - root.sidebar-width; height: root.header-height;
         background: Theme.panel;
-        border-width: 0px;
 
         Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.border; }
 
         HorizontalLayout {
-            padding-left: root.compact ? 16px : 24px;
-            padding-right: root.compact ? 16px : 24px;
+            padding-left: root.compact ? 18px : 26px;
+            padding-right: root.compact ? 18px : 24px;
             spacing: 14px;
 
             VerticalLayout {
-                spacing: 3px;
+                spacing: 2px;
                 alignment: center;
                 Text {
                     text: root.header-title;
                     color: Theme.text;
-                    font-size: 20px; font-weight: 800;
+                    font-size: 21px; font-weight: 750;
                 }
                 HorizontalLayout {
                     spacing: 7px;
                     alignment: start;
                     Rectangle {
-                        width: 7px; height: 7px; border-radius: 4px;
+                        width: 6px; height: 6px; border-radius: 3px;
                         background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
                         animate background { duration: 180ms; }
                     }
                     Text { text: root.status; color: Theme.muted; font-size: 11px; overflow: elide; }
+                    if root.engine != "" && !root.compact : Text {
+                        text: "·";
+                        color: Theme.border;
+                        font-size: 11px;
+                    }
+                    if !root.compact : Text { text: root.engine; color: Theme.muted; font-size: 10px; overflow: elide; }
                 }
-                Text { text: root.engine; color: Theme.muted; font-size: 10px; overflow: elide; visible: root.engine != ""; }
             }
 
             Rectangle { horizontal-stretch: 1; background: transparent; }
 
-            if !root.compact : HorizontalLayout {
-                spacing: 26px;
-                alignment: center;
-                Stat { caption: "DOWNLOAD"; value: root.down-speed; tint: Theme.success; }
-                Stat { caption: "UPLOAD"; value: root.up-speed; tint: Theme.accent; }
-                Stat { caption: "ACTIVE"; value: root.connections; }
+            if !root.compact : Rectangle {
+                height: 40px;
+                border-radius: 9px;
+                background: Theme.panel-alt;
+                border-width: 1px;
+                border-color: Theme.border;
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 14px; spacing: 18px;
+                    alignment: center;
+                    Stat { caption: "DOWN"; value: root.down-speed; tint: Theme.success; }
+                    Rectangle { width: 1px; height: 20px; background: Theme.border; }
+                    Stat { caption: "UP"; value: root.up-speed; tint: Theme.accent; }
+                    Rectangle { width: 1px; height: 20px; background: Theme.border; }
+                    Stat { caption: "ACTIVE"; value: root.connections; }
+                }
             }
 
             PrimaryButton {
                 text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
+                icon: root.connected ? Icons.close : Icons.power;
                 danger: root.connected;
-                width: root.compact ? 112px : 132px;
+                width: root.compact ? 108px : 126px;
                 clicked => {
                     if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
                 }
@@ -733,160 +862,156 @@ export component AppWindow inherits Window {
 
     // Home
     if root.page == 0 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         ScrollView {
             VerticalLayout {
-                padding: 20px; spacing: 14px;
+                padding: 22px; spacing: 14px;
 
                 Card {
-                    min-height: 244px;
+                    min-height: 248px;
                     HorizontalLayout {
-                        padding: 24px; spacing: 24px;
+                        padding: 22px; spacing: 22px;
                         VerticalLayout {
-                            min-width: 300px; horizontal-stretch: 1; spacing: 8px;
-                            HorizontalLayout {
-                                spacing: 8px; alignment: start;
-                                Rectangle {
-                                    width: 9px; height: 9px; border-radius: 5px;
-                                    background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
-                                    animate background { duration: 200ms; }
-                                }
-                                Text {
-                                    text: root.connected ? root.label-protected : root.connecting ? root.label-connecting : root.failed-message != "" ? root.label-failed : root.label-not-protected;
-                                    color: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
-                                    font-size: 10px; font-weight: 800; letter-spacing: 1px;
+                            min-width: 280px; horizontal-stretch: 1; spacing: 8px;
+                            Rectangle {
+                                height: 24px; width: status-row.preferred-width + 20px;
+                                border-radius: 12px;
+                                background: root.connected ? (Theme.dark ? #102c23 : #e4f8ef) : root.connecting ? (Theme.dark ? #352b12 : #fdf4dd) : root.failed-message != "" ? (Theme.dark ? #35151d : #fde8ec) : Theme.panel-alt;
+                                status-row := HorizontalLayout {
+                                    padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
+                                    Rectangle {
+                                        width: 7px; height: 7px; border-radius: 4px;
+                                        background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
+                                        animate background { duration: 200ms; }
+                                    }
+                                    Text {
+                                        text: root.connected ? root.label-protected : root.connecting ? root.label-connecting : root.failed-message != "" ? root.label-failed : root.label-not-protected;
+                                        color: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
+                                        font-size: 10px; font-weight: 750; letter-spacing: 0.8px;
+                                    }
                                 }
                             }
-                            Text { text: root.selected-name; color: Theme.text; font-size: 26px; font-weight: 800; overflow: elide; }
+                            Text { text: root.selected-name; color: Theme.text; font-size: 28px; font-weight: 750; overflow: elide; }
                             Text {
-                                text: root.selected-name == "No profile selected" ? "Import a profile to begin." : root.selected-endpoint + "  ·  " + root.selected-latency;
-                                color: root.selected-latency-color; font-size: 11px; overflow: elide;
+                                text: root.selected-name == "No profile selected" ? "Import a profile or pick a free lane to begin." : root.selected-endpoint + "  ·  " + root.selected-latency;
+                                color: root.selected-latency-color; font-size: 12px; overflow: elide;
                             }
                             Rectangle { vertical-stretch: 1; background: transparent; }
                             HorizontalLayout {
-                                spacing: 10px;
+                                spacing: 8px;
                                 PrimaryButton {
-                                    width: 150px; height: 44px;
+                                    width: 148px; height: 42px;
                                     text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
+                                    icon: root.connected ? Icons.close : Icons.power;
                                     danger: root.connected;
                                     clicked => {
                                         if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
                                     }
                                 }
-                                GhostButton { text: root.label-profiles; height: 44px; clicked => { root.page = 1; } }
+                                GhostButton { text: root.label-profiles; icon: Icons.profiles; height: 42px; clicked => { root.page = 1; } }
+                                GhostButton { text: "Import"; icon: Icons.plus; height: 42px; clicked => { root.show-import = true; } }
+                            }
+                            Text {
+                                text: root.uptime == "0s" ? "Ready to connect" : "Session uptime " + root.uptime;
+                                color: Theme.muted; font-size: 10px;
                             }
                         }
 
                         Rectangle { width: 1px; background: Theme.border; }
 
                         VerticalLayout {
-                            horizontal-stretch: 1.4; spacing: 8px;
+                            horizontal-stretch: 1.25; spacing: 8px;
                             HorizontalLayout {
-                                Text { text: "LIVE THROUGHPUT"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
+                                SectionTitle { text: "LIVE THROUGHPUT"; }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
                                 Text { text: root.uptime; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
                             }
-                            SpeedChart { height: 50px; values: root.down-history; tint: Theme.success; placeholder: "Connect to see live throughput"; }
-                            SpeedChart { height: 50px; values: root.up-history; tint: Theme.accent; }
                             HorizontalLayout {
-                                spacing: 22px;
-                                Stat { caption: "DOWN NOW"; value: root.down-speed; tint: Theme.success; }
-                                Stat { caption: "UP NOW"; value: root.up-speed; tint: Theme.accent; }
-                                Stat { caption: "DOWN TOTAL"; value: root.down-total; tint: Theme.text; }
+                                spacing: 8px; alignment: center;
+                                Text { text: "DOWN"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 34px; }
+                                SpeedChart { horizontal-stretch: 1; height: 42px; values: root.down-history; tint: Theme.success; placeholder: "Connect to see live throughput"; }
+                                Text { text: root.down-speed; color: Theme.success; font-size: 12px; font-weight: 700; width: 74px; horizontal-alignment: right; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px; alignment: center;
+                                Text { text: "UP"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 34px; }
+                                SpeedChart { horizontal-stretch: 1; height: 42px; values: root.up-history; tint: Theme.accent; }
+                                Text { text: root.up-speed; color: Theme.accent; font-size: 12px; font-weight: 700; width: 74px; horizontal-alignment: right; }
+                            }
+                            Rectangle { height: 1px; background: Theme.border; }
+                            HorizontalLayout {
+                                spacing: 20px; alignment: center;
+                                Stat { caption: "DOWNLOADED"; value: root.down-total; tint: Theme.text; }
+                                Stat { caption: "UPLOADED"; value: root.up-total; tint: Theme.text; }
                                 Stat { caption: "ACTIVE"; value: root.connections; }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                GhostButton { text: "Reset"; height: 30px; clicked => { root.reset-stats(); } }
                             }
                         }
                     }
                 }
 
                 Card {
-                    min-height: 228px;
+                    min-height: 118px;
                     VerticalLayout {
                         padding: 18px; spacing: 10px;
                         HorizontalLayout {
-                            Text { text: "FREE LANES"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
+                            spacing: 10px;
+                            SectionTitle { text: "QUICK CONNECT"; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-                            Text { text: "Active: " + root.lane-name; color: Theme.text; font-size: 11px; vertical-alignment: center; }
+                            Text {
+                                text: "Current lane: " + root.lane-name;
+                                color: Theme.muted; font-size: 11px;
+                                width: 180px; horizontal-alignment: right;
+                                vertical-alignment: center; overflow: elide;
+                            }
+                            GhostButton { text: "Lane settings"; width: 116px; height: 30px; clicked => { root.page = 6; } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GhostButton { text: "WARP"; icon: Icons.bolt; width: 104px; clicked => { root.quick-lane(5); } }
+                            GhostButton { text: "Psiphon"; width: 110px; clicked => { root.quick-lane(3); } }
+                            GhostButton { text: "Psiphon CDN"; width: 132px; clicked => { root.quick-lane(4); } }
+                            GhostButton { text: "VeePN"; width: 102px; clicked => { root.quick-lane(2); } }
+                            GhostButton { text: "Foxy"; width: 98px; clicked => { root.quick-lane(1); } }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            GhostButton { text: "Test all"; icon: Icons.play; height: 34px; clicked => { root.test-all(); } }
                         }
                         Text {
-                            text: "One click connects. Region, WARP mode, UDP, and chaining apply to the lane you pick.";
-                            color: Theme.muted; font-size: 11px; wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            GhostButton { text: "WARP"; width: 88px; clicked => { root.quick-lane(5); } }
-                            GhostButton { text: "Psiphon"; width: 96px; clicked => { root.quick-lane(3); } }
-                            GhostButton { text: "Psiphon CDN"; width: 118px; clicked => { root.quick-lane(4); } }
-                            GhostButton { text: "VeePN"; width: 90px; clicked => { root.quick-lane(2); } }
-                            GhostButton { text: "Foxy"; width: 88px; clicked => { root.quick-lane(1); } }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "REGION"; color: Theme.muted; font-size: 10px; font-weight: 700; vertical-alignment: center; }
-                            LineEdit { text <=> root.lane-region; placeholder-text: "auto"; width: 62px; }
-                            ComboBox {
-                                model: root.lane-regions;
-                                width: 176px;
-                                selected(value) => { root.select-lane-region(value); }
-                            }
-                            GhostButton { text: "Fetch"; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            CheckBox { text: "Chain through WARP"; checked <=> root.lane-chain-warp; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "WARP MODE"; color: Theme.muted; font-size: 10px; font-weight: 700; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["Auto", "WireGuard", "MASQUE", "Gool", "Gool classic", "MIM"];
-                                current-index <=> root.lane-warp-mode-index;
-                                width: 132px;
-                            }
-                            Text { text: "UDP"; color: Theme.muted; font-size: 10px; font-weight: 700; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["Lane default", "Direct", "Block", "WARP", "Psiphon", "Psiphon CDN"];
-                                current-index <=> root.lane-udp-index;
-                                width: 132px;
-                            }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            GhostButton { text: "Open lane editor"; clicked => { root.page = 1; } }
+                            text: "One click uses the region, WARP mode, and UDP settings from the lane editor.";
+                            color: Theme.muted; font-size: 10px;
                         }
                     }
                 }
 
                 Card {
-                    min-height: 96px;
-                    VerticalLayout {
-                        padding: 18px; spacing: 10px;
-                        Text { text: "QUICK ACTIONS"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            GhostButton { text: "Import"; clicked => { root.show-import = true; } }
-                            GhostButton { text: "Test all"; clicked => { root.test-all(); } }
-                            GhostButton { text: "Update subscriptions"; clicked => { root.update-all-subscriptions(); } }
-                            GhostButton { text: "Traffic"; clicked => { root.page = 3; } }
-                            GhostButton { text: "Settings"; clicked => { root.page = 6; } }
-                        }
-                    }
-                }
-
-                Card {
-                    min-height: 180px;
+                    min-height: 196px;
                     VerticalLayout {
                         padding: 18px; spacing: 8px;
                         HorizontalLayout {
-                            Text { text: "RECENT ACTIVITY"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
+                            SectionTitle { text: "RECENT ACTIVITY"; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-                            GhostButton { text: "Open logs"; clicked => { root.page = 7; } }
+                            GhostButton { text: "Open logs"; icon: Icons.logs; height: 30px; clicked => { root.page = 7; } }
                         }
                         for entry[idx] in root.recent-logs : Rectangle {
-                            height: 24px;
+                            height: 26px;
                             background: Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt;
-                            border-radius: 5px;
+                            border-radius: 6px;
                             HorizontalLayout {
-                                padding-left: 8px; padding-right: 8px; spacing: 10px; alignment: center;
-                                Text { text: entry.time; color: Theme.muted; font-size: 10px; width: 64px; }
-                                Text { text: entry.level; color: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : Theme.accent; font-size: 10px; width: 44px; }
+                                padding-left: 9px; padding-right: 9px; spacing: 10px; alignment: center;
+                                Text { text: entry.time; color: Theme.muted; font-size: 10px; width: 66px; }
+                                Rectangle {
+                                    width: entry.level == "error" ? 44px : entry.level == "warn" ? 42px : 36px;
+                                    height: 18px; border-radius: 5px;
+                                    background: entry.level == "error" ? (Theme.dark ? #35151d : #fde8ec) : entry.level == "warn" ? (Theme.dark ? #352b12 : #fdf4dd) : Theme.accent-soft;
+                                    Text {
+                                        text: entry.level;
+                                        color: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : Theme.accent;
+                                        font-size: 9px; font-weight: 700;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
                                 Text { text: entry.message; color: Theme.text; font-size: 11px; horizontal-stretch: 1; overflow: elide; }
                             }
                         }
@@ -909,38 +1034,37 @@ export component AppWindow inherits Window {
 
     // Profiles
     if root.page == 1 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
 
         VerticalLayout {
-            padding: 20px;
+            padding: 22px;
             spacing: 12px;
 
             HorizontalLayout {
-                spacing: 10px;
-                alignment: center;
+                spacing: 10px; alignment: start;
                 VerticalLayout {
-                    spacing: 1px;
-                    Text { text: root.profiles.length + " configured profiles"; color: Theme.text; font-size: 13px; font-weight: 600; }
-                    Text { text: "Select, test, or edit a profile before connecting."; color: Theme.muted; font-size: 11px; }
+                    spacing: 2px;
+                    Text { text: root.profiles.length + " profiles"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "Select a profile to connect, test, or edit."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                LineEdit {
-                    width: 220px;
+                LineEdit { height: 36px; vertical-stretch: 0;
+                    width: 210px;
                     text <=> root.profile-filter;
                     placeholder-text: "Search profiles…";
                     edited(text) => { root.filter-profiles(text); }
                     accessible-label: "Search profiles";
                 }
-                ComboBox {
-                    model: ["Sort: name", "Sort: latency", "Sort: protocol", "Sort: recent"];
+                ComboBox { vertical-stretch: 0;
+                    model: ["Name", "Latency", "Protocol", "Recent"];
                     current-index: root.sort-index;
                     selected(value) => { root.sort-index = self.current-index; root.sort-profiles(self.current-index); }
-                    width: 150px;
+                    width: 126px;
                 }
-                GhostButton { text: "Import"; clicked => { root.show-import = true; } }
-                GhostButton { text: "Test all"; clicked => { root.test-all(); } }
-                GhostButton { text: "QR"; clicked => { root.open-qr(root.selected-id); } }
+                GhostButton { text: "QR"; icon: Icons.qr; height: 34px; clicked => { root.open-qr(root.selected-id); } }
+                GhostButton { text: "Test all"; icon: Icons.play; height: 34px; clicked => { root.test-all(); } }
+                PrimaryButton { text: "Import"; icon: Icons.plus; height: 34px; clicked => { root.show-import = true; } }
             }
 
             Card {
@@ -948,14 +1072,15 @@ export component AppWindow inherits Window {
                 ListView {
                     vertical-stretch: 1;
                     for profile[idx] in root.profiles : Rectangle {
-                        height: 66px;
+                        height: 64px;
                         background: profile.selected ? Theme.selected : (row-touch.has-hover ? Theme.hover : transparent);
                         border-radius: 9px;
                         animate background { duration: 100ms; }
 
                         Rectangle {
-                            x: 0; y: 12px; width: 3px; height: 42px; border-radius: 2px;
-                            background: profile.selected ? Theme.accent : transparent;
+                            x: 0; y: 13px; width: profile.selected ? 3px : 0px; height: 38px; border-radius: 2px;
+                            background: Theme.accent;
+                            animate width { duration: 120ms; }
                         }
 
                         row-touch := TouchArea {
@@ -968,12 +1093,12 @@ export component AppWindow inherits Window {
                             alignment: center;
 
                             Rectangle {
-                                width: 46px; height: 30px; border-radius: 8px;
-                                background: profile.enabled ? (Theme.dark ? #22304a : #dbeafe) : Theme.panel-alt;
+                                width: 48px; height: 30px; border-radius: 8px;
+                                background: profile.enabled ? Theme.accent-soft : Theme.panel-alt;
                                 Text {
                                     text: profile.protocol;
                                     color: profile.enabled ? Theme.accent : Theme.muted;
-                                    font-size: 8px; font-weight: 700;
+                                    font-size: 8px; font-weight: 750;
                                     horizontal-alignment: center; vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -982,35 +1107,32 @@ export component AppWindow inherits Window {
                                 spacing: 2px;
                                 alignment: center;
                                 horizontal-stretch: 1;
-                                Text { text: profile.name; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: profile.name; color: Theme.text; font-size: 13px; font-weight: 650; overflow: elide; }
                                 Text { text: profile.endpoint; color: Theme.muted; font-size: 11px; overflow: elide; }
                             }
                             Rectangle {
-                                width: 64px; height: 26px; border-radius: 13px;
+                                width: 62px; height: 24px; border-radius: 7px;
                                 background: Theme.panel-alt;
                                 Text {
                                     text: profile.latency;
                                     color: profile.latency-color;
-                                    font-size: 11px; font-weight: 700;
+                                    font-size: 10px; font-weight: 700;
                                     horizontal-alignment: center; vertical-alignment: center;
                                 }
                             }
-                            Rectangle {
-                                width: 26px; height: 26px; border-radius: 7px;
-                                background: star-touch.has-hover ? Theme.hover : transparent;
-                                Text {
-                                    text: profile.favorite ? "★" : "☆";
-                                    color: profile.favorite ? Theme.warning : Theme.muted;
-                                    font-size: 15px;
-                                    horizontal-alignment: center; vertical-alignment: center;
-                                }
-                                star-touch := TouchArea { clicked => { root.toggle-favorite(profile.id); } }
+                            IconButton {
+                                icon: Icons.star;
+                                label: profile.favorite ? "Remove favorite" : "Favorite";
+                                active: profile.favorite;
+                                clicked => { root.toggle-favorite(profile.id); }
                             }
-                            GhostButton { text: "Edit"; clicked => { root.edit-id = profile.id; root.edit-name = profile.name; root.edit-address = profile.address; root.edit-port = profile.port; root.edit-enabled = profile.enabled; root.show-profile = true; } }
-                            GhostButton { text: "Ping"; clicked => { root.test-latency(profile.id); } }
-                            GhostButton { text: "Delete"; clicked => { root.remove-profile(profile.id); } }
+                            IconButton { icon: Icons.play; label: "Test latency"; clicked => { root.test-latency(profile.id); } }
+                            IconButton {
+                                icon: Icons.edit; label: "Edit profile";
+                                clicked => { root.edit-id = profile.id; root.edit-name = profile.name; root.edit-address = profile.address; root.edit-port = profile.port; root.edit-enabled = profile.enabled; root.show-profile = true; }
+                            }
+                            IconButton { icon: Icons.trash; label: "Delete profile"; danger: true; clicked => { root.remove-profile(profile.id); } }
                         }
-
                     }
                 }
 
@@ -1030,38 +1152,34 @@ export component AppWindow inherits Window {
 
     // Subscriptions
     if root.page == 2 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         VerticalLayout {
-            padding: 20px; spacing: 12px;
+            padding: 22px; spacing: 12px;
             HorizontalLayout {
-                spacing: 10px;
-                alignment: center;
+                spacing: 10px; alignment: start;
                 VerticalLayout {
-                    spacing: 1px;
-                    Text { text: root.subscriptions.length + " subscriptions"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    spacing: 2px;
+                    Text { text: root.subscriptions.length + " subscriptions"; color: Theme.text; font-size: 15px; font-weight: 700; }
                     Text { text: "Scheduled updates keep every profile current."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                GhostButton { text: "Update all"; clicked => { root.update-all-subscriptions(); } }
-                PrimaryButton {
-                    text: "Add";
-                    clicked => {
-                        root.edit-subscription-id = "";
-                        root.subscription-name = "";
-                        root.subscription-url = "";
-                        root.subscription-format = 0;
-                        root.subscription-minutes = 60;
-                        root.show-subscription = true;
-                    }
-                }
+                GhostButton { text: "Update all"; icon: Icons.refresh; height: 34px; clicked => { root.update-all-subscriptions(); } }
+                PrimaryButton { text: "Add subscription"; icon: Icons.plus; height: 34px; clicked => {
+                    root.edit-subscription-id = "";
+                    root.subscription-name = "";
+                    root.subscription-url = "";
+                    root.subscription-format = 0;
+                    root.subscription-minutes = 60;
+                    root.show-subscription = true;
+                } }
             }
             Card {
                 vertical-stretch: 1;
                 ListView {
                     vertical-stretch: 1;
                     for subscription[idx] in root.subscriptions : Rectangle {
-                        height: 72px;
+                        height: 70px;
                         border-radius: 9px;
                         background: sub-touch.has-hover ? Theme.hover : transparent;
                         sub-touch := TouchArea {}
@@ -1069,12 +1187,17 @@ export component AppWindow inherits Window {
                             padding-left: 16px; padding-right: 12px; spacing: 12px; alignment: center;
                             Rectangle {
                                 width: 38px; height: 38px; border-radius: 10px;
-                                background: Theme.panel-alt;
-                                Text { text: "⇄"; color: Theme.accent; font-size: 16px; horizontal-alignment: center; vertical-alignment: center; }
+                                background: Theme.accent-soft;
+                                Icon {
+                                    x: 10px; y: 10px;
+                                    commands: Icons.refresh;
+                                    tint: Theme.accent;
+                                    size: 18px;
+                                }
                             }
                             VerticalLayout {
                                 spacing: 2px; alignment: center; horizontal-stretch: 1;
-                                Text { text: subscription.name; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: subscription.name; color: Theme.text; font-size: 13px; font-weight: 650; overflow: elide; }
                                 Text { text: subscription.url; color: Theme.muted; font-size: 11px; overflow: elide; }
                             }
                             VerticalLayout {
@@ -1085,10 +1208,23 @@ export component AppWindow inherits Window {
                                     color: Theme.muted; font-size: 10px; horizontal-alignment: right;
                                 }
                             }
-                            CheckBox { checked: subscription.enabled; toggled => { root.toggle-subscription(subscription.id); } }
-                            GhostButton { text: "Edit"; clicked => { root.edit-subscription-id = subscription.id; root.subscription-name = subscription.name; root.subscription-url = subscription.url; root.subscription-format = subscription.format == "Clash" ? 1 : subscription.format == "sing-box" ? 2 : 0; root.subscription-minutes = subscription.minutes; root.show-subscription = true; } }
-                            GhostButton { text: "Update"; clicked => { root.update-subscription(subscription.id); } }
-                            GhostButton { text: "Delete"; clicked => { root.remove-subscription(subscription.id); } }
+                            Rectangle {
+                                width: 54px; height: 24px; border-radius: 7px;
+                                background: subscription.enabled ? (Theme.dark ? #102c23 : #e4f8ef) : Theme.panel-alt;
+                                Text {
+                                    text: subscription.enabled ? "Active" : "Paused";
+                                    color: subscription.enabled ? Theme.success : Theme.muted;
+                                    font-size: 10px; font-weight: 650;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                enabled-touch := TouchArea { clicked => { root.toggle-subscription(subscription.id); } }
+                            }
+                            IconButton {
+                                icon: Icons.edit; label: "Edit subscription";
+                                clicked => { root.edit-subscription-id = subscription.id; root.subscription-name = subscription.name; root.subscription-url = subscription.url; root.subscription-format = subscription.format == "Clash" ? 1 : subscription.format == "sing-box" ? 2 : 0; root.subscription-minutes = subscription.minutes; root.show-subscription = true; }
+                            }
+                            IconButton { icon: Icons.refresh; label: "Update subscription"; clicked => { root.update-subscription(subscription.id); } }
+                            IconButton { icon: Icons.trash; label: "Delete subscription"; danger: true; clicked => { root.remove-subscription(subscription.id); } }
                         }
                     }
                 }
@@ -1108,75 +1244,77 @@ export component AppWindow inherits Window {
 
     // Traffic
     if root.page == 3 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         VerticalLayout {
-            padding: 20px; spacing: 12px;
+            padding: 22px; spacing: 12px;
             HorizontalLayout {
-                spacing: 10px; alignment: center;
+                spacing: 10px; alignment: start;
                 VerticalLayout {
-                    spacing: 1px;
-                    Text { text: root.connections + " active connections"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    spacing: 2px;
+                    Text { text: root.connections + " active connections"; color: Theme.text; font-size: 15px; font-weight: 700; }
                     Text { text: "Live traffic metered by the local front."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                GhostButton { text: "Reset"; clicked => { root.reset-stats(); } }
-                GhostButton { text: "Refresh"; clicked => { root.refresh-stats(); } }
+                GhostButton { text: "Reset"; height: 34px; clicked => { root.reset-stats(); } }
+                GhostButton { text: "Refresh"; icon: Icons.refresh; height: 34px; clicked => { root.refresh-stats(); } }
             }
-            HorizontalLayout {
-                spacing: 12px;
-                Card {
-                    horizontal-stretch: 1;
-                    HorizontalLayout {
-                        padding: 16px; spacing: 26px;
-                        Stat { caption: "DOWNLOADED"; value: root.down-total; tint: Theme.success; }
-                        Stat { caption: "UPLOADED"; value: root.up-total; tint: Theme.accent; }
-                        Stat { caption: "ACTIVE"; value: root.connections; }
-                        Stat { caption: "TOTAL"; value: root.total-connections; }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                        Stat { caption: "DOWN NOW"; value: root.down-speed; tint: Theme.success; }
-                        Stat { caption: "UP NOW"; value: root.up-speed; tint: Theme.accent; }
+            Card {
+                HorizontalLayout {
+                    padding: 16px; spacing: 12px;
+                    GridLayout {
+                        spacing: 12px;
+                        Row {
+                            Stat { caption: "DOWNLOADED"; value: root.down-total; tint: Theme.success; }
+                            Stat { caption: "UPLOADED"; value: root.up-total; tint: Theme.accent; }
+                            Stat { caption: "ACTIVE"; value: root.connections; }
+                        }
+                        Row {
+                            Stat { caption: "TOTAL CONNECTIONS"; value: root.total-connections; }
+                            Stat { caption: "DOWN NOW"; value: root.down-speed; tint: Theme.success; }
+                            Stat { caption: "UP NOW"; value: root.up-speed; tint: Theme.accent; }
+                        }
                     }
                 }
             }
             Card {
                 vertical-stretch: 1;
                 VerticalLayout {
-                    padding-top: 10px;
+                    padding-top: 8px;
                     HorizontalLayout {
-                        height: 24px;
-                        padding-left: 14px; padding-right: 14px; spacing: 12px; alignment: center;
-                        Text { text: "TARGET"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; horizontal-stretch: 1; }
-                        Text { text: "AGE"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 76px; horizontal-alignment: right; }
-                        Text { text: "UP"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 86px; horizontal-alignment: right; }
-                        Text { text: "DOWN"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 86px; horizontal-alignment: right; }
+                        height: 30px;
+                        padding-left: 16px; padding-right: 16px; spacing: 12px; alignment: center;
+                        Text { text: "TARGET"; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.6px; horizontal-stretch: 1; }
+                        Text { text: "AGE"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 76px; horizontal-alignment: right; }
+                        Text { text: "UP"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 86px; horizontal-alignment: right; }
+                        Text { text: "DOWN"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 86px; horizontal-alignment: right; }
                     }
-                ListView {
-                    vertical-stretch: 1;
-                    for connection[idx] in root.connections-model : Rectangle {
-                        height: 44px;
-                        border-radius: 7px;
-                        background: conn-touch.has-hover ? Theme.hover : (Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt);
-                        HorizontalLayout {
-                            padding-left: 14px; padding-right: 14px; spacing: 12px; alignment: center;
-                            Text { text: connection.target; color: Theme.text; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
-                            Text { text: connection.age; color: Theme.muted; font-size: 11px; width: 76px; horizontal-alignment: right; }
-                            Text { text: "↑ " + connection.up; color: Theme.accent; font-size: 11px; width: 86px; horizontal-alignment: right; }
-                            Text { text: "↓ " + connection.down; color: Theme.success; font-size: 11px; width: 86px; horizontal-alignment: right; }
-                        }
-                        conn-touch := TouchArea {}
-                    }
-                }
-                if root.connections-model.length == 0 : Rectangle {
-                    background: transparent;
-                    VerticalLayout {
-                        alignment: center;
-                        EmptyState {
-                            title: root.connected ? "No active connections" : "Not connected";
-                            detail: root.connected ? "Traffic appears here as apps use the proxy." : "Connect to start metering traffic.";
+                    ListView {
+                        vertical-stretch: 1;
+                        for connection[idx] in root.connections-model : Rectangle {
+                            height: 42px;
+                            border-radius: 7px;
+                            background: conn-touch.has-hover ? Theme.hover : (Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt);
+                            HorizontalLayout {
+                                padding-left: 16px; padding-right: 16px; spacing: 12px; alignment: center;
+                                Text { text: connection.target; color: Theme.text; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
+                                Text { text: connection.age; color: Theme.muted; font-size: 11px; width: 76px; horizontal-alignment: right; }
+                                Text { text: "↑ " + connection.up; color: Theme.accent; font-size: 11px; width: 86px; horizontal-alignment: right; }
+                                Text { text: "↓ " + connection.down; color: Theme.success; font-size: 11px; width: 86px; horizontal-alignment: right; }
+                            }
+                            conn-touch := TouchArea {}
                         }
                     }
-                }
+                    if root.connections-model.length == 0 : Rectangle {
+                        background: transparent;
+                        VerticalLayout {
+                            alignment: center;
+                            EmptyState {
+                                title: root.connected ? "No active connections" : "Not connected";
+                                detail: root.connected ? "Traffic appears here as apps use the proxy." : "Connect to start metering traffic.";
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1184,47 +1322,68 @@ export component AppWindow inherits Window {
 
     // Routing
     if root.page == 4 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         HorizontalLayout {
-            padding: 20px; spacing: 16px;
+            padding: 22px; spacing: 14px;
             Card {
-                width: 340px;
+                width: 320px;
                 VerticalLayout {
-                    padding: 16px; spacing: 10px;
+                    padding: 18px; spacing: 10px;
                     Text { text: "New rule"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                    Text { text: "Match traffic before it leaves the proxy."; color: Theme.muted; font-size: 10px; wrap: word-wrap; }
                     FieldLabel { text: "MATCH"; }
-                    ComboBox { model: ["Domain", "Domain suffix", "Domain keyword", "IP CIDR", "GeoIP", "Geosite", "Port", "Process", "Network"]; current-index <=> root.route-kind; }
+                    ComboBox { vertical-stretch: 0; model: ["Domain", "Domain suffix", "Domain keyword", "IP CIDR", "GeoIP", "Geosite", "Port", "Process", "Network"]; current-index <=> root.route-kind; }
                     FieldLabel { text: "VALUE"; }
-                    LineEdit { text <=> root.route-value; placeholder-text: "example.com"; }
+                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.route-value; placeholder-text: "example.com"; }
                     FieldLabel { text: "ACTION"; }
-                    ComboBox { model: ["Proxy", "Direct", "Block"]; current-index <=> root.route-action; }
-                    PrimaryButton { text: "Add rule"; clicked => { root.add-route({ kind: root.route-kind, value: root.route-value, action: root.route-action }); root.route-value = ""; } }
+                    ComboBox { vertical-stretch: 0; model: ["Proxy", "Direct", "Block"]; current-index <=> root.route-action; }
+                    PrimaryButton { text: "Add rule"; icon: Icons.plus; clicked => { root.add-route({ kind: root.route-kind, value: root.route-value, action: root.route-action }); root.route-value = ""; } }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                 }
             }
             Card {
                 horizontal-stretch: 1;
                 VerticalLayout {
-                    padding: 16px; spacing: 8px;
-                    Text { text: "Rules"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                    padding: 18px; spacing: 8px;
+                    HorizontalLayout {
+                        Text { text: "Rules"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Text { text: root.routes.length + " configured"; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                    }
                     ListView {
                         vertical-stretch: 1;
                         for route[idx] in root.routes : Rectangle {
-                            height: 42px;
+                            height: 44px;
                             border-radius: 7px;
                             background: route-touch.has-hover ? Theme.hover : transparent;
                             route-touch := TouchArea {}
                             HorizontalLayout {
                                 padding-left: 10px; padding-right: 8px; spacing: 10px; alignment: center;
                                 CheckBox { checked: route.enabled; toggled => { root.toggle-route(idx); } }
-                                Text { text: route.kind; color: Theme.muted; font-size: 11px; width: 92px; }
+                                Text { text: route.kind; color: Theme.muted; font-size: 10px; width: 92px; }
                                 Text { text: route.value; color: Theme.text; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
-                                Text { text: route.action; color: route.action == "Block" ? Theme.danger : route.action == "Direct" ? Theme.warning : Theme.success; font-size: 11px; font-weight: 600; width: 54px; }
-                                GhostButton { text: "↑"; min-width: 30px; enabled: idx > 0; clicked => { root.move-route(idx, -1); } }
-                                GhostButton { text: "↓"; min-width: 30px; enabled: idx < root.routes.length - 1; clicked => { root.move-route(idx, 1); } }
-                                GhostButton { text: "Remove"; clicked => { root.remove-route(idx); } }
+                                Rectangle {
+                                    width: 56px; height: 22px; border-radius: 6px;
+                                    background: route.action == "Block" ? (Theme.dark ? #35151d : #fde8ec) : route.action == "Direct" ? (Theme.dark ? #352b12 : #fdf4dd) : (Theme.dark ? #102c23 : #e4f8ef);
+                                    Text {
+                                        text: route.action;
+                                        color: route.action == "Block" ? Theme.danger : route.action == "Direct" ? Theme.warning : Theme.success;
+                                        font-size: 9px; font-weight: 700;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
+                                IconButton { icon: Icons.up; label: "Move rule up"; enabled: idx > 0; clicked => { root.move-route(idx, -1); } }
+                                IconButton { icon: Icons.down; label: "Move rule down"; enabled: idx < root.routes.length - 1; clicked => { root.move-route(idx, 1); } }
+                                IconButton { icon: Icons.trash; label: "Remove rule"; danger: true; clicked => { root.remove-route(idx); } }
                             }
+                        }
+                    }
+                    if root.routes.length == 0 : Rectangle {
+                        background: transparent;
+                        VerticalLayout {
+                            alignment: center;
+                            EmptyState { title: "No routing rules"; detail: "Add a rule to override how matching traffic is handled."; }
                         }
                     }
                 }
@@ -1234,35 +1393,57 @@ export component AppWindow inherits Window {
 
     // DNS
     if root.page == 5 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         ScrollView {
             VerticalLayout {
-                padding: 20px; spacing: 12px;
-                Text { text: "Resolver behavior for the local front"; color: Theme.text; font-size: 13px; font-weight: 600; }
-                Card {
+                padding: 22px; spacing: 12px;
+                HorizontalLayout {
+                    spacing: 10px; alignment: start;
                     VerticalLayout {
-                        padding: 16px; spacing: 10px;
-                        FieldLabel { text: "PLAIN SERVERS (comma separated)"; }
-                        LineEdit { text <=> root.dns-servers; placeholder-text: "1.1.1.1, 8.8.8.8"; }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            GhostButton { text: "Cloudflare"; clicked => { root.dns-servers = "1.1.1.1, 1.0.0.1"; root.dns-doh = "https://cloudflare-dns.com/dns-query"; } }
-                            GhostButton { text: "Google"; clicked => { root.dns-servers = "8.8.8.8, 8.8.4.4"; root.dns-doh = "https://dns.google/dns-query"; } }
-                            GhostButton { text: "Quad9"; clicked => { root.dns-servers = "9.9.9.9, 149.112.112.112"; root.dns-doh = "https://dns.quad9.net/dns-query"; } }
-                            GhostButton { text: "Clear"; clicked => { root.dns-servers = ""; root.dns-doh = ""; root.dns-dot = ""; } }
+                        spacing: 2px;
+                        Text { text: "Resolver"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        Text { text: "How the local front resolves names before dialing."; color: Theme.muted; font-size: 11px; }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    PrimaryButton { text: "Save DNS"; icon: Icons.check; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split }); } }
+                }
+                Card {
+                    height: 360px; vertical-stretch: 0;
+                    HorizontalLayout {
+                        padding: 18px; spacing: 24px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 7px;
+                            FieldLabel { vertical-stretch: 0; text: "PLAIN SERVERS (COMMA SEPARATED)"; }
+                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.dns-servers; placeholder-text: "1.1.1.1, 8.8.8.8"; }
+                            FieldLabel { vertical-stretch: 0; text: "DNS OVER HTTPS"; }
+                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.dns-doh; placeholder-text: "https://cloudflare-dns.com/dns-query"; }
+                            FieldLabel { vertical-stretch: 0; text: "DNS OVER TLS"; }
+                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.dns-dot; placeholder-text: "tls://1.1.1.1"; }
+                            Rectangle { vertical-stretch: 1; background: transparent; }
                         }
-                        FieldLabel { text: "DNS OVER HTTPS"; }
-                        LineEdit { text <=> root.dns-doh; placeholder-text: "https://cloudflare-dns.com/dns-query"; }
-                        FieldLabel { text: "DNS OVER TLS"; }
-                        LineEdit { text <=> root.dns-dot; placeholder-text: "tls://1.1.1.1"; }
-                        HorizontalLayout {
-                            spacing: 18px;
+                        Rectangle { width: 1px; background: Theme.border; }
+                        VerticalLayout {
+                            width: 250px; spacing: 8px;
+                            SectionTitle { text: "PRESETS"; }
+                            GridLayout {
+                                spacing: 6px;
+                                Row {
+                                    GhostButton { text: "Cloudflare"; height: 30px; clicked => { root.dns-servers = "1.1.1.1, 1.0.0.1"; root.dns-doh = "https://cloudflare-dns.com/dns-query"; } }
+                                    GhostButton { text: "Google"; height: 30px; clicked => { root.dns-servers = "8.8.8.8, 8.8.4.4"; root.dns-doh = "https://dns.google/dns-query"; } }
+                                }
+                                Row {
+                                    GhostButton { text: "Quad9"; height: 30px; clicked => { root.dns-servers = "9.9.9.9, 149.112.112.112"; root.dns-doh = "https://dns.quad9.net/dns-query"; } }
+                                    GhostButton { text: "Clear"; height: 30px; clicked => { root.dns-servers = ""; root.dns-doh = ""; root.dns-dot = ""; } }
+                                }
+                            }
+                            Rectangle { height: 1px; background: Theme.border; }
                             CheckBox { text: "Fake DNS"; checked <=> root.dns-fake; }
-                            CheckBox { text: "Cache"; checked <=> root.dns-cache; }
+                            CheckBox { text: "Cache responses"; checked <=> root.dns-cache; }
                             CheckBox { text: "Split DNS"; checked <=> root.dns-split; }
+                            Rectangle { vertical-stretch: 1; background: transparent; }
+                            Text { text: "DoH and DoT take priority when both are set."; color: Theme.muted; font-size: 10px; wrap: word-wrap; }
                         }
-                        PrimaryButton { text: "Save DNS"; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split }); } }
                     }
                 }
             }
@@ -1271,222 +1452,24 @@ export component AppWindow inherits Window {
 
     // Settings
     if root.page == 6 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         ScrollView {
             VerticalLayout {
-                padding: 20px; spacing: 12px;
-                Text { text: "Connection, runtime, and startup preferences"; color: Theme.text; font-size: 13px; font-weight: 600; }
-
-                Card {
-                    VerticalLayout {
-                        padding: 16px; spacing: 10px;
-                        Text { text: "Appearance"; color: Theme.text; font-size: 14px; font-weight: 700; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "LANGUAGE"; }
-                                ComboBox {
-                                    width: 100%;
-                                    model: ["English", "فارسی", "中文", "Русский", "Español", "العربية"];
-                                    current-index <=> root.language-index;
-                                    selected(value) => { root.set-language(value); }
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "THEME"; }
-                                ComboBox {
-                                    width: 100%;
-                                    model: ["System", "Light", "Dark"];
-                                    current-index <=> root.theme-index;
-                                    selected(value) => {
-                                        root.set-theme(value);
-                                        Theme.force-dark = value == "Dark";
-                                        Theme.force-light = value == "Light";
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Card {
-                    VerticalLayout {
-                        padding: 16px; spacing: 10px;
-                        Text { text: "Connection"; color: Theme.text; font-size: 14px; font-weight: 700; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "MODE"; }
-                                ComboBox { width: 100%; model: ["System proxy", "TUN", "Manual"]; current-index <=> root.mode-index; selected(value) => { root.set-mode(value); } }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "SOCKS PORT"; }
-                                SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "HTTP PORT"; }
-                                SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "ENGINE PORT (0 = auto)"; }
-                                SpinBox { width: 100%; value <=> root.engine-port; minimum: 0; maximum: 65535; }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 18px;
-                            CheckBox { text: "Allow LAN"; checked <=> root.allow-lan; }
-                            CheckBox { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
-                            CheckBox { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
-                        }
-                        VerticalLayout {
-                            FieldLabel { text: "TUN BYPASS (CIDR, COMMA SEPARATED)"; }
-                            LineEdit { text <=> root.tun-exclude; placeholder-text: "192.168.0.0/16, 10.0.0.0/8"; }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "ENGINE PATH"; }
-                                LineEdit { width: 100%; text <=> root.engine-path; placeholder-text: "ferrox-app"; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "SING-BOX PATH"; }
-                                LineEdit { width: 100%; text <=> root.singbox-path; placeholder-text: "sing-box"; }
-                            }
-                        }
-                        FieldLabel { text: "LATENCY URL"; }
-                        LineEdit { text <=> root.latency-url; }
-                        FieldLabel { text: "UPDATE MANIFEST URL"; }
-                        LineEdit { text <=> root.update-url; placeholder-text: "https://example.com/ferrox-version.txt"; }
-                    }
-                }
-
-                Card {
-                    VerticalLayout {
-                        padding: 16px; spacing: 10px;
-                        Text { text: "Connection lane"; color: Theme.text; font-size: 14px; font-weight: 700; }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "LANE"; }
-                                ComboBox {
-                                    width: 100%;
-                                    model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "WARP"];
-                                    current-index <=> root.lane-kind-index;
-                                    selected(value) => { root.fetch-lane-regions(root.lane-kind-index); }
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "REGION / COUNTRY"; }
-                                LineEdit { width: 100%; text <=> root.lane-region; placeholder-text: "US"; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "CITY"; }
-                                LineEdit { width: 100%; text <=> root.lane-city; placeholder-text: "SFO"; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "REGIONS"; }
-                                ComboBox {
-                                    width: 100%;
-                                    model: root.lane-regions;
-                                    selected(value) => { root.select-lane-region(value); }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "FOXY CARRIER"; }
-                                ComboBox { width: 100%; model: ["auto", "h2", "h1", "h3"]; current-index <=> root.lane-carrier-index; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "WARP MODE"; }
-                                ComboBox { width: 100%; model: ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"]; current-index <=> root.lane-warp-mode-index; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "UDP VIA"; }
-                                ComboBox { width: 100%; model: ["Lane default", "direct", "block", "warp", "psiphon", "psiphon-cdn"]; current-index <=> root.lane-udp-index; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "CHAIN"; }
-                                CheckBox { text: "Through WARP"; checked <=> root.lane-chain-warp; }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "FOXY EMAIL"; }
-                                LineEdit { width: 100%; text <=> root.foxy-email; placeholder-text: "you@example.com"; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "FOXY PASSWORD"; }
-                                LineEdit { width: 100%; text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                FieldLabel { text: "ACCOUNT"; }
-                                PrimaryButton { width: 100%; text: "Save account"; clicked => { root.save-foxy-account(); } }
-                            }
-                            Text {
-                                text: "Or paste a foxy link / config into Import.";
-                                color: Theme.muted;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                                wrap: word-wrap;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            GhostButton { text: "Refresh regions"; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
-                            PrimaryButton { text: "Apply lane"; clicked => { root.apply-lane(); } }
-                            Text { text: "Selecting a profile returns to Profiles."; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
-                        }
-                    }
-                }
-
-                Card {
-                    VerticalLayout {
-                        padding: 16px; spacing: 10px;
-                        Text { text: "Startup"; color: Theme.text; font-size: 14px; font-weight: 700; }
-                        HorizontalLayout {
-                            spacing: 18px;
-                            CheckBox { text: "Launch at login"; checked <=> root.autostart; }
-                            CheckBox { text: "Start minimized"; checked <=> root.start-minimized; }
-                        }
-                        HorizontalLayout {
-                            spacing: 18px;
-                            CheckBox { text: "Connect on launch"; checked <=> root.auto-connect; }
-                            CheckBox { text: "Reconnect automatically"; checked <=> root.auto-reconnect; }
-                        }
-                        FieldLabel { text: "AUTO-UPDATE SUBSCRIPTIONS (minutes, 0 = off)"; }
-                        SpinBox { value <=> root.auto-update-minutes; minimum: 0; maximum: 10080; }
-                        FieldLabel { text: "LOG LEVEL"; }
-                        ComboBox { model: ["trace", "debug", "info", "warn", "error"]; current-index <=> root.log-level-index; }
-                    }
-                }
-
+                padding: 22px; spacing: 12px;
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: 10px; alignment: start;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Preferences"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        Text { text: "Connection, runtime, lane, and startup behavior."; color: Theme.muted; font-size: 11px; }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    GhostButton { text: "Raw config"; height: 34px; clicked => { root.show-config = true; } }
                     PrimaryButton {
                         text: "Save settings";
+                        icon: Icons.check;
+                        height: 34px;
                         clicked => {
                             root.save-settings({
                                 language: root.language-index,
@@ -1512,11 +1495,244 @@ export component AppWindow inherits Window {
                             });
                         }
                     }
-                    GhostButton { text: "Check updates"; clicked => { root.check-update(); } }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        Text { text: "Appearance"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        GridLayout {
+                            spacing: 12px;
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "LANGUAGE"; }
+                                    ComboBox { vertical-stretch: 0;
+                                        width: 100%;
+                                        model: ["English", "فارسی", "中文", "Русский", "Español", "العربية"];
+                                        current-index <=> root.language-index;
+                                        selected(value) => { root.set-language(value); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "THEME"; }
+                                    ComboBox { vertical-stretch: 0;
+                                        width: 100%;
+                                        model: ["System", "Light", "Dark"];
+                                        current-index <=> root.theme-index;
+                                        selected(value) => {
+                                            root.set-theme(value);
+                                            Theme.force-dark = value == "Dark";
+                                            Theme.force-light = value == "Light";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        Text { text: "Network"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        GridLayout {
+                            spacing: 12px;
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "MODE"; }
+                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["System proxy", "TUN", "Manual"]; current-index <=> root.mode-index; selected(value) => { root.set-mode(value); } }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "SOCKS PORT"; }
+                                    SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "HTTP PORT"; }
+                                    SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "ENGINE PORT (0 = AUTO)"; }
+                                    SpinBox { width: 100%; value <=> root.engine-port; minimum: 0; maximum: 65535; }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            CheckBox { text: "Allow LAN"; checked <=> root.allow-lan; }
+                            CheckBox { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
+                            CheckBox { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+                        VerticalLayout {
+                            spacing: 5px;
+                            FieldLabel { text: "TUN BYPASS (CIDR, COMMA SEPARATED)"; }
+                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.tun-exclude; placeholder-text: "192.168.0.0/16, 10.0.0.0/8"; }
+                        }
+                        GridLayout {
+                            spacing: 12px;
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "ENGINE PATH"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.engine-path; placeholder-text: "ferrox-app"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "SING-BOX PATH"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.singbox-path; placeholder-text: "sing-box"; }
+                                }
+                            }
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "LATENCY TEST URL"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.latency-url; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "UPDATE MANIFEST URL"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.update-url; placeholder-text: "https://example.com/ferrox-version.txt"; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "Connection lane"; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            GhostButton { text: "Refresh regions"; icon: Icons.refresh; height: 30px; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
+                            PrimaryButton { text: "Apply lane"; height: 30px; clicked => { root.apply-lane(); } }
+                        }
+                        GridLayout {
+                            spacing: 12px;
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "LANE"; }
+                                    ComboBox { vertical-stretch: 0;
+                                        width: 100%;
+                                        model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "WARP"];
+                                        current-index <=> root.lane-kind-index;
+                                        selected(value) => { root.fetch-lane-regions(root.lane-kind-index); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "REGION / COUNTRY"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.lane-region; placeholder-text: "US"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "CITY"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.lane-city; placeholder-text: "SFO"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "AVAILABLE REGIONS"; }
+                                    ComboBox { vertical-stretch: 0;
+                                        width: 100%;
+                                        model: root.lane-regions;
+                                        selected(value) => { root.select-lane-region(value); }
+                                    }
+                                }
+                            }
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "FOXY CARRIER"; }
+                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["auto", "h2", "h1", "h3"]; current-index <=> root.lane-carrier-index; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "WARP MODE"; }
+                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"]; current-index <=> root.lane-warp-mode-index; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "UDP VIA"; }
+                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["Lane default", "direct", "block", "warp", "psiphon", "psiphon-cdn"]; current-index <=> root.lane-udp-index; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "CHAIN"; }
+                                    CheckBox { text: "Through WARP"; checked <=> root.lane-chain-warp; }
+                                }
+                            }
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "FOXY EMAIL"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.foxy-email; placeholder-text: "you@example.com"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "FOXY PASSWORD"; }
+                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "ACCOUNT"; }
+                                    PrimaryButton { width: 100%; text: "Save account"; clicked => { root.save-foxy-account(); } }
+                                }
+                                Text {
+                                    text: "Or paste a foxy link / config into Import.";
+                                    color: Theme.muted;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        Text { text: "Startup & diagnostics"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        GridLayout {
+                            spacing: 10px;
+                            Row {
+                                CheckBox { text: "Launch at login"; checked <=> root.autostart; }
+                                CheckBox { text: "Start minimized"; checked <=> root.start-minimized; }
+                                CheckBox { text: "Connect on launch"; checked <=> root.auto-connect; }
+                            }
+                            Row {
+                                CheckBox { text: "Reconnect automatically"; checked <=> root.auto-reconnect; }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "AUTO-UPDATE (MIN)"; }
+                                    SpinBox { value <=> root.auto-update-minutes; minimum: 0; maximum: 10080; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "LOG LEVEL"; }
+                                    ComboBox { vertical-stretch: 0; model: ["trace", "debug", "info", "warn", "error"]; current-index <=> root.log-level-index; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    GhostButton { text: "Check updates"; icon: Icons.refresh; clicked => { root.check-update(); } }
                     GhostButton { text: "Backup"; clicked => { root.backup(); } }
                     GhostButton { text: "Restore"; clicked => { root.show-restore = true; } }
                     GhostButton { text: "Export profiles"; clicked => { root.export-profiles(root.import-path-value); } }
-                    GhostButton { text: "Raw config"; clicked => { root.show-config = true; } }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Text { text: "Settings apply to new connections."; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
                 }
             }
         }
@@ -1524,49 +1740,55 @@ export component AppWindow inherits Window {
 
     // Logs
     if root.page == 7 : Rectangle {
-        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
         background: Theme.bg;
         VerticalLayout {
-            padding: 20px; spacing: 12px;
+            padding: 22px; spacing: 12px;
             HorizontalLayout {
-                spacing: 10px; alignment: center;
+                spacing: 10px; alignment: start;
                 VerticalLayout {
-                    spacing: 1px;
-                    Text { text: root.logs.length + " log entries"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    spacing: 2px;
+                    Text { text: root.logs.length + " log entries"; color: Theme.text; font-size: 15px; font-weight: 700; }
                     Text { text: "Filter, copy, or clear core and connection events."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                LineEdit {
-                    width: 200px;
+                LineEdit { height: 36px; vertical-stretch: 0;
+                    width: 210px;
                     text <=> root.log-filter;
                     placeholder-text: "Search logs…";
                     edited(text) => { root.filter-logs(text); }
                     accessible-label: "Search logs";
                 }
-                ComboBox {
+                ComboBox { vertical-stretch: 0;
                     model: ["All levels", "Error", "Warn", "Info", "Debug", "Trace"];
                     current-index: root.log-level-filter;
                     selected(value) => { root.log-level-filter = self.current-index; root.set-log-level-filter(self.current-index); }
-                    width: 132px;
+                    width: 126px;
                 }
-                GhostButton { text: "Copy"; clicked => { root.copy-logs(); } }
-                GhostButton { text: "Clear"; clicked => { root.clear-logs(); } }
+                GhostButton { text: "Copy"; icon: Icons.copy; height: 34px; clicked => { root.copy-logs(); } }
+                GhostButton { text: "Clear"; icon: Icons.trash; height: 34px; clicked => { root.clear-logs(); } }
             }
             Card {
                 vertical-stretch: 1;
                 ListView {
                     vertical-stretch: 1;
                     for entry[idx] in root.logs : Rectangle {
-                        height: 30px;
+                        height: 32px;
                         background: Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt;
                         HorizontalLayout {
                             padding-left: 12px; padding-right: 12px; spacing: 10px; alignment: center;
-                            Rectangle {
-                                width: 6px; height: 6px; border-radius: 3px;
-                                background: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : entry.level == "debug" ? Theme.muted : Theme.accent;
-                            }
                             Text { text: entry.time; color: Theme.muted; font-size: 10px; width: 66px; }
-                            Text { text: entry.level; color: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : Theme.accent; font-size: 10px; width: 44px; }
+                            Rectangle {
+                                width: entry.level == "error" ? 44px : entry.level == "warn" ? 40px : 34px;
+                                height: 18px; border-radius: 5px;
+                                background: entry.level == "error" ? (Theme.dark ? #35151d : #fde8ec) : entry.level == "warn" ? (Theme.dark ? #352b12 : #fdf4dd) : entry.level == "debug" ? Theme.panel-alt : Theme.accent-soft;
+                                Text {
+                                    text: entry.level;
+                                    color: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : entry.level == "debug" ? Theme.muted : Theme.accent;
+                                    font-size: 9px; font-weight: 700;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                            }
                             Text { text: entry.source; color: Theme.muted; font-size: 10px; width: 78px; overflow: elide; }
                             Text { text: entry.message; color: Theme.text; font-size: 11px; horizontal-stretch: 1; overflow: elide; }
                         }
@@ -1603,9 +1825,9 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             horizontal-stretch: 1; spacing: 5px;
                             FieldLabel { text: "EMAIL"; }
-                            LineEdit { text <=> root.foxy-email; placeholder-text: "you@example.com"; }
+                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.foxy-email; placeholder-text: "you@example.com"; }
                             FieldLabel { text: "PASSWORD"; }
-                            LineEdit { text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
+                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
                         }
                         VerticalLayout {
                             horizontal-stretch: 1; spacing: 5px;
@@ -1660,7 +1882,7 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         GhostButton { text: "Paste clipboard"; clicked => { root.paste-clipboard(); } }
                         GhostButton { text: "Import file"; clicked => { root.import-file(root.import-path-value); root.show-import = false; } }
-                        LineEdit { text <=> root.import-path-value; placeholder-text: "/path/to/file"; horizontal-stretch: 1; }
+                        LineEdit { height: 38px; vertical-stretch: 0; text <=> root.import-path-value; placeholder-text: "/path/to/file"; horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -1685,11 +1907,11 @@ export component AppWindow inherits Window {
                     padding: 20px; spacing: 10px;
                     Text { text: root.edit-subscription-id == "" ? "Add subscription" : "Edit subscription"; color: Theme.text; font-size: 18px; font-weight: 800; }
                     FieldLabel { text: "NAME"; }
-                    LineEdit { text <=> root.subscription-name; placeholder-text: "My provider"; }
+                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.subscription-name; placeholder-text: "My provider"; }
                     FieldLabel { text: "URL"; }
-                    LineEdit { text <=> root.subscription-url; placeholder-text: "https://…"; }
+                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.subscription-url; placeholder-text: "https://…"; }
                     FieldLabel { text: "FORMAT"; }
-                    ComboBox { model: ["Auto (v2rayN)", "Clash", "sing-box"]; current-index: root.subscription-format; selected(value) => { root.subscription-format = self.current-index; } }
+                    ComboBox { vertical-stretch: 0; model: ["Auto (v2rayN)", "Clash", "sing-box"]; current-index: root.subscription-format; selected(value) => { root.subscription-format = self.current-index; } }
                     FieldLabel { text: "AUTO-UPDATE MINUTES (0 = off)"; }
                     SpinBox { value <=> root.subscription-minutes; minimum: 0; maximum: 10080; }
                     HorizontalLayout {
@@ -1728,7 +1950,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px; alignment: center;
                         Text { text: "FORMAT"; color: Theme.muted; font-size: 10px; font-weight: 700; }
-                        ComboBox { model: ["JSON", "YAML"]; current-index: root.config-format-index; width: 110px; }
+                        ComboBox { vertical-stretch: 0; model: ["JSON", "YAML"]; current-index: root.config-format-index; width: 110px; }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                     }
                     TextEdit { vertical-stretch: 1; text <=> root.config-text; }
@@ -1756,7 +1978,7 @@ export component AppWindow inherits Window {
                     padding: 20px; spacing: 10px;
                     Text { text: "Restore"; color: Theme.text; font-size: 18px; font-weight: 800; }
                     FieldLabel { text: "BACKUP PATH"; }
-                    LineEdit { text <=> root.restore-path; placeholder-text: "/path/to/ferrox-backup.json"; }
+                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.restore-path; placeholder-text: "/path/to/ferrox-backup.json"; }
                     HorizontalLayout {
                         spacing: 8px;
                         Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -1780,9 +2002,9 @@ export component AppWindow inherits Window {
                     padding: 20px; spacing: 10px;
                     Text { text: "Edit profile"; color: Theme.text; font-size: 18px; font-weight: 800; }
                     FieldLabel { text: "NAME"; }
-                    LineEdit { text <=> root.edit-name; placeholder-text: "Profile name"; }
+                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.edit-name; placeholder-text: "Profile name"; }
                     FieldLabel { text: "SERVER"; }
-                    LineEdit { text <=> root.edit-address; placeholder-text: "example.com"; }
+                    LineEdit { height: 38px; vertical-stretch: 0; text <=> root.edit-address; placeholder-text: "example.com"; }
                     HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
@@ -1843,7 +2065,7 @@ export component AppWindow inherits Window {
     }
 
     if root.toast != "" : Toast {
-        x: parent.width - 444px; y: 92px; width: 420px;
+        x: parent.width - 444px; y: root.header-height + 16px; width: 420px;
         message: root.toast;
         level: root.toast-level;
     }
