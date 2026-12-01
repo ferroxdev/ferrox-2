@@ -331,7 +331,12 @@ impl VlessLink {
         out: &mut [u8],
     ) -> usize {
         let addr = carries_address(command).then(|| Addr::of(target_host));
-        let need = self.request_command_len(command, target_host);
+        // The length is derived from the address already parsed for the write, so the host is not scanned twice.
+        let head = 1 + 16 + self.addons_len() + 1;
+        let need = match &addr {
+            Some(addr) => head + 2 + addr.wire_len(),
+            None => head,
+        };
         assert!(out.len() >= need, "vless header buffer too short");
         let mut at = 0;
         let written = self.write_request(command, addr, target_port, |bytes| {
