@@ -1,7 +1,7 @@
 // The Slint frontend. It renders only what the service sends and forwards every
 // user action as a callback; no socket, file or engine handle appears here.
 
-import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, SpinBox, TextEdit } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ListView, Palette, ScrollView, SpinBox, TextEdit } from "std-widgets.slint";
 
 export struct ProfileRow {
     id: string,
@@ -134,7 +134,7 @@ export global Icons {
     out property <string> traffic: "M 3 12 H 7 L 10 4 L 14 20 L 17 12 H 21";
     out property <string> routing: "M 4 21 V 14 M 4 10 V 3 M 12 21 V 12 M 12 8 V 3 M 20 21 V 16 M 20 12 V 3 M 1 14 H 7 M 9 8 H 15 M 17 16 H 23";
     out property <string> dns: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 3 12 H 21 M 12 3 C 15 6 16 9 16 12 C 16 15 15 18 12 21 C 9 18 8 15 8 12 C 8 9 9 6 12 3 Z";
-    out property <string> settings: "M 4 21 V 14 M 4 10 V 3 M 12 21 V 12 M 12 8 V 3 M 20 21 V 16 M 20 12 V 3 M 1 14 H 7 M 9 8 H 15 M 17 16 H 23";
+    out property <string> settings: "M 12 8 A 4 4 0 1 0 12 16 A 4 4 0 1 0 12 8 Z M 12 2 V 5 M 12 19 V 22 M 2 12 H 5 M 19 12 H 22 M 4.9 4.9 L 7 7 M 17 17 L 19.1 19.1 M 19.1 4.9 L 17 7 M 7 17 L 4.9 19.1";
     out property <string> logs: "M 9 6 H 21 M 9 12 H 21 M 9 18 H 21 M 3.5 6 H 3.51 M 3.5 12 H 3.51 M 3.5 18 H 3.51";
     out property <string> power: "M 12 3 V 12 M 7.1 6.1 A 8 8 0 1 0 16.9 6.1";
     out property <string> search: "M 11 4 A 7 7 0 1 0 11 18 A 7 7 0 1 0 11 4 Z M 16.2 16.2 L 21 21";
@@ -225,6 +225,7 @@ component NavButton inherits Rectangle {
         font-weight: root.active ? 700 : 500;
         vertical-alignment: center;
     }
+    if root.compact : Tooltip { text: @markdown("\{root.label}"); }
     touch := TouchArea { clicked => { root.clicked(); } }
 }
 
@@ -233,6 +234,7 @@ component PrimaryButton inherits Rectangle {
     in property <string> icon: "";
     in property <bool> enabled: true;
     in property <bool> danger: false;
+    in property <string> tooltip: "";
     callback clicked();
     height: 38px;
     min-width: 92px;
@@ -260,8 +262,10 @@ component PrimaryButton inherits Rectangle {
     }
     HorizontalLayout {
         width: 100%; height: 100%;
+        padding-left: 14px; padding-right: 14px;
         spacing: 7px;
         alignment: center;
+        cross-axis-alignment: center;
         if root.icon != "" : Icon {
             commands: root.icon;
             tint: root.enabled ? Theme.on-accent : Theme.muted;
@@ -276,6 +280,7 @@ component PrimaryButton inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    if root.tooltip != "" : Tooltip { text: @markdown("\{root.tooltip}"); }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
@@ -283,6 +288,7 @@ component GhostButton inherits Rectangle {
     in property <string> text;
     in property <string> icon: "";
     in property <bool> enabled: true;
+    in property <string> tooltip: "";
     callback clicked();
     height: 34px;
     min-width: 72px;
@@ -310,8 +316,10 @@ component GhostButton inherits Rectangle {
     }
     HorizontalLayout {
         width: 100%; height: 100%;
+        padding-left: 12px; padding-right: 12px;
         spacing: 6px;
         alignment: center;
+        cross-axis-alignment: center;
         if root.icon != "" : Icon {
             commands: root.icon;
             tint: root.enabled ? Theme.muted : Theme.muted;
@@ -326,6 +334,7 @@ component GhostButton inherits Rectangle {
             vertical-alignment: center;
         }
     }
+    if root.tooltip != "" : Tooltip { text: @markdown("\{root.tooltip}"); }
     touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
@@ -351,6 +360,7 @@ component IconButton inherits Rectangle {
         tint: root.enabled ? root.tint : Theme.border;
         size: 15px;
     }
+    Tooltip { text: @markdown("\{root.label}"); }
     icon-touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
 }
 
@@ -385,8 +395,39 @@ component Stat inherits VerticalLayout {
     in property <string> value;
     in property <color> tint: Theme.text;
     spacing: 2px;
-    Text { text: root.caption; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.7px; }
+    Text { text: root.caption; color: Theme.muted; font-size: 11px; font-weight: 700; letter-spacing: 0.7px; }
     Text { text: root.value; color: root.tint; font-size: 19px; font-weight: 700; }
+}
+
+component HeaderMetric inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> glyph: "";
+    in property <color> tint: Theme.text;
+    height: 38px;
+    border-radius: 10px;
+    background: Theme.panel-alt;
+    border-width: 1px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 13px;
+        spacing: 7px;
+        alignment: center;
+        cross-axis-alignment: center;
+        if root.glyph != "" : Text {
+            text: root.glyph;
+            color: root.tint;
+            font-size: 13px;
+            font-weight: 800;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            spacing: 0px;
+            alignment: center;
+            Text { text: root.caption; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.6px; }
+            Text { text: root.value; color: root.tint; font-size: 13px; font-weight: 750; }
+        }
+    }
 }
 
 component EmptyState inherits VerticalLayout {
@@ -396,6 +437,51 @@ component EmptyState inherits VerticalLayout {
     spacing: 6px;
     Text { text: root.title; color: Theme.text; font-size: 14px; font-weight: 650; horizontal-alignment: center; }
     Text { text: root.detail; color: Theme.muted; font-size: 11px; horizontal-alignment: center; wrap: word-wrap; }
+}
+
+component Toggle inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    height: 30px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-action-default => { root.checked = !root.checked; root.toggled(root.checked); }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        cross-axis-alignment: center;
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        Rectangle {
+            width: 34px;
+            height: 20px;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            background: root.checked ? Theme.accent : Theme.panel-alt;
+            animate background { duration: 120ms; }
+            Rectangle {
+                x: root.checked ? 17px : 3px;
+                y: 3px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: root.checked ? Theme.on-accent : Theme.muted;
+                animate x { duration: 120ms; }
+            }
+        }
+    }
+    toggle-touch := TouchArea {
+        clicked => { root.checked = !root.checked; root.toggled(root.checked); }
+    }
 }
 
 component Toast inherits Rectangle {
@@ -459,7 +545,7 @@ component SpeedChart inherits Rectangle {
         height: parent.height;
         text: root.placeholder;
         color: Theme.muted;
-        font-size: 10px;
+        font-size: 11px;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -713,7 +799,7 @@ export component AppWindow inherits Window {
             spacing: 4px;
 
             HorizontalLayout {
-                spacing: 10px; alignment: start;
+                spacing: 10px; cross-axis-alignment: center;
                 height: 58px;
                 Rectangle {
                     width: 36px; height: 36px; border-radius: 10px;
@@ -729,7 +815,7 @@ export component AppWindow inherits Window {
                 if !root.compact : VerticalLayout {
                     spacing: 0px; alignment: center;
                     Text { text: "Ferrox"; color: Theme.text; font-size: 17px; font-weight: 750; vertical-alignment: center; }
-                    Text { text: "VPN client"; color: Theme.muted; font-size: 10px; font-weight: 500; }
+                    Text { text: "VPN client"; color: Theme.muted; font-size: 11px; font-weight: 500; }
                 }
             }
 
@@ -764,7 +850,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     padding-left: 10px; padding-right: 10px;
                     spacing: 8px;
-                    alignment: center;
+                    cross-axis-alignment: center;
                     Rectangle {
                         width: 8px; height: 8px; border-radius: 4px;
                         background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
@@ -777,7 +863,7 @@ export component AppWindow inherits Window {
                             text: root.connected ? root.label-connected : root.connecting ? root.label-connecting : root.label-disconnected;
                             color: Theme.text; font-size: 11px; font-weight: 600;
                         }
-                        Text { text: "ferrox-client 0.1"; color: Theme.muted; font-size: 9px; }
+                        Text { text: "ferrox-client 0.1"; color: Theme.muted; font-size: 10px; }
                     }
                 }
             }
@@ -802,6 +888,7 @@ export component AppWindow inherits Window {
             padding-left: root.compact ? 18px : 26px;
             padding-right: root.compact ? 18px : 24px;
             spacing: 14px;
+            cross-axis-alignment: center;
 
             VerticalLayout {
                 spacing: 2px;
@@ -814,6 +901,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 7px;
                     alignment: start;
+                    cross-axis-alignment: center;
                     Rectangle {
                         width: 6px; height: 6px; border-radius: 3px;
                         background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
@@ -825,34 +913,25 @@ export component AppWindow inherits Window {
                         color: Theme.border;
                         font-size: 11px;
                     }
-                    if !root.compact : Text { text: root.engine; color: Theme.muted; font-size: 10px; overflow: elide; }
+                    if !root.compact : Text { text: root.engine; color: Theme.muted; font-size: 11px; overflow: elide; }
                 }
             }
 
             Rectangle { horizontal-stretch: 1; background: transparent; }
 
-            if !root.compact : Rectangle {
-                height: 40px;
-                border-radius: 9px;
-                background: Theme.panel-alt;
-                border-width: 1px;
-                border-color: Theme.border;
-                HorizontalLayout {
-                    padding-left: 14px; padding-right: 14px; spacing: 18px;
-                    alignment: center;
-                    Stat { caption: "DOWN"; value: root.down-speed; tint: Theme.success; }
-                    Rectangle { width: 1px; height: 20px; background: Theme.border; }
-                    Stat { caption: "UP"; value: root.up-speed; tint: Theme.accent; }
-                    Rectangle { width: 1px; height: 20px; background: Theme.border; }
-                    Stat { caption: "ACTIVE"; value: root.connections; }
-                }
+            if !root.compact : HorizontalLayout {
+                spacing: 6px;
+                cross-axis-alignment: center;
+                HeaderMetric { caption: "DOWN"; value: root.down-speed; tint: Theme.success; glyph: "↓"; }
+                HeaderMetric { caption: "UP"; value: root.up-speed; tint: Theme.accent; glyph: "↑"; }
+                HeaderMetric { caption: "ACTIVE"; value: root.connections; }
             }
 
             PrimaryButton {
                 text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
                 icon: root.connected ? Icons.close : Icons.power;
-                danger: root.connected;
-                width: root.compact ? 108px : 126px;
+                danger: root.connected; tooltip: root.connected ? "Disconnect the current session" : root.connecting ? "Cancel the pending connection" : "Connect using the selected profile";
+                min-width: root.compact ? 108px : 126px;
                 clicked => {
                     if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
                 }
@@ -879,7 +958,7 @@ export component AppWindow inherits Window {
                                 border-radius: 12px;
                                 background: root.connected ? (Theme.dark ? #102c23 : #e4f8ef) : root.connecting ? (Theme.dark ? #352b12 : #fdf4dd) : root.failed-message != "" ? (Theme.dark ? #35151d : #fde8ec) : Theme.panel-alt;
                                 status-row := HorizontalLayout {
-                                    padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
+                                    padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center; cross-axis-alignment: center;
                                     Rectangle {
                                         width: 7px; height: 7px; border-radius: 4px;
                                         background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
@@ -888,7 +967,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: root.connected ? root.label-protected : root.connecting ? root.label-connecting : root.failed-message != "" ? root.label-failed : root.label-not-protected;
                                         color: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
-                                        font-size: 10px; font-weight: 750; letter-spacing: 0.8px;
+                                        font-size: 11px; font-weight: 750; letter-spacing: 0.8px;
                                     }
                                 }
                             }
@@ -897,24 +976,23 @@ export component AppWindow inherits Window {
                                 text: root.selected-name == "No profile selected" ? "Import a profile or pick a free lane to begin." : root.selected-endpoint + "  ·  " + root.selected-latency;
                                 color: root.selected-latency-color; font-size: 12px; overflow: elide;
                             }
-                            Rectangle { vertical-stretch: 1; background: transparent; }
                             HorizontalLayout {
                                 spacing: 8px;
                                 PrimaryButton {
-                                    width: 148px; height: 42px;
+                                    min-width: 148px; height: 42px;
                                     text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
                                     icon: root.connected ? Icons.close : Icons.power;
-                                    danger: root.connected;
+                                    danger: root.connected; tooltip: root.connected ? "Disconnect the current session" : root.connecting ? "Cancel the pending connection" : "Connect using the selected profile";
                                     clicked => {
                                         if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
                                     }
                                 }
-                                GhostButton { text: root.label-profiles; icon: Icons.profiles; height: 42px; clicked => { root.page = 1; } }
-                                GhostButton { text: "Import"; icon: Icons.plus; height: 42px; clicked => { root.show-import = true; } }
+                                GhostButton { text: root.label-profiles; icon: Icons.profiles; min-width: 128px; height: 42px; clicked => { root.page = 1; } }
+                                GhostButton { text: "Import"; icon: Icons.plus; min-width: 112px; height: 42px; clicked => { root.show-import = true; } }
                             }
                             Text {
                                 text: root.uptime == "0s" ? "Ready to connect" : "Session uptime " + root.uptime;
-                                color: Theme.muted; font-size: 10px;
+                                color: Theme.muted; font-size: 11px;
                             }
                         }
 
@@ -923,30 +1001,31 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             horizontal-stretch: 1.25; spacing: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 SectionTitle { text: "LIVE THROUGHPUT"; }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                                Text { text: root.uptime; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                                Text { text: root.uptime; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
                             }
                             HorizontalLayout {
-                                spacing: 8px; alignment: center;
-                                Text { text: "DOWN"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 34px; }
+                                spacing: 8px; cross-axis-alignment: center;
+                                Text { text: "DOWN"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 34px; }
                                 SpeedChart { horizontal-stretch: 1; height: 42px; values: root.down-history; tint: Theme.success; placeholder: "Connect to see live throughput"; }
                                 Text { text: root.down-speed; color: Theme.success; font-size: 12px; font-weight: 700; width: 74px; horizontal-alignment: right; }
                             }
                             HorizontalLayout {
-                                spacing: 8px; alignment: center;
-                                Text { text: "UP"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 34px; }
+                                spacing: 8px; cross-axis-alignment: center;
+                                Text { text: "UP"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 34px; }
                                 SpeedChart { horizontal-stretch: 1; height: 42px; values: root.up-history; tint: Theme.accent; }
                                 Text { text: root.up-speed; color: Theme.accent; font-size: 12px; font-weight: 700; width: 74px; horizontal-alignment: right; }
                             }
                             Rectangle { height: 1px; background: Theme.border; }
                             HorizontalLayout {
-                                spacing: 20px; alignment: center;
+                                spacing: 20px; cross-axis-alignment: center;
                                 Stat { caption: "DOWNLOADED"; value: root.down-total; tint: Theme.text; }
                                 Stat { caption: "UPLOADED"; value: root.up-total; tint: Theme.text; }
                                 Stat { caption: "ACTIVE"; value: root.connections; }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                                GhostButton { text: "Reset"; height: 30px; clicked => { root.reset-stats(); } }
+                                GhostButton { text: "Reset"; height: 30px; tooltip: "Reset the byte and speed counters"; clicked => { root.reset-stats(); } }
                             }
                         }
                     }
@@ -958,6 +1037,7 @@ export component AppWindow inherits Window {
                         padding: 18px; spacing: 10px;
                         HorizontalLayout {
                             spacing: 10px;
+                            cross-axis-alignment: center;
                             SectionTitle { text: "QUICK CONNECT"; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                             Text {
@@ -966,7 +1046,7 @@ export component AppWindow inherits Window {
                                 width: 180px; horizontal-alignment: right;
                                 vertical-alignment: center; overflow: elide;
                             }
-                            GhostButton { text: "Lane settings"; width: 116px; height: 30px; clicked => { root.page = 6; } }
+                            GhostButton { text: "Lane settings"; width: 116px; height: 30px; tooltip: "Edit the lane used by quick connect"; clicked => { root.page = 6; } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
@@ -976,31 +1056,32 @@ export component AppWindow inherits Window {
                             GhostButton { text: "VeePN"; width: 102px; clicked => { root.quick-lane(2); } }
                             GhostButton { text: "Foxy"; width: 98px; clicked => { root.quick-lane(1); } }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-                            GhostButton { text: "Test all"; icon: Icons.play; height: 34px; clicked => { root.test-all(); } }
+                            GhostButton { text: "Test all"; icon: Icons.play; height: 34px; tooltip: "Test latency for every profile"; clicked => { root.test-all(); } }
                         }
                         Text {
                             text: "One click uses the region, WARP mode, and UDP settings from the lane editor.";
-                            color: Theme.muted; font-size: 10px;
+                            color: Theme.muted; font-size: 11px;
                         }
                     }
                 }
 
                 Card {
-                    min-height: 196px;
+                    min-height: 150px;
                     VerticalLayout {
                         padding: 18px; spacing: 8px;
                         HorizontalLayout {
+                            cross-axis-alignment: center;
                             SectionTitle { text: "RECENT ACTIVITY"; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-                            GhostButton { text: "Open logs"; icon: Icons.logs; height: 30px; clicked => { root.page = 7; } }
+                            GhostButton { text: "Open logs"; icon: Icons.logs; height: 30px; tooltip: "Open the full log viewer"; clicked => { root.page = 7; } }
                         }
                         for entry[idx] in root.recent-logs : Rectangle {
                             height: 26px;
                             background: Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt;
                             border-radius: 6px;
                             HorizontalLayout {
-                                padding-left: 9px; padding-right: 9px; spacing: 10px; alignment: center;
-                                Text { text: entry.time; color: Theme.muted; font-size: 10px; width: 66px; }
+                                padding-left: 9px; padding-right: 9px; spacing: 10px; cross-axis-alignment: center;
+                                Text { text: entry.time; color: Theme.muted; font-size: 11px; width: 66px; }
                                 Rectangle {
                                     width: entry.level == "error" ? 44px : entry.level == "warn" ? 42px : 36px;
                                     height: 18px; border-radius: 5px;
@@ -1008,7 +1089,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: entry.level;
                                         color: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : Theme.accent;
-                                        font-size: 9px; font-weight: 700;
+                                        font-size: 10px; font-weight: 700;
                                         horizontal-alignment: center; vertical-alignment: center;
                                     }
                                 }
@@ -1023,7 +1104,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 spacing: 2px;
                                 Text { text: "No activity yet"; color: Theme.text; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
-                                Text { text: "Client events will appear here."; color: Theme.muted; font-size: 10px; horizontal-alignment: center; }
+                                Text { text: "Client events will appear here."; color: Theme.muted; font-size: 11px; horizontal-alignment: center; }
                             }
                         }
                     }
@@ -1042,7 +1123,7 @@ export component AppWindow inherits Window {
             spacing: 12px;
 
             HorizontalLayout {
-                spacing: 10px; alignment: start;
+                spacing: 10px; cross-axis-alignment: center;
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: root.profiles.length + " profiles"; color: Theme.text; font-size: 15px; font-weight: 700; }
@@ -1062,8 +1143,8 @@ export component AppWindow inherits Window {
                     selected(value) => { root.sort-index = self.current-index; root.sort-profiles(self.current-index); }
                     width: 126px;
                 }
-                GhostButton { text: "QR"; icon: Icons.qr; height: 34px; clicked => { root.open-qr(root.selected-id); } }
-                GhostButton { text: "Test all"; icon: Icons.play; height: 34px; clicked => { root.test-all(); } }
+                GhostButton { text: "QR"; icon: Icons.qr; height: 34px; tooltip: "Show this profile as a QR code"; clicked => { root.open-qr(root.selected-id); } }
+                GhostButton { text: "Test all"; icon: Icons.play; height: 34px; tooltip: "Test latency for every profile"; clicked => { root.test-all(); } }
                 PrimaryButton { text: "Import"; icon: Icons.plus; height: 34px; clicked => { root.show-import = true; } }
             }
 
@@ -1090,7 +1171,7 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             padding-left: 16px; padding-right: 12px;
                             spacing: 12px;
-                            alignment: center;
+                            cross-axis-alignment: center;
 
                             Rectangle {
                                 width: 48px; height: 30px; border-radius: 8px;
@@ -1098,7 +1179,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: profile.protocol;
                                     color: profile.enabled ? Theme.accent : Theme.muted;
-                                    font-size: 8px; font-weight: 750;
+                                    font-size: 9px; font-weight: 750;
                                     horizontal-alignment: center; vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -1116,7 +1197,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: profile.latency;
                                     color: profile.latency-color;
-                                    font-size: 10px; font-weight: 700;
+                                    font-size: 11px; font-weight: 700;
                                     horizontal-alignment: center; vertical-alignment: center;
                                 }
                             }
@@ -1157,14 +1238,14 @@ export component AppWindow inherits Window {
         VerticalLayout {
             padding: 22px; spacing: 12px;
             HorizontalLayout {
-                spacing: 10px; alignment: start;
+                spacing: 10px; cross-axis-alignment: center;
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: root.subscriptions.length + " subscriptions"; color: Theme.text; font-size: 15px; font-weight: 700; }
                     Text { text: "Scheduled updates keep every profile current."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                GhostButton { text: "Update all"; icon: Icons.refresh; height: 34px; clicked => { root.update-all-subscriptions(); } }
+                GhostButton { text: "Update all"; icon: Icons.refresh; height: 34px; tooltip: "Refresh every subscription now"; clicked => { root.update-all-subscriptions(); } }
                 PrimaryButton { text: "Add subscription"; icon: Icons.plus; height: 34px; clicked => {
                     root.edit-subscription-id = "";
                     root.subscription-name = "";
@@ -1176,7 +1257,7 @@ export component AppWindow inherits Window {
             }
             Card {
                 vertical-stretch: 1;
-                ListView {
+                if root.subscriptions.length > 0 : ListView {
                     vertical-stretch: 1;
                     for subscription[idx] in root.subscriptions : Rectangle {
                         height: 70px;
@@ -1184,7 +1265,7 @@ export component AppWindow inherits Window {
                         background: sub-touch.has-hover ? Theme.hover : transparent;
                         sub-touch := TouchArea {}
                         HorizontalLayout {
-                            padding-left: 16px; padding-right: 12px; spacing: 12px; alignment: center;
+                            padding-left: 16px; padding-right: 12px; spacing: 12px; cross-axis-alignment: center;
                             Rectangle {
                                 width: 38px; height: 38px; border-radius: 10px;
                                 background: Theme.accent-soft;
@@ -1205,7 +1286,7 @@ export component AppWindow inherits Window {
                                 Text { text: subscription.count + " profiles"; color: Theme.text; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
                                 Text {
                                     text: subscription.format + " · " + subscription.last + (subscription.minutes == 0 ? " · manual" : " · every " + subscription.minutes + "m");
-                                    color: Theme.muted; font-size: 10px; horizontal-alignment: right;
+                                    color: Theme.muted; font-size: 11px; horizontal-alignment: right;
                                 }
                             }
                             Rectangle {
@@ -1214,7 +1295,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: subscription.enabled ? "Active" : "Paused";
                                     color: subscription.enabled ? Theme.success : Theme.muted;
-                                    font-size: 10px; font-weight: 650;
+                                    font-size: 11px; font-weight: 650;
                                     horizontal-alignment: center; vertical-alignment: center;
                                 }
                                 enabled-touch := TouchArea { clicked => { root.toggle-subscription(subscription.id); } }
@@ -1229,6 +1310,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 if root.subscriptions.length == 0 : Rectangle {
+                    vertical-stretch: 1;
                     background: transparent;
                     VerticalLayout {
                         alignment: center;
@@ -1249,15 +1331,15 @@ export component AppWindow inherits Window {
         VerticalLayout {
             padding: 22px; spacing: 12px;
             HorizontalLayout {
-                spacing: 10px; alignment: start;
+                spacing: 10px; cross-axis-alignment: center;
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: root.connections + " active connections"; color: Theme.text; font-size: 15px; font-weight: 700; }
                     Text { text: "Live traffic metered by the local front."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                GhostButton { text: "Reset"; height: 34px; clicked => { root.reset-stats(); } }
-                GhostButton { text: "Refresh"; icon: Icons.refresh; height: 34px; clicked => { root.refresh-stats(); } }
+                GhostButton { text: "Reset"; height: 34px; tooltip: "Reset traffic counters"; clicked => { root.reset-stats(); } }
+                GhostButton { text: "Refresh"; icon: Icons.refresh; height: 34px; tooltip: "Pull the latest traffic snapshot"; clicked => { root.refresh-stats(); } }
             }
             Card {
                 HorizontalLayout {
@@ -1283,20 +1365,20 @@ export component AppWindow inherits Window {
                     padding-top: 8px;
                     HorizontalLayout {
                         height: 30px;
-                        padding-left: 16px; padding-right: 16px; spacing: 12px; alignment: center;
-                        Text { text: "TARGET"; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.6px; horizontal-stretch: 1; }
-                        Text { text: "AGE"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 76px; horizontal-alignment: right; }
-                        Text { text: "UP"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 86px; horizontal-alignment: right; }
-                        Text { text: "DOWN"; color: Theme.muted; font-size: 9px; font-weight: 700; width: 86px; horizontal-alignment: right; }
+                        padding-left: 16px; padding-right: 16px; spacing: 12px; cross-axis-alignment: center;
+                        Text { text: "TARGET"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; horizontal-stretch: 1; }
+                        Text { text: "AGE"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 76px; horizontal-alignment: right; }
+                        Text { text: "UP"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 86px; horizontal-alignment: right; }
+                        Text { text: "DOWN"; color: Theme.muted; font-size: 10px; font-weight: 700; width: 86px; horizontal-alignment: right; }
                     }
-                    ListView {
+                    if root.connections-model.length > 0 : ListView {
                         vertical-stretch: 1;
                         for connection[idx] in root.connections-model : Rectangle {
                             height: 42px;
                             border-radius: 7px;
                             background: conn-touch.has-hover ? Theme.hover : (Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt);
                             HorizontalLayout {
-                                padding-left: 16px; padding-right: 16px; spacing: 12px; alignment: center;
+                                padding-left: 16px; padding-right: 16px; spacing: 12px; cross-axis-alignment: center;
                                 Text { text: connection.target; color: Theme.text; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
                                 Text { text: connection.age; color: Theme.muted; font-size: 11px; width: 76px; horizontal-alignment: right; }
                                 Text { text: "↑ " + connection.up; color: Theme.accent; font-size: 11px; width: 86px; horizontal-alignment: right; }
@@ -1306,6 +1388,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.connections-model.length == 0 : Rectangle {
+                        vertical-stretch: 1;
                         background: transparent;
                         VerticalLayout {
                             alignment: center;
@@ -1331,7 +1414,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     padding: 18px; spacing: 10px;
                     Text { text: "New rule"; color: Theme.text; font-size: 15px; font-weight: 700; }
-                    Text { text: "Match traffic before it leaves the proxy."; color: Theme.muted; font-size: 10px; wrap: word-wrap; }
+                    Text { text: "Match traffic before it leaves the proxy."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                     FieldLabel { text: "MATCH"; }
                     ComboBox { vertical-stretch: 0; model: ["Domain", "Domain suffix", "Domain keyword", "IP CIDR", "GeoIP", "Geosite", "Port", "Process", "Network"]; current-index <=> root.route-kind; }
                     FieldLabel { text: "VALUE"; }
@@ -1349,7 +1432,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         Text { text: "Rules"; color: Theme.text; font-size: 15px; font-weight: 700; }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
-                        Text { text: root.routes.length + " configured"; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                        Text { text: root.routes.length + " configured"; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
                     }
                     ListView {
                         vertical-stretch: 1;
@@ -1359,9 +1442,9 @@ export component AppWindow inherits Window {
                             background: route-touch.has-hover ? Theme.hover : transparent;
                             route-touch := TouchArea {}
                             HorizontalLayout {
-                                padding-left: 10px; padding-right: 8px; spacing: 10px; alignment: center;
-                                CheckBox { checked: route.enabled; toggled => { root.toggle-route(idx); } }
-                                Text { text: route.kind; color: Theme.muted; font-size: 10px; width: 92px; }
+                                padding-left: 10px; padding-right: 8px; spacing: 10px; cross-axis-alignment: center;
+                                Toggle { checked: route.enabled; toggled => { root.toggle-route(idx); } }
+                                Text { text: route.kind; color: Theme.muted; font-size: 11px; width: 92px; }
                                 Text { text: route.value; color: Theme.text; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
                                 Rectangle {
                                     width: 56px; height: 22px; border-radius: 6px;
@@ -1369,7 +1452,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: route.action;
                                         color: route.action == "Block" ? Theme.danger : route.action == "Direct" ? Theme.warning : Theme.success;
-                                        font-size: 9px; font-weight: 700;
+                                        font-size: 10px; font-weight: 700;
                                         horizontal-alignment: center; vertical-alignment: center;
                                     }
                                 }
@@ -1399,7 +1482,7 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 padding: 22px; spacing: 12px;
                 HorizontalLayout {
-                    spacing: 10px; alignment: start;
+                    spacing: 10px; cross-axis-alignment: center;
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "Resolver"; color: Theme.text; font-size: 15px; font-weight: 700; }
@@ -1409,7 +1492,7 @@ export component AppWindow inherits Window {
                     PrimaryButton { text: "Save DNS"; icon: Icons.check; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split }); } }
                 }
                 Card {
-                    height: 360px; vertical-stretch: 0;
+                    height: 312px; vertical-stretch: 0;
                     HorizontalLayout {
                         padding: 18px; spacing: 24px;
                         VerticalLayout {
@@ -1438,11 +1521,11 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Rectangle { height: 1px; background: Theme.border; }
-                            CheckBox { text: "Fake DNS"; checked <=> root.dns-fake; }
-                            CheckBox { text: "Cache responses"; checked <=> root.dns-cache; }
-                            CheckBox { text: "Split DNS"; checked <=> root.dns-split; }
+                            Toggle { text: "Fake DNS"; checked <=> root.dns-fake; }
+                            Toggle { text: "Cache responses"; checked <=> root.dns-cache; }
+                            Toggle { text: "Split DNS"; checked <=> root.dns-split; }
                             Rectangle { vertical-stretch: 1; background: transparent; }
-                            Text { text: "DoH and DoT take priority when both are set."; color: Theme.muted; font-size: 10px; wrap: word-wrap; }
+                            Text { text: "DoH and DoT take priority when both are set."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                         }
                     }
                 }
@@ -1458,14 +1541,14 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 padding: 22px; spacing: 12px;
                 HorizontalLayout {
-                    spacing: 10px; alignment: start;
+                    spacing: 10px; cross-axis-alignment: center;
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "Preferences"; color: Theme.text; font-size: 15px; font-weight: 700; }
                         Text { text: "Connection, runtime, lane, and startup behavior."; color: Theme.muted; font-size: 11px; }
                     }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    GhostButton { text: "Raw config"; height: 34px; clicked => { root.show-config = true; } }
+                    GhostButton { text: "Raw config"; height: 34px; tooltip: "Open the raw JSON or YAML editor"; clicked => { root.show-config = true; } }
                     PrimaryButton {
                         text: "Save settings";
                         icon: Icons.check;
@@ -1564,9 +1647,9 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 20px;
-                            CheckBox { text: "Allow LAN"; checked <=> root.allow-lan; }
-                            CheckBox { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
-                            CheckBox { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
+                            Toggle { text: "Allow LAN"; checked <=> root.allow-lan; }
+                            Toggle { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
+                            Toggle { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                         VerticalLayout {
@@ -1611,7 +1694,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Text { text: "Connection lane"; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
-                            GhostButton { text: "Refresh regions"; icon: Icons.refresh; height: 30px; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
+                            GhostButton { text: "Refresh regions"; icon: Icons.refresh; height: 30px; tooltip: "Reload regions for the selected lane"; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
                             PrimaryButton { text: "Apply lane"; height: 30px; clicked => { root.apply-lane(); } }
                         }
                         GridLayout {
@@ -1666,7 +1749,7 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 5px;
                                     FieldLabel { text: "CHAIN"; }
-                                    CheckBox { text: "Through WARP"; checked <=> root.lane-chain-warp; }
+                                    Toggle { text: "Through WARP"; checked <=> root.lane-chain-warp; }
                                 }
                             }
                             Row {
@@ -1688,7 +1771,7 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: "Or paste a foxy link / config into Import.";
                                     color: Theme.muted;
-                                    font-size: 10px;
+                                    font-size: 11px;
                                     vertical-alignment: center;
                                     wrap: word-wrap;
                                 }
@@ -1704,12 +1787,12 @@ export component AppWindow inherits Window {
                         GridLayout {
                             spacing: 10px;
                             Row {
-                                CheckBox { text: "Launch at login"; checked <=> root.autostart; }
-                                CheckBox { text: "Start minimized"; checked <=> root.start-minimized; }
-                                CheckBox { text: "Connect on launch"; checked <=> root.auto-connect; }
+                                Toggle { text: "Launch at login"; checked <=> root.autostart; }
+                                Toggle { text: "Start minimized"; checked <=> root.start-minimized; }
+                                Toggle { text: "Connect on launch"; checked <=> root.auto-connect; }
                             }
                             Row {
-                                CheckBox { text: "Reconnect automatically"; checked <=> root.auto-reconnect; }
+                                Toggle { text: "Reconnect automatically"; checked <=> root.auto-reconnect; }
                                 VerticalLayout {
                                     spacing: 5px;
                                     FieldLabel { text: "AUTO-UPDATE (MIN)"; }
@@ -1727,12 +1810,12 @@ export component AppWindow inherits Window {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    GhostButton { text: "Check updates"; icon: Icons.refresh; clicked => { root.check-update(); } }
-                    GhostButton { text: "Backup"; clicked => { root.backup(); } }
-                    GhostButton { text: "Restore"; clicked => { root.show-restore = true; } }
-                    GhostButton { text: "Export profiles"; clicked => { root.export-profiles(root.import-path-value); } }
+                    GhostButton { text: "Check updates"; icon: Icons.refresh; tooltip: "Check for client updates"; clicked => { root.check-update(); } }
+                    GhostButton { text: "Backup"; tooltip: "Write a backup file"; clicked => { root.backup(); } }
+                    GhostButton { text: "Restore"; tooltip: "Restore from a backup file"; clicked => { root.show-restore = true; } }
+                    GhostButton { text: "Export profiles"; tooltip: "Export profiles to a file"; clicked => { root.export-profiles(root.import-path-value); } }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    Text { text: "Settings apply to new connections."; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                    Text { text: "Settings apply to new connections."; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
                 }
             }
         }
@@ -1745,7 +1828,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             padding: 22px; spacing: 12px;
             HorizontalLayout {
-                spacing: 10px; alignment: start;
+                spacing: 10px; cross-axis-alignment: center;
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: root.logs.length + " log entries"; color: Theme.text; font-size: 15px; font-weight: 700; }
@@ -1765,19 +1848,19 @@ export component AppWindow inherits Window {
                     selected(value) => { root.log-level-filter = self.current-index; root.set-log-level-filter(self.current-index); }
                     width: 126px;
                 }
-                GhostButton { text: "Copy"; icon: Icons.copy; height: 34px; clicked => { root.copy-logs(); } }
-                GhostButton { text: "Clear"; icon: Icons.trash; height: 34px; clicked => { root.clear-logs(); } }
+                GhostButton { text: "Copy"; icon: Icons.copy; height: 34px; tooltip: "Copy filtered logs to the clipboard"; clicked => { root.copy-logs(); } }
+                GhostButton { text: "Clear"; icon: Icons.trash; height: 34px; tooltip: "Clear stored log entries"; clicked => { root.clear-logs(); } }
             }
             Card {
                 vertical-stretch: 1;
-                ListView {
+                if root.logs.length > 0 : ListView {
                     vertical-stretch: 1;
                     for entry[idx] in root.logs : Rectangle {
                         height: 32px;
                         background: Math.mod(idx, 2) == 0 ? transparent : Theme.panel-alt;
                         HorizontalLayout {
-                            padding-left: 12px; padding-right: 12px; spacing: 10px; alignment: center;
-                            Text { text: entry.time; color: Theme.muted; font-size: 10px; width: 66px; }
+                            padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
+                            Text { text: entry.time; color: Theme.muted; font-size: 11px; width: 66px; }
                             Rectangle {
                                 width: entry.level == "error" ? 44px : entry.level == "warn" ? 40px : 34px;
                                 height: 18px; border-radius: 5px;
@@ -1785,16 +1868,17 @@ export component AppWindow inherits Window {
                                 Text {
                                     text: entry.level;
                                     color: entry.level == "error" ? Theme.danger : entry.level == "warn" ? Theme.warning : entry.level == "debug" ? Theme.muted : Theme.accent;
-                                    font-size: 9px; font-weight: 700;
+                                    font-size: 10px; font-weight: 700;
                                     horizontal-alignment: center; vertical-alignment: center;
                                 }
                             }
-                            Text { text: entry.source; color: Theme.muted; font-size: 10px; width: 78px; overflow: elide; }
+                            Text { text: entry.source; color: Theme.muted; font-size: 11px; width: 78px; overflow: elide; }
                             Text { text: entry.message; color: Theme.text; font-size: 11px; horizontal-stretch: 1; overflow: elide; }
                         }
                     }
                 }
                 if root.logs.length == 0 : Rectangle {
+                    vertical-stretch: 1;
                     background: transparent;
                     VerticalLayout {
                         alignment: center;
@@ -1842,7 +1926,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         GhostButton { text: "Paste clipboard"; clicked => { root.paste-foxy(); } }
-                        Text { text: "Use either the fields or the pasted text."; color: Theme.muted; font-size: 10px; vertical-alignment: center; }
+                        Text { text: "Use either the fields or the pasted text."; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -1948,8 +2032,8 @@ export component AppWindow inherits Window {
                     padding: 20px; spacing: 10px;
                     Text { text: "Config editor"; color: Theme.text; font-size: 18px; font-weight: 800; }
                     HorizontalLayout {
-                        spacing: 8px; alignment: center;
-                        Text { text: "FORMAT"; color: Theme.muted; font-size: 10px; font-weight: 700; }
+                        spacing: 8px; cross-axis-alignment: center;
+                        Text { text: "FORMAT"; color: Theme.muted; font-size: 11px; font-weight: 700; }
                         ComboBox { vertical-stretch: 0; model: ["JSON", "YAML"]; current-index: root.config-format-index; width: 110px; }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                     }
@@ -2014,7 +2098,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             horizontal-stretch: 1;
                             Rectangle { vertical-stretch: 1; background: transparent; }
-                            CheckBox { text: "Enabled"; checked <=> root.edit-enabled; }
+                            Toggle { text: "Enabled"; checked <=> root.edit-enabled; }
                         }
                     }
                     Rectangle { vertical-stretch: 1; background: transparent; }
