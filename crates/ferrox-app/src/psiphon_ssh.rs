@@ -5913,6 +5913,7 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             let Some(state) = by_local(inner, local) else {
                 return Dispatch::Recycle(packet.buffer);
             };
+            let compact = (data_len < PACKET_CHUNK / 4).then(|| data.to_vec());
             let mut recv = lock(&state.recv);
             let allowance = u64::from(state.window) + u64::from(CHANNEL_PACKET);
             if recv.queued.saturating_add(data_len as u64) > allowance {
@@ -5925,11 +5926,21 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             recv.local_window = recv.local_window.saturating_sub(data_len as u64);
             recv.queued += data_len as u64;
             let was_empty = recv.chunks.is_empty();
-            recv.chunks.push_back(Chunk {
-                buffer: packet.buffer,
-                start: offset,
-                end,
-            });
+            let chunk = if let Some(compact) = compact {
+                recycle(&state.pool, packet.buffer);
+                Chunk {
+                    buffer: compact,
+                    start: 0,
+                    end: data_len,
+                }
+            } else {
+                Chunk {
+                    buffer: packet.buffer,
+                    start: offset,
+                    end,
+                }
+            };
+            recv.chunks.push_back(chunk);
             *lock(&state.last_active) = Instant::now();
             drop(recv);
             // A reader already draining does not need a wake per packet; only the transition does.

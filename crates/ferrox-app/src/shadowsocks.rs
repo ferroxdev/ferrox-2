@@ -172,6 +172,29 @@ pub(crate) fn serve(mut stream: Connection, users: &[SsUser], freedom: bool) {
     pump_relay(&uplink, &stream, Uplink::Aead(send), Recv::Ready(recv));
 }
 
+/// Salts already accepted under their master key, so a captured legacy request cannot be forwarded twice. Bounded: at the cap the oldest history is dropped rather than growing without limit.
+const SEEN_SALTS: usize = 8192;
+
+fn fresh_salt(master: &MasterKey, salt: &[u8]) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    let mut key = Vec::with_capacity(master.as_bytes().len() + salt.len());
+    key.extend_from_slice(master.as_bytes());
+    key.extend_from_slice(salt);
+    let mut seen = SEEN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.contains(&key) {
+        return false;
+    }
+    if seen.len() >= SEEN_SALTS {
+        seen.clear();
+    }
+    seen.insert(key);
+    true
+}
+
 /// The first chunk's length frame opened against every client: the salts are tried smallest first, so a match never reads past the salt that matched.
 fn accept_cipher<'u>(
     reader: &mut dyn Read,
@@ -200,6 +223,9 @@ fn accept_cipher<'u>(
             let mut length = [0u8; LENGTH_LEN + TAG_LEN];
             length.copy_from_slice(&probe[salt_len..need]);
             if let Some(size) = open_length(&mut recv, &mut length) {
+                if !fresh_salt(&user.master, &probe[..salt_len]) {
+                    return None;
+                }
                 return Some((user, recv, size));
             }
         }
@@ -1013,7 +1039,10 @@ pub(crate) fn client_send_handshake(
             Kind::of(&error)
         }
     })?;
-    Ok((send, Recv::Waiting(method, master)))
+    Ok((
+        send,
+        Recv::Waiting(method, master, salt[..salt_len].to_vec()),
+    ))
 }
 
 #[allow(
@@ -1022,7 +1051,7 @@ pub(crate) fn client_send_handshake(
 )]
 pub(crate) enum Recv {
     Ready(Cipher),
-    Waiting(Method, MasterKey),
+    Waiting(Method, MasterKey, Vec<u8>),
     StreamReady(Rc4),
     StreamWaiting(MasterKey),
 }
@@ -1262,7 +1291,7 @@ fn handshake_step<R: Read>(
     flow: Option<&crate::proxy::RelayFinish>,
 ) -> (crate::proxy::lane_pool::Next, Downlink<R>) {
     let need = match &pending {
-        Recv::Waiting(method, _) => method.key_len(),
+        Recv::Waiting(method, _, _) => method.key_len(),
         _ => IV_LEN,
     };
     let next = match read.read(&mut head[at..need]) {
@@ -1281,7 +1310,10 @@ fn handshake_step<R: Read>(
                 );
             }
             match pending {
-                Recv::Waiting(method, master) => {
+                Recv::Waiting(method, master, request_salt) => {
+                    if head[..need] == request_salt[..] {
+                        return (crate::proxy::lane_pool::Next::Done, Downlink::Running);
+                    }
                     let Some(cipher) = Cipher::from_master_key(method, &master, &head[..need])
                     else {
                         return (crate::proxy::lane_pool::Next::Done, Downlink::Running);
@@ -2165,6 +2197,9 @@ fn open_datagram_watching<'a>(
     if packet.len() < salt_len + TAG_LEN + 1 {
         return None;
     }
+    if !fresh_salt(master, &packet[..salt_len]) {
+        return None;
+    }
     // The first datagram on the chain builds the engine; every one after rekeys it: the salt is the key, so the HKDF and the schedule run again and the heap holds still.
     let cipher: &mut Cipher = match hop {
         Some(cipher) => {
@@ -2375,7 +2410,7 @@ mod tests {
             seal_all(&mut send, &mut ping, 4, &mut uplink).expect("seals");
             let mut recv = match recv {
                 Recv::Ready(cipher) => cipher,
-                Recv::Waiting(_, master) => {
+                Recv::Waiting(_, master, _) => {
                     let salt_len = method.key_len();
                     let mut peer = [0u8; SALT_LEN];
                     read_exact(&mut uplink, &mut peer[..salt_len]).expect("salt");
@@ -3067,7 +3102,7 @@ mod tests {
         fn answers(reader: &mut dyn Read, writer: &mut dyn Write, mut send: Uplink, recv: Recv) {
             let mut recv = match recv {
                 Recv::Ready(cipher) => cipher,
-                Recv::Waiting(_, master) => {
+                Recv::Waiting(_, master, _) => {
                     let mut peer = [0u8; SALT_LEN];
                     read_exact(reader, &mut peer).expect("salt");
                     Cipher::from_master_key(Method::Aes256Gcm, &master, &peer).expect("derives")
@@ -3708,6 +3743,45 @@ mod tests {
             assert_eq!(got, target, "{name}");
             assert_eq!(payload, b"ping", "{name}");
         }
+    }
+
+    #[test]
+    fn a_replayed_udp_datagram_is_refused() {
+        let method = Method::Aes256Gcm;
+        let master = MasterKey::new("a-replayed-datagram-password", 32);
+        let target: SocketAddr = "127.0.0.1:53".parse().expect("addr");
+        let packet = seal_to_wire(&master, method, &target, b"ping");
+        assert!(open_from_wire(&master, method, &packet).is_some());
+        assert!(
+            open_from_wire(&master, method, &packet).is_none(),
+            "a captured datagram must not open twice"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_reuses_the_request_salt_is_refused() {
+        let method = Method::Aes256Gcm;
+        let master = MasterKey::new("an-example-shared-password", 32);
+        let salt = [7u8; 32];
+        let mut out = Vec::new();
+        let mut link = Downlink::new(
+            std::io::Cursor::new(salt),
+            Recv::Waiting(method, master, salt.to_vec()),
+        );
+        let next = link.step(&mut out, None);
+        assert!(matches!(
+            next,
+            crate::proxy::lane_pool::Next::Done | crate::proxy::lane_pool::Next::Idle
+        ));
+        assert!(out.is_empty(), "the echoed request salt is not reply data");
+    }
+
+    #[test]
+    fn a_replayed_request_salt_is_refused() {
+        let master = MasterKey::new("a-replayed-salt-password", 32);
+        let salt = [9u8; 32];
+        assert!(fresh_salt(&master, &salt));
+        assert!(!fresh_salt(&master, &salt));
     }
 
     #[test]

@@ -2446,7 +2446,7 @@ pub(crate) fn serve_udp_relay(
                     if client_of.len() >= 4096 {
                         client_of.clear();
                     }
-                    client_of.insert(session, src);
+                    client_of.entry(session).or_insert(src);
                     let socket = if dest.is_ipv6() {
                         upstream6.as_ref()
                     } else {
