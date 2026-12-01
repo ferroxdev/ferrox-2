@@ -13862,7 +13862,7 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
                 crate::xhttp_h2::h2_xhttp_lane(chained, write, settings, users, freedom, None);
             let sniffing = crate::sniff::current();
             let access = crate::accesslog::snapshot();
-            lane_pool::submit(
+            lane_pool::submit_demux(
                 Box::new(move || {
                     crate::sniff::install_current(sniffing.clone());
                     let _flow = crate::accesslog::install_snapshot(access.clone());
