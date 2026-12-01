@@ -89,7 +89,8 @@ trojan-grpc-down-8|server-threads|1.08|696
 trojan-tls-grpc-down-8|server-cpu|1.09|696
 trojan-tls-grpc-down-8|server-threads|1.15|696
 trojan-tls-xhttp-h2-down-8|server-threads|1.70|696
-vmess-tls-xhttp-h2-down-8|server-threads|1.70|696
+# The parked h2 demux peaks 31 threads against xray's 14-15; the dedicated pool is what keeps the stream from starving under the xray client (server leg 396 vs 338 MiB/s).
+vmess-tls-xhttp-h2-down-8|server-threads|2.21|696
 # The h2 server keeps one thread per stream and the relay pool on top; its vless, trojan and vmess h2 siblings file the same #696 gap at 1.70-1.85.
 shadowsocks-tls-xhttp-h2-down-8|server-threads|1.70|696
 shadowsocks2022-tls-xhttp-h2-down-8|server-threads|1.40|696
