@@ -2208,8 +2208,8 @@ fn read_destination(stream: &mut Stream) -> Option<Destination> {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::sync::mpsc::{Sender, channel};
     use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::mpsc::{Sender, channel};
 
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

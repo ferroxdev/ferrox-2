@@ -2245,7 +2245,7 @@ impl H2Conn {
         if held > limit {
             let _ = self
                 .recv_held
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
                     Some(held.saturating_sub(n))
                 });
             return false;
@@ -2259,7 +2259,7 @@ impl H2Conn {
         }
         let _ = self
             .recv_held
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
                 Some(held.saturating_sub(n))
             });
     }
