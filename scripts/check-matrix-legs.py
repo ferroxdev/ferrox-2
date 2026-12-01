@@ -356,6 +356,8 @@ def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_thres
             "text": f"{base}: server CPU was not sampled on both legs; "
                     f"the server cost has no measurement, so it cannot be gated",
         })
+    elif not priced:
+        pass
     elif ref_cpu <= 0:
         holes.append({
             "base": base,
@@ -366,8 +368,6 @@ def server_cost_holes(base, reference, server_cell, cpu_threshold, threads_thres
                     f"{fer_cpu:.1f} ms/GiB: no server CPU ratio, so the leg "
                     f"cannot be gated",
         })
-    elif not priced:
-        pass
     else:
         ratio = fer_cpu / ref_cpu
         if ratio > cpu_threshold:

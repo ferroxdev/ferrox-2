@@ -12160,6 +12160,536 @@ fn recv_mux_udp(
 
 type UdpTable = HashMap<u16, Arc<UdpMux>>;
 
+#[cfg(not(target_os = "linux"))]
+type MuxUdpReactor = ();
+
+/// The downlink half every mux datagram flow shares: one thread polls all live associations and
+/// writes their `Keep`s, so a cell costs a session rather than a lane per destination.
+#[cfg(target_os = "linux")]
+struct MuxUdpReactor {
+    sessions: Mutex<Vec<Arc<UdpMux>>>,
+    start: std::sync::Once,
+}
+
+#[cfg(target_os = "linux")]
+static MUX_UDP_REACTOR: OnceLock<MuxUdpReactor> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+impl MuxUdpReactor {
+    fn global() -> &'static Self {
+        MUX_UDP_REACTOR.get_or_init(|| Self {
+            sessions: Mutex::new(Vec::new()),
+            start: std::sync::Once::new(),
+        })
+    }
+
+    fn register(&'static self, session: Arc<UdpMux>) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.push(session);
+        }
+        self.start.call_once(|| {
+            let _ = thread::Builder::new()
+                .name("ferrox-mux-udp".to_owned())
+                .spawn(move || self.run());
+        });
+    }
+
+    fn run(&'static self) {
+        use std::os::fd::AsRawFd as _;
+        let mut buf = udp_buffer();
+        let mut staging = Vec::with_capacity(8192);
+        let mut sessions: Vec<Arc<UdpMux>> = Vec::new();
+        loop {
+            if let Ok(mut live) = self.sessions.lock() {
+                live.retain(|session| !session.done.load(Ordering::Relaxed));
+                sessions.clone_from(&live);
+            }
+            if sessions.is_empty() {
+                thread::sleep(RELAY_POLL);
+                continue;
+            }
+            let mut fds: Vec<libc::pollfd> = sessions
+                .iter()
+                .map(|session| libc::pollfd {
+                    fd: session.socket.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
+            let ready = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+                    libc::c_int::try_from(RELAY_POLL.as_millis()).unwrap_or(libc::c_int::MAX),
+                )
+            };
+            if ready <= 0 {
+                continue;
+            }
+            for (at, fd) in fds.iter().enumerate() {
+                if fd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
+                let session = &sessions[at];
+                if session.done.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match recv_mux_udp(&session.socket, session.routed, &mut buf) {
+                    Ok((start, len, source)) => {
+                        let _order = session
+                            .order
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if session.done.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let keep = ferrox_core::mux::Outgoing {
+                            id: session.id.load(Ordering::Relaxed),
+                            status: ferrox_core::mux::Status::Keep,
+                            options: ferrox_core::mux::DATA,
+                            target: Some(mux_target_of(source)),
+                            global_id: None,
+                        };
+                        if !session.wire.write_frame(
+                            &mut staging,
+                            keep,
+                            Some(&buf[start..start + len]),
+                        ) {
+                            session.retire();
+                        }
+                    }
+                    Err(error) if is_timeout(&error) || is_udp_gone(&error) => {}
+                    Err(_) => session.retire(),
+                }
+            }
+        }
+    }
+}
+
+/// The classic VLESS association's shared reactor: one thread polls every live association's
+/// relay socket and VLESS stream, so eight associations cost one poller instead of eight lanes
+/// and eight reader threads. The dial itself still runs on the relay pool, so a cold association
+/// does not park the poller behind a handshake.
+#[cfg(target_os = "linux")]
+struct ClassicUdpReactor {
+    associations: Mutex<Vec<Arc<ClassicUdpAssociation>>>,
+    start: std::sync::Once,
+}
+
+#[cfg(target_os = "linux")]
+static CLASSIC_UDP_REACTOR: OnceLock<ClassicUdpReactor> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+struct ClassicUdpAssociation {
+    relay: UdpSocket,
+    control: Mutex<Connection>,
+    vless: VlessOut,
+    peer: Option<IpAddr>,
+    send_through: Option<SendThrough>,
+    sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
+    strategy: Option<FreedomDomain>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    source: Arc<Mutex<Option<SocketAddr>>>,
+    state: Mutex<ClassicUdpState>,
+}
+
+#[cfg(target_os = "linux")]
+type ClassicUdpDial = std::sync::mpsc::Receiver<Option<(SocketAddr, UdpParts)>>;
+
+#[cfg(target_os = "linux")]
+struct ClassicUdpState {
+    uplink: Option<ClassicUdpUplink>,
+    current: Option<Destination>,
+    dial: Option<ClassicUdpDial>,
+    pending: Vec<Vec<u8>>,
+    pending_dest: Option<Destination>,
+    pinned: Option<SocketAddr>,
+    last: Instant,
+    retired: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct ClassicUdpUplink {
+    read: UdpRead,
+    write: Box<dyn Write + Send>,
+    close: Arc<dyn Fn() + Send + Sync>,
+    fd: std::os::fd::RawFd,
+    target: SocketAddr,
+    answer: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ClassicUdpUplink {
+    fn drop(&mut self) {
+        (self.close)();
+    }
+}
+
+/// Restores the worker's own dial-cancel slot, so a borrowed pool thread cannot carry a TUN flow's stop flag into the next task.
+#[cfg(target_os = "linux")]
+struct ClassicDialCancel(Option<Arc<std::sync::atomic::AtomicBool>>);
+
+#[cfg(target_os = "linux")]
+impl ClassicDialCancel {
+    fn set(cancel: Option<&Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        let previous =
+            DIAL_CANCEL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), cancel.cloned()));
+        Self(previous)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ClassicDialCancel {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        DIAL_CANCEL.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClassicUdpUplink {
+    fn new(parts: UdpParts, target: SocketAddr) -> Option<Self> {
+        let fd = parts.read.raw_fd()?;
+        Some(Self {
+            read: parts.read,
+            write: parts.write,
+            close: parts.close,
+            fd,
+            target,
+            answer: parts.answer,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClassicUdpReactor {
+    fn global() -> &'static Self {
+        CLASSIC_UDP_REACTOR.get_or_init(|| Self {
+            associations: Mutex::new(Vec::new()),
+            start: std::sync::Once::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &'static self,
+        relay: UdpSocket,
+        control: Connection,
+        vless: VlessOut,
+        peer: Option<IpAddr>,
+        send_through: Option<SendThrough>,
+        sockopts: Option<Arc<crate::sockopt::SocketOptions>>,
+        strategy: Option<FreedomDomain>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        let _ = control.set_read_timeout(Some(UDP_POLL));
+        let association = Arc::new(ClassicUdpAssociation {
+            relay,
+            control: Mutex::new(control),
+            vless,
+            peer,
+            send_through,
+            sockopts,
+            strategy,
+            cancel,
+            source: Arc::new(Mutex::new(None)),
+            state: Mutex::new(ClassicUdpState {
+                uplink: None,
+                current: None,
+                dial: None,
+                pending: Vec::new(),
+                pending_dest: None,
+                pinned: None,
+                last: Instant::now(),
+                retired: false,
+            }),
+        });
+        if let Ok(mut live) = self.associations.lock() {
+            live.push(association);
+        }
+        self.start.call_once(|| {
+            let _ = thread::Builder::new()
+                .name("ferrox-classic-udp".to_owned())
+                .spawn(move || self.run());
+        });
+    }
+
+    fn start_dial(association: &Arc<ClassicUdpAssociation>, dest: Destination) -> ClassicUdpDial {
+        let vless = association.vless.clone();
+        let send_through = association.send_through;
+        let sockopts = association.sockopts.clone();
+        let strategy = association.strategy;
+        let cancel = association.cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        RelayPool::global().run(move || {
+            let _source = SendThroughGuard::enter(send_through);
+            let _sockopts = DialSockoptsGuard::enter(sockopts);
+            let _target = TargetStrategyGuard::enter(strategy);
+            let _cancel = ClassicDialCancel::set(cancel.as_ref());
+            let opened = pool_dest(dest)
+                .filter(|target| vless_udp_target_allowed(&vless, target))
+                .and_then(|target| {
+                    dial_udp_uplink_parts(&vless, &target).map(|parts| (target, parts))
+                });
+            let _ = tx.send(opened);
+        });
+        rx
+    }
+
+    fn settle_dial(association: &Arc<ClassicUdpAssociation>) {
+        let Ok(mut state) = association.state.lock() else {
+            return;
+        };
+        if state.retired {
+            return;
+        }
+        let received = state.dial.as_ref().map(std::sync::mpsc::Receiver::try_recv);
+        let Some(received) = received else {
+            return;
+        };
+        match received {
+            Ok(Some((target, parts))) => {
+                state.dial = None;
+                let Some(dest) = state.pending_dest.take() else {
+                    state.pending.clear();
+                    return;
+                };
+                let Some(uplink) = ClassicUdpUplink::new(parts, target) else {
+                    state.pending.clear();
+                    return;
+                };
+                state.uplink = Some(uplink);
+                state.current = Some(dest);
+                let pending = std::mem::take(&mut state.pending);
+                for payload in pending {
+                    if state.uplink.is_none() {
+                        break;
+                    }
+                    let failed = state
+                        .uplink
+                        .as_mut()
+                        .is_some_and(|uplink| !write_udp_datagram(&mut *uplink.write, &payload));
+                    if failed {
+                        state.uplink = None;
+                        state.current = None;
+                        break;
+                    }
+                }
+                state.last = Instant::now();
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.dial = None;
+                state.pending.clear();
+                state.pending_dest = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn read_relay(association: &Arc<ClassicUdpAssociation>, buf: &mut [u8]) {
+        let Ok(mut state) = association.state.lock() else {
+            return;
+        };
+        if state.retired {
+            return;
+        }
+        let (n, src) = match association.relay.recv_from(buf) {
+            Ok(read) => read,
+            Err(error) if is_timeout(&error) => return,
+            Err(_) => {
+                state.retired = true;
+                return;
+            }
+        };
+        if !source_admitted(association.peer, state.pinned, src) {
+            return;
+        }
+        let Some((dest, payload)) = parse_socks_udp_dest(&buf[..n]) else {
+            return;
+        };
+        if payload.is_empty() {
+            return;
+        }
+        pin_source(&mut state.pinned, &association.source, src);
+        state.last = Instant::now();
+        if state.current.as_ref() == Some(&dest) {
+            let failed = state.uplink.is_none()
+                || state
+                    .uplink
+                    .as_mut()
+                    .is_some_and(|uplink| !write_udp_datagram(&mut *uplink.write, payload));
+            if failed {
+                state.uplink = None;
+                state.current = None;
+            }
+            return;
+        }
+        let dialing = state.dial.is_some() && state.pending_dest.as_ref() == Some(&dest);
+        if dialing {
+            state.pending.push(payload.to_vec());
+            return;
+        }
+        state.uplink = None;
+        state.current = None;
+        state.dial = None;
+        state.pending.clear();
+        state.pending.push(payload.to_vec());
+        state.pending_dest = Some(dest.clone());
+        state.dial = Some(Self::start_dial(association, dest));
+    }
+
+    fn read_uplink(association: &Arc<ClassicUdpAssociation>, buf: &mut [u8], reply: &mut Vec<u8>) {
+        let Ok(mut state) = association.state.lock() else {
+            return;
+        };
+        if state.retired {
+            return;
+        }
+        let Some(mut uplink) = state.uplink.take() else {
+            return;
+        };
+        if uplink.answer {
+            if read_vless_response(&mut uplink.read).is_none() {
+                state.current = None;
+                return;
+            }
+            uplink.answer = false;
+            state.uplink = Some(uplink);
+            return;
+        }
+        let Some(n) = read_udp_datagram(&mut uplink.read, buf) else {
+            state.current = None;
+            return;
+        };
+        let source = association.source.lock().ok().and_then(|slot| *slot);
+        if let Some(source) = source {
+            reply.clear();
+            let out = socks_udp_frame(reply, &uplink.target, &buf[..n]);
+            let _ = association.relay.send_to(out, source);
+        }
+        state.uplink = Some(uplink);
+    }
+
+    fn retire(association: &Arc<ClassicUdpAssociation>) {
+        if let Ok(mut state) = association.state.lock() {
+            state.retired = true;
+            state.uplink = None;
+            state.current = None;
+            state.pending.clear();
+            state.pending_dest = None;
+            state.dial = None;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run(&'static self) {
+        use std::os::fd::AsRawFd as _;
+        let mut buf = udp_buffer();
+        let mut reply = Vec::with_capacity(UDP_BUF);
+        let mut associations: Vec<Arc<ClassicUdpAssociation>> = Vec::new();
+        loop {
+            if let Ok(mut live) = self.associations.lock() {
+                live.retain(|association| {
+                    association.state.lock().is_ok_and(|state| !state.retired)
+                });
+                associations.clone_from(&live);
+            }
+            if associations.is_empty() {
+                thread::sleep(RELAY_POLL);
+                continue;
+            }
+            for association in &associations {
+                Self::settle_dial(association);
+            }
+            let mut fds: Vec<libc::pollfd> = Vec::new();
+            let mut owners: Vec<(usize, u8)> = Vec::new();
+            let mut dialing = false;
+            for (at, association) in associations.iter().enumerate() {
+                let Ok(state) = association.state.lock() else {
+                    continue;
+                };
+                dialing |= state.dial.is_some();
+                fds.push(libc::pollfd {
+                    fd: association.relay.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                owners.push((at, 0));
+                let Ok(control) = association.control.lock() else {
+                    continue;
+                };
+                fds.push(libc::pollfd {
+                    fd: control.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                owners.push((at, 1));
+                if let Some(uplink) = state.uplink.as_ref() {
+                    fds.push(libc::pollfd {
+                        fd: uplink.fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    owners.push((at, 2));
+                }
+            }
+            let timeout = if dialing { RELAY_POLL } else { UDP_POLL };
+            // SAFETY: `fds` is a live array of exactly `len` descriptors for the call.
+            let ready = unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+                    libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX),
+                )
+            };
+            if ready > 0 {
+                for (at, fd) in fds.iter().enumerate() {
+                    if fd.revents == 0 {
+                        continue;
+                    }
+                    let (index, kind) = owners[at];
+                    let association = &associations[index];
+                    if kind != 2
+                        && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                    {
+                        Self::retire(association);
+                        continue;
+                    }
+                    match kind {
+                        0 if fd.revents & libc::POLLIN != 0 => {
+                            Self::read_relay(association, &mut buf);
+                        }
+                        1 => {
+                            let left = association
+                                .control
+                                .lock()
+                                .is_ok_and(|control| peer_left(&control));
+                            if left {
+                                Self::retire(association);
+                            }
+                        }
+                        2 => {
+                            Self::read_uplink(association, &mut buf, &mut reply);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for association in &associations {
+                if let Ok(mut state) = association.state.lock()
+                    && !state.retired
+                    && state.last.elapsed() >= crate::budgets::udp_idle()
+                {
+                    state.retired = true;
+                    state.uplink = None;
+                    state.current = None;
+                }
+            }
+        }
+    }
+}
+
 type UdpGlobal = HashMap<[u8; ferrox_core::mux::GLOBAL_ID], u16>;
 
 /// Whether the session that owns this table has stopped reading; a poisoned table reads as gone.
@@ -12229,6 +12759,10 @@ fn serve_mux_wire(
     let mut read_init = 0usize;
     let mut at = 0;
     let mut staging = Vec::with_capacity(8192);
+    #[cfg(target_os = "linux")]
+    let reactor_ref = Some(MuxUdpReactor::global());
+    #[cfg(not(target_os = "linux"))]
+    let reactor_ref: Option<&MuxUdpReactor> = None;
     loop {
         if at >= buf.len() {
             buf.clear();
@@ -12264,6 +12798,7 @@ fn serve_mux_wire(
                         udp_ok,
                         bridge,
                         direct_vless,
+                        reactor_ref,
                     );
                 }
             }
@@ -12345,6 +12880,7 @@ fn handle_mux_frame(
     udp_ok: &MuxUdpOk,
     bridge: Option<&Arc<BridgeLane>>,
     direct_vless: bool,
+    reactor: Option<&'static MuxUdpReactor>,
 ) {
     use ferrox_core::mux::{Network, Status};
     match frame.status {
@@ -12354,7 +12890,7 @@ fn handle_mux_frame(
                 handle_mux_control_new(frame, table, out);
             } else if frame.target.is_some_and(|t| t.network == Network::Udp) {
                 if target.as_ref().is_none_or(|target| udp_ok(target)) {
-                    handle_mux_udp_new(frame, udp, global, out, bridge, direct_vless);
+                    handle_mux_udp_new(frame, udp, global, out, bridge, direct_vless, reactor);
                 } else {
                     send_mux_end(out.wire, out.staging, frame.id);
                 }
@@ -12788,7 +13324,10 @@ fn handle_mux_udp_new(
     out: &mut MuxOut<'_>,
     bridge: Option<&Arc<BridgeLane>>,
     direct_vless: bool,
+    reactor: Option<&'static MuxUdpReactor>,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = reactor;
     let Some(target) = frame.target.and_then(|t| MuxTarget::of(&t)) else {
         return send_mux_end(out.wire, out.staging, frame.id);
     };
@@ -12890,6 +13429,7 @@ fn handle_mux_udp_new(
             (socket, None)
         };
         let dual_stack = !routed && socket.local_addr().is_ok_and(|address| address.is_ipv6());
+        let _ = socket.set_read_timeout(Some(RELAY_POLL));
         let (stop, stopped) = std::sync::mpsc::channel();
         let connection = out.worker.map(crate::reverse::WorkerState::note_connection);
         let order = previous
@@ -12909,12 +13449,28 @@ fn handle_mux_udp_new(
             wire: out.wire.clone(),
             _connection: connection,
         });
-        let Some(reader) = spawn_mux_udp_reader(&session, stopped) else {
-            session.retire();
-            send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
-            return;
-        };
-        out.handles.push(reader);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(reactor) = reactor {
+                reactor.register(Arc::clone(&session));
+            } else {
+                let Some(reader) = spawn_mux_udp_reader(&session, stopped) else {
+                    session.retire();
+                    send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
+                    return;
+                };
+                out.handles.push(reader);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Some(reader) = spawn_mux_udp_reader(&session, stopped) else {
+                session.retire();
+                send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
+                return;
+            };
+            out.handles.push(reader);
+        }
         session
     };
     let _ = udp.insert(frame.id, Arc::clone(&session));
@@ -22078,17 +22634,63 @@ struct UdpUplink {
     done: RelayEnd,
 }
 
+enum UdpRead {
+    Raw(Connection),
+    Boxed(Box<dyn Read + Send>),
+}
+
+impl Read for UdpRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(read) => read.read(buf),
+            Self::Boxed(read) => read.read(buf),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl UdpRead {
+    fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd as _;
+        match self {
+            Self::Raw(read) => Some(read.as_raw_fd()),
+            Self::Boxed(_) => None,
+        }
+    }
+}
+
+struct UdpParts {
+    read: UdpRead,
+    write: Box<dyn Write + Send>,
+    close: Arc<dyn Fn() + Send + Sync>,
+    answer: bool,
+}
+
 fn dial_udp_uplink(
     vless: &VlessOut,
     dest: &SocketAddr,
     relay: &UdpSocket,
     source: Arc<Mutex<Option<SocketAddr>>>,
 ) -> Option<UdpUplink> {
-    if !vless_udp_target_allowed(vless, dest) {
-        return None;
-    }
     if matches!(vless.carrier, Carrier::Quic) {
         return dial_quic_udp_uplink(vless, dest, relay, source);
+    }
+    let parts = dial_udp_uplink_parts(vless, dest)?;
+    let Ok(udp_send) = relay.try_clone() else {
+        return None;
+    };
+    let done = spawn_udp_uplink_reader(parts.read, udp_send, source, *dest, parts.answer);
+    Some(UdpUplink {
+        write: parts.write,
+        close: parts.close,
+        target: *dest,
+        done,
+    })
+}
+
+fn dial_udp_uplink_parts(vless: &VlessOut, dest: &SocketAddr) -> Option<UdpParts> {
+    if !vless_udp_target_allowed(vless, dest) {
+        return None;
     }
     if !matches!(vless.carrier, Carrier::Raw(_) | Carrier::Xhttp { .. }) {
         return None;
@@ -22096,7 +22698,7 @@ fn dial_udp_uplink(
     let server = resolve_outbound(&vless.address, vless.port)?;
     let mask = vless.carrier.tcp_mask();
     let header = vless_header(&vless.id, 2, &Destination::from(*dest));
-    let (read, write, close, deferred): (Box<dyn Read + Send>, Box<dyn Write + Send>, _, bool) =
+    let (read, write, close, deferred): (UdpRead, Box<dyn Write + Send>, _, bool) =
         if let Carrier::Raw(_) = &vless.carrier {
             let uplink = dial_or_report(&server)?.with_mask(mask);
             if let Some(reality) = vless.reality.as_deref() {
@@ -22113,13 +22715,13 @@ fn dial_udp_uplink(
                 raw.set_read_timeout(Some(SESSION_POLL)).ok()?;
                 session.write_all(&header).ok()?;
                 let close = connection_closer(&raw);
-                let (read, write): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
+                let (read, write): (UdpRead, Box<dyn Write + Send>) =
                     match driven_halves_answering(session, RELAY_POLL, Arc::new(|| {})) {
                         Ok(Half::Split { read, write }) => (
-                            Box::new(
+                            UdpRead::Boxed(Box::new(
                                 read.into_inner()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            ),
+                            )),
                             Box::new(
                                 write
                                     .into_inner()
@@ -22140,13 +22742,18 @@ fn dial_udp_uplink(
                 };
                 sealed.write_all(&header).ok()?;
                 let (reader, writer) = sealed.into_split()?;
-                (Box::new(reader), Box::new(writer), close, true)
+                (
+                    UdpRead::Boxed(Box::new(reader)),
+                    Box::new(writer),
+                    close,
+                    true,
+                )
             } else {
                 let mut uplink = uplink;
                 uplink.write_all(&header).ok()?;
                 let read = uplink.try_clone().ok()?;
                 let close = connection_closer(&uplink);
-                (Box::new(read), Box::new(uplink), close, true)
+                (UdpRead::Raw(read), Box::new(uplink), close, true)
             }
         } else {
             // An association rides the same xHTTP session a flow would, and the handshake's ALPN picks the head.
@@ -22174,17 +22781,13 @@ fn dial_udp_uplink(
             };
             // The reply is the association's acceptance; a datagram read here would eat it.
             read_vless_response(&mut *read)?;
-            (read, write, close, false)
+            (UdpRead::Boxed(read), write, close, false)
         };
-    let Ok(udp_send) = relay.try_clone() else {
-        return None;
-    };
-    let done = spawn_udp_uplink_reader(read, udp_send, source, *dest, deferred);
-    Some(UdpUplink {
+    Some(UdpParts {
+        read,
         write,
         close,
-        target: *dest,
-        done,
+        answer: deferred,
     })
 }
 
@@ -22381,7 +22984,7 @@ fn dial_quic_udp_uplink(
         pooled.cancel();
         return None;
     };
-    let done = spawn_udp_uplink_reader(read, udp_send, source, *dest, false);
+    let done = spawn_udp_uplink_reader(UdpRead::Boxed(read), udp_send, source, *dest, false);
     let close_stream = pooled.stream_handle();
     let pooled = Mutex::new(Some(pooled));
     let close = Arc::new(move || {
@@ -22398,7 +23001,7 @@ fn dial_quic_udp_uplink(
 
 /// `answer` is true when the response header is still unread by the dial, as on the raw carrier whose server may hold it until the first datagram; the xhttp and QUIC carriers read it before dialing returns and pass false.
 fn spawn_udp_uplink_reader(
-    read: Box<dyn Read + Send>,
+    read: UdpRead,
     udp: UdpSocket,
     source: Arc<Mutex<Option<SocketAddr>>>,
     target: SocketAddr,
@@ -34422,15 +35025,15 @@ fn serve_udp_lane_with(
         }
         // Every carrier whose mux pool is open takes the same datagram lane: one XUDP flow per destination, framed by the carrier the opener dialled.
         Outbound::Vless(vless) if vless.mux.udp_manager().is_some() => {
-            serve_socks_udp_vless(relay, vless, peer);
+            serve_socks_udp_vless(relay, vless, peer, associate);
         }
         Outbound::Vless(vless) if matches!(vless.carrier, Carrier::Quic) => {
-            serve_socks_udp_vless(relay, vless, peer);
+            serve_socks_udp_vless(relay, vless, peer, associate);
         }
         Outbound::Vless(vless)
             if matches!(vless.carrier, Carrier::Raw(_)) && vless.tls.is_none() =>
         {
-            serve_socks_udp_vless(relay, vless, peer);
+            serve_socks_udp_vless(relay, vless, peer, associate);
         }
         Outbound::Vless(vless) if matches!(vless.carrier, Carrier::Hysteria(_)) => {
             // The datagram lane carries UDP flows the same way it carries TCP ones: one association per destination, ids never reused on the connection.
@@ -36942,10 +37545,43 @@ fn vless_udp_target_allowed(vless: &VlessOut, dest: &SocketAddr) -> bool {
     allowed
 }
 
-fn serve_socks_udp_vless(relay: &UdpSocket, vless: &VlessOut, peer: Option<IpAddr>) {
+fn serve_socks_udp_vless(
+    relay: &UdpSocket,
+    vless: &VlessOut,
+    peer: Option<IpAddr>,
+    associate: Option<&Connection>,
+) {
     if vless.mux.udp_manager().is_some() {
         return serve_socks_udp_vless_xudp(relay, vless, peer);
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(associate) = associate
+            && matches!(vless.carrier, Carrier::Raw(_))
+            && vless.tls.is_none()
+            && vless.reality.is_none()
+            && vless.encryption.is_none()
+            && let (Ok(relay), Ok(control)) = (relay.try_clone(), associate.try_clone())
+        {
+            let send_through = SEND_THROUGH.with(std::cell::Cell::get);
+            let sockopts = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
+            let strategy = TARGET_STRATEGY.with(std::cell::Cell::get);
+            let cancel = DIAL_CANCEL.with(|cell| cell.borrow().clone());
+            ClassicUdpReactor::global().register(
+                relay,
+                control,
+                vless.clone(),
+                peer,
+                send_through,
+                sockopts,
+                strategy,
+                cancel,
+            );
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = associate;
     let source: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let mut uplink: Option<UdpUplink> = None;
     let mut buf = udp_buffer();
@@ -38461,6 +39097,14 @@ fn serve_vless_udp(mut stream: Connection, target: &SocketAddr, carried: Vec<u8>
     if stream.write_all(&[0, 0]).is_err() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(poll_read), Ok(poll_write)) = (read.try_clone(), stream.try_clone())
+            && poll_relay::handoff_udp(poll_read, poll_write, target, carried.clone(), &close)
+        {
+            return;
+        }
+    }
     serve_udp_stream(read, stream, target, carried, &close);
 }
 
@@ -38522,6 +39166,11 @@ impl<R: Read> UdpFrames<R> {
         self.head_len = 0;
         self.filled = 0;
         Ok(len)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn payload(&self, len: usize) -> &[u8] {
+        &self.payload[..len]
     }
 }
 
@@ -63522,7 +64171,7 @@ mod tests {
     fn assert_vless_udp_echo_with(tag: &str, vless: &VlessOut, udp: &UdpSocket) {
         let vless = vless.clone();
         assert_udp_echo_association(tag, udp, move |relay| {
-            serve_socks_udp_vless(relay, &vless, None);
+            serve_socks_udp_vless(relay, &vless, None, None);
         });
     }
 
@@ -69300,7 +69949,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -69402,7 +70051,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -69475,7 +70124,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -69716,7 +70365,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None));
+        let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
         let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let attacker = UdpSocket::bind("127.0.0.1:0").expect("binds");
         let mut head = Vec::new();
@@ -72460,6 +73109,7 @@ mod tests {
                 &udp_ok,
                 None,
                 false,
+                None,
             );
         };
         feed(new(first_port));
@@ -72524,6 +73174,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72541,6 +73192,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         assert!(
@@ -72586,6 +73238,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72604,6 +73257,7 @@ mod tests {
                 &mut out,
                 None,
                 true,
+                None,
             );
         }
         assert!(!udp.contains_key(&7), "the ended id leaves no association");
@@ -72656,6 +73310,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72677,6 +73332,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         drop(old);
@@ -72775,6 +73431,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         let old = Arc::clone(udp.get(&7).expect("first session"));
@@ -72800,6 +73457,7 @@ mod tests {
                 &mut out,
                 None,
                 false,
+                None,
             );
         }
         // The replacement's flag can still read false on the old reader; the stop is the ordered signal.
@@ -73714,6 +74372,7 @@ mod tests {
             &udp_ok,
             None,
             false,
+            None,
         );
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -91340,15 +91999,17 @@ mod poll_copy {
 #[cfg(target_os = "linux")]
 mod poll_relay {
     use super::{AnswerHooks, Connection, Shutdown, SplicePipe};
+    use std::io::Write;
+    use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// One splice per wake, so a full-duplex flow's sibling direction and a worker's other flows run
-    /// between turns; a burst here starves them for its whole length.
-    const MAX_SPLICE_ROUNDS: usize = 1;
+    /// Sixteen rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
+    /// burst while the sibling direction and a worker's other flows still turn between wakes.
+    const MAX_SPLICE_ROUNDS: usize = 16;
 
     fn retryable() -> bool {
         matches!(
@@ -91775,8 +92436,264 @@ mod poll_relay {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum UdpRow {
+        ClientRead,
+        UdpWrite,
+        UdpRead,
+        ClientWrite,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Owner {
+        Wake,
+        Splice(usize, usize),
+        Udp(usize, UdpRow),
+    }
+
+    enum Job {
+        Splice(Flow),
+        Udp(UdpFlow),
+    }
+
+    impl Job {
+        fn finished(&self) -> bool {
+            match self {
+                Job::Splice(flow) => flow.finished(),
+                Job::Udp(flow) => flow.done,
+            }
+        }
+    }
+
+    fn would_block(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::WouldBlock
+    }
+
+    /// A datagram association on the same worker as the splice flows: the client half is the
+    /// VLESS stream and the target half a connected socket, both nonblocking, so the threads a
+    /// cell costs are its flows rather than one pool per shape.
+    #[allow(clippy::struct_excessive_bools)]
+    struct UdpFlow {
+        input: super::UdpFrames<Connection>,
+        read_fd: libc::c_int,
+        write: Connection,
+        write_fd: libc::c_int,
+        udp: UdpSocket,
+        finish: Arc<super::RelayFinish>,
+        awaiting: usize,
+        up_pending: Vec<u8>,
+        out: Vec<u8>,
+        out_at: usize,
+        buf: Vec<u8>,
+        uplink_ended: bool,
+        forward_done: bool,
+        reply_done: bool,
+        done: bool,
+    }
+
+    impl UdpFlow {
+        fn can_client_read(&self) -> bool {
+            !self.done && !self.uplink_ended && self.up_pending.is_empty()
+        }
+
+        fn can_udp_write(&self) -> bool {
+            !self.done && !self.up_pending.is_empty()
+        }
+
+        fn can_udp_read(&self) -> bool {
+            !self.done && self.out.is_empty()
+        }
+
+        fn can_client_write(&self) -> bool {
+            !self.done && !self.out.is_empty()
+        }
+
+        fn arm(&self, pfds: &mut Vec<libc::pollfd>, owners: &mut Vec<Owner>, job: usize) {
+            let mut row = |fd, events, row| {
+                pfds.push(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                });
+                owners.push(Owner::Udp(job, row));
+            };
+            if self.can_client_read() {
+                row(self.read_fd, libc::POLLIN, UdpRow::ClientRead);
+            }
+            if self.can_udp_write() {
+                row(self.udp.as_raw_fd(), libc::POLLOUT, UdpRow::UdpWrite);
+            }
+            if self.can_udp_read() {
+                row(self.udp.as_raw_fd(), libc::POLLIN, UdpRow::UdpRead);
+            }
+            if self.can_client_write() {
+                row(self.write_fd, libc::POLLOUT, UdpRow::ClientWrite);
+            }
+        }
+
+        fn advance(&mut self, row: UdpRow) {
+            match row {
+                UdpRow::ClientRead => self.read_client(MAX_SPLICE_ROUNDS),
+                UdpRow::UdpWrite => {
+                    let _ = self.try_send();
+                    self.read_client(MAX_SPLICE_ROUNDS);
+                }
+                UdpRow::UdpRead => self.read_udp(MAX_SPLICE_ROUNDS),
+                UdpRow::ClientWrite => self.write_client(),
+            }
+            self.settle();
+        }
+
+        fn read_client(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                if self.done || !self.up_pending.is_empty() {
+                    return;
+                }
+                match self.input.take() {
+                    Ok(0) => {
+                        self.mark_uplink_end();
+                        return;
+                    }
+                    Ok(n) => {
+                        self.awaiting += 1;
+                        self.up_pending.extend_from_slice(self.input.payload(n));
+                        if !self.try_send() {
+                            return;
+                        }
+                    }
+                    Err(error) if would_block(&error) => return,
+                    Err(_) => {
+                        self.end();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn try_send(&mut self) -> bool {
+            if self.up_pending.is_empty() {
+                return true;
+            }
+            match self.udp.send(&self.up_pending) {
+                Ok(_) => {
+                    self.up_pending.clear();
+                    true
+                }
+                Err(error) if would_block(&error) => false,
+                Err(_) => {
+                    self.end();
+                    false
+                }
+            }
+        }
+
+        fn read_udp(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                if self.done || !self.out.is_empty() {
+                    return;
+                }
+                match self.udp.recv(&mut self.buf) {
+                    Ok(n) => {
+                        self.awaiting = self.awaiting.saturating_sub(1);
+                        if n > 0
+                            && let Ok(len) = u16::try_from(n)
+                        {
+                            self.out.extend_from_slice(&len.to_be_bytes());
+                            self.out.extend_from_slice(&self.buf[..n]);
+                            self.out_at = 0;
+                            self.write_client();
+                        }
+                        if self.awaiting == 0 && self.uplink_ended {
+                            return;
+                        }
+                    }
+                    Err(error) if would_block(&error) => return,
+                    Err(_) => {
+                        self.end();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn write_client(&mut self) {
+            while !self.out.is_empty() {
+                match self.write.write(&self.out[self.out_at..]) {
+                    Ok(0) => {
+                        self.end();
+                        return;
+                    }
+                    Ok(n) => {
+                        self.out_at += n;
+                        self.finish.mark_progress();
+                        if self.out_at >= self.out.len() {
+                            self.out.clear();
+                            self.out_at = 0;
+                        }
+                    }
+                    Err(error) if would_block(&error) => return,
+                    Err(_) => {
+                        self.end();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn mark_uplink_end(&mut self) {
+            if self.uplink_ended {
+                return;
+            }
+            self.uplink_ended = true;
+            self.finish.mark_ended();
+            if !self.forward_done {
+                self.forward_done = true;
+                self.finish.lane_done();
+            }
+        }
+
+        fn settle(&mut self) {
+            if self.done
+                || !self.uplink_ended
+                || !self.out.is_empty()
+                || !self.up_pending.is_empty()
+            {
+                return;
+            }
+            if self.awaiting == 0
+                || self
+                    .finish
+                    .ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE)
+            {
+                self.end();
+            }
+        }
+
+        fn end(&mut self) {
+            if self.done {
+                return;
+            }
+            self.done = true;
+            self.finish.mark_ended();
+            if !self.forward_done {
+                self.forward_done = true;
+                self.finish.lane_done();
+            }
+            if !self.reply_done {
+                self.reply_done = true;
+                self.finish.lane_done();
+            }
+        }
+    }
+
+    impl Drop for UdpFlow {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
     struct Worker {
-        queue: Mutex<Vec<Flow>>,
+        queue: Mutex<Vec<Job>>,
         wake: [libc::c_int; 2],
         active: AtomicUsize,
     }
@@ -91814,9 +92731,9 @@ mod poll_relay {
             Some(worker)
         }
 
-        fn push(&self, flow: Flow) {
+        fn push(&self, job: Job) {
             if let Ok(mut queue) = self.queue.lock() {
-                queue.push(flow);
+                queue.push(job);
             }
             let byte = 1u8;
             unsafe {
@@ -91824,7 +92741,7 @@ mod poll_relay {
             }
         }
 
-        fn take(&self) -> Vec<Flow> {
+        fn take(&self) -> Vec<Job> {
             let mut queue = match self.queue.lock() {
                 Ok(queue) => queue,
                 Err(poisoned) => poisoned.into_inner(),
@@ -91846,23 +92763,40 @@ mod poll_relay {
 
     /// The wake the pump must not sleep through: a drain waiting on room and an answer waiting
     /// on a sibling's close are both bounded, so `poll` gets the nearer deadline.
-    fn poll_timeout(flows: &[Flow]) -> i32 {
+    fn poll_timeout(jobs: &[Job]) -> i32 {
         let mut timeout = -1;
-        for flow in flows {
-            for (index, direction) in flow.directions.iter().enumerate() {
-                let left = match direction.stalled {
-                    Some(since) => Some(direction.stall_budget.saturating_sub(since.elapsed())),
-                    None => flow
-                        .answer_since(index)
-                        .map(|since| direction.stall_budget.saturating_sub(since.elapsed())),
-                };
-                if let Some(left) = left {
-                    let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
-                    timeout = if timeout < 0 {
-                        millis
-                    } else {
-                        timeout.min(millis)
-                    };
+        for job in jobs {
+            match job {
+                Job::Splice(flow) => {
+                    for (index, direction) in flow.directions.iter().enumerate() {
+                        let left = match direction.stalled {
+                            Some(since) => {
+                                Some(direction.stall_budget.saturating_sub(since.elapsed()))
+                            }
+                            None => flow.answer_since(index).map(|since| {
+                                direction.stall_budget.saturating_sub(since.elapsed())
+                            }),
+                        };
+                        if let Some(left) = left {
+                            let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+                            timeout = if timeout < 0 {
+                                millis
+                            } else {
+                                timeout.min(millis)
+                            };
+                        }
+                    }
+                }
+                Job::Udp(flow) => {
+                    if flow.uplink_ended && !flow.done {
+                        let millis = i32::try_from(crate::budgets::RELAY_RESPONSE_IDLE.as_millis())
+                            .unwrap_or(i32::MAX);
+                        timeout = if timeout < 0 {
+                            millis
+                        } else {
+                            timeout.min(millis)
+                        };
+                    }
                 }
             }
         }
@@ -91871,41 +92805,50 @@ mod poll_relay {
 
     /// A half still owing an answer whose sibling has closed for the whole grace is refused
     /// here, the same verdict the lane path reaches when its idle bound passes.
-    fn expire_answers(flows: &mut [Flow]) {
-        for flow in flows {
-            for index in 0..flow.directions.len() {
-                let budget = flow.directions[index].stall_budget;
-                if flow
-                    .answer_since(index)
-                    .is_some_and(|since| since.elapsed() >= budget)
-                {
-                    flow.directions[index].expire_unanswered();
+    fn expire_answers(jobs: &mut [Job]) {
+        for job in jobs {
+            if let Job::Splice(flow) = job {
+                for index in 0..flow.directions.len() {
+                    let budget = flow.directions[index].stall_budget;
+                    if flow
+                        .answer_since(index)
+                        .is_some_and(|since| since.elapsed() >= budget)
+                    {
+                        flow.directions[index].expire_unanswered();
+                    }
                 }
             }
         }
     }
 
     fn run(worker: &Worker) {
-        let mut flows: Vec<Flow> = Vec::new();
+        let mut jobs: Vec<Job> = Vec::new();
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(64);
-        let mut owners: Vec<(usize, usize)> = Vec::with_capacity(64);
+        let mut owners: Vec<Owner> = Vec::with_capacity(64);
         loop {
-            flows.extend(worker.take());
-            if flows.iter().any(Flow::finished) {
-                let before = flows.len();
-                flows.retain(|flow| !flow.finished());
+            jobs.extend(worker.take());
+            for job in &mut jobs {
+                if let Job::Udp(flow) = job {
+                    flow.settle();
+                }
+            }
+            expire_answers(&mut jobs);
+            if jobs.iter().any(Job::finished) {
+                let before = jobs.len();
+                jobs.retain(|job| !job.finished());
                 worker
                     .active
-                    .fetch_sub(before - flows.len(), Ordering::Relaxed);
+                    .fetch_sub(before - jobs.len(), Ordering::Relaxed);
             }
-            for flow in &mut flows {
-                for direction in &mut flow.directions {
-                    if direction.can_drain() && direction.stalled.is_none() {
-                        direction.stalled = Some(std::time::Instant::now());
+            for job in &mut jobs {
+                if let Job::Splice(flow) = job {
+                    for direction in &mut flow.directions {
+                        if direction.can_drain() && direction.stalled.is_none() {
+                            direction.stalled = Some(std::time::Instant::now());
+                        }
                     }
                 }
             }
-            expire_answers(&mut flows);
             pfds.clear();
             owners.clear();
             pfds.push(libc::pollfd {
@@ -91913,38 +92856,45 @@ mod poll_relay {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            owners.push((usize::MAX, usize::MAX));
-            for (flow_index, flow) in flows.iter().enumerate() {
-                for (direction_index, direction) in flow.directions.iter().enumerate() {
-                    if direction.ended {
-                        continue;
+            owners.push(Owner::Wake);
+            for (job_index, job) in jobs.iter().enumerate() {
+                match job {
+                    Job::Splice(flow) => {
+                        for (direction_index, direction) in flow.directions.iter().enumerate() {
+                            if direction.ended {
+                                continue;
+                            }
+                            if direction.can_ingest() {
+                                pfds.push(libc::pollfd {
+                                    fd: direction.src.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                });
+                                owners.push(Owner::Splice(job_index, direction_index));
+                            }
+                            if direction.can_drain() {
+                                pfds.push(libc::pollfd {
+                                    fd: direction.dst.as_raw_fd(),
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                });
+                                owners.push(Owner::Splice(job_index, direction_index));
+                            }
+                        }
                     }
-                    if direction.can_ingest() {
-                        pfds.push(libc::pollfd {
-                            fd: direction.src.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        });
-                        owners.push((flow_index, direction_index));
-                    }
-                    if direction.can_drain() {
-                        pfds.push(libc::pollfd {
-                            fd: direction.dst.as_raw_fd(),
-                            events: libc::POLLOUT,
-                            revents: 0,
-                        });
-                        owners.push((flow_index, direction_index));
-                    }
+                    Job::Udp(flow) => flow.arm(&mut pfds, &mut owners, job_index),
                 }
             }
-            let timeout = poll_timeout(&flows);
+            let timeout = poll_timeout(&jobs);
             let answered =
                 unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
             if answered < 0 {
                 continue;
             }
-            for flow in &mut flows {
-                if flow.directions.iter().any(Direction::stalled_for_budget) {
+            for job in &mut jobs {
+                if let Job::Splice(flow) = job
+                    && flow.directions.iter().any(Direction::stalled_for_budget)
+                {
                     flow.give_up();
                 }
             }
@@ -91952,16 +92902,20 @@ mod poll_relay {
                 if entry.revents == 0 {
                     continue;
                 }
-                let (flow_index, direction_index) = owners[index];
-                if flow_index == usize::MAX {
-                    worker.drain_wake();
-                    continue;
-                }
-                if let Some(direction) = flows
-                    .get_mut(flow_index)
-                    .and_then(|flow| flow.directions.get_mut(direction_index))
-                {
-                    direction.advance();
+                match owners[index] {
+                    Owner::Wake => worker.drain_wake(),
+                    Owner::Splice(job, direction) => {
+                        if let Some(Job::Splice(flow)) = jobs.get_mut(job)
+                            && let Some(direction) = flow.directions.get_mut(direction)
+                        {
+                            direction.advance();
+                        }
+                    }
+                    Owner::Udp(job, row) => {
+                        if let Some(Job::Udp(flow)) = jobs.get_mut(job) {
+                            flow.advance(row);
+                        }
+                    }
                 }
             }
         }
@@ -92041,11 +92995,11 @@ mod poll_relay {
             let first = Direction::new(client_read, target_write, Some(first_pipe), forward_stall);
             let second = Direction::new(target_read, client_write, Some(second_pipe), reply_stall)
                 .answering(answer);
-            worker.push(Flow {
+            worker.push(Job::Splice(Flow {
                 directions: vec![first, second],
                 guards: Some(guards),
                 done: vec![first_tx, second_tx],
-            });
+            }));
             return (first_rx, second_rx);
         }
         let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
@@ -92056,6 +93010,60 @@ mod poll_relay {
             let _ = second_tx.send(Ok(()));
         });
         (first_rx, second_rx)
+    }
+
+    /// A datagram association joins the same workers as the splice flows: the client half is
+    /// framed on the stream, the target half a connected socket, and neither owns a thread.
+    pub(super) fn handoff_udp(
+        client_read: Connection,
+        client_write: Connection,
+        target: &std::net::SocketAddr,
+        carried: Vec<u8>,
+        close: &Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let bind = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let Ok(udp) = UdpSocket::bind(bind) else {
+            return false;
+        };
+        if udp.connect(target).is_err() || udp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let Some(worker) = next() else {
+            return false;
+        };
+        if client_read.set_nonblocking(true).is_err() || client_write.set_nonblocking(true).is_err()
+        {
+            let _ = client_read.set_nonblocking(false);
+            let _ = client_write.set_nonblocking(false);
+            worker.active.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        let read_fd = client_read.as_raw_fd();
+        let write_fd = client_write.as_raw_fd();
+        let mut flow = UdpFlow {
+            input: super::UdpFrames::new(carried, client_read),
+            read_fd,
+            write: client_write,
+            write_fd,
+            udp,
+            finish: super::RelayFinish::new(false, Arc::clone(close), None),
+            awaiting: 0,
+            up_pending: Vec::new(),
+            out: Vec::new(),
+            out_at: 0,
+            buf: super::udp_buffer(),
+            uplink_ended: false,
+            forward_done: false,
+            reply_done: false,
+            done: false,
+        };
+        flow.read_client(MAX_SPLICE_ROUNDS);
+        worker.push(Job::Udp(flow));
+        true
     }
 
     /// The arm's truth table, in the two units it mixes: `pending` counts bytes and the
