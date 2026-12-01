@@ -1524,6 +1524,7 @@ fn serve_stream(
     peer: SocketAddr,
     masq: &Masquerade,
     wake: Arc<StreamWake>,
+    send_wake: Arc<StreamWake>,
 ) {
     let mut head = Vec::with_capacity(8);
     let mut room = Unfilled::<64>::new();
@@ -1593,6 +1594,7 @@ fn serve_stream(
         peer_fin,
     );
     flow.wake = Some(wake);
+    flow = flow.with_send_wake(send_wake);
     // The prefix stays in the buffer and the cursor steps over it, so no payload byte is moved.
     flow.at = prefix;
     serve(flow);
@@ -2841,6 +2843,7 @@ impl Router<'_> {
                     None
                 };
                 let thread_masq = Arc::clone(masq);
+                let thread_send = Arc::clone(&inbound.wakes.send);
                 let local = *local;
                 let peer = from;
                 streams.push(std::thread::spawn(move || {
@@ -2854,6 +2857,7 @@ impl Router<'_> {
                         peer,
                         &thread_masq,
                         wake,
+                        thread_send,
                     );
                 }));
             }
@@ -2873,6 +2877,7 @@ impl Router<'_> {
                     inbound.wakes.wake(id);
                 }
             }
+            inbound.wakes.send.bump();
             crate::quic::flush_egress(&mut conn, sock);
         }
     }
