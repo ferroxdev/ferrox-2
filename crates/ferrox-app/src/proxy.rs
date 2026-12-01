@@ -39197,10 +39197,13 @@ pub(crate) mod lane_pool {
         handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
     }
 
-    /// Lanes with nothing to read wait here, each with the instant it is due another turn.
+    /// Lanes with nothing to read wait here, each due another turn; `earliest` keeps a park from scanning them all.
     #[derive(Default)]
     struct Parked {
         lanes: Vec<(std::time::Instant, Lane)>,
+        earliest: Option<std::time::Instant>,
+        /// The lanes a batch hands back, reused so a wake allocates no list.
+        batch: Vec<Lane>,
         waking: bool,
     }
 
@@ -39672,12 +39675,8 @@ pub(crate) mod lane_pool {
             };
         let mut parked = pool.parked.lock().unwrap_or_else(PoisonError::into_inner);
         if parked.waking {
-            let earlier = parked
-                .lanes
-                .iter()
-                .map(|(earliest, _)| *earliest)
-                .min()
-                .is_none_or(|earliest| due < earliest);
+            let earlier = parked.earliest.is_none_or(|earliest| due < earliest);
+            parked.earliest = Some(parked.earliest.map_or(due, |earliest| earliest.min(due)));
             parked.lanes.push((due, lane));
             if earlier {
                 pool.park_wake.notify_one();
@@ -39685,10 +39684,11 @@ pub(crate) mod lane_pool {
             return;
         }
         parked.waking = true;
+        parked.earliest = Some(due);
         parked.lanes.push((due, lane));
         loop {
             let now = std::time::Instant::now();
-            let next = parked.lanes.iter().map(|(due, _)| *due).min();
+            let next = parked.earliest;
             match next {
                 Some(next) if next > now => {
                     let (guard, _) = pool
@@ -39703,20 +39703,22 @@ pub(crate) mod lane_pool {
                     return;
                 }
                 Some(_) => {
-                    let mut batch = Vec::new();
                     let mut waiting = Vec::with_capacity(parked.lanes.len());
+                    let mut earliest: Option<std::time::Instant> = None;
                     for (due, lane) in std::mem::take(&mut parked.lanes) {
                         if due <= now {
-                            batch.push(lane);
+                            parked.batch.push(lane);
                         } else {
+                            earliest = Some(earliest.map_or(due, |e| e.min(due)));
                             waiting.push((due, lane));
                         }
                     }
                     parked.lanes = waiting;
+                    parked.earliest = earliest;
                     pool.parks
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                    ready.extend(batch);
+                    ready.extend(parked.batch.drain(..));
                     drop(ready);
                     pool.notify.notify_all();
                 }
@@ -40063,7 +40065,8 @@ pub(crate) mod lane_pool {
         fn del(&mut self, _: WaitFd) {}
 
         #[cfg(target_os = "linux")]
-        fn wait(&mut self, timeout: std::time::Duration) -> Vec<(WaitFd, Ready)> {
+        fn wait(&mut self, timeout: std::time::Duration, out: &mut Vec<(WaitFd, Ready)>) {
+            out.clear();
             let millis =
                 libc::c_int::try_from(timeout.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
             let count = unsafe {
@@ -40075,27 +40078,29 @@ pub(crate) mod lane_pool {
                 )
             };
             if count <= 0 {
-                return Vec::new();
+                return;
             }
-            self.events[..usize::try_from(count).unwrap_or(0)]
-                .iter()
-                .map(|event| {
-                    let bits = event.events;
-                    let error = bits & (libc::EPOLLERR as u32 | libc::EPOLLHUP as u32) != 0;
-                    (
-                        libc::c_int::try_from(event.u64).unwrap_or(libc::c_int::MAX),
-                        Ready {
-                            read: error
-                                || bits & (libc::EPOLLIN as u32 | libc::EPOLLPRI as u32) != 0,
-                            write: error || bits & libc::EPOLLOUT as u32 != 0,
-                        },
-                    )
-                })
-                .collect()
+            out.extend(
+                self.events[..usize::try_from(count).unwrap_or(0)]
+                    .iter()
+                    .map(|event| {
+                        let bits = event.events;
+                        let error = bits & (libc::EPOLLERR as u32 | libc::EPOLLHUP as u32) != 0;
+                        (
+                            libc::c_int::try_from(event.u64).unwrap_or(libc::c_int::MAX),
+                            Ready {
+                                read: error
+                                    || bits & (libc::EPOLLIN as u32 | libc::EPOLLPRI as u32) != 0,
+                                write: error || bits & libc::EPOLLOUT as u32 != 0,
+                            },
+                        )
+                    }),
+            );
         }
 
         #[cfg(target_os = "macos")]
-        fn wait(&mut self, timeout: std::time::Duration) -> Vec<(WaitFd, Ready)> {
+        fn wait(&mut self, timeout: std::time::Duration, out: &mut Vec<(WaitFd, Ready)>) {
+            out.clear();
             let seconds = libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX);
             let nanos = i64::from(timeout.subsec_nanos());
             let span = libc::timespec {
@@ -40113,25 +40118,27 @@ pub(crate) mod lane_pool {
                 )
             };
             if count <= 0 {
-                return Vec::new();
+                return;
             }
-            self.events[..usize::try_from(count).unwrap_or(0)]
-                .iter()
-                .map(|event| {
-                    let error = event.flags & (libc::EV_ERROR | libc::EV_EOF) != 0;
-                    (
-                        libc::c_int::try_from(event.ident).unwrap_or(libc::c_int::MAX),
-                        Ready {
-                            read: error || event.filter == libc::EVFILT_READ,
-                            write: error || event.filter == libc::EVFILT_WRITE,
-                        },
-                    )
-                })
-                .collect()
+            out.extend(
+                self.events[..usize::try_from(count).unwrap_or(0)]
+                    .iter()
+                    .map(|event| {
+                        let error = event.flags & (libc::EV_ERROR | libc::EV_EOF) != 0;
+                        (
+                            libc::c_int::try_from(event.ident).unwrap_or(libc::c_int::MAX),
+                            Ready {
+                                read: error || event.filter == libc::EVFILT_READ,
+                                write: error || event.filter == libc::EVFILT_WRITE,
+                            },
+                        )
+                    }),
+            );
         }
 
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-        fn wait(&mut self, timeout: std::time::Duration) -> Vec<(WaitFd, Ready)> {
+        fn wait(&mut self, timeout: std::time::Duration, out: &mut Vec<(WaitFd, Ready)>) {
+            out.clear();
             let millis =
                 libc::c_int::try_from(timeout.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
             let mut rows = Vec::with_capacity(self.fds.len() + 1);
@@ -40140,8 +40147,7 @@ pub(crate) mod lane_pool {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            let parked: Vec<WaitFd> = self.fds.keys().copied().collect();
-            for fd in parked {
+            for &fd in self.fds.keys() {
                 let (read, write) = self.interests(fd);
                 let mut events = 0;
                 if read {
@@ -40164,21 +40170,18 @@ pub(crate) mod lane_pool {
                 )
             };
             if polled <= 0 {
-                return Vec::new();
+                return;
             }
-            rows.iter()
-                .filter(|row| row.revents != 0)
-                .map(|row| {
-                    let error = row.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
-                    (
-                        row.fd,
-                        Ready {
-                            read: error || row.revents & (libc::POLLIN | libc::POLLPRI) != 0,
-                            write: error || row.revents & libc::POLLOUT != 0,
-                        },
-                    )
-                })
-                .collect()
+            out.extend(rows.iter().filter(|row| row.revents != 0).map(|row| {
+                let error = row.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+                (
+                    row.fd,
+                    Ready {
+                        read: error || row.revents & (libc::POLLIN | libc::POLLPRI) != 0,
+                        write: error || row.revents & libc::POLLOUT != 0,
+                    },
+                )
+            }));
         }
 
         #[cfg(windows)]
@@ -40202,11 +40205,12 @@ pub(crate) mod lane_pool {
         fn del(&mut self, _: WaitFd) {}
 
         #[cfg(windows)]
-        fn wait(&mut self, timeout: std::time::Duration) -> Vec<(WaitFd, Ready)> {
+        fn wait(&mut self, timeout: std::time::Duration, out: &mut Vec<(WaitFd, Ready)>) {
             use windows_sys::Win32::Networking::WinSock::{
                 POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLRDNORM, POLLWRNORM, SOCKET, WSAPOLLFD,
                 WSAPoll,
             };
+            out.clear();
             let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
             self.rows.clear();
             self.rows.push(WSAPOLLFD {
@@ -40244,25 +40248,22 @@ pub(crate) mod lane_pool {
                     read: true,
                     write: true,
                 };
-                return self.fds.keys().map(|fd| (*fd, all)).collect();
+                out.extend(self.fds.keys().map(|fd| (*fd, all)));
+                return;
             }
             if polled == 0 {
-                return Vec::new();
+                return;
             }
-            self.rows
-                .iter()
-                .filter(|row| row.revents != 0)
-                .map(|row| {
-                    let error = row.revents & (POLLERR | POLLHUP | POLLNVAL) != 0;
-                    (
-                        row.fd as WaitFd,
-                        Ready {
-                            read: error || row.revents & (POLLIN | POLLRDNORM) != 0,
-                            write: error || row.revents & POLLWRNORM != 0,
-                        },
-                    )
-                })
-                .collect()
+            out.extend(self.rows.iter().filter(|row| row.revents != 0).map(|row| {
+                let error = row.revents & (POLLERR | POLLHUP | POLLNVAL) != 0;
+                (
+                    row.fd as WaitFd,
+                    Ready {
+                        read: error || row.revents & (POLLIN | POLLRDNORM) != 0,
+                        write: error || row.revents & POLLWRNORM != 0,
+                    },
+                )
+            }));
         }
 
         /// Registers a fresh slot, or arms its turn a quantum out when its descriptor cannot be
@@ -40331,7 +40332,8 @@ pub(crate) mod lane_pool {
             let Some(ids) = self.fds.remove(&fd) else {
                 return;
             };
-            let mut remaining = Vec::with_capacity(ids.len());
+            // A descriptor's lanes usually all wake, so build `remaining` only when one stays.
+            let mut remaining = Vec::new();
             for id in ids {
                 let wanted = self
                     .slots
@@ -40415,6 +40417,10 @@ pub(crate) mod lane_pool {
     unsafe impl Send for Reactor {}
 
     fn reaper_loop(pool: &std::sync::Weak<Pool>, mut reactor: Reactor) {
+        // The reaper wakes for every parked batch; these buffers survive the loop so a wake allocates no lane list.
+        let mut fresh = Vec::new();
+        let mut ready = Vec::new();
+        let mut ready_fds = Vec::new();
         loop {
             let Some(pool) = pool.upgrade() else {
                 return;
@@ -40434,13 +40440,13 @@ pub(crate) mod lane_pool {
             for id in retired {
                 reactor.retire(id);
             }
-            let mut fresh = Vec::new();
+            fresh.clear();
             {
                 let mut waiting = pool.waiting.lock().unwrap_or_else(PoisonError::into_inner);
                 fresh.append(&mut waiting);
             }
-            let mut ready = Vec::new();
-            for slot in fresh {
+            ready.clear();
+            for slot in fresh.drain(..) {
                 let Some(slot) = reactor.park(slot) else {
                     continue;
                 };
@@ -40478,8 +40484,8 @@ pub(crate) mod lane_pool {
                 Some(_) => std::time::Duration::ZERO,
                 None => std::time::Duration::from_secs(1),
             };
-            let ready_fds = reactor.wait(timeout);
-            for (fd, flags) in ready_fds {
+            reactor.wait(timeout, &mut ready_fds);
+            for (fd, flags) in ready_fds.drain(..) {
                 if fd == wake.key() {
                     wake.drain();
                 } else {
@@ -40489,7 +40495,7 @@ pub(crate) mod lane_pool {
             reactor.wake_due(std::time::Instant::now(), &mut ready);
             if !ready.is_empty() {
                 let mut queue = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                queue.extend(ready);
+                queue.extend(ready.drain(..));
                 drop(queue);
                 pool.notify.notify_all();
             }
@@ -40596,6 +40602,7 @@ pub(crate) mod lane_pool {
             return;
         }
         let batch: Vec<Lane> = parked.lanes.drain(..).map(|(_, lane)| lane).collect();
+        parked.earliest = None;
         parked.waking = false;
         drop(parked);
         pool.park_wake.notify_all();
@@ -41135,7 +41142,8 @@ pub(crate) mod lane_pool {
                 relay: false,
             });
             assert!(reactor.park(slot).is_none(), "the lane parks");
-            let ready = reactor.wait(Duration::ZERO);
+            let mut ready = Vec::new();
+            reactor.wait(Duration::ZERO, &mut ready);
             assert!(
                 ready.iter().any(|(at, _)| *at == fd),
                 "a failed poll must wake the parked set"
@@ -41217,7 +41225,8 @@ pub(crate) mod lane_pool {
                 "the reused descriptor was refused"
             );
             peer_b.write_all(b"x").expect("writes");
-            let ready = reactor.wait(Duration::from_millis(200));
+            let mut ready = Vec::new();
+            reactor.wait(Duration::from_millis(200), &mut ready);
             assert_eq!(
                 ready,
                 vec![(
@@ -41336,13 +41345,12 @@ pub(crate) mod lane_pool {
                 reactor.park(slot(2, true)).is_none(),
                 "the writer was refused on a socket the reader already holds"
             );
-            assert!(
-                reactor.wait(Duration::from_millis(50)).is_empty(),
-                "a full socket reported itself writable"
-            );
+            let mut ready = Vec::new();
+            reactor.wait(Duration::from_millis(50), &mut ready);
+            assert!(ready.is_empty(), "a full socket reported itself writable");
             // A byte the peer sends makes the same descriptor readable; only the reader comes back.
             peer.write_all(b"y").expect("writes");
-            let ready = reactor.wait(Duration::from_secs(2));
+            reactor.wait(Duration::from_secs(2), &mut ready);
             assert_eq!(
                 ready,
                 vec![(
@@ -41363,7 +41371,7 @@ pub(crate) mod lane_pool {
             );
             let mut sink = [0u8; 4096];
             while peer.read(&mut sink).is_ok() {}
-            let ready = reactor.wait(Duration::from_secs(2));
+            reactor.wait(Duration::from_secs(2), &mut ready);
             assert_eq!(
                 ready,
                 vec![(
