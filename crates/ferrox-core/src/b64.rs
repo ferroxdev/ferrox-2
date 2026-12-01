@@ -928,7 +928,7 @@ mod tests {
         }
         let alphabet =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_= \t\n\r!";
-        let mut word = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut word = 0x1480_u64;
         let mut non_empty = 0usize;
         for _ in 0..20_000 {
             word ^= word << 13;
