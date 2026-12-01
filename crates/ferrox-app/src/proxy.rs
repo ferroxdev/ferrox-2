@@ -2954,6 +2954,9 @@ pub(crate) fn dial_or_report(target: &SocketAddr) -> Option<Connection> {
     match dial(target) {
         Ok(stream) => {
             DIAL_REPORT.with(|slot| slot.set(Some(true)));
+            if echo_trace_on() {
+                echo_trace(&format!("dial {target} ok"));
+            }
             Some(stream)
         }
         Err(failure) => {
