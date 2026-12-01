@@ -1128,30 +1128,40 @@ pub fn parse_h3_request(block: &[u8]) -> Option<H3Request> {
     {
         return None;
     }
-    let text =
-        |name: &str| -> Option<String> { String::from_utf8(find(&fields, name)?.to_vec()).ok() };
-    let method = text(":method")?;
+    // One pass: first pseudo-header per name, the rest moved into `headers` with no re-scan or copy.
+    let mut method: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut authority: Option<String> = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in fields {
+        if name.as_slice() == b":method" {
+            if method.is_none() {
+                method = Some(String::from_utf8(value).ok()?);
+            }
+        } else if name.as_slice() == b":path" {
+            if path.is_none() {
+                path = Some(String::from_utf8(value).ok()?);
+            }
+        } else if name.as_slice() == b":authority" {
+            if authority.is_none() {
+                authority = Some(String::from_utf8(value).unwrap_or_default());
+            }
+        } else if !name.starts_with(b":") {
+            headers.push((owned_lossy(name), owned_lossy(value)));
+        }
+    }
+    let method = method?;
     if method.is_empty() || !method.bytes().all(is_tchar) {
         return None;
     }
-    let path = text(":path")?;
+    let path = path?;
     if !target_ok(path.as_bytes()) {
         return None;
     }
-    let authority = text(":authority").unwrap_or_default();
+    let authority = authority.unwrap_or_default();
     if !authority.is_empty() && !target_ok(authority.as_bytes()) {
         return None;
     }
-    let headers = fields
-        .iter()
-        .filter(|(name, _)| !name.starts_with(b":"))
-        .map(|(name, value)| {
-            (
-                String::from_utf8_lossy(name).into_owned(),
-                String::from_utf8_lossy(value).into_owned(),
-            )
-        })
-        .collect();
     Some(H3Request {
         method,
         path,
@@ -1186,6 +1196,14 @@ fn is_tchar(byte: u8) -> bool {
 fn field_name_ok(name: &[u8]) -> bool {
     let name = name.strip_prefix(b":").unwrap_or(name);
     !name.is_empty() && name.iter().copied().all(is_tchar)
+}
+
+/// A field run as text, moved when it is already UTF-8 so a decoded buffer is never copied again.
+fn owned_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 /// Header values may carry HTAB and obs-text, but never a C0 control, DEL, NUL, CR or LF.
@@ -1440,6 +1458,16 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field that is already UTF-8 is moved into its header string: the string reuses the run's own buffer, where `from_utf8_lossy(..).into_owned()` copied it even when nothing needed replacing.
+    #[test]
+    fn a_utf8_field_run_is_moved_not_copied() {
+        let bytes = b"curl/8".to_vec();
+        let base = bytes.as_ptr();
+        let text = owned_lossy(bytes);
+        assert_eq!(text.as_str(), "curl/8");
+        assert_eq!(text.as_ptr(), base, "the valid run moves into the string");
+    }
 
     #[test]
     fn the_tcp_frame_type_is_two_bytes_on_the_wire() {

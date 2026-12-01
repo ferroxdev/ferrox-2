@@ -331,7 +331,12 @@ impl VlessLink {
         out: &mut [u8],
     ) -> usize {
         let addr = carries_address(command).then(|| Addr::of(target_host));
-        let need = self.request_command_len(command, target_host);
+        // The length is derived from the address already parsed for the write, so the host is not scanned twice.
+        let head = 1 + 16 + self.addons_len() + 1;
+        let need = match &addr {
+            Some(addr) => head + 2 + addr.wire_len(),
+            None => head,
+        };
         assert!(out.len() >= need, "vless header buffer too short");
         let mut at = 0;
         let written = self.write_request(command, addr, target_port, |bytes| {
@@ -1152,6 +1157,24 @@ mod tests {
             let n = l.encode_into(host, port, &mut buf);
             assert_eq!(&buf[..n], &expect[..], "family {host}");
         }
+    }
+
+    /// The target is parsed once: the length is read off the address the write already holds, where it used to scan the host again through `request_command_len`.
+    #[test]
+    fn the_request_parses_its_target_once() {
+        let l = VlessLink::parse(BRIEF_LINK).expect("parses");
+        let need = l.request_command_len(Command::Tcp, "192.0.2.53");
+        crate::addr::reset_of_calls();
+        let mut buf = vec![0u8; need];
+        assert_eq!(
+            l.encode_request_into(Command::Tcp, "192.0.2.53", 80, &mut buf),
+            need
+        );
+        assert_eq!(
+            crate::addr::of_calls(),
+            1,
+            "the length and the write share one parse of the target"
+        );
     }
 
     #[test]

@@ -239,6 +239,8 @@ socks  socks::tests::the_socks4_reply_is_the_bytes_the_pinned_server_writes  fer
 socks  proxy::tests::socks_udp_datagrams_split_and_reject  ferrox_app::proxy::parse_socks_udp
 socks  proxy::tests::socks_udp_datagrams_split_and_reject  ferrox_app::proxy::parse_socks_addr_rest
 dns-outbound  dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else  ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+dns-outbound  dns::resolver_wire_tests::a_query_is_the_references_pack  ferrox_core::dns::build_query
+dns-outbound  dns::resolver_wire_tests::a_response_reads_its_answers_in_wire_order  ferrox_core::dns::parse_answer
 # The queue hit and the slot hit, on the same full pool and after the same fill:
 # one ops job reports both frames, and only their difference is a claim about
 # the walk the slot list removed.

@@ -148,8 +148,7 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
         name[0] = b'.';
         len = 1;
     }
-    let qtype = read_u16(msg, at)?;
-    read_u16(msg, at + 2)?;
+    let qtype = (read_u32(msg, at)? >> 16) as u16;
     Some(Question {
         id,
         qtype,
@@ -159,9 +158,13 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
 }
 
 fn read_u16(msg: &[u8], at: usize) -> Option<u16> {
-    let a = *msg.get(at)?;
-    let b = *msg.get(at.checked_add(1)?)?;
-    Some(u16::from_be_bytes([a, b]))
+    let bytes = msg.get(at..at.checked_add(2)?)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(msg: &[u8], at: usize) -> Option<u32> {
+    let bytes = msg.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 /// The name packed the way the reference's builder packs it: a root one zero
@@ -452,12 +455,12 @@ pub fn reject(id: u16, qtype: u16, name: &[u8], rcode: u16) -> Option<Vec<u8>> {
 /// beneath the rcode's own bits, the way the reference's builder packs its
 /// flags — a rule's rcode past the four flag bits rides into the whole word.
 fn write_header(out: &mut Vec<u8>, id: u16, rcode: u16, questions: u16, answers: u16) {
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&(0x8000u16 | 0x0400 | 0x0100 | 0x0080 | rcode).to_be_bytes());
-    out.extend_from_slice(&questions.to_be_bytes());
-    out.extend_from_slice(&answers.to_be_bytes());
-    out.extend_from_slice(&u16::to_be_bytes(0));
-    out.extend_from_slice(&u16::to_be_bytes(0));
+    let mut head = [0u8; HEADER];
+    head[..2].copy_from_slice(&id.to_be_bytes());
+    head[2..4].copy_from_slice(&(0x8000u16 | 0x0400 | 0x0100 | 0x0080 | rcode).to_be_bytes());
+    head[4..6].copy_from_slice(&questions.to_be_bytes());
+    head[6..8].copy_from_slice(&answers.to_be_bytes());
+    out.extend_from_slice(&head);
 }
 
 #[cfg(test)]
@@ -889,6 +892,20 @@ impl Edns {
     pub fn is_some(&self) -> bool {
         self.client_ip.is_some() || self.padding != 0
     }
+
+    /// The OPT option bytes this carries: one ECS option (a 4-byte header plus the 3- or 12-byte mask) and/or one padding option (a 4-byte header plus its pad).
+    fn rdata_len(&self) -> usize {
+        let ecs = match self.client_ip {
+            Some(std::net::IpAddr::V4(_)) => 8 + 3,
+            Some(std::net::IpAddr::V6(_)) => 8 + 12,
+            None => 0,
+        };
+        ecs + if self.padding == 0 {
+            0
+        } else {
+            4 + self.padding
+        }
+    }
 }
 
 /// One question packed the way the reference's `dnsmessage.Message.Pack`
@@ -900,45 +917,49 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
     if name.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(HEADER + name.len() + 16);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100u16.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&[0; 6]);
+    let opt_len = edns
+        .filter(Edns::is_some)
+        .map_or(0, |edns| 11 + edns.rdata_len());
+    let mut out = Vec::with_capacity(HEADER + name.len() + 16 + opt_len);
+    let mut head = [0u8; HEADER];
+    head[..2].copy_from_slice(&id.to_be_bytes());
+    head[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
+    head[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&head);
     pack_name(&mut out, name)?;
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     let Some(edns) = edns.filter(Edns::is_some) else {
         return Some(out);
     };
+    // The capacity above already covers the answer and its options, so the query is one allocation.
+    let body_len = edns.rdata_len();
     out[10..12].copy_from_slice(&1u16.to_be_bytes());
     out.push(0);
     out.extend_from_slice(&41u16.to_be_bytes());
     out.extend_from_slice(&1350u16.to_be_bytes());
     out.extend_from_slice(&0xfe00_8000u32.to_be_bytes());
-    let mut body = Vec::new();
+    out.extend_from_slice(&(body_len as u16).to_be_bytes());
     if let Some(ip) = edns.client_ip {
-        body.extend_from_slice(&8u16.to_be_bytes());
-        let (family, bytes, mask) = match ip {
-            std::net::IpAddr::V4(ip) => (1u16, ip.octets().to_vec(), 24u8),
-            std::net::IpAddr::V6(ip) => (2u16, ip.octets().to_vec(), 96u8),
+        let (family, mask, need): (u16, u8, usize) = match ip {
+            std::net::IpAddr::V4(_) => (1, 24, 3),
+            std::net::IpAddr::V6(_) => (2, 96, 12),
         };
-        let need = usize::from(mask).div_ceil(8);
-        let mut data = Vec::with_capacity(4 + need);
-        data.extend_from_slice(&family.to_be_bytes());
-        data.push(mask);
-        data.push(0);
-        data.extend_from_slice(&bytes[..need]);
-        body.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        body.extend_from_slice(&data);
+        out.extend_from_slice(&8u16.to_be_bytes());
+        out.extend_from_slice(&((4 + need) as u16).to_be_bytes());
+        out.extend_from_slice(&family.to_be_bytes());
+        out.push(mask);
+        out.push(0);
+        match ip {
+            std::net::IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()[..need]),
+            std::net::IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()[..need]),
+        }
     }
     if edns.padding != 0 {
-        body.extend_from_slice(&12u16.to_be_bytes());
-        body.extend_from_slice(&(edns.padding as u16).to_be_bytes());
-        body.resize(body.len() + edns.padding, 0);
+        out.extend_from_slice(&12u16.to_be_bytes());
+        out.extend_from_slice(&(edns.padding as u16).to_be_bytes());
+        out.resize(out.len() + edns.padding, 0);
     }
-    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-    out.extend_from_slice(&body);
     Some(out)
 }
 
@@ -984,12 +1005,7 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
         skip_wire_name(msg, &mut at)?;
         let kind = read_u16(msg, at)?;
         read_u16(msg, at.checked_add(2)?)?;
-        let ttl = u32::from_be_bytes([
-            *msg.get(at.checked_add(4)?)?,
-            *msg.get(at.checked_add(5)?)?,
-            *msg.get(at.checked_add(6)?)?,
-            *msg.get(at.checked_add(7)?)?,
-        ]);
+        let ttl = read_u32(msg, at.checked_add(4)?)?;
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
@@ -1083,6 +1099,31 @@ mod resolver_wire_tests {
         assert_eq!(
             &query[root + 11..],
             &[0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2, 0, 12, 0, 3, 0, 0, 0]
+        );
+    }
+
+    /// One buffer sized for the question and every option: the query used to stage its OPT body and its ECS octets in three more.
+    #[test]
+    fn an_edns_query_is_one_allocation_sized_for_its_options() {
+        let (query, counts) = crate::alloc_count::measure(|| {
+            build_query(
+                0,
+                b"example.com.",
+                28,
+                Some(Edns {
+                    client_ip: Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                    padding: 16,
+                }),
+            )
+        });
+        assert!(query.is_some(), "the query packs");
+        assert_eq!(
+            counts.allocs, 1,
+            "one buffer for the question and its options"
+        );
+        assert_eq!(
+            counts.zeroed, 0,
+            "the padding is written into that buffer, not a fresh zeroed one"
         );
     }
 

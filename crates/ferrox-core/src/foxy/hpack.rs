@@ -279,6 +279,14 @@ impl Literal<'_> {
         }
     }
 
+    /// The literal as an owned run: a Huffman-decoded value is moved out, not copied again.
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed(bytes) => bytes.to_vec(),
+            Self::Owned(bytes) => bytes,
+        }
+    }
+
     fn is_status(&self) -> bool {
         self.as_bytes() == b":status"
     }
@@ -759,11 +767,11 @@ pub fn qpack_fields(block: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             let index = read_integer(block, &mut at, 4)?;
             let (name, _) = QPACK_STATIC.get(index)?;
             let value = string_literal(block, &mut at)?;
-            fields.push((name.to_vec(), value.as_bytes().to_vec()));
+            fields.push((name.to_vec(), value.into_vec()));
         } else if first & 0xE0 == 0x20 {
             let name = qpack_name(block, &mut at)?;
             let value = string_literal(block, &mut at)?;
-            fields.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+            fields.push((name.into_vec(), value.into_vec()));
         } else {
             return None;
         }
@@ -800,6 +808,21 @@ pub fn qpack_connect(target: &str, bearer: &str, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Huffman-decoded literal is moved into its field, not copied again: the field's buffer is the decoder's own, where `as_bytes().to_vec()` reallocated it.
+    #[test]
+    fn a_decoded_literal_is_moved_into_its_field() {
+        let literal = Literal::Owned(b"CONNECT".to_vec());
+        let base = {
+            let Literal::Owned(run) = &literal else {
+                unreachable!("built as an owned literal");
+            };
+            run.as_ptr()
+        };
+        let value = literal.into_vec();
+        assert_eq!(value, b"CONNECT".to_vec());
+        assert_eq!(value.as_ptr(), base, "the decoded run moves into the field");
+    }
 
     /// One QPACK literal field line, written the way a peer would write it.
     fn qpack_literal_coded(block: &mut Vec<u8>, name: &str, value: &[u8]) {
