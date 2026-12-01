@@ -4298,6 +4298,7 @@ mod tests {
             let server = Tls12Server::new(suite, group, ask_cert);
             let mut session = if suite == 0xc007 {
                 cfg.cipher_suites = vec![suite].into();
+                cfg.alpn = vec![b"http/1.1".to_vec()].into();
                 crate::tls::shaped::Session::connect_stock(&cfg, server)
             } else {
                 crate::tls::shaped::Session::connect(&cfg, server)
