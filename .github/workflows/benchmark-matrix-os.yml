@@ -20,6 +20,11 @@ on:
         required: false
         default: ""
         type: string
+      cpu_class:
+        description: "Pin the measuring host vendor so the ms-scale cells compare one class (any|intel|amd)"
+        required: false
+        default: "any"
+        type: string
 
 permissions:
   contents: read
@@ -96,6 +101,29 @@ jobs:
       matrix:
         cell: ${{ fromJSON(inputs.cells) }}
     steps:
+      - name: pin the measuring host vendor
+        if: inputs.cpu_class != 'any' && runner.os == 'Linux'
+        shell: bash
+        env:
+          WANT_CPU_CLASS: ${{ inputs.cpu_class }}
+        run: |
+          vendor="$(awk -F: '/^vendor_id/ {gsub(/[ \t]/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+          model="$(awk -F: '/^model name/ {sub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+          case "$vendor" in
+            GenuineIntel) landed=intel ;;
+            AuthenticAMD) landed=amd ;;
+            *)
+              case "$model" in
+                *Intel*) landed=intel ;;
+                *AMD*) landed=amd ;;
+                *) echo "::error::cannot classify the measuring host (vendor='$vendor' model='$model')"; exit 1 ;;
+              esac
+              ;;
+          esac
+          if [[ "$landed" != "$WANT_CPU_CLASS" ]]; then
+            echo "::error::this cell landed on $landed ($model) but cpu_class=$WANT_CPU_CLASS is pinned; the ms-scale classic cells read a different ratio on each vendor class, so re-dispatch until this cell lands on $WANT_CPU_CLASS"
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

@@ -51,6 +51,15 @@ on:
         required: false
         default: ""
         type: string
+      cpu_class:
+        description: "Pin the measuring host vendor so ms-scale classic cells compare one class"
+        required: false
+        default: "any"
+        type: choice
+        options:
+          - any
+          - intel
+          - amd
 
 concurrency:
   group: matrix-${{ github.ref }}
@@ -210,6 +219,7 @@ jobs:
       tier: ${{ needs.setup.outputs.tier }}
       cells: ${{ needs.setup.outputs.cells }}
       flags: ${{ needs.setup.outputs.flags }}
+      cpu_class: ${{ inputs.cpu_class || 'any' }}
 
   refresh:
     name: publish the dated bundles
