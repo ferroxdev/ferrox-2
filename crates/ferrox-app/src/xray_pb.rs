@@ -168,8 +168,8 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
     }
 }
 
-/// One inbound handler decodes to one JSON inbound per port it names: xray carries a whole
-/// range in one handler, and this tree binds one port per inbound.
+/// One inbound handler decodes to one JSON inbound per port it names, or one
+/// device inbound for a tun, which names no port.
 pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
     let mut reader = Reader::new(bytes, "xray.core.InboundHandlerConfig");
     let mut receiver = None;
@@ -221,32 +221,39 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         "xray.proxy.wireguard.DeviceConfig" => ("wireguard", wireguard_settings(value)?),
         "xray.proxy.masque.ServerConfig" => ("masque", masque_server_settings(value)?),
         "xray.proxy.hysteria.ServerConfig" => ("hysteria", hysteria_inbound_settings(value)?),
+        "xray.proxy.tun.Config" => ("tun", tun_settings(value)?),
         _ => return Err(format!("inbound protocol `{name}` is not carried")),
     };
-    Ok(ports
-        .into_iter()
-        .map(|port| {
-            let mut pairs = vec![
-                ("protocol", Json::Str(protocol.to_owned())),
-                ("port", Json::Num(f64::from(port))),
-                ("listen", Json::Str(listen.clone())),
-                ("receiveOriginalDestination", Json::Bool(receive_original)),
-            ];
-            if let Some(tag) = &tag {
-                pairs.push(("tag", Json::Str(tag.clone())));
-            }
-            if inbound_settings != Json::Null {
-                pairs.push(("settings", inbound_settings.clone()));
-            }
-            if let Some(sniffing) = &sniffing {
-                pairs.push(("sniffing", sniffing.clone()));
-            }
-            if let Some(stream) = &stream {
-                pairs.push(("streamSettings", stream.clone()));
-            }
-            object(pairs)
-        })
-        .collect())
+    // A tun names a device, not a socket; xray leaves its receiver's port list empty.
+    if protocol != "tun" && ports.is_empty() {
+        return Err("xray.app.proxyman.ReceiverConfig: no port list".to_owned());
+    }
+    let make = |port: Option<u16>| {
+        let mut pairs = vec![("protocol", Json::Str(protocol.to_owned()))];
+        if let Some(port) = port {
+            pairs.push(("port", Json::Num(f64::from(port))));
+        }
+        pairs.push(("listen", Json::Str(listen.clone())));
+        pairs.push(("receiveOriginalDestination", Json::Bool(receive_original)));
+        if let Some(tag) = &tag {
+            pairs.push(("tag", Json::Str(tag.clone())));
+        }
+        if inbound_settings != Json::Null {
+            pairs.push(("settings", inbound_settings.clone()));
+        }
+        if let Some(sniffing) = &sniffing {
+            pairs.push(("sniffing", sniffing.clone()));
+        }
+        if let Some(stream) = &stream {
+            pairs.push(("streamSettings", stream.clone()));
+        }
+        object(pairs)
+    };
+    if protocol == "tun" {
+        Ok(vec![make(None)])
+    } else {
+        Ok(ports.into_iter().map(|port| make(Some(port))).collect())
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -366,14 +373,14 @@ type ReceiverConfig = (String, Vec<u16>, Option<Json>, Option<Json>, bool);
 
 fn receiver_config(bytes: &[u8]) -> Result<ReceiverConfig, String> {
     let mut reader = Reader::new(bytes, "xray.app.proxyman.ReceiverConfig");
-    let mut ports = None;
+    let mut ports = Vec::new();
     let mut listen = None;
     let mut stream = None;
     let mut sniffing = None;
     let mut receive_original = false;
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
-            (1, 2) => ports = Some(port_list(reader.bytes()?)?),
+            (1, 2) => ports = port_list(reader.bytes()?)?,
             (2, 2) => listen = Some(ip_or_domain(reader.bytes()?)?),
             (3, 2) => {
                 // A receiver's stream settings are a bare `internet.StreamConfig`, not a typed wrapper.
@@ -384,7 +391,6 @@ fn receiver_config(bytes: &[u8]) -> Result<ReceiverConfig, String> {
             _ => return Err(reader.refuse(field, wire)),
         }
     }
-    let ports = ports.ok_or("xray.app.proxyman.ReceiverConfig: no port list")?;
     // An absent listen means every interface in xray; this tree binds loopback unless told otherwise, and its JSON dialect reads the same default.
     Ok((
         listen.unwrap_or_else(|| "127.0.0.1".to_owned()),
@@ -393,6 +399,95 @@ fn receiver_config(bytes: &[u8]) -> Result<ReceiverConfig, String> {
         sniffing,
         receive_original,
     ))
+}
+
+/// `xray.proxy.tun.Config`: the device's name, MTU and gateway, plus the
+/// auto-system switches this build reads and names when it cannot apply them.
+fn tun_settings(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.tun.Config");
+    let mut name = String::new();
+    let mut mtu = 0u32;
+    let mut gateway = Vec::new();
+    let mut dns = Vec::new();
+    let mut user_level = 0u32;
+    let mut auto_system_routing_table = Vec::new();
+    let mut auto_outbounds_interface = String::new();
+    let mut desc = String::new();
+    let mut auto_system_dns_to_gateway = false;
+    let mut auto_system_wfp_block_leak = Vec::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => name = account_text(&mut reader)?,
+            (2, 0) => mtu = u32::try_from(reader.varint()?).unwrap_or(u32::MAX),
+            (3, 2) => gateway.push(account_text(&mut reader)?),
+            (4, 2) => dns.push(account_text(&mut reader)?),
+            (5, 0) => user_level = u32::try_from(reader.varint()?).unwrap_or(u32::MAX),
+            (6, 2) => auto_system_routing_table.push(account_text(&mut reader)?),
+            (7, 2) => auto_outbounds_interface = account_text(&mut reader)?,
+            (8, 2) => desc = account_text(&mut reader)?,
+            (9, 0) => auto_system_dns_to_gateway = reader.varint()? != 0,
+            (10, 2) => auto_system_wfp_block_leak.push(account_text(&mut reader)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if !name.is_empty() {
+        pairs.push(("name", Json::Str(name)));
+    }
+    if mtu > 0 {
+        pairs.push(("mtu", Json::Num(f64::from(mtu))));
+    }
+    if !gateway.is_empty() {
+        pairs.push((
+            "gateway",
+            Json::Arr(gateway.into_iter().map(Json::Str).collect()),
+        ));
+    }
+    if !dns.is_empty() {
+        pairs.push(("DNS", Json::Arr(dns.into_iter().map(Json::Str).collect())));
+    }
+    if user_level > 0 {
+        pairs.push(("user_level", Json::Num(f64::from(user_level))));
+    }
+    if !auto_system_routing_table.is_empty() {
+        pairs.push((
+            "auto_system_routing_table",
+            Json::Arr(
+                auto_system_routing_table
+                    .into_iter()
+                    .map(Json::Str)
+                    .collect(),
+            ),
+        ));
+    }
+    if !auto_outbounds_interface.is_empty() {
+        pairs.push((
+            "auto_outbounds_interface",
+            Json::Str(auto_outbounds_interface),
+        ));
+    }
+    if !desc.is_empty() {
+        pairs.push(("desc", Json::Str(desc)));
+    }
+    if auto_system_dns_to_gateway {
+        pairs.push(("auto_system_dns_to_gateway", Json::Bool(true)));
+    }
+    if !auto_system_wfp_block_leak.is_empty() {
+        pairs.push((
+            "auto_system_wfp_block_leak",
+            Json::Arr(
+                auto_system_wfp_block_leak
+                    .into_iter()
+                    .map(Json::Str)
+                    .collect(),
+            ),
+        ));
+    }
+    Ok(if pairs.is_empty() {
+        Json::Null
+    } else {
+        object(pairs)
+    })
 }
 
 /// `WireGuard`'s device config: the keys stay the strings the wire carried —
@@ -12027,6 +12122,124 @@ mod tests {
                 .expect("device config");
         assert_eq!(decoded.peers.len(), 1);
         assert_eq!(decoded.peers[0].allowed.len(), 2);
+    }
+
+    #[test]
+    fn a_tun_inbound_carries_its_device_and_auto_system_settings() {
+        let settings = message(&[
+            bytes_field(1, b"utun10"),
+            varint_field(2, 1420),
+            bytes_field(3, b"10.0.0.1/24"),
+            bytes_field(3, b"fd00::1/64"),
+            bytes_field(4, b"192.0.2.1"),
+            varint_field(5, 3),
+            bytes_field(6, b"0.0.0.0/0"),
+            bytes_field(7, b"auto"),
+            bytes_field(8, b"Wintun"),
+            varint_field(9, 1),
+            bytes_field(10, b"53"),
+        ]);
+        let raw = message(&[
+            bytes_field(2, &typed("xray.app.proxyman.ReceiverConfig", &[])),
+            bytes_field(3, &typed("xray.proxy.tun.Config", &settings)),
+        ]);
+        let json = inbound(&raw).expect("the pinned tun shape decodes");
+        assert_eq!(json.len(), 1);
+        let tun = &json[0];
+        assert_eq!(tun.get("protocol").and_then(Json::as_str), Some("tun"));
+        assert!(
+            tun.get("port").is_none(),
+            "a tun names a device, not a port"
+        );
+        let settings = tun.get("settings").expect("settings");
+        assert_eq!(settings.get("name").and_then(Json::as_str), Some("utun10"));
+        assert_eq!(settings.get("mtu").and_then(Json::as_u32), Some(1420));
+        assert_eq!(
+            settings.get("gateway").and_then(Json::as_arr),
+            Some(
+                &[
+                    Json::Str("10.0.0.1/24".to_owned()),
+                    Json::Str("fd00::1/64".to_owned())
+                ][..]
+            )
+        );
+        assert_eq!(
+            settings.get("DNS").and_then(Json::as_arr),
+            Some(&[Json::Str("192.0.2.1".to_owned())][..])
+        );
+        assert_eq!(settings.get("user_level").and_then(Json::as_u32), Some(3));
+        assert_eq!(
+            settings
+                .get("auto_system_routing_table")
+                .and_then(Json::as_arr),
+            Some(&[Json::Str("0.0.0.0/0".to_owned())][..])
+        );
+        assert_eq!(
+            settings
+                .get("auto_outbounds_interface")
+                .and_then(Json::as_str),
+            Some("auto")
+        );
+        assert_eq!(settings.get("desc").and_then(Json::as_str), Some("Wintun"));
+        assert_eq!(
+            settings.get("auto_system_dns_to_gateway"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            settings
+                .get("auto_system_wfp_block_leak")
+                .and_then(Json::as_arr),
+            Some(&[Json::Str("53".to_owned())][..])
+        );
+        let spec = crate::proxy::tun_spec(tun).expect("the bridge's JSON builds a tun spec");
+        assert_eq!(spec.name(), "utun10");
+        assert_eq!(spec.mtu(), 1420);
+        assert_eq!(spec.addresses().len(), 2);
+        assert_eq!(spec.address().to_string(), "10.0.0.1");
+        assert_eq!(spec.prefix(), 24);
+        assert!(spec.auto_route());
+        assert_eq!(spec.route_address().len(), 1);
+        assert_eq!(spec.route_address()[0].0.to_string(), "0.0.0.0");
+        assert_eq!(spec.route_address()[0].1, 0);
+    }
+
+    #[test]
+    fn a_tun_inbound_without_a_port_or_settings_is_a_device() {
+        let raw = message(&[
+            bytes_field(2, &typed("xray.app.proxyman.ReceiverConfig", &[])),
+            bytes_field(3, &typed("xray.proxy.tun.Config", &[])),
+        ]);
+        let json = inbound(&raw).expect("an empty tun still names the device");
+        assert_eq!(json.len(), 1);
+        assert_eq!(json[0].get("protocol").and_then(Json::as_str), Some("tun"));
+        assert!(json[0].get("port").is_none());
+        assert!(json[0].get("settings").is_none());
+        let spec = crate::proxy::tun_spec(&json[0]).expect("an empty tun builds the default spec");
+        assert_eq!(spec.mtu(), 1500);
+    }
+
+    #[test]
+    fn a_tun_inbound_ignores_a_receiver_port_list() {
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed(
+                    "xray.app.proxyman.ReceiverConfig",
+                    &receiver(12345, Some(&[127, 0, 0, 1])),
+                ),
+            ),
+            bytes_field(3, &typed("xray.proxy.tun.Config", &[])),
+        ]);
+        let json = inbound(&raw).expect("a tun ignores a receiver port list");
+        assert_eq!(json.len(), 1, "a tun names one device, not one per port");
+        assert!(json[0].get("port").is_none());
+    }
+
+    #[test]
+    fn a_non_tun_inbound_without_a_port_is_still_refused() {
+        let raw = http_inbound(&message(&[]), &[]);
+        let error = inbound(&raw).expect_err("a socket inbound needs a port");
+        assert!(error.contains("no port list"), "{error}");
     }
 
     #[test]

@@ -22264,7 +22264,7 @@ fn tun_dns_hijack(inbound: &Json) -> Result<Option<IpAddr>, String> {
 }
 
 /// Parse and validate the TUN spec without opening the device.
-fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
+pub(crate) fn tun_spec(inbound: &Json) -> Result<crate::tun::Spec, String> {
     let name = tun_string(inbound, "name")?.or(tun_string(inbound, "interface_name")?);
     let _ = tun_string(inbound, "stack")?;
     let stack = tun_stack(inbound);
