@@ -106,7 +106,7 @@ const FALLBACKS: [&str; 3] = [
 /// Cookies kept by domain, so a challenge solved on one host does not travel to another.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Jar {
-    by_name: BTreeMap<(String, String), String>,
+    by_name: BTreeMap<(String, String), (String, bool)>,
 }
 
 impl Jar {
@@ -114,8 +114,13 @@ impl Jar {
     pub(crate) fn header(&self, host: &str) -> Option<String> {
         let host = host.to_ascii_lowercase();
         let mut out = String::new();
-        for ((name, domain), value) in &self.by_name {
-            if host != domain.as_str() && !host.ends_with(&format!(".{domain}")) {
+        for ((name, domain), (value, host_only)) in &self.by_name {
+            let matches = if *host_only {
+                host == domain.as_str()
+            } else {
+                host == domain.as_str() || host.ends_with(&format!(".{domain}"))
+            };
+            if !matches {
                 continue;
             }
             if !out.is_empty() {
@@ -141,14 +146,14 @@ impl Jar {
                 continue;
             };
             let response_host = host.to_ascii_lowercase();
-            let domain = pair
-                .find_map(|attribute| {
-                    let (key, value) = attribute.trim().split_once('=')?;
-                    key.trim()
-                        .eq_ignore_ascii_case("domain")
-                        .then(|| value.trim_start_matches('.').to_ascii_lowercase())
-                })
-                .unwrap_or_else(|| response_host.clone());
+            let named_domain = pair.find_map(|attribute| {
+                let (key, value) = attribute.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("domain")
+                    .then(|| value.trim_start_matches('.').to_ascii_lowercase())
+            });
+            let host_only = named_domain.is_none();
+            let domain = named_domain.unwrap_or_else(|| response_host.clone());
             // A Domain attribute may name the response host or one of its parents, but not a public suffix like `com`.
             if domain != response_host
                 && !(domain.contains('.') && response_host.ends_with(&format!(".{domain}")))
@@ -156,8 +161,10 @@ impl Jar {
                 continue;
             }
             let value = value.split('"').next().unwrap_or_default();
-            self.by_name
-                .insert((name.trim().to_owned(), domain), value.to_owned());
+            self.by_name.insert(
+                (name.trim().to_owned(), domain),
+                (value.to_owned(), host_only),
+            );
         }
     }
 }
@@ -904,9 +911,14 @@ mod tests {
         assert_eq!(
             jar.header("accounts.firefox.com").as_deref(),
             Some("_fs_chl=abc"),
-            "a subdomain of the domain still matches"
+            "a subdomain of the explicit domain still matches"
         );
         assert_eq!(jar.header("vpn.mozilla.org").as_deref(), Some("edge=x1"));
+        assert_eq!(
+            jar.header("api.vpn.mozilla.org"),
+            None,
+            "a host-only cookie stays on the host that set it"
+        );
         assert_eq!(jar.header("example.org"), None);
     }
 

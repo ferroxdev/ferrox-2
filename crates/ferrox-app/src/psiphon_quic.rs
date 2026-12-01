@@ -2363,6 +2363,11 @@ impl Engine {
                     at = end;
                 }
                 0x08..=0x0f => {
+                    if space != ONE_RTT {
+                        return Err(
+                            "psiphon quic: stream frame outside the application space".to_owned()
+                        );
+                    }
                     let off_bit = kind & 0x04 != 0;
                     let len_bit = kind & 0x02 != 0;
                     let fin = kind & 0x01 != 0;
@@ -3188,6 +3193,18 @@ mod tests {
         engine.max_datagram = 1200;
         engine.packet_limit = MAX_PACKET_SIZE;
         engine
+    }
+
+    #[test]
+    fn a_stream_frame_outside_the_application_space_is_refused() {
+        let mut engine = test_engine();
+        let frame = [0x08, 0x00, 0x01, 0x41];
+        assert!(
+            engine
+                .handle_frames(INITIAL, &frame, Instant::now())
+                .is_err(),
+            "a STREAM frame is only valid in the application space"
+        );
     }
 
     #[test]

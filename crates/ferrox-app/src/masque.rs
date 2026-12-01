@@ -122,6 +122,8 @@ pub(crate) const DEFAULT_MTU: usize = 1280;
 /// The smallest inner MTU the stack segments a peer's MSS for, and the nested lane's own floor.
 const MIN_MTU: usize = 576;
 pub(crate) const QUEUE: usize = 512;
+/// Datagrams a worker queues from the demultiplexer before the demultiplexer drops new ones, so a peer sending faster than its worker drains cannot grow process memory.
+const H3_INGRESS_DEPTH: usize = 256;
 /// Datagrams a client may hold before its stack attaches, and their total bytes.
 pub(crate) const EARLY_PACKETS: usize = 64;
 pub(crate) const EARLY_BYTES: usize = 1 << 20;
@@ -3420,12 +3422,12 @@ pub(crate) enum Arrival {
 #[derive(Clone)]
 pub(crate) struct TunnelQueue {
     sender: SyncSender<Vec<u8>>,
-    wake: Option<Sender<Arrival>>,
+    wake: Option<SyncSender<Arrival>>,
     pending: Arc<AtomicBool>,
 }
 
 impl TunnelQueue {
-    pub(crate) fn new(sender: SyncSender<Vec<u8>>, wake: Option<Sender<Arrival>>) -> Self {
+    pub(crate) fn new(sender: SyncSender<Vec<u8>>, wake: Option<SyncSender<Arrival>>) -> Self {
         Self {
             sender,
             wake,
@@ -3790,14 +3792,14 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
                 if let Some(wake) = &tunnel.wake
                     && !tunnel.pending.swap(true, Ordering::Release)
                 {
-                    let _ = wake.send(Arrival::Ready);
+                    let _ = wake.try_send(Arrival::Ready);
                 }
             }
         }
     }
 }
 
-type Routes = Arc<Mutex<HashMap<Vec<u8>, (u64, Sender<Arrival>)>>>;
+type Routes = Arc<Mutex<HashMap<Vec<u8>, (u64, SyncSender<Arrival>)>>>;
 
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 /// Enough for a busy edge, small enough that a spoofed Initial flood cannot exhaust the process.
@@ -3864,7 +3866,7 @@ fn demux(
             (head.ty, queued, dcid)
         };
         if let Some(tx) = queued {
-            let _ = tx.send(Arrival::Datagram(buf[..n].to_vec(), from));
+            let _ = tx.try_send(Arrival::Datagram(buf[..n].to_vec(), from));
             continue;
         }
         if kind != quiche::Type::Initial {
@@ -3904,13 +3906,13 @@ fn demux(
         };
         drop(guard);
         let server_scid = conn.source_id().to_vec();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(H3_INGRESS_DEPTH);
         let worker_id = WORKERS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut table) = routes.lock() {
             table.insert(dcid.clone(), (worker_id, tx.clone()));
             table.insert(server_scid.clone(), (worker_id, tx.clone()));
         }
-        let _ = tx.send(Arrival::Datagram(buf[..n].to_vec(), from));
+        let _ = tx.try_send(Arrival::Datagram(buf[..n].to_vec(), from));
         let sock = Arc::clone(&sock);
         let shared = Arc::clone(&shared);
         let spec = Arc::clone(&spec);
@@ -3974,7 +3976,7 @@ fn worker(
     sock: Arc<Datagram>,
     local: SocketAddr,
     rx: Receiver<Arrival>,
-    tx: Sender<Arrival>,
+    tx: SyncSender<Arrival>,
     shared: Arc<Shared>,
     spec: Arc<ServerSpec>,
     routes: Routes,
@@ -4080,7 +4082,7 @@ fn register_sources(
     conn: &mut QuicheConnection,
     routes: &Routes,
     worker_id: u64,
-    tx: &Sender<Arrival>,
+    tx: &SyncSender<Arrival>,
     registered: &mut Vec<Vec<u8>>,
 ) {
     let mut fresh = Vec::new();
@@ -7177,7 +7179,7 @@ mod tests {
 
     fn head_tunnel(buf: Vec<u8>) -> Tunnel {
         let (sender, outgoing) = mpsc::sync_channel(1);
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(QUEUE);
         Tunnel {
             stream: Some(0),
             buf,

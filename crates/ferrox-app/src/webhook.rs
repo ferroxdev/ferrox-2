@@ -305,7 +305,7 @@ impl Webhook {
         for _ in 0..=10 {
             url.userinfo.clone_from(&credentials);
             if !url.tls {
-                headers.retain(|(name, _)| !credential_header(name));
+                headers.clear();
             }
             if url.userinfo.is_some() && !url.tls {
                 return Err("refuses URL credentials over plaintext http".to_owned());
@@ -361,7 +361,7 @@ impl Webhook {
                     credentials.clone_from(&url.userinfo);
                 } else {
                     credentials = None;
-                    headers.retain(|(name, _)| !credential_header(name));
+                    headers.clear();
                 }
                 url = next;
                 if matches!(status, 301..=303) {
@@ -611,25 +611,6 @@ fn pop_segment(out: &mut String) {
     if let Some(at) = out.rfind('/') {
         out.truncate(at);
     }
-}
-
-/// A configured header that carries a credential is dropped when the redirect leaves the origin;
-/// the rest, including a media type, still describe the body the client resends.
-fn credential_header(name: &str) -> bool {
-    [
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "cookie2",
-        "x-api-key",
-        "api-key",
-        "x-auth-token",
-        "x-access-token",
-        "x-goog-api-key",
-        "x-amz-security-token",
-    ]
-    .iter()
-    .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 fn same_origin(left: &HttpUrl, right: &HttpUrl) -> bool {

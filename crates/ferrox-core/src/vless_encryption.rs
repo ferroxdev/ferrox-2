@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +22,10 @@ const X25519_LEN: usize = 32;
 const MLKEM_EK_LEN: usize = 1184;
 const MLKEM_CT_LEN: usize = 1088;
 const MAX_NONCE: [u8; 12] = [0xff; 12];
+/// Resumption sessions a server keeps before it evicts the next ticket to expire, so incomplete handshakes cannot grow the map without limit.
+const MAX_SERVER_TICKETS: usize = 4096;
+/// First-flight IVs remembered to refuse a replay of a completed 1-RTT handshake, bounded like a resumption set.
+const MAX_FIRST_FLIGHTS: usize = 4096;
 
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
@@ -838,9 +842,17 @@ impl Tickets {
     }
 }
 
+/// The 1-RTT first flights already answered, so a replay cannot be sealed again under the same key and `MAX_NONCE`.
+#[derive(Default)]
+struct FirstFlights {
+    seen: HashSet<[u8; 16]>,
+    order: VecDeque<[u8; 16]>,
+}
+
 pub struct Server {
     config: ServerConfig,
     tickets: Mutex<Tickets>,
+    first_flights: Mutex<FirstFlights>,
     clock: Option<Clock>,
 }
 
@@ -859,6 +871,7 @@ impl Server {
         Arc::new(Self {
             config,
             tickets: Mutex::new(Tickets::default()),
+            first_flights: Mutex::new(FirstFlights::default()),
             clock: None,
         })
     }
@@ -868,6 +881,7 @@ impl Server {
         Arc::new(Self {
             config,
             tickets: Mutex::new(Tickets::default()),
+            first_flights: Mutex::new(FirstFlights::default()),
             clock: Some(clock),
         })
     }
@@ -951,6 +965,21 @@ impl Server {
         if length == 32 {
             return self.resume(inner, &iv, &nfs_key, nfs_aead, aes);
         }
+        {
+            let mut flights = self
+                .first_flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !flights.seen.insert(iv) {
+                return Err(invalid("VLESS encryption: replayed first flight"));
+            }
+            flights.order.push_back(iv);
+            if flights.order.len() > MAX_FIRST_FLIGHTS
+                && let Some(old) = flights.order.pop_front()
+            {
+                flights.seen.remove(&old);
+            }
+        }
         if length < MLKEM_EK_LEN + X25519_LEN + TAG_LEN {
             return Err(invalid("VLESS encryption first flight is too short"));
         }
@@ -995,24 +1024,6 @@ impl Server {
         };
         let seconds = seconds.clamp(0, i64::from(u16::MAX));
         ticket[..2].copy_from_slice(&encode_length(seconds as usize));
-        if let (Some(clock), true) = (self.clock.as_ref(), seconds > 0) {
-            let now = clock();
-            let expires = now.saturating_add(seconds);
-            let mut tickets = self
-                .tickets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tickets.sweep(now);
-            tickets.sessions.insert(
-                ticket,
-                Session {
-                    pfs_key: zeroize::Zeroizing::new(pfs_key.clone()),
-                    seen: HashSet::new(),
-                },
-            );
-            tickets.expires.push(Reverse((expires, ticket)));
-        }
-
         let mut server_hello = Vec::new();
         nfs_aead.seal_into(Some(MAX_NONCE), &pfs_public, &[], &mut server_hello);
         aead.seal_into(None, &ticket, &[], &mut server_hello);
@@ -1049,6 +1060,30 @@ impl Server {
         let mut padding = vec![0u8; decode_length(&padding_length)];
         inner.read_exact(&mut padding)?;
         nfs_aead.open_in_place(None, &mut padding, &[])?;
+
+        if let (Some(clock), true) = (self.clock.as_ref(), seconds > 0) {
+            let now = clock();
+            let expires = now.saturating_add(seconds);
+            let mut tickets = self
+                .tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tickets.sweep(now);
+            while tickets.sessions.len() >= MAX_SERVER_TICKETS {
+                let Some(Reverse((_, oldest))) = tickets.expires.pop() else {
+                    break;
+                };
+                tickets.sessions.remove(&oldest);
+            }
+            tickets.sessions.insert(
+                ticket,
+                Session {
+                    pfs_key: zeroize::Zeroizing::new(pfs_key.clone()),
+                    seen: HashSet::new(),
+                },
+            );
+            tickets.expires.push(Reverse((expires, ticket)));
+        }
 
         let mut stream =
             EncryptedStream::new(inner, united_key, aead, Some(peer_aead), ReadStage::Records);

@@ -2196,11 +2196,33 @@ pub(crate) fn key_of(entry: &super::CertEntry) -> rustls::pki_types::PrivateKeyD
     }
 }
 
-/// One ticket key per process, rotating on ring's six-hour schedule: a ticket carries its session sealed under this key, so a listener keeps no per-session state and a certificate reload does not strand the tickets it handed out before it.
-fn ticket_key() -> Option<Arc<dyn rustls::server::ProducesTickets>> {
-    static KEY: OnceLock<Option<Arc<dyn rustls::server::ProducesTickets>>> = OnceLock::new();
-    KEY.get_or_init(|| rustls::crypto::ring::Ticketer::new().ok())
+type TicketKey = Arc<dyn rustls::server::ProducesTickets>;
+
+/// One ticket key per listener identity, rotating on ring's six-hour schedule: a ticket carries its session sealed under this key, so a listener keeps no per-session state and a certificate reload does not strand the tickets it handed out before it. Scoping the key to the listener's leaf certificate stops a ticket minted by one listener from resuming a session on another that shares the process.
+fn ticket_key(identity: &[u8]) -> Option<TicketKey> {
+    static KEYS: OnceLock<Mutex<std::collections::HashMap<Vec<u8>, Option<TicketKey>>>> =
+        OnceLock::new();
+    let keys = KEYS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut keys = keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    keys.entry(identity.to_vec())
+        .or_insert_with(|| rustls::crypto::ring::Ticketer::new().ok())
         .clone()
+}
+
+/// The identity that scopes a listener's ticket key: each certificate's leaf and its private key, so two listeners that share a chain but not a key still keep separate tickets.
+fn ticket_identity(certs: &[super::CertEntry]) -> Vec<u8> {
+    let mut identity = Vec::new();
+    for entry in certs {
+        if let Some(leaf) = entry.cert_chain.first() {
+            identity.extend_from_slice(&(leaf.len() as u64).to_be_bytes());
+            identity.extend_from_slice(leaf);
+        }
+        identity.extend_from_slice(&(entry.key_der.len() as u64).to_be_bytes());
+        identity.extend_from_slice(&entry.key_der);
+    }
+    identity
 }
 
 pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::ServerConfig, TlsError> {
@@ -2219,6 +2241,7 @@ pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::Serve
         None => builder.with_safe_default_protocol_versions(),
     }
     .map_err(|e| TlsError::Other(format!("rustls protocol versions: {e}")))?;
+    let ticket_identity = ticket_identity(&cfg.certs);
     let mut config = if cfg.certs.len() == 1 && !cfg.reject_unknown_sni && cfg.issuer.is_none() {
         let entry = cfg.certs.into_iter().next().expect("one identity");
         let key = key_of(&entry);
@@ -2268,7 +2291,7 @@ pub(crate) fn server_config(cfg: super::TlsServerConfig) -> Result<rustls::Serve
         0
     };
     if config.send_tls13_tickets > 0
-        && let Some(key) = ticket_key()
+        && let Some(key) = ticket_key(&ticket_identity)
     {
         config.ticketer = key;
     }
@@ -2372,6 +2395,7 @@ impl rustls::sign::SigningKey for RealitySigningKey {
 pub(crate) fn reality_server_config(
     cfg: super::TlsServerConfig,
 ) -> Result<rustls::ServerConfig, TlsError> {
+    let ticket_identity = ticket_identity(&cfg.certs);
     let entry = cfg
         .certs
         .into_iter()
@@ -2398,7 +2422,7 @@ pub(crate) fn reality_server_config(
     // rustls sends two tickets by default; REALITY arrivals carry none.
     config.send_tls13_tickets = if cfg.send_tickets { 2 } else { 0 };
     if cfg.send_tickets
-        && let Some(key) = ticket_key()
+        && let Some(key) = ticket_key(&ticket_identity)
     {
         config.ticketer = key;
     }
@@ -3033,6 +3057,18 @@ mod tests {
     const HANDSHAKE: u8 = 22;
     const CCS: u8 = 20;
     const APPLICATION: u8 = 23;
+
+    #[test]
+    fn a_ticket_key_is_scoped_to_its_listener_identity() {
+        let first = ticket_key(b"listener-a").expect("a key");
+        let again = ticket_key(b"listener-a").expect("a key");
+        let second = ticket_key(b"listener-b").expect("a key");
+        assert!(Arc::ptr_eq(&first, &again), "one identity keeps one key");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "another listener must not resume under the first listener's key"
+        );
+    }
     #[test]
     fn a_non_ca_certificate_is_not_a_usable_issuer() {
         let key = rcgen::KeyPair::generate().expect("key");

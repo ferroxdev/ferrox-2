@@ -202,7 +202,7 @@ impl Writer {
             return Ok(());
         }
         let mut salt = [0u8; SALT_LEN];
-        let prefix = self.prefix.len().min(SALT_LEN);
+        let prefix = self.prefix.len().min(SALT_LEN - 1);
         salt[..prefix].copy_from_slice(&self.prefix[..prefix]);
         getrandom::fill(&mut salt[prefix..])
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -608,6 +608,29 @@ mod tests {
         );
         writer.write_all(b"hello").expect("writes");
         assert!(writer.io.output.starts_with(b"\x16\x03\x01"));
+    }
+
+    #[test]
+    fn a_full_length_prefix_still_leaves_a_random_salt_byte() {
+        let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let mut salts = Vec::new();
+        for _ in 0..8 {
+            let mut writer = Stream::new(
+                Wire {
+                    input: Vec::new(),
+                    at: 0,
+                    output: Vec::new(),
+                },
+                key,
+                &[0x5a; SALT_LEN],
+            );
+            writer.write_all(b"x").expect("starts the salt");
+            salts.push(writer.io.output[..SALT_LEN].to_vec());
+        }
+        assert!(
+            salts.windows(2).any(|pair| pair[0] != pair[1]),
+            "a 32-byte prefix must not leave every connection's salt identical"
+        );
     }
 
     #[test]

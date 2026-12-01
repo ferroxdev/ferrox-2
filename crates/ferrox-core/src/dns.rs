@@ -47,6 +47,13 @@ impl Question {
     }
 }
 
+/// Whether `msg` answers the question for `name` and `qtype`: the response must echo the question, not just the transaction id, so a reply for another name with the same id is refused.
+pub fn answer_matches_question(msg: &[u8], name: &[u8], qtype: u16) -> bool {
+    parse_query(msg).is_some_and(|question| {
+        question.qtype == qtype && question.name().eq_ignore_ascii_case(name)
+    })
+}
+
 /// The rule actions the reference's config carries, named as its own config
 /// builder names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1077,6 +1084,17 @@ mod resolver_wire_tests {
             &query[root + 11..],
             &[0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2, 0, 12, 0, 3, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn a_reply_must_echo_the_question() {
+        let asked = build_query(0x1234, b"example.com.", 1, None).expect("packs");
+        assert!(answer_matches_question(&asked, b"example.com.", 1));
+        assert!(answer_matches_question(&asked, b"EXAMPLE.com.", 1));
+        assert!(!answer_matches_question(&asked, b"other.com.", 1));
+        assert!(!answer_matches_question(&asked, b"example.com.", 28));
+        let other = build_query(0x1234, b"other.com.", 1, None).expect("packs");
+        assert!(!answer_matches_question(&other, b"example.com.", 1));
     }
 
     #[test]
