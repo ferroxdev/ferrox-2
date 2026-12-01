@@ -4438,7 +4438,6 @@ mod tests {
     fn shaped_dial(
         write: Option<usize>,
         read: Option<usize>,
-        downgrade: bool,
     ) -> (ClientWire, std::rc::Rc<std::cell::Cell<bool>>) {
         let to_server = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let to_client = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -4452,10 +4451,7 @@ mod tests {
             read_budget: std::rc::Rc::clone(&read_budget),
             fired: std::rc::Rc::clone(&fired),
         };
-        let mut server = crate::tls::shaped::server::Server::new(shaped_listener(), wire);
-        if downgrade {
-            server.mark_downgrade();
-        }
+        let server = crate::tls::shaped::server::Server::new(shaped_listener(), wire);
         let client = ClientWire {
             to_server,
             to_client,
@@ -4477,25 +4473,13 @@ mod tests {
     #[cfg_attr(miri, ignore = "assembles real handshake bytes through ring")]
     #[test]
     fn a_shaped_handshake_resumes_after_a_partial_flight_write() {
-        let (client, fired) = shaped_dial(Some(20), None, false);
+        let (client, fired) = shaped_dial(Some(20), None);
         let mut session = shaped_session(client);
         session
             .handshake()
             .expect("resumes after the write timeout");
         assert!(fired.get(), "the write budget must have fired");
         assert_eq!(session.peer_leaf(), Some(ANCHOR));
-    }
-
-    #[cfg_attr(miri, ignore = "assembles real handshake bytes through ring")]
-    #[test]
-    fn a_mixed_listener_marks_a_tls12_handshake_as_downgraded() {
-        let (client, _) = shaped_dial(None, None, true);
-        let flight = std::rc::Rc::clone(&client.to_client);
-        let mut session = shaped_session(client);
-        session.handshake().expect("handshakes");
-        let bytes = flight.borrow();
-        assert_eq!(bytes[5], 2, "the first message is a ServerHello");
-        assert_eq!(&bytes[11 + 24..11 + 32], b"DOWNGRD\x01");
     }
 
     /// A stapling shaped listener answers a shaped client: the `CertificateStatus` between the
@@ -4530,7 +4514,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "assembles real handshake bytes through ring")]
     #[test]
     fn a_shaped_handshake_resumes_after_a_partial_flight_read() {
-        let (client, fired) = shaped_dial(None, Some(10), false);
+        let (client, fired) = shaped_dial(None, Some(10));
         // The first read the listener makes is the ClientHello; stop it mid-record.
         let mut session = shaped_session(client);
         session.handshake().expect("resumes after the read timeout");

@@ -154,6 +154,11 @@ impl Hello {
     }
 }
 
+/// RFC 8446's marker in the last eight bytes of a ServerHello.random when a listener that offers TLS 1.3 answers with TLS 1.2.
+fn downgrade_random(random: &mut [u8; 32]) {
+    random[24..].copy_from_slice(b"DOWNGRD\x01");
+}
+
 /// The pre-master secret a TLS 1.2 RSA key exchange always carries.
 const PRE_MASTER: usize = 48;
 
@@ -373,7 +378,7 @@ impl<S: Stream> Server<S> {
             .fill(&mut random)
             .map_err(|_| TlsError::Other("server random".to_owned()))?;
         if self.downgrade {
-            random[24..].copy_from_slice(b"DOWNGRD\x01");
+            downgrade_random(&mut random);
         }
 
         let share = if suite.is_rsa() {
@@ -1293,6 +1298,14 @@ mod tests {
             kernel_tx: false,
             kernel_rx: false,
         }
+    }
+
+    #[test]
+    fn a_downgrade_marker_fills_only_the_random_tail() {
+        let mut random = [0xa5u8; 32];
+        downgrade_random(&mut random);
+        assert!(random[..24].iter().all(|byte| *byte == 0xa5));
+        assert_eq!(&random[24..], b"DOWNGRD\x01");
     }
 
     #[test]
