@@ -14389,7 +14389,7 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
     decryption: Option<&Arc<ferrox_core::vless_encryption::Server>>,
     arm: impl FnMut(&R, Option<Duration>) -> bool,
 ) {
-    let Some((chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
+    let Some((mut chained, h2)) = sniff_xhttp(read, decryption.is_some(), arm) else {
         return;
     };
     if h2 {
@@ -14397,14 +14397,32 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
         if let Ok(mut paths) = H2_DIAL_WITNESS.lock() {
             paths.push(settings.path.clone());
         }
-        return crate::xhttp_h2::serve_h2(
-            chained,
-            write,
-            settings,
-            users,
-            freedom,
-            decryption.cloned(),
-        );
+        if decryption.is_some() {
+            crate::xhttp_h2::serve_h2(
+                chained,
+                write,
+                settings,
+                users,
+                freedom,
+                decryption.cloned(),
+            );
+        } else {
+            // A stepped demux parks its socket between frames, so it holds no setup worker that its own accept_core would queue behind.
+            chained.arm_relay_poll();
+            let mut step =
+                crate::xhttp_h2::h2_xhttp_lane(chained, write, settings, users, freedom, None);
+            let sniffing = crate::sniff::current();
+            let access = crate::accesslog::snapshot();
+            lane_pool::submit_demux(
+                Box::new(move || {
+                    crate::sniff::install_current(sniffing.clone());
+                    let _flow = crate::accesslog::install_snapshot(access.clone());
+                    step()
+                }),
+                Box::new(|| {}),
+            );
+        }
+        return;
     }
     serve_session_xhttp(
         chained,
