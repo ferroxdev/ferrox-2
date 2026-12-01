@@ -1150,8 +1150,7 @@ impl<S: Stream> Session<S> {
             }
             got = 0;
         }
-        let mut body_at = 0usize;
-        let mut filled = 0usize;
+        let (mut body_at, mut filled) = (0usize, 0usize);
         let mut first = Some(header);
         loop {
             let header = if let Some(header) = first.take() {

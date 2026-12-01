@@ -26336,9 +26336,11 @@ fn tls_failure(error: &ferrox_core::tls::TlsError) -> Failure {
     match error {
         Tls::BadCertificate(_) => Failure::new(Stage::SocketConnected, Kind::Rejected),
         Tls::Timeout => Failure::new(Stage::SocketConnected, Kind::Unreachable),
-        Tls::Closed | Tls::NoSharedCipher | Tls::EchRetry(_) | Tls::Other(_) => {
-            Failure::new(Stage::SocketConnected, Kind::Dropped)
-        }
+        Tls::Closed
+        | Tls::UnexpectedEof
+        | Tls::NoSharedCipher
+        | Tls::EchRetry(_)
+        | Tls::Other(_) => Failure::new(Stage::SocketConnected, Kind::Dropped),
     }
 }
 
