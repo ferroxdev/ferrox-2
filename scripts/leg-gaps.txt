@@ -26,6 +26,12 @@ vless-hysteria-duplex-8|server-threads|1.15|696
 vless-grpc-down-8|server-threads|1.14|696
 vless-kcp-down-8|server-threads|2.10|696
 vless-raw-down-16|server-threads|1.44|696
+# Serving the copy dial's spliced reply still leaves the ferrox server at 16 threads against
+# xray-core's 12-14 (runs 46685663988 read 16/12, 46689119208 16/14 and 46653516377 16/13); the
+# UDP association peaks 15 against 11. These are the server leg, untouched by the client splice.
+vless-raw-down-8|server-threads|1.33|696
+vless-raw-routed-down-8|server-threads|1.33|696
+vless-raw-udp-8|server-threads|1.36|696
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
 # server's eight-worker splice pool, where xray-core keeps the same sixteen flows inside 10-11 OS
 # threads. Run 46600644829 reads 17 vs 10 (1.70x) and run 46607597656 reads 15 vs 11 (1.36x); the
