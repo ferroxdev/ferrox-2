@@ -220,6 +220,7 @@ pub(crate) fn inbound(bytes: &[u8]) -> Result<Vec<Json>, String> {
         "xray.proxy.socks.ServerConfig" => ("socks", socks_inbound_settings(value)?),
         "xray.proxy.wireguard.DeviceConfig" => ("wireguard", wireguard_settings(value)?),
         "xray.proxy.masque.ServerConfig" => ("masque", masque_server_settings(value)?),
+        "xray.proxy.hysteria.ServerConfig" => ("hysteria", hysteria_inbound_settings(value)?),
         _ => return Err(format!("inbound protocol `{name}` is not carried")),
     };
     Ok(ports
@@ -342,6 +343,10 @@ pub(crate) fn outbound(bytes: &[u8]) -> Result<Json, String> {
         "xray.proxy.masque.ClientConfig" => vec![
             ("protocol", Json::Str("masque".to_owned())),
             ("settings", masque_client_settings(value)?),
+        ],
+        "xray.proxy.hysteria.ClientConfig" => vec![
+            ("protocol", Json::Str("hysteria".to_owned())),
+            ("settings", hysteria_outbound_settings(value)?),
         ],
         _ => return Err(format!("outbound protocol `{name}` is not carried")),
     };
@@ -597,6 +602,117 @@ fn masque_user(bytes: &[u8]) -> Result<Json, String> {
             "password",
             Json::Str(password.ok_or("xray.proxy.masque.ServerConfig: a user has no account")?),
         ),
+    ]))
+}
+
+/// A hysteria account is the auth string a user presents.
+fn hysteria_account(bytes: &[u8]) -> Result<String, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.hysteria.account.Account");
+    let mut auth = String::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => auth = account_text(&mut reader)?,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(auth)
+}
+
+/// A `common.protocol.User` whose account is a hysteria one, with its policy and stats names.
+fn hysteria_user(bytes: &[u8]) -> Result<(String, u32, String), String> {
+    let mut reader = Reader::new(bytes, "xray.common.protocol.User");
+    let mut account = None;
+    let mut level = 0;
+    let mut email = String::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => level = reader.varint()?.try_into().unwrap_or(u32::MAX),
+            (2, 2) => email = account_text(&mut reader)?,
+            (3, 2) => {
+                let (name, value) = typed_message(reader.bytes()?)?;
+                if name != "xray.proxy.hysteria.account.Account" {
+                    return Err(format!("hysteria account `{name}` is not carried"));
+                }
+                account = Some(hysteria_account(value)?);
+            }
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok((
+        account.ok_or("xray.common.protocol.User: no account".to_owned())?,
+        level,
+        email,
+    ))
+}
+
+/// The account as this tree's hysteria settings spell it.
+fn hysteria_client(auth: String, level: u32, email: String) -> Json {
+    let mut pairs = vec![("auth", Json::Str(auth))];
+    if level != 0 {
+        pairs.push(("level", Json::Num(f64::from(level))));
+    }
+    if !email.is_empty() {
+        pairs.push(("email", Json::Str(email)));
+    }
+    object(pairs)
+}
+
+/// The users a hysteria inbound serves.
+fn hysteria_inbound_settings(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.hysteria.ServerConfig");
+    let mut users = Vec::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => {
+                let (auth, level, email) = hysteria_user(reader.bytes()?)?;
+                users.push(hysteria_client(auth, level, email));
+            }
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(object(vec![
+        ("version", Json::Num(2.0)),
+        ("users", Json::Arr(users)),
+    ]))
+}
+
+/// A hysteria outbound's endpoint; its user is dropped, as the reference's client ignores it.
+fn hysteria_endpoint(bytes: &[u8]) -> Result<(String, u16), String> {
+    let mut reader = Reader::new(bytes, "xray.common.protocol.ServerEndpoint");
+    let mut address = None;
+    let mut port = None;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => address = Some(ip_or_domain(reader.bytes()?)?),
+            // `net.Port(spec.Port)` keeps the low 16 bits, so the bridge does too.
+            (2, 0) => port = Some(reader.varint()? as u16),
+            (3, 2) => {
+                reader.bytes()?;
+            }
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok((
+        address.ok_or("xray.proxy.hysteria.ClientConfig: the server has no address")?,
+        port.ok_or("xray.proxy.hysteria.ClientConfig: the server has no port")?,
+    ))
+}
+
+/// A hysteria outbound dials the one endpoint its config names, always at version 2.
+fn hysteria_outbound_settings(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.proxy.hysteria.ClientConfig");
+    let mut server = None;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => server = Some(hysteria_endpoint(reader.bytes()?)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let (address, port) = server.ok_or("xray.proxy.hysteria.ClientConfig: no server")?;
+    Ok(object(vec![
+        ("version", Json::Num(2.0)),
+        ("address", Json::Str(address)),
+        ("port", Json::Num(f64::from(port))),
     ]))
 }
 
@@ -10579,6 +10695,137 @@ mod tests {
             bytes_field(5, b"0.0.0.0/0"),
             bytes_field(5, b"::/0"),
         ])
+    }
+
+    #[test]
+    fn a_hysteria_inbound_carries_its_users() {
+        let first = typed(
+            "xray.proxy.hysteria.account.Account",
+            &message(&[bytes_field(1, b"pw")]),
+        );
+        let second = typed(
+            "xray.proxy.hysteria.account.Account",
+            &message(&[bytes_field(1, b"pw2")]),
+        );
+        let first = message(&[
+            varint_field(1, 1),
+            bytes_field(2, b"a@example"),
+            bytes_field(3, &first),
+        ]);
+        let second = message(&[bytes_field(3, &second)]);
+        let settings = message(&[bytes_field(1, &first), bytes_field(1, &second)]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.app.proxyman.ReceiverConfig", &receiver(443, None)),
+            ),
+            bytes_field(3, &typed("xray.proxy.hysteria.ServerConfig", &settings)),
+        ]);
+        let json = inbound(&raw).expect("the pinned shape decodes");
+        assert_eq!(json.len(), 1);
+        assert_eq!(
+            json[0].get("protocol").and_then(Json::as_str),
+            Some("hysteria")
+        );
+        let settings = json[0].get("settings").expect("settings");
+        assert_eq!(settings.get("version").and_then(Json::as_u32), Some(2));
+        let users = settings.get("users").and_then(Json::as_arr).expect("users");
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].get("auth").and_then(Json::as_str), Some("pw"));
+        assert_eq!(users[0].get("level").and_then(Json::as_u32), Some(1));
+        assert_eq!(
+            users[0].get("email").and_then(Json::as_str),
+            Some("a@example")
+        );
+        assert_eq!(users[1].get("auth").and_then(Json::as_str), Some("pw2"));
+        assert_eq!(users[1].get("level"), None);
+        assert_eq!(users[1].get("email"), None);
+        let stream = object(vec![(
+            "hysteriaSettings",
+            object(vec![("version", Json::Num(2.0))]),
+        )]);
+        assert_eq!(
+            crate::config::hysteria_inbound_auths(Some(settings), Some(&stream)),
+            vec!["pw".to_owned(), "pw2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_hysteria_outbound_carries_its_endpoint_and_drops_the_user() {
+        let address = message(&[bytes_field(1, &[192, 0, 2, 1])]);
+        let account = typed(
+            "xray.proxy.hysteria.account.Account",
+            &message(&[bytes_field(1, b"ignored")]),
+        );
+        let user = message(&[bytes_field(2, b"u@example"), bytes_field(3, &account)]);
+        let endpoint = message(&[
+            bytes_field(1, &address),
+            varint_field(2, 8443),
+            bytes_field(3, &user),
+        ]);
+        let raw = message(&[bytes_field(
+            3,
+            &typed(
+                "xray.proxy.hysteria.ClientConfig",
+                &message(&[bytes_field(1, &endpoint)]),
+            ),
+        )]);
+        let json = outbound(&raw).expect("the pinned shape decodes");
+        assert_eq!(
+            json.get("protocol").and_then(Json::as_str),
+            Some("hysteria")
+        );
+        let settings = json.get("settings").expect("settings");
+        assert_eq!(settings.get("version").and_then(Json::as_u32), Some(2));
+        assert_eq!(
+            settings.get("address").and_then(Json::as_str),
+            Some("192.0.2.1")
+        );
+        assert_eq!(settings.get("port").and_then(Json::as_port), Some(8443));
+        assert_eq!(
+            settings.get("auth"),
+            None,
+            "the reference's hysteria client ignores the endpoint user"
+        );
+    }
+
+    #[test]
+    fn a_hysteria_outbound_ignores_a_foreign_user_and_truncates_the_port() {
+        let foreign = typed(
+            "xray.proxy.trojan.Account",
+            &message(&[bytes_field(1, b"p")]),
+        );
+        let user = message(&[bytes_field(3, &foreign)]);
+        let endpoint = message(&[
+            bytes_field(1, &message(&[bytes_field(2, b"example.com")])),
+            varint_field(2, 443),
+            bytes_field(3, &user),
+        ]);
+        let raw = message(&[bytes_field(
+            3,
+            &typed(
+                "xray.proxy.hysteria.ClientConfig",
+                &message(&[bytes_field(1, &endpoint)]),
+            ),
+        )]);
+        let json = outbound(&raw).expect("the reference ignores the endpoint user");
+        let settings = json.get("settings").expect("settings");
+        assert_eq!(settings.get("auth"), None);
+
+        let endpoint = message(&[
+            bytes_field(1, &message(&[bytes_field(2, b"example.com")])),
+            varint_field(2, 65536),
+        ]);
+        let raw = message(&[bytes_field(
+            3,
+            &typed(
+                "xray.proxy.hysteria.ClientConfig",
+                &message(&[bytes_field(1, &endpoint)]),
+            ),
+        )]);
+        let json = outbound(&raw).expect("the reference truncates the port");
+        let settings = json.get("settings").expect("settings");
+        assert_eq!(settings.get("port").and_then(Json::as_port), Some(0));
     }
 
     #[test]

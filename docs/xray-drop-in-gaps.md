@@ -45,13 +45,13 @@ shapes below:
 
 | kind | carried in `xray_pb.rs` | refused |
 | --- | --- | --- |
-| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`) | **hysteria**, **tun** |
-| outbound protocol | freedom, vmess, vless, trojan (`:302`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`) | **hysteria**, **tun** |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1259`), `httpupgrade` (`:1265`), `hysteria` (`:1271`), `xdrive` (`:1277`) | **http (h2)**, **quic**, **splithttp/xhttp** |
+| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`), hysteria (`:223`) | **tun** |
+| outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`), hysteria (`:347`) | **tun** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1375`), `httpupgrade` (`:1381`), `hysteria` (`:1387`), `xdrive` (`:1393`) | **http (h2)**, **quic**, **splithttp/xhttp** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
-a hysteria or tun inbound/outbound, or any of the three missing carriers is
-refused, while the same config in JSON runs. That is a drop-in divergence in
+a tun inbound/outbound, or any of the three missing carriers is refused,
+while the same config in JSON runs. That is a drop-in divergence in
 the config path, not in the engine. Trojan is carried on both sides, gated by
 `xray_pb::tests::a_trojan_scenario_decodes_both_sides`; HTTPUpgrade is carried
 beyond the scenario shapes, gated by
@@ -61,6 +61,12 @@ Its `ed` timing hint is accepted and ignored, as the JSON dialect ignores it.
 Hysteria is carried beyond the scenario shapes, gated by
 `xray_pb::tests::a_hysteria_stream_selects_the_carrier_key` and
 `xray_pb::tests::a_hysteria_transport_carries_auth_idle_and_masquerade`.
+The hysteria protocol is carried on both sides, gated by
+`xray_pb::tests::a_hysteria_inbound_carries_its_users`,
+`xray_pb::tests::a_hysteria_outbound_carries_its_endpoint_and_drops_the_user` and
+`xray_pb::tests::a_hysteria_outbound_ignores_a_foreign_user_and_truncates_the_port`;
+its endpoint user is dropped, as the reference client ignores it, and its port
+keeps the low 16 bits as `net.Port` does.
 Xdrive is carried beyond the scenario shapes, gated by
 `xray_pb::tests::an_xdrive_transport_carries_its_store_and_budgets` and
 `xray_pb::tests::an_xdrive_transport_carries_its_s3_addressing_mode`.
@@ -132,8 +138,8 @@ Each item names the checker that proves it:
 2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
    `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
    review.
-3. **Extend the protobuf bridge**: hysteria and tun protocols; `http`, `quic`
-   and `splithttp/xhttp` carriers. Checker: a decode test per shape in
+3. **Extend the protobuf bridge**: the tun protocol; `http`, `quic` and
+   `splithttp/xhttp` carriers. Checker: a decode test per shape in
    `xray_pb.rs`.
 4. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
    accepts each and a wire test against the reference.
