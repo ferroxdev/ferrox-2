@@ -661,7 +661,7 @@ impl<S: Stream> Session<S> {
     fn run12(&mut self, hello: &mut Hello, sh: &mut ServerHello) -> Result<(), TlsError> {
         self.version = Some(Version::Tls12);
         let suite = Suite::from_id(sh.suite)
-            .filter(|suite| !suite.is_tls13() && !suite.is_rc4())
+            .filter(|suite| !suite.is_tls13())
             .ok_or(TlsError::NoSharedCipher)?;
         let mut pending = None;
         if let Some(secret) = hello
