@@ -152,6 +152,18 @@ fn gate(id: u16, master: &[u8], c2s: &[u8], s2c: &[u8]) {
         "Go's server record decrypts and authenticates"
     );
 
+    for record in sealed(&s2c).iter().skip(2) {
+        let record = *record;
+        let mut body = record[5..].to_vec();
+        let (start, len) = record::open12(&mut keys.server, record[0], &mut body)
+            .expect("opens the trailing alert");
+        assert_eq!(
+            &body[start..start + len],
+            &[1, 0],
+            "Go's server close alert decrypts and authenticates"
+        );
+    }
+
     reseal(
         suite,
         master,
@@ -244,6 +256,9 @@ fn sequence(body: &[u8]) -> Vec<u8> {
 fn element_len(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 3);
     if body.len() < 128 {
+        out.push(body.len() as u8);
+    } else if body.len() <= 255 {
+        out.push(0x81);
         out.push(body.len() as u8);
     } else {
         out.push(0x82);
@@ -362,6 +377,40 @@ fn sessions_match_go(golden: &str, script: &str) {
         sessions.len(),
         "script and golden session counts differ"
     );
+    let mut scripted = std::collections::HashSet::new();
+    for id in &cases {
+        assert!(
+            scripted.insert(id.trim_start_matches("0x").to_owned()),
+            "script names the same suite twice: {id}"
+        );
+    }
+    let mut golden = std::collections::HashSet::new();
+    for (id, _) in &sessions {
+        assert!(
+            golden.insert((*id).to_owned()),
+            "golden names the same suite twice: {id}"
+        );
+    }
+    assert_eq!(scripted, golden, "script and golden suite ids differ");
+    assert_eq!(
+        streams.len(),
+        cases.len() * 2,
+        "every suite has exactly one row per direction"
+    );
+    for id in &cases {
+        let id = id.trim_start_matches("0x");
+        for tag in ["KEY", "C2S", "S2C"] {
+            let count = if tag == "KEY" {
+                sessions.iter().filter(|case| case.0 == id).count()
+            } else {
+                streams
+                    .iter()
+                    .filter(|case| case.0 == tag && case.1 == id)
+                    .count()
+            };
+            assert_eq!(count, 1, "{id} has exactly one {tag} row");
+        }
+    }
     for id in &cases {
         let id = id.trim_start_matches("0x");
         let stream = |tag: &str| {
@@ -425,8 +474,9 @@ fn a_corrupt_encrypted_alert_is_rejected() {
 #[test]
 fn a_duplicate_scripted_suite_is_refused() {
     let golden = include_str!("../../../../../scripts/tls12-oracle/expected.txt");
-    let script = "0xc009\n0xc009\n";
-    let result = std::panic::catch_unwind(|| sessions_match_go(golden, script));
+    let script =
+        include_str!("../../../../../scripts/tls12-oracle/script.txt").replace("0xc00a", "0xc009");
+    let result = std::panic::catch_unwind(|| sessions_match_go(golden, &script));
     assert!(
         result.is_err(),
         "a suite may not replay another suite's row"

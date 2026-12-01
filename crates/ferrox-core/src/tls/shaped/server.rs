@@ -62,7 +62,7 @@ impl Hello {
             .map_err(|_| TlsError::Other("short client random".to_owned()))?;
         let session = r.vec8()?.to_vec();
         let ciphers = ids16(r.vec16()?)?;
-        if r.vec8()? != [0] {
+        if !r.vec8()?.contains(&0) {
             return Err(TlsError::Other(
                 "the client offered no null compression".to_owned(),
             ));
@@ -1042,7 +1042,11 @@ fn ecdsa(id: u16) -> bool {
 /// The certificate's first signature scheme the client offered, in the order a Go server tries them.
 fn pick_sigalg(key: &PKey<Private>, offered: &[u16]) -> Option<u16> {
     let want: &[u16] = if key.rsa().is_ok() {
-        &[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0201]
+        if key.bits() >= 2048 {
+            &[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0201]
+        } else {
+            &[0x0804, 0x0805, 0x0401, 0x0501, 0x0601, 0x0201]
+        }
     } else {
         match key.bits() {
             384 => &[0x0503, 0x0603, 0x0403, 0x0203],

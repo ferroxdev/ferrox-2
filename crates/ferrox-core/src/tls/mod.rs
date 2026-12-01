@@ -370,6 +370,8 @@ pub enum TlsError {
     /// Why the chain was refused, carried by the kind: folding a variant into `Other` to hold a message erases the kind, and a caller that cannot match a refused chain cannot act on it — it cannot tell the user, and it cannot stop retrying an edge no retry will make trusted.
     BadCertificate(String),
     Closed,
+    /// The transport ended after part of a TLS record arrived.
+    UnexpectedEof,
     NoSharedCipher,
     /// The server refused the ECH offer and named the list to offer next.
     EchRetry(std::sync::Arc<[u8]>),
@@ -382,6 +384,7 @@ impl fmt::Display for TlsError {
             Self::Timeout => f.write_str("handshake timed out"),
             Self::BadCertificate(why) => write!(f, "certificate did not verify: {why}"),
             Self::Closed => f.write_str("connection closed by peer"),
+            Self::UnexpectedEof => f.write_str("connection ended in the middle of a record"),
             Self::NoSharedCipher => f.write_str("no shared cipher suite"),
             Self::EchRetry(_) => f.write_str("the server asked for another ECH config"),
             Self::Other(why) => write!(f, "backend error: {why}"),
@@ -433,7 +436,10 @@ pub fn read_exact(stream: &mut dyn std::io::Read, mut buf: &mut [u8]) -> std::io
 
 impl From<TlsError> for std::io::Error {
     fn from(e: TlsError) -> Self {
-        std::io::Error::other(e)
+        match e {
+            TlsError::UnexpectedEof => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            other => std::io::Error::other(other),
+        }
     }
 }
 
@@ -444,8 +450,8 @@ impl From<std::io::Error> for TlsError {
         }
         match e.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Self::Timeout,
-            std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::ConnectionReset
+            std::io::ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::BrokenPipe => Self::Closed,
             _ => Self::Other(e.to_string()),

@@ -474,13 +474,16 @@ impl<C: Chain> Cbc<C> {
     /// The padding-and-MAC tail read back off a decrypted record, returning the payload length.
     fn authenticate(&mut self, kind: u8, content: &[u8]) -> Result<usize, TlsError> {
         let mac_len = self.mac.len();
-        let pad = padding(content, mac_len);
+        let (pad, valid) = padding(content, mac_len);
         let plain = content.len() - mac_len - pad;
         let seq = self.seq.to_be_bytes();
         self.seq = self.seq.wrapping_add(1);
         let header = [kind, 0x03, 0x03, (plain >> 8) as u8, plain as u8];
         let expected = kdf::sign(&self.mac_key, &[&seq, &header, &content[..plain]]);
         tag_is(expected.as_ref(), &content[plain..plain + mac_len])?;
+        if !valid {
+            return Err(TlsError::Other("record failed authentication".to_owned()));
+        }
         Ok(plain)
     }
 }
@@ -780,7 +783,7 @@ impl Chain for Tdes {
 
 /// The padding a CBC record's last byte names, folded to none of it when any byte disagrees.
 /// The walk covers a public count — the record's own length — so the secret padding picks no branch.
-fn padding(content: &[u8], mac_len: usize) -> usize {
+fn padding(content: &[u8], mac_len: usize) -> (usize, bool) {
     let pad = usize::from(*content.last().expect("a record at least one block long"));
     let mut fold = 0u8;
     for index in 0..256.min(content.len()) {
@@ -790,7 +793,7 @@ fn padding(content: &[u8], mac_len: usize) -> usize {
     let mask = 0u8.wrapping_sub((content.len() - mac_len < pad + 1) as u8);
     let wrong = fold | mask;
     let ok = ((wrong | wrong.wrapping_neg()) >> 7) ^ 1;
-    (pad & usize::from(ok).wrapping_neg()) + 1
+    ((pad & usize::from(ok).wrapping_neg()) + 1, ok == 1)
 }
 
 fn keyed(suite: Suite, key: &[u8]) -> LessSafeKey {

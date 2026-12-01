@@ -1,5 +1,6 @@
 // The shaped ClientHello: a pinned parrot's ciphers, extension order and bodies, with the GREASE, key shares, ECH cover and padding a browser draws.
 use super::keys::{self, Share};
+use super::record::Suite;
 use super::ticket::Ticket;
 use super::{Body, Ext, GREASE, Profile};
 use crate::tls::TlsError;
@@ -105,6 +106,10 @@ struct Prepared<'a> {
     shares: &'a [Share],
 }
 
+fn live_cipher(id: u16) -> bool {
+    id == GREASE || Suite::from_id(id).is_some_and(|suite| !suite.is_rc4())
+}
+
 impl Hello {
     /// Builds one hello from a profile and the config's overrides.
     pub(crate) fn build(
@@ -205,17 +210,19 @@ impl Hello {
             self.versions = Some(versions);
         }
         let tls13 = ceiling >= 0x0304;
+        let profile_only = self.ciphers.is_none();
         let ciphers: Vec<u16> = self
             .cipher_table()
             .iter()
             .copied()
             .filter(|&id| {
-                id == GREASE
-                    || if tls13_suite(id) {
-                        ceiling >= 0x0304
-                    } else {
-                        floor <= 0x0303 && ceiling >= 0x0303
-                    }
+                (!profile_only || live_cipher(id))
+                    && (id == GREASE
+                        || if tls13_suite(id) {
+                            ceiling >= 0x0304
+                        } else {
+                            floor <= 0x0303 && ceiling >= 0x0303
+                        })
             })
             .collect();
         if !ciphers.iter().any(|&id| id != GREASE) {
@@ -279,14 +286,36 @@ impl Hello {
     /// Whether this hello offered `id`, so a server may select it.
     pub(crate) fn offers_cipher(&self, id: u16) -> bool {
         self.cipher_table().contains(&id)
+            && (self.canonical || self.ciphers.is_some() || live_cipher(id))
     }
 
     /// Replaces the hello's ALPN table with the config's list.
-    pub(crate) fn set_alpn(&mut self, alpn: &[Vec<u8>]) {
-        if !alpn.is_empty() {
-            self.stock_alpn = Some(alpn.to_vec());
-            self.msg = self.encode(None);
+    pub(crate) fn set_alpn(&mut self, alpn: &[Vec<u8>]) -> Result<(), TlsError> {
+        if alpn.is_empty() {
+            return Ok(());
         }
+        let mut encoded = 0usize;
+        for name in alpn {
+            if name.is_empty() {
+                return Err(TlsError::Other("tls client ALPN name is empty".to_owned()));
+            }
+            if name.len() > u8::MAX as usize {
+                return Err(TlsError::Other(
+                    "tls client ALPN name is longer than 255 bytes".to_owned(),
+                ));
+            }
+            encoded = encoded
+                .checked_add(1 + name.len())
+                .ok_or_else(|| TlsError::Other("tls client ALPN list is too long".to_owned()))?;
+        }
+        if encoded > usize::from(u16::MAX) - 2 {
+            return Err(TlsError::Other(
+                "tls client ALPN list does not fit its extension".to_owned(),
+            ));
+        }
+        self.stock_alpn = Some(alpn.to_vec());
+        self.msg = self.encode(None);
+        Ok(())
     }
 
     /// Appends the ECH slot a stock hello lacks, then seals the real offer into it.
@@ -766,6 +795,7 @@ impl Hello {
 
     fn cipher_values(&self, tls13_only: bool) -> Vec<u16> {
         let table = self.cipher_table();
+        let unfiltered = self.canonical || self.ciphers.is_some();
         let mut values = Vec::with_capacity(if tls13_only {
             table
                 .iter()
@@ -775,7 +805,7 @@ impl Hello {
             table.len()
         });
         for &c in table {
-            if !tls13_only || matches!(c, 0x1301..=0x1303) {
+            if (!tls13_only || matches!(c, 0x1301..=0x1303)) && (unfiltered || live_cipher(c)) {
                 values.push(grease_or(c, &self.grease, 0));
             }
         }
@@ -2063,7 +2093,9 @@ mod tests {
             None,
         )
         .expect("the stock hello builds");
-        tls13.set_alpn(&[b"h2".to_vec(), b"http/1.1".to_vec()]);
+        tls13
+            .set_alpn(&[b"h2".to_vec(), b"http/1.1".to_vec()])
+            .expect("valid ALPN");
         let exts = extensions(&tls13.msg[4..]);
         let kinds: Vec<u16> = exts.iter().map(|ext| kind(ext)).collect();
         let alpn = kinds
@@ -2488,10 +2520,10 @@ mod tests {
         let mut hello =
             Hello::build(profile, "example.com", &[], false, &[], None).expect("builds");
         let before = hello.msg.clone();
-        let _ = hello.set_alpn(&[vec![b'a'; 256]]);
+        assert!(hello.set_alpn(&[vec![b'a'; 256]]).is_err());
         assert_eq!(hello.msg, before, "an overlong name is not encoded");
         let before = hello.msg.clone();
-        let _ = hello.set_alpn(&[Vec::new()]);
+        assert!(hello.set_alpn(&[Vec::new()]).is_err());
         assert_eq!(hello.msg, before, "an empty name is not encoded");
     }
 }

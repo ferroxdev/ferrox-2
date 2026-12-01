@@ -208,7 +208,7 @@ impl<S: Stream> Session<S> {
             if !cfg.cipher_suites.is_empty() {
                 hello.set_ciphers(&cfg.cipher_suites);
             }
-            hello.set_alpn(&cfg.alpn);
+            hello.set_alpn(&cfg.alpn)?;
         }
         hello.set_version_bounds(cfg.min_version, cfg.max_version)?;
         if let Some(padding) = cfg.padding {
@@ -418,6 +418,7 @@ impl<S: Stream> Session<S> {
             return Err(TlsError::NoSharedCipher);
         }
         if sh.hrr {
+            let retry = (sh.suite, sh.version);
             let suite = Suite::from_id(sh.suite)
                 .filter(|suite| suite.is_tls13())
                 .ok_or(TlsError::NoSharedCipher)?;
@@ -450,6 +451,11 @@ impl<S: Stream> Session<S> {
             sh = ServerHello::parse(&msg[4..])?;
             if !hello.offers_cipher(sh.suite) {
                 return Err(TlsError::NoSharedCipher);
+            }
+            if (sh.suite, sh.version) != retry {
+                return Err(TlsError::Other(
+                    "the final ServerHello changed the retry's suite or version".to_owned(),
+                ));
             }
             if sh.hrr {
                 return Err(TlsError::Other(
@@ -1070,6 +1076,9 @@ impl<S: Stream> Session<S> {
             if filled > 0 {
                 return Ok(filled);
             }
+            if self.eof {
+                return Ok(0);
+            }
             let at = self.inbuf.len();
             // SAFETY: `inbuf_init` describes `inbuf`, whose tail this session owns.
             unsafe {
@@ -1077,9 +1086,14 @@ impl<S: Stream> Session<S> {
             }
             match self.io.read(&mut self.inbuf[at..]) {
                 Ok(0) => {
+                    let partial = at != 0;
                     self.inbuf.truncate(at);
                     self.eof = true;
-                    return Ok(0);
+                    return if partial {
+                        Err(TlsError::UnexpectedEof)
+                    } else {
+                        Ok(0)
+                    };
                 }
                 Ok(n) => self.inbuf.truncate(at + n),
                 Err(error) if TlsError::is_timeout(&error) => {
@@ -1126,7 +1140,11 @@ impl<S: Stream> Session<S> {
                 Ok(()) => {}
                 Err(TlsError::Closed) => {
                     self.eof = true;
-                    return Ok(0);
+                    return if n != 0 || filled != 0 {
+                        Err(TlsError::UnexpectedEof)
+                    } else {
+                        Ok(0)
+                    };
                 }
                 Err(error) => return self.stage(&header[..n + filled], &[], error),
             }
@@ -1164,7 +1182,7 @@ impl<S: Stream> Session<S> {
                         return self.stage(&header, &buf[..got + body], error);
                     }
                     self.eof = true;
-                    return Ok(filled);
+                    return Err(TlsError::UnexpectedEof);
                 }
                 got = len;
             }
@@ -1218,12 +1236,27 @@ impl<S: Stream> Session<S> {
             if self.hs.len() < 4 + len {
                 return Ok(());
             }
-            let (kind, request) = (self.hs[0], self.hs.get(4).copied() == Some(1));
-            // A ticket's body is dropped unread; a KeyUpdate reads one byte. Neither needs a copy.
+            let kind = self.hs[0];
+            if kind == 24 {
+                if self.version != Some(Version::Tls13) {
+                    return Err(TlsError::Other("key update before TLS 1.3".to_owned()));
+                }
+                if len != 1 {
+                    return Err(TlsError::Other("invalid key update".to_owned()));
+                }
+                let request = match self.hs[4] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(TlsError::Other("invalid key update".to_owned())),
+                };
+                self.hs.drain(..4 + len);
+                self.key_update(request)?;
+                continue;
+            }
+            // A ticket's body is dropped unread, so it needs no copy.
             self.hs.drain(..4 + len);
             match kind {
                 4 => {}
-                24 => self.key_update(request)?,
                 other => return Err(unexpected(other)),
             }
         }
@@ -1311,9 +1344,9 @@ impl<S: Stream> Session<S> {
                     let error = alert(&buf[filled..filled + bytes]);
                     if error == TlsError::Closed {
                         self.eof = true;
-                    } else {
-                        return Err(error);
+                        return Ok(filled);
                     }
+                    return Err(error);
                 }
                 CCS => {}
                 other => return Err(unexpected(other)),
@@ -1387,9 +1420,9 @@ impl<S: Stream> Session<S> {
                 ALERT => {
                     if alert(plain) == TlsError::Closed {
                         self.eof = true;
-                    } else {
-                        return Err(alert(plain));
+                        return Ok(filled);
                     }
+                    return Err(alert(plain));
                 }
                 CCS => {}
                 other => return Err(unexpected(other)),
@@ -1677,17 +1710,20 @@ impl<S: Stream> TlsProvider for Session<S> {
         if self.plain_at < self.plain_end {
             return Ok((self.deliver(buf), 0));
         }
+        if self.eof {
+            return Ok((0, 0));
+        }
         if ciphertext.is_empty() {
             return Ok((0, 0));
         }
         if self.inbuf.is_empty() && buf.len() >= ciphertext.len() {
             let filled = self
                 .process_direct(ciphertext, buf)
-                .map_err(std::io::Error::other)?;
+                .map_err(std::io::Error::from)?;
             return Ok((filled, ciphertext.len()));
         }
         self.extend_inbuf(ciphertext);
-        let filled = self.process_inbuf(buf).map_err(std::io::Error::other)?;
+        let filled = self.process_inbuf(buf).map_err(std::io::Error::from)?;
         Ok((filled, ciphertext.len()))
     }
 
@@ -1758,7 +1794,7 @@ impl<S: Stream> Read for Session<S> {
         {
             return Err(error);
         }
-        self.pump(buf).map_err(std::io::Error::other)
+        self.pump(buf).map_err(std::io::Error::from)
     }
 }
 
@@ -2334,6 +2370,7 @@ fn exact_before<S: Read>(io: &mut S, buf: &mut [u8]) -> (usize, Result<(), TlsEr
         match io.read(&mut buf[filled..]) {
             Ok(0) => return (filled, Err(TlsError::Closed)),
             Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if TlsError::is_timeout(&error) => {
                 return (filled, Err(TlsError::Timeout));
             }
