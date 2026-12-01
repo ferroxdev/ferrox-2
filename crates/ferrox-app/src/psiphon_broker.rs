@@ -312,19 +312,19 @@ pub(crate) fn destination(
             (
                 has("INPROXY-WEBRTC-FRONTED-MEEK-QUIC-OSSH")
                     && crate::psiphon::fronted_quic_supported(entry),
-                entry.get("inproxyMeekPort").and_then(Json::as_port),
+                Some(443),
                 NetworkProtocol::Udp,
                 "INPROXY-WEBRTC-FRONTED-MEEK-QUIC-OSSH",
             ),
             (
                 has("INPROXY-WEBRTC-FRONTED-MEEK-OSSH"),
-                entry.get("inproxyMeekPort").and_then(Json::as_port),
+                Some(443),
                 NetworkProtocol::Tcp,
                 "INPROXY-WEBRTC-FRONTED-MEEK-OSSH",
             ),
             (
                 has("INPROXY-WEBRTC-FRONTED-MEEK-HTTP-OSSH"),
-                entry.get("inproxyMeekPort").and_then(Json::as_port),
+                Some(80),
                 NetworkProtocol::Tcp,
                 "INPROXY-WEBRTC-FRONTED-MEEK-HTTP-OSSH",
             ),
@@ -1544,6 +1544,49 @@ mod tests {
             protocol: "INPROXY-WEBRTC-OSSH",
             packed_server_entry: vec![0xa0],
         }
+    }
+
+    #[test]
+    fn a_fronted_meek_destination_uses_the_fronted_port() {
+        let entry = |capability: &str, port: u16| {
+            crate::json::parse(&format!(
+                r#"{{"capabilities":["{capability}"],"inproxyMeekPort":{port},"signature":"sig"}}"#
+            ))
+            .expect("entry")
+        };
+        assert_eq!(
+            destination(
+                &entry("INPROXY-WEBRTC-FRONTED-MEEK-OSSH", 8443),
+                "fronted.example",
+                false,
+                &[],
+            )
+            .expect("fronted destination")
+            .address,
+            "fronted.example:443"
+        );
+        assert_eq!(
+            destination(
+                &entry("INPROXY-WEBRTC-FRONTED-MEEK-HTTP-OSSH", 8443),
+                "plain.example",
+                false,
+                &[],
+            )
+            .expect("fronted http destination")
+            .address,
+            "plain.example:80"
+        );
+        assert_eq!(
+            destination(
+                &entry("INPROXY-WEBRTC-UNFRONTED-MEEK-OSSH", 8443),
+                "unfronted.example",
+                false,
+                &[],
+            )
+            .expect("unfronted destination")
+            .address,
+            "unfronted.example:8443"
+        );
     }
 
     #[test]

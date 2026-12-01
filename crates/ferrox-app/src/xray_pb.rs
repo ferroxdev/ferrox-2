@@ -4279,8 +4279,14 @@ fn ip_rule(bytes: &[u8]) -> Result<String, String> {
     let mut custom = None;
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
-            (1, 2) => geoip = Some(geoip_rule(reader.bytes()?)?),
-            (2, 2) => custom = Some(cidr_rule(reader.bytes()?)?),
+            (1, 2) => {
+                geoip = Some(geoip_rule(reader.bytes()?)?);
+                custom = None;
+            }
+            (2, 2) => {
+                custom = Some(cidr_rule(reader.bytes()?)?);
+                geoip = None;
+            }
             _ => return Err(reader.refuse(field, wire)),
         }
     }
@@ -4909,14 +4915,8 @@ fn policy_settings(bytes: &[u8]) -> Result<crate::policy::Config, String> {
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
             (1, 2) => {
-                let (level, stats) = policy_level(reader.bytes()?)?;
-                policy.levels.insert(
-                    level,
-                    crate::policy::Level {
-                        stats,
-                        ..Default::default()
-                    },
-                );
+                let (level, value) = policy_level(reader.bytes()?)?;
+                policy.levels.insert(level, value);
             }
             (2, 2) => policy.system = system_policy(reader.bytes()?)?,
             _ => return Err(reader.refuse(field, wire)),
@@ -4925,36 +4925,73 @@ fn policy_settings(bytes: &[u8]) -> Result<crate::policy::Config, String> {
     Ok(policy)
 }
 
-fn policy_level(bytes: &[u8]) -> Result<(u32, crate::policy::Stats), String> {
+fn policy_level(bytes: &[u8]) -> Result<(u32, crate::policy::Level), String> {
     let mut reader = Reader::new(bytes, "xray.app.policy.Config.Level");
     let mut level = None;
-    let mut stats = crate::policy::Stats::default();
+    let mut value = crate::policy::Level::default();
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
             (1, 0) => level = Some(reader.varint()?.try_into().unwrap_or(u32::MAX)),
-            (2, 2) => stats = user_policy_stats(reader.bytes()?)?,
+            (2, 2) => value = policy_value(reader.bytes()?)?,
             _ => return Err(reader.refuse(field, wire)),
         }
     }
     Ok((
         level.ok_or("xray.app.policy.Config: level entry has no key")?,
-        stats,
+        value,
     ))
 }
 
-fn user_policy_stats(bytes: &[u8]) -> Result<crate::policy::Stats, String> {
+fn policy_value(bytes: &[u8]) -> Result<crate::policy::Level, String> {
     let mut reader = Reader::new(bytes, "xray.app.policy.Policy");
-    let mut stats = crate::policy::Stats::default();
+    let mut level = crate::policy::Level::default();
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
-            (1 | 3, 2) => {
-                reader.bytes()?;
-            }
-            (2, 2) => stats = user_stats(reader.bytes()?)?,
+            (1, 2) => policy_timeout(reader.bytes()?, &mut level)?,
+            (2, 2) => level.stats = user_stats(reader.bytes()?)?,
+            (3, 2) => level.buffer = Some(policy_buffer(reader.bytes()?)?),
             _ => return Err(reader.refuse(field, wire)),
         }
     }
-    Ok(stats)
+    Ok(level)
+}
+
+fn policy_timeout(bytes: &[u8], level: &mut crate::policy::Level) -> Result<(), String> {
+    let mut reader = Reader::new(bytes, "xray.app.policy.Policy.Timeout");
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 2) => level.handshake = Some(policy_second(reader.bytes()?)?),
+            (2, 2) => level.conn_idle = Some(policy_second(reader.bytes()?)?),
+            (3, 2) => level.uplink_only = Some(policy_second(reader.bytes()?)?),
+            (4, 2) => level.downlink_only = Some(policy_second(reader.bytes()?)?),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(())
+}
+
+fn policy_second(bytes: &[u8]) -> Result<std::time::Duration, String> {
+    let mut reader = Reader::new(bytes, "xray.app.policy.Second");
+    let mut value = 0u32;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => value = reader.varint()?.try_into().unwrap_or(u32::MAX),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(std::time::Duration::from_secs(u64::from(value)))
+}
+
+fn policy_buffer(bytes: &[u8]) -> Result<i32, String> {
+    let mut reader = Reader::new(bytes, "xray.app.policy.Policy.Buffer");
+    let mut connection = 0;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => connection = reader.varint()? as i32,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    Ok(connection)
 }
 
 fn user_stats(bytes: &[u8]) -> Result<crate::policy::Stats, String> {
@@ -7818,6 +7855,23 @@ mod tests {
     }
 
     #[test]
+    fn the_last_ip_rule_alternative_wins() {
+        let address = message(&[bytes_field(1, &[192, 0, 2, 0]), varint_field(2, 24)]);
+        let custom = message(&[bytes_field(1, &address)]);
+        let geoip = message(&[bytes_field(2, b"private")]);
+        let geo_then_custom = message(&[bytes_field(1, &geoip), bytes_field(2, &custom)]);
+        assert_eq!(
+            ip_rule(&geo_then_custom).expect("the custom rule"),
+            "192.0.2.0/24"
+        );
+        let custom_then_geo = message(&[bytes_field(2, &custom), bytes_field(1, &geoip)]);
+        assert_eq!(
+            ip_rule(&custom_then_geo).expect("the geoip rule"),
+            "geoip:private"
+        );
+    }
+
+    #[test]
     fn freedom_fragment_domain_and_proxy_protocol_are_carried() {
         let fragment = message(&[
             varint_field(1, 0),
@@ -8258,6 +8312,30 @@ mod tests {
         assert!(level.stats.user_downlink);
         assert!(policy.system.inbound_uplink);
         assert!(!policy.system.inbound_downlink);
+    }
+
+    #[test]
+    fn a_policy_level_keeps_its_timeouts_and_buffer_in_bytes() {
+        let timeout = message(&[
+            bytes_field(1, &message(&[varint_field(1, 30)])),
+            bytes_field(2, &message(&[varint_field(1, 600)])),
+            bytes_field(3, &message(&[varint_field(1, 2)])),
+            bytes_field(4, &message(&[varint_field(1, 3)])),
+        ]);
+        let buffer = message(&[varint_field(1, 32 * 1024)]);
+        let value = message(&[bytes_field(1, &timeout), bytes_field(3, &buffer)]);
+        let level = message(&[varint_field(1, 7), bytes_field(2, &value)]);
+        let policy = message(&[bytes_field(1, &level)]);
+        let mut bytes = http_scenario(5000);
+        bytes.extend(bytes_field(4, &typed("xray.app.policy.Config", &policy)));
+        let (_, seed) = to_json_seeded(&bytes).expect("policy app");
+        let policy = seed.policy.expect("policy");
+        let level = policy.levels.get(&7).expect("level");
+        assert_eq!(level.handshake, Some(std::time::Duration::from_secs(30)));
+        assert_eq!(level.conn_idle, Some(std::time::Duration::from_secs(600)));
+        assert_eq!(level.uplink_only, Some(std::time::Duration::from_secs(2)));
+        assert_eq!(level.downlink_only, Some(std::time::Duration::from_secs(3)));
+        assert_eq!(level.buffer, Some(32 * 1024), "the proto names bytes");
     }
 
     fn vless_account(id: &[u8], flow: Option<&[u8]>, encryption: Option<&[u8]>) -> Vec<u8> {

@@ -12897,7 +12897,7 @@ mod tests {
         assert!(!server.tls);
         let destination = server.inproxy.expect("destination");
         assert_eq!(destination.base_protocol(), "FRONTED-MEEK-HTTP-OSSH");
-        assert_eq!(destination.address, "192.0.2.1:2050");
+        assert_eq!(destination.address, "192.0.2.1:80");
         let meek = server.inproxy_meek.expect("in-proxy meek");
         assert!(meek.fronted);
         assert!(!meek.https);
@@ -12912,7 +12912,7 @@ mod tests {
         assert!(!server.tls);
         let destination = server.inproxy.expect("destination");
         assert_eq!(destination.base_protocol(), "FRONTED-MEEK-QUIC-OSSH");
-        assert_eq!(destination.address, "192.0.2.1:2050");
+        assert_eq!(destination.address, "192.0.2.1:443");
         assert_eq!(destination.network_protocol, 1);
         let meek = server.inproxy_meek.expect("in-proxy meek");
         assert!(meek.quic && meek.https && meek.fronted);

@@ -910,8 +910,8 @@ impl Edns {
 
 /// One question packed the way the reference's `dnsmessage.Message.Pack`
 /// packs it: recursion desired, one question, and an OPT record whose class is
-/// the UDP payload size 1350, whose extended rcode is 0xfe and whose DNSSEC-OK
-/// bit is set. The name is the FQDN form the reference's `Fqdn` keeps, trailing
+/// the UDP payload size 1350, whose extended rcode byte is 0xe0 and whose
+/// DNSSEC-OK bit is set. The name is the FQDN form the reference's `Fqdn` keeps, trailing
 /// dot included, so `pack_name` drops the final dot as the reference does.
 pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Option<Vec<u8>> {
     if name.is_empty() {
@@ -938,7 +938,7 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
     out.push(0);
     out.extend_from_slice(&41u16.to_be_bytes());
     out.extend_from_slice(&1350u16.to_be_bytes());
-    out.extend_from_slice(&0xfe00_8000u32.to_be_bytes());
+    out.extend_from_slice(&0xe000_8000u32.to_be_bytes());
     out.extend_from_slice(&(body_len as u16).to_be_bytes());
     if let Some(ip) = edns.client_ip {
         let (family, mask, need): (u16, u8, usize) = match ip {
@@ -1094,7 +1094,7 @@ mod resolver_wire_tests {
         let root = query.len() - 29;
         assert_eq!(
             &query[root..root + 11],
-            &[0, 0, 41, 0x05, 0x46, 0xfe, 0x00, 0x80, 0x00, 0, 18]
+            &[0, 0, 41, 0x05, 0x46, 0xe0, 0x00, 0x80, 0x00, 0, 18]
         );
         assert_eq!(
             &query[root + 11..],

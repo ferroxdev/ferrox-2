@@ -47,11 +47,11 @@ impl Default for Level {
 fn default_buffer() -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
-        4
+        4 * 1024
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        512
+        512 * 1024
     }
 }
 
@@ -168,7 +168,7 @@ fn level_row(value: &Json, name: &str) -> Result<Level, String> {
             "statsUserUplink" => level.stats.user_uplink = boolean(value, key)?,
             "statsUserDownlink" => level.stats.user_downlink = boolean(value, key)?,
             "statsUserOnline" => level.stats.user_online = boolean(value, key)?,
-            "bufferSize" => level.buffer = Some(buffer_kib(value)?),
+            "bufferSize" => level.buffer = Some(buffer_kib(value)?.wrapping_mul(1024)),
             _ => {}
         }
     }
@@ -217,14 +217,12 @@ fn buffer_kib(value: &Json) -> Result<i32, String> {
     Ok(number as i32)
 }
 
-/// The reference's conversion: a non-negative count is KiB, a negative one is unlimited.
-fn buffer_bytes(kib: i32) -> Option<usize> {
-    if kib < 0 {
+/// The reference's conversion: a non-negative byte count is itself, a negative one is unlimited.
+fn buffer_bytes(bytes: i32) -> Option<usize> {
+    if bytes < 0 {
         return Some(usize::MAX);
     }
-    usize::try_from(kib)
-        .ok()
-        .map(|kib| kib.saturating_mul(1024))
+    usize::try_from(bytes).ok()
 }
 
 /// Install the parsed policy before any inbound opens.
@@ -277,7 +275,7 @@ mod tests {
         assert_eq!(level.conn_idle, Some(Duration::from_secs(600)));
         assert_eq!(level.uplink_only, Some(Duration::from_secs(2)));
         assert_eq!(level.downlink_only, Some(Duration::from_secs(3)));
-        assert_eq!(level.buffer, Some(32));
+        assert_eq!(level.buffer, Some(32 * 1024));
         assert_eq!(level.flow().buffer, Some(32 * 1024));
         assert!(config.system.inbound_uplink);
         assert!(config.system.outbound_downlink);
@@ -297,7 +295,7 @@ mod tests {
         let default = config.flow(0);
         assert_eq!(default.handshake(), Some(Duration::from_secs(60)));
         assert_eq!(default.conn_idle(), Some(Duration::from_secs(300)));
-        assert_eq!(default.buffer(), Some(default_buffer() as usize * 1024));
+        assert_eq!(default.buffer(), Some(default_buffer() as usize));
     }
 
     #[test]

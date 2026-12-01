@@ -820,8 +820,8 @@ fn ech_server_keys(settings: &Json) -> Result<Option<Arc<[u8]>>, String> {
 /// Carriers whose TLS context is built by quiche, where an issuer cannot select a leaf per SNI.
 fn quic_owned_tls(settings: &Json) -> bool {
     matches!(
-        settings.get("network").and_then(Json::as_str),
-        Some("quic" | "hysteria" | "masque" | "h3")
+        stream_network(Some(settings)).as_str(),
+        "quic" | "hysteria" | "masque" | "h3"
     )
 }
 
@@ -1470,8 +1470,8 @@ pub(crate) fn outbound_tls(
         fingerprint: Some(fingerprint),
         ech_config_list,
         websocket: matches!(
-            settings.get("network").and_then(Json::as_str),
-            Some("ws" | "httpupgrade")
+            stream_network(Some(settings)).as_str(),
+            "ws" | "httpupgrade"
         ),
         master_key_log: tls_master_key_log(tls),
         client_cert: tls_client_cert(tls)?,
@@ -2015,8 +2015,8 @@ pub(crate) fn carrier_headers(settings: Option<&Json>) -> (Vec<(String, String)>
     let Some(settings) = settings else {
         return (Vec::new(), 0);
     };
-    let network = settings.get("network").and_then(Json::as_str).unwrap_or("");
-    let (headers, heartbeat) = match network {
+    let network = stream_network(Some(settings));
+    let (headers, heartbeat) = match network.as_str() {
         "ws" | "websocket" => {
             let block = settings.get("wsSettings");
             let heartbeat = block
@@ -2034,7 +2034,12 @@ pub(crate) fn carrier_headers(settings: Option<&Json>) -> (Vec<(String, String)>
         "xhttp" | "splithttp" => (
             settings
                 .get("xhttpSettings")
-                .or_else(|| settings.get("splithttpSettings"))
+                .filter(|block| !matches!(block, Json::Null))
+                .or_else(|| {
+                    settings
+                        .get("splithttpSettings")
+                        .filter(|block| !matches!(block, Json::Null))
+                })
                 .and_then(|s| s.get("headers")),
             0,
         ),
@@ -2070,8 +2075,8 @@ pub(crate) fn accept_proxy_protocol(settings: Option<&Json>) -> bool {
     let Some(settings) = settings else {
         return false;
     };
-    let network = settings.get("network").and_then(Json::as_str).unwrap_or("");
-    let block = match network {
+    let network = stream_network(Some(settings));
+    let block = match network.as_str() {
         "ws" | "websocket" => settings.get("wsSettings"),
         "httpupgrade" => settings.get("httpupgradeSettings"),
         "grpc" => settings.get("grpcSettings"),
@@ -2199,18 +2204,32 @@ const CARRIERS: &[(&[&str], Resolver)] = &[
     (&["", "raw", "tcp"], resolve_tcp_or_header),
 ];
 
-pub(crate) fn stream_carrier(settings: Option<&Json>) -> Carrier {
+/// The transport name a stream selects, as spelled: a non-null `method` wins over `network`.
+fn stream_name(settings: Option<&Json>) -> &str {
+    let method = settings
+        .and_then(|s| s.get("method"))
+        .and_then(Json::as_str);
     let network = settings
         .and_then(|s| s.get("network"))
-        .and_then(Json::as_str)
-        .unwrap_or("");
+        .and_then(Json::as_str);
+    method.or(network).unwrap_or("")
+}
+
+/// The selected transport name, lowercased for an alias lookup. The raw default is the empty name.
+pub(crate) fn stream_network(settings: Option<&Json>) -> String {
+    stream_name(settings).to_ascii_lowercase()
+}
+
+pub(crate) fn stream_carrier(settings: Option<&Json>) -> Carrier {
+    let name = stream_name(settings);
+    let network = name.to_ascii_lowercase();
     let unknown = || Carrier::Unknown {
-        network: network.to_owned(),
+        network: name.to_owned(),
     };
     let carrier = CARRIERS
         .iter()
-        .find(|(aliases, _)| aliases.contains(&network))
-        .map_or_else(unknown, |(_, resolve)| resolve(settings, network));
+        .find(|(aliases, _)| aliases.contains(&network.as_str()))
+        .map_or_else(unknown, |(_, resolve)| resolve(settings, name));
     // The reference puts the chain on the TCP connection under whichever transport rides it; this tree arms it only where a carrier reaches that connection, so any other carrier refuses the config rather than dialling or serving it unmasked.
     if has_tcp_mask(settings) && !matches!(carrier, Carrier::Raw(_) | Carrier::Masque) {
         return unknown();
@@ -3435,28 +3454,36 @@ fn hysteria_realm(
     hy: Option<&Json>,
 ) -> Result<Option<ferrox_core::realm::Config>, String> {
     use ferrox_core::realm::{Config, Family, PortMapping};
-    let object = hy
-        .and_then(|h| h.get("realm"))
-        .or_else(|| {
-            settings
-                .and_then(|s| s.get("finalmask"))
-                .and_then(|f| f.get("realm"))
-        })
-        .or_else(|| {
-            settings
-                .and_then(|s| s.get("finalmask"))
-                .and_then(|f| f.get("udp"))
-                .and_then(Json::as_arr)
-                .and_then(|udp| {
-                    udp.iter().find(|entry| {
-                        entry
-                            .get("type")
-                            .and_then(Json::as_str)
-                            .is_some_and(|t| t.eq_ignore_ascii_case("realm"))
-                    })
-                })
-                .and_then(|entry| entry.get("settings"))
+    let udp_stage = settings
+        .and_then(|s| s.get("finalmask"))
+        .and_then(|f| f.get("udp"))
+        .and_then(Json::as_arr)
+        .and_then(|udp| {
+            udp.iter().find(|entry| {
+                entry
+                    .get("type")
+                    .and_then(Json::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("realm"))
+            })
         });
+    let object = hy.and_then(|h| h.get("realm")).or_else(|| {
+        settings
+            .and_then(|s| s.get("finalmask"))
+            .and_then(|f| f.get("realm"))
+    });
+    let object = match object {
+        Some(node) => Some(node),
+        None => match udp_stage {
+            Some(stage) => {
+                let settings = stage.get("settings").filter(|s| !matches!(s, Json::Null));
+                if settings.is_none() {
+                    return Err("finalmask.udp realm stage names no settings".to_owned());
+                }
+                settings
+            }
+            None => None,
+        },
+    };
     let Some(node) = object else {
         return Ok(None);
     };
@@ -6682,6 +6709,56 @@ mod tests {
             carrier_headers(Some(&xhttp)).0,
             vec![("X-Fetch".to_owned(), "1".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_method_names_the_transport_over_network_without_regard_to_case() {
+        let by_method =
+            crate::json::parse(r#"{"method":"ws","wsSettings":{"headers":{"X-Method":"1"}}}"#)
+                .expect("method");
+        assert!(matches!(
+            stream_carrier(Some(&by_method)),
+            Carrier::Ws { .. }
+        ));
+        assert_eq!(
+            carrier_headers(Some(&by_method)).0,
+            vec![("X-Method".to_owned(), "1".to_owned())]
+        );
+
+        let by_case = crate::json::parse(r#"{"network":"WS","wsSettings":{}}"#).expect("case");
+        assert!(matches!(stream_carrier(Some(&by_case)), Carrier::Ws { .. }));
+
+        let both = crate::json::parse(r#"{"method":"ws","network":"grpc","wsSettings":{}}"#)
+            .expect("both");
+        assert!(
+            matches!(stream_carrier(Some(&both)), Carrier::Ws { .. }),
+            "a present method wins over network"
+        );
+    }
+
+    #[test]
+    fn a_null_xhttp_block_falls_through_to_the_legacy_splithttp_block() {
+        let doc = crate::json::parse(
+            r#"{"network":"splithttp","xhttpSettings":null,"splithttpSettings":{"path":"/share","headers":{"X-Split":"1"}}}"#,
+        )
+        .expect("splithttp");
+        let settings = crate::xhttp::XhttpSettings::from_json(Some(&doc)).expect("settings");
+        assert_eq!(settings.path, "/share");
+        assert_eq!(
+            carrier_headers(Some(&doc)).0,
+            vec![("X-Split".to_owned(), "1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_realm_stage_without_settings_is_refused_but_an_absent_stage_dials_direct() {
+        let named =
+            crate::json::parse(r#"{"finalmask":{"udp":[{"type":"realm"}]}}"#).expect("named realm");
+        assert!(hysteria_realm(Some(&named), None).is_err());
+
+        let other = crate::json::parse(r#"{"finalmask":{"udp":[{"type":"filter"}]}}"#)
+            .expect("another stage");
+        assert_eq!(hysteria_realm(Some(&other), None).expect("no realm"), None);
     }
 
     #[test]

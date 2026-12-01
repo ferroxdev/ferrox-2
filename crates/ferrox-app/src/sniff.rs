@@ -467,14 +467,24 @@ fn http_host(value: &str) -> Option<&str> {
 }
 
 fn sniff_tls(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 5 || bytes[0] != 0x16 || bytes[1] != 3 {
-        return None;
+    let mut at = 0;
+    let mut handshake: Vec<u8> = Vec::new();
+    while at + 5 <= bytes.len() && bytes[at] == 0x16 && bytes[at + 1] == 3 {
+        let length = usize::from(u16::from_be_bytes([bytes[at + 3], bytes[at + 4]]));
+        let body = bytes.get(at + 5..at + 5 + length)?;
+        if handshake.is_empty()
+            && let Some(domain) = sniff_client_hello(body)
+        {
+            // A ClientHello inside one record stays a borrow: nothing is copied.
+            return Some(domain);
+        }
+        handshake.extend_from_slice(body);
+        if let Some(domain) = sniff_client_hello(&handshake) {
+            return Some(domain);
+        }
+        at += 5 + length;
     }
-    let length = usize::from(u16::from_be_bytes([bytes[3], bytes[4]]));
-    if bytes.len() < 5 + length {
-        return None;
-    }
-    sniff_client_hello(&bytes[5..5 + length])
+    None
 }
 
 fn sniff_client_hello(body: &[u8]) -> Option<String> {
@@ -1041,5 +1051,20 @@ mod tests {
             "example.test"
         );
         assert!(sniff_tls(&tls_hello("example.test")[..20]).is_none());
+    }
+
+    #[test]
+    fn a_client_hello_split_across_records_is_reassembled() {
+        let single = tls_hello("split.test");
+        let handshake = &single[5..];
+        let cut = handshake.len() / 2;
+        let mut records = vec![0x16, 3, 1];
+        records.extend_from_slice(&(cut as u16).to_be_bytes());
+        records.extend_from_slice(&handshake[..cut]);
+        records.extend_from_slice(&[0x16, 3, 3]);
+        let rest = &handshake[cut..];
+        records.extend_from_slice(&(rest.len() as u16).to_be_bytes());
+        records.extend_from_slice(rest);
+        assert_eq!(sniff_tls(&records).unwrap(), "split.test");
     }
 }

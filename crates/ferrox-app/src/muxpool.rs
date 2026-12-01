@@ -124,6 +124,9 @@ pub(crate) struct UdpFlow {
 
 impl UdpFlow {
     pub(crate) fn send(&self, target: &mux::Target<'_>, data: &[u8]) -> bool {
+        if data.len() > mux::CHUNK_MAX {
+            return false;
+        }
         let _gate = self
             .gate
             .lock()
@@ -721,6 +724,9 @@ impl Manager {
         payload: &[u8],
         deliver: &Deliver,
     ) -> Option<UdpFlow> {
+        if payload.len() > mux::CHUNK_MAX {
+            return None;
+        }
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = Arc::new(std::sync::Mutex::new(()));
         let (carrier, id, ()) = self.reserve(|_| {
@@ -930,6 +936,30 @@ mod tests {
         assert!(
             manager.udp(&datagram(), None, b"next", &deliver).is_some(),
             "the id came back"
+        );
+    }
+
+    #[test]
+    fn an_oversized_datagram_is_refused_before_the_writer_lock() {
+        let (manager, _peers) = pooled(4, LIFETIME);
+        let deliver: Deliver = Arc::new(|_, _| {});
+        let oversized = vec![0u8; mux::CHUNK_MAX + 1];
+        assert!(
+            manager
+                .udp(&datagram(), None, &oversized, &deliver)
+                .is_none(),
+            "a new session refuses a datagram past the chunk limit"
+        );
+        let flow = manager
+            .udp(&datagram(), None, b"ok", &deliver)
+            .expect("a session");
+        assert!(
+            !flow.send(&datagram(), &oversized),
+            "a live session refuses a datagram past the chunk limit"
+        );
+        assert!(
+            flow.send(&datagram(), b"still alive"),
+            "the refusal did not retire the carrier"
         );
     }
 

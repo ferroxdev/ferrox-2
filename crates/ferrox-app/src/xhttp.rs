@@ -1495,11 +1495,16 @@ impl XhttpSettings {
         let settings = settings?;
         let Some(xhttp) = settings
             .get("xhttpSettings")
-            .or_else(|| settings.get("splithttpSettings"))
+            .filter(|block| !matches!(block, crate::json::Json::Null))
+            .or_else(|| {
+                settings
+                    .get("splithttpSettings")
+                    .filter(|block| !matches!(block, crate::json::Json::Null))
+            })
         else {
             // A bare xhttp network carries no settings block and means defaults; any other network means this parser does not apply.
-            return match settings.get("network").and_then(crate::json::Json::as_str) {
-                Some("xhttp" | "splithttp") => Some(XhttpSettings::stream_one()),
+            return match crate::config::stream_network(Some(settings)).as_str() {
+                "xhttp" | "splithttp" => Some(XhttpSettings::stream_one()),
                 _ => None,
             };
         };
