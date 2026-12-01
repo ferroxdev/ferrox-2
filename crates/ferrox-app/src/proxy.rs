@@ -92007,9 +92007,9 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// Sixteen rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
-    /// burst while the sibling direction and a worker's other flows still turn between wakes.
-    const MAX_SPLICE_ROUNDS: usize = 16;
+    /// One splice per wake, so a full-duplex flow's sibling direction and a worker's other flows run
+    /// between turns; a burst here starves them for its whole length.
+    const MAX_SPLICE_ROUNDS: usize = 1;
 
     fn retryable() -> bool {
         matches!(
