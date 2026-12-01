@@ -7730,8 +7730,7 @@ fn accept_listener(
         }
         let tag = tag.map(str::to_owned);
         let accepted_at = Instant::now();
-        // A front runs on a bounded lane too: its handshake is as short as a protocol's, and a
-        // relay that would pin hands the flow to a thread instead of parking the lane on it.
+        // A front runs on a bounded lane too; a relay that would pin hands the flow to a thread.
         let front = !role.tcp_stream();
         let session = stop.as_ref().and_then(|stop| stop.track_session(&stream));
         let mut work = Some((stream, role, tag, sniffing, session));
@@ -31856,8 +31855,7 @@ fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Han
             .with_policy(Some(crate::policy::flow(account.level)));
     }
     if handshake.cmd == 3 {
-        // A UDP association parks its thread on the socket pair for the flow's life, so a front
-        // lane hands it to a thread and returns the lane to the pool.
+        // A UDP association parks its thread on the socket pair, so a front lane hands it to one.
         if on_front_lane() {
             let lane = (*out).clone();
             let user = user.map(str::to_owned);
@@ -38361,8 +38359,7 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
-    // The pump paths pin the calling thread for the flow's life, so a front lane hands the whole
-    // relay to a thread of its own; the lane pool keeps the calling thread and returns at once.
+    // A pump path pins the calling thread for the flow's life, so a front lane hands it to a thread.
     let plain = !target_write.masked()
         && !client_write.masked()
         && !client_read.metered()
