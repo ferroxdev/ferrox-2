@@ -97872,16 +97872,17 @@ mod scan_cost {
     fn the_octet_scan_costs_one_mask_a_word() {
         let mut line = vec![b'a'; 200];
         line.extend_from_slice(b"\r\n");
-        assert_eq!(newline_probe(&line, 4), newline_fold(&line, 4));
-        assert_eq!(newline_probe(&line, 1), 201);
         let mut header = vec![b'x'; 60];
         header.push(b':');
         header.extend_from_slice(b" y");
-        assert_eq!(colon_probe(&header, 4), colon_fold(&header, 4));
-        assert_eq!(colon_probe(&header, 1), 60);
         let mut chunk = vec![b'f'; 100];
         chunk.extend_from_slice(b"\r\n");
-        assert_eq!(crlf_probe(&chunk, 4), crlf_fold(&chunk, 4));
-        assert_eq!(crlf_probe(&chunk, 1), 100);
+        // Four turns each: the newline is at 201, the colon at 60, the CRLF at 100, so the sum names the offset too.
+        assert_eq!(newline_probe(&line, 4), 804);
+        assert_eq!(newline_fold(&line, 4), 804);
+        assert_eq!(colon_probe(&header, 4), 240);
+        assert_eq!(colon_fold(&header, 4), 240);
+        assert_eq!(crlf_probe(&chunk, 4), 400);
+        assert_eq!(crlf_fold(&chunk, 4), 400);
     }
 }

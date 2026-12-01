@@ -308,8 +308,8 @@ naive  naive::tests::eight_writes_are_framed_then_raw  ferrox_app::naive::Paddin
 # The math-30 scan probes: the octet walk the header readers now share, priced
 # against the byte-at-a-time `.position` it replaced on the same fixed buffer.
 # `newline` is a 202-octet line, `colon` a 63-octet field, `crlf` a 102-octet
-# chunk line; the windows are longer than a vector is wide, so the mask a word
-# is the whole saving.
+# chunk line; four turns each, and the windows are longer than a vector is wide,
+# so the mask a word is the whole saving.
 http-proxy  proxy::scan_cost::the_octet_scan_costs_one_mask_a_word  ferrox_app::proxy::scan_cost::newline_probe
 http-proxy  proxy::scan_cost::the_octet_scan_costs_one_mask_a_word  ferrox_app::proxy::scan_cost::newline_fold
 http-proxy  proxy::scan_cost::the_octet_scan_costs_one_mask_a_word  ferrox_app::proxy::scan_cost::colon_probe
@@ -322,7 +322,7 @@ http-proxy  proxy::scan_cost::the_octet_scan_costs_one_mask_a_word  ferrox_app::
 anytls  anytls::tests::the_address_read_costs_the_octets_and_nothing_else  ferrox_app::anytls::tests::address_read_probe
 anytls  anytls::tests::the_address_read_costs_the_octets_and_nothing_else  ferrox_app::anytls::tests::address_read_fold
 
-# The HTTP/2 response fields: one split walk with a fixed reserve, against
+# The HTTP/2 response fields: four split walks with a fixed reserve, against
 # the extra `matches("\r\n")` pass the old capacity came from.
 carrier-xhttp  xhttp_h2::tests::the_response_fields_cost_one_pass  ferrox_app::xhttp_h2::tests::fields_probe
 carrier-xhttp  xhttp_h2::tests::the_response_fields_cost_one_pass  ferrox_app::xhttp_h2::tests::fields_fold
