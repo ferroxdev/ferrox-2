@@ -591,8 +591,13 @@ fn flow_of(body: &[u8]) -> Flow {
 }
 
 fn read_varint(body: &[u8], at: &mut usize) -> Option<u32> {
-    let mut word = 0u32;
-    for shift in (0..32).step_by(7) {
+    let first = *body.get(*at)?;
+    *at += 1;
+    if first & 0x80 == 0 {
+        return Some(u32::from(first));
+    }
+    let mut word = u32::from(first & 0x7f);
+    for shift in (7..32).step_by(7) {
         let byte = *body.get(*at)?;
         *at += 1;
         word |= u32::from(byte & 0x7f) << shift;

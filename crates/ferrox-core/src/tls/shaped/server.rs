@@ -183,7 +183,19 @@ pub(crate) fn peek_hello<R: Read>(io: &mut R) -> Result<(Vec<u8>, bool), TlsErro
         }
         raw.resize(at + 5 + len, 0);
         super::client::exact_until(io, &mut raw[at + 5..], until)?;
-        handshake.extend_from_slice(&raw[at + 5..]);
+        let record = &raw[at + 5..];
+        // A hello confined to one record is parsed where it landed, so the common handshake copies no bytes.
+        if handshake.is_empty() && record.len() >= 4 {
+            let body = u32::from_be_bytes([0, record[1], record[2], record[3]]) as usize;
+            if body > MAX_HANDSHAKE {
+                return Ok((raw, true));
+            }
+            if record.len() >= 4 + body {
+                let tls13 = offers_tls13(&record[4..4 + body]);
+                return Ok((raw, tls13));
+            }
+        }
+        handshake.extend_from_slice(record);
         if handshake.len() < 4 {
             continue;
         }
@@ -194,18 +206,24 @@ pub(crate) fn peek_hello<R: Read>(io: &mut R) -> Result<(Vec<u8>, bool), TlsErro
         if handshake.len() < 4 + body {
             continue;
         }
-        return match Hello::parse(&handshake[4..4 + body]) {
-            Ok(hello) => Ok((
-                raw,
-                hello.version >= 0x0304
-                    || hello.versions.as_ref().is_some_and(|versions| {
-                        versions.iter().any(|&id| {
-                            id >= 0x0304 && !(id & 0x0f0f == 0x0a0a && id >> 8 == id & 0x00ff)
-                        })
-                    }),
-            )),
-            Err(_) => Ok((raw, true)),
-        };
+        let tls13 = offers_tls13(&handshake[4..4 + body]);
+        return Ok((raw, tls13));
+    }
+}
+
+/// Whether a ClientHello offers a version newer than TLS 1.2; a hello this peek cannot read is
+/// replayed to the engine that owned the connection before.
+fn offers_tls13(body: &[u8]) -> bool {
+    match Hello::parse(body) {
+        Ok(hello) => {
+            hello.version >= 0x0304
+                || hello.versions.as_ref().is_some_and(|versions| {
+                    versions.iter().any(|&id| {
+                        id >= 0x0304 && !(id & 0x0f0f == 0x0a0a && id >> 8 == id & 0x00ff)
+                    })
+                })
+        }
+        Err(_) => true,
     }
 }
 
