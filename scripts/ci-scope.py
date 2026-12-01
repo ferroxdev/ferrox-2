@@ -49,7 +49,8 @@ OWNED_NOWHERE = "-"
 # Under crates/, the trees that ship no method code: a change here owes the
 # comparisons against the references and ci.yml's test matrix nothing. The bench
 # harness measures, the prompt library plans; tools.yml owns their build.
-TOOL = ("crates/ferrox-prompt/", "crates/ferrox-bench/")
+TOOL = ("crates/ferrox-prompt/", "crates/ferrox-bench/", "vpn-client/",
+        ".github/workflows/client.yml")
 
 SCOPE_BLOCK = re.compile(r"<!--\s*scope:begin\s*-->(.*?)<!--\s*scope:end\s*-->", re.S)
 SCOPE_KEYS = ("paths", "symbols", "engines", "scenarios", "oracle", "go")
@@ -866,6 +867,8 @@ FIXTURES = [
     ("a root rust config", ["rustfmt.toml"], True, None),
     ("the prompt tool", ["crates/ferrox-prompt/src/check.rs"], False, []),
     ("the bench harness", ["crates/ferrox-bench/src/methods.rs"], False, []),
+    ("the client", ["vpn-client/crates/ferrox-client/src/lib.rs"], False, []),
+    ("the client workflow", [".github/workflows/client.yml"], False, []),
     ("an empty change list", [], True, None),
     ("prose only", ["README.md"], False, []),
     ("two carriers", ["crates/ferrox-app/src/ws.rs", "crates/ferrox-app/src/grpc.rs"],

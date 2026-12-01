@@ -252,6 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.window()
         .set_position(slint::PhysicalPosition::new(120, 80));
     ui.show()?;
+    eprintln!("ferrox-gui-slint ready");
     ui.run()?;
     drop(tray);
     client.shutdown();

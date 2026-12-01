@@ -1,5 +1,6 @@
 //! macOS native frontend: `AppKit` controls wired to the same service the Slint
-//! frontend uses. A sidebar switches between four panels; a timer drains events.
+//! frontend uses. A sidebar switches between seven panels; an event thread wakes
+//! the main loop, so an idle window costs no timer ticks.
 
 use ferrox_client::model::{
     ConnectionState, FoxyAccount, LaneKind, LaneSettings, Language, LogLevel, Profile, ProxyMode,
@@ -24,21 +25,26 @@ use objc2_app_kit::{
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSData, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSData, NSObject, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
-use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 const LOG_LINES: usize = 1000;
+
+struct MainThreadTarget(usize);
+
+unsafe impl Send for MainThreadTarget {}
 
 struct ControllerIvars {
     window: Retained<NSWindow>,
     status_item: Retained<NSStatusItem>,
     startup: Cell<bool>,
     handle: ClientHandle,
-    events: RefCell<Receiver<Event>>,
+    inbox: Arc<Mutex<VecDeque<Event>>>,
     profiles: RefCell<Vec<Profile>>,
     subscriptions: RefCell<Vec<Subscription>>,
     settings: RefCell<Settings>,
@@ -161,12 +167,12 @@ define_class!(
 
     impl Controller {
         #[unsafe(method(tick:))]
-        fn tick(&self, _timer: &NSTimer) {
+        fn tick(&self, _sender: *mut AnyObject) {
             loop {
-                let next = self.ivars().events.borrow().try_recv();
+                let next = self.ivars().inbox.lock().unwrap().pop_front();
                 match next {
-                    Ok(event) => self.apply(event),
-                    Err(_) => break,
+                    Some(event) => self.apply(event),
+                    None => break,
                 }
             }
         }
@@ -1056,7 +1062,7 @@ impl Controller {
     fn new(
         mtm: MainThreadMarker,
         handle: ClientHandle,
-        events: Receiver<Event>,
+        inbox: Arc<Mutex<VecDeque<Event>>>,
         content: &NSView,
         window: &NSWindow,
     ) -> Retained<Self> {
@@ -1987,7 +1993,7 @@ impl Controller {
             status_item,
             startup: Cell::new(true),
             handle,
-            events: RefCell::new(events),
+            inbox,
             profiles: RefCell::new(Vec::new()),
             subscriptions: RefCell::new(Vec::new()),
             settings: RefCell::new(Settings::default()),
@@ -2251,13 +2257,6 @@ impl Controller {
                 button.setTarget(Some(target));
                 button.setAction(Some(action));
             }
-            let _ = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.15,
-                target,
-                sel!(tick:),
-                None,
-                true,
-            );
         }
     }
 
@@ -3529,13 +3528,45 @@ pub fn run() {
         eprintln!("the window has no content view");
         return;
     };
-    let controller = Controller::new(mtm, client.handle().clone(), events, &content, &window);
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let controller = Controller::new(
+        mtm,
+        client.handle().clone(),
+        Arc::clone(&inbox),
+        &content,
+        &window,
+    );
     install_menu(&app, &controller, mtm);
     install_tray(&controller, mtm);
+
+    let target = MainThreadTarget(Retained::as_ptr(&controller) as usize);
+    let worker = match std::thread::Builder::new()
+        .name("ferrox-native-events".to_owned())
+        .spawn(move || {
+            while let Ok(event) = events.recv() {
+                inbox.lock().unwrap().push_back(event);
+                unsafe {
+                    let controller = &*(target.0 as *const NSObject);
+                    controller.performSelectorOnMainThread_withObject_waitUntilDone(
+                        sel!(tick:),
+                        None,
+                        false,
+                    );
+                }
+            }
+        }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("cannot start the event thread: {error}");
+            return;
+        }
+    };
 
     window.center();
     window.makeKeyAndOrderFront(None);
     app.activate();
+    eprintln!("ferrox-gui-native ready");
     app.run();
     client.shutdown();
+    let _ = worker.join();
 }

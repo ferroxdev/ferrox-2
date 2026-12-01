@@ -1,0 +1,94 @@
+name: client
+
+on:
+  pull_request:
+    paths:
+      - "vpn-client/**"
+      - "crates/ferrox-core/**"
+      - ".github/workflows/client.yml"
+  push:
+    branches: [main]
+    paths:
+      - "vpn-client/**"
+      - "crates/ferrox-core/**"
+      - ".github/workflows/client.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: client-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -D warnings --cfg aes_armv8 --cfg polyval_armv8
+
+jobs:
+  service:
+    name: client service
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: client-service
+          cache-on-failure: true
+      - name: format
+        run: cargo fmt --manifest-path vpn-client/Cargo.toml --all -- --check
+      - name: lint
+        run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-client --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+      - name: test
+        run: cargo test --manifest-path vpn-client/Cargo.toml -p ferrox-client --locked
+
+  native:
+    name: native macos
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: client-native
+          cache-on-failure: true
+      - name: build the engine and both frontends
+        run: ./vpn-client/scripts/build.sh release
+      - name: lint the native frontend
+        run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-gui-native --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+      - name: lint the slint frontend
+        run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-gui-slint --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+      - name: measure the idle footprint
+        run: ./vpn-client/scripts/measure.sh
+      - name: publish the numbers
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### client macos"
+            echo '```'
+            uname -a
+            rustc -vV
+            cat vpn-client/target/client-metrics.txt 2>/dev/null || echo "no metrics"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: publish the measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-macos-metrics
+          path: vpn-client/target/client-metrics.txt
+          retention-days: 14
+          if-no-files-found: warn

@@ -20,6 +20,9 @@ on:
       - "AGENTS.md"
       - ".github/workflows/**"
       - ".github/actions/**"
+    paths-ignore:
+      - "vpn-client/**"
+      - ".github/workflows/client.yml"
   workflow_dispatch:
 
 concurrency:

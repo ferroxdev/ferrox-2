@@ -11,7 +11,7 @@ case "$profile" in
         exit 2
         ;;
 esac
-cargo build --manifest-path "$root/Cargo.toml" -p ferrox-app --profile "$cargo_profile"
-cargo build --manifest-path "$client/Cargo.toml" --profile "$cargo_profile"
+cargo build --manifest-path "$root/Cargo.toml" -p ferrox-app --profile "$cargo_profile" --locked
+cargo build --manifest-path "$client/Cargo.toml" --profile "$cargo_profile" --locked
 cp "$root/target/$profile/ferrox-app" "$client/target/$profile/ferrox-app"
 echo "engine copied to $client/target/$profile/ferrox-app"
