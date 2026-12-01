@@ -676,7 +676,7 @@ fn hysteria_inbound_settings(bytes: &[u8]) -> Result<Json, String> {
     ]))
 }
 
-/// A hysteria outbound's endpoint; its user is validated and dropped, as the reference's client ignores it.
+/// A hysteria outbound's endpoint; its user is dropped, as the reference's client ignores it.
 fn hysteria_endpoint(bytes: &[u8]) -> Result<(String, u16), String> {
     let mut reader = Reader::new(bytes, "xray.common.protocol.ServerEndpoint");
     let mut address = None;
@@ -684,14 +684,10 @@ fn hysteria_endpoint(bytes: &[u8]) -> Result<(String, u16), String> {
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
             (1, 2) => address = Some(ip_or_domain(reader.bytes()?)?),
-            (2, 0) => {
-                let value = reader.varint()?;
-                port = Some(u16::try_from(value).map_err(|_| {
-                    format!("xray.proxy.hysteria.ClientConfig: port {value} is above 65535")
-                })?);
-            }
+            // `net.Port(spec.Port)` keeps the low 16 bits, so the bridge does too.
+            (2, 0) => port = Some(reader.varint()? as u16),
             (3, 2) => {
-                hysteria_user(reader.bytes()?)?;
+                reader.bytes()?;
             }
             _ => return Err(reader.refuse(field, wire)),
         }
@@ -10794,7 +10790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hysteria_outbound_refuses_a_foreign_account_and_a_port_above_the_wire() {
+    fn a_hysteria_outbound_ignores_a_foreign_user_and_truncates_the_port() {
         let foreign = typed(
             "xray.proxy.trojan.Account",
             &message(&[bytes_field(1, b"p")]),
@@ -10812,8 +10808,9 @@ mod tests {
                 &message(&[bytes_field(1, &endpoint)]),
             ),
         )]);
-        let error = outbound(&raw).expect_err("refused");
-        assert!(error.contains("hysteria account"), "{error}");
+        let json = outbound(&raw).expect("the reference ignores the endpoint user");
+        let settings = json.get("settings").expect("settings");
+        assert_eq!(settings.get("auth"), None);
 
         let endpoint = message(&[
             bytes_field(1, &message(&[bytes_field(2, b"example.com")])),
@@ -10826,8 +10823,9 @@ mod tests {
                 &message(&[bytes_field(1, &endpoint)]),
             ),
         )]);
-        let error = outbound(&raw).expect_err("refused");
-        assert!(error.contains("above 65535"), "{error}");
+        let json = outbound(&raw).expect("the reference truncates the port");
+        let settings = json.get("settings").expect("settings");
+        assert_eq!(settings.get("port").and_then(Json::as_port), Some(0));
     }
 
     #[test]

@@ -45,9 +45,9 @@ shapes below:
 
 | kind | carried in `xray_pb.rs` | refused |
 | --- | --- | --- |
-| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:205`), shadowsocks (+2022), socks, wireguard, masque, hysteria (`:223`) | **tun** |
-| outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns, hysteria (`:347`) | **tun** |
-| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1284`), `httpupgrade` (`:1284`), `hysteria` (`:1285`), `xdrive` (`:1286`) | **http (h2)**, **quic**, **splithttp/xhttp** |
+| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`), hysteria (`:223`) | **tun** |
+| outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`), hysteria (`:347`) | **tun** |
+| transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1375`), `httpupgrade` (`:1381`), `hysteria` (`:1387`), `xdrive` (`:1393`) | **http (h2)**, **quic**, **splithttp/xhttp** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
 a tun inbound/outbound, or any of the three missing carriers is refused,
@@ -62,9 +62,11 @@ Hysteria is carried beyond the scenario shapes, gated by
 `xray_pb::tests::a_hysteria_stream_selects_the_carrier_key` and
 `xray_pb::tests::a_hysteria_transport_carries_auth_idle_and_masquerade`.
 The hysteria protocol is carried on both sides, gated by
-`xray_pb::tests::a_hysteria_inbound_carries_its_users` and
-`xray_pb::tests::a_hysteria_outbound_carries_its_endpoint_and_drops_the_user`;
-its endpoint user is validated then dropped, as the reference client ignores it.
+`xray_pb::tests::a_hysteria_inbound_carries_its_users`,
+`xray_pb::tests::a_hysteria_outbound_carries_its_endpoint_and_drops_the_user` and
+`xray_pb::tests::a_hysteria_outbound_ignores_a_foreign_user_and_truncates_the_port`;
+its endpoint user is dropped, as the reference client ignores it, and its port
+keeps the low 16 bits as `net.Port` does.
 Xdrive is carried beyond the scenario shapes, gated by
 `xray_pb::tests::an_xdrive_transport_carries_its_store_and_budgets` and
 `xray_pb::tests::an_xdrive_transport_carries_its_s3_addressing_mode`.
