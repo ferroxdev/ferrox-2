@@ -109,33 +109,36 @@ export global Theme {
     in-out property <bool> force-dark: false;
     in-out property <bool> force-light: false;
     out property <bool> dark: force-dark || (!force-light && Palette.color-scheme == ColorScheme.dark);
-    out property <color> bg: dark ? #0f1115 : #f3f5f9;
-    out property <color> panel: dark ? #171a21 : #ffffff;
-    out property <color> panel-alt: dark ? #1d212b : #eef1f7;
-    out property <color> text: dark ? #e8ecf4 : #141922;
-    out property <color> muted: dark ? #8b93a7 : #6a7284;
-    out property <color> accent: #3b82f6;
-    out property <color> accent-pressed: #2563eb;
+    out property <color> bg: dark ? #0b0e14 : #f4f7fc;
+    out property <color> panel: dark ? #121722 : #ffffff;
+    out property <color> panel-alt: dark ? #19202d : #edf2f9;
+    out property <color> text: dark ? #f1f4fb : #111827;
+    out property <color> muted: dark ? #98a3b8 : #667085;
+    out property <color> accent: #5b8cff;
+    out property <color> accent-pressed: #3f6fe8;
     out property <color> on-accent: #ffffff;
-    out property <color> success: #22c55e;
-    out property <color> warning: #f59e0b;
-    out property <color> danger: #ef4444;
-    out property <color> border: dark ? #262b36 : #dfe4ee;
-    out property <color> hover: dark ? #232937 : #e7ecf5;
+    out property <color> success: #34d399;
+    out property <color> warning: #fbbf24;
+    out property <color> danger: #f87171;
+    out property <color> border: dark ? #242c3d : #dfe6f1;
+    out property <color> hover: dark ? #1d2536 : #eaf0fa;
+    out property <color> selected: dark ? #1a2740 : #e8f0ff;
+    out property <color> shadow: dark ? #00000044 : #23304a12;
 }
 
 component NavButton inherits Rectangle {
     in property <string> label;
     in property <string> glyph;
     in property <bool> active: false;
+    in property <bool> compact: false;
     callback clicked();
-    height: 42px;
-    border-radius: 9px;
+    height: 40px;
+    border-radius: 10px;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    background: active ? Theme.accent : (touch.has-hover || nav-focus.has-focus ? Theme.hover : transparent);
-    animate background { duration: 110ms; }
+    background: active ? @linear-gradient(135deg, Theme.accent 0%, Theme.accent-pressed 100%) : (touch.has-hover || nav-focus.has-focus ? Theme.hover : transparent);
+    animate background { duration: 120ms; }
     forward-focus: nav-focus;
     nav-focus := FocusScope {
         width: 0px;
@@ -147,15 +150,34 @@ component NavButton inherits Rectangle {
             return reject;
         }
     }
-    Text {
-        x: 14px;
-        text: root.glyph;
-        color: root.active ? Theme.on-accent : Theme.muted;
-        font-size: 15px;
-        vertical-alignment: center;
+    Rectangle {
+        x: 0px;
+        y: 9px;
+        width: root.active ? 3px : 0px;
+        height: 22px;
+        border-radius: 2px;
+        background: Theme.on-accent;
+        opacity: root.active ? 0.9 : 0.0;
+        animate width { duration: 120ms; }
     }
-    Text {
-        x: 42px;
+    Rectangle {
+        x: root.compact ? (root.width - 26px) / 2 : 12px;
+        y: (root.height - 24px) / 2;
+        width: 26px;
+        height: 24px;
+        border-radius: 7px;
+        background: root.active ? #ffffff2e : Theme.panel-alt;
+        Text {
+            text: root.glyph;
+            color: root.active ? Theme.on-accent : Theme.muted;
+            font-size: 10px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if !root.compact : Text {
+        x: 48px;
         text: root.label;
         color: root.active ? Theme.on-accent : Theme.text;
         font-size: 13px;
@@ -170,14 +192,14 @@ component PrimaryButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> danger: false;
     callback clicked();
-    height: 38px;
-    min-width: 92px;
+    height: 40px;
+    min-width: 96px;
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => { root.clicked(); }
-    border-radius: 9px;
-    background: !enabled ? Theme.panel-alt : danger ? (touch.has-hover ? #dc2626 : Theme.danger) : (touch.has-hover ? Theme.accent-pressed : Theme.accent);
-    animate background { duration: 110ms; }
+    border-radius: 10px;
+    background: !enabled ? Theme.panel-alt : danger ? (touch.has-hover ? #ef4444 : Theme.danger) : (touch.has-hover ? Theme.accent-pressed : Theme.accent);
+    animate background { duration: 120ms; }
     border-width: primary-focus.has-focus ? 2px : 0px;
     border-color: Theme.on-accent;
     forward-focus: primary-focus;
@@ -207,16 +229,16 @@ component GhostButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     callback clicked();
-    height: 34px;
-    min-width: 78px;
+    height: 36px;
+    min-width: 80px;
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => { root.clicked(); }
-    border-radius: 8px;
+    border-radius: 9px;
     border-width: 1px;
     border-color: ghost-focus.has-focus ? Theme.accent : Theme.border;
-    background: touch.has-hover ? Theme.hover : transparent;
-    animate background { duration: 110ms; }
+    background: touch.has-hover ? Theme.hover : Theme.panel;
+    animate background { duration: 120ms; }
     forward-focus: ghost-focus;
     ghost-focus := FocusScope {
         width: 0px;
@@ -242,12 +264,12 @@ component GhostButton inherits Rectangle {
 
 component Card inherits Rectangle {
     background: Theme.panel;
-    border-radius: 12px;
+    border-radius: 14px;
     border-width: 1px;
     border-color: Theme.border;
-    drop-shadow-color: Theme.dark ? #00000044 : #1a23400e;
-    drop-shadow-blur: 10px;
-    drop-shadow-offset-y: 3px;
+    drop-shadow-color: Theme.shadow;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 5px;
 }
 
 component FieldLabel inherits Text {
@@ -262,9 +284,9 @@ component Stat inherits VerticalLayout {
     in property <string> caption;
     in property <string> value;
     in property <color> tint: Theme.text;
-    spacing: 2px;
-    Text { text: root.caption; color: Theme.muted; font-size: 10px; font-weight: 600; letter-spacing: 0.5px; }
-    Text { text: root.value; color: root.tint; font-size: 15px; font-weight: 700; }
+    spacing: 3px;
+    Text { text: root.caption; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.7px; }
+    Text { text: root.value; color: root.tint; font-size: 16px; font-weight: 700; }
 }
 
 component EmptyState inherits VerticalLayout {
@@ -345,9 +367,12 @@ component SpeedChart inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Ferrox VPN";
-    width: 1080px;
-    height: 720px;
+    width: 1120px;
+    height: 760px;
     background: Theme.bg;
+
+    property <bool> compact: root.width < 940px;
+    property <length> sidebar-width: root.compact ? 76px : 232px;
 
     in-out property <[ProfileRow]> profiles;
     in-out property <[SubscriptionRow]> subscriptions;
@@ -577,41 +602,50 @@ export component AppWindow inherits Window {
         }
 
     Rectangle {
-        x: 0; y: 0; width: 216px; height: parent.height;
+        x: 0; y: 0; width: root.sidebar-width; height: parent.height;
         background: Theme.panel;
         border-width: 1px;
         border-color: Theme.border;
 
         VerticalLayout {
-            padding: 16px;
-            spacing: 6px;
+            padding: root.compact ? 9px : 16px;
+            spacing: 5px;
 
             HorizontalLayout {
                 spacing: 10px;
-                height: 48px;
+                height: 52px;
+                alignment: center;
                 Rectangle {
-                    width: 34px; height: 34px; border-radius: 10px;
-                    background: @linear-gradient(135deg, #3b82f6 0%, #8b5cf6 100%);
-                    drop-shadow-color: #3b82f666; drop-shadow-blur: 10px;
+                    width: 36px; height: 36px; border-radius: 11px;
+                    background: @linear-gradient(135deg, #5b8cff 0%, #8b5cf6 100%);
+                    drop-shadow-color: #5b8cff55; drop-shadow-blur: 12px;
                     Text { text: "F"; color: Theme.on-accent; font-size: 18px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
                 }
-                VerticalLayout {
+                if !root.compact : VerticalLayout {
                     spacing: 0px; alignment: center;
-                    Text { text: "Ferrox"; color: Theme.text; font-size: 17px; font-weight: 800; vertical-alignment: center; }
-                    Text { text: "fast · synchronous"; color: Theme.muted; font-size: 9px; font-weight: 600; letter-spacing: 0.6px; }
+                    Text { text: "Ferrox"; color: Theme.text; font-size: 18px; font-weight: 800; vertical-alignment: center; }
+                    Text { text: "fast · synchronous"; color: Theme.muted; font-size: 9px; font-weight: 600; letter-spacing: 0.7px; }
                 }
             }
 
-            Rectangle { height: 8px; background: transparent; }
+            Rectangle { height: 10px; background: transparent; }
 
-            NavButton { glyph: "⌂"; label: root.label-home; active: root.page == 0; clicked => { root.page = 0; } }
-            NavButton { glyph: "◈"; label: root.label-profiles; active: root.page == 1; clicked => { root.page = 1; } }
-            NavButton { glyph: "⇄"; label: root.label-subscriptions; active: root.page == 2; clicked => { root.page = 2; } }
-            NavButton { glyph: "⇅"; label: root.label-traffic; active: root.page == 3; clicked => { root.page = 3; } }
-            NavButton { glyph: "⇉"; label: root.label-routing; active: root.page == 4; clicked => { root.page = 4; } }
-            NavButton { glyph: "◎"; label: root.label-dns; active: root.page == 5; clicked => { root.page = 5; } }
-            NavButton { glyph: "⚙"; label: root.label-settings; active: root.page == 6; clicked => { root.page = 6; } }
-            NavButton { glyph: "≡"; label: root.label-logs; active: root.page == 7; clicked => { root.page = 7; } }
+            if !root.compact : Text {
+                text: "OVERVIEW"; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.8px;
+                height: 20px; vertical-alignment: center;
+            }
+            NavButton { compact: root.compact; glyph: "H"; label: root.label-home; active: root.page == 0; clicked => { root.page = 0; } }
+            NavButton { compact: root.compact; glyph: "P"; label: root.label-profiles; active: root.page == 1; clicked => { root.page = 1; } }
+            NavButton { compact: root.compact; glyph: "S"; label: root.label-subscriptions; active: root.page == 2; clicked => { root.page = 2; } }
+            NavButton { compact: root.compact; glyph: "T"; label: root.label-traffic; active: root.page == 3; clicked => { root.page = 3; } }
+            if !root.compact : Text {
+                text: "CONFIGURE"; color: Theme.muted; font-size: 9px; font-weight: 700; letter-spacing: 0.8px;
+                height: 24px; vertical-alignment: bottom;
+            }
+            NavButton { compact: root.compact; glyph: "R"; label: root.label-routing; active: root.page == 4; clicked => { root.page = 4; } }
+            NavButton { compact: root.compact; glyph: "D"; label: root.label-dns; active: root.page == 5; clicked => { root.page = 5; } }
+            NavButton { compact: root.compact; glyph: "G"; label: root.label-settings; active: root.page == 6; clicked => { root.page = 6; } }
+            NavButton { compact: root.compact; glyph: "L"; label: root.label-logs; active: root.page == 7; clicked => { root.page = 7; } }
 
             Rectangle { vertical-stretch: 1; background: transparent; }
 
@@ -620,21 +654,22 @@ export component AppWindow inherits Window {
             }
             HorizontalLayout {
                 spacing: 8px;
+                alignment: root.compact ? center : start;
                 Rectangle {
                     width: 8px; height: 8px; border-radius: 4px;
                     background: root.connected ? Theme.success : root.connecting ? Theme.warning : Theme.muted;
                     animate background { duration: 180ms; }
                 }
-                Text {
+                if !root.compact : Text {
                     text: root.connected ? root.label-connected : root.connecting ? root.label-connecting : root.label-disconnected;
                     color: Theme.muted; font-size: 11px; vertical-alignment: center;
                 }
             }
-            Text {
+            if !root.compact : Text {
                 text: "ferrox-client 0.1";
                 color: Theme.muted; font-size: 10px;
             }
-            Text {
+            if !root.compact : Text {
                 text: "Ctrl/⌘ 1–8 pages · Ctrl/⌘ ↵ connect";
                 color: Theme.muted; font-size: 9px;
                 wrap: word-wrap;
@@ -643,37 +678,52 @@ export component AppWindow inherits Window {
     }
 
     Rectangle {
-        x: 216px; y: 0; width: parent.width - 216px; height: 76px;
-        background: Theme.bg;
-        border-width: 1px; border-color: Theme.border;
+        x: root.sidebar-width; y: 0; width: parent.width - root.sidebar-width; height: 76px;
+        background: Theme.panel;
+        border-width: 0px;
+
+        Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.border; }
 
         HorizontalLayout {
-            padding-left: 22px; padding-right: 22px;
+            padding-left: root.compact ? 16px : 24px;
+            padding-right: root.compact ? 16px : 24px;
             spacing: 14px;
-            alignment: center;
 
             VerticalLayout {
-                spacing: 2px;
+                spacing: 3px;
                 alignment: center;
                 Text {
                     text: root.header-title;
                     color: Theme.text;
-                    font-size: 17px; font-weight: 700;
+                    font-size: 20px; font-weight: 800;
                 }
-                Text { text: root.status; color: Theme.muted; font-size: 11px; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 7px;
+                    alignment: start;
+                    Rectangle {
+                        width: 7px; height: 7px; border-radius: 4px;
+                        background: root.connected ? Theme.success : root.connecting ? Theme.warning : root.failed-message != "" ? Theme.danger : Theme.muted;
+                        animate background { duration: 180ms; }
+                    }
+                    Text { text: root.status; color: Theme.muted; font-size: 11px; overflow: elide; }
+                }
                 Text { text: root.engine; color: Theme.muted; font-size: 10px; overflow: elide; visible: root.engine != ""; }
             }
 
             Rectangle { horizontal-stretch: 1; background: transparent; }
 
-            Stat { caption: "DOWNLOAD"; value: root.down-speed; tint: Theme.success; }
-            Stat { caption: "UPLOAD"; value: root.up-speed; tint: Theme.accent; }
-            Stat { caption: "CONNECTIONS"; value: root.connections; }
+            if !root.compact : HorizontalLayout {
+                spacing: 26px;
+                alignment: center;
+                Stat { caption: "DOWNLOAD"; value: root.down-speed; tint: Theme.success; }
+                Stat { caption: "UPLOAD"; value: root.up-speed; tint: Theme.accent; }
+                Stat { caption: "ACTIVE"; value: root.connections; }
+            }
 
             PrimaryButton {
                 text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
                 danger: root.connected;
-                width: 128px;
+                width: root.compact ? 112px : 132px;
                 clicked => {
                     if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
                 }
@@ -683,18 +733,18 @@ export component AppWindow inherits Window {
 
     // Home
     if root.page == 0 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         ScrollView {
             VerticalLayout {
                 padding: 20px; spacing: 14px;
 
                 Card {
-                    height: 244px;
+                    min-height: 244px;
                     HorizontalLayout {
                         padding: 24px; spacing: 24px;
                         VerticalLayout {
-                            width: 380px; spacing: 8px;
+                            min-width: 300px; horizontal-stretch: 1; spacing: 8px;
                             HorizontalLayout {
                                 spacing: 8px; alignment: start;
                                 Rectangle {
@@ -731,7 +781,7 @@ export component AppWindow inherits Window {
                         Rectangle { width: 1px; background: Theme.border; }
 
                         VerticalLayout {
-                            horizontal-stretch: 1; spacing: 8px;
+                            horizontal-stretch: 1.4; spacing: 8px;
                             HorizontalLayout {
                                 Text { text: "LIVE THROUGHPUT"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -751,9 +801,9 @@ export component AppWindow inherits Window {
                 }
 
                 Card {
-                    height: 228px;
+                    min-height: 228px;
                     VerticalLayout {
-                        padding: 16px; spacing: 10px;
+                        padding: 18px; spacing: 10px;
                         HorizontalLayout {
                             Text { text: "FREE LANES"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -805,9 +855,9 @@ export component AppWindow inherits Window {
                 }
 
                 Card {
-                    height: 96px;
+                    min-height: 96px;
                     VerticalLayout {
-                        padding: 16px; spacing: 10px;
+                        padding: 18px; spacing: 10px;
                         Text { text: "QUICK ACTIONS"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; }
                         HorizontalLayout {
                             spacing: 8px;
@@ -821,9 +871,9 @@ export component AppWindow inherits Window {
                 }
 
                 Card {
-                    height: 180px;
+                    min-height: 180px;
                     VerticalLayout {
-                        padding: 16px; spacing: 8px;
+                        padding: 18px; spacing: 8px;
                         HorizontalLayout {
                             Text { text: "RECENT ACTIVITY"; color: Theme.muted; font-size: 10px; font-weight: 700; letter-spacing: 0.6px; vertical-alignment: center; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -859,7 +909,7 @@ export component AppWindow inherits Window {
 
     // Profiles
     if root.page == 1 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
 
         VerticalLayout {
@@ -871,8 +921,8 @@ export component AppWindow inherits Window {
                 alignment: center;
                 VerticalLayout {
                     spacing: 1px;
-                    Text { text: root.label-profiles; color: Theme.text; font-size: 20px; font-weight: 800; }
-                    Text { text: root.profiles.length + " configured"; color: Theme.muted; font-size: 11px; }
+                    Text { text: root.profiles.length + " configured profiles"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    Text { text: "Select, test, or edit a profile before connecting."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 LineEdit {
@@ -899,7 +949,7 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     for profile[idx] in root.profiles : Rectangle {
                         height: 66px;
-                        background: profile.selected ? (Theme.dark ? #1b2537 : #e8f0fe) : (row-touch.has-hover ? Theme.hover : transparent);
+                        background: profile.selected ? Theme.selected : (row-touch.has-hover ? Theme.hover : transparent);
                         border-radius: 9px;
                         animate background { duration: 100ms; }
 
@@ -980,7 +1030,7 @@ export component AppWindow inherits Window {
 
     // Subscriptions
     if root.page == 2 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         VerticalLayout {
             padding: 20px; spacing: 12px;
@@ -989,8 +1039,8 @@ export component AppWindow inherits Window {
                 alignment: center;
                 VerticalLayout {
                     spacing: 1px;
-                    Text { text: root.label-subscriptions; color: Theme.text; font-size: 20px; font-weight: 800; }
-                    Text { text: "Scheduled updates keep every profile current"; color: Theme.muted; font-size: 11px; }
+                    Text { text: root.subscriptions.length + " subscriptions"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    Text { text: "Scheduled updates keep every profile current."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 GhostButton { text: "Update all"; clicked => { root.update-all-subscriptions(); } }
@@ -1058,7 +1108,7 @@ export component AppWindow inherits Window {
 
     // Traffic
     if root.page == 3 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         VerticalLayout {
             padding: 20px; spacing: 12px;
@@ -1066,8 +1116,8 @@ export component AppWindow inherits Window {
                 spacing: 10px; alignment: center;
                 VerticalLayout {
                     spacing: 1px;
-                    Text { text: root.label-traffic; color: Theme.text; font-size: 20px; font-weight: 800; }
-                    Text { text: "Live connections metered by the local front"; color: Theme.muted; font-size: 11px; }
+                    Text { text: root.connections + " active connections"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    Text { text: "Live traffic metered by the local front."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 GhostButton { text: "Reset"; clicked => { root.reset-stats(); } }
@@ -1134,7 +1184,7 @@ export component AppWindow inherits Window {
 
     // Routing
     if root.page == 4 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         HorizontalLayout {
             padding: 20px; spacing: 16px;
@@ -1184,12 +1234,12 @@ export component AppWindow inherits Window {
 
     // DNS
     if root.page == 5 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         ScrollView {
             VerticalLayout {
                 padding: 20px; spacing: 12px;
-                Text { text: root.label-dns; color: Theme.text; font-size: 20px; font-weight: 800; }
+                Text { text: "Resolver behavior for the local front"; color: Theme.text; font-size: 13px; font-weight: 600; }
                 Card {
                     VerticalLayout {
                         padding: 16px; spacing: 10px;
@@ -1221,12 +1271,12 @@ export component AppWindow inherits Window {
 
     // Settings
     if root.page == 6 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         ScrollView {
             VerticalLayout {
                 padding: 20px; spacing: 12px;
-                Text { text: root.label-settings; color: Theme.text; font-size: 20px; font-weight: 800; }
+                Text { text: "Connection, runtime, and startup preferences"; color: Theme.text; font-size: 13px; font-weight: 600; }
 
                 Card {
                     VerticalLayout {
@@ -1235,16 +1285,20 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "LANGUAGE"; }
                                 ComboBox {
+                                    width: 100%;
                                     model: ["English", "فارسی", "中文", "Русский", "Español", "العربية"];
                                     current-index <=> root.language-index;
                                     selected(value) => { root.set-language(value); }
                                 }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "THEME"; }
                                 ComboBox {
+                                    width: 100%;
                                     model: ["System", "Light", "Dark"];
                                     current-index <=> root.theme-index;
                                     selected(value) => {
@@ -1265,20 +1319,24 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "MODE"; }
-                                ComboBox { model: ["System proxy", "TUN", "Manual"]; current-index <=> root.mode-index; selected(value) => { root.set-mode(value); } }
+                                ComboBox { width: 100%; model: ["System proxy", "TUN", "Manual"]; current-index <=> root.mode-index; selected(value) => { root.set-mode(value); } }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "SOCKS PORT"; }
-                                SpinBox { value <=> root.socks-port; minimum: 0; maximum: 65535; }
+                                SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "HTTP PORT"; }
-                                SpinBox { value <=> root.http-port; minimum: 0; maximum: 65535; }
+                                SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "ENGINE PORT (0 = auto)"; }
-                                SpinBox { value <=> root.engine-port; minimum: 0; maximum: 65535; }
+                                SpinBox { width: 100%; value <=> root.engine-port; minimum: 0; maximum: 65535; }
                             }
                         }
                         HorizontalLayout {
@@ -1294,12 +1352,14 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "ENGINE PATH"; }
-                                LineEdit { text <=> root.engine-path; placeholder-text: "ferrox-app"; }
+                                LineEdit { width: 100%; text <=> root.engine-path; placeholder-text: "ferrox-app"; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "SING-BOX PATH"; }
-                                LineEdit { text <=> root.singbox-path; placeholder-text: "sing-box"; }
+                                LineEdit { width: 100%; text <=> root.singbox-path; placeholder-text: "sing-box"; }
                             }
                         }
                         FieldLabel { text: "LATENCY URL"; }
@@ -1316,24 +1376,30 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "LANE"; }
                                 ComboBox {
+                                    width: 100%;
                                     model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "WARP"];
                                     current-index <=> root.lane-kind-index;
                                     selected(value) => { root.fetch-lane-regions(root.lane-kind-index); }
                                 }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "REGION / COUNTRY"; }
-                                LineEdit { text <=> root.lane-region; placeholder-text: "US"; }
+                                LineEdit { width: 100%; text <=> root.lane-region; placeholder-text: "US"; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "CITY"; }
-                                LineEdit { text <=> root.lane-city; placeholder-text: "SFO"; }
+                                LineEdit { width: 100%; text <=> root.lane-city; placeholder-text: "SFO"; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "REGIONS"; }
                                 ComboBox {
+                                    width: 100%;
                                     model: root.lane-regions;
                                     selected(value) => { root.select-lane-region(value); }
                                 }
@@ -1342,18 +1408,22 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "FOXY CARRIER"; }
-                                ComboBox { model: ["auto", "h2", "h1", "h3"]; current-index <=> root.lane-carrier-index; }
+                                ComboBox { width: 100%; model: ["auto", "h2", "h1", "h3"]; current-index <=> root.lane-carrier-index; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "WARP MODE"; }
-                                ComboBox { model: ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"]; current-index <=> root.lane-warp-mode-index; }
+                                ComboBox { width: 100%; model: ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"]; current-index <=> root.lane-warp-mode-index; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "UDP VIA"; }
-                                ComboBox { model: ["Lane default", "direct", "block", "warp", "psiphon", "psiphon-cdn"]; current-index <=> root.lane-udp-index; }
+                                ComboBox { width: 100%; model: ["Lane default", "direct", "block", "warp", "psiphon", "psiphon-cdn"]; current-index <=> root.lane-udp-index; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "CHAIN"; }
                                 CheckBox { text: "Through WARP"; checked <=> root.lane-chain-warp; }
                             }
@@ -1361,16 +1431,19 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "FOXY EMAIL"; }
-                                LineEdit { text <=> root.foxy-email; placeholder-text: "you@example.com"; }
+                                LineEdit { width: 100%; text <=> root.foxy-email; placeholder-text: "you@example.com"; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "FOXY PASSWORD"; }
-                                LineEdit { text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
+                                LineEdit { width: 100%; text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
                             }
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 FieldLabel { text: "ACCOUNT"; }
-                                PrimaryButton { text: "Save account"; clicked => { root.save-foxy-account(); } }
+                                PrimaryButton { width: 100%; text: "Save account"; clicked => { root.save-foxy-account(); } }
                             }
                             Text {
                                 text: "Or paste a foxy link / config into Import.";
@@ -1451,7 +1524,7 @@ export component AppWindow inherits Window {
 
     // Logs
     if root.page == 7 : Rectangle {
-        x: 216px; y: 76px; width: parent.width - 216px; height: parent.height - 76px;
+        x: root.sidebar-width; y: 76px; width: parent.width - root.sidebar-width; height: parent.height - 76px;
         background: Theme.bg;
         VerticalLayout {
             padding: 20px; spacing: 12px;
@@ -1459,8 +1532,8 @@ export component AppWindow inherits Window {
                 spacing: 10px; alignment: center;
                 VerticalLayout {
                     spacing: 1px;
-                    Text { text: root.label-logs; color: Theme.text; font-size: 20px; font-weight: 800; }
-                    Text { text: root.logs.length + " entries"; color: Theme.muted; font-size: 11px; }
+                    Text { text: root.logs.length + " log entries"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                    Text { text: "Filter, copy, or clear core and connection events."; color: Theme.muted; font-size: 11px; }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 LineEdit {

@@ -225,12 +225,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .name("ferrox-slint-events".to_owned())
             .spawn(move || {
                 while let Ok(event) = events.recv() {
+                    let mut batch = Vec::with_capacity(64);
+                    batch.push(event);
+                    while batch.len() < 256 {
+                        match events.try_recv() {
+                            Ok(event) => batch.push(event),
+                            Err(_) => break,
+                        }
+                    }
                     let ui_weak = ui_weak.clone();
                     let state = state.clone();
-                    let shutdown = matches!(event, Event::Shutdown);
+                    let shutdown = batch.iter().any(|event| matches!(event, Event::Shutdown));
                     let posted = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = ui_weak.upgrade() {
-                            apply_event(&ui, event, &state);
+                            for event in batch {
+                                apply_event(&ui, event, &state);
+                            }
                         }
                     });
                     if posted.is_err() || shutdown {
