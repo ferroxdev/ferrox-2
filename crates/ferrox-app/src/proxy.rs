@@ -13846,13 +13846,31 @@ fn serve_xhttp_stream<R: Read + Send + 'static + RelayPoll, W: FrameWrite + Send
         if let Ok(mut paths) = H2_DIAL_WITNESS.lock() {
             paths.push(settings.path.clone());
         }
-        // The demux outlives the handshake: off the setup lane, so its own accept_core is not queued behind it.
-        let settings = settings.clone();
-        let users = users.to_vec();
-        let decryption = decryption.cloned();
-        spawn_carried(move || {
-            crate::xhttp_h2::serve_h2(chained, write, &settings, &users, freedom, decryption);
-        });
+        if decryption.is_some() {
+            crate::xhttp_h2::serve_h2(
+                chained,
+                write,
+                settings,
+                users,
+                freedom,
+                decryption.cloned(),
+            );
+        } else {
+            // A stepped demux parks its socket between frames, so it holds no setup worker that its own accept_core would queue behind.
+            chained.arm_relay_poll();
+            let mut step =
+                crate::xhttp_h2::h2_xhttp_lane(chained, write, settings, users, freedom, None);
+            let sniffing = crate::sniff::current();
+            let access = crate::accesslog::snapshot();
+            lane_pool::submit(
+                Box::new(move || {
+                    crate::sniff::install_current(sniffing.clone());
+                    let _flow = crate::accesslog::install_snapshot(access.clone());
+                    step()
+                }),
+                Box::new(|| {}),
+            );
+        }
         return;
     }
     serve_session_xhttp(
