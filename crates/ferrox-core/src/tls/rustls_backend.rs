@@ -4296,6 +4296,9 @@ mod tests {
             let mut cfg = client("tls.test", &[]);
             cfg.fingerprint =
                 Some(crate::tls::Fingerprint::resolve(preset).expect("a preset name"));
+            if suite == 0xc007 {
+                cfg.cipher_suites = vec![suite].into();
+            }
             let mut session = crate::tls::shaped::Session::connect(
                 &cfg,
                 Tls12Server::new(suite, group, ask_cert),

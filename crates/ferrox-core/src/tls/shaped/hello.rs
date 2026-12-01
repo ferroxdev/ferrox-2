@@ -138,6 +138,12 @@ impl Hello {
             (curves, false)
         };
         let shares = keys::generate(groups, reuse).map_err(TlsError::Other)?;
+        let ciphers = profile
+            .ciphers
+            .iter()
+            .copied()
+            .filter(|&id| live_cipher(id))
+            .collect();
         let mut hello = Self {
             msg: Vec::new(),
             random,
@@ -145,7 +151,7 @@ impl Hello {
             session_id_empty: false,
             shares,
             profile,
-            ciphers: None,
+            ciphers: Some(ciphers),
             groups: (!curves.is_empty()).then(|| curves.to_vec()),
             versions: None,
             grease,
