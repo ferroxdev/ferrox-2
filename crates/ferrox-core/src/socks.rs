@@ -187,6 +187,14 @@ pub fn greeting(with_credential: bool) -> [u8; 3] {
 /// The RFC 1929 user/password block: the version, the user name, the password.
 #[must_use]
 pub fn user_pass(user: &[u8], pass: &[u8]) -> Vec<u8> {
+    assert!(
+        (1..=NAME4_MAX).contains(&user.len()),
+        "socks5 user name must be 1..=255 bytes"
+    );
+    assert!(
+        (1..=NAME4_MAX).contains(&pass.len()),
+        "socks5 password must be 1..=255 bytes"
+    );
     let mut out = Vec::with_capacity(3 + user.len() + pass.len());
     out.push(AUTH_VERSION);
     out.push(user.len() as u8);
@@ -302,6 +310,11 @@ pub fn request4(cmd: u8, port: u16, address: [u8; 4], user: &[u8], name: Option<
         name.is_none_or(|name| name.len() <= NAME4_MAX),
         "socks4a name too long"
     );
+    assert!(!user.contains(&0), "socks4 user id cannot contain a NUL");
+    assert!(
+        name.is_none_or(|name| !name.contains(&0)),
+        "socks4a name cannot contain a NUL"
+    );
     let total = 9 + user.len() + name.map_or(0, |name| name.len() + 1);
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&[VERSION4, cmd]);
@@ -327,7 +340,11 @@ pub fn request4_into(
     name: Option<&[u8]>,
     out: &mut [u8],
 ) -> Option<usize> {
-    if user.len() > NAME4_MAX || name.is_some_and(|name| name.len() > NAME4_MAX) {
+    if user.len() > NAME4_MAX
+        || name.is_some_and(|name| name.len() > NAME4_MAX)
+        || user.contains(&0)
+        || name.is_some_and(|name| name.contains(&0))
+    {
         return None;
     }
     let total = 9 + user.len() + name.map_or(0, |name| name.len() + 1);

@@ -842,12 +842,12 @@ impl Aes128Gcm {
             #[cfg(target_arch = "aarch64")]
             Inner::Arm(e) => {
                 if in_short_band(src.len()) {
-                    dst.copy_from_slice(src);
                     e.short
                         .encrypt_inout_detached(
                             &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
                             aad,
-                            (&mut dst[..]).into(),
+                            aes_gcm::aead::inout::InOutBuf::new(src, dst)
+                                .expect("one ciphertext for one plaintext"),
                         )
                         .expect("the length limits above are the crate's own refusal conditions")
                         .into()
@@ -855,10 +855,15 @@ impl Aes128Gcm {
                     unsafe { e.engine.seal_from(nonce, aad, src, dst) }
                 }
             }
-            Inner::Crate(_) => {
-                dst.copy_from_slice(src);
-                self.seal_in_place(nonce, aad, dst)
-            }
+            Inner::Crate(c) => c
+                .encrypt_inout_detached(
+                    &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+                    aad,
+                    aes_gcm::aead::inout::InOutBuf::new(src, dst)
+                        .expect("one ciphertext for one plaintext"),
+                )
+                .expect("the length limits above are the crate's own refusal conditions")
+                .into(),
         }
     }
 
@@ -1572,12 +1577,12 @@ impl Aes256Gcm {
             #[cfg(target_arch = "aarch64")]
             Inner256::Arm(e) => {
                 if in_short_band(src.len()) {
-                    dst.copy_from_slice(src);
                     e.short
                         .encrypt_inout_detached(
                             &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
                             aad,
-                            (&mut dst[..]).into(),
+                            aes_gcm::aead::inout::InOutBuf::new(src, dst)
+                                .expect("one ciphertext for one plaintext"),
                         )
                         .expect("the length limits above are the crate's own refusal conditions")
                         .into()
@@ -1585,10 +1590,15 @@ impl Aes256Gcm {
                     unsafe { e.engine.seal_from(nonce, aad, src, dst) }
                 }
             }
-            Inner256::Crate(_) => {
-                dst.copy_from_slice(src);
-                self.seal_in_place(nonce, aad, dst)
-            }
+            Inner256::Crate(c) => c
+                .encrypt_inout_detached(
+                    &aes_gcm::Nonce::try_from(&nonce[..]).expect("length"),
+                    aad,
+                    aes_gcm::aead::inout::InOutBuf::new(src, dst)
+                        .expect("one ciphertext for one plaintext"),
+                )
+                .expect("the length limits above are the crate's own refusal conditions")
+                .into(),
         }
     }
 

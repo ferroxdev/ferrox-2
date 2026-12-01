@@ -548,6 +548,7 @@ enum Body {
 /// The flow the add-ons named, read out of the protobuf without building a string for it.
 fn flow_of(body: &[u8]) -> Flow {
     let mut at = 0;
+    let mut flow = Flow::None;
     while at < body.len() {
         let Some(tag) = read_varint(body, &mut at) else {
             return Flow::None;
@@ -576,9 +577,9 @@ fn flow_of(body: &[u8]) -> Flow {
                     return Flow::None;
                 };
                 if field == 1 {
-                    return match std::str::from_utf8(&body[at..next]) {
+                    flow = match std::str::from_utf8(&body[at..next]) {
                         Ok("") | Err(_) => Flow::None,
-                        Ok(flow) if flow == VISION_FLOW => Flow::Vision,
+                        Ok(name) if name == VISION_FLOW => Flow::Vision,
                         Ok(_) => Flow::Other,
                     };
                 }
@@ -593,7 +594,7 @@ fn flow_of(body: &[u8]) -> Flow {
             _ => return Flow::None,
         }
     }
-    Flow::None
+    flow
 }
 
 fn read_varint(body: &[u8], at: &mut usize) -> Option<u32> {

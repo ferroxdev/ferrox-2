@@ -114,7 +114,7 @@ impl Cipher {
     #[must_use]
     pub fn from_master_key(method: Method, master: &MasterKey, salt: &[u8]) -> Option<Self> {
         let key_len = method.key_len();
-        if master.as_bytes().len() != key_len {
+        if master.as_bytes().len() != key_len || salt.len() != key_len {
             return None;
         }
         let mut key: Key = [0u8; 32];
@@ -209,7 +209,7 @@ impl Cipher {
     }
 
     pub fn seal_tail_in_place(&mut self, out: &mut Vec<u8>, at: usize) -> Option<()> {
-        let tag = self.seal_piece_in_place(&mut out[at..])?;
+        let tag = self.seal_piece_in_place(out.get_mut(at..)?)?;
         out.extend_from_slice(&tag);
         Some(())
     }

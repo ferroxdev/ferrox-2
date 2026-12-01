@@ -224,8 +224,8 @@ fn xor_groups_impl<V: Lanes, const NST: usize, const FROM: bool>(
             base.regs[3].with_counters(start),
         ];
         let state = &mut regs[0];
-        state[0].add(ff[0]).xor_chunk(0, &mut h[0]);
-        state[1].add(ff[1]).xor_chunk(0, &mut h[1]);
+        state[0].add(ff[0]).xor_chunk_from(0, &ZERO16, &mut h[0]);
+        state[1].add(ff[1]).xor_chunk_from(0, &ZERO16, &mut h[1]);
     }
 
     let (blocks, partial) = out.as_chunks_mut::<64>();

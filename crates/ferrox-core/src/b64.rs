@@ -661,7 +661,11 @@ fn group_tail(rest: &[u8]) -> Option<[u8; 3]> {
 /// One pass over the text and one output buffer: a pair of whole groups is eight table loads and one eight-byte store, whitespace is skipped where it lies, padding ends the text, and a 2..=3 digit tail keeps the bytes its padded group would have held.
 #[must_use]
 pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 4);
+    let body = text
+        .iter()
+        .position(|&byte| byte == b'=')
+        .unwrap_or(text.len());
+    let mut out = Vec::with_capacity(body / 4 * 3 + 4);
     let ptr: *mut u8 = out.as_mut_ptr();
     #[cfg(not(target_arch = "aarch64"))]
     let mut out_at = 0usize;

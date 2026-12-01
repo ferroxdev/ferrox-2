@@ -314,7 +314,15 @@ impl ClientConfig {
         let mut relays_len = 0usize;
         for bytes in &key_bytes {
             if bytes.len() == X25519_LEN {
-                keys.push(NfsKey::X25519(bytes.as_slice().try_into().unwrap()));
+                let public: [u8; X25519_LEN] = bytes.as_slice().try_into().expect("32 bytes");
+                let probe = StaticSecret::from([0x5au8; X25519_LEN]);
+                if !probe
+                    .diffie_hellman(&PublicKey::from(public))
+                    .was_contributory()
+                {
+                    return Err("VLESS encryption X25519 key is degenerate".into());
+                }
+                keys.push(NfsKey::X25519(public));
                 relays_len += X25519_LEN + 32;
             } else {
                 let encoded: MlKemKey<EncapsulationKey768> = bytes
@@ -1015,11 +1023,14 @@ impl Server {
         let seconds = if self.clock.is_none() {
             0
         } else if config.seconds_to == 0 {
-            config.seconds_from * i64::from(rand_between(50, 100)) / 100
+            config
+                .seconds_from
+                .saturating_mul(i64::from(rand_between(50, 100)))
+                / 100
         } else {
             i64::from(rand_between(
-                config.seconds_from as u32,
-                config.seconds_to as u32,
+                config.seconds_from.clamp(0, i64::from(u16::MAX)) as u32,
+                config.seconds_to.clamp(0, i64::from(u16::MAX)) as u32,
             ))
         };
         let seconds = seconds.clamp(0, i64::from(u16::MAX));
