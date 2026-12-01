@@ -490,10 +490,12 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let weak = ui.as_weak();
     ui.on_page_changed(move |page| {
         h.post(Command::SetStatsDetail(page == 3));
-        if page == 7
-            && let Some(ui) = weak.upgrade()
-        {
-            s.refresh_logs(&ui);
+        if let Some(ui) = weak.upgrade() {
+            if page == 7 {
+                s.refresh_logs(&ui);
+            } else if page == 0 {
+                s.refresh_recent_logs(&ui);
+            }
         }
     });
 
@@ -977,10 +979,10 @@ fn apply_update(ui: &AppWindow, current: &str, latest: &str, url: &str, state: &
 }
 
 fn refresh_logs_for_page(ui: &AppWindow, state: &State) {
-    if ui.get_page() == 7 {
-        state.refresh_logs(ui);
-    } else {
-        state.refresh_recent_logs(ui);
+    match ui.get_page() {
+        0 => state.refresh_recent_logs(ui),
+        7 => state.refresh_logs(ui),
+        _ => {}
     }
 }
 

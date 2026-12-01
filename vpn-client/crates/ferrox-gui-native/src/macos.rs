@@ -2374,6 +2374,84 @@ impl Controller {
                 button.setTarget(Some(target));
                 button.setAction(Some(action));
             }
+            for (button, tip) in self.ivars().nav.iter().zip([
+                "Connection status and live throughput",
+                "Manage profiles and connection lanes",
+                "Fetch and refresh profile subscriptions",
+                "Per-connection traffic and totals",
+                "Rules that decide what bypasses the proxy",
+                "Search and filter connection logs",
+                "Connection, DNS, lane, and startup settings",
+            ]) {
+                button.setToolTip(Some(&NSString::from_str(tip)));
+            }
+            for (button, tip) in [
+                (
+                    &self.ivars().connect,
+                    "Connect or disconnect the selected profile",
+                ),
+                (
+                    &self.ivars().proxy,
+                    "Toggle the system proxy without a profile",
+                ),
+                (&self.ivars().tun, "Toggle TUN mode"),
+                (&self.ivars().reset_stats, "Reset traffic totals"),
+                (
+                    &self.ivars().copy_link,
+                    "Copy the selected profile share link",
+                ),
+                (
+                    &self.ivars().show_qr,
+                    "Show the selected profile as a QR code",
+                ),
+                (
+                    &self.ivars().test_profile,
+                    "Measure latency for the selected profile",
+                ),
+                (&self.ivars().favorite, "Pin the selected profile"),
+                (
+                    &self.ivars().edit_profile,
+                    "Edit or delete the selected profile",
+                ),
+                (&self.ivars().paste_import, "Import from the clipboard"),
+                (
+                    &self.ivars().subscription_button,
+                    "Add the pasted subscription URL",
+                ),
+                (&self.ivars().update_subs, "Refresh every subscription"),
+                (
+                    &self.ivars().lane_refresh,
+                    "Reload regions from the lane service",
+                ),
+                (&self.ivars().lane_apply, "Apply the lane settings"),
+                (
+                    &self.ivars().save_settings,
+                    "Save connection and startup settings",
+                ),
+                (&self.ivars().save_dns, "Save DNS servers and toggles"),
+                (&self.ivars().backup, "Write a settings backup"),
+                (&self.ivars().restore, "Restore a settings backup"),
+                (&self.ivars().export, "Export profiles"),
+                (&self.ivars().clear_logs, "Clear the log buffer"),
+                (&self.ivars().copy_logs, "Copy the visible log lines"),
+                (
+                    &self.ivars().add_route,
+                    "Add the rule from the fields above",
+                ),
+                (&self.ivars().remove_route, "Remove the selected rule"),
+                (
+                    &self.ivars().toggle_route,
+                    "Enable or disable the selected rule",
+                ),
+                (&self.ivars().edit_sub, "Edit the selected subscription"),
+                (&self.ivars().remove_sub, "Remove the selected subscription"),
+                (
+                    &self.ivars().update_sub,
+                    "Refresh the selected subscription",
+                ),
+            ] {
+                button.setToolTip(Some(&NSString::from_str(tip)));
+            }
         }
     }
 
