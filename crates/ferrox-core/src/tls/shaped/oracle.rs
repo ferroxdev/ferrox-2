@@ -371,6 +371,7 @@ fn sessions_match_go(golden: &str, script: &str) {
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with("0x"))
+        .map(|line| line.split_whitespace().next().expect("a suite id"))
         .collect();
     assert_eq!(
         cases.len(),
