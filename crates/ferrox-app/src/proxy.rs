@@ -12194,7 +12194,6 @@ impl MuxUdpReactor {
         });
     }
 
-    #[allow(clippy::too_many_lines)]
     fn run(&'static self) {
         use std::os::fd::AsRawFd as _;
         let mut buf = udp_buffer();
@@ -12583,6 +12582,7 @@ impl ClassicUdpReactor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run(&'static self) {
         use std::os::fd::AsRawFd as _;
         let mut buf = udp_buffer();
