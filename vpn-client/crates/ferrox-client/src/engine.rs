@@ -316,15 +316,20 @@ fn write_askpass() -> Result<PathBuf, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = crate::storage::runtime_dir().join(format!("askpass-{}.sh", std::process::id()));
     let script = askpass_script();
+    let _ = fs::remove_file(&path);
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     options.mode(0o700);
     let mut file = options
         .open(&path)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    file.write_all(script.as_bytes())
+    if let Err(error) = file
+        .write_all(script.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    {
+        let _ = fs::remove_file(&path);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
     Ok(path)
 }
 

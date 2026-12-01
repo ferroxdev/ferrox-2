@@ -8,6 +8,8 @@ use ferrox_client::{
     format_speed,
 };
 use slint::{Color, ModelRc, VecModel};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -197,86 +199,121 @@ fn tray_icon() -> slint::Image {
     slint::Image::from_rgba8(buffer)
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let ui = AppWindow::new()?;
     let state = State::new();
     ui.window()
         .set_position(slint::PhysicalPosition::new(120, 80));
-    ui.show()?;
+    let start_minimized = match ferrox_client::storage::Store::load() {
+        Ok(store) => store.settings.start_minimized,
+        Err(_) => false,
+    };
+    if !start_minimized {
+        ui.show()?;
+    }
     eprintln!("ferrox-gui-slint ready");
     eprintln!(
         "ferrox-gui-slint ready in {} ms",
         started.elapsed().as_millis()
     );
 
-    let client_started = Instant::now();
-    let mut client = Client::start()?;
-    let handle = client.handle().clone();
-    eprintln!(
-        "ferrox-gui-slint client in {} ms",
-        client_started.elapsed().as_millis()
-    );
-
-    if let Some(events) = client.take_events() {
-        let ui_weak = ui.as_weak();
-        let state = state.clone();
-        thread::Builder::new()
-            .name("ferrox-slint-events".to_owned())
-            .spawn(move || {
-                while let Ok(event) = events.recv() {
-                    let mut batch = Vec::with_capacity(64);
-                    batch.push(event);
-                    while batch.len() < 256 {
-                        match events.try_recv() {
-                            Ok(event) => batch.push(event),
-                            Err(_) => break,
-                        }
-                    }
-                    let ui_weak = ui_weak.clone();
-                    let state = state.clone();
-                    let shutdown = batch.iter().any(|event| matches!(event, Event::Shutdown));
-                    let posted = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = ui_weak.upgrade() {
-                            for event in batch {
-                                apply_event(&ui, event, &state);
+    let client_slot = Rc::new(RefCell::new(None));
+    let tray_slot = Rc::new(RefCell::new(None));
+    let start_slot = Rc::clone(&client_slot);
+    let start_tray = Rc::clone(&tray_slot);
+    let ui_weak = ui.as_weak();
+    let start_state = state.clone();
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        let client_started = Instant::now();
+        let mut client = match Client::start() {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = ui.show();
+                let message = format!("Cannot start the service: {error}");
+                ui.set_status(message.clone().into());
+                show_toast(&ui, message, 2, &start_state.toast_seq);
+                return;
+            }
+        };
+        let handle = client.handle().clone();
+        eprintln!(
+            "ferrox-gui-slint client in {} ms",
+            client_started.elapsed().as_millis()
+        );
+        if let Some(events) = client.take_events() {
+            let ui_weak = ui.as_weak();
+            let state = start_state.clone();
+            if let Err(error) = thread::Builder::new()
+                .name("ferrox-slint-events".to_owned())
+                .spawn(move || {
+                    while let Ok(event) = events.recv() {
+                        let mut batch = Vec::with_capacity(64);
+                        batch.push(event);
+                        while batch.len() < 256 {
+                            match events.try_recv() {
+                                Ok(event) => batch.push(event),
+                                Err(_) => break,
                             }
                         }
-                    });
-                    if posted.is_err() || shutdown {
-                        break;
+                        let ui_weak = ui_weak.clone();
+                        let state = state.clone();
+                        let shutdown = batch.iter().any(|event| matches!(event, Event::Shutdown));
+                        let posted = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                for event in batch {
+                                    apply_event(&ui, event, &state);
+                                }
+                            }
+                        });
+                        if posted.is_err() || shutdown {
+                            break;
+                        }
                     }
-                }
-            })?;
-    }
-
-    let tray = TrayMenu::new()?;
-    tray.set_tray_icon(tray_icon());
-    tray.set_tray_tooltip("Ferrox".into());
-    let tray_weak = ui.as_weak();
-    tray.on_show_window(move || {
-        if let Some(ui) = tray_weak.upgrade() {
-            let _ = ui.show();
-            ui.window().request_redraw();
+                })
+            {
+                eprintln!("cannot start the event thread: {error}");
+            }
         }
-    });
-    let h = handle.clone();
-    let s = state.clone();
-    tray.on_toggle_connect(move || {
-        if s.connected.load(Ordering::Relaxed) {
-            h.post(Command::Disconnect);
-        } else {
-            h.post(Command::Connect);
+        *start_slot.borrow_mut() = Some(client);
+        match TrayMenu::new() {
+            Ok(tray) => {
+                tray.set_tray_icon(tray_icon());
+                tray.set_tray_tooltip("Ferrox".into());
+                let tray_weak = ui.as_weak();
+                tray.on_show_window(move || {
+                    if let Some(ui) = tray_weak.upgrade() {
+                        let _ = ui.show();
+                        ui.window().request_redraw();
+                    }
+                });
+                let h = handle.clone();
+                let s = start_state.clone();
+                tray.on_toggle_connect(move || {
+                    if s.connected.load(Ordering::Relaxed) {
+                        h.post(Command::Disconnect);
+                    } else {
+                        h.post(Command::Connect);
+                    }
+                });
+                tray.on_quit(|| {
+                    let _ = slint::quit_event_loop();
+                });
+                *start_tray.borrow_mut() = Some(tray);
+            }
+            Err(error) => eprintln!("cannot create tray: {error}"),
         }
+        wire(&ui, &handle, &start_state);
     });
-    tray.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
-
-    wire(&ui, &handle, &state);
     ui.run()?;
-    drop(tray);
-    client.shutdown();
+    if let Some(client) = client_slot.borrow_mut().take() {
+        client.shutdown();
+    }
+    drop(tray_slot.borrow_mut().take());
     Ok(())
 }
 

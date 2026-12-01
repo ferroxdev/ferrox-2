@@ -3627,12 +3627,17 @@ define_class!(
                     .setStringValue(&NSString::from_str(message));
                 return;
             };
+            let controller_started = Instant::now();
             let controller = Controller::new(
                 mtm,
                 handle,
                 Arc::clone(&self.ivars().inbox),
                 &self.ivars().content,
                 &self.ivars().window,
+            );
+            eprintln!(
+                "ferrox-gui-native controller in {} ms",
+                controller_started.elapsed().as_millis()
             );
             let app = NSApplication::sharedApplication(mtm);
             install_menu(&app, &controller, mtm);
