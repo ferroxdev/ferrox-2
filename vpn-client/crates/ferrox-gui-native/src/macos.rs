@@ -26,12 +26,14 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSData, NSObject, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString,
+    NSString, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 const LOG_LINES: usize = 1000;
 
@@ -3492,23 +3494,123 @@ fn page_menu_entries() -> Vec<MenuEntry> {
     ]
 }
 
+struct LauncherIvars {
+    client: RefCell<Option<ferrox_client::Client>>,
+    inbox: Arc<Mutex<VecDeque<Event>>>,
+    window: Retained<NSWindow>,
+    content: Retained<NSView>,
+    loading: Retained<NSTextField>,
+    controller: RefCell<Option<Retained<Controller>>>,
+    worker: RefCell<Option<JoinHandle<()>>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = LauncherIvars]
+    struct Launcher;
+
+    unsafe impl NSObjectProtocol for Launcher {}
+
+    impl Launcher {
+        #[unsafe(method(build:))]
+        fn build(&self, _sender: *mut AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let client_started = Instant::now();
+            let mut client = match ferrox_client::Client::start() {
+                Ok(client) => client,
+                Err(error) => {
+                    let message = format!("Cannot start the service: {error}");
+                    self.ivars()
+                        .loading
+                        .setStringValue(&NSString::from_str(&message));
+                    return;
+                }
+            };
+            let events = client.take_events();
+            let handle = client.handle().clone();
+            self.ivars().client.replace(Some(client));
+            eprintln!(
+                "ferrox-gui-native client in {} ms",
+                client_started.elapsed().as_millis()
+            );
+            let Some(events) = events else {
+                let message = "The service has no event stream";
+                self.ivars()
+                    .loading
+                    .setStringValue(&NSString::from_str(message));
+                return;
+            };
+            let controller = Controller::new(
+                mtm,
+                handle,
+                Arc::clone(&self.ivars().inbox),
+                &self.ivars().content,
+                &self.ivars().window,
+            );
+            let app = NSApplication::sharedApplication(mtm);
+            install_menu(&app, &controller, mtm);
+            install_tray(&controller, mtm);
+            let target = MainThreadTarget(Retained::as_ptr(&controller) as usize);
+            self.ivars().controller.replace(Some(controller));
+            let inbox = Arc::clone(&self.ivars().inbox);
+            match std::thread::Builder::new()
+                .name("ferrox-native-events".to_owned())
+                .spawn(move || {
+                    while let Ok(event) = events.recv() {
+                        inbox.lock().unwrap().push_back(event);
+                        unsafe {
+                            let controller = &*(target.0 as *const NSObject);
+                            controller.performSelectorOnMainThread_withObject_waitUntilDone(
+                                sel!(tick:),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+                }) {
+                Ok(worker) => {
+                    self.ivars().worker.replace(Some(worker));
+                }
+                Err(error) => eprintln!("cannot start the event thread: {error}"),
+            }
+            self.ivars().loading.removeFromSuperview();
+            self.ivars().window.makeKeyAndOrderFront(None);
+        }
+    }
+);
+
+impl Launcher {
+    fn new(
+        mtm: MainThreadMarker,
+        inbox: Arc<Mutex<VecDeque<Event>>>,
+        window: Retained<NSWindow>,
+        content: Retained<NSView>,
+        loading: Retained<NSTextField>,
+    ) -> Retained<Self> {
+        let ivars = LauncherIvars {
+            client: RefCell::new(None),
+            inbox,
+            window,
+            content,
+            loading,
+            controller: RefCell::new(None),
+            worker: RefCell::new(None),
+        };
+        let this = Self::alloc(mtm).set_ivars(ivars);
+        let launcher: Retained<Self> = unsafe { msg_send![super(this), init] };
+        launcher
+    }
+}
+
 pub fn run() {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("the native frontend must start on the main thread");
         return;
     };
-    let mut client = match ferrox_client::Client::start() {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("cannot start the service: {error}");
-            return;
-        }
-    };
-    let Some(events) = client.take_events() else {
-        eprintln!("the service has no event stream");
-        return;
-    };
-
+    let started = Instant::now();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
@@ -3528,45 +3630,38 @@ pub fn run() {
         eprintln!("the window has no content view");
         return;
     };
-    let inbox = Arc::new(Mutex::new(VecDeque::new()));
-    let controller = Controller::new(
-        mtm,
-        client.handle().clone(),
-        Arc::clone(&inbox),
-        &content,
-        &window,
-    );
-    install_menu(&app, &controller, mtm);
-    install_tray(&controller, mtm);
+    let loading = NSTextField::labelWithString(&NSString::from_str("Loading…"), mtm);
+    loading.setFrame(rect(0.0, 320.0, 1000.0, 24.0));
+    loading.setAlignment(NSTextAlignment::Center);
+    loading.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+    loading.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    content.addSubview(&loading);
 
-    let target = MainThreadTarget(Retained::as_ptr(&controller) as usize);
-    let worker = match std::thread::Builder::new()
-        .name("ferrox-native-events".to_owned())
-        .spawn(move || {
-            while let Ok(event) = events.recv() {
-                inbox.lock().unwrap().push_back(event);
-                unsafe {
-                    let controller = &*(target.0 as *const NSObject);
-                    controller.performSelectorOnMainThread_withObject_waitUntilDone(
-                        sel!(tick:),
-                        None,
-                        false,
-                    );
-                }
-            }
-        }) {
-        Ok(worker) => worker,
-        Err(error) => {
-            eprintln!("cannot start the event thread: {error}");
-            return;
-        }
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let launcher = Launcher::new(mtm, inbox, window.clone(), content.clone(), loading);
+    let _timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            0.05,
+            &launcher,
+            sel!(build:),
+            None,
+            false,
+        )
     };
 
     window.center();
     window.makeKeyAndOrderFront(None);
     app.activate();
     eprintln!("ferrox-gui-native ready");
+    eprintln!(
+        "ferrox-gui-native ready in {} ms",
+        started.elapsed().as_millis()
+    );
     app.run();
-    client.shutdown();
-    let _ = worker.join();
+    if let Some(client) = launcher.ivars().client.borrow_mut().take() {
+        client.shutdown();
+    }
+    if let Some(worker) = launcher.ivars().worker.borrow_mut().take() {
+        let _ = worker.join();
+    }
 }
