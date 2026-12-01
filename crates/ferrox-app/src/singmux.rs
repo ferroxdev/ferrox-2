@@ -2534,7 +2534,7 @@ mod tests {
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let calls = Arc::new(AtomicUsize::new(0));
         let (session, held) = held_h2_session(Box::new(std::io::sink()));
-        let stream = session.attach(1);
+        let stream = session.attach(1).expect("stream");
         assert_eq!(
             session.take_window(&stream.window, 65_535, &stream.closed),
             Some(65_535),
@@ -2827,7 +2827,7 @@ mod tests {
             gate: Arc::clone(&gate),
             seen: Arc::clone(&seen),
         }));
-        let stream = session.attach(1);
+        let stream = session.attach(1).expect("stream");
         let mut writer = stream.writer();
         let deliver = Arc::clone(&session);
         let (done, waited) = channel();
@@ -2871,7 +2871,7 @@ mod tests {
     #[test]
     fn data_after_a_remote_end_releases_the_waiting_writer() {
         let (session, held) = held_session(Box::new(std::io::sink()));
-        let stream = session.attach(1);
+        let stream = session.attach(1).expect("stream");
         let mut writer = stream.writer();
         session.deliver(1, b"", true);
         session.deliver(1, b"late", false);
@@ -3100,7 +3100,7 @@ mod tests {
         let word = b"pingpong";
         let packets = |count: usize| {
             let session = idle_session(Protocol::Smux, None);
-            let stream = session.attach(1);
+            let stream = session.attach(1).expect("stream");
             let mut script = vec![0u8];
             for _ in 0..count {
                 script.extend_from_slice(&(word.len() as u16).to_be_bytes());

@@ -4011,16 +4011,16 @@ fn open_stream(
         let (mut method, mut target, mut lines) = (Vec::new(), Vec::new(), Vec::new());
         let (mut have_method, mut have_target) = (false, false);
         let mut safe = true;
-        let mut decoded = 0usize;
+        let mut header_bytes = 0usize;
         let ok = decoder
             .decode(block, &mut |name, value| {
                 if !safe {
                     return;
                 }
-                decoded = decoded
+                header_bytes = header_bytes
                     .saturating_add(name.len())
                     .saturating_add(value.len());
-                if decoded > HEAD_CAP {
+                if header_bytes > HEAD_CAP {
                     safe = false;
                     return;
                 }
