@@ -3875,7 +3875,7 @@ fn tls_tunnel(
         .spawn(move || {
             loop {
                 match listener.accept() {
-                    Ok((peer, _)) if peer == expected => {
+                    Ok((peer, addr)) if addr == expected => {
                         if let Err(error) = relay_tls(tls, peer) {
                             eprintln!("psiphon: tls relay {name}: {error}");
                         }
