@@ -6330,6 +6330,67 @@ mod tests {
         server.join().expect("joins");
     }
 
+    /// The reference client pools its xhttp uplink into one h2 connection, so the benchmark's
+    /// `down-8` cell is eight request streams on that one connection, not eight connections. Every
+    /// flow has to be served: one session per stream dials its own target and its downlink returns
+    /// the bulk. The per-connection window bounds the whole batch below the client's 65535 initial
+    /// connection credit, so a stalled flow is a stream that was never served, not one waiting on a
+    /// grant this client never sends.
+    #[test]
+    fn eight_vless_h2_streams_on_one_connection_each_drain_their_downlink() {
+        const BULK: usize = 6000;
+        const FLOWS: usize = 8;
+        let sink = test_bind("127.0.0.1:0").expect("binds sink");
+        let sink_addr: SocketAddr = sink.local_addr().expect("addr");
+        thread::spawn(move || {
+            for _ in 0..FLOWS {
+                let (mut stream, _) = sink.accept().expect("accepts sink");
+                thread::spawn(move || {
+                    let chunk = vec![0x7eu8; BULK];
+                    stream.write_all(&chunk).expect("writes the bulk");
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let mut rest = [0u8; 256];
+                    while stream.read(&mut rest).unwrap_or(0) != 0 {}
+                });
+            }
+        });
+        let (addr, server) = serve_one(test_settings("stream-up"), [0xaau8; 16], 1);
+        let mut client = H2Client::connect(addr);
+        let pad = padding();
+        let header = vless_header(sink_addr.port());
+        let mut flows = Vec::with_capacity(FLOWS);
+        for i in 0..FLOWS {
+            let path = format!("/up/stream-{i}");
+            let down = client.headers("GET", &path, &[("referer", pad.as_str())], true);
+            assert_eq!(client.response_head(down), 200, "flow {i}: no downlink head");
+            let up = client.headers(
+                "POST",
+                &path,
+                &[
+                    ("referer", pad.as_str()),
+                    ("content-type", "application/grpc"),
+                ],
+                false,
+            );
+            client.data(up, &header, true);
+            assert_eq!(client.response_head(up), 200, "flow {i}: no uplink head");
+            flows.push(down);
+        }
+        let mut moved = Vec::with_capacity(FLOWS);
+        for (i, down) in flows.into_iter().enumerate() {
+            let got = client.response_data(down, BULK);
+            eprintln!("flow {i}: {} of {BULK} bytes", got.len());
+            moved.push(got.len());
+        }
+        drop(client);
+        server.join().expect("joins");
+        assert_eq!(
+            moved,
+            vec![BULK; FLOWS],
+            "a pooled h2 connection left flows unserved: {moved:?}"
+        );
+    }
+
     /// A session that refuses the dial still owns the downlink stream its carrier opened: leaving that stream open parks the client's next read on a reply that can no longer arrive.
     #[test]
     fn a_refused_session_ends_the_stream_it_parked() {
