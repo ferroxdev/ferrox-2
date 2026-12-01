@@ -52,12 +52,12 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p wire
-          sudo tcpdump -i lo -s 0 -w wire/cap.pcap 'tcp' 2>wire/tcpdump.log &
+          sudo tcpdump -i lo -s 96 -w wire/cap.pcap 'tcp' 2>wire/tcpdump.log &
           tp=$!
           sleep 2
           timeout --kill-after=30s 1200 ./scripts/run-benchmark-matrix.sh \
-            --tier standard --only "$CELL" --engines xray-core,ferrox \
-            --repeats 1 --no-build --out wire/out > wire/bench.log 2>&1 || true
+            --tier standard --only "$CELL" --engines xray-core \
+            --repeats 3 --no-build --out wire/out > wire/bench.log 2>&1 || true
           sleep 1
           sudo kill "$tp" 2>/dev/null || true
           wait "$tp" 2>/dev/null || true
