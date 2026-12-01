@@ -822,7 +822,7 @@ import json, sys
 doc = json.load(open(sys.argv[1]))
 for outbound in doc.get("outbounds", []):
     if outbound.get("protocol") == "vless":
-        outbound["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 8, "xudpProxyUDP443": "reject"}
+        outbound["mux"] = {"enabled": True, "concurrency": 8, "xudpConcurrency": 1, "xudpProxyUDP443": "reject"}
         if sys.argv[2] == "ferrox":
             outbound["relay"] = "splice"
 print(json.dumps(doc, separators=(",", ":")))
