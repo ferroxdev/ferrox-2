@@ -217,6 +217,10 @@ enum Phase {
 
 /// One listener session: the handshake is driven on the first read or write, then every
 /// record seals and opens here, because this lane owns its transport like the Boring one.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent wire fact a single handshake records, not a state machine"
+)]
 pub(crate) struct Server<S: Stream> {
     io: S,
     cfg: TlsServerConfig,
