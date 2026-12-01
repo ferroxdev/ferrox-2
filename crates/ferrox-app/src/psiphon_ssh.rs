@@ -3881,7 +3881,7 @@ fn tls_tunnel(
                         }
                         return;
                     }
-                    Ok(_) => continue,
+                    Ok(_) => {}
                     Err(error) => {
                         eprintln!("psiphon: tls accept: {error}");
                         return;
