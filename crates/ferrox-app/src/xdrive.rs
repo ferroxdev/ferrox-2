@@ -8851,10 +8851,10 @@ mod tests {
         assert!(second.starts_with("PUT /o/abc HTTP/1.1"), "{second}");
         assert!(second.ends_with("\r\n\r\nx"), "{second}");
     }
-    /// An id-addressed store in memory, so the slot ring can be exercised without an HTTP origin.
-    #[derive(Default)]
     type MemSlot = (String, String, Vec<u8>);
 
+    /// An id-addressed store in memory, so the slot ring can be exercised without an HTTP origin.
+    #[derive(Default)]
     struct SlotMem {
         slots: Mutex<HashMap<String, MemSlot>>,
         next: AtomicU64,
