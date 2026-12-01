@@ -45,14 +45,20 @@ shapes below:
 
 | kind | carried in `xray_pb.rs` | refused |
 | --- | --- | --- |
-| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`), hysteria (`:223`) | **tun** |
-| outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`), hysteria (`:347`) | **tun** |
+| inbound protocol | http, dokodemo-door, vmess, vless, trojan (`:209`), shadowsocks (+2022), socks, wireguard, masque (`:222`), hysteria (`:223`), tun | — |
+| outbound protocol | freedom, vmess, vless, trojan (`:303`), shadowsocks (+2022), socks, http, blackhole, loopback, wireguard, masque, dns (`:322`), hysteria (`:347`) | — (xray registers tun inbound only) |
 | transport/network | `tcp`/`raw`, `masque`, `kcp`/`mkcp`, `ws`, `grpc` (`:1378`), `httpupgrade` (`:1384`), `hysteria` (`:1396`), `xdrive` (`:1402`), `splithttp/xhttp` (`:1390`) | **http (h2)**, **quic** |
 
 Consequence: a user who hands `ferrox-app` an xray protobuf config that uses
-a tun inbound/outbound, or either missing carrier is refused,
-while the same config in JSON runs. That is a drop-in divergence in
-the config path, not in the engine. Trojan is carried on both sides, gated by
+either missing carrier is refused, while the same config in JSON runs. That is
+a drop-in divergence in the config path, not in the engine. A tun inbound is
+carried, gated by
+`xray_pb::tests::a_tun_inbound_carries_its_device_and_auto_system_settings`,
+`xray_pb::tests::a_tun_inbound_without_a_port_or_settings_is_a_device` and
+`xray_pb::tests::a_tun_inbound_ignores_a_receiver_port_list`; its receiver names
+no port list, and `a_non_tun_inbound_without_a_port_is_still_refused` holds the
+socket protocols to their port. The tun config is inbound-only in
+xray's loader, so the outbound row is not a shape xray runs. Trojan is carried on both sides, gated by
 `xray_pb::tests::a_trojan_scenario_decodes_both_sides`; HTTPUpgrade is carried
 beyond the scenario shapes, gated by
 `xray_pb::tests::an_httpupgrade_stream_selects_the_carrier_key` and
@@ -148,8 +154,8 @@ Each item names the checker that proves it:
 2. **Reconcile the prose** — fix rows 169/170/172, the finalmask list and the
    `engine-*` ledger. Checker: `scripts/check-method-superset.sh` plus a doc
    review.
-3. **Extend the protobuf bridge**: the tun protocol; `http` and `quic`
-   carriers. Checker: a decode test per shape in `xray_pb.rs`.
+3. **Extend the protobuf bridge**: the `http` and `quic` carriers; the tun
+   inbound is carried. Checker: a decode test per shape in `xray_pb.rs`.
 4. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
    accepts each and a wire test against the reference.
 5. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
