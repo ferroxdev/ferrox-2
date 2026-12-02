@@ -18,6 +18,7 @@ mod budgets;
 mod census;
 mod blackhole;
 mod browser_dialer;
+mod cli_util;
 mod commander;
 mod config;
 mod conn;
@@ -144,6 +145,11 @@ fn usage() -> ! {
     );
     eprintln!("  ferrox-app version                print the serving binary's version");
     eprintln!("  ferrox-app x25519                 print a fresh X25519 keypair");
+    eprintln!(
+        "  ferrox-app uuid [-i INPUT]        a UUIDv4, or the UUIDv5 of an input of at most 30 bytes"
+    );
+    eprintln!("  ferrox-app base64 encode [-gzip] <file|->   encode with xray's base64: prefix");
+    eprintln!("  ferrox-app base64 decode [-gzip] <value|-> [out]   decode to out, or stdout");
     eprintln!("  ferrox-app run -c <config.json>   serve inbounds until killed");
     eprintln!("  ferrox-app -config=<file|stdin:> [-format=json|pb]   same, xray's own invocation");
     eprintln!(
@@ -777,6 +783,8 @@ fn main() {
             }
             proxy::print_x25519();
         }
+        "uuid" => cli_util::uuid_command(&mut args, usage),
+        "base64" => cli_util::base64_command(&mut args, usage),
         _ if is_serve_flag(&cmd) => {
             let rest: Vec<String> = std::iter::once(cmd).chain(args).collect();
             serve_from_flags(&rest);
