@@ -2907,6 +2907,44 @@ mod tests {
     }
 
     #[test]
+    fn both_seed_paths_agree_on_the_api_tag() {
+        for listen in [None, Some("127.0.0.1:0".to_owned())] {
+            let config = ApiConfig {
+                tag: "api".to_owned(),
+                listen,
+                handler: true,
+                stats: false,
+                logger: false,
+                observatory: false,
+                routing: false,
+            };
+            let protobuf = Api::new(config.clone());
+            protobuf.seed_outbounds(&[
+                ("default".to_owned(), Vec::new()),
+                ("api".to_owned(), Vec::new()),
+            ]);
+            let json = Api::new(config);
+            let root = crate::json::parse(r#"{"outbounds":[{"tag":"default"},{"tag":"api"}]}"#)
+                .expect("parses");
+            json.seed_json_outbounds(&root);
+            let tags = |api: &Api| {
+                api.state
+                    .lock()
+                    .expect("state")
+                    .outbounds
+                    .iter()
+                    .map(|outbound| outbound.tag.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                tags(&protobuf),
+                tags(&json),
+                "both seeds keep the same API tag"
+            );
+        }
+    }
+
+    #[test]
     fn a_user_added_by_alter_inbound_authenticates_the_next_session() {
         let api = Api::new(ApiConfig {
             tag: "api".to_owned(),

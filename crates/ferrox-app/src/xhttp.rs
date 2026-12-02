@@ -4413,21 +4413,35 @@ mod tests {
     }
 
     #[test]
-    fn chunked_matches_case_insensitive_contains() {
+    fn chunked_is_the_final_transfer_coding_token() {
         for (value, want) in [
             ("chunked", true),
             ("Chunked", true),
             ("CHUNKED", true),
             ("gzip, chunked", true),
-            ("chunked, gzip", true),
-            ("mychunked", true),
-            ("chunkedx", true),
+            ("gzip,chunked", true),
+            ("chunked, gzip", false),
+            ("mychunked", false),
+            ("chunkedx", false),
             ("chu", false),
             ("", false),
             ("gzip", false),
             ("identity", false),
         ] {
             assert_eq!(has_chunked(value), want, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_200_status_is_accepted_with_any_reason_phrase() {
+        for (head, want) in [
+            ("HTTP/1.1 200 OK\r\n", true),
+            ("HTTP/1.1 200 Created\r\n", true),
+            ("HTTP/1.1 200\r\n", true),
+            ("HTTP/1.1 204 OK\r\n", false),
+            ("HTTP/1.1 2000 OK\r\n", false),
+        ] {
+            assert_eq!(ok_status_text(head), want, "{head:?}");
         }
     }
 
