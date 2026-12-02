@@ -15,6 +15,7 @@ pub mod evasion;
 pub mod failure;
 pub mod finalmask;
 pub mod foxy;
+pub mod hex;
 pub mod hysteria;
 pub mod hysteria_v1;
 pub mod kcp;

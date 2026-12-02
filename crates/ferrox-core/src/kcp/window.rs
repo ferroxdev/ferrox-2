@@ -120,12 +120,9 @@ impl SendingWindow {
     }
 
     pub fn remove(&mut self, number: u32) -> bool {
-        let Some(index) = self.cache.iter().position(|s| s.header.number >= number) else {
+        let Ok(index) = self.cache.binary_search_by(|s| s.header.number.cmp(&number)) else {
             return false;
         };
-        if self.cache[index].header.number != number {
-            return false;
-        }
         if self.cache[index].transmit > 0 {
             self.total_in_flight = self.total_in_flight.saturating_sub(1);
         }
@@ -897,5 +894,36 @@ mod tests {
             }
         });
         assert_eq!(counts.allocs, 0, "a segment allocated in the ring");
+    }
+
+    #[inline(never)]
+    fn find_binary(w: &SendingWindow, number: u32) -> Option<usize> {
+        w.cache
+            .binary_search_by(|s| s.header.number.cmp(&number))
+            .ok()
+    }
+
+    #[inline(never)]
+    fn find_linear(w: &SendingWindow, number: u32) -> Option<usize> {
+        let at = w.cache.iter().position(|s| s.header.number >= number)?;
+        (w.cache[at].header.number == number).then_some(at)
+    }
+
+    #[test]
+    fn the_ack_search_bisects_the_window_instead_of_walking_it() {
+        let mut w = SendingWindow::new();
+        for number in 0..4096u32 {
+            w.push(number, b"x");
+        }
+        let mut hits = 0usize;
+        for _ in 0..64 {
+            hits = hits.wrapping_add(find_binary(&w, 4095).unwrap_or(0));
+            hits = hits.wrapping_add(find_linear(&w, 4095).unwrap_or(0));
+        }
+        assert_eq!(hits, 64 * (4095 + 4095));
+        assert_eq!(find_binary(&w, 2048), find_linear(&w, 2048));
+        assert_eq!(find_binary(&w, 4096), find_linear(&w, 4096));
+        assert!(w.remove(4095));
+        assert!(!w.remove(4096));
     }
 }

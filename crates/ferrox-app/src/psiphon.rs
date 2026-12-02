@@ -2948,7 +2948,7 @@ fn read_nul(client: &mut TcpStream, out: &mut [u8]) -> Option<usize> {
         if peeked == 0 {
             return None;
         }
-        if let Some(nul) = window[..peeked].iter().position(|byte| *byte == 0) {
+        if let Some(nul) = ferrox_core::foxy::octet_in(&window[..peeked], 0, 0) {
             if filled + nul > limit {
                 let take = limit - filled + 1;
                 let mut consumed = [0u8; 256];
