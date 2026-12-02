@@ -993,7 +993,7 @@ mod tests {
                 }
                 let text = std::str::from_utf8(&buf[..len]).expect("ascii");
                 assert_eq!(
-                    decode_path(text).map(|path| path.into_owned()),
+                    decode_path(text).map(std::borrow::Cow::into_owned),
                     before(text),
                     "{text:?}"
                 );
