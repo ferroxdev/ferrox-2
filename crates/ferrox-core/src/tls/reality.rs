@@ -1560,7 +1560,7 @@ fn signed_parts(der: &[u8]) -> Option<(usize, &[u8], [u8; 64])> {
 fn spki_key(tbs: &[u8]) -> Option<[u8; 32]> {
     let mut rest = tbs;
     loop {
-        let mut at = find_oid(rest)? + OID_ED25519.len();
+        let at = find_oid(rest)? + OID_ED25519.len();
         let candidate = rest.get(at..)?;
         if candidate.first() == Some(&0x03)
             && let Some((header, len)) = der_len(candidate)
