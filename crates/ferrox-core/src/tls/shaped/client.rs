@@ -2354,6 +2354,16 @@ fn decrypt(
         return Ok((CCS, 0, 0));
     }
     let Some(keys) = read_key.as_mut() else {
+        // A plaintext TLS 1.2 ticket before ChangeCipherSpec is allowed; a plaintext Finished is not.
+        if version == Some(Version::Tls12)
+            && server12.is_some()
+            && header[0] == HANDSHAKE
+            && body.first() == Some(&20)
+        {
+            return Err(TlsError::Other(
+                "TLS 1.2 server Finished arrived before ChangeCipherSpec".to_owned(),
+            ));
+        }
         return Ok((header[0], 0, body.len()));
     };
     if version != Some(Version::Tls13) {
@@ -2830,6 +2840,49 @@ mod tests {
         subject.close_notify().expect("close");
         assert!(subject.close_sent);
         assert_ne!(subject.io.wire.len(), 0);
+    }
+
+    #[test]
+    fn a_plaintext_tls12_finished_before_ccs_is_refused() {
+        let suite = Suite::EcdheAes128GcmSha256;
+        let mut read_key = None;
+        let mut server12 = Some(Direction::tls12(suite, &[3u8; 16], &[], &[5u8; 4]));
+        let mut body = vec![20, 0, 0, 4, 1, 2, 3, 4];
+        let error = decrypt(
+            &mut read_key,
+            &mut server12,
+            Some(Version::Tls12),
+            [HANDSHAKE, 0x03, 0x03, 0, 8],
+            &mut body,
+        )
+        .expect_err("a plaintext Finished is not a protected server record");
+        assert!(
+            matches!(error, TlsError::Other(ref why) if why.contains("ChangeCipherSpec")),
+            "{error:?}"
+        );
+        assert!(
+            read_key.is_none(),
+            "the refusal does not install a read key"
+        );
+    }
+
+    #[test]
+    fn a_plaintext_tls12_ticket_before_ccs_is_allowed() {
+        let suite = Suite::EcdheAes128GcmSha256;
+        let mut read_key = None;
+        let mut server12 = Some(Direction::tls12(suite, &[3u8; 16], &[], &[5u8; 4]));
+        let mut body = vec![4, 0, 0, 2, 0, 0];
+        let (kind, start, end) = decrypt(
+            &mut read_key,
+            &mut server12,
+            Some(Version::Tls12),
+            [HANDSHAKE, 0x03, 0x03, 0, 6],
+            &mut body,
+        )
+        .expect("a plaintext ticket is part of the resumed flight");
+        assert_eq!(kind, HANDSHAKE);
+        assert_eq!(&body[start..end], &[4, 0, 0, 2, 0, 0]);
+        assert!(read_key.is_none(), "a ticket is not a protected record");
     }
 
     #[test]

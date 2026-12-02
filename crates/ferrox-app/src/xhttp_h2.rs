@@ -3102,9 +3102,28 @@ impl H2Conn {
     }
 }
 
+/// The frame after a header block without `END_HEADERS` must be its `CONTINUATION`: a control
+/// frame, a new `HEADERS` or a `CONTINUATION` on another stream is a connection error (RFC 9113 6.10).
+fn header_block_violation(kind: u8, sid: u32, pending: Option<u32>) -> bool {
+    match pending {
+        Some(pending) => kind != T_CONT || sid != pending,
+        None => kind == T_CONT,
+    }
+}
+
 /// The client's frame dispatch: settings and credit are shared with the server, while a response
 /// head ends the stream and a reset fails only that stream.
 fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> bool {
+    let pending = conn
+        .client_head
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|(pending, _, _)| *pending);
+    if header_block_violation(kind, sid, pending) {
+        conn.refuse(E_PROTOCOL);
+        return false;
+    }
     if let Some(alive) = control_frame(conn, kind, flags, sid, &body) {
         return alive;
     }
@@ -3147,22 +3166,15 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
             }
         }
         T_CONT => {
-            let pending = conn
+            let Some((_, mut gathered, end_stream)) = conn
                 .client_head
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let Some((pending_sid, mut gathered, end_stream)) = pending else {
-                return true;
+                .take()
+            else {
+                conn.refuse(E_PROTOCOL);
+                return false;
             };
-            if pending_sid != sid {
-                *conn
-                    .client_head
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) =
-                    Some((pending_sid, gathered, end_stream));
-                return true;
-            }
             if gathered.len() + body.len() > HEAD_CAP {
                 conn.refuse(E_PROTOCOL);
                 return false;
@@ -4748,6 +4760,10 @@ fn pump_frame(
     frag: &mut Option<(u32, Vec<u8>, bool)>,
     opened: Option<&Arc<AtomicBool>>,
 ) -> bool {
+    if header_block_violation(kind, sid, frag.as_ref().map(|(pending, _, _)| *pending)) {
+        conn.refuse(E_PROTOCOL);
+        return false;
+    }
     if let Some(alive) = control_frame(conn, kind, flags, sid, &body) {
         return alive;
     }
@@ -4780,8 +4796,6 @@ fn pump_frame(
             let end_headers = flags & F_END_HEADERS != 0;
             let end_stream = flags & F_END != 0;
             if end_headers {
-                // A HEADERS for another stream while one is still assembling is a connection error; drop the stale assembly, serve this.
-                let _ = frag.take();
                 if conn
                     .streams
                     .lock()
@@ -4804,11 +4818,7 @@ fn pump_frame(
             true
         }
         T_CONT => {
-            if let Some((pending, mut gathered, end_stream)) = frag.take() {
-                if pending != sid {
-                    *frag = Some((pending, gathered, end_stream));
-                    return true;
-                }
+            if let Some((_, mut gathered, end_stream)) = frag.take() {
                 // A header block reassembled past the implementation limit is a connection error (RFC 7540 4.3): refuse before growing it, so endless CONTINUATION frames cannot accumulate without bound.
                 if gathered.len() + body.len() > HEAD_CAP {
                     conn.refuse(E_PROTOCOL);
@@ -7465,6 +7475,64 @@ mod tests {
                 .status,
             Some(404)
         );
+    }
+
+    /// A second `HEADERS` between a response head and its `CONTINUATION` must not replace the
+    /// pending block: the next frame is required to be a continuation of the same stream (RFC 9113 6.10).
+    #[test]
+    fn a_new_response_head_inside_an_incomplete_block_fails_the_connection() {
+        let (conn, _state, _) = reading_conn(Box::new(Silent));
+        assert!(client_frame(&conn, T_HEADERS, 0, 1, Vec::new()));
+        assert!(
+            !client_frame(&conn, T_HEADERS, F_END_HEADERS, 3, vec![0x88]),
+            "a HEADERS while a response head is incomplete ends the connection"
+        );
+        assert!(conn.refused.load(Ordering::SeqCst));
+    }
+
+    /// A continuation with no head to continue is a connection error, not a frame to drop silently.
+    #[test]
+    fn a_continuation_without_a_head_fails_the_connection() {
+        let (conn, _state, _) = reading_conn(Box::new(Silent));
+        assert!(
+            !client_frame(&conn, T_CONT, F_END_HEADERS, 1, vec![0x8d]),
+            "a bare CONTINUATION ends the connection"
+        );
+        assert!(conn.refused.load(Ordering::SeqCst));
+    }
+
+    /// The served role applies the same sequencing: a `PING` cannot be answered between a request
+    /// head and its continuation (RFC 9113 6.10).
+    #[test]
+    fn a_ping_inside_an_incomplete_request_head_fails_the_connection() {
+        struct Silent;
+        impl H2Service for Silent {
+            fn open(
+                &self,
+                _conn: &Arc<H2Conn>,
+                _sid: u32,
+                _block: &[u8],
+                _end_stream: bool,
+            ) -> bool {
+                true
+            }
+        }
+        let (conn, _written, _) = bare_conn();
+        let mut frag = None;
+        assert!(pump_frame(
+            &conn,
+            &Silent,
+            T_HEADERS,
+            0,
+            1,
+            Vec::new(),
+            &mut frag
+        ));
+        assert!(
+            !pump_frame(&conn, &Silent, T_PING, 0, 0, vec![0u8; 8], &mut frag),
+            "a PING while a request head is incomplete ends the connection"
+        );
+        assert!(conn.refused.load(Ordering::SeqCst));
     }
 
     /// Padding sits at the end of a `HEADERS` frame, behind the priority fields: only the pad length
