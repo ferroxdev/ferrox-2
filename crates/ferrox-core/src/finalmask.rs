@@ -2669,7 +2669,7 @@ mod tests {
             .write(&mut sink, b"abc")
             .expect_err("nothing was accepted");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(sink.wire.bytes.is_empty());
+        assert_eq!(sink.wire.bytes, [] as [u8; 0]);
     }
 
     #[test]

@@ -2357,8 +2357,7 @@ fn decrypt(
         return Ok((CCS, 0, 0));
     }
     let Some(keys) = read_key.as_mut() else {
-        // A TLS 1.2 flight may carry plaintext tickets before ChangeCipherSpec, but a Finished
-        // must arrive protected: accepting one in the clear completes the handshake with no read key.
+        // A plaintext TLS 1.2 ticket before ChangeCipherSpec is allowed; a plaintext Finished is not.
         if version == Some(Version::Tls12)
             && server12.is_some()
             && header[0] == HANDSHAKE
