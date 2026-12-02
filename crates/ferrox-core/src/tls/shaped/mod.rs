@@ -613,11 +613,11 @@ mod tests {
         }
     }
 
-    /// The stock hello a config naming the five unreachable ids rides: Go's preference order,
-    /// and the TLS 1.3 trio appended, exactly the field the oracle captured.
+    /// The stock hello a config naming unreachable ids rides: Go's preference order with the TLS
+    /// 1.3 trio appended, minus the RC4 suites the live hello never offers.
     #[test]
-    fn the_stock_hello_carries_the_five_ids_neither_backend_has() {
-        use crate::tls::cipher_suites::{field_bytes, hello_ids, parse};
+    fn the_stock_hello_drops_rc4_and_carries_the_other_unreachable_ids() {
+        use crate::tls::cipher_suites::{field_bytes, hello_ids, is_rc4, parse};
         let list = "TLS_RSA_WITH_RC4_128_SHA:TLS_ECDHE_ECDSA_WITH_RC4_128_SHA:TLS_ECDHE_RSA_WITH_RC4_128_SHA:TLS_RSA_WITH_AES_128_CBC_SHA256:TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA";
         let ids = hello_ids(&parse(list), 0x0303, 0x0304, true);
         assert_eq!(
@@ -626,6 +626,7 @@ mod tests {
                 0xc012, 0x003c, 0xc007, 0xc011, 0x0005, 0x1301, 0x1302, 0x1303
             ]
         );
+        let live: Vec<u16> = ids.iter().copied().filter(|&id| !is_rc4(id)).collect();
         let mut hello = hello::Hello::build(&GO_STOCK, "example.com", &[], false, &[], None)
             .expect("the stock hello builds");
         hello.set_ciphers(&ids);
@@ -633,7 +634,7 @@ mod tests {
         let mut at = 4 + 2 + 32;
         at += 1 + usize::from(msg[at]);
         let len = usize::from(u16::from_be_bytes([msg[at], msg[at + 1]]));
-        assert_eq!(&msg[at..at + 2 + len], field_bytes(&ids).as_slice());
+        assert_eq!(&msg[at..at + 2 + len], field_bytes(&live).as_slice());
     }
 
     /// Every accepted spelling resolves to a preset the oracle replays by name, so

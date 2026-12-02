@@ -4280,30 +4280,25 @@ mod tests {
         }
     }
 
-    /// One dial per TLS 1.2 record shape — an AEAD, a CBC block, an RC4 stream — each relayed one
-    /// frame both ways. RC4 rides the stock hello because no live preset offers it any more, and
-    /// the CBC dial also asks for a client certificate, which the walk answers with an empty one.
+    /// One shaped dial per TLS 1.2 record shape — an AEAD and a CBC block — each relayed one frame
+    /// both ways. The `360` preset offers no `key_share`, so its point is drawn at the curve the
+    /// `ServerKeyExchange` names, from that hello's `supported_groups`, and the CBC dial also asks
+    /// for a client certificate, which the walk answers with an empty one.
     #[cfg_attr(miri, ignore = "assembles real handshake bytes through ring")]
     #[test]
     fn a_shaped_dial_finishes_every_tls12_record_shape() {
         let shapes = [
             ("chrome", 0xc02bu16, keys::X25519, false),
             ("helloios_13", 0xc009, keys::X25519, true),
-            ("360", 0xc007, keys::P256, false),
+            ("360", 0xc009, keys::P256, false),
         ];
         for (preset, suite, group, ask_cert) in shapes {
             let mut cfg = client("tls.test", &[]);
             cfg.fingerprint =
                 Some(crate::tls::Fingerprint::resolve(preset).expect("a preset name"));
             let server = Tls12Server::new(suite, group, ask_cert);
-            let mut session = if suite == 0xc007 {
-                cfg.cipher_suites = vec![suite].into();
-                cfg.alpn = vec![b"http/1.1".to_vec()].into();
-                crate::tls::shaped::Session::connect_stock(&cfg, server)
-            } else {
-                crate::tls::shaped::Session::connect(&cfg, server)
-            }
-            .unwrap_or_else(|e| panic!("{preset} at {suite:#06x}: {e}"));
+            let mut session = crate::tls::shaped::Session::connect(&cfg, server)
+                .unwrap_or_else(|e| panic!("{preset} at {suite:#06x}: {e}"));
             session
                 .handshake()
                 .unwrap_or_else(|e| panic!("{preset} at {suite:#06x} did not finish: {e}"));
@@ -5415,35 +5410,6 @@ mod tests {
         }
     }
 
-    fn ecdsa_identity() -> crate::tls::CertEntry {
-        let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1)
-            .expect("group");
-        let key = boring::ec::EcKey::generate(&group).expect("ec key");
-        let key = boring::pkey::PKey::from_ec_key(key).expect("pkey");
-        let mut name = boring::x509::X509NameBuilder::new().expect("name");
-        name.append_entry_by_nid(boring::nid::Nid::COMMONNAME, "tls.test")
-            .expect("common name");
-        let name = name.build();
-        let mut cert = boring::x509::X509Builder::new().expect("builder");
-        cert.set_version(2).expect("version");
-        cert.set_subject_name(&name).expect("subject");
-        cert.set_issuer_name(&name).expect("issuer");
-        cert.set_pubkey(&key).expect("pubkey");
-        cert.set_not_before(&boring::asn1::Asn1Time::days_from_now(0).expect("from"))
-            .expect("not before");
-        cert.set_not_after(&boring::asn1::Asn1Time::days_from_now(30).expect("to"))
-            .expect("not after");
-        cert.sign(&key, boring::hash::MessageDigest::sha256())
-            .expect("signs");
-        crate::tls::CertEntry {
-            cert_chain: vec![cert.build().to_der().expect("der")],
-            key_der: key.private_key_to_der_pkcs8().expect("pkcs8"),
-            key_kind: crate::tls::ServerKeyKind::Pkcs8,
-            reload: None,
-            ocsp: None,
-        }
-    }
-
     #[test]
     fn the_legacy_lane_covers_the_cbc_and_static_rsa_ids_ring_has_not() {
         for id in [
@@ -5749,20 +5715,20 @@ mod tests {
         });
     }
 
-    /// A listener pinned to TLS 1.2 serves the five ids neither ring nor the legacy lane carries,
-    /// with the suite selected in the reference's global preference order.
+    /// A listener pinned to TLS 1.2 serves the ids neither ring nor the legacy lane carries,
+    /// with the suite selected in the reference's global preference order; RC4 is refused.
     #[cfg_attr(
         miri,
         ignore = "needs a loopback socket, and ring's assembly behind it"
     )]
     #[test]
-    fn a_shaped_listener_serves_the_five_ids_neither_backend_has() {
+    fn a_shaped_listener_serves_the_ids_neither_backend_has_and_refuses_rc4() {
         let identity = crate::tls::TlsServerConfig {
             certs: vec![rsa_identity()],
             alpn: Vec::new(),
             min_version: Some(0x0303),
             max_version: Some(0x0303),
-            cipher_suites: vec![0x003c, 0xc012, 0x0005, 0xc007, 0xc011],
+            cipher_suites: vec![0x003c, 0xc012],
             curves: Vec::new(),
             send_tickets: false,
             reject_unknown_sni: false,
@@ -5773,13 +5739,9 @@ mod tests {
             kernel_tx: false,
             kernel_rx: false,
         };
-        for id in [0x003c, 0xc012, 0x0005, 0xc007, 0xc011] {
+        for id in [0x003c, 0xc012] {
             let mut bound = identity.clone();
-            bound.certs = vec![if id == 0xc007 {
-                ecdsa_identity()
-            } else {
-                rsa_identity()
-            }];
+            bound.certs = vec![rsa_identity()];
             bound.cipher_suites = vec![id];
             let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
             let port = listener.local_addr().expect("addr").port();
@@ -5826,7 +5788,7 @@ mod tests {
             alpn: Vec::new(),
             min_version: Some(0x0303),
             max_version: Some(0x0304),
-            cipher_suites: vec![0x003c, 0xc012, 0x0005, 0xc007, 0xc011],
+            cipher_suites: vec![0x003c, 0xc012],
             curves: Vec::new(),
             send_tickets: false,
             reject_unknown_sni: false,

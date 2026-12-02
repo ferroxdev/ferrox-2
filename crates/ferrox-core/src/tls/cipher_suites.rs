@@ -196,9 +196,14 @@ pub(crate) fn aesgcm_preferred(client: &[u16]) -> bool {
     false
 }
 
+/// The RC4 suites RFC 7465 forbids offering or selecting, including the MD5 one no backend keys.
+pub(crate) fn is_rc4(id: u16) -> bool {
+    matches!(id, 0x0004 | 0x0005 | 0xc007 | 0xc011)
+}
+
 /// `crypto/tls`'s `pickCipherSuite` and `selectCipherSuite`: the global preference order
 /// restricted to the configured list, then the first id the client offered that the certificate
-/// can key.
+/// can key. RC4 is never selected even when both sides list it.
 pub(crate) fn server_pick(
     configured: &[u16],
     client: &[u16],
@@ -209,7 +214,7 @@ pub(crate) fn server_pick(
     order
         .iter()
         .copied()
-        .find(|id| configured.contains(id) && client.contains(id) && key_ok(*id))
+        .find(|id| !is_rc4(*id) && configured.contains(id) && client.contains(id) && key_ok(*id))
 }
 
 #[cfg(test)]
@@ -287,6 +292,18 @@ mod tests {
         let parsed = parse("BOGUS_A:BOGUS_B");
         assert_eq!(parsed, [] as [u16; 0]);
         assert_eq!(hello_ids(&parsed, V12, V12, true), DEFAULT_TLS12);
+    }
+
+    /// RC4 is never selected even when both sides list it and it leads the server's order.
+    #[test]
+    fn server_pick_skips_rc4() {
+        let configured = [0xc007, 0xc009];
+        let client = [0xc007, 0xc009];
+        assert_eq!(
+            server_pick(&configured, &client, false, |_| true),
+            Some(0xc009)
+        );
+        assert_eq!(server_pick(&[0xc007], &[0xc007], false, |_| true), None);
     }
 
     fn version(text: &str) -> u16 {
