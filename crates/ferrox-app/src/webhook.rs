@@ -850,51 +850,33 @@ fn push_address(out: &mut String, address: Option<SocketAddr>) {
 
 /// One JSON string with the escapes Go's encoder writes, so the bytes match the reference's body.
 fn push_string(out: &mut String, value: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    let bytes = value.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() {
-        let Some(rel) = bytes[start..].iter().position(|&byte| {
-            byte < 0x20 || matches!(byte, b'"' | b'\\' | b'<' | b'>' | b'&' | 0xE2)
-        }) else {
-            out.push_str(&value[start..]);
-            break;
-        };
-        let at = start + rel;
-        out.push_str(&value[start..at]);
-        match bytes[at] {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            b'<' => out.push_str("\\u003c"),
-            b'>' => out.push_str("\\u003e"),
-            b'&' => out.push_str("\\u0026"),
-            0xE2 if bytes.get(at + 1) == Some(&0x80)
-                && matches!(bytes.get(at + 2), Some(&0xA8 | &0xA9)) =>
-            {
-                out.push_str(if bytes[at + 2] == 0xA8 {
-                    "\\u2028"
-                } else {
-                    "\\u2029"
-                });
-                start = at + 3;
-                continue;
+    if value.len() >= 512
+        && !value
+            .bytes()
+            .any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\' | b'<' | b'>' | b'&' | 0xE2))
+    {
+        out.push_str(value);
+        out.push('"');
+        return;
+    }
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if u32::from(ch) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(ch));
             }
-            0xE2 => {
-                out.push_str(&value[at..at + 3]);
-                start = at + 3;
-                continue;
-            }
-            byte => {
-                out.push_str("\\u00");
-                out.push(HEX[usize::from(byte >> 4)] as char);
-                out.push(HEX[usize::from(byte & 0x0f)] as char);
-            }
+            ch => out.push(ch),
         }
-        start = at + 1;
     }
     out.push('"');
 }
@@ -1610,7 +1592,7 @@ mod string_cost {
 
     #[test]
     fn the_plain_string_costs_the_copy() {
-        let plain = "a".repeat(200);
+        let plain = "a".repeat(4096);
         assert_eq!(push_fast(&plain, 4), push_byte(&plain, 4));
         for value in [
             "",

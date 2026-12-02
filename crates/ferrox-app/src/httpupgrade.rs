@@ -216,15 +216,11 @@ fn write_switch_answer<W: Write>(write: &mut W, key: &str) -> Option<()> {
 fn path_matches(target: &str, path: &str) -> bool {
     let base = target.split_once('?').map_or(target, |(base, _)| base);
     let bytes = base.as_bytes();
-    let Some(first) = bytes.iter().position(|&byte| byte == b'%') else {
+    if bytes.iter().position(|&byte| byte == b'%').is_none() {
         return bytes == path.as_bytes();
-    };
-    let path = path.as_bytes();
-    if path.len() < first || path[..first] != bytes[..first] {
-        return false;
     }
-    let mut want = path[first..].iter();
-    let mut at = first;
+    let mut want = path.as_bytes().iter();
+    let mut at = 0;
     while at < bytes.len() {
         let byte = if bytes[at] == b'%' {
             let Some(hi) = bytes.get(at + 1).copied().and_then(hex_digit) else {
