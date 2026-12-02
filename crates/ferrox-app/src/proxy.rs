@@ -53,6 +53,7 @@ pub(crate) fn print_foxy_edges(ping: bool) {
 }
 
 /// A listing row either omits the reading or carries one, including the null an unanswered ping earns.
+#[derive(Clone, Copy)]
 enum FoxyReading {
     Plain,
     Measured(Option<u64>),
