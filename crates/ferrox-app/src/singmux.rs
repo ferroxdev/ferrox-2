@@ -1471,7 +1471,7 @@ impl Inner {
             }
             if continuation
                 .as_ref()
-                .is_some_and(|(stream, _)| kind != h2::T_CONT || id != *stream)
+                .is_some_and(|(stream, _, _)| kind != h2::T_CONT || id != *stream)
                 || (continuation.is_none() && kind == h2::T_CONT)
             {
                 self.dead.store(true, Ordering::Relaxed);
