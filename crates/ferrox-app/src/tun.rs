@@ -2112,13 +2112,11 @@ impl SendWindow {
             if ack.wrapping_sub(una) >= 1u32 << 31 {
                 break;
             }
-            // An ACK past what the device has been handed names bytes it never received; the next one carries the truth.
-            let cursor = if sent.wrapping_sub(ack) < 1u32 << 31 {
-                ack
-            } else {
-                una
-            };
-            let next = (u64::from(cursor) << 32) | u64::from(window);
+            // An ACK past what the device has been handed names bytes it never received: reject the whole update so neither the cursor nor the window moves.
+            if sent.wrapping_sub(ack) >= 1u32 << 31 {
+                break;
+            }
+            let next = (u64::from(ack) << 32) | u64::from(window);
             match self
                 .state
                 .compare_exchange_weak(state, next, SeqCst, SeqCst)
@@ -4236,6 +4234,22 @@ mod tests {
         partial.acked(1_900, 1_000, 1_800);
         assert_eq!(partial.cursor(), 1_400);
         assert_eq!(partial.room(&sent), Some(600));
+    }
+
+    #[test]
+    fn an_ack_past_the_sent_cursor_leaves_the_window_alone() {
+        let window = SendWindow::new(1_000, 1_000);
+        let sent = AtomicU32::new(1_800);
+        window.acked(1_400, 1_000, 1_800);
+        assert_eq!(window.room(&sent), Some(600));
+        // An ACK naming bytes never handed to the device carries no window truth; it must not change the room.
+        window.acked(1_900, 4_000, 1_800);
+        assert_eq!(window.cursor(), 1_400);
+        assert_eq!(
+            window.room(&sent),
+            Some(600),
+            "a past-the-sent ACK leaves the window untouched"
+        );
     }
 
     /// The response buffer is the packet: headers are written in front of the bytes the read
