@@ -185,7 +185,7 @@ fn decode_base64(value: &str) -> Vec<u8> {
     out
 }
 
-fn fail(context: &str, error: impl std::fmt::Display) -> ! {
+pub(crate) fn fail(context: &str, error: impl std::fmt::Display) -> ! {
     eprintln!("{context}: {error}");
     std::process::exit(1);
 }
