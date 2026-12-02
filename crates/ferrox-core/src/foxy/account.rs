@@ -68,31 +68,16 @@ pub fn hex_to_bytes(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.as_chunks::<2>().0 {
-        if let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) {
+        if let (Some(hi), Some(lo)) = (crate::hex::digit(pair[0]), crate::hex::digit(pair[1])) {
             out.push((hi << 4) | lo);
         }
     }
     out
 }
 
-fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)]);
-        out.push(HEX[usize::from(byte & 0x0f)]);
-    }
-    String::from_utf8(out).expect("hex digits are ASCII")
+    crate::hex::encode(bytes)
 }
 
 /// HKDF-SHA256 expand: one HMAC per output block, chained.

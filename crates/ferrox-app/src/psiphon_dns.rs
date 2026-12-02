@@ -551,35 +551,17 @@ fn run_transforms<'a>(
 
 /// Encode bytes as lowercase hex.
 fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
+    ferrox_core::hex::encode(bytes)
 }
 
 /// Decode hex into bytes, rejecting odd lengths and bad digits.
 fn hex_decode(text: &[u8]) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_chunks::<2>().0 {
-        out.push(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?);
-    }
-    Some(out)
+    ferrox_core::hex::decode(text)
 }
 
 /// Decode one hex digit.
 fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    ferrox_core::hex::digit(byte)
 }
 
 /// The client DNS knobs; every default keeps the previous fallback behaviour.

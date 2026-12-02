@@ -4776,7 +4776,7 @@ fn read_identification(reader: &mut PacketReader) -> Result<Vec<u8>, String> {
         }
         let mut start = 0;
         while start < read {
-            let Some(offset) = chunk[start..read].iter().position(|byte| *byte == b'\n') else {
+            let Some(end) = ferrox_core::foxy::octet_in(&chunk[..read], start, b'\n') else {
                 for &byte in &chunk[start..read] {
                     if byte != b'\r' {
                         banner.push(byte);
@@ -4788,7 +4788,6 @@ fn read_identification(reader: &mut PacketReader) -> Result<Vec<u8>, String> {
                 }
                 break;
             };
-            let end = start + offset;
             for &byte in &chunk[start..end] {
                 if byte != b'\r' {
                     banner.push(byte);
@@ -5669,9 +5668,7 @@ fn percent_encode_query(value: &str, out: &mut String) {
 
 /// The body of one HTTP/1.x response, accepting a fixed length, chunked framing, or close-delimited bytes.
 fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
-    let end = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
+    let end = ferrox_core::foxy::head_end(response)
         .ok_or_else(|| "psiphon web api: the response has no headers".to_owned())?;
     let header = std::str::from_utf8(&response[..end])
         .map_err(|_| "psiphon web api: the response headers are not utf-8".to_owned())?;
@@ -5716,11 +5713,10 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut at = 0;
     loop {
-        let line_end = body
+        let rest = body
             .get(at..)
-            .ok_or_else(|| "psiphon web api: the chunked body ended early".to_owned())?
-            .windows(2)
-            .position(|window| window == b"\r\n")
+            .ok_or_else(|| "psiphon web api: the chunked body ended early".to_owned())?;
+        let line_end = ferrox_core::foxy::line_end(rest)
             .map(|offset| at + offset)
             .ok_or_else(|| "psiphon web api: a chunk size is truncated".to_owned())?;
         let size = std::str::from_utf8(&body[at..line_end])

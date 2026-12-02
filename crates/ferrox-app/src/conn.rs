@@ -2810,7 +2810,7 @@ fn macos_table_names(table: &[u8], path: &std::path::Path) -> Option<bool> {
                 continue;
             }
             let raw = &record[PATH_OFFSET..];
-            if let Some(end) = raw.iter().position(|byte| *byte == 0)
+            if let Some(end) = ferrox_core::foxy::octet_in(raw, 0, 0)
                 && let Ok(listed) = std::str::from_utf8(&raw[..end])
             {
                 match staged_claim(listed.as_bytes(), path) {
@@ -3411,7 +3411,7 @@ fn abstract_name(path: &std::path::Path) -> Option<(&[u8], bool)> {
 fn split_permission(path: &std::path::Path) -> (&std::path::Path, Option<u32>) {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes = path.as_os_str().as_bytes();
-    let Some(comma) = bytes.iter().position(|byte| *byte == b',') else {
+    let Some(comma) = ferrox_core::foxy::octet_in(bytes, 0, b',') else {
         return (path, None);
     };
     if bytes[comma + 1..].contains(&b',') {

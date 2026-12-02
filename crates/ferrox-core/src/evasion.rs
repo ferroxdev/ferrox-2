@@ -631,10 +631,7 @@ pub fn label_cuts(name: &[u8]) -> Vec<usize> {
     let mut cuts = Vec::new();
     let mut start = 0;
     while start < name.len() {
-        let end = name[start..]
-            .iter()
-            .position(|byte| *byte == b'.')
-            .map_or(name.len(), |at| start + at);
+        let end = crate::foxy::octet_in(name, start, b'.').unwrap_or(name.len());
         if end - start >= 2 {
             let offset = usize::try_from(rand_between(1, (end - start) as u64)).unwrap_or(1);
             cuts.push(start + offset);

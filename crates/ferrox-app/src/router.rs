@@ -4308,7 +4308,7 @@ impl SuccinctSet {
             if self.has_adguard(&anchored, 0, 0, 0) {
                 return true;
             }
-            let Some(dot) = key.iter().position(|&byte| byte == b'.') else {
+            let Some(dot) = ferrox_core::foxy::octet_in(key.as_slice(), 0, b'.') else {
                 return false;
             };
             key.drain(..=dot);

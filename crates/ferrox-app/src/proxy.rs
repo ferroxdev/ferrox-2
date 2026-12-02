@@ -45904,7 +45904,7 @@ fn read_socks4_name(client: &mut Connection, until: Instant, buf: &mut [u8]) -> 
             return None;
         }
         let chunk = &buf[held..held + peeked];
-        if let Some(at) = chunk.iter().position(|byte| *byte == 0) {
+        if let Some(at) = ferrox_core::foxy::octet_in(chunk, 0, 0) {
             // The name ends inside the chunk: take the bytes from here to the NUL.
             let end = held + at + 1;
             read_exact(
