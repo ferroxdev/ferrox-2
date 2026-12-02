@@ -68521,8 +68521,7 @@ mod tests {
         );
     }
 
-    /// The real TLS-httpupgrade inbound, not the hand-rolled accept: the upgrade head is served on
-    /// the setup lane and the VLESS header is decoded on the parked prelude, then the echo returns.
+    /// The real TLS-httpupgrade inbound: the header decodes on the parked prelude and the echo returns.
     #[test]
     fn vless_httpupgrade_over_tls_is_served_from_the_parked_prelude() {
         let (server_config, client_config) = carried_tls_configs();
@@ -68576,9 +68575,8 @@ mod tests {
         let mut sock = Connection::connect(("127.0.0.1", dport)).expect("connects");
         sock.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
-        let payload = b"a parked tls httpupgrade echo";
-        sock.write_all(payload).expect("writes");
-        assert_eq!(&read_echo(&mut sock), payload);
+        sock.write_all(b"ping").expect("writes");
+        assert_eq!(&read_echo(&mut sock), b"ping");
     }
 
     #[test]
