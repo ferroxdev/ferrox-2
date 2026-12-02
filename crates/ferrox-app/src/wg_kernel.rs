@@ -334,7 +334,7 @@ fn setup(
     attempt.index = Some(ifindex);
     let mut genl = Netlink::open(libc::NETLINK_GENERIC)?;
     let family = generic_family(&mut genl, b"wireguard\0")?;
-    genl.request(device_message(family, name, config))?;
+    genl.request(device_message(family, name, config)?)?;
     for address in &config.addresses {
         route.request(address_message(ifindex, *address))?;
         let family = if address.is_ipv4() { AF_INET } else { AF_INET6 };
@@ -656,7 +656,7 @@ fn rule(
     msg.finish()
 }
 
-fn device_message(family: u16, name: &str, config: &DeviceConfig) -> Vec<u8> {
+fn device_message(family: u16, name: &str, config: &DeviceConfig) -> io::Result<Vec<u8>> {
     let mut msg = Msg::new(family, NLM_F_REQUEST | NLM_F_ACK);
     msg.payload(&[WG_CMD_SET_DEVICE, 1, 0, 0]);
     msg.attr(WGDEVICE_A_IFNAME, &cstr(name));
@@ -691,7 +691,7 @@ fn device_message(family: u16, name: &str, config: &DeviceConfig) -> Vec<u8> {
             });
         }
     });
-    msg.finish()
+    Ok(msg.finish())
 }
 
 fn generic_family(genl: &mut Netlink, name: &[u8]) -> io::Result<u16> {
@@ -988,8 +988,25 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_list_too_large_for_netlink_is_refused() {
+        let mut config = config();
+        config.peers = (0..2_000)
+            .map(|index| PeerConfig {
+                public: [(index % 251) as u8; 32],
+                preshared: [0; 32],
+                endpoint: None,
+                endpoints: Vec::new(),
+                keepalive: 0,
+                allowed: Vec::new(),
+            })
+            .collect();
+        let error = device_message(0x1234, "fwgtest", &config).expect_err("too large");
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
     fn the_device_message_carries_one_peer_and_its_allowed_ips() {
-        let message = device_message(0x1234, "fwgtest", &config());
+        let message = device_message(0x1234, "fwgtest", &config()).expect("message");
         let payload = &message[20..];
         assert_eq!(
             attr(payload, WGDEVICE_A_IFNAME),

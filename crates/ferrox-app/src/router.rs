@@ -9830,6 +9830,29 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_user_selector_does_not_refuse_the_tun() {
+        let root = object(vec![(
+            "routing",
+            routing(vec![rule(
+                "direct",
+                vec![
+                    ("inboundTag", array(vec![text("tun")])),
+                    ("user", array(vec![text("")])),
+                    ("source", array(vec![text("192.0.2.0/24")])),
+                ],
+            )]),
+        )]);
+        let routing = Routing::parse_in(&root, vec![dir()])
+            .expect("parses")
+            .expect("routing");
+        assert_eq!(
+            routing.source_refusal(Some("tun")),
+            None,
+            "a user selector that can never match makes the rule unreachable"
+        );
+    }
+
+    #[test]
     fn a_shadowed_udp_source_rule_does_not_refuse_the_tun() {
         let root = object(vec![(
             "routing",

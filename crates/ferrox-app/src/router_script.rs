@@ -137,6 +137,13 @@ pub(crate) type Resolver =
     dyn Fn(&str, u16, bool, bool, bool) -> (Vec<IpAddr>, u32, Option<String>) + Send + Sync;
 pub(crate) type Picker = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 
+/// One script decision: the outbound it selected and the rule name it reported alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScriptRoute {
+    pub(crate) outbound: String,
+    pub(crate) rule: Option<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ScriptCallbacks {
     pub(crate) resolve: Arc<Resolver>,
@@ -247,7 +254,7 @@ impl ScriptRouter {
         _flow: &crate::router::Flow,
         _callbacks: &ScriptCallbacks,
         _skip_dns: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<ScriptRoute>, String> {
         Ok(None)
     }
 }

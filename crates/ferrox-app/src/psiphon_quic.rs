@@ -3309,6 +3309,26 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_only_packet_does_not_schedule_another_ack() {
+        let mut engine = ready_engine();
+        engine.ack_pending[ONE_RTT] = false;
+        engine
+            .handle_frames(ONE_RTT, &[0x02, 0x00, 0x00, 0x00, 0x00], Instant::now())
+            .expect("ack");
+        assert!(
+            !engine.ack_pending[ONE_RTT],
+            "an ACK-only packet scheduled another ACK"
+        );
+        engine
+            .handle_frames(ONE_RTT, &[0x01], Instant::now())
+            .expect("ping");
+        assert!(
+            engine.ack_pending[ONE_RTT],
+            "an ack-eliciting packet did not schedule an ACK"
+        );
+    }
+
+    #[test]
     fn handshake_done_discards_the_handshake_space() {
         let mut engine = ready_engine();
         engine.handshake = Some(client_keys(&engine));

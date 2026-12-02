@@ -3,7 +3,7 @@
 //! The script reads the same context a rule does and returns an outbound tag; the modules it can
 //! `require` are rebuilt here from this tree's matchers, not linked from a Lua runtime.
 
-use super::{Picker, Resolver, ScriptCallbacks};
+use super::{Picker, Resolver, ScriptCallbacks, ScriptRoute};
 use crate::json::Json;
 use crate::router::{
     AssetCache, Assets, DomainMatcher, Flow, IpMatcher, Network, add_domain, ip_matcher,
@@ -279,6 +279,7 @@ impl ScriptRouter {
     ) -> Result<Option<String>, String> {
         let _assets = super::read_assets();
         self.route_locked(flow, callbacks, skip_dns)
+            .map(|route| route.map(|route| route.outbound))
     }
 
     /// Run `HandleRoute` for one flow, while the caller holds the asset read guard; `None` means
@@ -288,7 +289,7 @@ impl ScriptRouter {
         flow: &Flow,
         callbacks: &ScriptCallbacks,
         skip_dns: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<ScriptRoute>, String> {
         if super::initializing_script(std::ptr::from_ref(self) as usize) {
             return Ok(None);
         }
@@ -361,7 +362,7 @@ impl Drop for ClearOnDrop<'_> {
     }
 }
 
-fn call(lua: &Lua, context: ScriptContext) -> Result<Option<String>, String> {
+fn call(lua: &Lua, context: ScriptContext) -> Result<Option<ScriptRoute>, String> {
     let handle = lua
         .globals()
         .get::<Value>("HandleRoute")
@@ -431,13 +432,14 @@ fn call(lua: &Lua, context: ScriptContext) -> Result<Option<String>, String> {
         }
         _ => return Err("routing script outboundTag must be a string or nil".into()),
     };
-    if outbound.is_none() {
+    let Some(outbound) = outbound else {
         return Ok(None);
-    }
-    if !matches!(rule, Value::Nil | Value::String(_)) {
-        return Err("routing script ruleTag must be a string".into());
-    }
-    Ok(outbound)
+    };
+    let _ = rule;
+    Ok(Some(ScriptRoute {
+        outbound,
+        rule: None,
+    }))
 }
 
 fn dns_flag(value: &Value, name: &str) -> Result<bool, LuaError> {
@@ -1503,6 +1505,26 @@ end
             .route(&flow(), &callbacks(), false)
             .expect_err("refused");
         assert!(error.contains("outboundTag"), "{error}");
+    }
+
+    #[test]
+    fn a_script_route_keeps_the_rule_tag_it_reported() {
+        let dir = dir();
+        std::fs::write(
+            dir.join("route.lua"),
+            "function HandleRoute() return 'direct', 'office-policy' end",
+        )
+        .expect("write");
+        let router =
+            ScriptRouter::parse_in(&dir.join("route.lua").display().to_string(), vec![dir])
+                .expect("parses");
+        let _assets = crate::router_script::read_assets();
+        let route = router
+            .route_locked(&flow(), &callbacks(), false)
+            .expect("routes")
+            .expect("a tag");
+        assert_eq!(route.outbound, "direct");
+        assert_eq!(route.rule.as_deref(), Some("office-policy"));
     }
 
     #[test]

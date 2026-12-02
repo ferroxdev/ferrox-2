@@ -5857,11 +5857,23 @@ mod tests {
         let mut reassembly = Reassembly::default();
         let peer = [0u8; 32];
         reassembly.accept(peer, &first_fragment([10, 0, 0, 2], 0), 0);
-        for index in 0..REASSEMBLY_RANGES + 8 {
-            let offset = 2_000 + index as u16 * 16;
+        for index in 0..REASSEMBLY_RANGES - 1 {
+            let offset = 2_000 + index as u16 * 32;
             let packet = fragment_at([10, 0, 0, 2], 0, offset, &[0x5a; 8], true);
             reassembly.accept(peer, &packet, 0);
         }
+        let part = reassembly
+            .parts
+            .values()
+            .next()
+            .expect("the set survives at the cap");
+        assert_eq!(part.ranges.len(), REASSEMBLY_RANGES);
+        let offset = 2_000 + (REASSEMBLY_RANGES - 1) as u16 * 32;
+        reassembly.accept(
+            peer,
+            &fragment_at([10, 0, 0, 2], 0, offset, &[0x5a; 8], true),
+            0,
+        );
         assert!(
             reassembly.parts.is_empty(),
             "range metadata grew past its cap"
@@ -6343,6 +6355,38 @@ mod client_tests {
         let mut expected = targets;
         expected.sort();
         assert_eq!(sent, expected);
+    }
+
+    /// A lane datagram wider than the tunnel limit takes the same fragmentation path as the
+    /// stack's other sends instead of reaching the carrier as one oversized record.
+    #[test]
+    fn a_lane_datagram_is_split_to_the_tunnel_limit() {
+        let (to_tunnel, packets) = std::sync::mpsc::channel();
+        let to_tunnel: ToTunnel = to_tunnel.into();
+        let mut config = config();
+        config.mtu = 576;
+        assert!(lane_send(
+            &config,
+            1234,
+            "192.0.2.1:53".parse().expect("target"),
+            &[0x5a; 2_000],
+            &to_tunnel,
+            0,
+        ));
+        let mut fragments = Vec::new();
+        while let Ok(packet) = packets.try_recv() {
+            let total = u16::from_be_bytes([packet[2], packet[3]]);
+            assert!(
+                usize::from(total) <= config.mtu,
+                "a fragment exceeds the limit"
+            );
+            fragments.push(packet);
+        }
+        assert!(
+            fragments.len() > 1,
+            "a {} byte datagram reached the carrier unsplit",
+            2_000
+        );
     }
 
     /// A replied datagram lane sends the next datagram only to the winner.

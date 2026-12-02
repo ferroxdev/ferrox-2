@@ -430,6 +430,17 @@ mod tests {
     }
 
     #[test]
+    fn a_non_string_preshared_key_is_refused() {
+        let error = DeviceConfig::from_json(&json(
+            r#"{"secretKey":"0000000000000000000000000000000000000000000000000000000000000001",
+                "peers":[{"publicKey":"0000000000000000000000000000000000000000000000000000000000000002",
+                          "preSharedKey":7}]}"#,
+        ))
+        .expect_err("a number is not a key");
+        assert!(error.contains("preSharedKey"), "{error}");
+    }
+
+    #[test]
     fn the_defaults_are_the_reference_ones() {
         let config = DeviceConfig::from_json(&json(
             r#"{"secretKey":"0000000000000000000000000000000000000000000000000000000000000001",
