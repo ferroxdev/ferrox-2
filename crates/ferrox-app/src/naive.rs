@@ -1567,7 +1567,7 @@ fn basic_token(user: &str, password: &str) -> String {
 }
 
 fn parse_basic(value: &[u8]) -> Option<Vec<u8>> {
-    let space = value.iter().position(|byte| *byte == b' ')?;
+    let space = ferrox_core::foxy::octet_in(value, 0, b' ')?;
     if !value[..space].eq_ignore_ascii_case(b"Basic") {
         return None;
     }

@@ -1976,20 +1976,17 @@ fn percent_decode(input: &str) -> Option<std::borrow::Cow<'_, str>> {
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hi = hex_val(*bytes.get(i + 1)?)?;
-                let lo = hex_val(*bytes.get(i + 2)?)?;
-                out.push(hi << 4 | lo);
-                i += 3;
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        let hi = hex_val(*bytes.get(hit + 1)?)?;
+        let lo = hex_val(*bytes.get(hit + 2)?)?;
+        out.push(hi << 4 | lo);
+        at = hit + 3;
     }
     String::from_utf8(out).ok().map(std::borrow::Cow::Owned)
 }

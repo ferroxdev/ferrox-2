@@ -742,7 +742,7 @@ fn exchange_status(
             }
             let location = block.split(|byte| *byte == b'\n').find_map(|line| {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                let colon = line.iter().position(|byte| *byte == b':')?;
+                let colon = ferrox_core::foxy::octet_in(line, 0, b':')?;
                 let (name, value) = line.split_at(colon);
                 name.eq_ignore_ascii_case(b"location")
                     .then(|| String::from_utf8_lossy(&value[1..]).trim().to_owned())

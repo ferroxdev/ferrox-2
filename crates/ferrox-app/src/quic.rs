@@ -3039,6 +3039,7 @@ struct GeckoMessage {
 #[derive(Default)]
 struct Reassembly {
     messages: HashMap<(IpAddr, u8), GeckoMessage>,
+    per_source: HashMap<IpAddr, usize>,
     spare: Vec<GeckoMessage>,
     next_expiry: Option<Instant>,
     #[cfg(test)]
@@ -3054,18 +3055,38 @@ impl Reassembly {
         }
         #[cfg(test)]
         let mut walked = 0usize;
-        self.messages.retain(|_, message| {
+        let per_source = &mut self.per_source;
+        self.messages.retain(|key, message| {
             #[cfg(test)]
             {
                 walked += 1;
             }
-            message.until > now
+            if message.until > now {
+                return true;
+            }
+            let empty = match per_source.get_mut(&key.0) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                }
+                None => false,
+            };
+            if empty {
+                per_source.remove(&key.0);
+            }
+            false
         });
         self.next_expiry = self.messages.values().map(|message| message.until).min();
         #[cfg(test)]
         {
             self.walked += walked;
         }
+    }
+
+    /// Whether one source may open another partial message under the per-source cap,
+    /// read from the count kept beside the table rather than walked out of its keys.
+    fn source_has_room(&self, source: IpAddr) -> bool {
+        self.per_source.get(&source).copied().unwrap_or(0) < GECKO_MAX_PER_SOURCE
     }
 }
 
@@ -3280,13 +3301,7 @@ impl Gecko {
             if table.messages.len() >= GECKO_MAX_MESSAGES {
                 return Ok(None);
             }
-            if table
-                .messages
-                .keys()
-                .filter(|(source, _)| *source == key.0)
-                .count()
-                >= GECKO_MAX_PER_SOURCE
-            {
+            if !table.source_has_room(key.0) {
                 return Ok(None);
             }
             let until = now + GECKO_TTL;
@@ -3309,6 +3324,7 @@ impl Gecko {
             message.received = 0;
             message.until = until;
             table.messages.insert(key, message);
+            *table.per_source.entry(key.0).or_insert(0) += 1;
         }
         let complete = {
             let Some(message) = table.messages.get_mut(&key) else {
@@ -3329,6 +3345,16 @@ impl Gecko {
         let Some(mut message) = table.messages.remove(&key) else {
             return Ok(None);
         };
+        let empty = match table.per_source.get_mut(&key.0) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if empty {
+            table.per_source.remove(&key.0);
+        }
         let len = message.arena.len();
         let Some(out) = out.get_mut(..len) else {
             return Err(invalid(std::io::ErrorKind::InvalidInput));
@@ -8044,6 +8070,7 @@ mod tests {
                     until: now + Duration::from_secs(60),
                 },
             )]),
+            per_source: HashMap::from([(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1)]),
             ..Reassembly::default()
         };
         table.sweep(now);
@@ -8058,9 +8085,135 @@ mod tests {
         );
         assert_eq!(table.messages.len(), 0, "the expired message is gone");
         assert!(
+            table.per_source.is_empty(),
+            "the sweep returns the source's count with the message"
+        );
+        assert!(
             table.next_expiry.is_none(),
             "an empty table has no next expiry"
         );
+    }
+
+    /// One source's partial messages are capped against a count kept beside the table:
+    /// filling the cap, completing one and dropping a ninth all leave the count and
+    /// the table agreeing, so the cap is one lookup rather than a walk of every key.
+    #[test]
+    fn a_gecko_source_cap_counts_partial_messages_instead_of_walking_them() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let gecko = Gecko::new(sock, gecko_salamander(), gecko_window());
+        let from: SocketAddr = "127.0.0.1:9000".parse().expect("addr");
+        let frame = |msg_id: u8| ferrox_core::hysteria::GeckoFrame {
+            msg_id,
+            chunk_idx: 0,
+            total_chunks: 2,
+            pad_len: 0,
+        };
+        let mut out = [0u8; 64];
+        for id in 0..u8::try_from(GECKO_MAX_PER_SOURCE).expect("fits") {
+            assert_eq!(
+                gecko
+                    .accept(from, frame(id), b"one", &mut out)
+                    .expect("accepts"),
+                None
+            );
+        }
+        {
+            let table = gecko.reassembly.lock().expect("lock");
+            assert_eq!(table.messages.len(), GECKO_MAX_PER_SOURCE);
+            assert_eq!(
+                table.per_source.get(&from.ip()),
+                Some(&GECKO_MAX_PER_SOURCE)
+            );
+        }
+        assert_eq!(
+            gecko
+                .accept(from, frame(200), b"one", &mut out)
+                .expect("accepts"),
+            None
+        );
+        {
+            let table = gecko.reassembly.lock().expect("lock");
+            assert_eq!(table.messages.len(), GECKO_MAX_PER_SOURCE, "the cap holds");
+            assert_eq!(
+                table.per_source.get(&from.ip()),
+                Some(&GECKO_MAX_PER_SOURCE)
+            );
+        }
+        let second = ferrox_core::hysteria::GeckoFrame {
+            msg_id: 0,
+            chunk_idx: 1,
+            total_chunks: 2,
+            pad_len: 0,
+        };
+        assert!(
+            gecko
+                .accept(from, second, b"two", &mut out)
+                .expect("accepts")
+                .is_some(),
+            "the message assembles"
+        );
+        {
+            let table = gecko.reassembly.lock().expect("lock");
+            assert_eq!(
+                table.per_source.get(&from.ip()),
+                Some(&(GECKO_MAX_PER_SOURCE - 1)),
+                "the completed message returned its slot"
+            );
+        }
+        assert_eq!(
+            gecko
+                .accept(from, frame(200), b"one", &mut out)
+                .expect("accepts"),
+            None
+        );
+        let table = gecko.reassembly.lock().expect("lock");
+        assert_eq!(
+            table.messages.len(),
+            GECKO_MAX_PER_SOURCE,
+            "the completed slot took the ninth message"
+        );
+        assert_eq!(
+            table.per_source.get(&from.ip()),
+            Some(&GECKO_MAX_PER_SOURCE)
+        );
+    }
+
+    #[inline(never)]
+    fn gecko_source_walk(table: &Reassembly, source: IpAddr) -> usize {
+        table
+            .messages
+            .keys()
+            .filter(|(at, _)| *at == source)
+            .count()
+    }
+
+    #[inline(never)]
+    fn gecko_source_map(table: &Reassembly, source: IpAddr) -> usize {
+        table.per_source.get(&source).copied().unwrap_or(0)
+    }
+
+    /// The per-source cap reads one entry; the walk it replaced read every key.
+    #[test]
+    fn the_gecko_source_count_reads_one_entry_instead_of_walking_the_table() {
+        let source = IpAddr::V4(std::net::Ipv4Addr::from(1u32));
+        let now = Instant::now();
+        let mut table = Reassembly::default();
+        for id in 1..=u32::try_from(GECKO_MAX_MESSAGES).expect("fits") {
+            let at = IpAddr::V4(std::net::Ipv4Addr::from(id));
+            table.messages.insert(
+                (at, 0),
+                GeckoMessage {
+                    slots: Vec::new(),
+                    arena: Vec::new(),
+                    total: 1,
+                    received: 0,
+                    until: now + GECKO_TTL,
+                },
+            );
+            *table.per_source.entry(at).or_insert(0) += 1;
+        }
+        assert_eq!(gecko_source_walk(&table, source), 1);
+        assert_eq!(gecko_source_map(&table, source), 1);
     }
 
     /// A peer that never fragments still reads back whole: a long-header packet sent
