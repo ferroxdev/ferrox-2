@@ -265,7 +265,7 @@ impl Api {
         if let Ok(mut state) = self.state.lock() {
             state.outbounds = seed
                 .iter()
-                .filter(|(tag, _)| self.routed() || tag != &self.config.tag)
+                .filter(|(tag, _)| !self.routed() || tag != &self.config.tag)
                 .map(|(tag, raw)| Outbound {
                     tag: tag.clone(),
                     raw: raw.clone(),

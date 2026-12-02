@@ -1264,10 +1264,11 @@ fn split_deferred<R: Read, W: crate::proxy::FrameWrite + 'static>(
 }
 
 fn has_chunked(value: &str) -> bool {
-    value
-        .as_bytes()
-        .windows(7)
-        .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+    let mut tokens = value.split(',').map(str::trim).filter(|t| !t.is_empty());
+    tokens
+        .next()
+        .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
+        && tokens.next().is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2920,9 +2921,10 @@ fn plain_ok(stream: &mut impl Write, settings: &XhttpSettings, padded: &str) {
 
 /// Whether the head's status line is the `200 OK` this carrier writes and expects.
 fn ok_status_text(text: &str) -> bool {
-    text.lines()
-        .next()
-        .is_some_and(|l| l.starts_with("HTTP/1.1 200 OK"))
+    text.lines().next().is_some_and(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some("HTTP/1.1") && parts.next() == Some("200")
+    })
 }
 
 fn check_response(head: &[u8]) -> Option<()> {
@@ -4418,8 +4420,8 @@ mod tests {
             ("chunked", true),
             ("Chunked", true),
             ("CHUNKED", true),
-            ("gzip, chunked", true),
-            ("gzip,chunked", true),
+            ("gzip, chunked", false),
+            ("gzip,chunked", false),
             ("chunked, gzip", false),
             ("mychunked", false),
             ("chunkedx", false),

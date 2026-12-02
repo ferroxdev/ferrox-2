@@ -74,6 +74,7 @@ const YAMUX_RST: u16 = 8;
 const YAMUX_STREAM_WINDOW: i64 = 256 * 1024;
 
 const H2_WINDOW: i64 = 4 * 1024 * 1024;
+const H2_MAX_WINDOW: i64 = (1 << 31) - 1;
 const H2_DATA_MAX: usize = 16 * 1024;
 const H2_FRAME_CAP: usize = 4 * 1024 * 1024;
 const H2_SETTINGS_INITIAL: u16 = 4;
@@ -319,13 +320,22 @@ impl Window {
     }
 
     fn add(&self, size: i64) {
+        let _ = self.add_within(size, i64::MAX);
+    }
+
+    fn add_within(&self, size: i64, max: i64) -> bool {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        state.value = state.value.saturating_add(size);
+        let next = state.value.saturating_add(size);
+        if size > 0 && next > max {
+            return false;
+        }
+        state.value = next;
         drop(state);
         self.wake.notify_all();
+        true
     }
 
     fn take_now(&self, size: usize) -> usize {
@@ -1413,11 +1423,16 @@ impl Inner {
     }
 
     fn add_window(&self, id: u32, delta: i64) {
+        let _ = self.add_window_within(id, delta, i64::MAX);
+    }
+
+    fn add_window_within(&self, id: u32, delta: i64, max: i64) -> bool {
         if let Ok(sinks) = self.sinks.lock()
             && let Some(sink) = sinks.get(&id)
         {
-            sink.window.add(delta);
+            return sink.window.add_within(delta, max);
         }
+        true
     }
 
     fn h2_loop(&self, mut read: Box<dyn Read + Send>) {
@@ -1448,6 +1463,14 @@ impl Inner {
             if self.dead() {
                 return;
             }
+            if continuation
+                .as_ref()
+                .is_some_and(|(stream, _)| kind != h2::T_CONT || id != *stream)
+                || (continuation.is_none() && kind == h2::T_CONT)
+            {
+                self.dead.store(true, Ordering::Relaxed);
+                return;
+            }
             match kind {
                 h2::T_SETTINGS => {
                     if flags & h2::F_ACK == 0 {
@@ -1461,10 +1484,15 @@ impl Inner {
                         let delta = i64::from(
                             u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff,
                         );
-                        if id == 0 {
-                            self.connection_window.add(delta);
-                        } else {
-                            self.add_window(id, delta);
+                        let ok = delta > 0
+                            && if id == 0 {
+                                self.connection_window.add_within(delta, H2_MAX_WINDOW)
+                            } else {
+                                self.add_window_within(id, delta, H2_MAX_WINDOW)
+                            };
+                        if !ok {
+                            self.dead.store(true, Ordering::Relaxed);
+                            return;
                         }
                     }
                 }
@@ -1519,6 +1547,10 @@ impl Inner {
             let id = u16::from_be_bytes([body[at], body[at + 1]]);
             let value = u32::from_be_bytes(body[at + 2..at + 6].try_into().unwrap());
             if id == H2_SETTINGS_INITIAL {
+                if i64::from(value) > H2_MAX_WINDOW {
+                    self.dead.store(true, Ordering::Relaxed);
+                    return;
+                }
                 initial = Some(i64::from(value));
             }
             at += 6;
@@ -1540,7 +1572,10 @@ impl Inner {
             return;
         }
         for sink in sinks.values() {
-            sink.window.add(delta);
+            if !sink.window.add_within(delta, H2_MAX_WINDOW) {
+                self.dead.store(true, Ordering::Relaxed);
+                return;
+            }
         }
     }
 

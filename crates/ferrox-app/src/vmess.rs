@@ -140,7 +140,11 @@ impl SessionHistory {
         }
         // A flood cannot grow one account past the cap, so a full one refuses a new session.
         if !live.contains_key(session) && live.len() >= SESSION_KEYS {
-            return true;
+            live.retain(|_, expires| *expires > now);
+            live.shrink_to_fit();
+            if live.len() >= SESSION_KEYS {
+                return true;
+            }
         }
         live.insert(*session, now + SESSION_LIFETIME);
         false
@@ -1088,7 +1092,10 @@ pub(crate) fn read_frame<'a>(
     scratch: &'a mut Vec<u8>,
 ) -> Option<&'a [u8]> {
     let (total, padding) = read_wire_len(stream, recv)?;
-    if total <= padding && recv.cipher == Cipher::None {
+    if total < padding {
+        return None;
+    }
+    if total == padding && recv.cipher == Cipher::None {
         let mut discard = [0u8; 64];
         let mut left = total;
         while left > 0 {
@@ -1449,6 +1456,9 @@ impl<R: Read> Read for CarriedReader<R> {
             self.pending.clear();
             self.at = 0;
             let Some(batch) = self.wire.batch(&mut self.recv) else {
+                if self.wire.corrupt() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+                }
                 return Ok(0);
             };
             if batch.is_empty() {
@@ -2435,9 +2445,13 @@ where
                 }
                 None
             };
-            pump_relay_carried_with_finish(
+            if pump_relay_carried_with_finish(
                 &uplink, reader, writer, close, send, recv, None, head, finish,
-            );
+            )
+            .is_none()
+            {
+                abandon(close, &mut abort);
+            }
         }
         2 => serve_udp_carried(
             reader, writer, close, &mut abort, &target, &prefix, send, recv, &user,
