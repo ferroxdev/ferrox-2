@@ -216,6 +216,9 @@ fn write_switch_answer<W: Write>(write: &mut W, key: &str) -> Option<()> {
 fn path_matches(target: &str, path: &str) -> bool {
     let base = target.split_once('?').map_or(target, |(base, _)| base);
     let bytes = base.as_bytes();
+    if !bytes.contains(&b'%') {
+        return bytes == path.as_bytes();
+    }
     let mut want = path.as_bytes().iter();
     let mut at = 0;
     while at < bytes.len() {
@@ -1967,5 +1970,115 @@ mod tests {
         let head = b"POST / HTTP/1.1\nHost: x\n\nGET / HTTP/1.1\r\nHost: y\r\n\r\n";
         let end = upgrade_head_end(head).expect("an empty line");
         assert_eq!(&head[..end], b"POST / HTTP/1.1\nHost: x\n\n");
+    }
+}
+
+#[cfg(test)]
+mod path_cost {
+    #[inline(never)]
+    fn path_fast(target: &str, path: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if super::path_matches(std::hint::black_box(target), std::hint::black_box(path)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn path_byte(target: &str, path: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let target = std::hint::black_box(target);
+            let path = std::hint::black_box(path);
+            let base = target.split_once('?').map_or(target, |(base, _)| base);
+            let bytes = base.as_bytes();
+            let mut want = path.as_bytes().iter();
+            let mut at = 0;
+            let mut matched = true;
+            while at < bytes.len() {
+                let byte = if bytes[at] == b'%' {
+                    let Some(hi) = bytes.get(at + 1).copied().and_then(super::hex_digit) else {
+                        matched = false;
+                        break;
+                    };
+                    let Some(lo) = bytes.get(at + 2).copied().and_then(super::hex_digit) else {
+                        matched = false;
+                        break;
+                    };
+                    at += 3;
+                    hi << 4 | lo
+                } else {
+                    at += 1;
+                    bytes[at - 1]
+                };
+                if want.next() != Some(&byte) {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched && want.next().is_none() {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    fn path_old(target: &str, path: &str) -> bool {
+        let base = target.split_once('?').map_or(target, |(base, _)| base);
+        let bytes = base.as_bytes();
+        let mut want = path.as_bytes().iter();
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = if bytes[at] == b'%' {
+                let Some(hi) = bytes.get(at + 1).copied().and_then(super::hex_digit) else {
+                    return false;
+                };
+                let Some(lo) = bytes.get(at + 2).copied().and_then(super::hex_digit) else {
+                    return false;
+                };
+                at += 3;
+                hi << 4 | lo
+            } else {
+                at += 1;
+                bytes[at - 1]
+            };
+            if want.next() != Some(&byte) {
+                return false;
+            }
+        }
+        want.next().is_none()
+    }
+
+    #[test]
+    fn the_no_escape_path_is_one_comparison() {
+        let path = "a".repeat(4096);
+        let target = path.clone();
+        assert_eq!(path_fast(&target, &path, 4), path_byte(&target, &path, 4));
+        assert_eq!(
+            path_fast("/a%20b", "/a b", 4),
+            path_byte("/a%20b", "/a b", 4)
+        );
+        for (target, path) in [
+            ("/a", "/a"),
+            ("/a?x", "/a"),
+            ("/a%20b", "/a b"),
+            ("/a%20b?x", "/a b"),
+            ("/a%2", "/a"),
+            ("/a%2G", "/a"),
+            ("/a%20b", "/a%20b"),
+            ("/a b", "/a b"),
+            ("/a b", "/a%20b"),
+            ("/", "/"),
+            ("", ""),
+            ("?x", ""),
+        ] {
+            assert_eq!(
+                super::path_matches(target, path),
+                path_old(target, path),
+                "{target:?} vs {path:?}"
+            );
+        }
     }
 }

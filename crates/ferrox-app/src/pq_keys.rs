@@ -79,8 +79,9 @@ fn seed_from_input<const N: usize>(input: &str, name: &str) -> Result<[u8; N], S
 }
 
 fn decode_seed<const N: usize>(input: &str) -> Option<[u8; N]> {
-    let bytes = RAW_URL.decode(input).ok()?;
-    bytes.as_slice().try_into().ok()
+    let mut seed = [0u8; N];
+    let written = RAW_URL.decode_slice(input, &mut seed).ok()?;
+    (written == N).then_some(seed)
 }
 
 fn mldsa65_lines(seed: [u8; 32]) -> [String; 2] {
@@ -202,6 +203,63 @@ mod tests {
         assert_eq!(
             RAW_URL.encode(blake3::hash(b"").as_bytes()),
             "rxNJufX5oaagQE3qNtzJSZvLJcmtwRK3zJqTyuQfMmI"
+        );
+    }
+}
+
+#[cfg(test)]
+mod seed_cost {
+    #[inline(never)]
+    fn seed_stack(input: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let seed = super::decode_seed::<64>(std::hint::black_box(input)).expect("a seed");
+            total = total.wrapping_add(seed[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn seed_vec(input: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = super::RAW_URL
+                .decode(std::hint::black_box(input))
+                .expect("a seed");
+            let seed: [u8; 64] = bytes.as_slice().try_into().expect("64 bytes");
+            total = total.wrapping_add(seed[0] as usize);
+        }
+        total
+    }
+
+    fn decode_old<const N: usize>(input: &str) -> Option<[u8; N]> {
+        let bytes = super::RAW_URL.decode(input).ok()?;
+        bytes.as_slice().try_into().ok()
+    }
+
+    #[test]
+    fn the_stack_decode_costs_the_bytes_and_nothing_else() {
+        let seed = [0x42u8; 64];
+        let encoded = super::RAW_URL.encode(seed);
+        assert_eq!(seed_stack(&encoded, 4), seed_vec(&encoded, 4));
+        assert_eq!(super::decode_seed::<64>(&encoded), Some(seed));
+        for value in [
+            String::new(),
+            "!".to_owned(),
+            super::RAW_URL.encode([0x42u8; 63]),
+            super::RAW_URL.encode([0x42u8; 65]),
+            format!("{encoded}A"),
+            encoded[..encoded.len() - 1].to_owned(),
+        ] {
+            assert_eq!(
+                super::decode_seed::<64>(&value),
+                decode_old::<64>(&value),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            super::decode_seed::<32>(&super::RAW_URL.encode([0x24u8; 32])),
+            Some([0x24u8; 32])
         );
     }
 }

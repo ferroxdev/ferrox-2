@@ -851,6 +851,14 @@ fn push_address(out: &mut String, address: Option<SocketAddr>) {
 /// One JSON string with the escapes Go's encoder writes, so the bytes match the reference's body.
 fn push_string(out: &mut String, value: &str) {
     out.push('"');
+    if !value
+        .bytes()
+        .any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\' | b'<' | b'>' | b'&' | 0xE2))
+    {
+        out.push_str(value);
+        out.push('"');
+        return;
+    }
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -1501,5 +1509,105 @@ mod tests {
             .send("{}")
             .expect_err("refuses credentials over plaintext http");
         assert!(error.contains("plaintext"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod string_cost {
+    use std::fmt::Write as _;
+
+    #[inline(never)]
+    fn push_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            super::push_string(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn push_byte(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let value = std::hint::black_box(value);
+            let mut out = String::new();
+            out.push('"');
+            for ch in value.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '<' => out.push_str("\\u003c"),
+                    '>' => out.push_str("\\u003e"),
+                    '&' => out.push_str("\\u0026"),
+                    '\u{2028}' => out.push_str("\\u2028"),
+                    '\u{2029}' => out.push_str("\\u2029"),
+                    ch if u32::from(ch) < 0x20 => {
+                        let _ = write!(out, "\\u{:04x}", u32::from(ch));
+                    }
+                    ch => out.push(ch),
+                }
+            }
+            out.push('"');
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    fn push_old(value: &str) -> String {
+        let mut out = String::new();
+        out.push('"');
+        for ch in value.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                ch if u32::from(ch) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", u32::from(ch));
+                }
+                ch => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    #[test]
+    fn the_plain_string_costs_the_copy() {
+        let plain = "a".repeat(200);
+        assert_eq!(push_fast(&plain, 4), push_byte(&plain, 4));
+        for value in [
+            "",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "<&>",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{1}",
+            "\0",
+            "\u{7f}",
+            "€",
+            "a😀b",
+            plain.as_str(),
+        ] {
+            assert_eq!(push_fast(value, 4), push_byte(value, 4));
+            let mut got = String::new();
+            super::push_string(&mut got, value);
+            assert_eq!(got, push_old(value), "{value:?}");
+        }
     }
 }

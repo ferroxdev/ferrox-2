@@ -1015,6 +1015,9 @@ fn uuid_bytes(uuid: &str) -> [u8; 16] {
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
+    if !bytes.contains(&b'%') {
+        return s.to_owned();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -2113,6 +2116,89 @@ mod tests {
             let n = seal.seal(&mut out, &content, VisionCommand::End, true);
             let base = if uuid_first { 16 } else { 0 } + 5 + len;
             assert_eq!(n, seal_len(len, n - base, uuid_first));
+        }
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    #[inline(never)]
+    fn percent_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_byte(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(value).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%'
+                    && i + 2 < bytes.len()
+                    && let (Some(h), Some(l)) =
+                        (super::hex_val(bytes[i + 1]), super::hex_val(bytes[i + 2]))
+                {
+                    out.push(h << 4 | l);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            total = total.wrapping_add(String::from_utf8_lossy(&out).len());
+        }
+        total
+    }
+
+    fn percent_old(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(h), Some(l)) =
+                    (super::hex_val(bytes[i + 1]), super::hex_val(bytes[i + 2]))
+            {
+                out.push(h << 4 | l);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    #[test]
+    fn the_no_escape_path_costs_the_copy() {
+        let plain = "a".repeat(200);
+        assert_eq!(percent_fast(&plain, 4), percent_byte(&plain, 4));
+        let escaped = "a%20b%2Fc";
+        assert_eq!(percent_fast(escaped, 4), percent_byte(escaped, 4));
+        for value in [
+            "",
+            "a",
+            "a%20b%2Fc",
+            "%",
+            "%2",
+            "%2G",
+            "%zz",
+            "a%2fb",
+            "a%2Fb",
+            "%E2%82%AC",
+            "%FF",
+            "é",
+            "a?b",
+        ] {
+            assert_eq!(super::percent_decode(value), percent_old(value), "{value}");
         }
     }
 }

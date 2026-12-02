@@ -611,11 +611,16 @@ const PAR: usize = 8;
 
 /// The CBC XOR of a permuted block with the wire block behind it.
 fn xor(left: &[u8], right: &[u8]) -> [u8; BLOCK] {
-    let mut out = [0u8; BLOCK];
-    for (slot, (got, mask)) in out.iter_mut().zip(left.iter().zip(right)) {
-        *slot = got ^ mask;
-    }
-    out
+    let left: [u8; BLOCK] = left.try_into().expect("a block-wide xor");
+    let right: [u8; BLOCK] = right.try_into().expect("a block-wide xor");
+    (u128::from_ne_bytes(left) ^ u128::from_ne_bytes(right)).to_ne_bytes()
+}
+
+/// The 3DES CBC XOR, one eight-byte word at a time.
+fn xor8(left: &[u8], right: &[u8]) -> [u8; DES_BLOCK] {
+    let left: [u8; DES_BLOCK] = left.try_into().expect("an eight-byte xor");
+    let right: [u8; DES_BLOCK] = right.try_into().expect("an eight-byte xor");
+    (u64::from_ne_bytes(left) ^ u64::from_ne_bytes(right)).to_ne_bytes()
 }
 
 impl Chain for Aes {
@@ -712,10 +717,7 @@ fn forward<C: aes::cipher::BlockCipherEncrypt<BlockSize = aes::cipher::consts::U
 ) {
     let mut prev = <[u8; BLOCK]>::try_from(iv).expect("a CBC record carries a whole-block IV");
     for chunk in body.as_chunks_mut::<BLOCK>().0 {
-        let mut typed = Typed::from(*chunk);
-        for (slot, byte) in typed.iter_mut().zip(prev) {
-            *slot ^= byte;
-        }
+        let mut typed = Typed::from(xor(chunk, &prev));
         cipher.encrypt_block(&mut typed);
         *chunk = typed.into();
         prev = *chunk;
@@ -744,10 +746,8 @@ impl Chain for Tdes {
         let mut prev =
             <[u8; DES_BLOCK]>::try_from(iv).expect("a CBC record carries a whole-block IV");
         for chunk in body.as_chunks_mut::<DES_BLOCK>().0 {
+            *chunk = xor8(chunk, &prev);
             let mut typed: DesTyped = (*chunk).into();
-            for (slot, byte) in typed.iter_mut().zip(prev) {
-                *slot ^= byte;
-            }
             self.0.encrypt_block(&mut typed);
             *chunk = typed.into();
             prev = *chunk;
@@ -762,10 +762,8 @@ impl Chain for Tdes {
             let carry = *chunk;
             let mut typed: DesTyped = carry.into();
             self.0.decrypt_block(&mut typed);
-            chunk.copy_from_slice(&typed);
-            for (slot, byte) in chunk.iter_mut().zip(prev) {
-                *slot ^= byte;
-            }
+            *chunk = typed.into();
+            *chunk = xor8(chunk, &prev);
             prev = carry;
         }
     }
@@ -778,10 +776,8 @@ impl Chain for Tdes {
         for (slot, (src, mask)) in blocks.iter_mut().zip(cipher.iter().zip(masks)) {
             let mut typed: DesTyped = (*src).into();
             self.0.decrypt_block(&mut typed);
-            slot.copy_from_slice(&typed);
-            for (byte, prev) in slot.iter_mut().zip(mask) {
-                *byte ^= prev;
-            }
+            *slot = typed.into();
+            *slot = xor8(slot, mask);
         }
     }
 }
@@ -1253,5 +1249,91 @@ mod tests {
             direction.authenticate(23, &content).expect("valid pad"),
             payload.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod xor_cost {
+    #[inline(never)]
+    fn xor_word(left: &[u8; 16], right: &[u8; 16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = super::xor(std::hint::black_box(left), std::hint::black_box(right));
+            total = total.wrapping_add(usize::from(out[0]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn xor_byte(left: &[u8; 16], right: &[u8; 16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let left = std::hint::black_box(left);
+            let right = std::hint::black_box(right);
+            let mut out = [0u8; 16];
+            for (slot, (got, mask)) in out.iter_mut().zip(left.iter().zip(right)) {
+                *slot = got ^ mask;
+            }
+            total = total.wrapping_add(usize::from(out[0]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_block_xor_costs_one_word_and_nothing_else() {
+        let left = [0x5au8; 16];
+        let right = [0xa5u8; 16];
+        assert_eq!(xor_word(&left, &right, 4), xor_byte(&left, &right, 4));
+        assert_eq!(super::xor(&left, &right), [0xffu8; 16]);
+        let left: [u8; 16] = std::array::from_fn(|at| (at as u8).wrapping_mul(37).wrapping_add(11));
+        let right: [u8; 16] = std::array::from_fn(|at| (at as u8).wrapping_mul(91).wrapping_add(7));
+        let mut walked = [0u8; 16];
+        for (slot, (got, mask)) in walked.iter_mut().zip(left.iter().zip(right)) {
+            *slot = got ^ mask;
+        }
+        assert_eq!(super::xor(&left, &right), walked);
+    }
+}
+
+#[cfg(test)]
+mod xor8_cost {
+    #[inline(never)]
+    fn xor_word(left: &[u8; 8], right: &[u8; 8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = super::xor8(std::hint::black_box(left), std::hint::black_box(right));
+            total = total.wrapping_add(usize::from(out[0]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn xor_byte(left: &[u8; 8], right: &[u8; 8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let left = std::hint::black_box(left);
+            let right = std::hint::black_box(right);
+            let mut out = [0u8; 8];
+            for (slot, (got, mask)) in out.iter_mut().zip(left.iter().zip(right)) {
+                *slot = got ^ mask;
+            }
+            total = total.wrapping_add(usize::from(out[0]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_eight_byte_xor_costs_one_word_and_nothing_else() {
+        let left = [0x5au8; 8];
+        let right = [0xa5u8; 8];
+        assert_eq!(xor_word(&left, &right, 4), xor_byte(&left, &right, 4));
+        assert_eq!(super::xor8(&left, &right), [0xffu8; 8]);
+        let left: [u8; 8] = std::array::from_fn(|at| (at as u8).wrapping_mul(37).wrapping_add(11));
+        let right: [u8; 8] = std::array::from_fn(|at| (at as u8).wrapping_mul(91).wrapping_add(7));
+        let mut walked = [0u8; 8];
+        for (slot, (got, mask)) in walked.iter_mut().zip(left.iter().zip(right)) {
+            *slot = got ^ mask;
+        }
+        assert_eq!(super::xor8(&left, &right), walked);
     }
 }
