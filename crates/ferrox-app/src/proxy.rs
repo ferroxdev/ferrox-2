@@ -25539,7 +25539,7 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
         let mut written = true;
         if !batch.is_empty() {
             let parts: [&[u8]; MUX_DOWN_BATCH] =
-                std::array::from_fn(|at| batch.get(at).map_or(&[][..], |reply| &*reply.data));
+                std::array::from_fn(|at| batch.get(at).map_or(&[][..], |reply| &reply.data[..]));
             written = write_all_parts::<MUX_DOWN_BATCH>(&mut *down, &parts[..batch.len()]).is_ok();
             for reply in &batch {
                 replies.settle(reply.credit);

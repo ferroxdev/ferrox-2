@@ -115,14 +115,15 @@ fn give_arena(buf: Vec<u8>, init: usize) {
 }
 
 fn give_arena_to(pool: &Mutex<Vec<(Vec<u8>, usize)>>, mut buf: Vec<u8>, init: usize) {
-    if buf.capacity() < READ_ROOM || buf.capacity() > 4 * READ_ROOM {
+    let cap = buf.capacity();
+    if !(READ_ROOM..=4 * READ_ROOM).contains(&cap) {
         return;
     }
     buf.clear();
     if let Ok(mut pool) = pool.lock()
         && pool.len() < ARENA_POOL_MAX
     {
-        pool.push((buf, init.min(buf.capacity())));
+        pool.push((buf, init.min(cap)));
     }
 }
 
@@ -903,12 +904,12 @@ mod tests {
         let replies = flow.take_replies().expect("the flow's replies");
         let mut wire = Vec::new();
         let mut first_len = 0;
-        for (at, byte) in [1u8, 2u8].iter().copied().enumerate() {
+        for at in 0..2u8 {
             let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
             let mut frame = Vec::new();
-            let head = keep.encode_header_into(&mut frame);
-            keep.patch_payload_len(&mut frame, head, 64);
-            frame.extend_from_slice(&[byte; 64]);
+            let header = keep.encode_header_into(&mut frame);
+            keep.patch_payload_len(&mut frame, header, 64);
+            frame.extend_from_slice(&[at + 1; 64]);
             if at == 0 {
                 first_len = frame.len();
             }
