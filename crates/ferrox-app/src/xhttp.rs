@@ -2723,6 +2723,9 @@ impl Read for SessionReader {
             } {
                 st.next_seq += 1;
                 st.last_seen = std::time::Instant::now();
+                if pkt.is_empty() {
+                    continue;
+                }
                 if pkt.len() <= buf.len() {
                     buf[..pkt.len()].copy_from_slice(&pkt);
                     return Ok(pkt.len());
@@ -2791,6 +2794,9 @@ impl crate::proxy::WindowRead for SessionReader {
                 st.next_seq += 1;
                 st.last_seen = std::time::Instant::now();
                 drop(st);
+                if pkt.is_empty() {
+                    continue;
+                }
                 self.cur = pkt;
                 self.cur_at = self.cur.len();
                 return Ok(crate::proxy::Window::one(&self.cur));
@@ -6923,6 +6929,31 @@ mod tests {
         assert!(
             carried,
             "the stale reader's drop removed the replacement session"
+        );
+    }
+
+    /// An empty packet is consumed without ending the read: a zero-length frame is a hole in the
+    /// sequence, not EOF for the downlink it precedes.
+    #[test]
+    fn an_empty_packet_is_consumed_without_ending_the_read() {
+        let id = "packet-up-empty-frame";
+        let session = get_or_create_session(id);
+        assert!(
+            session.push_packet(0, Vec::new(), 16),
+            "the empty packet is buffered"
+        );
+        assert!(
+            session.push_packet(1, b"hi".to_vec(), 16),
+            "the following packet is buffered"
+        );
+        let mut reader = SessionReader::new(Arc::clone(&session), id.to_owned());
+        let mut buf = [0u8; 8];
+        let n = reader.read(&mut buf).expect("the read returns");
+        end_session(id);
+        assert_eq!(
+            &buf[..n],
+            b"hi",
+            "the empty packet ended the read instead of being consumed"
         );
     }
 

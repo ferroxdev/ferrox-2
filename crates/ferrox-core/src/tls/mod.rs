@@ -965,7 +965,12 @@ fn key_kind(der: &[u8]) -> Option<ServerKeyKind> {
         // A shape the probes do not name is rustls's to refuse, and the plain PKCS#1 slot is where that refusal reads.
         return Some(ServerKeyKind::Pkcs1);
     }
-    Some(match element(der, element(der, 2)?.1)?.0 {
+    let header = usize::from(*der.get(1)?);
+    let first = match header.checked_sub(0x80) {
+        Some(count) if (1..8).contains(&count) => 2 + count,
+        _ => 2,
+    };
+    Some(match element(der, element(der, first)?.1)?.0 {
         0x04 => ServerKeyKind::Sec1,
         0x30 => ServerKeyKind::Pkcs8,
         _ => ServerKeyKind::Pkcs1,
@@ -1316,8 +1321,24 @@ pub fn active_backends() -> &'static [&'static str] {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::MasterKeyLog;
+    use super::{MasterKeyLog, ServerKeyKind, key_kind};
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_long_form_sequence_reads_the_first_child_after_its_header() {
+        // `30 82 00 08` is a SEQUENCE whose body starts at byte 4; the first child is the INTEGER
+        // `02 01 00`, the second the algorithm SEQUENCE, which names PKCS#8.
+        let pkcs8 = [
+            0x30, 0x82, 0x00, 0x08, 0x02, 0x01, 0x00, 0x30, 0x03, 0x06, 0x01, 0x00,
+        ];
+        assert_eq!(key_kind(&pkcs8), Some(ServerKeyKind::Pkcs8));
+    }
+
+    #[test]
+    fn a_short_form_sequence_still_names_sec1() {
+        let sec1 = [0x30, 0x08, 0x02, 0x01, 0x01, 0x04, 0x03, 0xaa, 0xbb, 0xcc];
+        assert_eq!(key_kind(&sec1), Some(ServerKeyKind::Sec1));
+    }
 
     #[test]
     fn a_special_key_log_destination_keeps_its_permissions() {

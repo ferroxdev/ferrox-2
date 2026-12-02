@@ -454,6 +454,11 @@ impl Fragment {
                     }
                     break;
                 };
+                if to == from {
+                    // A zero-width cut would head an empty record, which TLS forbids: skip it.
+                    segment += 1;
+                    continue;
+                }
                 match write_record(raw, &head_of(p, to - from), &p[from..to])? {
                     None => {}
                     Some(bytes) => {
@@ -816,10 +821,14 @@ impl Fragment {
                 let to = self
                     .cut(segment, from, record_len, bound)
                     .unwrap_or(record_len);
+                segment += 1;
+                if to == from {
+                    // A zero-width cut would head an empty record, which TLS forbids: skip it.
+                    continue;
+                }
                 let head = head_of(p, to - from);
                 heads[count * HEADER..][..HEADER].copy_from_slice(&head);
                 from = to;
-                segment += 1;
                 count += 1;
             }
             let mut parts = [io::IoSlice::new(&[]); GATHERED_RECORDS * 2];
@@ -3059,5 +3068,25 @@ mod tests {
             Some(0),
             "so every park draws zero, which is the span a stall detector would catch"
         );
+    }
+
+    #[test]
+    fn a_zero_width_cut_heads_no_empty_record() {
+        let lengths = vec![range(0, 0), range(4, 4)];
+        let delays = vec![range(0, 0), range(0, 0)];
+        let mut fragment = Fragment::new(0, 1, lengths, delays, range(0, 0)).expect("valid");
+        let hello = [22u8, 3, 1, 0, 4, 1, 2, 3, 4];
+        let mut wire = Vec::new();
+        fragment.write(&mut wire, &hello).expect("writes");
+        let mut at = 0usize;
+        while at + 5 <= wire.len() {
+            let length = usize::from(u16::from_be_bytes([wire[at + 3], wire[at + 4]]));
+            assert!(
+                length > 0,
+                "an empty handshake record was emitted: {wire:?}"
+            );
+            at += 5 + length;
+        }
+        assert_eq!(at, wire.len(), "every record parsed whole: {wire:?}");
     }
 }

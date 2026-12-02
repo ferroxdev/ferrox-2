@@ -19,7 +19,7 @@ pub fn profiles_from_config(configured: &[Profile]) -> io::Result<Vec<Profile>> 
         ));
     }
 
-    let mut profiles = Vec::with_capacity(configured.len());
+    let mut profiles: Vec<Profile> = Vec::with_capacity(configured.len());
     for profile in configured {
         if profile.username.is_empty() {
             return Err(io::Error::new(
@@ -41,6 +41,16 @@ pub fn profiles_from_config(configured: &[Profile]) -> io::Result<Vec<Profile>> 
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "profile field is longer than the protocol carries",
+            ));
+        }
+        if let Some(seen) = profiles
+            .iter()
+            .find(|seen| seen.username == profile.username && seen.uuid == profile.uuid)
+            && seen != profile
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "profiles share a username and UUID but differ",
             ));
         }
         profiles.push(profile.clone());
@@ -168,5 +178,21 @@ mod tests {
             read_login_success(&unsigned).expect_err("unsigned").kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn a_conflicting_profile_is_rejected() {
+        let first = profile("SignedUser");
+        let mut second = profile("SignedUser");
+        second.textures_signature = "a-different-signature".to_owned();
+        let error = profiles_from_config(&[first, second]).expect_err("conflict");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn an_identical_profile_may_be_repeated() {
+        let profiles = profiles_from_config(&[profile("SignedUser"), profile("SignedUser")])
+            .expect("identical entries weight selection");
+        assert_eq!(profiles.len(), 2);
     }
 }
