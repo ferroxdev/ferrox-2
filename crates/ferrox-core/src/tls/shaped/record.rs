@@ -480,6 +480,11 @@ impl<C: Chain> Cbc<C> {
         self.seq = self.seq.wrapping_add(1);
         let header = [kind, 0x03, 0x03, (plain >> 8) as u8, plain as u8];
         let expected = kdf::sign(&self.mac_key, &[&seq, &header, &content[..plain]]);
+        burn_mac_blocks(
+            self.mac,
+            mac_blocks(self.mac, content.len() - mac_len - 1)
+                .saturating_sub(mac_blocks(self.mac, plain)),
+        );
         tag_is(expected.as_ref(), &content[plain..plain + mac_len])?;
         if !valid {
             return Err(TlsError::Other("record failed authentication".to_owned()));
@@ -796,6 +801,38 @@ fn padding(content: &[u8], mac_len: usize) -> (usize, bool) {
     ((pad & usize::from(ok).wrapping_neg()) + 1, ok == 1)
 }
 
+/// The SHA blocks one HMAC of `13 + plain` bytes costs, key block and outer digest included.
+fn mac_blocks(mac: Mac, plain: usize) -> usize {
+    let inner = 64 + 13 + plain;
+    let outer = 64 + mac.len();
+    (inner + 9).div_ceil(64) + (outer + 9).div_ceil(64)
+}
+
+/// Burns the compression work a shorter MAC input saved, so every padding value at one record
+/// length performs the same number of SHA blocks before the tag decides.
+fn burn_mac_blocks(mac: Mac, blocks: usize) {
+    if blocks == 0 {
+        return;
+    }
+    let block = [0u8; 64];
+    match mac {
+        Mac::Sha1 => {
+            let mut state = [0u32; 5];
+            for _ in 0..blocks {
+                sha1::block_api::compress(&mut state, &[block]);
+            }
+            std::hint::black_box(state);
+        }
+        Mac::Sha256 => {
+            let mut state = [0u32; 8];
+            for _ in 0..blocks {
+                sha2::block_api::compress256(&mut state, &[block]);
+            }
+            std::hint::black_box(state);
+        }
+    }
+}
+
 fn keyed(suite: Suite, key: &[u8]) -> LessSafeKey {
     let algorithm = match suite {
         Suite::Aes128GcmSha256 | Suite::EcdheAes128GcmSha256 | Suite::RsaAes128GcmSha256 => {
@@ -951,6 +988,22 @@ pub(crate) fn open12_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The burned work closes the gap between a short MAC input and the longest one at the same
+    /// record length, so every padding value costs the same block count.
+    #[test]
+    fn cbc_mac_work_is_flat_across_padding() {
+        for mac in [Mac::Sha1, Mac::Sha256] {
+            let max = mac_blocks(mac, 255);
+            for plain in 0..=255 {
+                let real = mac_blocks(mac, plain);
+                assert!(real <= max, "{mac:?} at {plain}");
+                assert_eq!(real + (max - real), max);
+            }
+            burn_mac_blocks(mac, 0);
+            burn_mac_blocks(mac, 3);
+        }
+    }
 
     #[cfg_attr(miri, ignore = "reaches ring's CPUID FFI through the record KDF")]
     #[test]

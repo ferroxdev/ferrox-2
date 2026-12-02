@@ -382,7 +382,7 @@ impl<S: Stream> Server<S> {
         )
         .ok_or(TlsError::NoSharedCipher)?;
         let suite = Suite::from_id(suite_id)
-            .filter(|suite| !suite.is_tls13())
+            .filter(|suite| !suite.is_tls13() && !suite.is_rc4())
             .ok_or(TlsError::NoSharedCipher)?;
         self.key = Some(key);
         self.suite = Some(suite_id);

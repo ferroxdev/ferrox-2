@@ -178,9 +178,15 @@ impl Hello {
         self.msg = self.encode(None);
     }
 
-    /// Replaces the hello's cipher list, the field a config's `cipherSuites` owns.
+    /// Replaces the hello's cipher list, the field a config's `cipherSuites` owns; a live hello drops RC4, the canonical oracle keeps it.
     pub(crate) fn set_ciphers(&mut self, ciphers: &[u16]) {
-        self.ciphers = Some(ciphers.to_vec());
+        self.ciphers = Some(
+            ciphers
+                .iter()
+                .copied()
+                .filter(|&id| self.canonical || !crate::tls::cipher_suites::is_rc4(id))
+                .collect(),
+        );
         self.msg = self.encode(None);
     }
 
