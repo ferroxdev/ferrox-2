@@ -4025,15 +4025,18 @@ fn uuid_v4() -> String {
     getrandom::fill(&mut bytes).unwrap_or_default();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut out = String::with_capacity(36);
-    for (i, byte) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out.push('-');
+    uuid_text(&bytes)
+}
+
+fn uuid_text(bytes: &[u8; 16]) -> String {
+    let mut out = Vec::with_capacity(36);
+    for (group, span) in [(0, 4), (4, 2), (6, 2), (8, 2), (10, 6)] {
+        if group > 0 {
+            out.push(b'-');
         }
-        out.push(b"0123456789abcdef"[usize::from(byte >> 4)] as char);
-        out.push(b"0123456789abcdef"[usize::from(byte & 0xf)] as char);
+        ferrox_core::hex::encode_into(&bytes[group..group + span], &mut out);
     }
-    out
+    String::from_utf8(out).expect("hex digits and hyphens are ASCII")
 }
 
 /// The packet-up and stream-up dial: a GET downlink beside the upload half, both under one session id (dialer.go:411).
@@ -7959,5 +7962,87 @@ mod tests {
         );
         assert_eq!(window.bytes().len(), 64, "the whole packet is the window");
         assert_eq!(window.parts(), &[(0, 64)]);
+    }
+}
+
+#[cfg(test)]
+mod uuid_cost {
+    #[inline(never)]
+    fn uuid_table(bytes: &[u8; 16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::uuid_text(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn uuid_push(bytes: &[u8; 16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(bytes);
+            let mut out = String::with_capacity(36);
+            for (i, byte) in bytes.iter().enumerate() {
+                if matches!(i, 4 | 6 | 8 | 10) {
+                    out.push('-');
+                }
+                out.push(b"0123456789abcdef"[usize::from(byte >> 4)] as char);
+                out.push(b"0123456789abcdef"[usize::from(byte & 0xf)] as char);
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_uuid_hex_is_one_table_walk() {
+        let bytes = [
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        assert_eq!(uuid_table(&bytes, 4), uuid_push(&bytes, 4));
+        assert_eq!(
+            super::uuid_text(&bytes),
+            "12345678-9abc-def0-1122-334455667788"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chunked_cost {
+    #[inline(never)]
+    fn chunked_octet(value: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if super::has_chunked(std::hint::black_box(value)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn chunked_window(value: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if std::hint::black_box(value)
+                .as_bytes()
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+            {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_chunked_scan_costs_one_mask_a_word() {
+        let mut value = "x".repeat(200);
+        assert_eq!(chunked_octet(&value, 4), chunked_window(&value, 4));
+        value.push_str("chunked");
+        assert_eq!(chunked_octet(&value, 4), chunked_window(&value, 4));
+        let upper = "CHUNKED".to_owned();
+        assert_eq!(chunked_octet(&upper, 4), chunked_window(&upper, 4));
     }
 }

@@ -458,10 +458,18 @@ impl SlidingWindow {
             if diff > 128 {
                 diff = 128;
             }
-            let mut idx = self.last >> 6;
-            for _ in 0..diff {
-                idx = (idx + 1) & 127;
-                self.ring[idx as usize] = 0;
+            let start = ((self.last >> 6) + 1) & 127;
+            let count = diff as usize;
+            if count == 128 {
+                self.ring.fill(0);
+            } else if count > 0 {
+                let end = start as usize + count;
+                if end <= 128 {
+                    self.ring[start as usize..end].fill(0);
+                } else {
+                    self.ring[start as usize..].fill(0);
+                    self.ring[..end - 128].fill(0);
+                }
             }
             self.last = id;
         }
@@ -813,5 +821,78 @@ mod tests {
             eih_xor_word(&mut word, &hash, 4096),
             eih_xor_byte(&mut byte, &hash, 4096)
         );
+    }
+}
+
+#[cfg(test)]
+mod window_fill_cost {
+    use super::SlidingWindow;
+
+    fn stepped(id: u64, round: usize) -> u64 {
+        id.wrapping_add((round as u64) << 6)
+    }
+
+    #[inline(never)]
+    fn window_fill(id: u64, rounds: usize) -> usize {
+        let mut window = SlidingWindow::new();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            window.add(stepped(id, round));
+            total = total.wrapping_add(window.ring[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn window_loop(id: u64, rounds: usize) -> usize {
+        let mut window = SlidingWindow::new();
+        let mut total = 0usize;
+        for round in 0..rounds {
+            let id = stepped(id, round);
+            if id > window.last {
+                let mut diff = (id >> 6).wrapping_sub(window.last >> 6);
+                if diff > 128 {
+                    diff = 128;
+                }
+                let mut idx = window.last >> 6;
+                for _ in 0..diff {
+                    idx = (idx + 1) & 127;
+                    window.ring[idx as usize] = 0;
+                }
+                window.last = id;
+            }
+            let block = ((id >> 6) & 127) as usize;
+            window.ring[block] |= 1 << (id & 63);
+            total = total.wrapping_add(window.ring[0] as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_window_clear_is_the_word_walk() {
+        for id in [0u64, 64, 128, 1 << 13, (1 << 13) + 63, (1 << 13) + 64] {
+            assert_eq!(window_fill(id, 8), window_loop(id, 8), "id {id}");
+        }
+        let mut filled = SlidingWindow::new();
+        let mut walked = SlidingWindow::new();
+        for round in 0..8 {
+            filled.add(stepped(0, round));
+            let id = stepped(0, round);
+            if id > walked.last {
+                let mut diff = (id >> 6).wrapping_sub(walked.last >> 6);
+                if diff > 128 {
+                    diff = 128;
+                }
+                let mut idx = walked.last >> 6;
+                for _ in 0..diff {
+                    idx = (idx + 1) & 127;
+                    walked.ring[idx as usize] = 0;
+                }
+                walked.last = id;
+            }
+            walked.ring[((id >> 6) & 127) as usize] |= 1 << (id & 63);
+        }
+        assert_eq!(filled.ring, walked.ring);
+        assert_eq!(filled.last, walked.last);
     }
 }

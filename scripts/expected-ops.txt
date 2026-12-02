@@ -217,7 +217,12 @@ append_pem 562
 # Re-blessed 50557894 by math-31: rebased onto f5bc09a1, whose qclass CWE fix
 # changes the decide probe's parse; the one-pass answer is already in the row
 # above. ops.yml run 46788408768.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557894 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 50557874 by the math-34 app-side probes: the dns parse is unchanged
+# (its own file is identical to fa4fd523), but the shared ferrox-app test binary
+# carries four new probe modules and the xhttp/xdrive/warp call-site edits, and
+# thin-LTO moves this row by 20 Ir. Same bytes, same draws, same writes. ops.yml
+# run 46943027194.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557874 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
@@ -388,7 +393,11 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # branch rebased onto ce26e56: 256 hellos, 10 instructions fewer than the 349989
 # the hello gate left, same bytes, same draws, same writes. ops.yml run
 # 44245430676.
-ferrox_core::finalmask::tests::merged_hello_probe 371996 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
+# Re-blessed 382492 after d962a310 added the zero-width hello cut skip (an empty
+# record is refused): the same 256 hellos now run the `to == from` test and the
+# segment bump on every cut, same bytes, same draws, same writes. The row was
+# 371996 from b5b89423; this is the audit fix's own cost. ops.yml run 46924866804.
+ferrox_core::finalmask::tests::merged_hello_probe 382492 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
 # through `spare_capacity_mut` and one `copy_nonoverlapping` per field so no
