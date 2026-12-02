@@ -8443,8 +8443,8 @@ enum RequestStep {
 
 /// Reads what the frame layer hands over without blocking the lane, decoding the header the moment its
 /// last byte lands; the payload behind it rides back on the reader for the relay.
-fn prelude_vless_ws(
-    reader: &mut crate::ws::WsReader<Connection>,
+fn prelude_vless_ws<R: std::io::Read>(
+    reader: &mut crate::ws::WsReader<R>,
     accum: &mut Vec<u8>,
     users: &[VlessUser],
     freedom: bool,
@@ -14515,18 +14515,52 @@ fn serve_session_ws<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'stati
             |reader| reader.set_handshake_budget(None),
         );
     }
-    let mut creader = creader;
-    creader.set_handshake_budget(Some(Instant::now() + budgets::handshake()));
-    let decoded = decode_request_gated(
-        &mut creader,
-        |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, false),
-        direct_request_resolve,
+    // The 101 is on the wire, so the header read parks on a relay lane and frees the setup lane behind it.
+    let deadline = Instant::now() + budgets::handshake();
+    let users: VlessUsers = Arc::from(users);
+    let mut creader = Some(creader);
+    let mut cwriter = Some(cwriter);
+    let mut accum = Vec::new();
+    lane_pool::submit(
+        Box::new(move || {
+            let outcome = {
+                let reader = creader.as_mut().expect("one session ws prelude");
+                prelude_vless_ws(reader, &mut accum, &users, freedom)
+            };
+            match outcome {
+                Prelude::Decoded(got, flow, cmd, target, kind) => {
+                    let reader = creader.take().expect("one session ws prelude");
+                    let writer = cwriter.take().expect("one session ws prelude");
+                    finish_session_ws(
+                        reader,
+                        writer,
+                        &users,
+                        freedom,
+                        (got, flow, cmd, target, kind),
+                    );
+                    Next::Done
+                }
+                Prelude::Drop => Next::Done,
+                Prelude::More => {
+                    if Instant::now() >= deadline {
+                        Next::Done
+                    } else {
+                        Next::Idle
+                    }
+                }
+            }
+        }),
+        Box::new(|| {}),
     );
-    creader.set_handshake_budget(None);
-    let Some((got, flow, cmd, target, kind)) = decoded else {
-        echo_trace("session ws vless decode refused");
-        return;
-    };
+}
+
+fn finish_session_ws<R: Read + Send + 'static>(
+    creader: crate::ws::WsReader<R>,
+    cwriter: crate::ws::WsWriter,
+    users: &[VlessUser],
+    freedom: bool,
+    (got, flow, cmd, target, kind): ([u8; 16], Flow, u8, SocketAddr, TargetKind),
+) {
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer = cwriter.clone();
