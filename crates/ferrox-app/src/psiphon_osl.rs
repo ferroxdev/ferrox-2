@@ -455,48 +455,20 @@ fn interpolate_shares(points: &[(u8, &[u8])], at: usize) -> u8 {
     value
 }
 
-const LOG: [u8; 256] = {
-    let mut log = [0u8; 256];
-    let mut value = 1u8;
-    let mut power = 0u8;
-    while power < 255 {
-        log[value as usize] = power;
-        let carry = value & 0x80;
-        value <<= 1;
-        if carry != 0 {
-            value ^= 0x1b;
+fn mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            product ^= a;
         }
-        power += 1;
-    }
-    log
-};
-
-const EXP: [u8; 512] = {
-    let mut exp = [0u8; 512];
-    let mut value = 1u8;
-    let mut power = 0usize;
-    while power < 255 {
-        exp[power] = value;
-        let carry = value & 0x80;
-        value <<= 1;
+        let carry = a & 0x80;
+        a <<= 1;
         if carry != 0 {
-            value ^= 0x1b;
+            a ^= 0x1b;
         }
-        power += 1;
+        b >>= 1;
     }
-    let mut at = 255usize;
-    while at < 510 {
-        exp[at] = exp[at - 255];
-        at += 1;
-    }
-    exp
-};
-
-fn mul(a: u8, b: u8) -> u8 {
-    if a == 0 || b == 0 {
-        return 0;
-    }
-    EXP[usize::from(LOG[usize::from(a)]) + usize::from(LOG[usize::from(b)])]
+    product
 }
 
 fn divide(a: u8, b: u8) -> u8 {
@@ -507,10 +479,17 @@ fn divide(a: u8, b: u8) -> u8 {
 }
 
 fn inverse(value: u8) -> u8 {
-    if value == 0 {
-        return 0;
+    let mut result = 1u8;
+    let mut base = value;
+    let mut exponent = 254u16;
+    while exponent > 0 {
+        if exponent & 1 != 0 {
+            result = mul(result, base);
+        }
+        base = mul(base, base);
+        exponent >>= 1;
     }
-    EXP[255 - usize::from(LOG[usize::from(value)])]
+    result
 }
 
 #[cfg(test)]
@@ -604,72 +583,6 @@ mod tests {
     fn a_single_share_is_the_secret() {
         let secret = vec![7u8; 32];
         assert_eq!(combine(&[Some(secret.clone())]), secret);
-    }
-
-    fn mul_bit(mut a: u8, mut b: u8) -> u8 {
-        let mut product = 0u8;
-        for _ in 0..8 {
-            if b & 1 != 0 {
-                product ^= a;
-            }
-            let carry = a & 0x80;
-            a <<= 1;
-            if carry != 0 {
-                a ^= 0x1b;
-            }
-            b >>= 1;
-        }
-        product
-    }
-
-    fn inverse_bit(value: u8) -> u8 {
-        let mut result = 1u8;
-        let mut base = value;
-        let mut exponent = 254u16;
-        while exponent > 0 {
-            if exponent & 1 != 0 {
-                result = mul_bit(result, base);
-            }
-            base = mul_bit(base, base);
-            exponent >>= 1;
-        }
-        result
-    }
-
-    #[test]
-    fn the_gf_tables_answer_every_product_and_inverse() {
-        for a in 0..=255u8 {
-            assert_eq!(inverse(a), inverse_bit(a), "inverse of {a}");
-            for b in 0..=255u8 {
-                assert_eq!(mul(a, b), mul_bit(a, b), "{a} * {b}");
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn gf_mul_table(pairs: &[(u8, u8)]) -> u8 {
-        let mut product = 0u8;
-        for &(a, b) in pairs {
-            product ^= mul(a, b);
-        }
-        product
-    }
-
-    #[inline(never)]
-    fn gf_mul_bit(pairs: &[(u8, u8)]) -> u8 {
-        let mut product = 0u8;
-        for &(a, b) in pairs {
-            product ^= mul_bit(a, b);
-        }
-        product
-    }
-
-    #[test]
-    fn the_gf_multiply_is_a_table_lookup_instead_of_a_bit_walk() {
-        let pairs: Vec<(u8, u8)> = (0..64u8)
-            .map(|at| (at.wrapping_mul(7) | 1, at.wrapping_mul(13) | 1))
-            .collect();
-        assert_eq!(gf_mul_table(&pairs), gf_mul_bit(&pairs));
     }
 
     #[test]
