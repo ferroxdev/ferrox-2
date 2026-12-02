@@ -23,11 +23,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A handshake body split into records no wider than the plaintext limit; an empty body still writes one record.
 fn fragments(body: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let count = body.chunks(MAX_PLAINTEXT).len().max(1);
-    (0..count).map(move |index| {
-        let start = index * MAX_PLAINTEXT;
-        &body[start..(start + MAX_PLAINTEXT).min(body.len())]
-    })
+    let empty = body.is_empty().then_some(body);
+    body.chunks(MAX_PLAINTEXT).chain(empty)
 }
 
 /// The one deadline a shaped handshake runs under, on either side.

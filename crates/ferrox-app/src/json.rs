@@ -323,7 +323,7 @@ fn write_canonical_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-fn write_string(text: &str, out: &mut String) {
+pub(crate) fn write_string(text: &str, out: &mut String) {
     out.push('"');
     let bytes = text.as_bytes();
     let mut at = 0usize;

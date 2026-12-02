@@ -66,21 +66,27 @@ fn foxy_edge_row(edge: &ferrox_core::foxy::Candidate, reading: Option<u64>) -> S
 }
 
 /// The one row writer for both listing modes, so a quote or newline in a catalogue name cannot break the JSON.
-#[allow(clippy::cast_precision_loss)]
 fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> String {
-    let mut fields = Vec::with_capacity(5);
-    fields.push(("host".to_owned(), Json::Str(edge.host.to_string())));
-    fields.push(("port".to_owned(), Json::Num(f64::from(edge.port))));
-    fields.push(("city".to_owned(), Json::Str(edge.city.clone())));
-    fields.push(("country".to_owned(), Json::Str(edge.country.clone())));
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(128);
+    out.push_str("{\"host\":");
+    crate::json::write_string(&edge.host, &mut out);
+    out.push_str(",\"port\":");
+    let _ = write!(out, "{}", edge.port);
+    out.push_str(",\"city\":");
+    crate::json::write_string(&edge.city, &mut out);
+    out.push_str(",\"country\":");
+    crate::json::write_string(&edge.country, &mut out);
     if let FoxyReading::Measured(reading) = reading {
-        fields.push((
-            "ms".to_owned(),
-            reading.map_or(Json::Null, |ms| Json::Num(ms as f64)),
-        ));
+        out.push_str(",\"ms\":");
+        match reading {
+            Some(ms) => {
+                let _ = write!(out, "{ms}");
+            }
+            None => out.push_str("null"),
+        }
     }
-    let mut out = String::new();
-    crate::json::write(&Json::Obj(fields), &mut out);
+    out.push('}');
     out
 }
 
