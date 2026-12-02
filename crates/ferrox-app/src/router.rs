@@ -5819,16 +5819,66 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
     {
         push(PathBuf::from(dir));
     }
+    let home = std::env::var_os("HOME");
     if let Some(dir) = std::env::var_os("FERROX_CONF_DIR") {
         push(PathBuf::from(dir));
-    } else if let Some(home) = std::env::var_os("HOME") {
+    } else if let Some(home) = &home {
         push(PathBuf::from(home).join(".config").join("ferrox"));
+    }
+    if let Some(home) = &home {
+        push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("xray"),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("xray"),
+            );
+            push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Ferrox"),
+            );
+            push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Ferrox")
+                    .join("assets"),
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = std::env::var_os("APPDATA") {
+        push(PathBuf::from(&dir).join("Ferrox"));
+        push(PathBuf::from(&dir).join("Ferrox").join("assets"));
+        push(PathBuf::from(&dir).join("xray"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        push(PathBuf::from(&dir).join("Ferrox"));
+        push(PathBuf::from(&dir).join("Ferrox").join("assets"));
+        push(PathBuf::from(&dir).join("xray"));
     }
     if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
         push(PathBuf::from(dir).join("ferrox"));
     }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        push(PathBuf::from(dir).join("xray"));
+    }
     push(PathBuf::from("."));
     for fallback in [
+        "/opt/homebrew/share/xray/",
+        "/opt/homebrew/etc/xray/",
+        "/usr/local/etc/xray/",
+        "/etc/xray/",
         "/usr/local/share/xray/",
         "/usr/share/xray/",
         "/opt/share/xray/",
