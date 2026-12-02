@@ -53,6 +53,7 @@ pub(crate) fn print_foxy_edges(ping: bool) {
 }
 
 /// The measured row a pinged listing prints: a number of milliseconds, or the null an unanswered edge earns.
+#[cfg(test)]
 fn foxy_edge_row(edge: &ferrox_core::foxy::Candidate, reading: Option<u64>) -> String {
     foxy_edge_json(edge, Some(reading))
 }
