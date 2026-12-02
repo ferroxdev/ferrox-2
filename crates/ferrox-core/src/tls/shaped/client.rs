@@ -1096,6 +1096,9 @@ impl<S: Stream> Session<S> {
                     };
                 }
                 Ok(n) => self.inbuf.truncate(at + n),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    self.inbuf.truncate(at);
+                }
                 Err(error) if TlsError::is_timeout(&error) => {
                     self.inbuf.truncate(at);
                     return Err(TlsError::Timeout);
@@ -1121,17 +1124,20 @@ impl<S: Stream> Session<S> {
     /// where the transport wrote it, so the plaintext the caller gets costs no second buffer.
     fn read_direct(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         let mut header = [0u8; 5];
-        let n = match self.io.read_vectored(&mut [
-            std::io::IoSliceMut::new(&mut header),
-            std::io::IoSliceMut::new(buf),
-        ]) {
-            Ok(0) => {
-                self.eof = true;
-                return Ok(0);
+        let n = loop {
+            match self.io.read_vectored(&mut [
+                std::io::IoSliceMut::new(&mut header[..]),
+                std::io::IoSliceMut::new(&mut buf[..]),
+            ]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(n) => break n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if TlsError::is_timeout(&error) => return Err(TlsError::Timeout),
+                Err(error) => return Err(TlsError::from(error)),
             }
-            Ok(n) => n,
-            Err(error) if TlsError::is_timeout(&error) => return Err(TlsError::Timeout),
-            Err(error) => return Err(TlsError::from(error)),
         };
         let mut got = n.saturating_sub(5);
         if n < 5 {
@@ -4104,14 +4110,22 @@ mod tests {
         let mut wire = Vec::new();
         record::seal13(&mut sender, APPLICATION, b"resume", &mut wire).expect("seals");
         let header: [u8; 5] = wire[..5].try_into().expect("header");
-        let mut session = tls13_session(InterruptAfterHeader {
-            header,
-            body: wire[5..].to_vec(),
-            state: 0,
-            at: 0,
-        });
-        let mut buf = vec![0u8; RECORD_READ];
-        let got = session.read(&mut buf).expect("reads through the interrupt");
-        assert_eq!(&buf[..got], b"resume");
+        for direct in [false, true] {
+            let mut session = tls13_session(InterruptAfterHeader {
+                header,
+                body: wire[5..].to_vec(),
+                state: 0,
+                at: 0,
+            });
+            let mut small = [0u8; 8];
+            let mut large = vec![0u8; RECORD_READ];
+            let buf = if direct {
+                &mut large[..]
+            } else {
+                &mut small[..]
+            };
+            let got = session.read(buf).expect("reads through the interrupt");
+            assert_eq!(&buf[..got], b"resume");
+        }
     }
 }
