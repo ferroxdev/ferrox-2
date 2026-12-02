@@ -1264,11 +1264,11 @@ fn split_deferred<R: Read, W: crate::proxy::FrameWrite + 'static>(
 }
 
 fn has_chunked(value: &str) -> bool {
-    let mut tokens = value.split(',').map(str::trim).filter(|t| !t.is_empty());
-    tokens
-        .next()
-        .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
-        && tokens.next().is_none()
+    let bytes = value.as_bytes();
+    if ferrox_core::foxy::octet_in(bytes, 0, b',').is_some() {
+        return false;
+    }
+    value.trim().eq_ignore_ascii_case("chunked")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8025,10 +8025,11 @@ mod chunked_cost {
     fn chunked_window(value: &str, rounds: usize) -> usize {
         let mut hits = 0usize;
         for _ in 0..rounds {
-            if std::hint::black_box(value)
-                .as_bytes()
-                .windows(7)
-                .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+            let value = std::hint::black_box(value);
+            let bytes = value.as_bytes();
+            if !bytes.iter().any(|byte| *byte == b',')
+                && bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                && value.trim().eq_ignore_ascii_case("chunked")
             {
                 hits = hits.wrapping_add(1);
             }
