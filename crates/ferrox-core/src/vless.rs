@@ -1015,7 +1015,7 @@ fn uuid_bytes(uuid: &str) -> [u8; 16] {
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
-    if s.find('%').is_none() {
+    if bytes.iter().position(|&byte| byte == b'%').is_none() {
         return s.to_owned();
     }
     let mut out = Vec::with_capacity(bytes.len());

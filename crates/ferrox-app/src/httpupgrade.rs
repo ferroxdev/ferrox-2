@@ -216,7 +216,7 @@ fn write_switch_answer<W: Write>(write: &mut W, key: &str) -> Option<()> {
 fn path_matches(target: &str, path: &str) -> bool {
     let base = target.split_once('?').map_or(target, |(base, _)| base);
     let bytes = base.as_bytes();
-    let Some(first) = base.find('%') else {
+    let Some(first) = bytes.iter().position(|&byte| byte == b'%') else {
         return bytes == path.as_bytes();
     };
     let path = path.as_bytes();
