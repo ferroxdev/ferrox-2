@@ -1903,6 +1903,7 @@ pub(crate) fn wire_buffer() -> Vec<u8> {
 }
 
 /// Seal one chunk where its plaintext already lies: length into the slot's headroom, tag into its tailroom. The caller keeps the chunk's own length, so a batch can group the chunks of several caller parts without moving a boundary.
+#[inline]
 fn seal_chunk(
     cipher: &mut Cipher,
     buf: &mut [u8],
