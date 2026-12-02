@@ -124,6 +124,9 @@ impl Client {
         body: Option<&str>,
         watch: Option<&RequestWatch>,
     ) -> Option<String> {
+        if self.cleartext_credential(token) {
+            return None;
+        }
         let _scope = RequestScope(watch);
         let mut stream = match watch {
             Some(watch) => self
@@ -195,6 +198,11 @@ impl Client {
 
     fn is_https(&self) -> bool {
         self.scheme == "https"
+    }
+
+    /// A bearer is never written to a plaintext rendezvous: no request line, no events stream.
+    fn cleartext_credential(&self, token: &str) -> bool {
+        !self.is_https() && !token.is_empty()
     }
 
     /// `POST /v1/{id}/` with the locals this side announces, answered with `{session_id, ttl}`.
@@ -307,6 +315,9 @@ impl Client {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         on_connect: impl FnOnce(TcpStream) -> bool,
     ) -> Option<EventStream> {
+        if self.cleartext_credential(session) {
+            return None;
+        }
         let (mut stream, _) = self.open_with_timeout(Some(Duration::from_secs(60)), on_connect)?;
         let host_header = self.host_header();
         let path = join_path(id, "events");
@@ -1734,6 +1745,48 @@ mod tests {
         assert!(same_host("2001:db8::1", "2001:db8::1"));
         assert!(!same_host("192.0.2.1", "192.0.2.2"));
         assert!(!same_host("192.0.2.1", "example.test"));
+    }
+
+    #[test]
+    fn a_cleartext_rendezvous_never_receives_a_bearer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let client = Client {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            token: "realm-token".to_owned(),
+        };
+        assert!(
+            client
+                .exchange("POST", "/v1/slot", "realm-token", None)
+                .is_none(),
+            "a cleartext credential is refused"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "nothing was dialled before the refusal"
+        );
+        let client = Client {
+            token: String::new(),
+            ..client
+        };
+        assert!(
+            client
+                .open_events(
+                    "slot",
+                    "session-id",
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    |_| true,
+                )
+                .is_none(),
+            "a cleartext session bearer is refused"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "the events request was refused before a dial"
+        );
     }
 
     /// The pending punch still reads its own hello and hands the source to the waiter.

@@ -2034,7 +2034,14 @@ fn fetch_origin(
     peer: Option<&str>,
 ) -> Option<hysteria::OriginResponse> {
     let (scheme, rest) = url.split_once("://")?;
-    let head = origin_request(request, rest, rewrite_host, x_forwarded, peer);
+    let head = origin_request(
+        request,
+        rest,
+        rewrite_host,
+        x_forwarded,
+        peer,
+        scheme == "http",
+    );
     match scheme {
         "unix" | "http" => exchange_plain(scheme, rest, &head),
         "https" => exchange_tls(rest, &head, insecure),
@@ -2111,6 +2118,7 @@ fn origin_request(
     rewrite_host: bool,
     x_forwarded: bool,
     peer: Option<&str>,
+    withhold_credentials: bool,
 ) -> Vec<u8> {
     let host = if rewrite_host || request.authority.is_empty() {
         authority
@@ -2132,7 +2140,7 @@ fn origin_request(
     let _ = write!(&mut head, "Host: {host}\r\n");
     let mut has_content_length = false;
     for (name, value) in &request.headers {
-        if is_hop_by_hop(name) {
+        if is_hop_by_hop(name) || (withhold_credentials && is_credential_header(name)) {
             continue;
         }
         has_content_length |= name.eq_ignore_ascii_case("content-length");
@@ -2151,6 +2159,11 @@ fn origin_request(
     head.extend_from_slice(b"\r\n");
     head.extend_from_slice(&request.body);
     head
+}
+
+/// Browser credentials a plaintext origin must not receive, since the cover hop is not encrypted.
+fn is_credential_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
 }
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
@@ -3315,6 +3328,31 @@ pub(crate) fn serve_prepared(
 mod tests {
     use super::*;
     use crate::quic::MAX_DATAGRAM;
+
+    #[test]
+    fn a_plain_http_origin_is_not_handed_browser_credentials() {
+        let request = hysteria::H3Request {
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            authority: "origin.test".to_owned(),
+            headers: vec![
+                ("Cookie".to_owned(), "session=1".to_owned()),
+                ("Authorization".to_owned(), "Bearer secret".to_owned()),
+                ("X-Keep".to_owned(), "yes".to_owned()),
+            ],
+            body: Vec::new(),
+        };
+        let plain = origin_request(&request, "origin.test", false, false, None, true);
+        let plain = String::from_utf8(plain).expect("head");
+        assert!(!plain.contains("Cookie:"), "{plain}");
+        assert!(!plain.contains("Authorization:"), "{plain}");
+        assert!(plain.contains("X-Keep: yes"), "{plain}");
+
+        let tls = origin_request(&request, "origin.test", false, false, None, false);
+        let tls = String::from_utf8(tls).expect("head");
+        assert!(tls.contains("Cookie: session=1"), "{tls}");
+        assert!(tls.contains("Authorization: Bearer secret"), "{tls}");
+    }
 
     #[test]
     fn a_head_reply_keeps_its_client_method() {

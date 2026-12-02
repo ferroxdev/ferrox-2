@@ -1310,10 +1310,20 @@ fn parse_reply(
                 ));
             }
         }
-        at = at
-            .checked_add(4)
-            .filter(|at| *at <= reply.len())
+        let tail = reply
+            .get(at..at + 4)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS question"))?;
+        if index == 0 && question_match != QuestionMatch::None {
+            let kind = u16::from_be_bytes([tail[0], tail[1]]);
+            let class = u16::from_be_bytes([tail[2], tail[3]]);
+            if kind != record || class != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DNS question changed",
+                ));
+            }
+        }
+        at += 4;
     }
     let queried = match (question_match, sent_name) {
         (QuestionMatch::None, _) | (_, None) => None,
@@ -1848,6 +1858,21 @@ mod tests {
         assert!(
             super::parse_reply(id, &reply, 1, Some(&sent[..]), super::QuestionMatch::Exact)
                 .is_err()
+        );
+    }
+
+    #[test]
+    /// A reply that echoes a different question type is refused rather than cached for this one.
+    fn a_changed_question_type_is_refused() {
+        let id = [0x12, 0x34];
+        let name = b"\x07psiphon\x04test\x00";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&id);
+        reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 28, 0, 1]);
+        assert!(
+            super::parse_reply(id, &reply, 1, Some(name), super::QuestionMatch::Exact).is_err()
         );
     }
 

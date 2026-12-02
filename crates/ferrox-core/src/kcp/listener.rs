@@ -60,7 +60,20 @@ struct ClientSocket {
 
 static CLIENTS: Mutex<Vec<Arc<ClientSocket>>> = Mutex::new(Vec::new());
 
+fn peer_rejected(config: &Config, remote: SocketAddr) -> bool {
+    config
+        .filters
+        .iter()
+        .any(|filter| filter.rejects(Some(remote.ip())))
+}
+
 fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocket>> {
+    if peer_rejected(config, remote) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kcp dial peer rejected by source filter",
+        ));
+    }
     let mut clients = CLIENTS.lock().unwrap();
     if let Some(client) = clients
         .iter()
@@ -213,6 +226,13 @@ pub fn dial_with(
     conv: u16,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Arc<Connection>> {
+    if peer_rejected(&config, addr) {
+        stop.store(true, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kcp dial peer rejected by source filter",
+        ));
+    }
     let local = sock.local_addr().inspect_err(|_| {
         stop.store(true, Ordering::Relaxed);
     })?;
@@ -497,6 +517,40 @@ mod tests {
         );
         assert_eq!(counts.allocs, 1, "the room is one buffer");
         assert_eq!(room.len(), DATAGRAM_MAX, "and it is the whole datagram");
+    }
+
+    fn rejecting_loopback() -> Config {
+        use crate::finalmask::{IpSets, SourceFilter};
+        let loopback = "127.0.0.1".parse().expect("address");
+        Config {
+            filters: vec![SourceFilter::new(
+                IpSets::new(vec![(vec![(loopback, loopback)], false)]),
+                IpSets::default(),
+            )],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn a_filtered_peer_is_refused_before_a_dial() {
+        let config = rejecting_loopback();
+        let remote = SocketAddr::from(([127, 0, 0, 1], 9));
+        let error = dial(remote, config.clone(), fresh_conversation()).expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        sock.connect(remote).expect("connect");
+        let stop = Arc::new(AtomicBool::new(false));
+        let error = dial_with(
+            sock,
+            remote,
+            config,
+            fresh_conversation(),
+            Arc::clone(&stop),
+        )
+        .expect_err("refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(stop.load(Ordering::Relaxed), "the carrier is stopped");
     }
 
     #[cfg_attr(miri, ignore = "binds loopback UDP sockets and waits")]

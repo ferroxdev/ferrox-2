@@ -144,17 +144,6 @@ impl Ktls {
             if let Some(material) = rx {
                 install_key(fd, TLS_RX, &material)?;
                 ktls.rx = Some(material);
-                let one: libc::c_int = 1;
-                // An optimisation, not a correctness switch: an older kernel still decrypts.
-                unsafe {
-                    libc::setsockopt(
-                        fd,
-                        SOL_TLS,
-                        TLS_RX_EXPECT_NO_PAD,
-                        (&raw const one).cast(),
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    );
-                }
             }
             Ok(ktls)
         }
@@ -301,8 +290,6 @@ const TCP_ULP: libc::c_int = 31;
 const TLS_TX: libc::c_int = 1;
 #[cfg(target_os = "linux")]
 const TLS_RX: libc::c_int = 2;
-#[cfg(target_os = "linux")]
-const TLS_RX_EXPECT_NO_PAD: libc::c_int = 4;
 #[cfg(target_os = "linux")]
 const TLS_SET_RECORD_TYPE: libc::c_int = 1;
 #[cfg(target_os = "linux")]

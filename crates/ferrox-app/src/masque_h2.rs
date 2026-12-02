@@ -10,8 +10,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use ferrox_core::foxy::pin::Pins;
 use ferrox_core::foxy::{connectip, frames};
 use ferrox_core::tls::{CertEntry, ServerKeyKind, TlsConfig, TlsProvider as _, TlsServerConfig};
+use sha2::{Digest as _, Sha256};
 
 use crate::conn::Connection;
 use crate::h2::{self, Decoder};
@@ -2069,6 +2071,8 @@ fn warp_tls(tls_config: &TlsConfig, warp: Option<&masque::Warp>) -> Option<TlsCo
     let warp = warp?;
     let mut config = tls_config.clone();
     config.insecure = true;
+    let pin = ferrox_core::b64::encode(&Sha256::digest(warp.public_key()));
+    config.spki_pins = Pins::parse([format!("sha256/{pin}")]);
     config.client_cert = Some(Arc::new(CertEntry {
         cert_chain: vec![warp.certificate().to_vec()],
         key_der: warp.key().to_vec(),

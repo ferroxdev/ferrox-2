@@ -278,6 +278,13 @@ fn h3_read_chunk(limit: bool) -> usize {
     if limit { LIMITED_READ_CHUNK } else { 16 * 1024 }
 }
 
+fn quic_verification_supported(meek: &Meek) -> Result<(), String> {
+    if meek.verify_server_names.is_empty() && meek.verify_pins.is_empty() {
+        return Ok(());
+    }
+    Err("psiphon meek: QUIC cannot enforce verifyServerNames or verifyPins".to_owned())
+}
+
 /// One server entry's meek front.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -360,6 +367,7 @@ pub(crate) fn connect_inproxy(
     limit_buffer_sizes: bool,
 ) -> Result<TcpStream, String> {
     let transport = if meek.quic {
+        quic_verification_supported(meek)?;
         stream.set_timeout(Some(timeout));
         let server_name = if meek.disable_sni {
             String::new()
@@ -435,6 +443,7 @@ pub(crate) fn connect_inproxy_quic(
     limit_buffer_sizes: bool,
 ) -> Result<TcpStream, String> {
     let transport = if meek.quic {
+        quic_verification_supported(meek)?;
         stream.set_timeout(Some(timeout));
         let server_name = if meek.disable_sni {
             String::new()
@@ -1264,6 +1273,7 @@ impl MeekHttp {
     #[allow(clippy::too_many_lines)]
     fn open_once(&mut self, address: SocketAddr, deadline: Instant) -> Result<(), String> {
         if self.meek.quic && self.proxy.is_none() {
+            quic_verification_supported(&self.meek)?;
             let sni = if self.meek.disable_sni {
                 String::new()
             } else {
@@ -1717,6 +1727,17 @@ mod tests {
         let address = listener.local_addr().expect("dead front address");
         drop(listener);
         address
+    }
+
+    #[test]
+    fn quic_refuses_verification_it_cannot_apply() {
+        let mut entry = entry();
+        assert!(quic_verification_supported(&entry).is_ok());
+        entry.verify_server_names.push("front.example".to_owned());
+        assert!(quic_verification_supported(&entry).is_err());
+        entry.verify_server_names.clear();
+        entry.verify_pins.push("pin".to_owned());
+        assert!(quic_verification_supported(&entry).is_err());
     }
 
     #[test]

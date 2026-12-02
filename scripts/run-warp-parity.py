@@ -9,6 +9,7 @@ import os
 import pathlib
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -91,36 +92,22 @@ def cert_spki(cert_path):
 
 
 def edge_spki(edge, sni):
-    """Read the edge's leaf certificate and return its SubjectPublicKeyInfo as base64."""
+    """Read the edge's verified leaf certificate and return its SubjectPublicKeyInfo as base64."""
     host, _, port = edge.rpartition(":")
     if not host:
         host, port = edge, "443"
     try:
-        result = run(
-            [
-                "openssl", "s_client", "-connect", f"{host}:{port}", "-servername", sni,
-                "-showcerts",
-            ],
-            timeout=60,
-            cwd=".",
-        )
-    except subprocess.CalledProcessError as error:
-        fail(f"the Cloudflare edge at {edge} presented no certificate: {error.stderr.strip()[:400]}")
-    blocks = []
-    inside = False
-    for line in result.stdout.splitlines():
-        if line == "-----BEGIN CERTIFICATE-----":
-            inside = True
-        if inside:
-            blocks.append(line)
-        if line == "-----END CERTIFICATE-----":
-            inside = False
-            break
-    if not blocks:
+        with socket.create_connection((host, int(port)), timeout=60) as raw:
+            context = ssl.create_default_context()
+            with context.wrap_socket(raw, server_hostname=sni) as tls:
+                certificate = tls.getpeercert(binary_form=True)
+    except (OSError, ValueError, ssl.SSLError) as error:
+        fail(f"the Cloudflare edge at {edge} presented no verified certificate: {error}")
+    if not certificate:
         fail("the Cloudflare edge presented no certificate")
     path = pathlib.Path("target/warp-parity/edge.pem")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(blocks) + "\n")
+    path.write_text(ssl.DER_cert_to_PEM_cert(certificate))
     return cert_spki(path)
 
 

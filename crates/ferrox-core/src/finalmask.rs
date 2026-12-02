@@ -1185,14 +1185,18 @@ fn same_family(ip: IpAddr, other: IpAddr) -> bool {
 }
 
 fn between(ip: IpAddr, start: IpAddr, end: IpAddr) -> bool {
-    let (ip, start, end) = (ip.to_canonical(), start.to_canonical(), end.to_canonical());
-    match (ip, start, end) {
-        (IpAddr::V4(ip), IpAddr::V4(start), IpAddr::V4(end)) => {
-            u32::from(ip) >= u32::from(start) && u32::from(ip) <= u32::from(end)
-        }
-        (IpAddr::V6(ip), IpAddr::V6(start), IpAddr::V6(end)) => {
-            u128::from(ip) >= u128::from(start) && u128::from(ip) <= u128::from(end)
-        }
+    let (ip, start) = (ip.to_canonical(), start.to_canonical());
+    match (ip, start) {
+        (IpAddr::V4(ip), IpAddr::V4(start)) => match end.to_canonical() {
+            IpAddr::V4(end) => u32::from(ip) >= u32::from(start) && u32::from(ip) <= u32::from(end),
+            IpAddr::V6(_) => false,
+        },
+        (IpAddr::V6(ip), IpAddr::V6(start)) => match end {
+            IpAddr::V4(_) => false,
+            IpAddr::V6(end) => {
+                u128::from(ip) >= u128::from(start) && u128::from(ip) <= u128::from(end)
+            }
+        },
         _ => false,
     }
 }
@@ -1702,6 +1706,18 @@ mod tests {
         assert!(!set.matches("2001:db8::1".parse().expect("ip")));
         assert!(set.matches("198.51.100.1".parse().expect("ip")));
         assert!(!set.matches("192.0.2.5".parse().expect("ip")));
+    }
+
+    #[test]
+    fn an_ipv6_range_keeps_its_family_when_its_endpoint_is_mapped() {
+        let set = IpSets::new(vec![(
+            vec![(
+                "::".parse::<IpAddr>().expect("start"),
+                "::ffff:ffff:ffff".parse::<IpAddr>().expect("end"),
+            )],
+            false,
+        )]);
+        assert!(set.matches("::1".parse().expect("ip")));
     }
 
     #[test]
