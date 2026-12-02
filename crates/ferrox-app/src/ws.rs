@@ -390,6 +390,18 @@ impl<R: Read> WsReader<R> {
         self.handshake = until;
     }
 
+    /// Puts decoded payload already taken out by a prelude ahead of the frames still buffered, so the
+    /// relay behind a fully drained header reads its first bytes instead of losing them.
+    pub(crate) fn prepend(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut ahead = bytes;
+        ahead.extend_from_slice(&self.early[self.eat..]);
+        self.early = ahead;
+        self.eat = 0;
+    }
+
     /// Drops the consumed prefix, so a window that must not compact can still start small.
     fn compact(&mut self) {
         // Delivery is frame by frame, so bytes behind the cursor are dead even while a message remains open.

@@ -8240,9 +8240,16 @@ fn serve_vless_inner(
             Some(decryption) => serve_vless_encrypted_raw(stream, users, freedom, decryption),
             None => serve_vless_raw(stream, users, freedom, fallbacks),
         },
-        Carrier::Ws { path, .. } => {
-            serve_vless_ws(stream, users, path, freedom, decryption.cloned().as_deref());
-        }
+        Carrier::Ws { path, .. } => match shared {
+            Some(shared) => serve_vless_ws_parked(
+                stream,
+                VlessUsers::clone(shared),
+                path,
+                freedom,
+                decryption.cloned(),
+            ),
+            None => serve_vless_ws(stream, users, path, freedom, decryption.cloned().as_deref()),
+        },
         Carrier::HttpUpgrade { path, host, .. } => {
             serve_vless_httpupgrade(
                 stream,
@@ -8307,24 +8314,9 @@ fn serve_vless_ws(
     };
     let mut reader = reader;
     if let Some(decryption) = decryption {
-        let close = writer.clone();
-        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.close());
-        return serve_sealed_carried_with(
-            reader,
-            writer,
-            users,
-            freedom,
-            decryption,
-            close,
-            |reader| {
-                reader.set_handshake_budget(Some(Instant::now() + budgets::handshake()));
-                reader.set_poll(Some(RELAY_POLL));
-            },
-            |reader| reader.set_handshake_budget(Some(Instant::now() + budgets::handshake())),
-            |reader| reader.set_handshake_budget(None),
-        );
+        serve_vless_ws_sealed(reader, writer, users, freedom, decryption);
+        return;
     }
-    // Past the upgrade the frame layer retries timeouts itself, so bound it by wall clock and poll the socket.
     let Some((got, flow, cmd, target, kind)) = under_handshake(&mut reader, |read| {
         decode_request_gated(
             read,
@@ -8334,6 +8326,169 @@ fn serve_vless_ws(
     }) else {
         return;
     };
+    finish_vless_ws(
+        reader,
+        writer,
+        users,
+        freedom,
+        (got, flow, cmd, target, kind),
+    );
+}
+
+fn serve_vless_ws_sealed(
+    reader: crate::ws::WsReader<Connection>,
+    writer: crate::ws::WsWriter,
+    users: &[VlessUser],
+    freedom: bool,
+    decryption: &ferrox_core::vless_encryption::Server,
+) {
+    let close = writer.clone();
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.close());
+    serve_sealed_carried_with(
+        reader,
+        writer,
+        users,
+        freedom,
+        decryption,
+        close,
+        |reader| {
+            reader.set_handshake_budget(Some(Instant::now() + budgets::handshake()));
+            reader.set_poll(Some(RELAY_POLL));
+        },
+        |reader| reader.set_handshake_budget(Some(Instant::now() + budgets::handshake())),
+        |reader| reader.set_handshake_budget(None),
+    );
+}
+
+/// The opening header read parked on the relay pool: the peer answers the `101` on its own clock, so a
+/// lane that timed out hands its turn back instead of holding a worker through the silence.
+fn serve_vless_ws_parked(
+    stream: Connection,
+    users: VlessUsers,
+    path: &str,
+    freedom: bool,
+    decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
+) {
+    let Some((reader, writer)) = crate::ws::accept(stream, path) else {
+        return;
+    };
+    if let Some(decryption) = decryption {
+        serve_vless_ws_sealed(reader, writer, &users, freedom, decryption.as_ref());
+        return;
+    }
+    let deadline = Instant::now() + budgets::handshake();
+    let mut reader = Some(reader);
+    let mut writer = Some(writer);
+    let mut accum = Vec::new();
+    lane_pool::submit(
+        Box::new(move || {
+            let outcome = {
+                let reader = reader.as_mut().expect("one vless ws prelude");
+                reader.set_poll(Some(RELAY_POLL));
+                prelude_vless_ws(reader, &mut accum, &users, freedom)
+            };
+            match outcome {
+                Prelude::Decoded(got, flow, cmd, target, kind) => {
+                    let reader = reader.take().expect("one vless ws prelude");
+                    let writer = writer.take().expect("one vless ws prelude");
+                    finish_vless_ws(
+                        reader,
+                        writer,
+                        &users,
+                        freedom,
+                        (got, flow, cmd, target, kind),
+                    );
+                    Next::Done
+                }
+                Prelude::Drop => Next::Done,
+                Prelude::More => {
+                    if Instant::now() >= deadline {
+                        Next::Done
+                    } else {
+                        Next::Idle
+                    }
+                }
+            }
+        }),
+        Box::new(|| {}),
+    );
+}
+
+enum Prelude {
+    Decoded([u8; 16], Flow, u8, SocketAddr, TargetKind),
+    More,
+    Drop,
+}
+
+enum RequestStep {
+    Decoded([u8; 16], Flow, u8, SocketAddr, TargetKind, usize),
+    Incomplete,
+    Drop,
+}
+
+/// Reads what the frame layer hands over without blocking the lane, decoding the header the moment its
+/// last byte lands; the payload behind it rides back on the reader for the relay.
+fn prelude_vless_ws(
+    reader: &mut crate::ws::WsReader<Connection>,
+    accum: &mut Vec<u8>,
+    users: &[VlessUser],
+    freedom: bool,
+) -> Prelude {
+    loop {
+        match step_vless_ws(accum, users, freedom) {
+            RequestStep::Decoded(got, flow, cmd, target, kind, consumed) => {
+                reader.prepend(accum.split_off(consumed));
+                return Prelude::Decoded(got, flow, cmd, target, kind);
+            }
+            RequestStep::Drop => return Prelude::Drop,
+            RequestStep::Incomplete => {}
+        }
+        match reader.read_window() {
+            Ok(window) => {
+                if window.is_empty() {
+                    return Prelude::Drop;
+                }
+                for &(at, len) in window.parts() {
+                    accum.extend_from_slice(&window.bytes()[at..at + len]);
+                }
+            }
+            Err(error) if is_timeout(&error) => return Prelude::More,
+            Err(error) if is_driven_yield(&error) => return Prelude::More,
+            Err(_) => return Prelude::Drop,
+        }
+    }
+}
+
+fn step_vless_ws(accum: &[u8], users: &[VlessUser], freedom: bool) -> RequestStep {
+    let mut cursor = std::io::Cursor::new(accum);
+    let gated = decode_request_gated(
+        &mut cursor,
+        |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, false),
+        direct_request_resolve,
+    );
+    let consumed = cursor.position() as usize;
+    if let Some((got, flow, cmd, target, kind)) = gated {
+        RequestStep::Decoded(got, flow, cmd, target, kind, consumed)
+    } else {
+        let mut whole = std::io::Cursor::new(accum);
+        let mut scratch = [0u8; ferrox_core::vless::REQUEST_MAX];
+        if ferrox_core::vless::decode_request(&mut whole, &mut scratch).is_some()
+            || accum.len() >= ferrox_core::vless::REQUEST_MAX
+        {
+            RequestStep::Drop
+        } else {
+            RequestStep::Incomplete
+        }
+    }
+}
+
+fn finish_vless_ws(
+    mut reader: crate::ws::WsReader<Connection>,
+    writer: crate::ws::WsWriter,
+    users: &[VlessUser],
+    freedom: bool,
+    (got, flow, cmd, target, kind): ([u8; 16], Flow, u8, SocketAddr, TargetKind),
+) {
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer_writer = writer.clone();
@@ -97373,6 +97528,191 @@ mod accept_proxy_protocol_tests {
         assert!(
             got.starts_with(b"HTTP/1.1 101"),
             "the upgrade after a PROXY v2 header was not answered: {got:?}"
+        );
+    }
+
+    /// One plaintext ws inbound with no proxy protocol, for a raw client that frames its own bytes.
+    fn plain_ws_inbound(port: u16, path: &str) -> Json {
+        crate::json::parse(&format!(
+            r#"{{"protocol":"vless","port":{port},"settings":{{"clients":[{{"id":"{ID}"}}]}},
+                "streamSettings":{{"network":"ws","wsSettings":{{"path":"{path}"}}}}}}"#
+        ))
+        .expect("parses")
+    }
+
+    /// The client side of one masked binary ws frame.
+    fn write_ws_binary(stream: &mut Connection, payload: &[u8]) {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x82);
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | len as u8);
+        } else if u16::try_from(len).is_ok() {
+            frame.push(0x80 | 0x7E);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 0x7F);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(at, &byte)| byte ^ mask[at & 3]),
+        );
+        stream.write_all(&frame).expect("writes a ws frame");
+    }
+
+    /// The payload of the next ws data frames, unmasked, until `need` bytes are collected.
+    fn read_ws_binary(stream: &mut Connection, need: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < need {
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).expect("reads a ws head");
+            let opcode = head[0] & 0x0F;
+            let mut len = usize::from(head[1] & 0x7F);
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).expect("reads a ws length");
+                len = usize::from(u16::from_be_bytes(ext));
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).expect("reads a ws length");
+                len = usize::try_from(u64::from_be_bytes(ext)).expect("a ws length");
+            }
+            let mask = (head[1] & 0x80 != 0).then(|| {
+                let mut key = [0u8; 4];
+                stream.read_exact(&mut key).expect("reads a ws mask");
+                key
+            });
+            let mut data = vec![0u8; len];
+            stream.read_exact(&mut data).expect("reads a ws payload");
+            if let Some(key) = mask {
+                for (at, byte) in data.iter_mut().enumerate() {
+                    *byte ^= key[at & 3];
+                }
+            }
+            match opcode {
+                0x0..=0x2 => out.extend_from_slice(&data),
+                0x8 => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// A VLESS request split so its last byte of header lands in a second ws frame: the prelude
+    /// must ride the gap as `More` and decode the moment the tail arrives, never treating the
+    /// inter-frame pause as an empty read and dropping the session.
+    #[test]
+    fn a_vless_ws_header_split_across_ws_frames_is_decoded() {
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("binds the echo");
+        let echo_addr = echo.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts");
+            let mut buf = [0u8; 256];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let port = free_port();
+        assert!(serve_vless_inbound(
+            &format!("127.0.0.1:{port}"),
+            &plain_ws_inbound(port, "/x"),
+            true,
+            "test",
+            &crate::reverse::Portals::default(),
+            None
+        ));
+        let mut client = dial(port);
+        client.write_all(UPGRADE).expect("writes the upgrade");
+        let head = read_head(&mut client);
+        assert!(
+            head.starts_with(b"HTTP/1.1 101"),
+            "the ws upgrade was not answered: {head:?}"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let id = uuid_bytes(ID).expect("id");
+        let header = vless_header(&id, 1, &Destination::from(echo_addr));
+        let split = header.len() / 2;
+        write_ws_binary(&mut client, &header[..split]);
+        std::thread::sleep(Duration::from_millis(15));
+        write_ws_binary(&mut client, &header[split..]);
+        std::thread::sleep(Duration::from_millis(5));
+        let payload = b"a header split across two frames";
+        write_ws_binary(&mut client, payload);
+        let got = read_ws_binary(&mut client, payload.len() + 2);
+        assert_eq!(
+            &got[..2],
+            &[0, 0],
+            "the VLESS response header leads the relay"
+        );
+        assert_eq!(&got[2..2 + payload.len()], payload.as_slice());
+    }
+
+    /// A client that upgrades and then sends no VLESS request must be torn down once the opening
+    /// read's handshake deadline passes: the parked prelude's re-invoke clock (`now + idle`) is the
+    /// only thing that fires it, so an unarmed or absent park clock would hold the slot forever.
+    #[test]
+    fn a_silent_vless_ws_client_is_torn_down_within_the_handshake_budget() {
+        if !crate::conn::in_a_quiet_process(
+            "proxy::accept_proxy_protocol_tests::a_silent_vless_ws_client_is_torn_down_within_the_handshake_budget",
+        ) {
+            return;
+        }
+        crate::budgets::apply_config(&crate::config::Budgets {
+            handshake: Some(Duration::from_millis(400)),
+            ..crate::config::Budgets::default()
+        });
+        let port = free_port();
+        assert!(serve_vless_inbound(
+            &format!("127.0.0.1:{port}"),
+            &plain_ws_inbound(port, "/x"),
+            true,
+            "test",
+            &crate::reverse::Portals::default(),
+            None
+        ));
+        let mut client = dial(port);
+        client.write_all(UPGRADE).expect("writes the upgrade");
+        let head = read_head(&mut client);
+        assert!(
+            head.starts_with(b"HTTP/1.1 101"),
+            "the ws upgrade was not answered: {head:?}"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("timeout");
+        let mut buf = [0u8; 64];
+        let closed = loop {
+            match client.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break false;
+                }
+                Err(_) => break true,
+            }
+        };
+        assert!(
+            closed,
+            "a ws client that upgraded and sent no VLESS request outlived the handshake budget"
         );
     }
 }
