@@ -964,6 +964,44 @@ mod tests {
     }
 
     #[test]
+    fn decode_path_keeps_every_escape_shape_the_byte_form_kept() {
+        fn before(text: &str) -> Option<Vec<u8>> {
+            let bytes = text.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while let Some(byte) = bytes.get(at) {
+                if *byte != b'%' {
+                    out.push(*byte);
+                    at += 1;
+                    continue;
+                }
+                let high = hex_digit(*bytes.get(at + 1)?)?;
+                let low = hex_digit(*bytes.get(at + 2)?)?;
+                out.push(high * 16 + low);
+                at += 3;
+            }
+            Some(out)
+        }
+        let alphabet = *b"%41zA";
+        let mut buf = [b' '; 6];
+        for len in 0..=6usize {
+            for code in 0..alphabet.len().pow(u32::try_from(len).expect("fits")) {
+                let mut rest = code;
+                for slot in &mut buf[..len] {
+                    *slot = alphabet[rest % alphabet.len()];
+                    rest /= alphabet.len();
+                }
+                let text = std::str::from_utf8(&buf[..len]).expect("ascii");
+                assert_eq!(
+                    decode_path(text).map(|path| path.into_owned()),
+                    before(text),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_framed_response_body_is_consumed_before_the_tunnel_bytes() {
         let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n\r\nerrornext";
         let (mut reader, _write) = connect_split(

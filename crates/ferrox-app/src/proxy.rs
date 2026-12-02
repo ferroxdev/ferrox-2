@@ -98356,4 +98356,24 @@ mod scan_cost {
         assert_eq!(crlf_probe(&chunk, 4), 400);
         assert_eq!(crlf_fold(&chunk, 4), 400);
     }
+
+    #[test]
+    fn the_grown_blank_line_agrees_with_the_windows_walk_at_every_step() {
+        fn before(head: &[u8], scanned: &mut usize) -> bool {
+            let from = head.len().min(*scanned).saturating_sub(1);
+            *scanned = head.len();
+            head[from..].windows(2).any(|pair| pair == b"\n\n")
+        }
+        let body = b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nsecond\n\nrest";
+        let mut grown = 0usize;
+        let mut walked = 0usize;
+        for end in 0..=body.len() {
+            let head = &body[..end];
+            assert_eq!(
+                grew_blank_line(head, &mut grown),
+                before(head, &mut walked),
+                "at {end}"
+            );
+        }
+    }
 }

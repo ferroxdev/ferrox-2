@@ -7456,6 +7456,39 @@ mod tests {
     }
 
     #[test]
+    fn percent_decode_keeps_every_escape_shape_the_byte_form_kept() {
+        fn before(bytes: &[u8]) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while let Some(byte) = bytes.get(at) {
+                if *byte != b'%' {
+                    out.push(*byte);
+                    at += 1;
+                    continue;
+                }
+                let high = (*bytes.get(at + 1)? as char).to_digit(16)?;
+                let low = (*bytes.get(at + 2)? as char).to_digit(16)?;
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            Some(out)
+        }
+        let alphabet = *b"%41zA";
+        let mut buf = [b' '; 6];
+        for len in 0..=6usize {
+            for code in 0..alphabet.len().pow(u32::try_from(len).expect("fits")) {
+                let mut rest = code;
+                for slot in &mut buf[..len] {
+                    *slot = alphabet[rest % alphabet.len()];
+                    rest /= alphabet.len();
+                }
+                let bytes = &buf[..len];
+                assert_eq!(percent_decode(bytes), before(bytes), "{bytes:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_udp_pass_is_a_bearer_secret_or_a_basic_credential() {
         let spec = ServerSpec::from(&inbound(
             r#"{"users":[{"email":"u@example.com","pass":"p"}],"address":["10.14.0.1/24"]}"#,

@@ -340,3 +340,7 @@ shadowsocks-2022  shadowsocks2022::tests::the_udp_eih_xor_costs_the_word_and_not
 # The gecko per-source cap: one map read, against the walk of every key.
 carrier-quic  quic::tests::the_gecko_source_count_reads_one_entry_instead_of_walking_the_table  ferrox_app::quic::tests::gecko_source_walk
 carrier-quic  quic::tests::the_gecko_source_count_reads_one_entry_instead_of_walking_the_table  ferrox_app::quic::tests::gecko_source_map
+
+# The trojan percent decode: the run copy, against the per-octet push.
+trojan  trojan::tests::the_percent_decode_copies_the_run_between_escapes  ferrox_core::trojan::tests::percent_run
+trojan  trojan::tests::the_percent_decode_copies_the_run_between_escapes  ferrox_core::trojan::tests::percent_byte

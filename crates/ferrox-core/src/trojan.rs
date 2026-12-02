@@ -360,30 +360,34 @@ mod tests {
         assert_eq!(key("").len(), 56);
     }
 
+    #[inline(never)]
+    fn percent_run(text: &str) -> String {
+        percent_decode(text)
+    }
+
+    #[inline(never)]
+    fn percent_byte(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%'
+                && at + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+            {
+                out.push(hi << 4 | lo);
+                at += 3;
+                continue;
+            }
+            out.push(bytes[at]);
+            at += 1;
+        }
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
     #[test]
     fn percent_decode_keeps_every_escape_shape_the_byte_form_kept() {
-        fn before(text: &str) -> String {
-            let bytes = text.as_bytes();
-            if !bytes.contains(&b'%') {
-                return text.to_owned();
-            }
-            let mut out = Vec::with_capacity(bytes.len());
-            let mut at = 0;
-            while at < bytes.len() {
-                if bytes[at] == b'%'
-                    && at + 2 < bytes.len()
-                    && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
-                {
-                    out.push(hi << 4 | lo);
-                    at += 3;
-                    continue;
-                }
-                out.push(bytes[at]);
-                at += 1;
-            }
-            String::from_utf8(out)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-        }
         let alphabet = *b"%41zA";
         let mut buf = [b' '; 6];
         for len in 0..=6usize {
@@ -394,9 +398,15 @@ mod tests {
                     rest /= alphabet.len();
                 }
                 let text = std::str::from_utf8(&buf[..len]).expect("ascii");
-                assert_eq!(percent_decode(text), before(text), "{text:?}");
+                assert_eq!(percent_decode(text), percent_byte(text), "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_percent_decode_copies_the_run_between_escapes() {
+        let input = format!("{}%20tail", "a".repeat(512));
+        assert_eq!(percent_run(&input), percent_byte(&input));
     }
 
     #[test]

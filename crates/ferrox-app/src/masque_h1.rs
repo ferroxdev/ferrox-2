@@ -353,6 +353,7 @@ impl Client {
     /// Split pending capsules, handle each, and answer the survivors.
     fn pump(&mut self) {
         let bytes = std::mem::take(&mut self.wire.pending);
+        self.wire.scanned = 0;
         let mut capsules = std::mem::take(&mut self.capsules);
         capsules.extend_from_slice(&bytes);
         let mut at = self.capsule_at;
@@ -669,6 +670,7 @@ impl Session {
     /// Split pending capsules, forward packets, and answer requests.
     fn pump(&mut self, wire: &mut Wire) {
         let bytes = std::mem::take(&mut wire.pending);
+        wire.scanned = 0;
         self.capsules.extend_from_slice(&bytes);
         let mut answers = Vec::new();
         while let Some((used, capsule)) =
