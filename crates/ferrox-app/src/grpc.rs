@@ -1166,6 +1166,13 @@ impl<R: Read> GrpcReader<R> {
                 format!("gRPC status {status}"),
             ));
         }
+        // A dialed response that disconnects before its trailers still owes a status: the peer ended the transport, not the call.
+        if !self.server && !self.remote_end && self.grpc_status.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "gRPC response ended without a status",
+            ));
+        }
         Ok(None)
     }
 }
@@ -4399,6 +4406,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_dialed_response_without_trailers_is_a_failure() {
+        let mut reader = new_reader(
+            std::io::Cursor::new(Vec::new()),
+            new_shared(Box::new(NullSink)),
+            false,
+            "",
+            "",
+            1,
+            CREDIT_AT,
+        );
+        reader.answered = true;
+        assert!(
+            reader.read_window().is_err(),
+            "a dialed gRPC response that ends without a status is a failure"
+        );
+    }
+
+    #[test]
+    fn a_dialed_response_that_ends_after_its_messages_without_trailers_is_a_failure() {
+        let mut reader = dial(&[(0, message(b"ping"))]);
+        let mut got = [0u8; 8];
+        assert_eq!(reader.read(&mut got).expect("reads"), 4);
+        let error = reader
+            .read(&mut got)
+            .expect_err("a completed message without trailers still owes a status");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_served_request_without_trailers_is_a_clean_end() {
+        let mut reader = new_reader(
+            std::io::Cursor::new(Vec::new()),
+            new_shared(Box::new(NullSink)),
+            true,
+            "",
+            "",
+            1,
+            CREDIT_AT,
+        );
+        reader.answered = true;
+        assert!(
+            reader.read_window().is_ok(),
+            "a served request that ends without trailers is a clean request end"
+        );
+    }
+
     /// The witness for `carrier-grpc payload-staging-copies-per-byte-read 0`: a body is read onto the end of the buffer the caller is served from, over the three shapes a body can arrive in.
     #[test]
     fn a_body_never_lands_in_a_second_buffer() {
@@ -5675,13 +5729,12 @@ mod tests {
         body.push(0xFF);
         let mut reader = dial(&[(F_END, body)]);
         let mut got = [0u8; 8];
-        assert_eq!(reader.read(&mut got).expect("reads"), 0);
+        let error = reader
+            .read(&mut got)
+            .expect_err("an undecodable END_STREAM is not a normal end");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(reader.eof);
-        mark_reader_dead(&mut reader);
-        assert!(
-            reader.shared.dead.load(Ordering::SeqCst),
-            "an undecodable END_STREAM was recorded as a normal end"
-        );
+        assert!(!reader.remote_end);
     }
 
     /// The control frames the write half needs still arrive after the read half ends: a `WINDOW_UPDATE`
@@ -6197,7 +6250,10 @@ mod tests {
         body.truncate(body.len() - 2);
         let mut reader = dial(&[(F_END, body)]);
         let mut got = [0u8; 8];
-        assert_eq!(reader.read(&mut got).expect("reads"), 0);
+        let error = reader
+            .read(&mut got)
+            .expect_err("a message cut off by END_STREAM is not a delivery");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(reader.eof);
     }
 

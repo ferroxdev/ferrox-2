@@ -2549,7 +2549,11 @@ impl Engine {
         if data.is_empty() {
             return Ok(());
         }
-        self.crypto_recv[space].insert(offset, data.to_vec());
+        let buffered = self.crypto_recv[space].entry(offset).or_default();
+        if data.len() > buffered.len() {
+            buffered.clear();
+            buffered.extend_from_slice(data);
+        }
         loop {
             let next = self.crypto_next[space];
             let Some(offset) = self.crypto_recv[space].keys().next().copied() else {
@@ -3263,6 +3267,18 @@ mod tests {
         assert_eq!(engine.crypto_recv[INITIAL].len(), 0);
         assert_eq!(engine.ack_seen[INITIAL].len(), 0);
         assert!(!engine.ack_pending[INITIAL]);
+    }
+
+    #[test]
+    fn a_shorter_crypto_retransmission_keeps_the_buffered_range() {
+        let mut engine = test_engine();
+        engine.feed_crypto(INITIAL, 4, b"long").expect("feeds");
+        engine.feed_crypto(INITIAL, 4, b"ab").expect("feeds");
+        assert_eq!(
+            engine.crypto_recv[INITIAL].get(&4).map(Vec::as_slice),
+            Some(&b"long"[..]),
+            "a retransmission at the same offset must not drop buffered bytes"
+        );
     }
 
     #[test]

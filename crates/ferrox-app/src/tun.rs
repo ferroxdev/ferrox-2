@@ -2128,9 +2128,13 @@ impl SendWindow {
         self.wake();
     }
 
+    fn acknowledged(&self) -> u32 {
+        (self.state.load(SeqCst) >> 32) as u32
+    }
+
     #[cfg(test)]
     fn cursor(&self) -> u32 {
-        (self.state.load(SeqCst) >> 32) as u32
+        self.acknowledged()
     }
 
     fn close(&self) {
@@ -3596,9 +3600,11 @@ impl Handler {
             let Some(flow) = self.flows.table().get(&key).cloned() else {
                 return Ok(());
             };
-            // A forged report names a segment this handler never sent; the quote's sequence has to sit inside what has already gone out.
+            // A forged report names a segment this handler never sent; the quote's sequence has to sit inside the outstanding range, from the first unacknowledged byte up to what the device handed out.
             let sent = flow.snd_nxt.load(Relaxed);
-            if seq == sent || sent.wrapping_sub(seq) > u32::MAX / 2 {
+            let una = flow.send.acknowledged();
+            let ahead = sent.wrapping_sub(seq);
+            if seq.wrapping_sub(una) >= 1u32 << 31 || ahead == 0 || ahead >= 1u32 << 31 {
                 return Ok(());
             }
             if let Some(mtu) = reported_mtu(ip.protocol, body) {
@@ -4562,6 +4568,71 @@ mod tests {
         assert_eq!(key.destination_port, 443);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_icmp_error_behind_the_acknowledged_cursor_is_ignored() {
+        let (a, b) = unix_socketpair().unwrap();
+        let _peer = b;
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+
+        let quote = |seq: u32| {
+            let quoted = build_tcp_packet(
+                ([10, 0, 0, 2], 8080),
+                ([10, 0, 0, 1], 44444),
+                seq,
+                5000,
+                FLAG_ACK,
+                4096,
+                b"",
+            );
+            let mut body = vec![3, 0, 0, 0, 0, 0, 0, 0];
+            body.extend_from_slice(&quoted[..IPV4_HEADER + 8]);
+            body
+        };
+        let packet = |body: &[u8]| {
+            let len = IPV4_HEADER + body.len();
+            let mut out = vec![0u8; len];
+            out[0] = 0x45;
+            out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+            out[8] = 64;
+            out[9] = ICMP_PROTO;
+            out[12..16].copy_from_slice(&[10, 0, 0, 2]);
+            out[16..20].copy_from_slice(&[10, 0, 0, 1]);
+            out[IPV4_HEADER..].copy_from_slice(body);
+            let sum = ipv4_checksum(&out[..IPV4_HEADER]);
+            out[10..12].copy_from_slice(&sum.to_be_bytes());
+            out
+        };
+
+        let body = quote(1_500);
+        let (key, seq) = icmp_error_flow(ICMP_PROTO, &body).unwrap();
+        assert_eq!(seq, 1_500);
+        let flow = Flow {
+            send: Arc::new(SendWindow::new(2_000, 65_535)),
+            ..test_flow(5_000, 3_000)
+        };
+        handler.flows.table().insert(key, flow.into());
+        handler.dispatch(&packet(&body)).unwrap();
+        assert!(
+            handler.flows.table().contains_key(&key),
+            "a quote at or behind the acknowledged cursor must not reset the flow"
+        );
+
+        let body = quote(2_500);
+        let (key, _) = icmp_error_flow(ICMP_PROTO, &body).unwrap();
+        let flow = Flow {
+            send: Arc::new(SendWindow::new(2_000, 65_535)),
+            ..test_flow(5_000, 3_000)
+        };
+        handler.flows.table().insert(key, flow.into());
+        handler.dispatch(&packet(&body)).unwrap();
+        assert!(
+            !handler.flows.table().contains_key(&key),
+            "an ICMP error inside the outstanding range still ends the flow"
+        );
+    }
+
     #[test]
     fn a_path_mtu_report_names_the_segment_size_left_for_the_path() {
         let v4 = [3, 4, 0, 0, 0, 0, 0x04, 0xb0];
@@ -5344,14 +5415,9 @@ mod tests {
             handler.flows.table().get(&key).unwrap().mss.load(Relaxed),
             (DEFAULT_MTU - IPV4_HEADER - 20) as u32
         );
-        let sent = handler
-            .flows
-            .table()
-            .get(&key)
-            .unwrap()
-            .snd_nxt
-            .load(Relaxed)
-            .wrapping_sub(1);
+        let flow = handler.flows.table().get(&key).unwrap().clone();
+        let sent = flow.snd_nxt.load(Relaxed);
+        flow.snd_nxt.store(sent.wrapping_add(100), Relaxed);
 
         let quoted = build_tcp_packet(
             (endpoint.0, 8080),
@@ -5421,14 +5487,9 @@ mod tests {
             handler.flows.table().get(&key).unwrap().mss.load(Relaxed),
             (DEFAULT_MTU - IPV6_HEADER - 20) as u32
         );
-        let sent = handler
-            .flows
-            .table()
-            .get(&key)
-            .unwrap()
-            .snd_nxt
-            .load(Relaxed)
-            .wrapping_sub(1);
+        let flow = handler.flows.table().get(&key).unwrap().clone();
+        let sent = flow.snd_nxt.load(Relaxed);
+        flow.snd_nxt.store(sent.wrapping_add(100), Relaxed);
 
         let quoted = build_ipv6_tcp_packet(
             (endpoint, 8080),
