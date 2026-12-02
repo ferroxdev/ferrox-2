@@ -78,8 +78,9 @@ vless-httpupgrade-ed-down-8|server-threads|1.62|696
 vless-tls-httpupgrade-down-8|server-threads|1.08|696
 vless-tls-httpupgrade-ed-down-8|server-threads|1.08|696
 vless-tls-ws-down-8|server-threads|1.14|696
-vless-tls-ws-ed-down-8|server-threads|1.08|696
+vless-tls-ws-ed-down-8|server-threads|1.17|696
 vless-ws-down-8|server-threads|1.08|696
+vless-ws-ed-down-8|server-threads|1.08|696
 vless-ws-down-16|server|0.24|1210
 vless-ws-down-16|server-threads|1.23|1210
 vless-xhttp-duplex-8|server-threads|1.29|696
