@@ -496,7 +496,10 @@ def env_for(
     env = dict(os.environ)
     env["FERROX_CONF_DIR"] = str(state)
     env["FERROX_STATE_DIR"] = str(state)
-    env["FERROX_BIN"] = shutil.which("true") or "/bin/true"
+    fake_lane = state / "fake-vpn-lane"
+    env["FERROX_BIN"] = (
+        str(fake_lane) if fake_lane.exists() else (shutil.which("true") or "/bin/true")
+    )
     path = f"{fake_networksetup(state)}:{env.get('PATH', '')}"
     if darwin:
         bin_dir = state / "fake-darwin-bin"
@@ -3028,6 +3031,7 @@ def check_proxy_cleanup(state: pathlib.Path) -> int:
         return 1
     env_b = env_for(state_b)
     env_b["FERROX_STATE_DIR"] = str(state)
+    env_b["FERROX_BIN"] = str(state / "fake-vpn-lane")
     down = run(["down", "--all"], env_b)
     output = down.stdout + down.stderr
     calls = state_b / "networksetup.calls"
