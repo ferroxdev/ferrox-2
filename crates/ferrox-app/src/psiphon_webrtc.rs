@@ -935,6 +935,10 @@ fn nat_mapping(socket: &UdpSocket, target: SocketAddr, deadline: Instant) -> Res
 }
 
 fn mapping_comparison(second: Option<IpAddr>, third: Option<IpAddr>) -> Result<u64, String> {
+    let second = second
+        .ok_or_else(|| "psiphon NAT discovery: second response has no mapped address".to_owned())?;
+    let third = third
+        .ok_or_else(|| "psiphon NAT discovery: third response has no mapped address".to_owned())?;
     Ok(if third == second {
         NAT_MAPPING_ADDRESS_DEPENDENT
     } else {

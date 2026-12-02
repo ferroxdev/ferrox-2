@@ -145,9 +145,11 @@ fn peer_from_json(peer: &Json) -> Result<PeerConfig, String> {
             .and_then(Json::as_str)
             .ok_or("wireguard peer: no `publicKey`")?,
     )?;
-    let preshared = match account.get("preSharedKey").and_then(Json::as_str) {
-        Some(key) if !key.is_empty() => parse_key(key)?,
-        _ => [0u8; 32],
+    let preshared = match account.get("preSharedKey") {
+        None | Some(Json::Null) => [0u8; 32],
+        Some(Json::Str(key)) if key.is_empty() => [0u8; 32],
+        Some(Json::Str(key)) => parse_key(key)?,
+        Some(_) => return Err("wireguard peer: preSharedKey is not a string".to_owned()),
     };
     let endpoints = account
         .get("endpoint")

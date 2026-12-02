@@ -691,6 +691,11 @@ fn device_message(family: u16, name: &str, config: &DeviceConfig) -> io::Result<
             });
         }
     });
+    if msg.bytes.len() > usize::from(u16::MAX) {
+        return Err(io::Error::other(
+            "kernel wireguard: the peer configuration is too large for one netlink message",
+        ));
+    }
     Ok(msg.finish())
 }
 

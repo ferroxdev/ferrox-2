@@ -435,11 +435,12 @@ fn call(lua: &Lua, context: ScriptContext) -> Result<Option<ScriptRoute>, String
     let Some(outbound) = outbound else {
         return Ok(None);
     };
-    let _ = rule;
-    Ok(Some(ScriptRoute {
-        outbound,
-        rule: None,
-    }))
+    let rule = match rule {
+        Value::Nil => None,
+        Value::String(rule) => Some(rule.to_string_lossy()),
+        _ => return Err("routing script ruleTag must be a string".into()),
+    };
+    Ok(Some(ScriptRoute { outbound, rule }))
 }
 
 fn dns_flag(value: &Value, name: &str) -> Result<bool, LuaError> {

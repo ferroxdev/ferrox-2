@@ -3193,9 +3193,9 @@ impl Local {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
-        write(&mut file)?;
+        let written = write(&mut file);
         drop(file);
-        let committed = std::fs::rename(&temp, &full);
+        let committed = written.and_then(|()| std::fs::rename(&temp, &full));
         if committed.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -4388,8 +4388,10 @@ impl Token {
     }
 
     /// Clear the cached token only when it is the one the refused request carried.
-    fn forget_if(&mut self, _used: &str) {
-        self.value.clear();
+    fn forget_if(&mut self, used: &str) {
+        if self.value == used {
+            self.value.clear();
+        }
     }
 }
 

@@ -819,19 +819,30 @@ impl WireGuardOut {
         addrs
     }
 
+    /// Publish one answer, keeping a fresh positive entry a concurrent query installed while this
+    /// one was still waiting: a late negative must not replace a usable address list.
     fn remember(&self, key: String, addrs: &Arc<[IpAddr]>, ttl: u32) {
-        if let Ok(mut cache) = self.resolved.lock() {
-            if cache.len() >= DNS_CACHE {
-                cache.clear();
-            }
-            cache.insert(
-                key,
-                Resolved {
-                    addrs: Arc::clone(addrs),
-                    until: Instant::now() + Duration::from_secs(u64::from(ttl)),
-                },
-            );
+        let now = Instant::now();
+        let Ok(mut cache) = self.resolved.lock() else {
+            return;
+        };
+        if addrs.is_empty()
+            && cache
+                .get(&key)
+                .is_some_and(|entry| !entry.addrs.is_empty() && entry.until > now)
+        {
+            return;
         }
+        if cache.len() >= DNS_CACHE {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            Resolved {
+                addrs: Arc::clone(addrs),
+                until: now + Duration::from_secs(u64::from(ttl)),
+            },
+        );
     }
 
     pub(crate) fn probe(&self, host: &str, _port: u16) -> bool {
@@ -4405,7 +4416,7 @@ mod tests {
 
         let client = DeviceConfig::from_json(
             &crate::json::parse(&format!(
-                r#"{{"secretKey":"{}","address":["10.0.0.2"],"remoteDNS":["127.0.0.1"],"peers":[{{"publicKey":"{}","endpoint":"127.0.0.1:{port}"}}]}}"#,
+                r#"{{"secretKey":"{}","address":["10.0.0.2"],"remoteDNS":["127.0.0.1"],"kernelMode":false,"peers":[{{"publicKey":"{}","endpoint":"127.0.0.1:{port}"}}]}}"#,
                 hex(&client_private),
                 hex(&server_public)
             ))

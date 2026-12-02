@@ -744,7 +744,9 @@ impl QuicStream {
             Some(psk),
             &crate::psiphon_ssh::TlsShape::default(),
             Some(secret),
-            Some(true),
+            // Every offer mints a new session name, so a prior ticket cannot exist: take the
+            // normal handshake instead of asking rustls for early data that can never resume.
+            Some(false),
         )
     }
 
@@ -2287,7 +2289,6 @@ impl Engine {
         if let Err(at) = seen.binary_search(&pn) {
             seen.insert(at, pn);
         }
-        self.ack_pending[space] = true;
         self.handle_frames(space, &packet[header_end..header_end + plain_len], now)?;
         Ok(true)
     }
@@ -2299,6 +2300,9 @@ impl Engine {
             let Some(kind) = get_varint(payload, &mut at) else {
                 break;
             };
+            if !matches!(kind, 0x00 | 0x02 | 0x03) {
+                self.ack_pending[space] = true;
+            }
             match kind {
                 0x00 | 0x01 => {}
                 0x1e if space == ONE_RTT => self.discard_space(HANDSHAKE),

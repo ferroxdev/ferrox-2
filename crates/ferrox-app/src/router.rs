@@ -2403,6 +2403,7 @@ impl Routing {
         for network in [Network::Tcp, Network::Udp] {
             for rule in &self.rules {
                 if rule.protocols.as_ref().is_some_and(Vec::is_empty)
+                    || rule.users.as_ref().is_some_and(UserSelector::is_empty)
                     || !rule.reachable(inbound, network)
                     || !rule.local_os_matches()
                 {

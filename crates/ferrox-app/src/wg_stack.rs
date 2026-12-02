@@ -2839,7 +2839,12 @@ pub(crate) fn lane_send(
         destination_port: target.port(),
         payload,
     };
-    udp_datagram(&datagram, &mut packet) && to_tunnel.send(packet).is_ok()
+    let limit = if headroom == 0 {
+        TUNNEL_FRAGMENT
+    } else {
+        config.mtu
+    };
+    udp_datagram(&datagram, &mut packet) && send_packet(to_tunnel, packet, headroom, limit)
 }
 
 /// Resolve a name through the tunnel against the configured DNS servers: the
