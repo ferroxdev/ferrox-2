@@ -14890,7 +14890,7 @@ pub(crate) fn serve_session_xhttp_with<R: crate::proxy::WindowRead + Send + 'sta
 #[allow(clippy::too_many_arguments)]
 fn serve_session_httpupgrade<
     R: Read + Send + 'static + RelayPoll,
-    W: Write + Clone + Send + 'static,
+    W: FrameWrite + Clone + Send + 'static,
 >(
     read: R,
     write: W,
@@ -14967,7 +14967,7 @@ fn serve_session_httpupgrade<
 
 fn finish_session_httpupgrade<
     R: Read + Send + 'static + RelayPoll,
-    W: Write + Clone + Send + 'static,
+    W: FrameWrite + Clone + Send + 'static,
 >(
     creader: crate::httpupgrade::UpReader<R>,
     cwriter: W,
@@ -15027,6 +15027,7 @@ fn finish_session_httpupgrade<
         crate::httpupgrade::quiet(&raw);
         return;
     }
+    sink.arm_relay();
     echo_trace("session httpupgrade relaying");
     match relay_sink(creader, &sink, &uplink, |_| {}) {
         // The relay hands off: the drain-and-close belongs to the flow's end, not this call.
@@ -15038,7 +15039,7 @@ fn finish_session_httpupgrade<
 #[allow(clippy::too_many_arguments)]
 fn serve_session_httpheader<
     R: Read + Send + 'static + RelayPoll,
-    W: Write + Clone + Send + 'static,
+    W: FrameWrite + Clone + Send + 'static,
 >(
     read: R,
     write: W,
@@ -15113,6 +15114,7 @@ fn serve_session_httpheader<
         echo_trace("session httpheader vless response refused");
         return;
     }
+    sink.arm_relay();
     echo_trace("session httpheader relaying");
     relay_sink(creader, &sink, &uplink, |_| {});
 }
@@ -28628,13 +28630,38 @@ impl<H: Write> Write for SessionSink<H> {
     }
 }
 
+impl<H> SessionSink<H>
+where
+    H: FrameWrite + Clone,
+{
+    /// Parks the relay lane on a socket the peer has not drained: the sealed writer keeps the tail it could not send, so the lane waits on readiness instead of the thread waiting in a write.
+    fn arm_relay(&self) {
+        let mut half = self.half.clone();
+        half.arm_write(RELAY_POLL);
+    }
+}
+
 impl<H> CarrierSink for SessionSink<H>
 where
-    H: Write + Clone + Send + 'static,
+    H: FrameWrite + Clone + Send + 'static,
 {
     fn send(&self, bytes: &[u8]) -> bool {
         let mut half = self.half.clone();
-        half.write_all(bytes).is_ok()
+        half.write_slices(&[bytes])
+    }
+
+    fn push_ready(&self, bytes: &[u8]) -> Push {
+        let mut half = self.half.clone();
+        match half.offer_slices(&[bytes]) {
+            Accepted::All => Push::Took(bytes.len()),
+            Accepted::Full => Push::Parked,
+            Accepted::Lost => Push::Lost,
+        }
+    }
+
+    fn settle(&self) -> Settle {
+        let mut half = self.half.clone();
+        half.settle()
     }
 
     fn close(&self) {
@@ -31929,7 +31956,10 @@ fn serve_trojan_xhttp_accepted(
     relay_sink_xhttp_drained(creader, &cwriter, &uplink);
 }
 
-fn serve_session_trojan_httpupgrade<R: Read + Send + 'static, W: Write + Clone + Send + 'static>(
+fn serve_session_trojan_httpupgrade<
+    R: Read + Send + 'static,
+    W: FrameWrite + Clone + Send + 'static,
+>(
     read: R,
     write: W,
     raw: Connection,
@@ -32012,6 +32042,7 @@ fn serve_session_trojan_httpupgrade<R: Read + Send + 'static, W: Write + Clone +
         half: cwriter,
         raw: Arc::clone(&raw),
     };
+    sink.arm_relay();
     echo_trace("session httpupgrade relaying");
     match relay_sink(creader, &sink, &uplink, |_| {}) {
         // The relay hands off: the drain-and-close belongs to the flow's end, not this call.
@@ -32020,7 +32051,10 @@ fn serve_session_trojan_httpupgrade<R: Read + Send + 'static, W: Write + Clone +
     }
 }
 
-fn serve_session_trojan_httpheader<R: Read + Send + 'static, W: Write + Clone + Send + 'static>(
+fn serve_session_trojan_httpheader<
+    R: Read + Send + 'static,
+    W: FrameWrite + Clone + Send + 'static,
+>(
     read: R,
     write: W,
     raw: Connection,
@@ -32096,6 +32130,7 @@ fn serve_session_trojan_httpheader<R: Read + Send + 'static, W: Write + Clone + 
         half: cwriter,
         raw: Arc::new(raw),
     };
+    sink.arm_relay();
     echo_trace("session httpheader relaying");
     relay_sink(creader, &sink, &uplink, |_| {});
 }
