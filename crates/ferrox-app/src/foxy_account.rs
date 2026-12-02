@@ -505,7 +505,7 @@ pub(crate) fn read_reply_limited<S: Read>(
     while (100..200).contains(&reply.status) && reply.status != 101 {
         reply = read_head(&mut io)?;
     }
-    if matches!(reply.status, 101 | 204 | 304) {
+    if matches!(reply.status, 101 | 204 | 205 | 304) {
         return Ok(reply);
     }
     reply.body = read_body(&mut io, &reply.headers, chunk, max_body)?;
@@ -2131,6 +2131,16 @@ mod tests {
         let mut raw = &b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello world"[..];
         let reply = read_reply(&mut raw, 3).expect("reads");
         assert_eq!(reply.body, b"hello world");
+    }
+
+    #[test]
+    fn a_reset_content_reply_never_reads_a_body() {
+        let mut raw = &b"HTTP/1.1 205 Reset Content\r\n\r\nSHOULD-NOT-BE-READ"[..];
+        let reply = read_reply(&mut raw, 3).expect("reads");
+        assert!(
+            reply.body.is_empty(),
+            "205 is terminated by its header section, so the bytes after it are not a body"
+        );
     }
 
     #[test]

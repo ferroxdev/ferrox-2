@@ -161,6 +161,8 @@ pub struct Fragment {
     deadline: Option<Arc<dyn Deadline>>,
     /// The next piece segment and the bound its write drew, when a wait deferred the rest.
     piece_resume: Option<(usize, usize, usize)>,
+    /// The segment whose trailing delay failed after its record was accepted, retried on resume.
+    piece_after: Option<usize>,
 }
 
 /// The part of a merged hello already built but not yet accepted by the sink, so a refused write
@@ -205,6 +207,7 @@ impl Fragment {
             gathered: None,
             deadline: None,
             piece_resume: None,
+            piece_after: None,
         })
     }
 
@@ -245,6 +248,7 @@ impl Fragment {
             return self.write_pieces(raw, p);
         }
         self.piece_resume = None;
+        self.piece_after = None;
         self.count += 1;
         if self.packets_from == 0 && self.packets_to == 1 {
             if self.hello_done {
@@ -880,6 +884,12 @@ impl Fragment {
     /// The `packets` modes that are not `tlshello`: the whole goes out as pieces of the drawn
     /// widths, each advance measured by what the socket actually took.
     fn write_pieces<W: Write>(&mut self, raw: &mut W, p: &[u8]) -> io::Result<usize> {
+        if let Some(segment) = self.piece_after {
+            match self.park_after(raw, segment) {
+                Ok(()) => self.piece_after = None,
+                Err(error) => return Err(error),
+            }
+        }
         if p.is_empty() {
             self.piece_resume = None;
             return Ok(0);
@@ -889,6 +899,7 @@ impl Fragment {
             Some((len, segment, bound)) if len == p.len() => (segment, bound),
             _ => {
                 self.piece_resume = None;
+                self.piece_after = None;
                 let Some(bound) = self.max_split.pick_from(&mut self.ent) else {
                     return write_progress(raw, p);
                 };
@@ -924,11 +935,17 @@ impl Fragment {
                         self.piece_resume = Some((p.len() - from, segment, bound));
                         if from > 0 { Ok(from) } else { Err(error) }
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        self.piece_resume = Some((p.len() - from, segment, bound));
+                        if from > 0 { Ok(from) } else { Err(error) }
+                    }
                 };
             };
             if from == to {
-                self.park_after(raw, segment)?;
+                if let Err(error) = self.park_after(raw, segment) {
+                    self.piece_resume = Some((p.len() - from, segment, bound));
+                    return if from > 0 { Ok(from) } else { Err(error) };
+                }
                 segment += 1;
                 if READY.with(std::cell::Cell::get) && READY_WAIT.with(std::cell::Cell::get) > 0 {
                     return self.park_piece(p.len(), from, segment, bound);
@@ -936,33 +953,27 @@ impl Fragment {
                 continue;
             }
             let written = match raw.write(&p[from..to]) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(0) => {
+                    self.piece_resume = Some((p.len() - from, segment, bound));
+                    return if from > 0 {
+                        Ok(from)
+                    } else {
+                        Err(io::ErrorKind::WriteZero.into())
+                    };
+                }
                 Ok(written) => written,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if from > 0
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                {
-                    self.piece_resume = Some((p.len() - from, segment, bound));
-                    return Ok(from);
-                }
                 Err(error) => {
-                    if from == 0
-                        && matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        )
-                    {
-                        self.piece_resume = Some((p.len(), segment, bound));
-                    }
-                    return Err(error);
+                    self.piece_resume = Some((p.len() - from, segment, bound));
+                    return if from > 0 { Ok(from) } else { Err(error) };
                 }
             };
             from += written;
-            self.park_after(raw, segment)?;
+            if let Err(error) = self.park_after(raw, segment) {
+                self.piece_after = Some(segment);
+                self.piece_resume = Some((p.len() - from, segment + 1, bound));
+                return if from > 0 { Ok(from) } else { Err(error) };
+            }
             segment += 1;
             if from >= p.len() {
                 self.piece_resume = None;
@@ -2510,6 +2521,155 @@ mod tests {
         let n = mask.write(&mut retry, &p[1..]).expect("the retry resumes");
         assert_eq!(n, p.len() - 1, "the saved segment is retried whole");
         assert_eq!(retry.wire.bytes, p[1..]);
+    }
+
+    #[derive(Default)]
+    struct FlushOnce {
+        wire: Wire,
+        interrupted: bool,
+    }
+
+    impl Write for FlushOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.wire.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.interrupted {
+                self.interrupted = false;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FailsOnce {
+        wire: Wire,
+        failure: Option<io::ErrorKind>,
+        zero: bool,
+        armed: bool,
+    }
+
+    impl Write for FailsOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.armed {
+                self.armed = true;
+                return self.wire.write(buf);
+            }
+            if self.zero {
+                self.zero = false;
+                return Ok(0);
+            }
+            if let Some(kind) = self.failure.take() {
+                return Err(kind.into());
+            }
+            self.wire.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_delay_flush_failure_after_progress_returns_the_accepted_prefix() {
+        let mut mask = Fragment::new(
+            0,
+            0,
+            vec![range(3, 3), range(5, 5)],
+            vec![range(1, 1)],
+            range(0, 0),
+        )
+        .expect("valid");
+        let p = vec![0x77; 8];
+        let mut sink = FlushOnce {
+            wire: Wire::default(),
+            interrupted: true,
+        };
+        assert_eq!(
+            mask.write(&mut sink, &p).expect("the prefix is progress"),
+            3,
+            "the record was accepted before the flush failed"
+        );
+        assert_eq!(
+            mask.write(&mut sink, &p[3..]).expect("the retry resumes"),
+            5,
+            "the retry finishes the suffix without replaying the prefix"
+        );
+        assert_eq!(sink.wire.bytes, p);
+        assert_eq!(
+            sink.wire.calls, 2,
+            "the accepted prefix is not written twice"
+        );
+    }
+
+    #[test]
+    fn a_write_zero_after_progress_returns_the_accepted_prefix() {
+        let mut mask = Fragment::new(
+            0,
+            0,
+            vec![range(3, 3), range(5, 5)],
+            vec![range(0, 0)],
+            range(0, 0),
+        )
+        .expect("valid");
+        let p = vec![0x55; 8];
+        let mut sink = FailsOnce {
+            zero: true,
+            ..FailsOnce::default()
+        };
+        assert_eq!(
+            mask.write(&mut sink, &p).expect("the prefix is progress"),
+            3
+        );
+        assert_eq!(
+            mask.write(&mut sink, &p[3..]).expect("the retry resumes"),
+            5
+        );
+        assert_eq!(sink.wire.bytes, p);
+    }
+
+    #[test]
+    fn a_hard_error_after_progress_returns_the_accepted_prefix() {
+        let mut mask = Fragment::new(
+            0,
+            0,
+            vec![range(3, 3), range(5, 5)],
+            vec![range(0, 0)],
+            range(0, 0),
+        )
+        .expect("valid");
+        let p = vec![0x33; 8];
+        let mut sink = FailsOnce {
+            failure: Some(io::ErrorKind::PermissionDenied),
+            ..FailsOnce::default()
+        };
+        assert_eq!(
+            mask.write(&mut sink, &p).expect("the prefix is progress"),
+            3
+        );
+        assert_eq!(
+            mask.write(&mut sink, &p[3..]).expect("the retry resumes"),
+            5
+        );
+        assert_eq!(sink.wire.bytes, p);
+    }
+
+    #[test]
+    fn a_write_error_before_progress_is_returned() {
+        let mut mask =
+            Fragment::new(0, 0, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let mut sink = FailsOnce {
+            failure: Some(io::ErrorKind::PermissionDenied),
+            armed: true,
+            ..FailsOnce::default()
+        };
+        let error = mask
+            .write(&mut sink, b"abc")
+            .expect_err("nothing was accepted");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(sink.wire.bytes, [] as [u8; 0]);
     }
 
     #[test]

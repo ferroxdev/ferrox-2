@@ -5775,8 +5775,8 @@ mod tests {
         }
     }
 
-    /// A listener that also offers TLS 1.3 reads the hello first: the five go to the shaped engine
-    /// for a TLS 1.2 client, and a client that offers TLS 1.3 goes to the engine that carries it.
+    /// A listener that also offers TLS 1.3 reads the hello first: the served ids go to the shaped
+    /// engine for a TLS 1.2 client, and a client that offers TLS 1.3 goes to the engine that carries it.
     #[cfg_attr(
         miri,
         ignore = "needs a loopback socket, and ring's assembly behind it"

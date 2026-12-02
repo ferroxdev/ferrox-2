@@ -337,6 +337,11 @@ impl<S: Stream> Server<S> {
     }
 
     fn run(&mut self) -> Result<(), TlsError> {
+        if self.cfg.max_version.is_some_and(|max| max < 0x0303) {
+            return Err(TlsError::Other(
+                "the listener's max_version excludes TLS 1.2".to_owned(),
+            ));
+        }
         self.flush()?;
         if self.phase == Phase::Hello {
             self.run_hello()?;
@@ -1444,6 +1449,33 @@ mod tests {
             kernel_tx: false,
             kernel_rx: false,
         }
+    }
+
+    #[test]
+    fn a_max_version_below_tls12_is_refused_before_the_flight() {
+        let mut cfg = empty_config();
+        cfg.max_version = Some(0x0302);
+        let mut server = Server::new(cfg, Trickle::new(Vec::new()));
+        let error = server
+            .handshake()
+            .expect_err("the ceiling excludes TLS 1.2");
+        assert!(
+            matches!(error, TlsError::Other(ref why) if why.contains("max_version")),
+            "{error:?}"
+        );
+        assert!(server.phase == Phase::Hello, "no flight was sent");
+    }
+
+    #[test]
+    fn a_tls12_ceiling_still_serves_the_shaped_lane() {
+        let mut cfg = empty_config();
+        cfg.max_version = Some(0x0303);
+        let mut server = Server::new(cfg, Trickle::new(Vec::new()));
+        let error = server.handshake().expect_err("no hello arrives");
+        assert!(
+            !matches!(&error, TlsError::Other(why) if why.contains("max_version")),
+            "a 0x0303 ceiling is not refused by the version gate: {error:?}"
+        );
     }
 
     #[test]
