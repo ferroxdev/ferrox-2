@@ -62,7 +62,7 @@ impl Hello {
             .map_err(|_| TlsError::Other("short client random".to_owned()))?;
         let session = r.vec8()?.to_vec();
         let ciphers = ids16(r.vec16()?)?;
-        if r.vec8()? != [0] {
+        if !r.vec8()?.contains(&0) {
             return Err(TlsError::Other(
                 "the client offered no null compression".to_owned(),
             ));
@@ -1042,7 +1042,11 @@ fn ecdsa(id: u16) -> bool {
 /// The certificate's first signature scheme the client offered, in the order a Go server tries them.
 fn pick_sigalg(key: &PKey<Private>, offered: &[u16]) -> Option<u16> {
     let want: &[u16] = if key.rsa().is_ok() {
-        &[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0201]
+        if key.bits() >= 2048 {
+            &[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0201]
+        } else {
+            &[0x0804, 0x0805, 0x0401, 0x0501, 0x0601, 0x0201]
+        }
     } else {
         match key.bits() {
             384 => &[0x0503, 0x0603, 0x0403, 0x0203],
@@ -1435,5 +1439,24 @@ mod tests {
             server.handshake(),
             Err(TlsError::Other(why)) if why.contains("identity")
         ));
+    }
+
+    #[test]
+    fn null_compression_is_found_among_other_offers() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x44; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x3c]);
+        body.push(2);
+        body.extend_from_slice(&[0, 1]);
+        assert_eq!(hello(&body).ciphers, vec![0x003c]);
+    }
+
+    #[test]
+    fn a_1024_bit_rsa_key_skips_sha512_pss() {
+        let key = PKey::from_rsa(boring::rsa::Rsa::generate(1024).expect("a key")).expect("pkey");
+        assert_eq!(pick_sigalg(&key, &[0x0806, 0x0401]), Some(0x0401));
     }
 }

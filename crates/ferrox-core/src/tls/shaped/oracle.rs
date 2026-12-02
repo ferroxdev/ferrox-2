@@ -152,6 +152,18 @@ fn gate(id: u16, master: &[u8], c2s: &[u8], s2c: &[u8]) {
         "Go's server record decrypts and authenticates"
     );
 
+    for record in sealed(&s2c).iter().skip(2) {
+        let record = *record;
+        let mut body = record[5..].to_vec();
+        let (start, len) = record::open12(&mut keys.server, record[0], &mut body)
+            .expect("opens the trailing alert");
+        assert_eq!(
+            &body[start..start + len],
+            &[1, 0],
+            "Go's server close alert decrypts and authenticates"
+        );
+    }
+
     reseal(
         suite,
         master,
@@ -245,6 +257,9 @@ fn element_len(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 3);
     if body.len() < 128 {
         out.push(body.len() as u8);
+    } else if body.len() <= 255 {
+        out.push(0x81);
+        out.push(body.len() as u8);
     } else {
         out.push(0x82);
         out.extend_from_slice(&(body.len() as u16).to_be_bytes());
@@ -333,6 +348,11 @@ fn rsa_key_transport_matches_go() {
 #[test]
 fn tls12_sessions_match_go() {
     let golden = include_str!("../../../../../scripts/tls12-oracle/expected.txt");
+    let script = include_str!("../../../../../scripts/tls12-oracle/script.txt");
+    sessions_match_go(golden, script);
+}
+
+fn sessions_match_go(golden: &str, script: &str) {
     let mut sessions = Vec::new();
     let mut streams = Vec::new();
     for line in golden.lines() {
@@ -347,32 +367,119 @@ fn tls12_sessions_match_go() {
             _ => {}
         }
     }
-    let script = include_str!("../../../../../scripts/tls12-oracle/script.txt");
     let cases: Vec<&str> = script
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with("0x"))
+        .map(|line| line.split_whitespace().next().expect("a suite id"))
         .collect();
     assert_eq!(
         cases.len(),
         sessions.len(),
         "script and golden session counts differ"
     );
-    for (id, master) in &sessions {
+    let mut scripted = std::collections::HashSet::new();
+    for id in &cases {
+        assert!(
+            scripted.insert(id.trim_start_matches("0x").to_owned()),
+            "script names the same suite twice: {id}"
+        );
+    }
+    let mut golden = std::collections::HashSet::new();
+    for (id, _) in &sessions {
+        assert!(
+            golden.insert((*id).to_owned()),
+            "golden names the same suite twice: {id}"
+        );
+    }
+    assert_eq!(scripted, golden, "script and golden suite ids differ");
+    assert_eq!(
+        streams.len(),
+        cases.len() * 2,
+        "every suite has exactly one row per direction"
+    );
+    for id in &cases {
+        let id = id.trim_start_matches("0x");
+        for tag in ["KEY", "C2S", "S2C"] {
+            let count = if tag == "KEY" {
+                sessions.iter().filter(|case| case.0 == id).count()
+            } else {
+                streams
+                    .iter()
+                    .filter(|case| case.0 == tag && case.1 == id)
+                    .count()
+            };
+            assert_eq!(count, 1, "{id} has exactly one {tag} row");
+        }
+    }
+    for id in &cases {
+        let id = id.trim_start_matches("0x");
         let stream = |tag: &str| {
             unhex(
                 streams
                     .iter()
-                    .find(|case| case.0 == tag && case.1 == *id)
+                    .find(|case| case.0 == tag && case.1 == id)
                     .expect("both directions of every session")
                     .2,
             )
         };
+        let master = sessions
+            .iter()
+            .find(|case| case.0 == id)
+            .expect("a key for every scripted suite")
+            .1
+            .clone();
         gate(
             u16::from_str_radix(id, 16).expect("a hex suite id"),
-            master,
+            &master,
             &stream("C2S"),
             &stream("S2C"),
         );
     }
+}
+
+#[test]
+fn rsa_fixture_uses_canonical_der_lengths() {
+    let short = element_len(&[0u8; 127]);
+    assert_eq!(short[0], 127);
+    let medium = element_len(&[0u8; 128]);
+    assert_eq!(&medium[..2], &[0x81, 0x80]);
+    let long = element_len(&[0u8; 256]);
+    assert_eq!(&long[..3], &[0x82, 0x01, 0x00]);
+}
+
+#[test]
+fn a_corrupt_encrypted_alert_is_rejected() {
+    let golden = include_str!("../../../../../scripts/tls12-oracle/expected.txt");
+    let (mut master, mut c2s, mut s2c) = (None, None, None);
+    for line in golden.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 3 || fields[1] != "c00a" {
+            continue;
+        }
+        match fields[0] {
+            "KEY" => master = Some(unhex(fields[2])),
+            "C2S" => c2s = Some(unhex(fields[2])),
+            "S2C" => s2c = Some(unhex(fields[2])),
+            _ => {}
+        }
+    }
+    let master = master.expect("the c00a master secret");
+    let c2s = c2s.expect("the c00a client stream");
+    let mut s2c = s2c.expect("the c00a server stream");
+    *s2c.last_mut().expect("the alert record") ^= 1;
+    let result = std::panic::catch_unwind(|| gate(0xc00a, &master, &c2s, &s2c));
+    assert!(result.is_err(), "the trailing alert must be authenticated");
+}
+
+#[test]
+fn a_duplicate_scripted_suite_is_refused() {
+    let golden = include_str!("../../../../../scripts/tls12-oracle/expected.txt");
+    let script =
+        include_str!("../../../../../scripts/tls12-oracle/script.txt").replace("0xc00a", "0xc009");
+    let result = std::panic::catch_unwind(|| sessions_match_go(golden, &script));
+    assert!(
+        result.is_err(),
+        "a suite may not replay another suite's row"
+    );
 }

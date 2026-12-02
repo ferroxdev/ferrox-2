@@ -6629,9 +6629,8 @@ mod tests {
         let mut lane = Lane::new(Kind::Plain(
             Connection::connect(("127.0.0.1", port)).expect("connects"),
         ));
-        let error = match lane.reply(false, Some(10)) {
-            Ok(_) => panic!("the overflow is refused"),
-            Err(error) => error,
+        let Err(error) = lane.reply(false, Some(10)) else {
+            panic!("the overflow is refused");
         };
         server.join().expect("the service finishes");
         assert!(

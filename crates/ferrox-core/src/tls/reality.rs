@@ -2335,7 +2335,9 @@ fn record_head(bytes: &[u8]) -> Result<Option<([u8; 5], usize)>, TlsError> {
 fn io_error(error: TlsError) -> std::io::Error {
     match error {
         TlsError::Timeout => std::io::Error::from(std::io::ErrorKind::TimedOut),
-        TlsError::Closed => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+        TlsError::Closed | TlsError::UnexpectedEof => {
+            std::io::Error::from(std::io::ErrorKind::UnexpectedEof)
+        }
         TlsError::Other(why) => std::io::Error::other(why),
         other => std::io::Error::other(format!("{other:?}")),
     }

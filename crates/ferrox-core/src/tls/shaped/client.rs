@@ -208,7 +208,7 @@ impl<S: Stream> Session<S> {
             if !cfg.cipher_suites.is_empty() {
                 hello.set_ciphers(&cfg.cipher_suites);
             }
-            hello.set_alpn(&cfg.alpn);
+            hello.set_alpn(&cfg.alpn)?;
         }
         hello.set_version_bounds(cfg.min_version, cfg.max_version)?;
         if let Some(padding) = cfg.padding {
@@ -418,6 +418,7 @@ impl<S: Stream> Session<S> {
             return Err(TlsError::NoSharedCipher);
         }
         if sh.hrr {
+            let retry = (sh.suite, sh.version);
             let suite = Suite::from_id(sh.suite)
                 .filter(|suite| suite.is_tls13())
                 .ok_or(TlsError::NoSharedCipher)?;
@@ -450,6 +451,11 @@ impl<S: Stream> Session<S> {
             sh = ServerHello::parse(&msg[4..])?;
             if !hello.offers_cipher(sh.suite) {
                 return Err(TlsError::NoSharedCipher);
+            }
+            if (sh.suite, sh.version) != retry {
+                return Err(TlsError::Other(
+                    "the final ServerHello changed the retry's suite or version".to_owned(),
+                ));
             }
             if sh.hrr {
                 return Err(TlsError::Other(
@@ -1070,6 +1076,9 @@ impl<S: Stream> Session<S> {
             if filled > 0 {
                 return Ok(filled);
             }
+            if self.eof {
+                return Ok(0);
+            }
             let at = self.inbuf.len();
             // SAFETY: `inbuf_init` describes `inbuf`, whose tail this session owns.
             unsafe {
@@ -1077,11 +1086,19 @@ impl<S: Stream> Session<S> {
             }
             match self.io.read(&mut self.inbuf[at..]) {
                 Ok(0) => {
+                    let partial = at != 0;
                     self.inbuf.truncate(at);
                     self.eof = true;
-                    return Ok(0);
+                    return if partial {
+                        Err(TlsError::UnexpectedEof)
+                    } else {
+                        Ok(0)
+                    };
                 }
                 Ok(n) => self.inbuf.truncate(at + n),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    self.inbuf.truncate(at);
+                }
                 Err(error) if TlsError::is_timeout(&error) => {
                     self.inbuf.truncate(at);
                     return Err(TlsError::Timeout);
@@ -1107,10 +1124,7 @@ impl<S: Stream> Session<S> {
     /// where the transport wrote it, so the plaintext the caller gets costs no second buffer.
     fn read_direct(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         let mut header = [0u8; 5];
-        let n = match self.io.read_vectored(&mut [
-            std::io::IoSliceMut::new(&mut header),
-            std::io::IoSliceMut::new(buf),
-        ]) {
+        let n = match read_vectored(&mut self.io, &mut header, &mut buf[..]) {
             Ok(0) => {
                 self.eof = true;
                 return Ok(0);
@@ -1126,14 +1140,17 @@ impl<S: Stream> Session<S> {
                 Ok(()) => {}
                 Err(TlsError::Closed) => {
                     self.eof = true;
-                    return Ok(0);
+                    return if n != 0 || filled != 0 {
+                        Err(TlsError::UnexpectedEof)
+                    } else {
+                        Ok(0)
+                    };
                 }
                 Err(error) => return self.stage(&header[..n + filled], &[], error),
             }
             got = 0;
         }
-        let mut body_at = 0usize;
-        let mut filled = 0usize;
+        let (mut body_at, mut filled) = (0usize, 0usize);
         let mut first = Some(header);
         loop {
             let header = if let Some(header) = first.take() {
@@ -1164,7 +1181,7 @@ impl<S: Stream> Session<S> {
                         return self.stage(&header, &buf[..got + body], error);
                     }
                     self.eof = true;
-                    return Ok(filled);
+                    return Err(TlsError::UnexpectedEof);
                 }
                 got = len;
             }
@@ -1218,12 +1235,27 @@ impl<S: Stream> Session<S> {
             if self.hs.len() < 4 + len {
                 return Ok(());
             }
-            let (kind, request) = (self.hs[0], self.hs.get(4).copied() == Some(1));
-            // A ticket's body is dropped unread; a KeyUpdate reads one byte. Neither needs a copy.
+            let kind = self.hs[0];
+            if kind == 24 {
+                if self.version != Some(Version::Tls13) {
+                    return Err(TlsError::Other("key update before TLS 1.3".to_owned()));
+                }
+                if len != 1 {
+                    return Err(TlsError::Other("invalid key update".to_owned()));
+                }
+                let request = match self.hs[4] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(TlsError::Other("invalid key update".to_owned())),
+                };
+                self.hs.drain(..4 + len);
+                self.key_update(request)?;
+                continue;
+            }
+            // A ticket's body is dropped unread, so it needs no copy.
             self.hs.drain(..4 + len);
             match kind {
                 4 => {}
-                24 => self.key_update(request)?,
                 other => return Err(unexpected(other)),
             }
         }
@@ -1311,9 +1343,9 @@ impl<S: Stream> Session<S> {
                     let error = alert(&buf[filled..filled + bytes]);
                     if error == TlsError::Closed {
                         self.eof = true;
-                    } else {
-                        return Err(error);
+                        return Ok(filled);
                     }
+                    return Err(error);
                 }
                 CCS => {}
                 other => return Err(unexpected(other)),
@@ -1387,9 +1419,9 @@ impl<S: Stream> Session<S> {
                 ALERT => {
                     if alert(plain) == TlsError::Closed {
                         self.eof = true;
-                    } else {
-                        return Err(alert(plain));
+                        return Ok(filled);
                     }
+                    return Err(alert(plain));
                 }
                 CCS => {}
                 other => return Err(unexpected(other)),
@@ -1677,17 +1709,20 @@ impl<S: Stream> TlsProvider for Session<S> {
         if self.plain_at < self.plain_end {
             return Ok((self.deliver(buf), 0));
         }
+        if self.eof {
+            return Ok((0, 0));
+        }
         if ciphertext.is_empty() {
             return Ok((0, 0));
         }
         if self.inbuf.is_empty() && buf.len() >= ciphertext.len() {
             let filled = self
                 .process_direct(ciphertext, buf)
-                .map_err(std::io::Error::other)?;
+                .map_err(std::io::Error::from)?;
             return Ok((filled, ciphertext.len()));
         }
         self.extend_inbuf(ciphertext);
-        let filled = self.process_inbuf(buf).map_err(std::io::Error::other)?;
+        let filled = self.process_inbuf(buf).map_err(std::io::Error::from)?;
         Ok((filled, ciphertext.len()))
     }
 
@@ -1758,7 +1793,7 @@ impl<S: Stream> Read for Session<S> {
         {
             return Err(error);
         }
-        self.pump(buf).map_err(std::io::Error::other)
+        self.pump(buf).map_err(std::io::Error::from)
     }
 }
 
@@ -2326,6 +2361,23 @@ fn decrypt(
     record::open13(keys, header, body).map(|(kind, bytes)| (kind, 0, bytes))
 }
 
+/// Reads the header and body together, retrying an interrupt so a signal does not fail the record.
+fn read_vectored<S: Read>(
+    io: &mut S,
+    header: &mut [u8; 5],
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    loop {
+        match io.read_vectored(&mut [
+            std::io::IoSliceMut::new(&mut header[..]),
+            std::io::IoSliceMut::new(&mut buf[..]),
+        ]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 /// Fills `buf` from the transport, reporting the bytes it filled before a poll expiry: the
 /// caller stages them, so the record resumes instead of decoding its own tail as a header.
 fn exact_before<S: Read>(io: &mut S, buf: &mut [u8]) -> (usize, Result<(), TlsError>) {
@@ -2334,6 +2386,7 @@ fn exact_before<S: Read>(io: &mut S, buf: &mut [u8]) -> (usize, Result<(), TlsEr
         match io.read(&mut buf[filled..]) {
             Ok(0) => return (filled, Err(TlsError::Closed)),
             Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if TlsError::is_timeout(&error) => {
                 return (filled, Err(TlsError::Timeout));
             }
@@ -3879,5 +3932,211 @@ mod tests {
             certificate_request12(&none).expect("a request"),
             Vec::<u16>::new()
         );
+    }
+
+    fn handshake_record(kind: u8, version: [u8; 2], payload: &[u8]) -> Vec<u8> {
+        let mut record = vec![kind, version[0], version[1]];
+        record.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        record.extend_from_slice(payload);
+        record
+    }
+
+    #[test]
+    fn a_final_server_hello_keeps_the_retry_choice() {
+        let profile = Fingerprint::default().profile().expect("profile");
+        for (suite, version) in [(0x1302u16, 0x0304u16), (0x1301, 0x0303)] {
+            let mut hello =
+                Hello::build(profile, "tls.test", &[], false, &[], None).expect("builds");
+            hello.set_ciphers(&[0x1301, 0x1302]);
+            let mut wire = Vec::new();
+            let mut hrr = vec![0x03, 0x03];
+            hrr.extend_from_slice(&HRR_RANDOM);
+            hrr.push(0);
+            hrr.extend_from_slice(&[0x13, 0x01, 0]);
+            let mut extensions = Vec::new();
+            extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+            extensions.extend_from_slice(&[0x00, 0x33, 0x00, 0x02, 0x00, 0x1d]);
+            hrr.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+            hrr.extend_from_slice(&extensions);
+            wire.extend_from_slice(&handshake_record(
+                HANDSHAKE,
+                [0x03, 0x01],
+                &message(2, &hrr),
+            ));
+            let mut sh = vec![0x03, 0x03];
+            sh.extend_from_slice(&[0x22; 32]);
+            sh.push(0);
+            sh.extend_from_slice(&suite.to_be_bytes());
+            sh.push(0);
+            let mut extensions = Vec::new();
+            extensions.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02]);
+            extensions.extend_from_slice(&version.to_be_bytes());
+            extensions.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+            extensions.extend_from_slice(&[0x44; 32]);
+            sh.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+            sh.extend_from_slice(&extensions);
+            wire.extend_from_slice(&handshake_record(HANDSHAKE, [0x03, 0x03], &message(2, &sh)));
+            let mut session = Session::with_hello(
+                profile,
+                "tls.test".to_owned(),
+                Arc::new(Unverified),
+                hello,
+                Server(wire, 0),
+            )
+            .expect("session");
+            let error = session
+                .handshake()
+                .expect_err("the changed retry choice is refused");
+            assert!(
+                error.to_string().contains("retry"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    struct PartialRecord {
+        wire: Vec<u8>,
+        at: usize,
+    }
+
+    impl Read for PartialRecord {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let take = (self.wire.len() - self.at).min(out.len());
+            out[..take].copy_from_slice(&self.wire[self.at..self.at + take]);
+            self.at += take;
+            Ok(take)
+        }
+    }
+
+    impl Write for PartialRecord {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_eof_inside_a_record_is_truncation() {
+        let mut wire = vec![APPLICATION, 3, 3, 0, 10];
+        wire.extend_from_slice(&[1, 2, 3]);
+        for direct in [false, true] {
+            let mut session = tls13_session(PartialRecord {
+                wire: wire.clone(),
+                at: 0,
+            });
+            let mut small = [0u8; 8];
+            let mut large = vec![0u8; RECORD_READ];
+            let buf = if direct {
+                &mut large[..]
+            } else {
+                &mut small[..]
+            };
+            let error = session.read(buf).expect_err("truncated record");
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn a_key_update_needs_one_valid_byte_and_tls13() {
+        for body in [&[][..], &[2][..]] {
+            let suite = Suite::Aes128GcmSha256;
+            let secret = [0u8; 32];
+            let mut sender = Direction::tls13(suite, &secret);
+            let mut wire = Vec::new();
+            record::seal13(&mut sender, HANDSHAKE, &message(24, body), &mut wire).expect("seals");
+            let mut session = tls13_session(Server(wire.clone(), 0));
+            let mut out = [0u8; 64];
+            assert!(
+                session.open(&wire, &mut out).is_err(),
+                "a key update body {body:?} is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn an_alert_stops_application_data_and_later_feeds() {
+        let suite = Suite::Aes128GcmSha256;
+        let secret = [0u8; 32];
+        let mut sender = Direction::tls13(suite, &secret);
+        let mut wire = Vec::new();
+        record::seal13(&mut sender, APPLICATION, b"before", &mut wire).expect("seals");
+        record::seal13(&mut sender, ALERT, &[1, 0], &mut wire).expect("seals");
+        record::seal13(&mut sender, APPLICATION, b"after", &mut wire).expect("seals");
+        let mut session = tls13_session(Server(wire, 0));
+        let mut buf = [0u8; 64];
+        assert_eq!(session.read(&mut buf).expect("reads"), 6);
+        assert_eq!(&buf[..6], b"before");
+        assert_eq!(session.read(&mut buf).expect("reads"), 0);
+
+        let mut later = Vec::new();
+        record::seal13(&mut sender, APPLICATION, b"later", &mut later).expect("seals");
+        let (got, consumed) = session.open(&later, &mut buf).expect("opens");
+        assert_eq!((got, consumed), (0, 0));
+    }
+
+    struct InterruptAfterHeader {
+        header: [u8; 5],
+        body: Vec<u8>,
+        state: u8,
+        at: usize,
+    }
+
+    impl Read for InterruptAfterHeader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.state == 0 {
+                let take = self.header.len().min(out.len());
+                out[..take].copy_from_slice(&self.header[..take]);
+                self.state = 1;
+                return Ok(take);
+            }
+            if self.state == 1 {
+                self.state = 2;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let take = (self.body.len() - self.at).min(out.len());
+            out[..take].copy_from_slice(&self.body[self.at..self.at + take]);
+            self.at += take;
+            Ok(take)
+        }
+    }
+
+    impl Write for InterruptAfterHeader {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_interrupted_partial_record_is_resumed() {
+        let suite = Suite::Aes128GcmSha256;
+        let secret = [0u8; 32];
+        let mut sender = Direction::tls13(suite, &secret);
+        let mut wire = Vec::new();
+        record::seal13(&mut sender, APPLICATION, b"resume", &mut wire).expect("seals");
+        let header: [u8; 5] = wire[..5].try_into().expect("header");
+        for direct in [false, true] {
+            let mut session = tls13_session(InterruptAfterHeader {
+                header,
+                body: wire[5..].to_vec(),
+                state: 0,
+                at: 0,
+            });
+            let mut small = [0u8; 8];
+            let mut large = vec![0u8; RECORD_READ];
+            let buf = if direct {
+                &mut large[..]
+            } else {
+                &mut small[..]
+            };
+            let got = session.read(buf).expect("reads through the interrupt");
+            assert_eq!(&buf[..got], b"resume");
+        }
     }
 }
