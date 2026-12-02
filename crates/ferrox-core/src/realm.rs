@@ -131,19 +131,7 @@ impl Metadata {
 /// way, so a header that carries hex pays no string to build one.
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(hex_digit(byte >> 4));
-        out.push(hex_digit(byte & 0x0f));
-    }
-    out
-}
-
-fn hex_digit(nibble: u8) -> char {
-    match nibble {
-        0..=9 => char::from(b'0' + nibble),
-        _ => char::from(b'a' + nibble - 10),
-    }
+    crate::hex::encode(bytes)
 }
 
 /// Hex-decode `text` into an exact-size array. One allocation of the target size, or `None` on any
@@ -151,25 +139,7 @@ fn hex_digit(nibble: u8) -> char {
 /// a different nonce or key.
 #[must_use]
 pub fn hex_decode<const N: usize>(text: &str) -> Option<[u8; N]> {
-    if text.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (i, pair) in text.as_bytes().chunks(2).enumerate() {
-        let hi = hex_value(pair[0])?;
-        let lo = hex_value(pair[1])?;
-        out[i] = hi << 4 | lo;
-    }
-    Some(out)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    crate::hex::decode_into(text.as_bytes())
 }
 
 /// Decode the `nonce` and `obfs` hex strings a rendezvous names into punch metadata. `None` on any

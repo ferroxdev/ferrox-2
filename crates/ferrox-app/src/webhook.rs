@@ -710,14 +710,17 @@ fn exchange_status(
     let mut head = Vec::new();
     let mut chunk = [0u8; 128];
     loop {
-        let end = head
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
+        let end = ferrox_core::foxy::head_end(&head)
             .map(|at| at + 4)
             .or_else(|| {
-                head.windows(2)
-                    .position(|window| window == b"\n\n")
-                    .map(|at| at + 2)
+                let mut from = 0;
+                while let Some(lf) = ferrox_core::foxy::octet_in(&head, from, b'\n') {
+                    if head.get(lf + 1) == Some(&b'\n') {
+                        return Some(lf + 2);
+                    }
+                    from = lf + 1;
+                }
+                None
             });
         if let Some(end) = end {
             let block = &head[..end];

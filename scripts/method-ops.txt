@@ -344,3 +344,13 @@ carrier-quic  quic::tests::the_gecko_source_count_reads_one_entry_instead_of_wal
 # The trojan percent decode: the run copy, against the per-octet push.
 trojan  trojan::tests::the_percent_decode_copies_the_run_between_escapes  ferrox_core::trojan::tests::percent_run
 trojan  trojan::tests::the_percent_decode_copies_the_run_between_escapes  ferrox_core::trojan::tests::percent_byte
+
+# The hex tables: two table slices a byte and two table loads a pair, against a per-nibble char push and a four-arm range match.
+hex  hex::tests::the_hex_tables_cost_one_load_a_byte  ferrox_core::hex::tests::encode_table
+hex  hex::tests::the_hex_tables_cost_one_load_a_byte  ferrox_core::hex::tests::encode_push
+hex  hex::tests::the_hex_tables_cost_one_load_a_byte  ferrox_core::hex::tests::decode_table
+hex  hex::tests::the_hex_tables_cost_one_load_a_byte  ferrox_core::hex::tests::decode_branch
+
+# The KCP ack search: a bisect of the sorted cache, against the front-to-back walk.
+kcp  kcp::window::tests::the_ack_search_bisects_the_window_instead_of_walking_it  ferrox_core::kcp::window::tests::find_binary
+kcp  kcp::window::tests::the_ack_search_bisects_the_window_instead_of_walking_it  ferrox_core::kcp::window::tests::find_linear

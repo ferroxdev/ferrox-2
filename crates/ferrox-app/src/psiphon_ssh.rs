@@ -92,7 +92,7 @@ const PACKET_CHUNK: usize = CHANNEL_PACKET as usize + 1024;
 /// so a saturated download recycles buffers instead of allocating one per packet.
 const PACKET_POOL: usize = (DEFAULT_CHANNEL_WINDOW / CHANNEL_PACKET) as usize + 8;
 const ENTROPY: usize = 4096;
-/// A Shadowsocks salt's length, the most a configured prefix may replace.
+/// A Shadowsocks salt's length; a configured prefix may replace all but the fresh tail.
 const SHADOWSOCKS_SALT: usize = 32;
 /// The obfuscator preamble header: seed, magic value and padding length.
 const OSSH_PREAMBLE_HEADER: usize = SEED_LENGTH + 8;
@@ -917,8 +917,9 @@ impl ShadowsocksPrefix {
         }
         let name = &scope.1[usize::from(dial_random::<1>()[0]) % scope.1.len()];
         let (_, pattern) = self.specs.iter().find(|(spec, _)| spec == name)?;
-        random_bytes(pattern, SHADOWSOCKS_SALT)
-            .filter(|prefix| !prefix.is_empty() && prefix.len() <= SHADOWSOCKS_SALT)
+        let mut prefix = random_bytes(pattern, SHADOWSOCKS_SALT)?;
+        prefix.truncate(SHADOWSOCKS_SALT - crate::psiphon_shadowsocks::SALT_RANDOM);
+        (!prefix.is_empty()).then_some(prefix)
     }
 }
 
@@ -4776,7 +4777,7 @@ fn read_identification(reader: &mut PacketReader) -> Result<Vec<u8>, String> {
         }
         let mut start = 0;
         while start < read {
-            let Some(offset) = chunk[start..read].iter().position(|byte| *byte == b'\n') else {
+            let Some(end) = ferrox_core::foxy::octet_in(&chunk[..read], start, b'\n') else {
                 for &byte in &chunk[start..read] {
                     if byte != b'\r' {
                         banner.push(byte);
@@ -4788,7 +4789,6 @@ fn read_identification(reader: &mut PacketReader) -> Result<Vec<u8>, String> {
                 }
                 break;
             };
-            let end = start + offset;
             for &byte in &chunk[start..end] {
                 if byte != b'\r' {
                     banner.push(byte);
@@ -5669,9 +5669,7 @@ fn percent_encode_query(value: &str, out: &mut String) {
 
 /// The body of one HTTP/1.x response, accepting a fixed length, chunked framing, or close-delimited bytes.
 fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
-    let end = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
+    let end = ferrox_core::foxy::head_end(response)
         .ok_or_else(|| "psiphon web api: the response has no headers".to_owned())?;
     let header = std::str::from_utf8(&response[..end])
         .map_err(|_| "psiphon web api: the response headers are not utf-8".to_owned())?;
@@ -5716,11 +5714,10 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut at = 0;
     loop {
-        let line_end = body
+        let rest = body
             .get(at..)
-            .ok_or_else(|| "psiphon web api: the chunked body ended early".to_owned())?
-            .windows(2)
-            .position(|window| window == b"\r\n")
+            .ok_or_else(|| "psiphon web api: the chunked body ended early".to_owned())?;
+        let line_end = ferrox_core::foxy::line_end(rest)
             .map(|offset| at + offset)
             .ok_or_else(|| "psiphon web api: a chunk size is truncated".to_owned())?;
         let size = std::str::from_utf8(&body[at..line_end])
@@ -8139,5 +8136,21 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         assert_eq!(http_response_body(chunked).expect("chunked body"), b"hello");
         assert!(http_response_body(b"HTTP/1.1 403 Forbidden\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn a_shadowsocks_prefix_keeps_the_fresh_salt_tail() {
+        let prefix = ShadowsocksPrefix {
+            probability: 1.0,
+            specs: vec![("p".to_owned(), "A".repeat(SHADOWSOCKS_SALT))],
+            scoped: vec![(String::new(), vec!["p".to_owned()])],
+        };
+        let generated = prefix.generate("443").expect("the prefix is generated");
+        assert_eq!(
+            generated.len(),
+            SHADOWSOCKS_SALT - crate::psiphon_shadowsocks::SALT_RANDOM,
+            "a full-length pattern leaves the salt's fresh tail"
+        );
+        assert!(generated.iter().all(|byte| *byte == b'A'));
     }
 }

@@ -4300,9 +4300,9 @@ fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
             break;
         };
         out.extend_from_slice(&bytes[at..hit]);
-        let high = (*bytes.get(hit + 1)? as char).to_digit(16)?;
-        let low = (*bytes.get(hit + 2)? as char).to_digit(16)?;
-        out.push((high * 16 + low) as u8);
+        let high = ferrox_core::hex::digit(*bytes.get(hit + 1)?)?;
+        let low = ferrox_core::hex::digit(*bytes.get(hit + 2)?)?;
+        out.push((high << 4) | low);
         at = hit + 3;
     }
     Some(out)
