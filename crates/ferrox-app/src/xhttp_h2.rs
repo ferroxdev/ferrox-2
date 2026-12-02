@@ -4916,7 +4916,7 @@ fn pump_frame(
             true
         }
         T_RST => {
-            conn.reset_stream(sid);
+            conn.fail_stream(sid);
             true
         }
         T_GOAWAY => {
@@ -8380,21 +8380,105 @@ mod tests {
             (1..=2).contains(&slices.load(Ordering::SeqCst)),
             "the two windows are one or two writes, never one per frame"
         );
-        let bytes = written.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(bytes.len(), 26, "the pair is 26 bytes and nothing else");
-        for (at, id) in [(0, 0), (13, 1)] {
-            let (len, kind, flags, got) = read_head(&mut &bytes[at..at + 9]).expect("head");
-            assert_eq!(
-                (len, kind, flags, got),
-                (4, T_WINDOW, 0, id),
-                "the frame at {at} credits window {id}"
-            );
-            assert_eq!(
-                u32::from_be_bytes(bytes[at + 9..at + 13].try_into().unwrap()),
-                CREDIT_BATCH_BYTES as u32,
-                "the frame at {at} carries every read byte"
-            );
+        let before = {
+            let bytes = written.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(bytes.len(), 26, "the pair is 26 bytes and nothing else");
+            for (at, id) in [(0, 0), (13, 1)] {
+                let (len, kind, flags, got) = read_head(&mut &bytes[at..at + 9]).expect("head");
+                assert_eq!(
+                    (len, kind, flags, got),
+                    (4, T_WINDOW, 0, id),
+                    "the frame at {at} credits window {id}"
+                );
+                assert_eq!(
+                    u32::from_be_bytes(bytes[at + 9..at + 13].try_into().unwrap()),
+                    CREDIT_BATCH_BYTES as u32,
+                    "the frame at {at} carries every read byte"
+                );
+            }
+            bytes.len()
+        };
+
+        assert!(queue_data(&conn, F_END, 1, vec![0x5Au8; 8]));
+        let mut tail = [0u8; 8];
+        reader.read_exact(&mut tail).expect("reads the end");
+        for _ in 0..100 {
+            if written.lock().unwrap_or_else(PoisonError::into_inner).len() > before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            conn.control.drained(Duration::from_secs(1)),
+            "the end credit writes before its bytes are read"
+        );
+        let bytes = written.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            bytes.len() > before,
+            "END_STREAM below the batch flushed no credit"
+        );
+        let mut at = before;
+        let mut credited = false;
+        while at + 13 <= bytes.len() {
+            let (len, kind, flags, sid) = read_head(&mut &bytes[at..at + 9]).expect("head");
+            assert_eq!(
+                (len, kind, flags),
+                (4, T_WINDOW, 0),
+                "the final frame at {at} is a window update"
+            );
+            let increment = u32::from_be_bytes(bytes[at + 9..at + 13].try_into().unwrap());
+            if sid == 1 {
+                assert_eq!(increment, 8, "the end credit is the bytes just read");
+                credited = true;
+            }
+            at += 13;
+        }
+        assert!(credited, "the stream's end credit never arrived");
+    }
+
+    /// A peer's `RST_STREAM` already ended the stream: answering it with our own reset is the
+    /// protocol violation, so the peer's frame only cleans up locally.
+    #[test]
+    fn a_peer_reset_is_not_answered_with_a_local_reset() {
+        struct Silent;
+        impl H2Service for Silent {
+            fn open(
+                &self,
+                _conn: &Arc<H2Conn>,
+                _sid: u32,
+                _block: &[u8],
+                _end_stream: bool,
+            ) -> bool {
+                true
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let slices = Arc::new(AtomicUsize::new(0));
+        let conn = conn_with(
+            Box::new(Counted {
+                written: Arc::clone(&written),
+                slices,
+            }),
+            false,
+        );
+        let mut frag = None;
+        assert!(pump_frame(
+            &conn,
+            &Silent,
+            T_RST,
+            0,
+            1,
+            8u32.to_be_bytes().to_vec(),
+            &mut frag
+        ));
+        assert!(
+            written
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "a peer reset was answered with RST_STREAM"
+        );
     }
 
     /// A peer reset frees the stream's stream window but must hand its deferred connection credit
