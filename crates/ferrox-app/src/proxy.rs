@@ -8240,9 +8240,16 @@ fn serve_vless_inner(
             Some(decryption) => serve_vless_encrypted_raw(stream, users, freedom, decryption),
             None => serve_vless_raw(stream, users, freedom, fallbacks),
         },
-        Carrier::Ws { path, .. } => {
-            serve_vless_ws(stream, users, path, freedom, decryption.cloned().as_deref());
-        }
+        Carrier::Ws { path, .. } => match shared {
+            Some(shared) => serve_vless_ws_parked(
+                stream,
+                VlessUsers::clone(shared),
+                path,
+                freedom,
+                decryption.cloned(),
+            ),
+            None => serve_vless_ws(stream, users, path, freedom, decryption.cloned().as_deref()),
+        },
         Carrier::HttpUpgrade { path, host, .. } => {
             serve_vless_httpupgrade(
                 stream,
@@ -8307,24 +8314,9 @@ fn serve_vless_ws(
     };
     let mut reader = reader;
     if let Some(decryption) = decryption {
-        let close = writer.clone();
-        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.close());
-        return serve_sealed_carried_with(
-            reader,
-            writer,
-            users,
-            freedom,
-            decryption,
-            close,
-            |reader| {
-                reader.set_handshake_budget(Some(Instant::now() + budgets::handshake()));
-                reader.set_poll(Some(RELAY_POLL));
-            },
-            |reader| reader.set_handshake_budget(Some(Instant::now() + budgets::handshake())),
-            |reader| reader.set_handshake_budget(None),
-        );
+        serve_vless_ws_sealed(reader, writer, users, freedom, decryption);
+        return;
     }
-    // Past the upgrade the frame layer retries timeouts itself, so bound it by wall clock and poll the socket.
     let Some((got, flow, cmd, target, kind)) = under_handshake(&mut reader, |read| {
         decode_request_gated(
             read,
@@ -8334,6 +8326,169 @@ fn serve_vless_ws(
     }) else {
         return;
     };
+    finish_vless_ws(
+        reader,
+        writer,
+        users,
+        freedom,
+        (got, flow, cmd, target, kind),
+    );
+}
+
+fn serve_vless_ws_sealed(
+    reader: crate::ws::WsReader<Connection>,
+    writer: crate::ws::WsWriter,
+    users: &[VlessUser],
+    freedom: bool,
+    decryption: &ferrox_core::vless_encryption::Server,
+) {
+    let close = writer.clone();
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close.close());
+    serve_sealed_carried_with(
+        reader,
+        writer,
+        users,
+        freedom,
+        decryption,
+        close,
+        |reader| {
+            reader.set_handshake_budget(Some(Instant::now() + budgets::handshake()));
+            reader.set_poll(Some(RELAY_POLL));
+        },
+        |reader| reader.set_handshake_budget(Some(Instant::now() + budgets::handshake())),
+        |reader| reader.set_handshake_budget(None),
+    );
+}
+
+/// The opening header read parked on the relay pool: the peer answers the `101` on its own clock, so a
+/// lane that timed out hands its turn back instead of holding a worker through the silence.
+fn serve_vless_ws_parked(
+    stream: Connection,
+    users: VlessUsers,
+    path: &str,
+    freedom: bool,
+    decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
+) {
+    let Some((reader, writer)) = crate::ws::accept(stream, path) else {
+        return;
+    };
+    if let Some(decryption) = decryption {
+        serve_vless_ws_sealed(reader, writer, &users, freedom, decryption.as_ref());
+        return;
+    }
+    let deadline = Instant::now() + budgets::handshake();
+    let mut reader = Some(reader);
+    let mut writer = Some(writer);
+    let mut accum = Vec::new();
+    lane_pool::submit(
+        Box::new(move || {
+            let outcome = {
+                let reader = reader.as_mut().expect("one vless ws prelude");
+                reader.set_poll(Some(RELAY_POLL));
+                prelude_vless_ws(reader, &mut accum, &users, freedom)
+            };
+            match outcome {
+                Prelude::Decoded(got, flow, cmd, target, kind) => {
+                    let reader = reader.take().expect("one vless ws prelude");
+                    let writer = writer.take().expect("one vless ws prelude");
+                    finish_vless_ws(
+                        reader,
+                        writer,
+                        &users,
+                        freedom,
+                        (got, flow, cmd, target, kind),
+                    );
+                    Next::Done
+                }
+                Prelude::Drop => Next::Done,
+                Prelude::More => {
+                    if Instant::now() >= deadline {
+                        Next::Done
+                    } else {
+                        Next::Idle
+                    }
+                }
+            }
+        }),
+        Box::new(|| {}),
+    );
+}
+
+enum Prelude {
+    Decoded([u8; 16], Flow, u8, SocketAddr, TargetKind),
+    More,
+    Drop,
+}
+
+enum RequestStep {
+    Decoded([u8; 16], Flow, u8, SocketAddr, TargetKind, usize),
+    Incomplete,
+    Drop,
+}
+
+/// Reads what the frame layer hands over without blocking the lane, decoding the header the moment its
+/// last byte lands; the payload behind it rides back on the reader for the relay.
+fn prelude_vless_ws(
+    reader: &mut crate::ws::WsReader<Connection>,
+    accum: &mut Vec<u8>,
+    users: &[VlessUser],
+    freedom: bool,
+) -> Prelude {
+    loop {
+        match step_vless_ws(accum, users, freedom) {
+            RequestStep::Decoded(got, flow, cmd, target, kind, consumed) => {
+                reader.prepend(accum.split_off(consumed));
+                return Prelude::Decoded(got, flow, cmd, target, kind);
+            }
+            RequestStep::Drop => return Prelude::Drop,
+            RequestStep::Incomplete => {}
+        }
+        match reader.read_window() {
+            Ok(window) => {
+                if window.is_empty() {
+                    return Prelude::Drop;
+                }
+                for &(at, len) in window.parts() {
+                    accum.extend_from_slice(&window.bytes()[at..at + len]);
+                }
+            }
+            Err(error) if is_timeout(&error) => return Prelude::More,
+            Err(error) if is_driven_yield(&error) => return Prelude::More,
+            Err(_) => return Prelude::Drop,
+        }
+    }
+}
+
+fn step_vless_ws(accum: &[u8], users: &[VlessUser], freedom: bool) -> RequestStep {
+    let mut cursor = std::io::Cursor::new(accum);
+    let gated = decode_request_gated(
+        &mut cursor,
+        |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, false),
+        direct_request_resolve,
+    );
+    let consumed = cursor.position() as usize;
+    if let Some((got, flow, cmd, target, kind)) = gated {
+        RequestStep::Decoded(got, flow, cmd, target, kind, consumed)
+    } else {
+        let mut whole = std::io::Cursor::new(accum);
+        let mut scratch = [0u8; ferrox_core::vless::REQUEST_MAX];
+        if ferrox_core::vless::decode_request(&mut whole, &mut scratch).is_some()
+            || accum.len() >= ferrox_core::vless::REQUEST_MAX
+        {
+            RequestStep::Drop
+        } else {
+            RequestStep::Incomplete
+        }
+    }
+}
+
+fn finish_vless_ws(
+    mut reader: crate::ws::WsReader<Connection>,
+    writer: crate::ws::WsWriter,
+    users: &[VlessUser],
+    freedom: bool,
+    (got, flow, cmd, target, kind): ([u8; 16], Flow, u8, SocketAddr, TargetKind),
+) {
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer_writer = writer.clone();
