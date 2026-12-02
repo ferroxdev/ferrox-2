@@ -1124,20 +1124,14 @@ impl<S: Stream> Session<S> {
     /// where the transport wrote it, so the plaintext the caller gets costs no second buffer.
     fn read_direct(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         let mut header = [0u8; 5];
-        let n = loop {
-            match self.io.read_vectored(&mut [
-                std::io::IoSliceMut::new(&mut header[..]),
-                std::io::IoSliceMut::new(&mut buf[..]),
-            ]) {
-                Ok(0) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                Ok(n) => break n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) if TlsError::is_timeout(&error) => return Err(TlsError::Timeout),
-                Err(error) => return Err(TlsError::from(error)),
+        let n = match read_vectored(&mut self.io, &mut header, &mut buf[..]) {
+            Ok(0) => {
+                self.eof = true;
+                return Ok(0);
             }
+            Ok(n) => n,
+            Err(error) if TlsError::is_timeout(&error) => return Err(TlsError::Timeout),
+            Err(error) => return Err(TlsError::from(error)),
         };
         let mut got = n.saturating_sub(5);
         if n < 5 {
@@ -2365,6 +2359,23 @@ fn decrypt(
         return Err(unexpected(header[0]));
     }
     record::open13(keys, header, body).map(|(kind, bytes)| (kind, 0, bytes))
+}
+
+/// Reads the header and body together, retrying an interrupt so a signal does not fail the record.
+fn read_vectored<S: Read>(
+    io: &mut S,
+    header: &mut [u8; 5],
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    loop {
+        match io.read_vectored(&mut [
+            std::io::IoSliceMut::new(&mut header[..]),
+            std::io::IoSliceMut::new(&mut buf[..]),
+        ]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 /// Fills `buf` from the transport, reporting the bytes it filled before a poll expiry: the

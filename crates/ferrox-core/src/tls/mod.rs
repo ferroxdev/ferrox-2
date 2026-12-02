@@ -420,8 +420,7 @@ fn a_pending_overlapped_read_is_an_idle_wait_on_windows() {
     assert_eq!(TlsError::from(pending), TlsError::Timeout);
 }
 
-/// Fills `buf` from `stream`: a `dyn Read` may answer short, and a poll quantum the
-/// socket reports as a timeout is not an answer, so the loop asks again.
+/// Fills `buf` from `stream`; a short `dyn Read` and a poll-quantum timeout are not answers, so the loop asks again.
 pub fn read_exact(stream: &mut dyn std::io::Read, mut buf: &mut [u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
         match stream.read(buf) {
@@ -1332,8 +1331,7 @@ mod tests {
 
     #[test]
     fn a_long_form_sequence_reads_the_first_child_after_its_header() {
-        // `30 82 00 08` is a SEQUENCE whose body starts at byte 4; the first child is the INTEGER
-        // `02 01 00`, the second the algorithm SEQUENCE, which names PKCS#8.
+        // `30 82 00 08` is a SEQUENCE body at byte 4; its INTEGER then algorithm SEQUENCE name PKCS#8.
         let pkcs8 = [
             0x30, 0x82, 0x00, 0x08, 0x02, 0x01, 0x00, 0x30, 0x03, 0x06, 0x01, 0x00,
         ];
