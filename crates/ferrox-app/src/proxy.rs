@@ -7488,7 +7488,7 @@ enum PooledReplies {
 }
 
 struct PooledReply {
-    data: Vec<u8>,
+    data: crate::muxpool::Payload,
     end: bool,
     credit: usize,
 }
@@ -7502,7 +7502,7 @@ impl PooledReplies {
                 credit: 0,
             }),
             Self::Sing(replies) => replies.recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: crate::muxpool::payload(msg.data),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -7517,7 +7517,7 @@ impl PooledReplies {
                 credit: 0,
             }),
             Self::Sing(replies) => replies.try_recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: crate::muxpool::payload(msg.data),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -7532,6 +7532,7 @@ impl PooledReplies {
     }
 
     /// A Cool payload's window is the demux's pooled buffer, so it returns for the next frame.
+    #[cfg(not(feature = "mux-zero-copy"))]
     fn recycle(&self, reply: PooledReply) {
         if let Self::Cool(_) = self {
             crate::muxpool::give_msg_buf(reply.data);
@@ -25712,9 +25713,12 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
             for reply in &batch {
                 replies.settle(reply.credit);
             }
+            #[cfg(not(feature = "mux-zero-copy"))]
             for reply in batch.drain(..) {
                 replies.recycle(reply);
             }
+            #[cfg(feature = "mux-zero-copy")]
+            batch.clear();
         }
         for credit in empty.drain(..) {
             replies.settle(credit);
@@ -74837,8 +74841,11 @@ mod tests {
             let data = vec![at; 8 * 1024];
             bases.push(data.as_ptr() as usize);
             want.extend_from_slice(&data);
-            tx.send(crate::muxpool::Msg { data, end: false })
-                .expect("the reply is queued");
+            tx.send(crate::muxpool::Msg {
+                data: crate::muxpool::payload(data),
+                end: false,
+            })
+            .expect("the reply is queued");
         }
         drop(tx);
         let mut sink = Parts::default();
