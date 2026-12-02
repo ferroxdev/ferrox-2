@@ -3438,7 +3438,7 @@ mod tests {
             writes, 2,
             "four full chunks and a 68-byte tail leave in two vectored writes"
         );
-        let sealed = seen.to_vec();
+        let sealed = seen.clone();
         let mut expected = Vec::new();
         let mut again = Uplink::Aead(Cipher::new(method, password, &salt).expect("derives"));
         let mut rest = &plain[..];
