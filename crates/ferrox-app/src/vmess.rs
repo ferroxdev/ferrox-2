@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -1478,8 +1478,9 @@ impl<R: Read> Read for CarriedReader<R> {
     }
 }
 
-/// A `VMess` body written as a plain byte stream; one caller write is one sealed frame, and the
-/// staging buffer is the writer's own so a frame costs no allocation.
+/// A `VMess` body written as a plain byte stream; each part of a vectored write is one sealed
+/// frame staged beside the rest, and the staging buffer is the writer's own so a batch costs no
+/// allocation.
 pub(crate) struct CarriedWriter<W> {
     out: W,
     send: Flow,
@@ -1513,6 +1514,24 @@ impl<W: Write> Write for CarriedWriter<W> {
             return Err(std::io::Error::from(std::io::ErrorKind::Other));
         }
         Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        self.staging.clear();
+        let mut total = 0;
+        for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
+            if !stage_frame(&mut self.send, buf, &mut self.staging, &mut self.pad) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Other));
+            }
+            total += buf.len();
+        }
+        if total == 0 {
+            return Ok(0);
+        }
+        if !write_frames(&mut self.out, &self.staging) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Other));
+        }
+        Ok(total)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3910,6 +3929,65 @@ mod tests {
             );
             assert_eq!(b, whole.len(), "the batch is exactly the same frames");
         }
+    }
+
+    /// The carried mux writer hands every part of a vectored batch to its carrier once: the parts
+    /// still leave as their own frames, in order, but one carrier write carries the batch.
+    #[test]
+    fn a_carried_mux_batch_reaches_the_carrier_in_one_write() {
+        struct SharedWriter(std::sync::Arc<std::sync::Mutex<CountingWriter>>);
+
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let mut seen = self.0.lock().expect("the recorder");
+                seen.write(buf)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let key = [0u8; 16];
+        let iv = [0u8; 16];
+        let send = Flow::fresh(Cipher::None, &key, &iv, 0, &iv).expect("sends");
+        let recv = Flow::fresh(Cipher::None, &key, &iv, 0, &iv).expect("receives");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(CountingWriter::default()));
+        let mut writer =
+            CarriedWriter::new(SharedWriter(std::sync::Arc::clone(&seen)), send).expect("writer");
+        let head = [0xAAu8; 8];
+        let payload: Vec<u8> = (0..8 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let mut plain = Vec::new();
+        let mut parts: Vec<IoSlice<'_>> = Vec::new();
+        for _ in 0..8 {
+            parts.push(IoSlice::new(&head));
+            parts.push(IoSlice::new(&payload));
+            plain.extend_from_slice(&head);
+            plain.extend_from_slice(&payload);
+        }
+        assert_eq!(
+            writer.write_vectored(&parts).expect("writes"),
+            plain.len(),
+            "every plaintext byte is consumed"
+        );
+        let seen = seen.lock().expect("the recorder");
+        assert_eq!(
+            seen.writes, 1,
+            "eight mux frames leave in one carrier write"
+        );
+        let mut expected = Vec::new();
+        for part in &parts {
+            expected.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            expected.extend_from_slice(part);
+        }
+        assert_eq!(
+            seen.bytes, expected,
+            "each part is still its own frame, in the same order"
+        );
+        let mut reader = CarriedReader::new(std::io::Cursor::new(seen.bytes.clone()), recv);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).expect("reads");
+        assert_eq!(got, plain, "the stream the frames carry is unchanged");
     }
 
     /// The sealed batch is the buffer the webSocket carrier writes: the frame's payload starts at

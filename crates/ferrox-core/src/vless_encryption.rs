@@ -2205,6 +2205,98 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct FirstFlightTap {
+        inner: std::os::unix::net::UnixStream,
+        before_first_read: bool,
+        recorded: Arc<Mutex<Vec<u8>>>,
+    }
+
+    #[cfg(unix)]
+    impl Read for FirstFlightTap {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.before_first_read = false;
+            self.inner.read(buf)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Write for FirstFlightTap {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.before_first_read {
+                self.recorded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(buf);
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replayed_one_rtt_first_flight_is_refused() {
+        let (encryption, decryption) = generate_pair(false, "native", "1rtt", "600s");
+        let server = Server::new(ServerConfig::parse(&decryption).unwrap());
+        let client = Client::new(ClientConfig::parse(&encryption).unwrap());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let answer = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let mut stream = server.handshake(b).unwrap();
+                let mut buf = [0u8; 5];
+                stream.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"hello");
+                stream.write_all(b"world").unwrap();
+                stream.flush().unwrap();
+            })
+        };
+        let tap = FirstFlightTap {
+            inner: a,
+            before_first_read: true,
+            recorded: Arc::clone(&recorded),
+        };
+        let mut stream = client.handshake(tap).unwrap();
+        stream.write_all(b"hello").unwrap();
+        stream.flush().unwrap();
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"world");
+        answer.join().unwrap();
+
+        let first_flight = recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            !first_flight.is_empty(),
+            "the tap recorded the first flight"
+        );
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let replay = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.handshake(b).err())
+        };
+        let mut stream = a;
+        stream.write_all(&first_flight).unwrap();
+        stream.flush().unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let error = replay
+            .join()
+            .unwrap()
+            .expect("a replayed first flight was answered");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("replayed first flight"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn native_one_rtt_exchanges_bytes() {
         exchange("native", false);
