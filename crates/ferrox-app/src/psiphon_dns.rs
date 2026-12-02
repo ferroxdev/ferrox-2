@@ -1232,9 +1232,39 @@ enum QuestionMatch {
 struct Answer {
     owner: Vec<u8>,
     kind: u16,
+    class: u16,
     seconds: u32,
     data_start: usize,
     length: usize,
+}
+
+/// Read one answer head and its RDATA bounds, leaving the bytes in `reply`.
+fn read_answer(reply: &[u8], at: usize) -> io::Result<(Answer, usize)> {
+    let (owner, mut at) = decode_name(reply, at)?;
+    let head = reply
+        .get(at..at + 10)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS answer"))?;
+    let kind = u16::from_be_bytes([head[0], head[1]]);
+    let class = u16::from_be_bytes([head[2], head[3]]);
+    let seconds = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    let length = usize::from(u16::from_be_bytes([head[8], head[9]]));
+    at += 10;
+    let data_start = at;
+    reply
+        .get(at..at + length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS record"))?;
+    at += length;
+    Ok((
+        Answer {
+            owner,
+            kind,
+            class,
+            seconds,
+            data_start,
+            length,
+        },
+        at,
+    ))
 }
 
 /// Parse a reply, checking the ID, question echo, and answer record type.
@@ -1292,32 +1322,13 @@ fn parse_reply(
     let mut parsed = Vec::new();
     let mut cnames: Vec<usize> = Vec::new();
     for _ in 0..answers {
-        let (owner, next) = decode_name(reply, at)?;
+        let (answer, next) = read_answer(reply, at)?;
         at = next;
-        let head = reply
-            .get(at..at + 10)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS answer"))?;
-        let kind = u16::from_be_bytes([head[0], head[1]]);
-        let class = u16::from_be_bytes([head[2], head[3]]);
-        let seconds = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
-        let length = usize::from(u16::from_be_bytes([head[8], head[9]]));
-        at += 10;
-        let data_start = at;
-        reply
-            .get(at..at + length)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS record"))?;
-        at += length;
-        if class == 1 && (kind == record || kind == 5) {
-            if kind == 5 {
+        if answer.class == 1 && (answer.kind == record || answer.kind == 5) {
+            if answer.kind == 5 {
                 cnames.push(parsed.len());
             }
-            parsed.push(Answer {
-                owner,
-                kind,
-                seconds,
-                data_start,
-                length,
-            });
+            parsed.push(answer);
         }
     }
     let mut reachable = Vec::new();
