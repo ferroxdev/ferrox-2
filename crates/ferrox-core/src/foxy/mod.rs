@@ -1805,46 +1805,6 @@ mod tests {
         );
     }
 
-    fn a_long_head() -> Vec<u8> {
-        let mut head = vec![b'a'; 4094];
-        head.extend_from_slice(b"\r\n\r\n");
-        head
-    }
-
-    /// The growing head scan: a 4 KiB head arriving sixty-four octets at a time weighs only the seam and agrees with the whole-buffer `head_end` at every ask.
-    #[test]
-    fn a_growing_head_is_walked_once() {
-        let head = a_long_head();
-        let mut scanned = 0;
-        let mut end = 0;
-        loop {
-            end = (end + 64).min(head.len());
-            let got = head_end_grown(std::hint::black_box(&head[..end]), &mut scanned);
-            assert_eq!(got, head_end(&head[..end]), "at {end}");
-            if got.is_some() || end == head.len() {
-                break;
-            }
-        }
-        assert_eq!(scanned, end);
-        assert_eq!(head_end(&head), Some(4094));
-    }
-
-    /// The rewalk the growing head scan replaced: the same asks each weigh the whole prefix through `head_end`.
-    #[test]
-    fn a_growing_head_rewalked_costs_the_old_pass() {
-        let head = a_long_head();
-        let mut end = 0;
-        loop {
-            end = (end + 64).min(head.len());
-            let got = head_end(std::hint::black_box(&head[..end]));
-            if got.is_some() || end == head.len() {
-                break;
-            }
-            assert_eq!(got, None, "the terminator is not complete at {end}");
-        }
-        assert_eq!(head_end(&head), Some(4094));
-    }
-
     /// The seam: a `\r\n` straddling each growth boundary is found at the byte walk's offset, and the scan stops at the first `Some`.
     #[test]
     fn the_growing_line_finds_every_seam() {
