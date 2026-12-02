@@ -550,6 +550,7 @@ struct Inner {
     initial_window: Mutex<i64>,
     connection_window: Window,
     recv_window: Window,
+    peer_max: AtomicUsize,
     dead: AtomicBool,
     finished: AtomicBool,
     close: Arc<dyn Fn() + Send + Sync>,
@@ -599,6 +600,7 @@ impl Inner {
             } else {
                 i64::MAX
             }),
+            peer_max: AtomicUsize::new(usize::MAX),
             dead: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             close,
@@ -657,6 +659,9 @@ impl Inner {
 
     fn open(&self, _target: &Destination, expect_status: bool) -> Option<Stream> {
         if self.role != Role::Client || self.dead() {
+            return None;
+        }
+        if self.protocol == Protocol::H2Mux && !self.can_attach() {
             return None;
         }
         let id = match self.protocol {
@@ -747,7 +752,7 @@ impl Inner {
 
     fn can_attach(&self) -> bool {
         let cap = if self.protocol == Protocol::H2Mux {
-            H2_MAX_STREAMS
+            H2_MAX_STREAMS.min(self.peer_max.load(Ordering::Relaxed))
         } else {
             MAX_STREAMS
         };
@@ -1386,6 +1391,7 @@ impl Inner {
                         if self.can_attach()
                             && let Some(stream) = self.attach(id)
                         {
+                            self.add_window(id, i64::from(len as u32));
                             self.offer(stream);
                             let _ =
                                 self.write_frame(&yamux_head(YAMUX_WINDOW, YAMUX_ACK, id, 0), &[]);
@@ -1427,7 +1433,7 @@ impl Inner {
                 return;
             }
         }
-        let mut continuation: Option<(u32, Vec<u8>)> = None;
+        let mut continuation: Option<(u32, Vec<u8>, bool)> = None;
         let mut body = Vec::new();
         loop {
             if self.dead() {
@@ -1477,23 +1483,24 @@ impl Inner {
                     if block.len() > h2::HEAD_CAP {
                         return;
                     }
+                    let end = flags & h2::F_END != 0;
                     if flags & h2::F_END_HEADERS == 0 {
-                        continuation = Some((id, block.to_vec()));
+                        continuation = Some((id, block.to_vec(), end));
                     } else {
-                        self.h2_headers(id, block);
+                        self.h2_headers(id, block, end);
                     }
                 }
                 h2::T_CONT => {
-                    if let Some((stream, mut block)) = continuation.take() {
+                    if let Some((stream, mut block, end)) = continuation.take() {
                         let next = h2_headers(flags, &body[..len]);
                         if block.len() + next.len() > h2::HEAD_CAP {
                             return;
                         }
                         block.extend_from_slice(next);
                         if flags & h2::F_END_HEADERS == 0 {
-                            continuation = Some((stream, block));
+                            continuation = Some((stream, block, end));
                         } else {
-                            self.h2_headers(stream, &block);
+                            self.h2_headers(stream, &block, end);
                         }
                     }
                 }
@@ -1515,13 +1522,19 @@ impl Inner {
     fn h2_settings(&self, body: &[u8]) {
         let mut at = 0;
         let mut initial = None;
+        let mut max_concurrent = None;
         while at + 6 <= body.len() {
             let id = u16::from_be_bytes([body[at], body[at + 1]]);
             let value = u32::from_be_bytes(body[at + 2..at + 6].try_into().unwrap());
             if id == H2_SETTINGS_INITIAL {
                 initial = Some(i64::from(value));
+            } else if id == H2_SETTINGS_MAX_CONCURRENT {
+                max_concurrent = Some(value as usize);
             }
             at += 6;
+        }
+        if let Some(max) = max_concurrent {
+            self.peer_max.store(max, Ordering::Relaxed);
         }
         let Some(initial) = initial else {
             return;
@@ -1544,7 +1557,7 @@ impl Inner {
         }
     }
 
-    fn h2_headers(&self, id: u32, block: &[u8]) {
+    fn h2_headers(&self, id: u32, block: &[u8], end_stream: bool) {
         let mut status = None;
         let mut method = None;
         let mut decoder = match self.decoder.lock() {
@@ -1568,6 +1581,7 @@ impl Inner {
                 if method != Some(true)
                     || self.sinks.lock().is_ok_and(|sinks| sinks.contains_key(&id))
                     || !self.can_attach()
+                    || end_stream
                 {
                     self.send_reset(id);
                     return;
@@ -1582,7 +1596,7 @@ impl Inner {
                 }
             }
             Role::Client => {
-                if status != Some(200) {
+                if status != Some(200) || end_stream {
                     self.deliver(id, &[], true);
                 }
             }
@@ -3096,6 +3110,7 @@ mod tests {
             } else {
                 i64::MAX
             }),
+            peer_max: AtomicUsize::new(usize::MAX),
             dead: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             close: Arc::new(|| {}),
@@ -3416,5 +3431,172 @@ mod tests {
             2,
             "four bytes across the boundary and one after it is two calls"
         );
+    }
+
+    #[test]
+    fn a_yamux_window_syn_grants_its_increment() {
+        let (client, server) = pair();
+        let read = server.try_clone().expect("read");
+        let write = server.try_clone().expect("write");
+        let stop = server.try_clone().expect("stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let session = Inner::start(
+            Protocol::Yamux,
+            Role::Server,
+            Box::new(read),
+            Box::new(write),
+            close,
+        )
+        .expect("session");
+        let mut peer = &client;
+        peer.write_all(&yamux_head(YAMUX_WINDOW, YAMUX_SYN, 2, 1024))
+            .expect("window syn");
+        let stream = session.accept().expect("stream");
+        let granted = YAMUX_STREAM_WINDOW + 1024;
+        assert_eq!(
+            stream.window.take_up_to(granted as usize),
+            Some(granted as usize),
+            "a SYN's window increment must reach the stream before the application sees it"
+        );
+    }
+
+    #[test]
+    fn h2_end_stream_on_headers_closes_across_continuation() {
+        let (client, server) = pair();
+        let read = client.try_clone().expect("read");
+        let write = client.try_clone().expect("write");
+        let stop = client.try_clone().expect("stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let session = Inner::start(
+            Protocol::H2Mux,
+            Role::Client,
+            Box::new(read),
+            Box::new(write),
+            close,
+        )
+        .expect("session");
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let stream = session.open(&target, true).expect("open");
+        let id = stream.id;
+        let block = h2::block_encode(&[(":status", "200")]);
+        let mut peer = &server;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&h2::frame_head(block.len(), h2::T_HEADERS, h2::F_END, id));
+        frame.extend_from_slice(&block);
+        frame.extend_from_slice(&h2::frame_head(0, h2::T_CONT, h2::F_END_HEADERS, id));
+        peer.write_all(&frame).expect("headers");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let ended = session
+                .sinks
+                .lock()
+                .is_ok_and(|sinks| sinks.get(&id).is_some_and(|sink| sink.remote_end));
+            if ended {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "END_STREAM on HEADERS did not close the receive side"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_connect_that_ends_in_its_headers_is_reset() {
+        let (client, server) = pair();
+        let read = server.try_clone().expect("read");
+        let write = server.try_clone().expect("write");
+        let stop = server.try_clone().expect("stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let _session = Inner::start(
+            Protocol::H2Mux,
+            Role::Server,
+            Box::new(read),
+            Box::new(write),
+            close,
+        )
+        .expect("session");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .ok();
+        let mut peer = &client;
+        peer.write_all(h2::MAGIC).expect("magic");
+        let block = h2::block_encode(&[(":method", "CONNECT"), (":authority", "localhost")]);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&h2::frame_head(
+            block.len(),
+            h2::T_HEADERS,
+            h2::F_END | h2::F_END_HEADERS,
+            1,
+        ));
+        frame.extend_from_slice(&block);
+        peer.write_all(&frame).expect("headers");
+        loop {
+            let (len, kind, _flags, id) = h2::read_head(&mut peer).expect("frame");
+            let mut body = vec![0u8; len];
+            peer.read_exact(&mut body).expect("body");
+            if id == 1 {
+                assert_eq!(
+                    kind,
+                    h2::T_RST,
+                    "a CONNECT that ends in its headers has no request to read"
+                );
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn an_h2_peer_limit_blocks_the_second_stream() {
+        let (client, server) = pair();
+        let read = client.try_clone().expect("read");
+        let write = client.try_clone().expect("write");
+        let stop = client.try_clone().expect("stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let session = Inner::start(
+            Protocol::H2Mux,
+            Role::Client,
+            Box::new(read),
+            Box::new(write),
+            close,
+        )
+        .expect("session");
+        server
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .ok();
+        let mut peer = &server;
+        let mut magic = [0u8; 24];
+        peer.read_exact(&mut magic).expect("magic");
+        let mut settings = Vec::new();
+        settings.extend_from_slice(&H2_SETTINGS_MAX_CONCURRENT.to_be_bytes());
+        settings.extend_from_slice(&1u32.to_be_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&h2::frame_head(settings.len(), h2::T_SETTINGS, 0, 0));
+        frame.extend_from_slice(&settings);
+        peer.write_all(&frame).expect("settings");
+        loop {
+            let (len, kind, flags, _) = h2::read_head(&mut peer).expect("frame");
+            let mut body = vec![0u8; len];
+            peer.read_exact(&mut body).expect("body");
+            if kind == h2::T_SETTINGS && flags & h2::F_ACK != 0 {
+                break;
+            }
+        }
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let first = session.open(&target, true).expect("first stream");
+        assert!(
+            session.open(&target, true).is_none(),
+            "a peer that allows one concurrent stream must block the second open"
+        );
+        drop(first);
     }
 }
