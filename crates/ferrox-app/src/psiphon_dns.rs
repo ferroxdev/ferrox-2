@@ -1349,8 +1349,7 @@ fn parse_reply(
             cursor += 1;
         }
     }
-    let mut addresses = Vec::new();
-    let mut ttl = Duration::MAX;
+    let (mut addresses, mut ttl) = (Vec::new(), Duration::MAX);
     for answer in &parsed {
         if queried.is_some() && !reachable.contains(&answer.owner) {
             continue;
