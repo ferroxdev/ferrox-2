@@ -14900,8 +14900,7 @@ fn serve_session_httpupgrade<
     if let Some(decryption) = decryption {
         return serve_sealed_carried(creader, cwriter, users, freedom, decryption, close);
     }
-    // The 101 is on the wire, so the lane parks the header read on a relay worker and releases the
-    // setup lane for the flows behind it; eight clients behind two lanes no longer serialize here.
+    // The 101 is on the wire, so the header read parks on a relay lane and frees the setup lane behind it.
     let deadline = Instant::now() + budgets::handshake();
     let users: VlessUsers = Arc::from(users);
     let mut creader = Some(creader);
