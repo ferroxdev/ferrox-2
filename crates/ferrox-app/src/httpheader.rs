@@ -131,16 +131,16 @@ fn decode_path(path: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
-    while let Some(byte) = bytes.get(at) {
-        if *byte != b'%' {
-            out.push(*byte);
-            at += 1;
-            continue;
-        }
-        let high = hex_digit(*bytes.get(at + 1)?)?;
-        let low = hex_digit(*bytes.get(at + 2)?)?;
+    while at < bytes.len() {
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        let high = hex_digit(*bytes.get(hit + 1)?)?;
+        let low = hex_digit(*bytes.get(hit + 2)?)?;
         out.push(high * 16 + low);
-        at += 3;
+        at = hit + 3;
     }
     Some(std::borrow::Cow::Owned(out))
 }

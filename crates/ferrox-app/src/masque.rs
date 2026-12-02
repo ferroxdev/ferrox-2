@@ -4280,7 +4280,7 @@ fn parse_head(tunnel: &mut Tunnel, spec: &ServerSpec) -> bool {
 pub(crate) fn udp_target(path: &[u8]) -> Option<(String, u16)> {
     let rest = path.strip_prefix(UDP_PATH_PREFIX)?;
     let rest = rest.strip_suffix(b"/")?;
-    let at = rest.iter().position(|byte| *byte == b'/')?;
+    let at = ferrox_core::foxy::octet_in(rest, 0, b'/')?;
     let (host, port) = (&rest[..at], &rest[at + 1..]);
     if host.is_empty() || port.is_empty() || port.contains(&b'/') {
         return None;
@@ -4294,16 +4294,16 @@ pub(crate) fn udp_target(path: &[u8]) -> Option<(String, u16)> {
 fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0usize;
-    while let Some(byte) = bytes.get(at) {
-        if *byte != b'%' {
-            out.push(*byte);
-            at += 1;
-            continue;
-        }
-        let high = (*bytes.get(at + 1)? as char).to_digit(16)?;
-        let low = (*bytes.get(at + 2)? as char).to_digit(16)?;
+    while at < bytes.len() {
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        let high = (*bytes.get(hit + 1)? as char).to_digit(16)?;
+        let low = (*bytes.get(hit + 2)? as char).to_digit(16)?;
         out.push((high * 16 + low) as u8);
-        at += 3;
+        at = hit + 3;
     }
     Some(out)
 }
@@ -4387,7 +4387,7 @@ impl Drop for UdpLane {
 }
 
 fn path_query(bytes: &[u8]) -> (&[u8], &[u8]) {
-    match bytes.iter().position(|byte| *byte == b'?') {
+    match ferrox_core::foxy::octet_in(bytes, 0, b'?') {
         Some(at) => (&bytes[..at], &bytes[at + 1..]),
         None => (bytes, &[]),
     }

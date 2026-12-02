@@ -32479,7 +32479,7 @@ fn serve_connect_freedom(
 fn http_head_has_body(head: &[u8]) -> bool {
     head.split(|byte| *byte == b'\n').skip(1).any(|line| {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+        let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
             return false;
         };
         let (name, value) = line.split_at(colon);
@@ -34173,7 +34173,7 @@ fn http_credential_account<'a>(
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
-    let colon = decoded.iter().position(|byte| *byte == b':')?;
+    let colon = ferrox_core::foxy::octet_in(&decoded, 0, b':')?;
     accounts.account(&decoded[..colon], &decoded[colon + 1..])
 }
 
@@ -34629,9 +34629,15 @@ fn exit_agrees(pin: &str, seen: &str) -> bool {
 
 /// Whether the trace grew a blank line, walking the octets since the last ask rather than the whole buffer.
 fn grew_blank_line(head: &[u8], scanned: &mut usize) -> bool {
-    let from = head.len().min(*scanned).saturating_sub(1);
+    let mut at = head.len().min(*scanned).saturating_sub(1);
     *scanned = head.len();
-    head[from..].windows(2).any(|pair| pair == b"\n\n")
+    while let Some(hit) = ferrox_core::foxy::octet_in(head, at, b'\n') {
+        if head.get(hit + 1) == Some(&b'\n') {
+            return true;
+        }
+        at = hit + 1;
+    }
+    false
 }
 
 /// Asks a tunnel where it really exits: one plaintext trace GET, then the `loc` off the reply. `None` when no probe is configured or the trace did not answer — the caller reads that as "no verdict," never as agreement.

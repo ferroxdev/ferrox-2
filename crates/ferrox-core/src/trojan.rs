@@ -296,16 +296,20 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%'
-            && at + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+        let Some(hit) = crate::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        if hit + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[hit + 1]), hex(bytes[hit + 2]))
         {
             out.push(hi << 4 | lo);
-            at += 3;
-            continue;
+            at = hit + 3;
+        } else {
+            out.push(b'%');
+            at = hit + 1;
         }
-        out.push(bytes[at]);
-        at += 1;
     }
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
@@ -354,6 +358,45 @@ mod tests {
         );
         assert!(key("").iter().all(u8::is_ascii_hexdigit));
         assert_eq!(key("").len(), 56);
+    }
+
+    #[test]
+    fn percent_decode_keeps_every_escape_shape_the_byte_form_kept() {
+        fn before(text: &str) -> String {
+            let bytes = text.as_bytes();
+            if !bytes.contains(&b'%') {
+                return text.to_owned();
+            }
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%'
+                    && at + 2 < bytes.len()
+                    && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+                {
+                    out.push(hi << 4 | lo);
+                    at += 3;
+                    continue;
+                }
+                out.push(bytes[at]);
+                at += 1;
+            }
+            String::from_utf8(out)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        }
+        let alphabet = *b"%41zA";
+        let mut buf = [b' '; 6];
+        for len in 0..=6usize {
+            for code in 0..alphabet.len().pow(u32::try_from(len).expect("fits")) {
+                let mut rest = code;
+                for slot in &mut buf[..len] {
+                    *slot = alphabet[rest % alphabet.len()];
+                    rest /= alphabet.len();
+                }
+                let text = std::str::from_utf8(&buf[..len]).expect("ascii");
+                assert_eq!(percent_decode(text), before(text), "{text:?}");
+            }
+        }
     }
 
     #[test]
