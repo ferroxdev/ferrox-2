@@ -98370,7 +98370,7 @@ mod scan_cost {
         for end in 0..=body.len() {
             let head = &body[..end];
             assert_eq!(
-                grew_blank_line(head, &mut grown),
+                crate::proxy::grew_blank_line(head, &mut grown),
                 before(head, &mut walked),
                 "at {end}"
             );
