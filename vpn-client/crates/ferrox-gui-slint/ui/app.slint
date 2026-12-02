@@ -930,7 +930,9 @@ export component AppWindow inherits Window {
             PrimaryButton {
                 text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
                 icon: root.connected ? Icons.close : Icons.power;
-                danger: root.connected; tooltip: root.connected ? "Disconnect the current session" : root.connecting ? "Cancel the pending connection" : "Connect using the selected profile";
+                enabled: root.connected || root.connecting || root.selected-id != "" || root.lane-kind-index > 0;
+                danger: root.connected;
+                tooltip: root.connected ? "Disconnect the current session" : root.connecting ? "Cancel the pending connection" : (root.selected-id != "" || root.lane-kind-index > 0) ? "Connect using the selected profile or lane" : "Select a profile or choose a quick lane first";
                 min-width: root.compact ? 108px : 126px;
                 clicked => {
                     if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
@@ -982,7 +984,9 @@ export component AppWindow inherits Window {
                                     min-width: 148px; height: 42px;
                                     text: root.connected ? root.label-disconnect : root.connecting ? root.label-cancel : root.label-connect;
                                     icon: root.connected ? Icons.close : Icons.power;
-                                    danger: root.connected; tooltip: root.connected ? "Disconnect the current session" : root.connecting ? "Cancel the pending connection" : "Connect using the selected profile";
+                                    enabled: root.connected || root.connecting || root.selected-id != "" || root.lane-kind-index > 0;
+                                    danger: root.connected;
+                                    tooltip: root.connected ? "Disconnect the current session" : root.connecting ? "Cancel the pending connection" : (root.selected-id != "" || root.lane-kind-index > 0) ? "Connect using the selected profile or lane" : "Select a profile or choose a quick lane first";
                                     clicked => {
                                         if (root.connected || root.connecting) { root.disconnect(); } else { root.connect(); }
                                     }
@@ -1221,9 +1225,20 @@ export component AppWindow inherits Window {
                     background: transparent;
                     VerticalLayout {
                         alignment: center;
+                        spacing: 14px;
                         EmptyState {
                             title: root.profile-filter == "" ? "No profiles yet" : "No matches";
                             detail: root.profile-filter == "" ? "Import a share link, a subscription, or a config file to begin." : "Try a different name, host, or protocol.";
+                        }
+                        if root.profile-filter == "" : HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            PrimaryButton { text: "Import profile"; icon: Icons.plus; clicked => { root.show-import = true; } }
+                            GhostButton { text: "Subscriptions"; icon: Icons.refresh; clicked => { root.page = 2; } }
+                        }
+                        if root.profile-filter != "" : GhostButton {
+                            text: "Clear search";
+                            clicked => { root.profile-filter = ""; root.filter-profiles(""); }
                         }
                     }
                 }
@@ -1314,10 +1329,19 @@ export component AppWindow inherits Window {
                     background: transparent;
                     VerticalLayout {
                         alignment: center;
+                        spacing: 14px;
                         EmptyState {
                             title: "No subscriptions";
                             detail: "Add a v2rayN, Clash, or sing-box URL to sync profiles automatically.";
                         }
+                        PrimaryButton { text: "Add subscription"; icon: Icons.plus; clicked => {
+                            root.edit-subscription-id = "";
+                            root.subscription-name = "";
+                            root.subscription-url = "";
+                            root.subscription-format = 0;
+                            root.subscription-minutes = 60;
+                            root.show-subscription = true;
+                        } }
                     }
                 }
             }

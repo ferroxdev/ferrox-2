@@ -139,6 +139,15 @@ const DIAL_WORKERS: usize = 10;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
 const FLOW_STACK: usize = 2 * 1024 * 1024;
+const DIAL_STACK: usize = 8 * 1024 * 1024;
+
+/// A thread that may run the tunnel's dial path, which nests the whole protocol
+/// stack on its stack.
+fn dial_thread(name: &str) -> thread::Builder {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(DIAL_STACK)
+}
 
 static NO_CREDENTIAL: Credential = Credential {
     user: String::new(),
@@ -1155,15 +1164,13 @@ impl PsiphonOut {
             let weak = Arc::downgrade(&inner);
             let dns = inner.settings.packet_tunnel_dns;
             let packet_shutdown = shutdown.signal();
-            thread::Builder::new()
-                .name("psiphon-packet-tunnel".to_owned())
+            dial_thread("psiphon-packet-tunnel")
                 .spawn(move || packet_tunnel_loop(&weak, device, dns, &packet_shutdown))
                 .map_err(|error| format!("psiphon: packet tunnel thread: {error}"))?;
         }
         // The edge binds before a tunnel exists, so a refusal is retried, never a lane that exits.
         let weak = Arc::downgrade(&inner);
-        thread::Builder::new()
-            .name("psiphon-tunnel".to_owned())
+        dial_thread("psiphon-tunnel")
             .spawn(move || warm_tunnel(&weak))
             .map_err(|error| format!("psiphon: tunnel thread: {error}"))?;
         if let Some(http) = http {
@@ -2400,8 +2407,7 @@ impl Inner {
                 let start = base.wrapping_add(spread) % count;
                 let worker_lead = if spread == 0 { lead } else { Duration::ZERO };
                 handles.push(
-                    thread::Builder::new()
-                        .name("psiphon-pool".to_owned())
+                    dial_thread("psiphon-pool")
                         .spawn(move || {
                             let session = lane.connect_locked(start, worker_lead, None)?;
                             lane.start_dsl(&session);
@@ -2729,10 +2735,7 @@ fn accept_loop(listener: TcpListener, inner: Weak<Inner>) {
         if inner.stopping.load(Ordering::Acquire) {
             break;
         }
-        let _ = thread::Builder::new()
-            .name("psiphon-flow".to_owned())
-            .stack_size(FLOW_STACK)
-            .spawn(move || serve(stream, &inner));
+        let _ = dial_thread("psiphon-flow").spawn(move || serve(stream, &inner));
     }
 }
 
@@ -3252,10 +3255,7 @@ fn accept_http(listener: TcpListener, inner: Weak<Inner>) {
         if inner.stopping.load(Ordering::Acquire) {
             break;
         }
-        let _ = thread::Builder::new()
-            .name("psiphon-http-flow".to_owned())
-            .stack_size(FLOW_STACK)
-            .spawn(move || serve_http(stream, &inner));
+        let _ = dial_thread("psiphon-http-flow").spawn(move || serve_http(stream, &inner));
     }
 }
 
@@ -12048,21 +12048,19 @@ fn race<T: Send + 'static>(
         } else {
             lead.saturating_add(stagger.saturating_mul(u32::try_from(index).unwrap_or(u32::MAX)))
         };
-        let _ = thread::Builder::new()
-            .name("psiphon-dial".to_owned())
-            .spawn(move || {
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                if done.load(Ordering::Acquire) {
-                    return;
-                }
-                let result = attempt(&server);
-                if result.is_ok() {
-                    done.store(true, Ordering::Release);
-                }
-                let _ = sender.send(result);
-            });
+        let _ = dial_thread("psiphon-dial").spawn(move || {
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+            let result = attempt(&server);
+            if result.is_ok() {
+                done.store(true, Ordering::Release);
+            }
+            let _ = sender.send(result);
+        });
     }
     drop(sender);
     let deadline = Instant::now() + budget;
@@ -12601,8 +12599,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_flow_thread_has_the_default_dial_stack() {
-        const { assert!(FLOW_STACK >= 2 * 1024 * 1024) };
+    fn a_flow_thread_can_carry_the_handshake() {
+        const { assert!(DIAL_STACK >= 8 * 1024 * 1024) };
     }
 
     #[test]
