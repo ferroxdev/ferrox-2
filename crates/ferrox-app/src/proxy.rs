@@ -67,8 +67,7 @@ fn foxy_edge_row(edge: &ferrox_core::foxy::Candidate, reading: Option<u64>) -> S
 /// The one row writer for both listing modes, so a quote or newline in a catalogue name cannot break the JSON.
 #[allow(clippy::cast_precision_loss)]
 fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> String {
-    let measured = matches!(reading, FoxyReading::Measured(_));
-    let mut fields = Vec::with_capacity(if measured { 5 } else { 4 });
+    let mut fields = Vec::with_capacity(5);
     fields.push(("host".to_owned(), Json::Str(edge.host.to_string())));
     fields.push(("port".to_owned(), Json::Num(f64::from(edge.port))));
     fields.push(("city".to_owned(), Json::Str(edge.city.clone())));
