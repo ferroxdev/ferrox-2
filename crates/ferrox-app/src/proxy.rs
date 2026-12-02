@@ -15029,7 +15029,7 @@ fn finish_session_httpupgrade<
     }
     sink.arm_relay();
     echo_trace("session httpupgrade relaying");
-    match relay_sink(creader, &sink, &uplink, |_| {}) {
+    match relay_sink_parked(creader, &sink, &uplink, |_| {}) {
         // The relay hands off: the drain-and-close belongs to the flow's end, not this call.
         Some(flow) => flow.then(move || crate::httpupgrade::quiet(&raw)),
         None => crate::httpupgrade::quiet(&raw),
@@ -15116,7 +15116,7 @@ fn serve_session_httpheader<
     }
     sink.arm_relay();
     echo_trace("session httpheader relaying");
-    relay_sink(creader, &sink, &uplink, |_| {});
+    relay_sink_parked(creader, &sink, &uplink, |_| {});
 }
 
 fn serve_session_grpc<R: Read + Send + 'static + RelayPoll, W: FrameWrite + 'static>(
@@ -32044,7 +32044,7 @@ fn serve_session_trojan_httpupgrade<
     };
     sink.arm_relay();
     echo_trace("session httpupgrade relaying");
-    match relay_sink(creader, &sink, &uplink, |_| {}) {
+    match relay_sink_parked(creader, &sink, &uplink, |_| {}) {
         // The relay hands off: the drain-and-close belongs to the flow's end, not this call.
         Some(flow) => flow.then(move || crate::httpupgrade::quiet(&raw)),
         None => crate::httpupgrade::quiet(&raw),
@@ -32132,7 +32132,7 @@ fn serve_session_trojan_httpheader<
     };
     sink.arm_relay();
     echo_trace("session httpheader relaying");
-    relay_sink(creader, &sink, &uplink, |_| {});
+    relay_sink_parked(creader, &sink, &uplink, |_| {});
 }
 
 fn serve_session_trojan_grpc<R: Read + Send + 'static, W: FrameWrite + Send + 'static>(
@@ -44140,6 +44140,27 @@ where
 {
     relay_ordered::<Copied<R>, W, _, _, CLOSE_BEFORE_JOIN, false>(
         Copied::new(reader),
+        writer,
+        peer,
+        move |reader: &mut Copied<R>| on_reader_done(&mut reader.inner),
+        |_| false,
+    )
+}
+
+/// `relay_sink` for a TLS carrier whose upload is idle: a timed-out read parks the lane on the clock instead of retaking the streak, so the downlink keeps the eight-worker pool.
+pub(crate) fn relay_sink_parked<R, W, F>(
+    reader: R,
+    writer: &W,
+    peer: &Connection,
+    on_reader_done: F,
+) -> Option<Arc<RelayFinish>>
+where
+    R: Read + Send + 'static,
+    W: CarrierSink,
+    F: FnOnce(&mut R) + Send + 'static,
+{
+    relay_ordered::<Copied<R>, W, _, _, CLOSE_BEFORE_JOIN, false>(
+        Copied::with_park(reader, true),
         writer,
         peer,
         move |reader: &mut Copied<R>| on_reader_done(&mut reader.inner),
