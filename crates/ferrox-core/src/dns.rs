@@ -135,7 +135,7 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
         if end > msg.len() {
             return None;
         }
-        if crate::foxy::octet_in(&msg[at + 1..end], 0, b'.').is_some() {
+        if msg[at + 1..end].contains(&b'.') {
             return None;
         }
         if len + span >= NAME_MAX {
@@ -1063,7 +1063,7 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
             return Some(());
         }
         let end = cursor.checked_add(span + 1)?;
-        if end > msg.len() || crate::foxy::octet_in(&msg[cursor + 1..end], 0, b'.').is_some() {
+        if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
             return None;
         }
         cursor = end;
@@ -1184,39 +1184,5 @@ mod resolver_wire_tests {
         answer[6..8].copy_from_slice(&1u16.to_be_bytes());
         answer.extend_from_slice(&[0, 0, 1, 0, 1]);
         assert!(parse_answer(&answer).is_none());
-    }
-}
-
-#[cfg(test)]
-mod label_scan_cost {
-    #[inline(never)]
-    fn label_octet(label: &[u8], rounds: usize) -> usize {
-        let mut hits = 0usize;
-        for _ in 0..rounds {
-            if crate::foxy::octet_in(std::hint::black_box(label), 0, b'.').is_some() {
-                hits = hits.wrapping_add(1);
-            }
-        }
-        hits
-    }
-
-    #[inline(never)]
-    fn label_fold(label: &[u8], rounds: usize) -> usize {
-        let mut hits = 0usize;
-        for _ in 0..rounds {
-            if std::hint::black_box(label).contains(&b'.') {
-                hits = hits.wrapping_add(1);
-            }
-        }
-        hits
-    }
-
-    #[test]
-    fn the_label_scan_costs_one_mask_a_word() {
-        let mut label = vec![b'a'; 200];
-        assert_eq!(label_octet(&label, 4), label_fold(&label, 4));
-        label[199] = b'.';
-        assert_eq!(label_octet(&label, 4), label_fold(&label, 4));
-        assert_eq!(label_octet(&label[..199], 4), label_fold(&label[..199], 4));
     }
 }

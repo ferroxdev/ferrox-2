@@ -355,10 +355,6 @@ hex  hex::tests::the_hex_tables_cost_one_load_a_byte  ferrox_core::hex::tests::d
 kcp  kcp::window::tests::the_ack_search_bisects_the_window_instead_of_walking_it  ferrox_core::kcp::window::tests::find_binary
 kcp  kcp::window::tests::the_ack_search_bisects_the_window_instead_of_walking_it  ferrox_core::kcp::window::tests::find_linear
 
-# The DNS label dot scan: the octet kernel, against the byte-at-a-time `contains`.
-dns-outbound  dns::label_scan_cost::the_label_scan_costs_one_mask_a_word  ferrox_core::dns::label_scan_cost::label_octet
-dns-outbound  dns::label_scan_cost::the_label_scan_costs_one_mask_a_word  ferrox_core::dns::label_scan_cost::label_fold
-
 # The content-length read: one byte loop, against `from_utf8` + `trim` + `all` + `parse`.
 carrier-foxy  foxy::hpack::length_scan_cost::the_length_read_costs_the_digits_and_nothing_else  ferrox_core::foxy::hpack::length_scan_cost::length_bytes
 carrier-foxy  foxy::hpack::length_scan_cost::the_length_read_costs_the_digits_and_nothing_else  ferrox_core::foxy::hpack::length_scan_cost::length_parse
@@ -366,10 +362,6 @@ carrier-foxy  foxy::hpack::length_scan_cost::the_length_read_costs_the_digits_an
 # The replay window clear: one slice `fill`, against the word walk.
 shadowsocks-2022  shadowsocks2022::window_fill_cost::the_window_clear_is_the_word_walk  ferrox_core::shadowsocks2022::window_fill_cost::window_fill
 shadowsocks-2022  shadowsocks2022::window_fill_cost::the_window_clear_is_the_word_walk  ferrox_core::shadowsocks2022::window_fill_cost::window_loop
-
-# The ack eviction: one pass for the exact hit or the first adjacent duplicate, against two scans.
-kcp  kcp::window::tests::the_ack_evict_is_one_pass  ferrox_core::kcp::window::tests::ack_fused
-kcp  kcp::window::tests::the_ack_evict_is_one_pass  ferrox_core::kcp::window::tests::ack_two_pass
 
 # The WARP P-256 SPKI: the octet kernel, against the ten-byte `windows` walk.
 warp  warp::p256_scan_cost::the_p256_spki_scan_costs_one_mask_a_word  ferrox_app::warp::p256_scan_cost::p256_octet
@@ -383,26 +375,22 @@ reality-tls  tls::reality::oid_scan_cost::the_oid_scan_costs_one_mask_a_word  fe
 carrier-xdrive  xdrive::boundary_scan_cost::the_boundary_scan_costs_one_mask_a_word  ferrox_app::xdrive::boundary_scan_cost::boundary_octet
 carrier-xdrive  xdrive::boundary_scan_cost::the_boundary_scan_costs_one_mask_a_word  ferrox_app::xdrive::boundary_scan_cost::boundary_window
 
-# The Psiphon label lowercase: one slice `make_ascii_lowercase`, against the per-byte map.
-carrier-psiphon  psiphon_dns::lower_cost::the_label_lower_is_the_map  ferrox_app::psiphon_dns::lower_cost::lower_slice
-carrier-psiphon  psiphon_dns::lower_cost::the_label_lower_is_the_map  ferrox_app::psiphon_dns::lower_cost::lower_map
+# The form key scan: the same octet kernel over the 8 KiB body, against the per-key `windows` walk.
+carrier-xdrive  xdrive::form_cost::the_form_key_scan_costs_one_mask_a_word  ferrox_app::xdrive::form_cost::form_octet
+carrier-xdrive  xdrive::form_cost::the_form_key_scan_costs_one_mask_a_word  ferrox_app::xdrive::form_cost::form_window
 
 # The HTTP front path percent decode: run copies between escapes, against the per-octet push.
 http-proxy  proxy::scan_cost::the_percent_decode_copies_the_run_between_escapes  ferrox_app::proxy::scan_cost::percent_run
 http-proxy  proxy::scan_cost::the_percent_decode_copies_the_run_between_escapes  ferrox_app::proxy::scan_cost::percent_byte
 
-# The HTTP front hop-by-hop names: one compare by length, against eight.
-http-proxy  proxy::scan_cost::the_hop_scan_is_one_compare_by_length  ferrox_app::proxy::scan_cost::hop_length
-http-proxy  proxy::scan_cost::the_hop_scan_is_one_compare_by_length  ferrox_app::proxy::scan_cost::hop_scan
+# The session UUID: the shared hex table, against the per-nibble `push`.
+carrier-xhttp  xhttp::uuid_cost::the_uuid_hex_is_one_table_walk  ferrox_app::xhttp::uuid_cost::uuid_table
+carrier-xhttp  xhttp::uuid_cost::the_uuid_hex_is_one_table_walk  ferrox_app::xhttp::uuid_cost::uuid_push
 
-# The h2 hop-by-hop names: one compare by length, against four.
-carrier-xhttp  xhttp_h2::hop_cost::the_hop_scan_is_one_compare_by_length  ferrox_app::xhttp_h2::hop_cost::hop_length
-carrier-xhttp  xhttp_h2::hop_cost::the_hop_scan_is_one_compare_by_length  ferrox_app::xhttp_h2::hop_cost::hop_scan
+# The chunked marker: the octet kernel, against the seven-byte `windows` walk.
+carrier-xhttp  xhttp::chunked_cost::the_chunked_scan_costs_one_mask_a_word  ferrox_app::xhttp::chunked_cost::chunked_octet
+carrier-xhttp  xhttp::chunked_cost::the_chunked_scan_costs_one_mask_a_word  ferrox_app::xhttp::chunked_cost::chunked_window
 
-# The VLESS share-link percent decode: run copies between escapes, against the per-octet push.
-vless  vless::percent_cost::the_percent_decode_copies_the_run_between_escapes  ferrox_core::vless::percent_cost::percent_run
-vless  vless::percent_cost::the_percent_decode_copies_the_run_between_escapes  ferrox_core::vless::percent_cost::percent_byte
-
-# The HTTP URL userinfo percent decode: run copies between escapes, against the per-octet push.
-http-proxy  conn::userinfo_cost::the_userinfo_decode_copies_the_run_between_escapes  ferrox_app::conn::userinfo_cost::userinfo_run
-http-proxy  conn::userinfo_cost::the_userinfo_decode_copies_the_run_between_escapes  ferrox_app::conn::userinfo_cost::userinfo_byte
+# The probe response head: the CRLF kernel, against the two-byte `windows` walk.
+warp  warp::crlf_cost::the_crlf_probe_costs_one_mask_a_word  ferrox_app::warp::crlf_cost::crlf_kernel
+warp  warp::crlf_cost::the_crlf_probe_costs_one_mask_a_word  ferrox_app::warp::crlf_cost::crlf_window

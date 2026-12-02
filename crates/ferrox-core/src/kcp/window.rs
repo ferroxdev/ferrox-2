@@ -343,10 +343,21 @@ impl AckList {
     }
 
     pub fn add(&mut self, number: u32, timestamp: u32) {
-        if self.entries.len() >= self.limit
-            && let Some(at) = evict(&self.entries, number)
-        {
-            self.entries.remove(at);
+        if self.entries.len() >= self.limit {
+            // A full list must still carry a new number inside the window: evict a duplicate of a segment already listed (a retransmission), and let a distinct one grow the list, which the receive window already bounds.
+            let evict = self
+                .entries
+                .iter()
+                .position(|entry| entry.number == number)
+                .or_else(|| {
+                    self.entries
+                        .windows(2)
+                        .position(|pair| pair[0].number == pair[1].number)
+                        .map(|at| at + 1)
+                });
+            if let Some(at) = evict {
+                self.entries.remove(at);
+            }
         }
         self.entries.push(AckEntry {
             number,
@@ -423,21 +434,6 @@ impl AckList {
             *dirty = false;
         }
     }
-}
-
-fn evict(entries: &[AckEntry], number: u32) -> Option<usize> {
-    let mut previous = None;
-    let mut duplicate = None;
-    for (at, entry) in entries.iter().enumerate() {
-        if entry.number == number {
-            return Some(at);
-        }
-        if duplicate.is_none() && previous == Some(entry.number) {
-            duplicate = Some(at);
-        }
-        previous = Some(entry.number);
-    }
-    duplicate
 }
 
 #[cfg(test)]
@@ -932,60 +928,5 @@ mod tests {
         assert_eq!(find_binary(&w, 4096), find_linear(&w, 4096));
         assert!(w.remove(4095));
         assert!(!w.remove(4096));
-    }
-
-    #[inline(never)]
-    fn ack_fused(entries: &[AckEntry], number: u32, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(evict(std::hint::black_box(entries), number).unwrap_or(0));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn ack_two_pass(entries: &[AckEntry], number: u32, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let entries = std::hint::black_box(entries);
-            let at = entries
-                .iter()
-                .position(|entry| entry.number == number)
-                .or_else(|| {
-                    entries
-                        .windows(2)
-                        .position(|pair| pair[0].number == pair[1].number)
-                        .map(|at| at + 1)
-                });
-            total = total.wrapping_add(at.unwrap_or(0));
-        }
-        total
-    }
-
-    #[test]
-    fn the_ack_evict_is_one_pass() {
-        let mut entries = Vec::new();
-        for number in 0..4096u32 {
-            entries.push(AckEntry {
-                number,
-                timestamp: 0,
-                next_flush: 0,
-            });
-        }
-        for number in [0, 2048, 4095, 4096] {
-            assert_eq!(
-                ack_fused(&entries, number, 4),
-                ack_two_pass(&entries, number, 4),
-                "number {number}"
-            );
-        }
-        entries[100].number = 99;
-        for number in [0, 99, 4095] {
-            assert_eq!(
-                ack_fused(&entries, number, 4),
-                ack_two_pass(&entries, number, 4),
-                "duplicate {number}"
-            );
-        }
     }
 }

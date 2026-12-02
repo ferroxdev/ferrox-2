@@ -2467,11 +2467,7 @@ fn http_check(
             Ok(read) => {
                 response[filled..filled + read].copy_from_slice(&buffer[..read]);
                 filled += read;
-                if response[..filled]
-                    .windows(2)
-                    .any(|window| window == b"\r\n")
-                    || filled >= 128
-                {
+                if ferrox_core::foxy::line_end(&response[..filled]).is_some() || filled >= 128 {
                     break;
                 }
             }
@@ -7508,5 +7504,42 @@ mod p256_scan_cost {
         assert_eq!(p256_octet(&der, 4), p256_window(&der, 4));
         der[4080..4090].copy_from_slice(&P256);
         assert_eq!(p256_octet(&der, 4), p256_window(&der, 4));
+    }
+}
+
+#[cfg(test)]
+mod crlf_cost {
+    #[inline(never)]
+    fn crlf_kernel(bytes: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if ferrox_core::foxy::line_end(std::hint::black_box(bytes)).is_some() {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn crlf_window(bytes: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if std::hint::black_box(bytes)
+                .windows(2)
+                .any(|window| window == b"\r\n")
+            {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_crlf_probe_costs_one_mask_a_word() {
+        let mut bytes = vec![b'a'; 256];
+        assert_eq!(crlf_kernel(&bytes, 4), crlf_window(&bytes, 4));
+        bytes[250] = b'\r';
+        bytes[251] = b'\n';
+        assert_eq!(crlf_kernel(&bytes, 4), crlf_window(&bytes, 4));
     }
 }

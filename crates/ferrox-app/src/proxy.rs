@@ -34431,18 +34431,17 @@ fn connection_named(head: &[u8], from: usize) -> &[u8] {
 }
 
 fn hop_by_hop(name: &[u8], named: &[u8]) -> bool {
-    let fixed = match name.len() {
-        2 => name.eq_ignore_ascii_case(b"te"),
-        7 => name.eq_ignore_ascii_case(b"upgrade"),
-        8 => name.eq_ignore_ascii_case(b"trailers"),
-        10 => name.eq_ignore_ascii_case(b"connection"),
-        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
-        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
-        18 => name.eq_ignore_ascii_case(b"proxy-authenticate"),
-        19 => name.eq_ignore_ascii_case(b"proxy-authorization"),
-        _ => false,
-    };
-    fixed
+    const FIXED: [&[u8]; 8] = [
+        b"connection",
+        b"proxy-connection",
+        b"proxy-authenticate",
+        b"proxy-authorization",
+        b"te",
+        b"trailers",
+        b"transfer-encoding",
+        b"upgrade",
+    ];
+    FIXED.iter().any(|fixed| name.eq_ignore_ascii_case(fixed))
         || named
             .split(|byte| *byte == b',')
             .any(|piece| trim_bytes(piece).eq_ignore_ascii_case(name))
@@ -98423,44 +98422,6 @@ mod scan_cost {
         total
     }
 
-    #[inline(never)]
-    fn hop_length(name: &[u8], named: &[u8], rounds: usize) -> usize {
-        let mut hits = 0usize;
-        for _ in 0..rounds {
-            if super::hop_by_hop(std::hint::black_box(name), std::hint::black_box(named)) {
-                hits = hits.wrapping_add(1);
-            }
-        }
-        hits
-    }
-
-    #[inline(never)]
-    fn hop_scan(name: &[u8], named: &[u8], rounds: usize) -> usize {
-        const FIXED: [&[u8]; 8] = [
-            b"connection",
-            b"proxy-connection",
-            b"proxy-authenticate",
-            b"proxy-authorization",
-            b"te",
-            b"trailers",
-            b"transfer-encoding",
-            b"upgrade",
-        ];
-        let mut hits = 0usize;
-        for _ in 0..rounds {
-            let name = std::hint::black_box(name);
-            let named = std::hint::black_box(named);
-            if FIXED.iter().any(|fixed| name.eq_ignore_ascii_case(fixed))
-                || named
-                    .split(|byte| *byte == b',')
-                    .any(|piece| super::trim_bytes(piece).eq_ignore_ascii_case(name))
-            {
-                hits = hits.wrapping_add(1);
-            }
-        }
-        hits
-    }
-
     #[test]
     fn the_percent_decode_copies_the_run_between_escapes() {
         for path in [
@@ -98479,31 +98440,5 @@ mod scan_cost {
         let mut path = vec![b'a'; 200];
         path.extend_from_slice(b"%41b");
         assert_eq!(percent_run(&path, 4), percent_byte(&path, 4));
-    }
-
-    #[test]
-    fn the_hop_scan_is_one_compare_by_length() {
-        for name in [
-            &b"connection"[..],
-            &b"Connection"[..],
-            &b"te"[..],
-            &b"upgrade"[..],
-            &b"trailers"[..],
-            &b"proxy-connection"[..],
-            &b"proxy-authenticate"[..],
-            &b"proxy-authorization"[..],
-            &b"transfer-encoding"[..],
-            &b"host"[..],
-            &b"x"[..],
-            &b"connectionx"[..],
-        ] {
-            for named in [&b""[..], &b"connection, upgrade"[..]] {
-                assert_eq!(
-                    hop_length(name, named, 4),
-                    hop_scan(name, named, 4),
-                    "{name:?} {named:?}"
-                );
-            }
-        }
     }
 }
