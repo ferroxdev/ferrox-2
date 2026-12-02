@@ -209,6 +209,8 @@ mod tests {
 
 #[cfg(test)]
 mod seed_cost {
+    use base64::Engine as _;
+
     #[inline(never)]
     fn seed_stack(input: &str, rounds: usize) -> usize {
         let mut total = 0usize;

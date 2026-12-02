@@ -1015,7 +1015,7 @@ fn uuid_bytes(uuid: &str) -> [u8; 16] {
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
-    if !bytes.contains(&b'%') {
+    if s.find('%').is_none() {
         return s.to_owned();
     }
     let mut out = Vec::with_capacity(bytes.len());
@@ -2175,6 +2175,12 @@ mod percent_cost {
         }
         String::from_utf8(out)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    #[test]
+    fn the_escape_path_costs_the_copy() {
+        let escaped = "a%20b%2Fc".repeat(20);
+        assert_eq!(percent_fast(&escaped, 4), percent_byte(&escaped, 4));
     }
 
     #[test]

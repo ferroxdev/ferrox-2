@@ -416,3 +416,9 @@ engine-config  pq_keys::seed_cost::the_stack_decode_costs_the_bytes_and_nothing_
 engine-config  pq_keys::seed_cost::the_stack_decode_costs_the_bytes_and_nothing_else  ferrox_app::pq_keys::seed_cost::seed_vec
 engine-api  webhook::string_cost::the_plain_string_costs_the_copy  ferrox_app::webhook::string_cost::push_fast
 engine-api  webhook::string_cost::the_plain_string_costs_the_copy  ferrox_app::webhook::string_cost::push_byte
+vless  vless::percent_cost::the_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_fast
+vless  vless::percent_cost::the_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_byte
+carrier-httpupgrade  httpupgrade::path_cost::the_escape_path_costs_the_decode  ferrox_app::httpupgrade::path_cost::path_fast
+carrier-httpupgrade  httpupgrade::path_cost::the_escape_path_costs_the_decode  ferrox_app::httpupgrade::path_cost::path_byte
+engine-api  webhook::string_cost::the_escaped_string_costs_the_scan  ferrox_app::webhook::string_cost::push_fast
+engine-api  webhook::string_cost::the_escaped_string_costs_the_scan  ferrox_app::webhook::string_cost::push_byte

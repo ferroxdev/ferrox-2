@@ -216,7 +216,7 @@ fn write_switch_answer<W: Write>(write: &mut W, key: &str) -> Option<()> {
 fn path_matches(target: &str, path: &str) -> bool {
     let base = target.split_once('?').map_or(target, |(base, _)| base);
     let bytes = base.as_bytes();
-    if !bytes.contains(&b'%') {
+    if base.find('%').is_none() {
         return bytes == path.as_bytes();
     }
     let mut want = path.as_bytes().iter();
@@ -2049,6 +2049,13 @@ mod path_cost {
             }
         }
         want.next().is_none()
+    }
+
+    #[test]
+    fn the_escape_path_costs_the_decode() {
+        let target = "/a%20b".repeat(100);
+        let path = "/a b".repeat(100);
+        assert_eq!(path_fast(&target, &path, 4), path_byte(&target, &path, 4));
     }
 
     #[test]

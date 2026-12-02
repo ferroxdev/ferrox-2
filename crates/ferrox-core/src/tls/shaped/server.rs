@@ -1636,7 +1636,7 @@ mod pkcs1_cost {
             block[at] = block[at].wrapping_add(1);
             blocks.push(block);
         }
-        for at in [2, 7, 8, 9, 10, 206] {
+        for at in 2..valid.len() - 49 {
             let mut block = valid.clone();
             block[at] = 0;
             blocks.push(block);

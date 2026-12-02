@@ -2203,15 +2203,18 @@ mod cname_cost {
         let mut reply = Vec::new();
         let mut parsed = Vec::new();
         let mut cnames = Vec::new();
-        let names: Vec<Vec<u8>> = (0..=count)
+        let owners: Vec<Vec<u8>> = (0..=count)
             .map(|index| format!("c{index}.test.").into_bytes())
             .collect();
+        let wire: Vec<Vec<u8>> = (0..=count)
+            .map(|index| wire_name(&format!("c{index}.test")))
+            .collect();
         for index in 0..count {
-            let target = &names[index + 1];
+            let target = &wire[index + 1];
             let data_start = reply.len();
             reply.extend_from_slice(target);
             parsed.push(Answer {
-                owner: names[index].clone(),
+                owner: owners[index].clone(),
                 kind: 5,
                 class: 1,
                 seconds: 60,
@@ -2220,7 +2223,7 @@ mod cname_cost {
             });
             cnames.push(index);
         }
-        (reply, parsed, cnames, names[0].clone())
+        (reply, parsed, cnames, owners[0].clone())
     }
 
     fn reachable_linear(
