@@ -2405,6 +2405,31 @@ fn read_stream_varint(
     }
 }
 
+const REBIND_RETRY: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebound {
+    Moved(SocketAddr),
+    Settled,
+    Retry,
+    Failed,
+}
+
+fn record_rebind(result: &quic::Rebind, generation: &mut u64, now: u64) -> Rebound {
+    match result {
+        quic::Rebind::Moved(at) => {
+            *generation = now;
+            Rebound::Moved(*at)
+        }
+        quic::Rebind::Same | quic::Rebind::Unsupported => {
+            *generation = now;
+            Rebound::Settled
+        }
+        quic::Rebind::Retry => Rebound::Retry,
+        quic::Rebind::Failed => Rebound::Failed,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn pump_connection(
     conn: &Arc<Mutex<QuicheConnection>>,
@@ -2418,6 +2443,7 @@ fn pump_connection(
     let mut local = local;
     let mut generation = generation;
     let mut moved = false;
+    let mut retry_at = Instant::now();
     let mut buf = vec![0u8; 65535];
     let mut control = ControlState::default();
     #[cfg(target_os = "linux")]
@@ -2425,18 +2451,21 @@ fn pump_connection(
     loop {
         let now = quic::network_generation();
         if now != generation
+            && Instant::now() >= retry_at
             && let Ok(mut conn) = conn.lock()
         {
-            match quic::rebind_path(&mut conn, sock, peer) {
-                quic::Rebind::Moved(at) => {
+            match record_rebind(
+                &quic::rebind_path(&mut conn, sock, peer),
+                &mut generation,
+                now,
+            ) {
+                Rebound::Moved(at) => {
                     local = at;
                     moved = true;
-                    generation = now;
                 }
-                quic::Rebind::Same | quic::Rebind::Retry | quic::Rebind::Unsupported => {
-                    generation = now;
-                }
-                quic::Rebind::Failed => {
+                Rebound::Settled => {}
+                Rebound::Retry => retry_at = Instant::now() + REBIND_RETRY,
+                Rebound::Failed => {
                     let _ = conn.close(false, 0, b"rebind");
                     break;
                 }
@@ -2615,6 +2644,21 @@ pub(crate) fn packets(
 mod tests {
     use super::*;
     use crate::proxy::WindowRead;
+
+    #[test]
+    fn a_rebind_retry_leaves_the_generation_pending() {
+        let mut generation = 7;
+        assert_eq!(
+            record_rebind(&quic::Rebind::Retry, &mut generation, 8),
+            Rebound::Retry
+        );
+        assert_eq!(generation, 7, "a retry is not a settled route");
+        assert_eq!(
+            record_rebind(&quic::Rebind::Same, &mut generation, 8),
+            Rebound::Settled
+        );
+        assert_eq!(generation, 8, "a settled route records the generation");
+    }
 
     #[test]
     fn a_data_frame_reuses_its_buffer_after_the_first() {

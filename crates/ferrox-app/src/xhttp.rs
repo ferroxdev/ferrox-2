@@ -1265,27 +1265,10 @@ fn split_deferred<R: Read, W: crate::proxy::FrameWrite + 'static>(
 
 fn has_chunked(value: &str) -> bool {
     let bytes = value.as_bytes();
-    let mut from = 0;
-    while let Some(at) = ferrox_core::foxy::octet_in(bytes, from, b'c') {
-        if bytes
-            .get(at..at + 7)
-            .is_some_and(|window| window.eq_ignore_ascii_case(b"chunked"))
-        {
-            return true;
-        }
-        from = at + 1;
+    if ferrox_core::foxy::octet_in(bytes, 0, b',').is_some() {
+        return false;
     }
-    from = 0;
-    while let Some(at) = ferrox_core::foxy::octet_in(bytes, from, b'C') {
-        if bytes
-            .get(at..at + 7)
-            .is_some_and(|window| window.eq_ignore_ascii_case(b"chunked"))
-        {
-            return true;
-        }
-        from = at + 1;
-    }
-    false
+    value.trim().eq_ignore_ascii_case("chunked")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2938,9 +2921,10 @@ fn plain_ok(stream: &mut impl Write, settings: &XhttpSettings, padded: &str) {
 
 /// Whether the head's status line is the `200 OK` this carrier writes and expects.
 fn ok_status_text(text: &str) -> bool {
-    text.lines()
-        .next()
-        .is_some_and(|l| l.starts_with("HTTP/1.1 200 OK"))
+    text.lines().next().is_some_and(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some("HTTP/1.1") && parts.next() == Some("200")
+    })
 }
 
 fn check_response(head: &[u8]) -> Option<()> {
@@ -4434,21 +4418,35 @@ mod tests {
     }
 
     #[test]
-    fn chunked_matches_case_insensitive_contains() {
+    fn chunked_is_the_final_transfer_coding_token() {
         for (value, want) in [
             ("chunked", true),
             ("Chunked", true),
             ("CHUNKED", true),
-            ("gzip, chunked", true),
-            ("chunked, gzip", true),
-            ("mychunked", true),
-            ("chunkedx", true),
+            ("gzip, chunked", false),
+            ("gzip,chunked", false),
+            ("chunked, gzip", false),
+            ("mychunked", false),
+            ("chunkedx", false),
             ("chu", false),
             ("", false),
             ("gzip", false),
             ("identity", false),
         ] {
             assert_eq!(has_chunked(value), want, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_200_status_is_accepted_with_any_reason_phrase() {
+        for (head, want) in [
+            ("HTTP/1.1 200 OK\r\n", true),
+            ("HTTP/1.1 200 Created\r\n", true),
+            ("HTTP/1.1 200\r\n", true),
+            ("HTTP/1.1 204 OK\r\n", false),
+            ("HTTP/1.1 2000 OK\r\n", false),
+        ] {
+            assert_eq!(ok_status_text(head), want, "{head:?}");
         }
     }
 
@@ -8027,10 +8025,11 @@ mod chunked_cost {
     fn chunked_window(value: &str, rounds: usize) -> usize {
         let mut hits = 0usize;
         for _ in 0..rounds {
-            if std::hint::black_box(value)
-                .as_bytes()
-                .windows(7)
-                .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+            let value = std::hint::black_box(value);
+            let bytes = value.as_bytes();
+            if !bytes.contains(&b',')
+                && bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                && value.trim().eq_ignore_ascii_case("chunked")
             {
                 hits = hits.wrapping_add(1);
             }

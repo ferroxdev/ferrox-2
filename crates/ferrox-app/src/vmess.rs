@@ -140,7 +140,11 @@ impl SessionHistory {
         }
         // A flood cannot grow one account past the cap, so a full one refuses a new session.
         if !live.contains_key(session) && live.len() >= SESSION_KEYS {
-            return true;
+            live.retain(|_, expires| *expires > now);
+            live.shrink_to_fit();
+            if live.len() >= SESSION_KEYS {
+                return true;
+            }
         }
         live.insert(*session, now + SESSION_LIFETIME);
         false
@@ -1088,7 +1092,10 @@ pub(crate) fn read_frame<'a>(
     scratch: &'a mut Vec<u8>,
 ) -> Option<&'a [u8]> {
     let (total, padding) = read_wire_len(stream, recv)?;
-    if total <= padding && recv.cipher == Cipher::None {
+    if total < padding {
+        return None;
+    }
+    if total == padding && recv.cipher == Cipher::None {
         let mut discard = [0u8; 64];
         let mut left = total;
         while left > 0 {
@@ -1449,6 +1456,9 @@ impl<R: Read> Read for CarriedReader<R> {
             self.pending.clear();
             self.at = 0;
             let Some(batch) = self.wire.batch(&mut self.recv) else {
+                if self.wire.corrupt() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+                }
                 return Ok(0);
             };
             if batch.is_empty() {
@@ -2454,9 +2464,13 @@ where
                 }
                 None
             };
-            pump_relay_carried_with_finish(
+            if pump_relay_carried_with_finish(
                 &uplink, reader, writer, close, send, recv, None, head, finish,
-            );
+            )
+            .is_none()
+            {
+                abandon(close, &mut abort);
+            }
         }
         2 => serve_udp_carried(
             reader, writer, close, &mut abort, &target, &prefix, send, recv, &user,
@@ -4020,7 +4034,9 @@ mod tests {
         let body: Vec<u8> = (0..READ_PLAIN)
             .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
             .collect();
-        let mut staging = Vec::new();
+        let mut staging = Vec::with_capacity(FRAMES_PER_WRITE * (MAX_WIRE + HEADER_LEN));
+        let base = staging.as_ptr() as usize;
+        let capacity = staging.capacity();
         let mut pad = PadSource::fresh().expect("entropy");
         assert!(stage_frames(
             &mut writer,
@@ -4029,12 +4045,15 @@ mod tests {
             &mut staging,
             &mut pad
         ));
-        let base = staging.as_ptr() as usize;
-        let capacity = staging.capacity();
         let recorded = seen.0.lock().expect("the record is not poisoned").clone();
         assert_eq!(recorded.len(), 1, "one batch is one carrier write");
         let (payload, len) = recorded[0];
         assert_eq!(len, staging.len(), "the whole batch left");
+        assert_eq!(
+            staging.as_ptr() as usize,
+            base,
+            "staging did not move while it was filled"
+        );
         assert_eq!(
             payload, base,
             "the payload is the staging buffer itself, not a copy of it"
@@ -4746,6 +4765,38 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_frame_whose_padding_hides_its_body_is_refused() {
+        let options = OPT_MASK | OPT_PAD;
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        let mut found = None;
+        for seed in 0u8..=255 {
+            let mut mask_seed = [0u8; 16];
+            mask_seed[0] = seed;
+            let mut probe =
+                Flow::fresh(Cipher::None, &key, &iv, options, &mask_seed).expect("plain");
+            let (padding, mask) = probe.shake.as_mut().expect("padding draw").draws();
+            let padding = usize::from(padding % 64);
+            if padding > 2 {
+                let wire = mask ^ 1;
+                let mut check =
+                    Flow::fresh(Cipher::None, &key, &iv, options, &mask_seed).expect("plain");
+                assert_eq!(masked_len(&mut check, wire), (1, padding));
+                found = Some((mask_seed, wire));
+                break;
+            }
+        }
+        let (seed, wire) = found.expect("a mask seed whose padding hides the body");
+        let mut recv = Flow::fresh(Cipher::None, &key, &iv, options, &seed).expect("plain");
+        let mut bytes = wire.to_be_bytes().to_vec();
+        bytes.push(0);
+        assert!(
+            read_frame(&mut std::io::Cursor::new(bytes), &mut recv, &mut Vec::new()).is_none(),
+            "total < padding is invalid framing, not an empty payload"
+        );
+    }
+
+    #[test]
     fn masked_frames_carry_every_length() {
         let lens = [0, 1, 100, 8191, 8192, 8193, 20000];
         for cipher in [Cipher::Chacha, Cipher::Aes, Cipher::None] {
@@ -5054,6 +5105,29 @@ mod tests {
         assert!(
             history.seen(&other_user, &fresh, 10_000),
             "and that account holds its record"
+        );
+    }
+
+    #[test]
+    fn a_full_history_reclaims_expired_sessions_before_refusing() {
+        let mut history = SessionHistory::new(10_000);
+        let user = [0x11u8; 16];
+        let mut last = [0u8; 32];
+        for index in 0..SESSION_KEYS {
+            let mut session = [0u8; 32];
+            session[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            assert!(!history.seen(&user, &session, 10_000));
+            last = session;
+        }
+        assert!(
+            history.seen(&user, &last, 10_000 + SESSION_LIFETIME - 1),
+            "the sweep at the last live second keeps every entry"
+        );
+        let mut fresh = [0xffu8; 32];
+        fresh[0] = 0xfe;
+        assert!(
+            !history.seen(&user, &fresh, 10_000 + SESSION_LIFETIME),
+            "expired entries are reclaimed before the cap refuses the fresh session"
         );
     }
 
@@ -5656,6 +5730,28 @@ mod tests {
             got.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(got, plain, "the decoded batch is served before end");
+    }
+
+    #[test]
+    fn a_corrupt_carried_frame_is_a_read_error_not_eof() {
+        let (mut sealed, _plain, recv) = frames_with(&[16], OPT_STREAM);
+        let last = sealed.len() - 1;
+        sealed[last] ^= 1;
+        let carrier = Sealed {
+            held: sealed,
+            at: 0,
+            grain: usize::MAX,
+            reads: 0,
+        };
+        let mut reader = CarriedReader::new(carrier, recv);
+        let mut body = [0u8; 32];
+        assert_eq!(
+            reader
+                .read(&mut body)
+                .expect_err("a corrupt frame is not a clean EOF")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

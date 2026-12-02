@@ -74,6 +74,7 @@ const YAMUX_RST: u16 = 8;
 const YAMUX_STREAM_WINDOW: i64 = 256 * 1024;
 
 const H2_WINDOW: i64 = 4 * 1024 * 1024;
+const H2_MAX_WINDOW: i64 = (1 << 31) - 1;
 const H2_DATA_MAX: usize = 16 * 1024;
 const H2_FRAME_CAP: usize = 4 * 1024 * 1024;
 const H2_SETTINGS_INITIAL: u16 = 4;
@@ -319,13 +320,22 @@ impl Window {
     }
 
     fn add(&self, size: i64) {
+        let _ = self.add_within(size, i64::MAX);
+    }
+
+    fn add_within(&self, size: i64, max: i64) -> bool {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        state.value = state.value.saturating_add(size);
+        let next = state.value.saturating_add(size);
+        if size > 0 && next > max {
+            return false;
+        }
+        state.value = next;
         drop(state);
         self.wake.notify_all();
+        true
     }
 
     fn take_now(&self, size: usize) -> usize {
@@ -1419,11 +1429,16 @@ impl Inner {
     }
 
     fn add_window(&self, id: u32, delta: i64) {
+        let _ = self.add_window_within(id, delta, i64::MAX);
+    }
+
+    fn add_window_within(&self, id: u32, delta: i64, max: i64) -> bool {
         if let Ok(sinks) = self.sinks.lock()
             && let Some(sink) = sinks.get(&id)
         {
-            sink.window.add(delta);
+            return sink.window.add_within(delta, max);
         }
+        true
     }
 
     fn h2_loop(&self, mut read: Box<dyn Read + Send>) {
@@ -1454,6 +1469,14 @@ impl Inner {
             if self.dead() {
                 return;
             }
+            if continuation
+                .as_ref()
+                .is_some_and(|(stream, _, _)| kind != h2::T_CONT || id != *stream)
+                || (continuation.is_none() && kind == h2::T_CONT)
+            {
+                self.dead.store(true, Ordering::Relaxed);
+                return;
+            }
             match kind {
                 h2::T_SETTINGS => {
                     if flags & h2::F_ACK == 0 {
@@ -1467,10 +1490,9 @@ impl Inner {
                         let delta = i64::from(
                             u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff,
                         );
-                        if id == 0 {
-                            self.connection_window.add(delta);
-                        } else {
-                            self.add_window(id, delta);
+                        if !self.h2_window(id, delta) {
+                            self.dead.store(true, Ordering::Relaxed);
+                            return;
                         }
                     }
                 }
@@ -1519,6 +1541,17 @@ impl Inner {
         }
     }
 
+    fn h2_window(&self, id: u32, delta: i64) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        if id == 0 {
+            self.connection_window.add_within(delta, H2_MAX_WINDOW)
+        } else {
+            self.add_window_within(id, delta, H2_MAX_WINDOW)
+        }
+    }
+
     fn h2_settings(&self, body: &[u8]) {
         let mut at = 0;
         let mut initial = None;
@@ -1527,6 +1560,10 @@ impl Inner {
             let id = u16::from_be_bytes([body[at], body[at + 1]]);
             let value = u32::from_be_bytes(body[at + 2..at + 6].try_into().unwrap());
             if id == H2_SETTINGS_INITIAL {
+                if i64::from(value) > H2_MAX_WINDOW {
+                    self.dead.store(true, Ordering::Relaxed);
+                    return;
+                }
                 initial = Some(i64::from(value));
             } else if id == H2_SETTINGS_MAX_CONCURRENT {
                 max_concurrent = Some(value as usize);
@@ -1553,7 +1590,10 @@ impl Inner {
             return;
         }
         for sink in sinks.values() {
-            sink.window.add(delta);
+            if !sink.window.add_within(delta, H2_MAX_WINDOW) {
+                self.dead.store(true, Ordering::Relaxed);
+                return;
+            }
         }
     }
 
@@ -2284,6 +2324,94 @@ mod tests {
         );
     }
 
+    fn h2_script_delivers(script: Vec<u8>) -> bool {
+        let session = idle_session(Protocol::H2Mux, None);
+        let mut stream = session.attach(2).expect("stream");
+        session.read_loop(Box::new(std::io::Cursor::new(script)));
+        let mut body = [0u8; 1];
+        matches!(stream.read(&mut body), Ok(1))
+    }
+
+    fn h2_frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = h2::frame_head(payload.len(), kind, flags, id).to_vec();
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn h2_data_script(prefix: &[u8]) -> Vec<u8> {
+        let mut script = prefix.to_vec();
+        script.extend_from_slice(&h2_frame(h2::T_DATA, 0, 2, b"x"));
+        script
+    }
+
+    #[test]
+    fn a_zero_h2_window_update_is_a_protocol_error() {
+        assert!(
+            !h2_script_delivers(h2_data_script(&h2_frame(
+                h2::T_WINDOW,
+                0,
+                2,
+                &0u32.to_be_bytes()
+            ))),
+            "a zero increment must close before the next DATA is delivered"
+        );
+    }
+
+    #[test]
+    fn an_h2_window_update_past_the_maximum_is_a_protocol_error() {
+        assert!(
+            !h2_script_delivers(h2_data_script(&h2_frame(
+                h2::T_WINDOW,
+                0,
+                2,
+                &0x7fff_ffffu32.to_be_bytes()
+            ))),
+            "an increment past the HTTP/2 maximum must close before DATA"
+        );
+    }
+
+    #[test]
+    fn an_h2_settings_initial_window_past_the_maximum_is_a_protocol_error() {
+        let mut setting = Vec::new();
+        setting.extend_from_slice(&H2_SETTINGS_INITIAL.to_be_bytes());
+        setting.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+        assert!(
+            !h2_script_delivers(h2_data_script(&h2_frame(h2::T_SETTINGS, 0, 0, &setting))),
+            "an initial window past the HTTP/2 maximum must close before DATA"
+        );
+    }
+
+    #[test]
+    fn an_h2_interruption_while_continuation_is_pending_is_a_protocol_error() {
+        assert!(
+            !h2_script_delivers(h2_data_script(&h2_frame(h2::T_HEADERS, 0, 2, &[]))),
+            "DATA while a header block is pending must close before delivery"
+        );
+    }
+
+    #[test]
+    fn an_h2_continuation_on_another_stream_is_a_protocol_error() {
+        let mut script = h2_frame(h2::T_HEADERS, 0, 2, &[]);
+        script.extend_from_slice(&h2_frame(h2::T_CONT, h2::F_END_HEADERS, 4, &[]));
+        assert!(
+            !h2_script_delivers(script),
+            "a mismatched CONTINUATION must close before delivery"
+        );
+    }
+
+    #[test]
+    fn an_unsolicited_h2_continuation_is_a_protocol_error() {
+        assert!(
+            !h2_script_delivers(h2_data_script(&h2_frame(
+                h2::T_CONT,
+                h2::F_END_HEADERS,
+                2,
+                &[]
+            ))),
+            "a CONTINUATION without a pending block must close before delivery"
+        );
+    }
+
     #[test]
     fn a_yamux_syn_grants_only_the_implicit_window() {
         let (client, server) = pair();
@@ -2482,16 +2610,24 @@ mod tests {
             close,
         )
         .expect("client");
-        let started = std::time::Instant::now();
-        session.session.finish_deferred();
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "deferred teardown returns without running the carrier close"
-        );
+        let (done, returned) = channel();
+        let worker = std::thread::spawn(move || {
+            session.session.finish_deferred();
+            let _ = done.send(());
+        });
         running
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the close worker runs the callback");
+        if returned
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_err()
+        {
+            let _ = release.send(());
+            worker.join().expect("the teardown worker");
+            panic!("deferred teardown ran the carrier close inline");
+        }
         release.send(()).expect("releases the close callback");
+        worker.join().expect("the teardown worker returns");
     }
 
     #[test]
