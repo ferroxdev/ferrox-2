@@ -2046,7 +2046,7 @@ impl Engine {
     ) -> Result<Vec<u8>, String> {
         let pn_len = 4usize;
         let mut header = Vec::with_capacity(64);
-        header.push(0x80 | packet_type << 4 | (pn_len as u8 - 1));
+        header.push(0x80 | 0x40 | packet_type << 4 | (pn_len as u8 - 1));
         header.extend_from_slice(&QUIC_VERSION.to_be_bytes());
         header.push(u8::try_from(self.dcid.len()).unwrap_or(0));
         header.extend_from_slice(&self.dcid);
@@ -3183,6 +3183,20 @@ mod tests {
             rustls::Side::Client,
             rustls::quic::Version::V1,
         )
+    }
+
+    #[test]
+    fn a_long_header_packet_sets_the_fixed_bit() {
+        let engine = test_engine();
+        let keys = client_keys(&engine);
+        let packet = engine
+            .seal_with(0, &keys.local, 0, &[0u8; 32])
+            .expect("seals");
+        assert_eq!(
+            packet[0] & 0xc0,
+            0xc0,
+            "a QUIC long header carries both the form and fixed bits"
+        );
     }
 
     fn ready_engine() -> Engine {

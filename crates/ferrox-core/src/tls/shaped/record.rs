@@ -474,13 +474,21 @@ impl<C: Chain> Cbc<C> {
     /// The padding-and-MAC tail read back off a decrypted record, returning the payload length.
     fn authenticate(&mut self, kind: u8, content: &[u8]) -> Result<usize, TlsError> {
         let mac_len = self.mac.len();
-        let pad = padding(content, mac_len);
+        let (pad, valid) = padding(content, mac_len);
         let plain = content.len() - mac_len - pad;
         let seq = self.seq.to_be_bytes();
         self.seq = self.seq.wrapping_add(1);
         let header = [kind, 0x03, 0x03, (plain >> 8) as u8, plain as u8];
         let expected = kdf::sign(&self.mac_key, &[&seq, &header, &content[..plain]]);
+        burn_mac_blocks(
+            self.mac,
+            mac_blocks(self.mac, content.len() - mac_len - 1)
+                .saturating_sub(mac_blocks(self.mac, plain)),
+        );
         tag_is(expected.as_ref(), &content[plain..plain + mac_len])?;
+        if !valid {
+            return Err(TlsError::Other("record failed authentication".to_owned()));
+        }
         Ok(plain)
     }
 }
@@ -780,7 +788,7 @@ impl Chain for Tdes {
 
 /// The padding a CBC record's last byte names, folded to none of it when any byte disagrees.
 /// The walk covers a public count — the record's own length — so the secret padding picks no branch.
-fn padding(content: &[u8], mac_len: usize) -> usize {
+fn padding(content: &[u8], mac_len: usize) -> (usize, bool) {
     let pad = usize::from(*content.last().expect("a record at least one block long"));
     let mut fold = 0u8;
     for index in 0..256.min(content.len()) {
@@ -790,7 +798,39 @@ fn padding(content: &[u8], mac_len: usize) -> usize {
     let mask = 0u8.wrapping_sub((content.len() - mac_len < pad + 1) as u8);
     let wrong = fold | mask;
     let ok = ((wrong | wrong.wrapping_neg()) >> 7) ^ 1;
-    (pad & usize::from(ok).wrapping_neg()) + 1
+    ((pad & usize::from(ok).wrapping_neg()) + 1, ok == 1)
+}
+
+/// The SHA blocks one HMAC of `13 + plain` bytes costs, key block and outer digest included.
+fn mac_blocks(mac: Mac, plain: usize) -> usize {
+    let inner = 64 + 13 + plain;
+    let outer = 64 + mac.len();
+    (inner + 9).div_ceil(64) + (outer + 9).div_ceil(64)
+}
+
+/// Burns the compression work a shorter MAC input saved, so every padding value at one record
+/// length performs the same number of SHA blocks before the tag decides.
+fn burn_mac_blocks(mac: Mac, blocks: usize) {
+    if blocks == 0 {
+        return;
+    }
+    let block = [0u8; 64];
+    match mac {
+        Mac::Sha1 => {
+            let mut state = [0u32; 5];
+            for _ in 0..blocks {
+                sha1::block_api::compress(&mut state, &[block]);
+            }
+            std::hint::black_box(state);
+        }
+        Mac::Sha256 => {
+            let mut state = [0u32; 8];
+            for _ in 0..blocks {
+                sha2::block_api::compress256(&mut state, &[block]);
+            }
+            std::hint::black_box(state);
+        }
+    }
 }
 
 fn keyed(suite: Suite, key: &[u8]) -> LessSafeKey {
@@ -948,6 +988,22 @@ pub(crate) fn open12_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The burned work closes the gap between a short MAC input and the longest one at the same
+    /// record length, so every padding value costs the same block count.
+    #[test]
+    fn cbc_mac_work_is_flat_across_padding() {
+        for mac in [Mac::Sha1, Mac::Sha256] {
+            let max = mac_blocks(mac, 255);
+            for plain in 0..=255 {
+                let real = mac_blocks(mac, plain);
+                assert!(real <= max, "{mac:?} at {plain}");
+                assert_eq!(real + (max - real), max);
+            }
+            burn_mac_blocks(mac, 0);
+            burn_mac_blocks(mac, 3);
+        }
+    }
 
     #[cfg_attr(miri, ignore = "reaches ring's CPUID FFI through the record KDF")]
     #[test]
@@ -1170,5 +1226,32 @@ mod tests {
         direction.update();
         let (cipher, ..) = direction.ktls_material().expect("the next TLS 1.3 secret");
         assert_eq!(cipher, crate::tls::ktls::Cipher::ChaCha20Poly1305);
+    }
+
+    #[test]
+    fn a_valid_mac_behind_bad_padding_is_refused() {
+        let suite = Suite::EcdheAes128CbcSha;
+        let (key, mac_key) = ([7u8; 16], [8u8; 20]);
+        let mac = suite.mac().expect("a CBC suite");
+        let payload = b"padding";
+        let header = [23, 0x03, 0x03, 0, payload.len() as u8];
+        let seq = 0u64.to_be_bytes();
+        let tag = kdf::sign(&mac.key(&mac_key), &[&seq, &header, payload]);
+        let mut content = payload.to_vec();
+        content.extend_from_slice(tag.as_ref());
+        content.push(0xff);
+        let mut direction = Cbc::<Aes>::new(mac, &key, &mac_key);
+        assert!(
+            direction.authenticate(23, &content).is_err(),
+            "a MAC over the payload does not make the padding valid"
+        );
+
+        content.pop();
+        content.push(0);
+        let mut direction = Cbc::<Aes>::new(mac, &key, &mac_key);
+        assert_eq!(
+            direction.authenticate(23, &content).expect("valid pad"),
+            payload.len()
+        );
     }
 }

@@ -39,7 +39,6 @@ fn server_group(curves: &[u16], offered: &[u16]) -> Option<u16> {
 struct Hello {
     version: u16,
     random: [u8; 32],
-    session: Vec<u8>,
     ciphers: Vec<u16>,
     sni: Option<String>,
     groups: Vec<u16>,
@@ -47,6 +46,7 @@ struct Hello {
     alpn: Vec<Vec<u8>>,
     ems: bool,
     point_formats: bool,
+    point_formats_offered: bool,
     versions: Option<Vec<u16>>,
     secure: bool,
     ocsp_requested: bool,
@@ -60,9 +60,10 @@ impl Hello {
             .take(32)?
             .try_into()
             .map_err(|_| TlsError::Other("short client random".to_owned()))?;
-        let session = r.vec8()?.to_vec();
+        // Consumed and dropped: this lane always runs a full handshake, so the ServerHello answers with an empty id rather than echoing a resumption hint.
+        r.vec8()?;
         let ciphers = ids16(r.vec16()?)?;
-        if r.vec8()? != [0] {
+        if !r.vec8()?.contains(&0) {
             return Err(TlsError::Other(
                 "the client offered no null compression".to_owned(),
             ));
@@ -70,7 +71,6 @@ impl Hello {
         let mut out = Self {
             version,
             random,
-            session,
             ciphers,
             sni: None,
             groups: Vec::new(),
@@ -78,6 +78,7 @@ impl Hello {
             alpn: Vec::new(),
             ems: false,
             point_formats: true,
+            point_formats_offered: false,
             versions: None,
             secure: false,
             ocsp_requested: false,
@@ -106,6 +107,7 @@ impl Hello {
                 0x000b => {
                     let mut v = Reader::new(value);
                     let formats = v.vec8()?;
+                    out.point_formats_offered = true;
                     out.point_formats = formats.is_empty() || formats.contains(&0);
                 }
                 0x000d => {
@@ -380,7 +382,7 @@ impl<S: Stream> Server<S> {
         )
         .ok_or(TlsError::NoSharedCipher)?;
         let suite = Suite::from_id(suite_id)
-            .filter(|suite| !suite.is_tls13())
+            .filter(|suite| !suite.is_tls13() && !suite.is_rc4())
             .ok_or(TlsError::NoSharedCipher)?;
         self.key = Some(key);
         self.suite = Some(suite_id);
@@ -578,7 +580,7 @@ impl<S: Stream> Server<S> {
         if hello.ems {
             extension(&mut ext, 0x0017, &[]);
         }
-        if ecdhe && hello.point_formats {
+        if ecdhe && hello.point_formats_offered && hello.point_formats {
             extension(&mut ext, 0x000b, &[1, 0]);
         }
         if let Some(alpn) = &self.alpn {
@@ -591,8 +593,8 @@ impl<S: Stream> Server<S> {
         let mut body = Vec::with_capacity(64 + ext.len());
         body.extend_from_slice(&0x0303u16.to_be_bytes());
         body.extend_from_slice(random);
-        body.push(hello.session.len() as u8);
-        body.extend_from_slice(&hello.session);
+        // A full handshake echoes no id: a client that offered one must not read an abbreviated flight it will never get.
+        body.push(0);
         body.extend_from_slice(&suite.to_be_bytes());
         body.push(0);
         if !ext.is_empty() {
@@ -1042,7 +1044,11 @@ fn ecdsa(id: u16) -> bool {
 /// The certificate's first signature scheme the client offered, in the order a Go server tries them.
 fn pick_sigalg(key: &PKey<Private>, offered: &[u16]) -> Option<u16> {
     let want: &[u16] = if key.rsa().is_ok() {
-        &[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0201]
+        if key.bits() >= 2048 {
+            &[0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0201]
+        } else {
+            &[0x0804, 0x0805, 0x0401, 0x0501, 0x0601, 0x0201]
+        }
     } else {
         match key.bits() {
             384 => &[0x0503, 0x0603, 0x0403, 0x0203],
@@ -1213,6 +1219,79 @@ mod tests {
         record.extend_from_slice(&(message.len() as u16).to_be_bytes());
         record.extend_from_slice(&message);
         record
+    }
+
+    /// A `ClientHello` body for a TLS 1.2 full handshake: one `ECDHE_RSA` cipher, an optional session id, and optional `ec_point_formats`.
+    fn hello_body(session: &[u8], point_formats: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x33; 32]);
+        body.push(session.len() as u8);
+        body.extend_from_slice(session);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0xc0, 0x2f]);
+        body.push(1);
+        body.push(0);
+        let mut ext = Vec::new();
+        if point_formats {
+            extension(&mut ext, 0x000b, &[1, 0]);
+        }
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        body
+    }
+
+    /// Whether a `ServerHello` message carries the given extension.
+    fn server_hello_has_extension(msg: &[u8], want: u16) -> bool {
+        let mut at = 4 + 2 + 32;
+        if at >= msg.len() {
+            return false;
+        }
+        at += 1 + usize::from(msg[at]) + 2 + 1;
+        if at + 2 > msg.len() {
+            return false;
+        }
+        let len = usize::from(u16::from_be_bytes([msg[at], msg[at + 1]]));
+        at += 2;
+        let end = (at + len).min(msg.len());
+        while at + 4 <= end {
+            let kind = u16::from_be_bytes([msg[at], msg[at + 1]]);
+            let size = usize::from(u16::from_be_bytes([msg[at + 2], msg[at + 3]]));
+            if kind == want {
+                return true;
+            }
+            at += 4 + size;
+        }
+        false
+    }
+
+    #[test]
+    fn a_full_handshake_echoes_no_session_id() {
+        let server = Server::new(empty_config(), std::io::Cursor::new(Vec::new()));
+        let parsed = hello(&hello_body(&[0xaa; 32], false));
+        let msg = server.server_hello(&parsed, 0xc02f, &[0u8; 32], true, false);
+        assert_eq!(
+            msg[4 + 2 + 32],
+            0,
+            "a full handshake sends an empty session id, not a resumption echo"
+        );
+    }
+
+    #[test]
+    fn ec_point_formats_is_answered_only_when_the_client_offered_it() {
+        let server = Server::new(empty_config(), std::io::Cursor::new(Vec::new()));
+        let absent = hello(&hello_body(&[], false));
+        let msg = server.server_hello(&absent, 0xc02f, &[0u8; 32], true, false);
+        assert!(
+            !server_hello_has_extension(&msg, 0x000b),
+            "an extension the client omitted is not sent unsolicited"
+        );
+        let present = hello(&hello_body(&[], true));
+        let msg = server.server_hello(&present, 0xc02f, &[0u8; 32], true, false);
+        assert!(
+            server_hello_has_extension(&msg, 0x000b),
+            "an offered ec_point_formats is answered"
+        );
     }
 
     #[test]
@@ -1435,5 +1514,24 @@ mod tests {
             server.handshake(),
             Err(TlsError::Other(why)) if why.contains("identity")
         ));
+    }
+
+    #[test]
+    fn null_compression_is_found_among_other_offers() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x44; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x3c]);
+        body.push(2);
+        body.extend_from_slice(&[0, 1]);
+        assert_eq!(hello(&body).ciphers, vec![0x003c]);
+    }
+
+    #[test]
+    fn a_1024_bit_rsa_key_skips_sha512_pss() {
+        let key = PKey::from_rsa(boring::rsa::Rsa::generate(1024).expect("a key")).expect("pkey");
+        assert_eq!(pick_sigalg(&key, &[0x0806, 0x0401]), Some(0x0401));
     }
 }

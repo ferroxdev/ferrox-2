@@ -903,7 +903,7 @@ impl SocketOptions {
         let Some(tag) = self.dialer_proxy() else {
             return self.connect_to(addr, timeout);
         };
-        match crate::proxy::dial_through_proxy(addr, tag, self)? {
+        match crate::proxy::dial_through_proxy(addr, tag, self, Some(Instant::now() + timeout))? {
             crate::conn::Connection::Tcp(stream) => Ok(stream),
             _ => Err(io::Error::other("dialerProxy returned a non-TCP stream")),
         }

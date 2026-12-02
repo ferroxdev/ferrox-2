@@ -45,27 +45,43 @@ pub(crate) fn print_foxy_edges(ping: bool) {
     let edges = crate::foxy_catalog::edges(crate::quic::system_roots());
     let readings = ping.then(|| crate::foxy_latency::readings(&edges));
     for (index, edge) in edges.iter().enumerate() {
-        if let Some(readings) = &readings {
-            println!(
-                "{}",
-                foxy_edge_row(edge, readings.get(index).copied().flatten())
-            );
-        } else {
-            println!(
-                "{{\"host\":\"{}\",\"port\":{},\"city\":\"{}\",\"country\":\"{}\"}}",
-                edge.host, edge.port, edge.city, edge.country
-            );
-        }
+        let reading = readings.as_ref().map_or(FoxyReading::Plain, |readings| {
+            FoxyReading::Measured(readings.get(index).copied().flatten())
+        });
+        println!("{}", foxy_edge_json(edge, reading));
     }
 }
 
+/// A listing row either omits the reading or carries one, including the null an unanswered ping earns.
+#[derive(Clone, Copy)]
+enum FoxyReading {
+    Plain,
+    Measured(Option<u64>),
+}
+
 /// The measured row a pinged listing prints: a number of milliseconds, or the null an unanswered edge earns.
+#[cfg(test)]
 fn foxy_edge_row(edge: &ferrox_core::foxy::Candidate, reading: Option<u64>) -> String {
-    let ms = reading.map_or_else(|| "null".to_owned(), |ms| ms.to_string());
-    format!(
-        "{{\"host\":\"{}\",\"port\":{},\"city\":\"{}\",\"country\":\"{}\",\"ms\":{ms}}}",
-        edge.host, edge.port, edge.city, edge.country
-    )
+    foxy_edge_json(edge, FoxyReading::Measured(reading))
+}
+
+/// The one row writer for both listing modes, so a quote or newline in a catalogue name cannot break the JSON.
+#[allow(clippy::cast_precision_loss)]
+fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> String {
+    let mut fields = Vec::with_capacity(5);
+    fields.push(("host".to_owned(), Json::Str(edge.host.to_string())));
+    fields.push(("port".to_owned(), Json::Num(f64::from(edge.port))));
+    fields.push(("city".to_owned(), Json::Str(edge.city.clone())));
+    fields.push(("country".to_owned(), Json::Str(edge.country.clone())));
+    if let FoxyReading::Measured(reading) = reading {
+        fields.push((
+            "ms".to_owned(),
+            reading.map_or(Json::Null, |ms| Json::Num(ms as f64)),
+        ));
+    }
+    let mut out = String::new();
+    crate::json::write(&Json::Obj(fields), &mut out);
+    out
 }
 
 pub(crate) fn serve_json(label: &str, body: &str, test: bool) -> ! {
@@ -2235,7 +2251,7 @@ thread_local! {
     static DIAL_CANCEL: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
     /// The family the outbound a flow entered resolves a named target to before the request carries it.
     static TARGET_STRATEGY: std::cell::Cell<Option<FreedomDomain>> = const { std::cell::Cell::new(None) };
-    /// The deadline a health probe's worker gives its own upstream dials.
+    /// The deadline a worker gives its own upstream dials and handshakes.
     static PROBE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// The addresses a happy-eyeballs resolution armed for the next TCP dial.
     static DIAL_RACE: std::cell::RefCell<Option<(SocketAddr, Vec<SocketAddr>)>> = const { std::cell::RefCell::new(None) };
@@ -2314,8 +2330,8 @@ impl Drop for TargetStrategyGuard {
     }
 }
 
-/// The deadline one probe's worker hands its upstream dials, cleared on drop so a lane thread does
-/// not carry a probe's clock into the next flow.
+/// The deadline one worker hands its upstream dials and handshakes, cleared on drop so a lane
+/// thread does not carry the worker's clock into the next flow.
 struct ProbeDeadlineGuard;
 
 impl ProbeDeadlineGuard {
@@ -2523,7 +2539,14 @@ pub(crate) fn dial_through_proxy(
     target: SocketAddr,
     tag: &str,
     options: &crate::sockopt::SocketOptions,
+    deadline: Option<Instant>,
 ) -> std::io::Result<Connection> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "dialerProxy: deadline expired",
+        ));
+    }
     let Some(shared) = options.route() else {
         return Err(std::io::Error::other(
             "there is no outbound handler for dialerProxy",
@@ -2561,6 +2584,7 @@ pub(crate) fn dial_through_proxy(
             let Some(out) = shared.outbound_ref(&name) else {
                 return;
             };
+            let _deadline = ProbeDeadlineGuard::enter(deadline);
             let _source = SendThroughGuard::enter(source);
             let _sockopts = DialSockoptsGuard::enter(sockopts);
             let _target = TargetStrategyGuard::enter(strategy);
@@ -2824,7 +2848,7 @@ fn dial_kind_until(
     if let Some(options) = sockopts.as_deref()
         && let Some(tag) = options.dialer_proxy()
     {
-        let stream = dial_through_proxy(*target, tag, options)
+        let stream = dial_through_proxy(*target, tag, options, deadline)
             .map_err(|e| Failure::new(Stage::SocketConnected, Kind::of(&e)))?;
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Failure::new(Stage::SocketConnected, Kind::Unreachable));
@@ -26340,9 +26364,11 @@ fn tls_failure(error: &ferrox_core::tls::TlsError) -> Failure {
     match error {
         Tls::BadCertificate(_) => Failure::new(Stage::SocketConnected, Kind::Rejected),
         Tls::Timeout => Failure::new(Stage::SocketConnected, Kind::Unreachable),
-        Tls::Closed | Tls::NoSharedCipher | Tls::EchRetry(_) | Tls::Other(_) => {
-            Failure::new(Stage::SocketConnected, Kind::Dropped)
-        }
+        Tls::Closed
+        | Tls::UnexpectedEof
+        | Tls::NoSharedCipher
+        | Tls::EchRetry(_)
+        | Tls::Other(_) => Failure::new(Stage::SocketConnected, Kind::Dropped),
     }
 }
 
@@ -38925,8 +38951,11 @@ fn dial_http_tls_carried(
     if stream.write_all(&req).is_err() {
         return;
     }
-    let Some((head, at)) = read_exact_head(&mut stream, HTTP_HEAD_LIMIT, budgets::head_arrival())
-    else {
+    let Some((head, at)) = read_exact_head(
+        &mut stream,
+        HTTP_HEAD_LIMIT,
+        probe_dial_budget(budgets::head_arrival()),
+    ) else {
         return;
     };
     let code = head[..at]
@@ -38970,8 +38999,11 @@ where
         return false;
     }
     // Whole reads, not octets: a byte reader over TLS decrypts one record per byte.
-    let Some((head, at)) = read_exact_head(&mut stream, HTTP_HEAD_LIMIT, budgets::head_arrival())
-    else {
+    let Some((head, at)) = read_exact_head(
+        &mut stream,
+        HTTP_HEAD_LIMIT,
+        probe_dial_budget(budgets::head_arrival()),
+    ) else {
         return false;
     };
     let code = head[..at]
@@ -85675,6 +85707,41 @@ mod tests {
         port
     }
 
+    /// A hop that reads the CONNECT and never answers: the worker's own close is the only witness.
+    fn fake_http_proxy_that_stalls() -> (u16, std::sync::mpsc::Receiver<()>) {
+        let (send, closed) = std::sync::mpsc::channel();
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = front.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            for stream in front.incoming() {
+                let Ok(mut client) = stream else { continue };
+                let send = send.clone();
+                thread::spawn(move || {
+                    let Some(head) = read_http_head(&mut client, HEAD_LIMIT_TEST, HEAD_DEADLINE)
+                    else {
+                        return;
+                    };
+                    if !matches!(http_proxy_request(head), Some(ProxyRequest::Connect(_))) {
+                        return;
+                    }
+                    let mut sink = [0u8; 64];
+                    loop {
+                        match client.read(&mut sink) {
+                            Ok(0) => {
+                                let _ = send.send(());
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => return,
+                        }
+                    }
+                });
+            }
+        });
+        (port, closed)
+    }
+
     #[test]
     fn http_outbound_dials_the_upstream_proxy_to_echo() {
         let echo = echo_loop();
@@ -87897,6 +87964,38 @@ mod tests {
             recorded.recv_timeout(Duration::from_millis(100)).is_err(),
             "one connection, one hop dial"
         );
+    }
+
+    /// The dial timeout reaches the worker's own hop handshake, not just the loopback pipe.
+    #[test]
+    fn a_stalled_dialer_proxy_hop_is_bounded_by_the_dial_timeout() {
+        if !crate::conn::in_a_quiet_process(
+            "proxy::tests::a_stalled_dialer_proxy_hop_is_bounded_by_the_dial_timeout",
+        ) {
+            return;
+        }
+        let (hop_port, closed) = fake_http_proxy_that_stalls();
+        let config = format!(
+            r#"{{"outbounds":[
+                {{"tag":"proxy","protocol":"freedom","streamSettings":{{"sockopt":{{"dialerProxy":"hop"}}}}}},
+                {{"tag":"hop","protocol":"http","settings":{{"servers":[{{"address":"127.0.0.1","port":{hop_port}}}]}}}}
+            ],"routing":{{}}}}"#
+        );
+        let root = crate::json::parse(&config).expect("parses");
+        let routing = routing_for(&root).expect("parses").expect("a plan");
+        let shared = route_shared(&root, routing, &crate::reverse::Portals::default(), None)
+            .expect("builds");
+        let options = shared.sockopts.get("proxy").expect("proxy options").clone();
+        let client = options
+            .connect_edge(
+                SocketAddr::from(([127, 0, 0, 1], 9)),
+                Duration::from_millis(250),
+            )
+            .expect("the loopback pipe opens");
+        closed
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker closes a hop that never answers");
+        drop(client);
     }
 
     /// A sing-box `detour` is the same edge as `dialerProxy`: the named HTTP proxy sees the
@@ -95062,7 +95161,8 @@ mod census_tests {
 
 #[cfg(test)]
 mod foxy_ping_tests {
-    use super::foxy_edge_row;
+    use super::{FoxyReading, foxy_edge_json, foxy_edge_row};
+    use crate::json::{self, Json};
     use ferrox_core::foxy::Candidate;
 
     fn edge() -> Candidate {
@@ -95085,6 +95185,24 @@ mod foxy_ping_tests {
             r#"{"host":"us.m1.example","port":2499,"city":"SFO","country":"US","ms":null}"#,
             "an unanswered edge is still a row: silence is the reading"
         );
+    }
+
+    #[test]
+    fn a_row_escapes_the_text_fields() {
+        let mut edge = edge();
+        edge.host = std::sync::Arc::from("a\"b\\c\n");
+        edge.city = "A\"B\\C\n".to_owned();
+        edge.country = "U\"S\n".to_owned();
+        let pinged = json::parse(&foxy_edge_row(&edge, Some(7))).expect("valid pinged JSON");
+        assert_eq!(pinged.get("host").and_then(Json::as_str), Some("a\"b\\c\n"));
+        assert_eq!(pinged.get("port").and_then(Json::as_u32), Some(2499));
+        assert_eq!(pinged.get("city").and_then(Json::as_str), Some("A\"B\\C\n"));
+        assert_eq!(pinged.get("country").and_then(Json::as_str), Some("U\"S\n"));
+        assert_eq!(pinged.get("ms").and_then(Json::as_u32), Some(7));
+        let plain =
+            json::parse(&foxy_edge_json(&edge, FoxyReading::Plain)).expect("valid plain JSON");
+        assert_eq!(plain.get("host").and_then(Json::as_str), Some("a\"b\\c\n"));
+        assert!(plain.get("ms").is_none(), "a plain row carries no reading");
     }
 }
 

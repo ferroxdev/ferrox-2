@@ -670,7 +670,8 @@ impl Inner {
         let opened = match self.protocol {
             Protocol::Smux => self.write_frame(&smux_head(SMUX_SYN, id, 0), &[]),
             Protocol::Yamux => self.write_frame(
-                &yamux_head(YAMUX_WINDOW, YAMUX_SYN, id, YAMUX_STREAM_WINDOW as u32),
+                // The receive queue reserves only the implicit 256 KiB, so the SYN grants no increment above it.
+                &yamux_head(YAMUX_WINDOW, YAMUX_SYN, id, 0),
                 &[],
             ),
             Protocol::H2Mux => self.write_headers(id, true),
@@ -1366,6 +1367,9 @@ impl Inner {
                             && let Some(stream) = self.attach(id)
                         {
                             self.offer(stream);
+                            // The peer must learn the stream was accepted, the same as a WINDOW+SYN opens it.
+                            let _ =
+                                self.write_frame(&yamux_head(YAMUX_WINDOW, YAMUX_ACK, id, 0), &[]);
                         } else {
                             self.send_reset(id);
                             continue;
@@ -2263,6 +2267,74 @@ mod tests {
         assert!(
             session.dead(),
             "DATA beyond the advertised connection window closes the carrier"
+        );
+    }
+
+    #[test]
+    fn a_yamux_syn_grants_only_the_implicit_window() {
+        let (client, server) = pair();
+        let read = client.try_clone().expect("read");
+        let write = client.try_clone().expect("write");
+        let stop = client.try_clone().expect("stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let session = Inner::start(
+            Protocol::Yamux,
+            Role::Client,
+            Box::new(read),
+            Box::new(write),
+            close,
+        )
+        .expect("session");
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let stream = session.open(&target, true).expect("open");
+        let mut reader = &server;
+        let mut head = [0u8; 12];
+        reader.read_exact(&mut head).expect("syn");
+        drop(stream);
+        assert_eq!(head[1], YAMUX_WINDOW);
+        assert_ne!(u16::from_be_bytes([head[2], head[3]]) & YAMUX_SYN, 0);
+        assert_eq!(
+            u32::from_be_bytes([head[8], head[9], head[10], head[11]]),
+            0,
+            "the SYN grants no increment above the implicit receive window"
+        );
+    }
+
+    #[test]
+    fn a_data_syn_is_acknowledged_so_the_peer_believes_the_stream_opened() {
+        let (client, server) = pair();
+        let read = client.try_clone().expect("read");
+        let write = client.try_clone().expect("write");
+        let stop = client.try_clone().expect("stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let _session = Inner::start(
+            Protocol::Yamux,
+            Role::Client,
+            Box::new(read),
+            Box::new(write),
+            close,
+        )
+        .expect("session");
+        server
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .ok();
+        let mut writer = &server;
+        writer
+            .write_all(&yamux_head(YAMUX_DATA, YAMUX_SYN, 2, 0))
+            .expect("data syn");
+        let mut reader = &server;
+        let mut head = [0u8; 12];
+        reader.read_exact(&mut head).expect("ack");
+        assert_eq!(head[1], YAMUX_WINDOW);
+        assert_ne!(u16::from_be_bytes([head[2], head[3]]) & YAMUX_ACK, 0);
+        assert_eq!(
+            u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
+            2,
+            "the ACK names the stream the DATA+SYN opened"
         );
     }
 

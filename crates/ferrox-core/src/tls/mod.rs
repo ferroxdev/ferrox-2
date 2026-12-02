@@ -370,6 +370,8 @@ pub enum TlsError {
     /// Why the chain was refused, carried by the kind: folding a variant into `Other` to hold a message erases the kind, and a caller that cannot match a refused chain cannot act on it — it cannot tell the user, and it cannot stop retrying an edge no retry will make trusted.
     BadCertificate(String),
     Closed,
+    /// The transport ended after part of a TLS record arrived.
+    UnexpectedEof,
     NoSharedCipher,
     /// The server refused the ECH offer and named the list to offer next.
     EchRetry(std::sync::Arc<[u8]>),
@@ -382,6 +384,7 @@ impl fmt::Display for TlsError {
             Self::Timeout => f.write_str("handshake timed out"),
             Self::BadCertificate(why) => write!(f, "certificate did not verify: {why}"),
             Self::Closed => f.write_str("connection closed by peer"),
+            Self::UnexpectedEof => f.write_str("connection ended in the middle of a record"),
             Self::NoSharedCipher => f.write_str("no shared cipher suite"),
             Self::EchRetry(_) => f.write_str("the server asked for another ECH config"),
             Self::Other(why) => write!(f, "backend error: {why}"),
@@ -417,8 +420,7 @@ fn a_pending_overlapped_read_is_an_idle_wait_on_windows() {
     assert_eq!(TlsError::from(pending), TlsError::Timeout);
 }
 
-/// Fills `buf` from `stream`: a `dyn Read` may answer short, and a poll quantum the
-/// socket reports as a timeout is not an answer, so the loop asks again.
+/// Fills `buf` from `stream`; a short `dyn Read` and a poll-quantum timeout are not answers, so the loop asks again.
 pub fn read_exact(stream: &mut dyn std::io::Read, mut buf: &mut [u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
         match stream.read(buf) {
@@ -433,7 +435,10 @@ pub fn read_exact(stream: &mut dyn std::io::Read, mut buf: &mut [u8]) -> std::io
 
 impl From<TlsError> for std::io::Error {
     fn from(e: TlsError) -> Self {
-        std::io::Error::other(e)
+        match e {
+            TlsError::UnexpectedEof => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            other => std::io::Error::other(other),
+        }
     }
 }
 
@@ -444,8 +449,8 @@ impl From<std::io::Error> for TlsError {
         }
         match e.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => Self::Timeout,
-            std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::ConnectionReset
+            std::io::ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::BrokenPipe => Self::Closed,
             _ => Self::Other(e.to_string()),
@@ -1326,7 +1331,7 @@ mod tests {
 
     #[test]
     fn a_long_form_sequence_reads_the_first_child_after_its_header() {
-        // `30 82 00 08` is a SEQUENCE whose body starts at byte 4; the first child is the INTEGER `02 01 00`, the second the algorithm SEQUENCE, which names PKCS#8.
+        // `30 82 00 08` is a SEQUENCE body at byte 4; its INTEGER then algorithm SEQUENCE name PKCS#8.
         let pkcs8 = [
             0x30, 0x82, 0x00, 0x08, 0x02, 0x01, 0x00, 0x30, 0x03, 0x06, 0x01, 0x00,
         ];
