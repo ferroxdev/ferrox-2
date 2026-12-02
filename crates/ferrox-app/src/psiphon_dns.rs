@@ -2060,7 +2060,7 @@ mod lower_cost {
         let mut sliced = Vec::new();
         sliced.extend_from_slice(&label);
         sliced.make_ascii_lowercase();
-        let mapped: Vec<u8> = label.iter().map(|byte| byte.to_ascii_lowercase()).collect();
+        let mapped: Vec<u8> = label.iter().map(u8::to_ascii_lowercase).collect();
         assert_eq!(sliced, mapped);
     }
 }
