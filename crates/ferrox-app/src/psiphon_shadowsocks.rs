@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 const METHOD: Method = Method::Chacha20Poly1305;
 const SALT_LEN: usize = 32;
+/// Fresh bytes every session salt keeps, so a configured prefix cannot make the salt repeat.
+pub(crate) const SALT_RANDOM: usize = 16;
 const HEAD_LEN: usize = LENGTH_LEN + TAG_LEN;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -202,7 +204,7 @@ impl Writer {
             return Ok(());
         }
         let mut salt = [0u8; SALT_LEN];
-        let prefix = self.prefix.len().min(SALT_LEN - 1);
+        let prefix = self.prefix.len().min(SALT_LEN - SALT_RANDOM);
         salt[..prefix].copy_from_slice(&self.prefix[..prefix]);
         getrandom::fill(&mut salt[prefix..])
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -611,8 +613,10 @@ mod tests {
     }
 
     #[test]
-    fn a_full_length_prefix_still_leaves_a_random_salt_byte() {
+    fn a_full_length_prefix_leaves_a_random_salt_tail() {
         let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let prefix = [0x5a; SALT_LEN];
+        let fixed = SALT_LEN - SALT_RANDOM;
         let mut salts = Vec::new();
         for _ in 0..8 {
             let mut writer = Stream::new(
@@ -622,14 +626,26 @@ mod tests {
                     output: Vec::new(),
                 },
                 key,
-                &[0x5a; SALT_LEN],
+                &prefix,
             );
             writer.write_all(b"x").expect("starts the salt");
             salts.push(writer.io.output[..SALT_LEN].to_vec());
         }
         assert!(
-            salts.windows(2).any(|pair| pair[0] != pair[1]),
-            "a 32-byte prefix must not leave every connection's salt identical"
+            salts.iter().all(|salt| salt[..fixed] == prefix[..fixed]),
+            "the configured prefix still leads the salt"
+        );
+        assert!(
+            salts
+                .iter()
+                .any(|salt| salt[fixed..SALT_LEN - 1] != prefix[fixed..SALT_LEN - 1]),
+            "the salt's tail is fresh, not just its last byte"
+        );
+        assert!(
+            salts
+                .windows(2)
+                .any(|pair| pair[0][fixed..] != pair[1][fixed..]),
+            "a full-length prefix must leave fresh random salt bytes"
         );
     }
 
