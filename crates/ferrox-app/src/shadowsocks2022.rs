@@ -2402,6 +2402,34 @@ pub(crate) fn relay_udp_client_of(
     Some(u64::from_be_bytes(body[9..17].try_into().ok()?))
 }
 
+/// Relay datagrams already forwarded, so a replay cannot move a session's return address; only an authenticated header enters the set.
+fn fresh_relay(relay_psk: &[u8], header: &[u8]) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<crate::replay::Set>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(crate::replay::Set::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fresh(relay_psk, header)
+}
+
+/// Point a session at the source that sent the freshest authenticated datagram. A new datagram from a moved source rebinds it; a replay is refused before the map changes.
+fn note_source(
+    client_of: &mut std::collections::HashMap<u64, SocketAddr>,
+    relay_psk: &[u8],
+    header: &[u8],
+    session: u64,
+    src: SocketAddr,
+) -> bool {
+    if !fresh_relay(relay_psk, header) {
+        return false;
+    }
+    if client_of.len() >= 4096 {
+        client_of.clear();
+    }
+    client_of.insert(session, src);
+    true
+}
+
 pub(crate) fn serve_udp_relay(
     clients: &UdpSocket,
     method: Method,
@@ -2442,11 +2470,8 @@ pub(crate) fn serve_udp_relay(
             Ok((n, src)) => {
                 if let Some((dest, session)) =
                     relay_udp_forward(relay_psk, &hashed, &buf[..n], &mut forwarded)
+                    && note_source(&mut client_of, relay_psk, &buf[..BLOCK_LEN], session, src)
                 {
-                    if client_of.len() >= 4096 {
-                        client_of.clear();
-                    }
-                    client_of.entry(session).or_insert(src);
                     let socket = if dest.is_ipv6() {
                         upstream6.as_ref()
                     } else {
@@ -3917,6 +3942,46 @@ mod tests {
                 "{method}: an unseeded reader drops the reply, as the split client used to"
             );
         }
+    }
+
+    #[test]
+    fn a_fresh_datagram_rebinds_but_a_replay_does_not() {
+        let relay_psk = vec![0x6au8; 32];
+        let first: SocketAddr = "127.0.0.1:40001".parse().expect("addr");
+        let second: SocketAddr = "127.0.0.1:40002".parse().expect("addr");
+        let session = 0x0a0b_0c0d_0e0f_1011;
+        let mut client_of = std::collections::HashMap::new();
+        assert!(note_source(
+            &mut client_of,
+            &relay_psk,
+            &[1u8; BLOCK_LEN],
+            session,
+            first
+        ));
+        assert!(note_source(
+            &mut client_of,
+            &relay_psk,
+            &[2u8; BLOCK_LEN],
+            session,
+            second
+        ));
+        assert_eq!(
+            client_of.get(&session),
+            Some(&second),
+            "a fresh source rebinds"
+        );
+        assert!(!note_source(
+            &mut client_of,
+            &relay_psk,
+            &[2u8; BLOCK_LEN],
+            session,
+            first
+        ));
+        assert_eq!(
+            client_of.get(&session),
+            Some(&second),
+            "a replayed header cannot move the return address back"
+        );
     }
 
     #[test]

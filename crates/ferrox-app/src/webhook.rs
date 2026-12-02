@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -281,6 +281,15 @@ impl Webhook {
         }
     }
 
+    /// Whether a plaintext destination stays on this host: a loopback IP or `localhost`, where configured headers do not cross the network.
+    fn host_is_loopback(host: &str) -> bool {
+        let bare = host.trim_matches(['[', ']']);
+        bare.eq_ignore_ascii_case("localhost")
+            || bare
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    }
+
     /// The URL a failure may name: its scheme, host and port, never the userinfo, path or query that can carry a credential.
     fn logged_url(&self) -> String {
         HttpUrl::parse(&self.url).map_or_else(
@@ -306,6 +315,15 @@ impl Webhook {
             url.userinfo.clone_from(&credentials);
             if url.userinfo.is_some() && !url.tls {
                 return Err("refuses URL credentials over plaintext http".to_owned());
+            }
+            if !url.tls
+                && self.socket.is_none()
+                && !headers.is_empty()
+                && !Self::host_is_loopback(&url.host)
+            {
+                return Err(
+                    "refuses configured headers over plaintext http to a remote host".to_owned(),
+                );
             }
             let connection = self.dial(&url, deadline)?;
             let mut connection = DeadlineConnection::new(connection, deadline);
@@ -1374,6 +1392,22 @@ mod tests {
         server.join().ok();
         assert_eq!(started, CAP, "the cap's permits are used");
         assert_eq!(still, CAP, "the event over the cap never starts a POST");
+    }
+
+    #[test]
+    fn plaintext_headers_are_refused_off_loopback() {
+        let webhook =
+            notifier_with(r#"{"url":"http://example.test/hook","headers":{"X-Probe":"1"}}"#);
+        let error = webhook
+            .send("{}")
+            .expect_err("refuses headers over plaintext");
+        assert!(error.contains("plaintext"), "{error}");
+        let local = notifier_with(r#"{"url":"http://127.0.0.1:9/hook","headers":{"X-Probe":"1"}}"#);
+        let error = local.send("{}").expect_err("nothing listens");
+        assert!(
+            !error.contains("plaintext"),
+            "a loopback header stays allowed: {error}"
+        );
     }
 
     #[test]

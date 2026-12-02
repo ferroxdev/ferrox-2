@@ -1479,6 +1479,8 @@ fn backup_corrupt(path: &Path) -> Result<(), String> {
             )
         })?;
         created = true;
+        #[cfg(windows)]
+        lock_windows_acl(&target)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1510,6 +1512,34 @@ fn backup_corrupt(path: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&target);
     }
     result
+}
+
+/// Take the damaged identity away from every inherited principal before its bytes are written,
+/// so a backup on Windows is as private as the `0600` mode makes it on unix.
+#[cfg(windows)]
+fn lock_windows_acl(path: &Path) -> Result<(), String> {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
+    for args in [vec!["/reset"], vec!["/inheritance:r", "/grant:r"]] {
+        let mut command = std::process::Command::new("icacls");
+        command.arg(path).args(&args);
+        if args.len() == 2 {
+            command.arg(format!("{user}:F"));
+        }
+        let output = command.output().map_err(|error| {
+            format!(
+                "warp: cannot lock the damaged identity `{}`: {error}",
+                path.display()
+            )
+        })?;
+        if !output.status.success() {
+            return Err(format!(
+                "warp: cannot lock the damaged identity `{}`: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn borrow_headers(headers: &[(String, String)]) -> Vec<(&str, &str)> {

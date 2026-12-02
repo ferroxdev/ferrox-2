@@ -1318,7 +1318,7 @@ impl Resolver {
         let mut ips = Vec::new();
         let mut ttl = u32::MAX;
         for record in &answer.records {
-            if record.kind != qtype || record.rdata.len() != family.width() {
+            if record.kind != qtype || record.class != 1 || record.rdata.len() != family.width() {
                 continue;
             }
             let ip = match family {

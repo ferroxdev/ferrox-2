@@ -36,6 +36,7 @@ const POINTER_HIGH: u8 = 0xC0;
 pub struct Question {
     pub id: u16,
     pub qtype: u16,
+    pub qclass: u16,
     name: [u8; NAME_MAX],
     len: usize,
 }
@@ -50,7 +51,9 @@ impl Question {
 /// Whether `msg` answers the question for `name` and `qtype`: the response must echo the question, not just the transaction id, so a reply for another name with the same id is refused.
 pub fn answer_matches_question(msg: &[u8], name: &[u8], qtype: u16) -> bool {
     parse_query(msg).is_some_and(|question| {
-        question.qtype == qtype && question.name().eq_ignore_ascii_case(name)
+        question.qtype == qtype
+            && question.qclass == 1
+            && question.name().eq_ignore_ascii_case(name)
     })
 }
 
@@ -148,10 +151,13 @@ pub fn parse_query(msg: &[u8]) -> Option<Question> {
         name[0] = b'.';
         len = 1;
     }
-    let qtype = (read_u32(msg, at)? >> 16) as u16;
+    let qtype_and_class = read_u32(msg, at)?;
+    let qtype = (qtype_and_class >> 16) as u16;
+    let qclass = qtype_and_class as u16;
     Some(Question {
         id,
         qtype,
+        qclass,
         name,
         len,
     })
@@ -969,6 +975,7 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerRecord {
     pub kind: u16,
+    pub class: u16,
     pub ttl: u32,
     pub rdata: Vec<u8>,
 }
@@ -1004,13 +1011,14 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
     for _ in 0..answers {
         skip_wire_name(msg, &mut at)?;
         let kind = read_u16(msg, at)?;
-        read_u16(msg, at.checked_add(2)?)?;
+        let class = read_u16(msg, at.checked_add(2)?)?;
         let ttl = read_u32(msg, at.checked_add(4)?)?;
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
         records.push(AnswerRecord {
             kind,
+            class,
             ttl,
             rdata: msg[start..end].to_vec(),
         });
@@ -1136,6 +1144,18 @@ mod resolver_wire_tests {
         assert!(!answer_matches_question(&asked, b"example.com.", 28));
         let other = build_query(0x1234, b"other.com.", 1, None).expect("packs");
         assert!(!answer_matches_question(&other, b"example.com.", 1));
+    }
+
+    #[test]
+    fn a_reply_in_another_class_does_not_match() {
+        let asked = build_query(0x1234, b"example.com.", 1, None).expect("packs");
+        let mut other = asked.clone();
+        let end = other.len();
+        other[end - 2..].copy_from_slice(&3u16.to_be_bytes());
+        assert!(
+            !answer_matches_question(&other, b"example.com.", 1),
+            "a CHAOS question must not answer an IN lookup"
+        );
     }
 
     #[test]

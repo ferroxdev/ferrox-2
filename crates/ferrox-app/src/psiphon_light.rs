@@ -553,7 +553,15 @@ fn connect_one(
     timeout: Duration,
 ) -> Result<TcpStream, String> {
     match proxy {
-        Some(proxy) => proxy.connect(address, Instant::now() + timeout),
+        Some(proxy) => {
+            if proxy.has_credentials() && !proxy.host_is_loopback() {
+                return Err(
+                    "psiphon light: refuses upstream proxy credentials over plaintext TCP"
+                        .to_owned(),
+                );
+            }
+            proxy.connect(address, Instant::now() + timeout)
+        }
         None => TcpStream::connect_timeout(&address, timeout)
             .map_err(|error| format!("psiphon light: connect {address}: {error}")),
     }
@@ -1152,6 +1160,25 @@ impl<T: Write> LightStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentialed_plaintext_proxy_is_refused_off_loopback() {
+        let dns = crate::psiphon_dns::Config::from_servers(&[]);
+        let target: SocketAddr = "127.0.0.1:9".parse().expect("target");
+        let remote = crate::psiphon_ssh::Proxy::parse("http://user:pass@example.com:8080", &dns)
+            .expect("proxy");
+        let error = connect_one(target, Some(&remote), Duration::from_millis(50))
+            .expect_err("refuses the credential");
+        assert!(error.contains("plaintext"), "{error}");
+        let local =
+            crate::psiphon_ssh::Proxy::parse("http://user:pass@127.0.0.1:9", &dns).expect("proxy");
+        let error = connect_one(target, Some(&local), Duration::from_millis(50))
+            .expect_err("nothing listens");
+        assert!(
+            !error.contains("plaintext"),
+            "a loopback proxy stays allowed: {error}"
+        );
+    }
 
     /// A partial plain write stages only the remainder and retries it, with no byte lost or repeated.
     #[test]
