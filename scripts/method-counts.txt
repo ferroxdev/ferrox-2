@@ -58,6 +58,7 @@ shadowsocks ops-retired-instructions UNBLESSED scripts/count-ops.sh
 shadowsocks aead-calls-per-chunk 2 ferrox-core-shadowsocks::tests::every_method_round_trips_a_chunk_and_refuses_a_forged_tag
 shadowsocks maximum-payload-per-chunk 16383 ferrox-core-shadowsocks::tests::every_method_round_trips_a_chunk_and_refuses_a_forged_tag
 shadowsocks write-syscalls-per-64KiB-relay-read 1 ferrox-app-shadowsocks::tests::one_relay_read_becomes_one_write_and_reads_back_whole
+shadowsocks mux-write-syscalls-per-64KiB-batch 4 ferrox-app-shadowsocks::tests::a_sealed_mux_batch_groups_the_old_chunks_into_four_writes
 shadowsocks payload-chunks-per-64KiB-relay-read 4 ferrox-app-shadowsocks::tests::one_relay_read_becomes_one_write_and_reads_back_whole
 shadowsocks read-syscalls-per-64KiB-relay-read 1 ferrox-app-shadowsocks::tests::one_relay_read_asks_for_every_slot_of_a_batch
 shadowsocks target-write-syscalls-per-opened-batch 1 ferrox-app-shadowsocks::tests::a_bulk_read_serves_every_buffered_chunk
@@ -109,6 +110,7 @@ shadowsocks-2022 udp-server-reply-client-session-bytes 8 ferrox-app-shadowsocks2
 vmess ops-retired-instructions UNBLESSED scripts/count-ops.sh
 vmess maximum-payload-per-frame 8192 ferrox-app-vmess::tests::frames_seal_to_stable_bytes
 vmess frames-per-write-syscall 16 ferrox-app-vmess::tests::a_batch_on_the_wire_is_the_frames_written_one_at_a_time
+vmess carried-write-syscalls-per-64KiB-batch 1 ferrox-app-vmess::tests::a_carried_mux_batch_reaches_the_carrier_in_one_write
 vmess write-syscalls-per-128KiB-batch 1 ferrox-app-vmess::tests::a_batch_on_the_wire_is_the_frames_written_one_at_a_time
 vmess frame-buffer-allocations-per-relay-write 0 ferrox-app-vmess::tests::frames_reuse_the_callers_buffers
 vmess frames-per-plain-write 16 ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write
@@ -200,6 +202,7 @@ mux-cool xudp-uplink-copies-per-byte-written 0 ferrox-app-proxy::tests::xudp_upl
 mux-cool xudp-reply-copies-per-byte-written 0 ferrox-app-proxy::tests::a_udp_reply_hands_the_payload_over_by_pointer
 mux-cool downlink-writes-per-read-batch 1 ferrox-app-proxy::tests::a_mux_downlink_hands_a_batch_of_frames_over_in_one_call
 mux-cool server-downlink-frames-per-write 8 ferrox-app-proxy::tests::a_mux_write_batch_hands_every_frame_over_in_one_call
+mux-cool tunnel-downlink-writes-per-batch 1 ferrox-app-proxy::tests::a_tunnel_mux_batch_hands_every_frame_over_in_one_call
 mux-cool demux-read-room-bytes 65536 ferrox-app-muxpool::tests::a_demux_read_asks_for_a_whole_batch_of_frames
 mux-cool codec-copies-per-byte-written 1 ferrox-core-mux::tests::a_header_plus_a_patched_length_is_the_whole_frame
 mux-cool mux-frame-allocations 0 ferrox-bench-gate-6

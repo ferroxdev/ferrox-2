@@ -200,6 +200,15 @@ impl Tunnel {
         crate::proxy::write_all_parts::<2>(&mut **writer, &[header, payload]).is_ok()
     }
 
+    /// A batch of frame parts under one lock: the carrier decides whether the vector is one call,
+    /// and the sealed writers coalesce the parts their own way without an intermediate buffer.
+    pub(crate) fn write_batch(&self, parts: &[&[u8]]) -> bool {
+        let Ok(mut writer) = self.writer.lock() else {
+            return false;
+        };
+        crate::proxy::write_all_parts::<64>(&mut **writer, parts).is_ok()
+    }
+
     pub(crate) fn write_all(&self, bytes: &[u8]) -> bool {
         let Ok(mut writer) = self.writer.lock() else {
             return false;

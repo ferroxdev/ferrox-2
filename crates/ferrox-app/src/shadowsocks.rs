@@ -956,15 +956,51 @@ impl<W: Write> Write for SsMuxWriter<W> {
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
-        let mut total = 0;
-        for buf in bufs {
-            if buf.is_empty() {
-                continue;
+        if matches!(&self.send, Uplink::Stream(_)) {
+            let mut total = 0;
+            for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
+                self.write(buf)?;
+                total += buf.len();
             }
-            self.write(buf)?;
-            total += buf.len();
+            return Ok(total);
         }
-        Ok(total)
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let cipher = match &mut self.send {
+            Uplink::Aead(cipher) => cipher,
+            Uplink::Stream(_) => return Err(invalid()),
+        };
+        let mut at = 0usize;
+        let mut offset = 0usize;
+        let mut total = 0usize;
+        loop {
+            let mut sealed = [(0usize, 0usize); CHUNKS_PER_BATCH];
+            let mut chunks = 0usize;
+            while chunks < CHUNKS_PER_BATCH {
+                while at < bufs.len() && offset >= bufs[at].len() {
+                    at += 1;
+                    offset = 0;
+                }
+                let Some(part) = bufs.get(at) else {
+                    break;
+                };
+                let take = (part.len() - offset).min(MAX_CHUNK);
+                let head = chunks * SLOT;
+                self.buf[head + SEAL_HEAD..head + SEAL_HEAD + take]
+                    .copy_from_slice(&part[offset..offset + take]);
+                sealed[chunks] =
+                    seal_chunk(cipher, &mut self.buf, head, take).ok_or_else(invalid)?;
+                chunks += 1;
+                offset += take;
+                total += take;
+            }
+            if chunks == 0 {
+                return Ok(total);
+            }
+            write_all_runs::<CHUNKS_PER_BATCH>(&mut self.writer, &self.buf, &sealed[..chunks])?;
+            if at == bufs.len() {
+                return Ok(total);
+            }
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1866,6 +1902,33 @@ pub(crate) fn wire_buffer() -> Vec<u8> {
     vec![0u8; WIRE_MAX]
 }
 
+/// Seal one chunk where its plaintext already lies: length into the slot's headroom, tag into its tailroom. The caller keeps the chunk's own length, so a batch can group the chunks of several caller parts without moving a boundary.
+#[inline]
+fn seal_chunk(
+    cipher: &mut Cipher,
+    buf: &mut [u8],
+    head: usize,
+    take: usize,
+) -> Option<(usize, usize)> {
+    if take > MAX_CHUNK {
+        return None;
+    }
+    let end = head + SEAL_HEAD + take;
+    if end + TAG_LEN > buf.len() {
+        return None;
+    }
+    let mut length = (take as u16).to_be_bytes();
+    let length_tag = cipher.seal_piece_in_place(&mut length)?;
+    let tag = {
+        let chunk = &mut buf[head + SEAL_HEAD..end];
+        cipher.seal_piece_in_place(chunk)?
+    };
+    buf[head..head + LENGTH_LEN].copy_from_slice(&length);
+    buf[head + LENGTH_LEN..head + SEAL_HEAD].copy_from_slice(&length_tag);
+    buf[end..end + TAG_LEN].copy_from_slice(&tag);
+    Some((head, end + TAG_LEN - head))
+}
+
 /// Seal what one relay read filled: every chunk of it seals inside its own slot — length into that slot's headroom, tag into its tailroom — and the batch leaves as one vectored write whose slices are exactly the wire bytes a chunk at a time used to be, so a carrier with no `writev` still sees one write per chunk. A payload byte is never copied in user space, and more chunks than the buffer has slots is refused loudly rather than corrupted quietly.
 fn seal_all(
     send: &mut Uplink,
@@ -1884,24 +1947,8 @@ fn seal_all(
             let mut got = 0usize;
             while got < n {
                 let take = (n - got).min(MAX_CHUNK);
-                let head = chunks * SLOT;
-                let end = head + SEAL_HEAD + take;
                 let slot = sealed.get_mut(chunks).ok_or_else(invalid)?;
-                if end + TAG_LEN > buf.len() {
-                    return Err(invalid());
-                }
-                let mut length = (take as u16).to_be_bytes();
-                let length_tag = cipher
-                    .seal_piece_in_place(&mut length)
-                    .ok_or_else(invalid)?;
-                let tag = {
-                    let chunk = &mut buf[head + SEAL_HEAD..end];
-                    cipher.seal_piece_in_place(chunk).ok_or_else(invalid)?
-                };
-                buf[head..head + LENGTH_LEN].copy_from_slice(&length);
-                buf[head + LENGTH_LEN..head + SEAL_HEAD].copy_from_slice(&length_tag);
-                buf[end..end + TAG_LEN].copy_from_slice(&tag);
-                *slot = (head, end + TAG_LEN - head);
+                *slot = seal_chunk(cipher, buf, chunks * SLOT, take).ok_or_else(invalid)?;
                 chunks += 1;
                 got += take;
             }
@@ -3360,6 +3407,62 @@ mod tests {
         assert_eq!(
             seen, one_by_one,
             "a batch is the chunks written one at a time"
+        );
+    }
+
+    /// A mux batch keeps every part its own chunk, exactly as the old per-part writes sealed it,
+    /// and groups four chunks into each of [`CHUNKS_PER_BATCH`] slots: a 64 KiB batch costs four
+    /// sealed writes where it cost sixteen, and not one wire byte moves.
+    #[test]
+    fn a_sealed_mux_batch_groups_the_old_chunks_into_four_writes() {
+        let salt = [7u8; SALT_LEN];
+        let method = Method::Aes256Gcm;
+        let password = "an-example-shared-password";
+        let head = [0xAAu8; 8];
+        let payload: Vec<u8> = (0..8 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let mut plain = Vec::new();
+        let mut parts: Vec<IoSlice<'_>> = Vec::new();
+        for _ in 0..8 {
+            parts.push(IoSlice::new(&head));
+            parts.push(IoSlice::new(&payload));
+            plain.extend_from_slice(&head);
+            plain.extend_from_slice(&payload);
+        }
+        let mut seen = Vec::new();
+        let mut writer = SsMuxWriter::new(
+            Vectored {
+                seen: &mut seen,
+                writes: 0,
+                bases: Vec::new(),
+            },
+            Uplink::Aead(Cipher::new(method, password, &salt).expect("derives")),
+        );
+        assert_eq!(
+            writer.write_vectored(&parts).expect("seals"),
+            plain.len(),
+            "every plaintext byte is consumed"
+        );
+        let Vectored { seen, writes, .. } = writer.writer;
+        assert_eq!(
+            writes, 4,
+            "sixteen part-sized chunks leave in four vectored writes"
+        );
+        let sealed = seen.clone();
+        let mut expected = Vec::new();
+        let mut again = Uplink::Aead(Cipher::new(method, password, &salt).expect("derives"));
+        for part in &parts {
+            let mut rest = &part[..];
+            while !rest.is_empty() {
+                let take = rest.len().min(MAX_CHUNK);
+                let mut buf = vec![0u8; BATCH];
+                buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&rest[..take]);
+                seal_all(&mut again, &mut buf, take, &mut expected).expect("seals");
+                rest = &rest[take..];
+            }
+        }
+        assert_eq!(
+            sealed, expected,
+            "each part is still its own chunk, sealed exactly as the old per-part writes sealed it"
         );
     }
 
