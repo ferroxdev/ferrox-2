@@ -8027,7 +8027,7 @@ mod chunked_cost {
         for _ in 0..rounds {
             let value = std::hint::black_box(value);
             let bytes = value.as_bytes();
-            if !bytes.iter().any(|byte| *byte == b',')
+            if !bytes.contains(&b',')
                 && bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"))
                 && value.trim().eq_ignore_ascii_case("chunked")
             {
