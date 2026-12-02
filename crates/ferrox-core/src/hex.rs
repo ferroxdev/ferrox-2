@@ -124,7 +124,7 @@ mod tests {
         for byte in 0..=255u8 {
             assert_eq!(digit(byte), reference_digit(byte), "digit {byte}");
         }
-        assert_eq!(decode(&encode(&all)).as_deref(), Some(&all[..]));
+        assert_eq!(decode(encode(&all).as_bytes()).as_deref(), Some(&all[..]));
         for hi in 0..=255u8 {
             for lo in 0..=255u8 {
                 let expected = match (reference_digit(hi), reference_digit(lo)) {

@@ -442,7 +442,7 @@ fn windows_nameservers() -> Vec<SocketAddr> {
     while !node.is_null() {
         let entry = unsafe { &*node };
         let raw = &entry.IpAddress.String;
-        let end = ferrox_core::foxy::octet_in(raw, 0, 0).unwrap_or(raw.len());
+        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
         let named: String = raw[..end].iter().map(|byte| *byte as u8 as char).collect();
         if let Ok(ip) = named.parse::<IpAddr>() {
             servers.push(SocketAddr::new(ip, 53));

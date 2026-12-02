@@ -120,7 +120,10 @@ impl SendingWindow {
     }
 
     pub fn remove(&mut self, number: u32) -> bool {
-        let Ok(index) = self.cache.binary_search_by(|s| s.header.number.cmp(&number)) else {
+        let Ok(index) = self
+            .cache
+            .binary_search_by(|s| s.header.number.cmp(&number))
+        else {
             return false;
         };
         if self.cache[index].transmit > 0 {
