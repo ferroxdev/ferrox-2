@@ -2279,10 +2279,7 @@ mod tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         let replay = {
             let server = Arc::clone(&server);
-            std::thread::spawn(move || match server.handshake(b) {
-                Ok(_) => None,
-                Err(error) => Some(error),
-            })
+            std::thread::spawn(move || server.handshake(b).err())
         };
         let mut stream = a;
         stream.write_all(&first_flight).unwrap();
