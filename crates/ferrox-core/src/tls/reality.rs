@@ -2418,24 +2418,21 @@ impl<S: Stream> TlsProvider for Session13<S> {
         if self.phase != Phase::Done {
             self.handshake_io()?;
         }
-        if self.plain_at < self.plain_end {
-            return Ok((self.deliver(buf), 0));
-        }
         let consumed = ciphertext.len();
         self.inbuf.extend_from_slice(ciphertext);
         let mut filled = 0usize;
-        while filled < buf.len() {
-            let before = self.inbuf.len();
-            match self.process_record() {
-                Ok(true) => {}
-                Ok(false) | Err(TlsError::Closed) => break,
-                Err(error) => return Err(io_error(error)),
-            }
+        loop {
             if self.plain_at < self.plain_end {
                 filled += self.deliver(&mut buf[filled..]);
                 if filled == buf.len() {
                     break;
                 }
+            }
+            let before = self.inbuf.len();
+            match self.process_record() {
+                Ok(true) => {}
+                Ok(false) | Err(TlsError::Closed) => break,
+                Err(error) => return Err(io_error(error)),
             }
             if self.inbuf.len() == before {
                 break;
@@ -3546,6 +3543,95 @@ mod tests {
         assert_eq!(
             with.send_tls13_tickets, 2,
             "plain TLS keeps the default two"
+        );
+    }
+
+    /// A window that fills on the tail of a record leaves the records behind it staged in the
+    /// session. The next `open`, handed no ciphertext, must still drain them: the old early
+    /// return delivered only the buffered plaintext and left every complete record in `inbuf`,
+    /// so the caller's "nothing queued" verdict parked the lane on a transport with nothing left.
+    #[cfg_attr(miri, ignore = "reaches ring's CPUID FFI through the record KDF")]
+    #[test]
+    fn open_drains_the_records_a_full_window_left_staged() {
+        use crate::tls::shaped::record::{self, Direction, Suite};
+
+        struct Null;
+        impl std::io::Read for Null {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl std::io::Write for Null {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let suite = Suite::Aes128GcmSha256;
+        let secret = [0x5au8; 32];
+        let mut sealer = Direction::tls13(suite, &secret);
+        let large = vec![b'a'; 6000];
+        let small = vec![b'b'; 100];
+        let mut ciphertext = Vec::new();
+        record::seal13(&mut sealer, 23, &large, &mut ciphertext).expect("seals the large record");
+        record::seal13(&mut sealer, 23, &small, &mut ciphertext).expect("seals the small record");
+
+        let mut session = Session13 {
+            io: Null,
+            suite_id: 0x1301,
+            sni: Vec::new(),
+            phase: Phase::Done,
+            pending: Vec::new(),
+            pending_at: 0,
+            client_hs: None,
+            read_key: Some(Direction::tls13(suite, &secret)),
+            write_key: None,
+            inbuf: Vec::new(),
+            hs: Vec::new(),
+            plain: Vec::new(),
+            plain_at: 0,
+            plain_end: 0,
+            expected_finished: Vec::new(),
+            reply_update: false,
+            eof: false,
+        };
+
+        let mut window = vec![0u8; 4096];
+        let (plain, taken) = session.open(&ciphertext, &mut window).expect("first open");
+        assert_eq!(
+            (plain, taken),
+            (4096, ciphertext.len()),
+            "the caller's window fills on the tail of the large record"
+        );
+        assert_eq!(
+            window[..],
+            large[..4096],
+            "the first window of the large record"
+        );
+
+        let (plain, taken) = session.open(&[], &mut window).expect("second open");
+        assert_eq!(taken, 0, "no ciphertext was handed over");
+        assert_eq!(
+            plain,
+            large.len() - 4096 + small.len(),
+            "the second open drains the rest of the large record and the whole small one"
+        );
+        assert_eq!(
+            window[..large.len() - 4096],
+            large[4096..],
+            "the tail of the large record"
+        );
+        assert_eq!(
+            window[large.len() - 4096..plain],
+            small[..],
+            "the small record behind it"
+        );
+        assert!(
+            session.inbuf.is_empty(),
+            "the staged records were drained, not stranded"
         );
     }
 
