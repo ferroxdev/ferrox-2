@@ -5267,19 +5267,28 @@ pub(crate) mod loopback {
     #[test]
     fn an_address_whose_tls_does_not_answer_costs_the_lane_the_next_one() {
         use ferrox_core::tls::TlsProvider as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let (roots, server) = minted(b"h2");
         let mute = crate::conn::test_bind("[::1]:0").expect("binds v6");
-        let mute_port = mute.local_addr().expect("addr").port();
+        let mute_addr = mute.local_addr().expect("addr");
+        let first_accepted = std::sync::Arc::new(AtomicBool::new(false));
+        let accepted = std::sync::Arc::clone(&first_accepted);
         std::thread::spawn(move || {
             // Accepts the connection and then says nothing, which is the whole of an address that cannot carry TLS.
             let (stream, _) = mute.accept().expect("accepts");
+            accepted.store(true, Ordering::SeqCst);
             drop(stream);
         });
         let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds v4");
-        let port = listener.local_addr().expect("addr").port();
+        let live_addr = listener.local_addr().expect("addr");
+        let accepted = std::sync::Arc::clone(&first_accepted);
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accepts");
+            assert!(
+                accepted.load(Ordering::SeqCst),
+                "the live edge completed TLS before the silent v6 listener was tried"
+            );
             let mut tls = ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
                 .expect("accepts");
             tls.handshake().expect("handshakes");
@@ -5287,9 +5296,8 @@ pub(crate) mod loopback {
         });
 
         let dial = FoxyDial {
-            // The port the name resolves to for both families, so the two listeners are the two addresses of one name.
             host: std::sync::Arc::from("localhost"),
-            port: mute_port.min(port) + mute_port.max(port).saturating_sub(mute_port),
+            port: live_addr.port(),
             address: None,
             carrier: Carrier::H2,
             upstream: None,
@@ -5303,10 +5311,16 @@ pub(crate) mod loopback {
                 quota_limit: None,
             },
         };
-        // The v4 edge's port, which is the one that speaks.
-        let dial = FoxyDial { port, ..dial };
-        let tls = tls_to_edge(&dial).expect("dials the address whose TLS answers");
+        let tls = dial_peers(
+            &dial,
+            std::iter::once(mute_addr).chain(std::iter::once(live_addr)),
+        )
+        .expect("dials the address whose TLS answers");
         assert_eq!(tls.alpn(), Some(&b"h2"[..]), "the session is the live one");
+        assert!(
+            first_accepted.load(Ordering::SeqCst),
+            "the v6 listener was never connected to"
+        );
     }
 
     /// An address the config names is the dial it named: a name that answers does not get it, because the named address is the poison-proof dial and the TLS name is verified against it.
@@ -5373,6 +5387,67 @@ pub(crate) mod loopback {
             asked.load(Ordering::SeqCst),
             1,
             "an edge that never had the certificate is not asked eight times"
+        );
+    }
+
+    /// An untrusted edge reached through the configured hop is a fact about the certificate, so the hop asks it once instead of replaying the permanent failure for every retry.
+    #[test]
+    fn an_untrusted_edge_through_a_hop_is_asked_once() {
+        use ferrox_core::tls::TlsProvider as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_foreign_roots, server) = minted(b"h2");
+        let edge = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let edge_port = edge.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in edge.incoming().flatten() {
+                let Ok(mut tls) =
+                    ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
+                else {
+                    continue;
+                };
+                let _ = tls.handshake();
+            }
+        });
+        let proxy = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let proxy_port = proxy.local_addr().expect("addr").port();
+        let hops = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hops);
+        std::thread::spawn(move || {
+            for downstream in proxy.incoming().flatten() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut downstream = downstream;
+                let head = read_head(&mut downstream);
+                assert!(
+                    head.starts_with("CONNECT edge.test:2499 "),
+                    "the hop read the named target: {head}"
+                );
+                let Ok(upstream) = Connection::connect(("127.0.0.1", edge_port)) else {
+                    continue;
+                };
+                downstream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .expect("answers");
+                let mut read = downstream.try_clone().expect("clones");
+                let mut write = upstream.try_clone().expect("clones");
+                let pipe = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut read, &mut write);
+                });
+                let mut read = upstream;
+                let mut write = downstream;
+                let _ = std::io::copy(&mut read, &mut write);
+                let _ = pipe.join();
+            }
+        });
+
+        let proxy = upstream_proxy(&format!("http://127.0.0.1:{proxy_port}")).expect("parses");
+        let failure = edge_over_hop(&proxy, &upstream_dial(proxy.clone(), None))
+            .expect_err("the chain is refused");
+        assert_eq!(failure, Failure::Untrusted, "{failure}");
+        assert_eq!(
+            hops.load(Ordering::SeqCst),
+            1,
+            "a hop that reached an untrusted edge is not asked eight times"
         );
     }
 
