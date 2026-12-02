@@ -121,14 +121,14 @@ These are rows the matrix marks partial or that code shows are incomplete:
 ## 4. Tooling gap (CLI, not config execution)
 
 `crates/ferrox-app/src/main.rs` dispatches `run`, `version`, `x25519`, `uuid`,
-`base64`, `mldsa65`, `mlkem768`, `check`, `mint-foxy-pass`, `browser-login`,
-`warp-register`, `edges` and the `psiphon-*` commands. `uuid`, `base64`,
-`mldsa65` and `mlkem768` now ship, gated by `cli_util::tests` and
-`pq_keys::tests` (the `mlkem768` client key is pinned to Go's `crypto/mlkem`).
+`base64`, `mldsa65`, `mlkem768`, `wg`, `check`, `mint-foxy-pass`,
+`browser-login`, `warp-register`, `edges` and the `psiphon-*` commands. `uuid`,
+`base64`, `mldsa65`, `mlkem768` and `wg` now ship, gated by `cli_util::tests`,
+`pq_keys::tests` (the `mlkem768` client key is pinned to Go's `crypto/mlkem`)
+and `wg_keys::tests` (the `wg` public key is pinned to Go's `crypto/ecdh`).
 Xray's remaining utility subcommands are absent: **`api`**, **`convert`**,
-**`tls`**, **`wg`**, **`vlessenc`**, **`lua`**. None of these is needed to run a
-config, so they do not break drop-in execution; they are a drop-in *CLI*
-surface gap.
+**`tls`**, **`vlessenc`**, **`lua`**. None of these is needed to run a config,
+so they do not break drop-in execution; they are a drop-in *CLI* surface gap.
 
 ## 5. Repository prose reconciled
 
@@ -163,7 +163,7 @@ Each item names the checker that proves it:
    accepts each and a wire test against the reference.
 4. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
 5. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
-6. **CLI utility subcommands.** `uuid`, `base64`, `mldsa65` and `mlkem768`
-   ship, gated by `cli_util::tests` and `pq_keys::tests`; `api`, `convert`,
-   `tls`, `wg`, `vlessenc` and `lua` remain, each needing a smoke test; none
-   gates config execution.
+6. **CLI utility subcommands.** `uuid`, `base64`, `mldsa65`, `mlkem768` and
+   `wg` ship, gated by `cli_util::tests`, `pq_keys::tests` and
+   `wg_keys::tests`; `api`, `convert`, `tls`, `vlessenc` and `lua` remain, each
+   needing a smoke test; none gates config execution.

@@ -120,6 +120,28 @@ fn base64_decode<I: Iterator<Item = String>>(args: &mut I, usage: fn() -> !) {
     }
 }
 
+/// Go's `flag` parser for a command whose only flag is `-i`: `-i V`, `-i=V`, `--i V` and `--i=V`
+/// all set it, and parsing stops at the first positional or `--`; the command ignores the rest.
+pub(crate) fn flag_input<I: Iterator<Item = String>>(args: &mut I, usage: fn() -> !) -> String {
+    let mut input = String::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" || arg == "-" || !arg.starts_with('-') {
+            break;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        match name {
+            "-i" | "--i" => {
+                input = inline.unwrap_or_else(|| args.next().unwrap_or_else(|| usage()));
+            }
+            _ => usage(),
+        }
+    }
+    input
+}
+
 /// Flags precede the positionals, as Go's `flag` parser reads them.
 fn split_flags<I: Iterator<Item = String>>(args: &mut I) -> (bool, Vec<String>) {
     let mut gzip = false;
@@ -251,5 +273,27 @@ mod tests {
         let encoded = encode_base64(b"hello hello hello", true);
         assert!(encoded.starts_with("base64+gzip:"));
         assert_eq!(decode_base64(&encoded), b"hello hello hello");
+    }
+
+    fn panic_usage() -> ! {
+        panic!("the parser must not ask for usage here")
+    }
+
+    #[test]
+    fn the_i_flag_matches_go_syntax() {
+        let mut spaced = ["-i", "a", "ignored"].into_iter().map(String::from);
+        assert_eq!(flag_input(&mut spaced, panic_usage), "a");
+
+        let mut inline = ["-i=a"].into_iter().map(String::from);
+        assert_eq!(flag_input(&mut inline, panic_usage), "a");
+
+        let mut long = ["--i=a"].into_iter().map(String::from);
+        assert_eq!(flag_input(&mut long, panic_usage), "a");
+
+        let mut positional = ["positional", "-i", "a"].into_iter().map(String::from);
+        assert_eq!(flag_input(&mut positional, panic_usage), "");
+
+        let mut terminator = ["--", "-i", "a"].into_iter().map(String::from);
+        assert_eq!(flag_input(&mut terminator, panic_usage), "");
     }
 }
