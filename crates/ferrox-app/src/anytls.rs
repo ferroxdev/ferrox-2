@@ -1244,6 +1244,17 @@ pub(crate) fn serve_inbound(
             return false;
         }
     };
+    if tls.is_none()
+        && match &target {
+            crate::conn::Target::Ip(addr) => !addr.ip().is_loopback(),
+            #[cfg(any(unix, windows))]
+            crate::conn::Target::Unix(_) => false,
+        }
+    {
+        eprintln!(
+            "anytls inbound in {path} serves plaintext on {address}; the password digest is visible on the path"
+        );
+    }
     let listener = match crate::conn::Listener::bind(&target) {
         Ok(listener) => listener,
         Err(error) => {
