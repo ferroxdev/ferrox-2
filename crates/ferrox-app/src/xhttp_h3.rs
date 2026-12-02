@@ -944,7 +944,8 @@ fn wire_ready(wire: &Wire, bytes: &[u8]) -> bool {
 fn response_fields(head: &mut [u8]) -> Vec<(&str, &str)> {
     crate::xhttp_h2::lower_field_names(head);
     let text = std::str::from_utf8(head).unwrap_or_default();
-    let mut fields = Vec::with_capacity(2 + text.matches("\r\n").count());
+    // A fixed reserve drops the second pass `matches("\r\n").count()` made over the head; the fields past sixteen grow as before.
+    let mut fields = Vec::with_capacity(16);
     let status = text
         .lines()
         .next()

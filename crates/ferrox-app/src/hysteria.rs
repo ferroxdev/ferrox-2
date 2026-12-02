@@ -2186,7 +2186,7 @@ fn is_hop_by_hop(name: &str) -> bool {
 fn origin_frames_its_body(raw: &[u8]) -> bool {
     let mut rest = raw;
     loop {
-        let Some(end) = rest.windows(4).position(|window| window == b"\r\n\r\n") else {
+        let Some(end) = ferrox_core::foxy::head_end(rest) else {
             return false;
         };
         let head = &rest[..end];
@@ -2195,7 +2195,7 @@ fn origin_frames_its_body(raw: &[u8]) -> bool {
             continue;
         }
         return head.split(|byte| *byte == b'\n').any(|line| {
-            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
                 return false;
             };
             let name = &line[..colon];

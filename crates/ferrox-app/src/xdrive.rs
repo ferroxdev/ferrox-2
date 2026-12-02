@@ -134,7 +134,7 @@ impl SlotFrame {
     }
 
     fn decode(description: &str) -> Option<Self> {
-        let bytes = ferrox_core::b64::decode(description.as_bytes())?;
+        let mut bytes = ferrox_core::b64::decode(description.as_bytes())?;
         if bytes.len() < SLOT_HEADER_LEN || &bytes[..SLOT_MAGIC.len()] != SLOT_MAGIC {
             return None;
         }
@@ -143,12 +143,19 @@ impl SlotFrame {
         if !matches!(mode, SLOT_INLINE | SLOT_MEDIA | SLOT_END | SLOT_ERR) {
             return None;
         }
+        let size = u32::from_be_bytes(bytes[17..21].try_into().ok()?);
+        let crc = u32::from_be_bytes(bytes[21..25].try_into().ok()?);
+        // The inline payload rides the decode buffer: dropping the header prefix in place spends no second allocation.
+        let data = (mode == SLOT_INLINE).then(|| {
+            bytes.drain(..SLOT_HEADER_LEN);
+            bytes
+        });
         let frame = Self {
             seq,
             mode,
-            size: u32::from_be_bytes(bytes[17..21].try_into().ok()?),
-            crc: u32::from_be_bytes(bytes[21..25].try_into().ok()?),
-            data: (mode == SLOT_INLINE).then(|| bytes[SLOT_HEADER_LEN..].to_vec()),
+            size,
+            crc,
+            data,
         };
         if let Some(data) = &frame.data
             && !frame.holds(data)
@@ -9101,6 +9108,26 @@ mod tests {
         assert_eq!(
             brutal.quic.expect("quicParams are read").cc,
             Some(ferrox_core::hysteria::Congestion::Brutal)
+        );
+    }
+
+    #[test]
+    fn an_inline_slot_decodes_without_a_second_allocation() {
+        let frame = SlotFrame::new(3, SLOT_INLINE, b"inline payload that the checksum covers");
+        let description = frame.encode();
+        let (decoded, drained) =
+            ferrox_core::alloc_count::measure(|| SlotFrame::decode(&description));
+        let answer = decoded.expect("the encoded frame decodes");
+        assert_eq!(answer.data, frame.data);
+        let (copied, extra) = ferrox_core::alloc_count::measure(|| {
+            let bytes = ferrox_core::b64::decode(description.as_bytes())?;
+            Some(bytes[SLOT_HEADER_LEN..].to_vec())
+        });
+        assert_eq!(copied, answer.data);
+        assert_eq!(
+            extra.allocs,
+            drained.allocs + 1,
+            "the copied payload is the one allocation the in-place drain removes"
         );
     }
 }

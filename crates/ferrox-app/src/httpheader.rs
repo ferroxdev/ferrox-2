@@ -556,8 +556,10 @@ impl<'a, R: Read + crate::proxy::RelayPoll> Chunked<'a, R> {
         }
     }
 
-    fn take_remainder(self) -> Vec<u8> {
-        self.pending[self.at..].to_vec()
+    fn take_remainder(mut self) -> Vec<u8> {
+        // The tail rides the read room: the cursor drains what was consumed in place, so the caller's prepend reuses the capacity instead of a fresh copy.
+        self.pending.drain(..self.at);
+        self.pending
     }
 }
 

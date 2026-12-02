@@ -326,3 +326,14 @@ anytls  anytls::tests::the_address_read_costs_the_octets_and_nothing_else  ferro
 # the extra `matches("\r\n")` pass the old capacity came from.
 carrier-xhttp  xhttp_h2::tests::the_response_fields_cost_one_pass  ferrox_app::xhttp_h2::tests::fields_probe
 carrier-xhttp  xhttp_h2::tests::the_response_fields_cost_one_pass  ferrox_app::xhttp_h2::tests::fields_fold
+
+# The grown line scan: one walk with a cursor, against the rewound
+# `windows(2)` pass over the whole prefix.
+carrier-foxy  foxy::tests::a_growing_line_is_walked_once  ferrox_core::foxy::line_end_grown
+carrier-foxy  foxy::tests::a_growing_line_is_walked_once  ferrox_core::foxy::tests::a_growing_line_is_walked_once
+carrier-foxy  foxy::tests::a_growing_line_rewalked_costs_the_old_pass  ferrox_core::foxy::tests::a_growing_line_rewalked_costs_the_old_pass
+carrier-foxy  foxy::tests::a_growing_line_rewalked_costs_the_old_pass  ferrox_core::foxy::line_end
+
+# The UDP EIH mask: one 128-bit exclusive-or, against the sixteen-octet walk.
+shadowsocks-2022  shadowsocks2022::tests::the_udp_eih_xor_costs_the_word_and_nothing_else  ferrox_core::shadowsocks2022::tests::eih_xor_word
+shadowsocks-2022  shadowsocks2022::tests::the_udp_eih_xor_costs_the_word_and_nothing_else  ferrox_core::shadowsocks2022::tests::eih_xor_byte

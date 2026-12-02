@@ -163,7 +163,10 @@ fn answer(mut stream: TcpStream) {
     let mut request = [0u8; 4096];
     let mut read = 0;
     let deadline = Instant::now() + METRICS_IDLE;
-    while read < request.len() && !request[..read].windows(4).any(|end| end == b"\r\n\r\n") {
+    let mut scanned = 0;
+    while read < request.len()
+        && ferrox_core::foxy::head_end_grown(&request[..read], &mut scanned).is_none()
+    {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
             return;
