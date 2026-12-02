@@ -8040,7 +8040,7 @@ mod chunked_cost {
 
     #[test]
     fn the_chunked_scan_costs_one_mask_a_word() {
-        let mut value = String::from("x".repeat(200));
+        let mut value = "x".repeat(200);
         assert_eq!(chunked_octet(&value, 4), chunked_window(&value, 4));
         value.push_str("chunked");
         assert_eq!(chunked_octet(&value, 4), chunked_window(&value, 4));
