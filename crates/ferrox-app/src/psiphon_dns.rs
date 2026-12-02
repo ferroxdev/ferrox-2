@@ -1228,6 +1228,45 @@ enum QuestionMatch {
     Exact,
 }
 
+/// One decoded answer record, with its RDATA left in the reply buffer.
+struct Answer {
+    owner: Vec<u8>,
+    kind: u16,
+    class: u16,
+    seconds: u32,
+    data_start: usize,
+    length: usize,
+}
+
+/// Read one answer head and its RDATA bounds, leaving the bytes in `reply`.
+fn read_answer(reply: &[u8], at: usize) -> io::Result<(Answer, usize)> {
+    let (owner, mut at) = decode_name(reply, at)?;
+    let head = reply
+        .get(at..at + 10)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS answer"))?;
+    let kind = u16::from_be_bytes([head[0], head[1]]);
+    let class = u16::from_be_bytes([head[2], head[3]]);
+    let seconds = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+    let length = usize::from(u16::from_be_bytes([head[8], head[9]]));
+    at += 10;
+    let data_start = at;
+    reply
+        .get(at..at + length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS record"))?;
+    at += length;
+    Ok((
+        Answer {
+            owner,
+            kind,
+            class,
+            seconds,
+            data_start,
+            length,
+        },
+        at,
+    ))
+}
+
 /// Parse a reply, checking the ID, question echo, and answer record type.
 fn parse_reply(
     id: [u8; 2],
@@ -1280,38 +1319,47 @@ fn parse_reply(
         (QuestionMatch::None, _) | (_, None) => None,
         (_, Some(wire)) => Some(decode_name(wire, 0)?.0),
     };
-    let mut addresses = Vec::new();
-    let mut cnames: Vec<Vec<u8>> = Vec::new();
-    let mut ttl = Duration::MAX;
+    let mut parsed = Vec::new();
+    let mut cnames: Vec<usize> = Vec::new();
     for _ in 0..answers {
-        let (owner, next) = decode_name(reply, at)?;
+        let (answer, next) = read_answer(reply, at)?;
         at = next;
-        let head = reply
-            .get(at..at + 10)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS answer"))?;
-        let kind = u16::from_be_bytes([head[0], head[1]]);
-        let class = u16::from_be_bytes([head[2], head[3]]);
-        let seconds = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
-        let length = usize::from(u16::from_be_bytes([head[8], head[9]]));
-        at += 10;
-        let data_start = at;
-        let data = reply
-            .get(at..at + length)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS record"))?;
-        at += length;
-        let same_owner = queried.as_ref().is_none_or(|name| &owner == name)
-            || cnames.iter().any(|name| name == &owner);
-        if class == 1 && same_owner && (kind == record || kind == 5) {
-            ttl = ttl.min(Duration::from_secs(u64::from(seconds)));
+        if answer.class == 1 && (answer.kind == record || answer.kind == 5) {
+            if answer.kind == 5 {
+                cnames.push(parsed.len());
+            }
+            parsed.push(answer);
         }
-        if kind == 5 && class == 1 && same_owner {
-            cnames.push(decode_name(reply, data_start)?.0);
+    }
+    let mut reachable = Vec::new();
+    if let Some(name) = &queried {
+        reachable.push(name.clone());
+        let mut cursor = 0;
+        while cursor < reachable.len() {
+            let current = reachable[cursor].clone();
+            for index in &cnames {
+                let answer = &parsed[*index];
+                if answer.owner == current {
+                    let target = decode_name(reply, answer.data_start)?.0;
+                    if !reachable.contains(&target) {
+                        reachable.push(target);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+    }
+    let (mut addresses, mut ttl) = (Vec::new(), Duration::MAX);
+    for answer in &parsed {
+        if queried.is_some() && !reachable.contains(&answer.owner) {
             continue;
         }
-        if kind != record || class != 1 || !same_owner {
+        ttl = ttl.min(Duration::from_secs(u64::from(answer.seconds)));
+        if answer.kind == 5 {
             continue;
         }
-        match (kind, data) {
+        let data = &reply[answer.data_start..answer.data_start + answer.length];
+        match (answer.kind, data) {
             (1, [a, b, c, d]) => addresses.push(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d))),
             (28, bytes) if bytes.len() == 16 => {
                 let mut octets = [0u8; 16];
@@ -1865,6 +1913,35 @@ mod tests {
         assert_eq!(
             addresses,
             vec!["192.0.2.7".parse::<IpAddr>().expect("address")]
+        );
+    }
+
+    #[test]
+    /// A CNAME that arrives after the address it names still extends the owner set.
+    fn a_cname_chain_carries_an_answer_that_arrives_first() {
+        let name = b"\x07psiphon\x04test\x00";
+        let cdn = b"\x03cdn\x04test\x00";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 1, 0, 1]);
+        reply.extend_from_slice(cdn);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 8]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 5, 0, 1, 0, 0, 0, 60]);
+        reply.extend_from_slice(&(cdn.len() as u16).to_be_bytes());
+        reply.extend_from_slice(cdn);
+        let (addresses, _) = super::parse_reply(
+            [0x12, 0x34],
+            &reply,
+            1,
+            Some(name),
+            super::QuestionMatch::Exact,
+        )
+        .expect("parses");
+        assert_eq!(
+            addresses,
+            vec!["192.0.2.8".parse::<IpAddr>().expect("address")]
         );
     }
 
