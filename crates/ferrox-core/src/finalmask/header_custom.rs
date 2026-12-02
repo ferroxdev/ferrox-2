@@ -485,7 +485,10 @@ fn evaluate_item(item: &Item, ctx: &mut Context) -> io::Result<Vec<u8>> {
 }
 
 fn random_bytes(length: usize, low: u8, high: u8) -> io::Result<Vec<u8>> {
-    let mut out = vec![0u8; length];
+    let mut out = Vec::new();
+    out.try_reserve_exact(length)
+        .map_err(|_| invalid("random length too long"))?;
+    out.resize(length, 0);
     getrandom::fill(&mut out).map_err(|error| io::Error::other(error.to_string()))?;
     let (low, high) = if low > high { (high, low) } else { (low, high) };
     if high.wrapping_sub(low) == 255 {
@@ -501,7 +504,10 @@ fn random_bytes(length: usize, low: u8, high: u8) -> io::Result<Vec<u8>> {
 fn read_sequence<R: Read>(raw: &mut R, sequence: &Sequence, ctx: &mut Context) -> io::Result<()> {
     for item in &sequence.items {
         let length = measure_item(item, ctx)?;
-        let mut buf = vec![0u8; length];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(length)
+            .map_err(|_| invalid("header length too long"))?;
+        buf.resize(length, 0);
         raw.read_exact(&mut buf)?;
         if item.rand > 0 {
         } else if let Some(packet) = item.packet.as_ref().filter(|packet| !packet.is_empty()) {
@@ -551,7 +557,10 @@ fn evaluate_expr(expr: &Expr, ctx: &Context) -> io::Result<Value> {
         "concat" => {
             let mut out = Vec::new();
             for arg in &expr.args {
-                out.extend_from_slice(&evaluate_arg(arg, ctx)?.bytes()?);
+                let bytes = evaluate_arg(arg, ctx)?.bytes()?;
+                out.try_reserve(bytes.len())
+                    .map_err(|_| invalid("expression too long"))?;
+                out.extend_from_slice(&bytes);
             }
             Ok(Value::Bytes(out))
         }
@@ -591,7 +600,8 @@ fn evaluate_expr(expr: &Expr, ctx: &Context) -> io::Result<Value> {
             }
             let mut out = source;
             if out.capacity() < target {
-                out.reserve(target - out.len());
+                out.try_reserve(target - out.len())
+                    .map_err(|_| invalid("pad target too long"))?;
             }
             while out.len() < target {
                 let remaining = target - out.len();
@@ -1197,5 +1207,38 @@ mod tests {
             args: vec![ExprArg::U64(0x1_0000), ExprArg::U64(1)],
         };
         assert!(evaluate_expr(&expr, &ctx).is_err());
+    }
+
+    fn pad_target(target: u64) -> Item {
+        let mut item = item();
+        item.transform = Some(Expr {
+            op: "pad".to_owned(),
+            args: vec![
+                ExprArg::Bytes(vec![1]),
+                ExprArg::U64(target),
+                ExprArg::Bytes(vec![0]),
+            ],
+        });
+        item
+    }
+
+    #[test]
+    fn an_oversized_pad_target_is_refused_before_allocating() {
+        let mut run =
+            mask(pad_target(1 << 63), item()).open(MaskRole::Client, None, None, Duration::ZERO);
+        let error = run
+            .handshake(&mut Wire::new(Vec::new()), Duration::ZERO)
+            .expect_err("too large");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_oversized_expected_pad_is_refused_before_allocating() {
+        let mut run =
+            mask(pad_target(1 << 63), item()).open(MaskRole::Server, None, None, Duration::ZERO);
+        let error = run
+            .handshake(&mut Wire::new(Vec::new()), Duration::ZERO)
+            .expect_err("too large");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

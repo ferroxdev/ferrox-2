@@ -65,6 +65,17 @@ impl Config {
         let key = PKey::public_key_from_der(&public_key_der)
             .and_then(|key| key.rsa())
             .map_err(|error| invalid_data(format!("xmc: public key: {error}")))?;
+        let advertised = PKey::private_key_from_der(&private_key_der)
+            .and_then(|key| key.public_key_to_der())
+            .map_err(|error| invalid_data(format!("xmc: private key: {error}")))?;
+        let expected = PKey::public_key_from_der(&public_key_der)
+            .and_then(|key| key.public_key_to_der())
+            .map_err(|error| invalid_data(format!("xmc: public key: {error}")))?;
+        if advertised != expected {
+            return Err(invalid_input(
+                "xmc: private key does not match the public key",
+            ));
+        }
         let limit = usize::try_from(key.size())
             .unwrap_or(usize::MAX)
             .saturating_sub(11)
@@ -688,5 +699,20 @@ mod tests {
             server_error.to_string().contains("unknown profile"),
             "{server_error}"
         );
+    }
+
+    #[test]
+    fn a_mismatched_key_pair_is_rejected() {
+        let private = derive_rsa_key("private-password").expect("private key");
+        let public = derive_rsa_key("public-password").expect("public key");
+        let error = Config::new(
+            vec![profile("SignedUser")],
+            "shared-password".to_owned(),
+            "example.test".to_owned(),
+            private_key_der(&private).expect("private"),
+            public_key_der(&public).expect("public"),
+        )
+        .expect_err("mismatched pair");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

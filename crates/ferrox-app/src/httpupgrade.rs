@@ -77,22 +77,26 @@ pub(crate) fn quiet(stream: &Connection) {
 
 /// Where an HTTP/1.1 head ends: the first empty line, whether it is closed with CRLF or a bare LF.
 fn upgrade_head_end(head: &[u8]) -> Option<usize> {
-    if let Some(at) = ferrox_core::foxy::head_end(head) {
-        return Some(at + 4);
-    }
+    let crlf = ferrox_core::foxy::head_end(head).map(|at| at + 4);
+    let mut lf = None;
     let mut at = 0;
     while at + 1 < head.len() {
         if head[at] == b'\n' {
             if head[at + 1] == b'\n' {
-                return Some(at + 2);
+                lf = Some(at + 2);
+                break;
             }
             if head[at + 1] == b'\r' && head.get(at + 2) == Some(&b'\n') {
-                return Some(at + 3);
+                lf = Some(at + 3);
+                break;
             }
         }
         at += 1;
     }
-    None
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The head either role reads: any method, any line ending, and the octets that arrived with it.
@@ -1922,5 +1926,12 @@ mod tests {
             assert_eq!(payloads_differing, 0, "the payloads that differ");
             assert_eq!(request_lines, 3, "the request lines the reference adds");
         }
+    }
+
+    #[test]
+    fn the_first_empty_line_wins_over_a_later_crlf_pair() {
+        let head = b"POST / HTTP/1.1\nHost: x\n\nGET / HTTP/1.1\r\nHost: y\r\n\r\n";
+        let end = upgrade_head_end(head).expect("an empty line");
+        assert_eq!(&head[..end], b"POST / HTTP/1.1\nHost: x\n\n");
     }
 }

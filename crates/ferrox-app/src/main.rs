@@ -79,6 +79,7 @@ mod psiphon_tactics;
 mod psiphon_user_agent;
 mod psiphon_webrtc;
 mod quic;
+mod replay;
 mod reverse;
 mod router;
 mod router_script;
@@ -1583,8 +1584,9 @@ fn read_final_http_head(stream: &mut dyn ReadWrite) -> Result<HttpHead, String> 
 
 fn read_http_head(stream: &mut dyn ReadWrite, mut raw: Vec<u8>) -> Result<HttpHead, String> {
     let mut chunk = [0u8; 8192];
+    let mut scanned = 0;
     loop {
-        if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+        if let Some(at) = ferrox_core::foxy::head_end_grown(&raw, &mut scanned) {
             let head = std::str::from_utf8(&raw[..at])
                 .map_err(|error| format!("failed to read HTTP response: {error}"))?;
             let mut lines = head.split("\r\n");
@@ -1721,8 +1723,9 @@ fn chunk_line(
     bytes: &mut Vec<u8>,
     cap: usize,
 ) -> Result<usize, String> {
+    let mut scanned = 0;
     loop {
-        if let Some(end) = bytes.windows(2).position(|window| window == b"\r\n") {
+        if let Some(end) = ferrox_core::foxy::line_end_grown(bytes, &mut scanned) {
             if end > cap {
                 return Err("failed to read HTTP response: chunk framing is too large".to_owned());
             }

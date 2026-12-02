@@ -134,7 +134,7 @@ impl SlotFrame {
     }
 
     fn decode(description: &str) -> Option<Self> {
-        let bytes = ferrox_core::b64::decode(description.as_bytes())?;
+        let mut bytes = ferrox_core::b64::decode(description.as_bytes())?;
         if bytes.len() < SLOT_HEADER_LEN || &bytes[..SLOT_MAGIC.len()] != SLOT_MAGIC {
             return None;
         }
@@ -143,12 +143,19 @@ impl SlotFrame {
         if !matches!(mode, SLOT_INLINE | SLOT_MEDIA | SLOT_END | SLOT_ERR) {
             return None;
         }
+        let size = u32::from_be_bytes(bytes[17..21].try_into().ok()?);
+        let crc = u32::from_be_bytes(bytes[21..25].try_into().ok()?);
+        // The inline payload rides the decode buffer: dropping the header prefix in place spends no second allocation.
+        let data = (mode == SLOT_INLINE).then(|| {
+            bytes.drain(..SLOT_HEADER_LEN);
+            bytes
+        });
         let frame = Self {
             seq,
             mode,
-            size: u32::from_be_bytes(bytes[17..21].try_into().ok()?),
-            crc: u32::from_be_bytes(bytes[21..25].try_into().ok()?),
-            data: (mode == SLOT_INLINE).then(|| bytes[SLOT_HEADER_LEN..].to_vec()),
+            size,
+            crc,
+            data,
         };
         if let Some(data) = &frame.data
             && !frame.holds(data)
@@ -3259,8 +3266,7 @@ const FLAT_SEP: &str = "~";
 const DRIVE_INLINE_LIMIT: usize = 12_000;
 const DRIVE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
-const DRIVE_UPLOAD_URL: &str =
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name";
+const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name&supportsAllDrives=true";
 const MAX_ATTEMPTS: usize = 8;
 const DEFAULT_INFLIGHT: usize = 64;
 const MAX_INFLIGHT: usize = 256;
@@ -3539,37 +3545,44 @@ impl Lane {
     }
 
     fn reply(&mut self, header_only: bool, limit: Option<usize>) -> io::Result<Answer> {
-        let first = self.line()?;
-        let mut counted = first.len();
-        let status =
-            status_of(first).ok_or_else(|| carrier_error("a service head has no status"))?;
-        let mut transfer = false;
-        let mut length = None;
-        let mut closing = false;
-        loop {
-            let line = self.line()?;
-            counted += line.len();
-            if counted > HEAD_CAP {
-                return Err(carrier_error("the service head is too long"));
+        let mut counted = 0usize;
+        let (status, transfer, length, closing) = loop {
+            let first = self.line()?;
+            counted += first.len();
+            let status =
+                status_of(first).ok_or_else(|| carrier_error("a service head has no status"))?;
+            let mut transfer = false;
+            let mut length = None;
+            let mut closing = false;
+            loop {
+                let line = self.line()?;
+                counted += line.len();
+                if counted > HEAD_CAP {
+                    return Err(carrier_error("the service head is too long"));
+                }
+                if line.is_empty() {
+                    break;
+                }
+                let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
+                    continue;
+                };
+                // The name and the value are read where they lie: a head the service does not read costs no buffer, and the three names it does read are compared in place rather than built.
+                let name = &line[..colon];
+                let value = String::from_utf8_lossy(&line[colon + 1..]);
+                let value = value.trim();
+                if name.eq_ignore_ascii_case(b"content-length") && !transfer {
+                    length = value.parse::<usize>().ok().or(length);
+                } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                    transfer |= contains_ascii_case(value, "chunked");
+                } else if name.eq_ignore_ascii_case(b"connection") {
+                    closing |= contains_ascii_case(value, "close");
+                }
             }
-            if line.is_empty() {
-                break;
-            }
-            let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
+            if (100..200).contains(&status) {
                 continue;
-            };
-            // The name and the value are read where they lie: a head the service does not read costs no buffer, and the three names it does read are compared in place rather than built.
-            let name = &line[..colon];
-            let value = String::from_utf8_lossy(&line[colon + 1..]);
-            let value = value.trim();
-            if name.eq_ignore_ascii_case(b"content-length") && !transfer {
-                length = value.parse::<usize>().ok().or(length);
-            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                transfer |= contains_ascii_case(value, "chunked");
-            } else if name.eq_ignore_ascii_case(b"connection") {
-                closing |= contains_ascii_case(value, "close");
             }
-        }
+            break (status, transfer, length, closing);
+        };
         if header_only || matches!(status, 204 | 304) {
             return Ok(Answer {
                 status,
@@ -3619,7 +3632,11 @@ impl Lane {
                     }
                 }
             }
-            guard(out.len() + want, limit)?;
+            let total = out
+                .len()
+                .checked_add(want)
+                .ok_or_else(|| carrier_error("the service chunk length overflows"))?;
+            guard(total, limit)?;
             self.append_body(want, out)?;
             self.line()?;
         }
@@ -6572,6 +6589,67 @@ mod tests {
         server.join().expect("the service finishes");
     }
 
+    /// A 1xx head is informational, so the reader takes the final status behind it rather than
+    /// answering the interim one and reading the real head as the body.
+    #[test]
+    fn an_informational_head_is_read_through_to_the_final_status() {
+        let origin = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = origin.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().expect("accepts");
+            stream
+                .write_all(
+                    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+                )
+                .expect("answers");
+            stream.flush().expect("flushes");
+        });
+        let mut lane = Lane::new(Kind::Plain(
+            Connection::connect(("127.0.0.1", port)).expect("connects"),
+        ));
+        let answer = lane.reply(false, None).expect("the answer");
+        server.join().expect("the service finishes");
+        assert_eq!(answer.status, 200, "the interim status was answered");
+        assert_eq!(answer.body, b"hi", "the final head was read as the body");
+    }
+
+    /// A chunk length that overflows when added to the bytes already gathered is refused before it
+    /// can wrap under the body limit and read the rest of the stream as the chunk.
+    #[test]
+    fn a_chunk_length_that_overflows_the_body_is_refused() {
+        let origin = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = origin.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().expect("accepts");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nffffffffffffffff\r\n")
+                .expect("answers");
+            stream.flush().expect("flushes");
+        });
+        let mut lane = Lane::new(Kind::Plain(
+            Connection::connect(("127.0.0.1", port)).expect("connects"),
+        ));
+        let error = match lane.reply(false, Some(10)) {
+            Ok(_) => panic!("the overflow is refused"),
+            Err(error) => error,
+        };
+        server.join().expect("the service finishes");
+        assert!(
+            error.to_string().contains("overflows"),
+            "the wrapped length was not refused: {error}"
+        );
+    }
+
+    /// A file created in a shared drive is refused unless the create names it, so the upload URL
+    /// the client builds must carry the flag the reference sends.
+    #[test]
+    fn the_create_url_names_shared_drives() {
+        assert!(
+            DRIVE_UPLOAD_URL.contains("supportsAllDrives=true"),
+            "the create URL omits shared-drive support: {DRIVE_UPLOAD_URL}"
+        );
+    }
+
     #[test]
     fn names_are_the_shape_the_reference_reads() {
         assert_eq!(
@@ -9101,6 +9179,26 @@ mod tests {
         assert_eq!(
             brutal.quic.expect("quicParams are read").cc,
             Some(ferrox_core::hysteria::Congestion::Brutal)
+        );
+    }
+
+    #[test]
+    fn an_inline_slot_decodes_without_a_second_allocation() {
+        let frame = SlotFrame::new(3, SLOT_INLINE, b"inline payload that the checksum covers");
+        let description = frame.encode();
+        let (decoded, drained) =
+            ferrox_core::alloc_count::measure(|| SlotFrame::decode(&description));
+        let answer = decoded.expect("the encoded frame decodes");
+        assert_eq!(answer.data, frame.data);
+        let (copied, extra) = ferrox_core::alloc_count::measure(|| {
+            let bytes = ferrox_core::b64::decode(description.as_bytes())?;
+            Some(bytes[SLOT_HEADER_LEN..].to_vec())
+        });
+        assert_eq!(copied, answer.data);
+        assert_eq!(
+            extra.allocs,
+            drained.allocs + 1,
+            "the copied payload is the one allocation the in-place drain removes"
         );
     }
 }

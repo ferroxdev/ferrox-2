@@ -288,6 +288,14 @@ pub fn line_end(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Where a line that keeps arriving ends, for a reader that has already walked `scanned` octets of `bytes`: a `\r\n` straddles the seam by at most one octet, so only that octet and what follows are weighed, and the call records the new length for the next ask. Ask again only after `None`: the first `Some` is the offset `line_end` gives on the buffer as it stood then, and a later ask resumes past it into the body.
+#[must_use]
+pub fn line_end_grown(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
+    let from = bytes.len().min(*scanned).saturating_sub(1);
+    *scanned = bytes.len();
+    line_end(&bytes[from..]).map(|at| from + at)
+}
+
 pub fn connect_status(head: &[u8]) -> Result<u16, Failure> {
     let end = head_end(head).ok_or(Failure::Frame)?;
     let first = line_end(head).ok_or(Failure::Frame)?;
@@ -1740,6 +1748,84 @@ mod tests {
             fold, 0x6e10_181f,
             "the same sixty-five asks, each over the whole prefix"
         );
+    }
+
+    /// A line the size of a chunked frame's length line, arriving in sixty-four-octet pieces.
+    fn a_long_line() -> Vec<u8> {
+        let mut line = vec![b'a'; 4094];
+        line.extend_from_slice(b"\r\n");
+        line
+    }
+
+    /// The growing line scan: a 4 KiB line arriving sixty-four octets at a time is weighed once at each seam and stops at the first `Some`, and the asks fold to the whole-buffer answer.
+    #[test]
+    fn a_growing_line_is_walked_once() {
+        let line = a_long_line();
+        let mut scanned = 0;
+        let mut fold: u32 = 0;
+        let mut end = 0;
+        loop {
+            end = (end + 64).min(line.len());
+            let got = line_end_grown(std::hint::black_box(&line[..end]), &mut scanned);
+            fold = fold
+                .wrapping_mul(31)
+                .wrapping_add(end as u32)
+                .wrapping_add(got.map_or(0, |at| at as u32 + 1));
+            if got.is_some() || end == line.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            fold, 0x1411_17ff,
+            "one line in sixty-four pieces, folded after each ask"
+        );
+        assert_eq!(scanned, line.len());
+    }
+
+    /// The rewalk the growing line scan replaced: the same asks each weigh the whole prefix through `line_end`, the same pinned fold.
+    #[test]
+    fn a_growing_line_rewalked_costs_the_old_pass() {
+        let line = a_long_line();
+        let mut fold: u32 = 0;
+        let mut end = 0;
+        loop {
+            end = (end + 64).min(line.len());
+            let got = line_end(std::hint::black_box(&line[..end]));
+            fold = fold
+                .wrapping_mul(31)
+                .wrapping_add(end as u32)
+                .wrapping_add(got.map_or(0, |at| at as u32 + 1));
+            if got.is_some() || end == line.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            fold, 0x1411_17ff,
+            "the same asks, each over the whole prefix"
+        );
+    }
+
+    /// The seam: a `\r\n` straddling each growth boundary is found at the byte walk's offset, and the scan stops at the first `Some`.
+    #[test]
+    fn the_growing_line_finds_every_seam() {
+        for cr in 0..64 {
+            let mut line = vec![b'a'; cr];
+            line.extend_from_slice(b"\r\n");
+            line.extend_from_slice(b"tail");
+            let oracle = line.windows(2).position(|window| window == b"\r\n");
+            for step in 1..=8 {
+                let mut scanned = 0;
+                let mut end = 0;
+                loop {
+                    end = (end + step).min(line.len());
+                    let got = line_end_grown(&line[..end], &mut scanned);
+                    if got.is_some() || end == line.len() {
+                        assert_eq!(got, oracle, "seam {cr} at step {step}");
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// The mask equation a window runs is the four-byte weigh: bit `j` of the answer is set exactly

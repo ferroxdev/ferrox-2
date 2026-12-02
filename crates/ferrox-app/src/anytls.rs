@@ -539,7 +539,9 @@ impl Shared {
             .as_ref()
             .and_then(|pending| pending.done.as_ref().map(Arc::clone));
         let combined = pending.map(|pending| {
-            let mut bytes = pending.bytes[pending.at..].to_vec();
+            // The parked write resumes in its own buffer: the consumed prefix is drained in place and the next packet appended, so a resumed write spends no second allocation.
+            let mut bytes = pending.bytes;
+            bytes.drain(..pending.at);
             bytes.extend_from_slice(packet);
             bytes
         });
@@ -2219,6 +2221,13 @@ mod tests {
             Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
             Padding::new(b"stop=1\n1=100-100").expect("parses"),
             false,
+        );
+        // The platform mutex can allocate on its first lock; warm it outside the window.
+        drop(
+            shared
+                .padding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         );
         let packet = b"abc".to_vec();
         let at = packet.as_ptr();

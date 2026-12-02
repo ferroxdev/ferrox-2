@@ -211,7 +211,13 @@ append_pem 562
 # Re-blessed 51147698 by math-30: main's 2af17e4d changes the EDNS extended
 # rcode byte from 0xfe to 0xe0, and the decide probe follows 20 fewer
 # instructions; dns.rs is otherwise this slice's base. ops.yml run 46761128343.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 51147698 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 50869170 by math-31: dns::ip_answer writes the header and counts
+# the answers it packs in one walk, so the decide probe's reply build drops the
+# separate filter().count() pass; the bytes are unchanged. ops.yml run 46781184182.
+# Re-blessed 50557894 by math-31: rebased onto f5bc09a1, whose qclass CWE fix
+# changes the decide probe's parse; the one-pass answer is already in the row
+# above. ops.yml run 46788408768.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557894 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the

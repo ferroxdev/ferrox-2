@@ -172,10 +172,8 @@ pub fn encrypt_udp_eih(
     raw: &[u8; BLOCK_LEN],
     hash: &[u8; BLOCK_LEN],
 ) -> Option<[u8; BLOCK_LEN]> {
-    let mut plain = [0u8; BLOCK_LEN];
-    for (p, (h, r)) in plain.iter_mut().zip(hash.iter().zip(raw.iter())) {
-        *p = h ^ r;
-    }
+    // The whole block is one 128-bit register: one exclusive-or weighs all sixteen octets.
+    let plain = (u128::from_le_bytes(*hash) ^ u128::from_le_bytes(*raw)).to_le_bytes();
     block_encrypt(master, &plain)
 }
 
@@ -185,11 +183,8 @@ pub fn decrypt_udp_eih(
     raw: &[u8; BLOCK_LEN],
     eih: &[u8; BLOCK_LEN],
 ) -> Option<[u8; BLOCK_LEN]> {
-    let mut plain = block_decrypt(master, eih)?;
-    for (p, r) in plain.iter_mut().zip(raw.iter()) {
-        *p ^= *r;
-    }
-    Some(plain)
+    let plain = block_decrypt(master, eih)?;
+    Some((u128::from_le_bytes(plain) ^ u128::from_le_bytes(*raw)).to_le_bytes())
 }
 
 pub struct Cipher {
@@ -777,5 +772,46 @@ mod tests {
                 "{method} holds {buffers} buffer(s), got {counts:?}"
             );
         }
+    }
+
+    #[inline(never)]
+    fn eih_xor_word(raw: &mut [u8; BLOCK_LEN], hash: &[u8; BLOCK_LEN], rounds: usize) -> u32 {
+        let mut fold = 0u32;
+        for _ in 0..rounds {
+            raw[0] = raw[0].wrapping_add(1);
+            let plain = (u128::from_le_bytes(*std::hint::black_box(&*raw))
+                ^ u128::from_le_bytes(*hash))
+            .to_le_bytes();
+            fold = fold.wrapping_mul(31).wrapping_add(u32::from(plain[0]));
+        }
+        fold
+    }
+
+    #[inline(never)]
+    fn eih_xor_byte(raw: &mut [u8; BLOCK_LEN], hash: &[u8; BLOCK_LEN], rounds: usize) -> u32 {
+        let mut fold = 0u32;
+        for _ in 0..rounds {
+            raw[0] = raw[0].wrapping_add(1);
+            let mut plain = [0u8; BLOCK_LEN];
+            for (p, (h, r)) in plain
+                .iter_mut()
+                .zip(hash.iter().zip(std::hint::black_box(&*raw).iter()))
+            {
+                *p = h ^ r;
+            }
+            fold = fold.wrapping_mul(31).wrapping_add(u32::from(plain[0]));
+        }
+        fold
+    }
+
+    /// The UDP EIH mask is one 128-bit register against the sixteen-octet byte walk; both answer the same block, so only the word is a claim.
+    #[test]
+    fn the_udp_eih_xor_costs_the_word_and_nothing_else() {
+        let hash = [0xa5u8; BLOCK_LEN];
+        let (mut word, mut byte) = ([0x5au8; BLOCK_LEN], [0x5au8; BLOCK_LEN]);
+        assert_eq!(
+            eih_xor_word(&mut word, &hash, 4096),
+            eih_xor_byte(&mut byte, &hash, 4096)
+        );
     }
 }

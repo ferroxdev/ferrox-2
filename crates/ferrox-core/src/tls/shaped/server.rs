@@ -773,7 +773,7 @@ impl<S: Stream> Server<S> {
             }
         }
         let len = usize::from(u16::from_be_bytes([self.rec[3], self.rec[4]]));
-        if self.read.is_some() && (self.rec[1] != 3 || self.rec[2] != 3) {
+        if self.read.is_some() && self.rec[0] != CCS && (self.rec[1] != 3 || self.rec[2] != 3) {
             self.rec_have = 0;
             return Err(TlsError::Other(
                 "protected record version is not TLS 1.2".to_owned(),

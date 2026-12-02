@@ -1237,7 +1237,7 @@ fn has_token_bytes(head: &[u8], name: &[u8], token: &[u8]) -> bool {
         {
             return false;
         }
-        let Some(at) = line.iter().position(|byte| *byte == b':') else {
+        let Some(at) = ferrox_core::foxy::octet_in(line, 0, b':') else {
             return false;
         };
         trim_ascii(&line[..at]).eq_ignore_ascii_case(name)
@@ -1269,7 +1269,7 @@ fn check_response(head: &[u8], key: &[u8]) -> Option<()> {
         {
             return None;
         }
-        let Some(at) = line.iter().position(|byte| *byte == b':') else {
+        let Some(at) = ferrox_core::foxy::octet_in(line, 0, b':') else {
             continue;
         };
         if trim_ascii(&line[..at]).eq_ignore_ascii_case(b"sec-websocket-accept") {
