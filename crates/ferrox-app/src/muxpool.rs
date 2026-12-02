@@ -31,22 +31,34 @@ pub(crate) struct Uplink {
     pub(crate) close: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// A reply payload: the default copy path owns a `Vec`; the `mux-zero-copy` feature hands a range
+/// into the demux's shared read window instead, trading a little peak RSS for one copy fewer.
+#[cfg(not(feature = "mux-zero-copy"))]
+pub(crate) type Payload = Vec<u8>;
+#[cfg(feature = "mux-zero-copy")]
+pub(crate) type Payload = Slice;
+
 /// What one demuxed frame hands its flow.
 pub(crate) struct Msg {
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Payload,
     pub(crate) end: bool,
 }
 
 /// A reply's payload leaves the demux thread and returns from the downlink worker, so the same
 /// window is refilled for the next frame instead of asking the allocator for every one.
+#[cfg(not(feature = "mux-zero-copy"))]
 const MSG_BUF_MAX: usize = mux::CHUNK_MAX;
+#[cfg(not(feature = "mux-zero-copy"))]
 const MSG_POOL_MAX: usize = 64;
+#[cfg(not(feature = "mux-zero-copy"))]
 static MSG_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+#[cfg(not(feature = "mux-zero-copy"))]
 fn take_msg_buf(len: usize) -> Vec<u8> {
     take_msg_buf_from(&MSG_POOL, len)
 }
 
+#[cfg(not(feature = "mux-zero-copy"))]
 fn take_msg_buf_from(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
     if len <= MSG_BUF_MAX
         && let Ok(mut pool) = pool.lock()
@@ -59,10 +71,12 @@ fn take_msg_buf_from(pool: &Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
 }
 
 /// Hands a written reply's window back for the next frame; a worker that ended early simply drops it.
+#[cfg(not(feature = "mux-zero-copy"))]
 pub(crate) fn give_msg_buf(buf: Vec<u8>) {
     give_msg_buf_to(&MSG_POOL, buf);
 }
 
+#[cfg(not(feature = "mux-zero-copy"))]
 fn give_msg_buf_to(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
     if buf.capacity() == 0 || buf.capacity() > MSG_BUF_MAX {
         return;
@@ -73,6 +87,117 @@ fn give_msg_buf_to(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
     {
         pool.push(buf);
     }
+}
+
+/// With `mux-zero-copy` one read window is shared by every reply in it until each writer has
+/// drained its range.
+#[cfg(feature = "mux-zero-copy")]
+struct Arena {
+    buf: Vec<u8>,
+    init: usize,
+}
+
+#[cfg(feature = "mux-zero-copy")]
+impl Drop for Arena {
+    fn drop(&mut self) {
+        give_arena(std::mem::take(&mut self.buf), self.init);
+    }
+}
+
+/// A demuxed payload as the range one read filled for it.
+#[cfg(feature = "mux-zero-copy")]
+pub(crate) struct Slice {
+    arena: Arc<Arena>,
+    range: std::ops::Range<usize>,
+}
+
+#[cfg(feature = "mux-zero-copy")]
+impl Slice {
+    fn empty() -> Self {
+        static EMPTY: OnceLock<Arc<Arena>> = OnceLock::new();
+        Self {
+            arena: EMPTY
+                .get_or_init(|| {
+                    Arc::new(Arena {
+                        buf: Vec::new(),
+                        init: 0,
+                    })
+                })
+                .clone(),
+            range: 0..0,
+        }
+    }
+}
+
+#[cfg(feature = "mux-zero-copy")]
+impl std::ops::Deref for Slice {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.arena.buf[self.range.clone()]
+    }
+}
+
+#[cfg(feature = "mux-zero-copy")]
+impl From<Vec<u8>> for Slice {
+    fn from(buf: Vec<u8>) -> Self {
+        let init = buf.len();
+        Self {
+            range: 0..buf.len(),
+            arena: Arc::new(Arena { buf, init }),
+        }
+    }
+}
+
+/// The pool keeps the largest live windows, so a read does not ask the allocator once per batch.
+#[cfg(feature = "mux-zero-copy")]
+const ARENA_POOL_MAX: usize = 8;
+#[cfg(feature = "mux-zero-copy")]
+static ARENA_POOL: Mutex<Vec<(Vec<u8>, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "mux-zero-copy")]
+fn take_arena() -> (Vec<u8>, usize) {
+    take_arena_from(&ARENA_POOL)
+}
+
+#[cfg(feature = "mux-zero-copy")]
+fn take_arena_from(pool: &Mutex<Vec<(Vec<u8>, usize)>>) -> (Vec<u8>, usize) {
+    if let Ok(mut pool) = pool.lock()
+        && let Some(item) = pool.pop()
+    {
+        return item;
+    }
+    (Vec::with_capacity(READ_ROOM), 0)
+}
+
+#[cfg(feature = "mux-zero-copy")]
+fn give_arena(buf: Vec<u8>, init: usize) {
+    give_arena_to(&ARENA_POOL, buf, init);
+}
+
+#[cfg(feature = "mux-zero-copy")]
+fn give_arena_to(pool: &Mutex<Vec<(Vec<u8>, usize)>>, mut buf: Vec<u8>, init: usize) {
+    let cap = buf.capacity();
+    if !(READ_ROOM..=4 * READ_ROOM).contains(&cap) {
+        return;
+    }
+    buf.clear();
+    if let Ok(mut pool) = pool.lock()
+        && pool.len() < ARENA_POOL_MAX
+    {
+        pool.push((buf, init.min(cap)));
+    }
+}
+
+/// A frame decoded from one read, kept until the window that holds it is shared.
+#[cfg(feature = "mux-zero-copy")]
+struct Pending {
+    id: u16,
+    status: mux::Status,
+    target: Option<SocketAddr>,
+    off: usize,
+    len: usize,
+    has_data: bool,
 }
 
 /// One TCP session on a carrier.
@@ -432,7 +557,10 @@ impl Carrier {
         for (_, sink) in table.sinks.drain() {
             if let Sink::Tcp(sender, _) = sink {
                 let _ = sender.try_send(Msg {
+                    #[cfg(not(feature = "mux-zero-copy"))]
                     data: Vec::new(),
+                    #[cfg(feature = "mux-zero-copy")]
+                    data: Slice::empty(),
                     end: true,
                 });
             }
@@ -446,6 +574,7 @@ impl Carrier {
         self.finish_retire();
     }
 
+    #[cfg(not(feature = "mux-zero-copy"))]
     fn demux(self: Arc<Self>, mut read: Box<dyn Read + Send>) {
         let mut buf: Vec<u8> = Vec::with_capacity(READ_ROOM);
         let mut buf_init = 0usize;
@@ -492,6 +621,7 @@ impl Carrier {
         }
     }
 
+    #[cfg(not(feature = "mux-zero-copy"))]
     fn dispatch(&self, frame: &mux::Incoming<'_>) {
         let sink = self
             .table
@@ -528,6 +658,127 @@ impl Carrier {
                 }
                 if let Some(data) = frame.data {
                     deliver(data, target);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "mux-zero-copy")]
+    fn demux(self: Arc<Self>, mut read: Box<dyn Read + Send>) {
+        let (mut carry, mut carry_init) = take_arena();
+        let mut pending: Vec<Pending> = Vec::with_capacity(BATCH);
+        loop {
+            let mut buf = carry;
+            let mut init = carry_init;
+            // SAFETY: `init` describes `buf`, whose tail this loop owns.
+            match unsafe {
+                crate::proxy::read_into_tail_room(&mut read, &mut buf, &mut init, READ_ROOM)
+            } {
+                Ok(0) => {
+                    self.retire();
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) if crate::proxy::is_timeout(&error) => {
+                    carry = buf;
+                    carry_init = init;
+                    continue;
+                }
+                Err(_) => {
+                    self.retire();
+                    return;
+                }
+            }
+            let origin = buf.as_ptr() as usize;
+            let mut at = 0;
+            let mut failed = false;
+            pending.clear();
+            loop {
+                match mux::decode(&buf[at..], NewTail::Forward) {
+                    Err(mux::Error::Short { .. }) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                    Ok((frame, used)) => {
+                        let (off, len) = match frame.data {
+                            Some(data) if !data.is_empty() => {
+                                (data.as_ptr() as usize - origin, data.len())
+                            }
+                            _ => (0, 0),
+                        };
+                        pending.push(Pending {
+                            id: frame.id,
+                            status: frame.status,
+                            target: frame.target.as_ref().and_then(sockaddr),
+                            off,
+                            len,
+                            has_data: frame.data.is_some(),
+                        });
+                        at += used;
+                    }
+                }
+            }
+            if pending.is_empty() {
+                if failed {
+                    self.retire();
+                    return;
+                }
+                carry = buf;
+                carry_init = init;
+            } else {
+                let (mut next, next_init) = take_arena();
+                next.extend_from_slice(&buf[at..]);
+                let arena = Arc::new(Arena { buf, init });
+                for frame in &pending {
+                    self.deliver(&arena, frame);
+                }
+                if failed {
+                    self.retire();
+                    return;
+                }
+                carry = next;
+                carry_init = next_init;
+            }
+        }
+    }
+
+    #[cfg(feature = "mux-zero-copy")]
+    fn deliver(&self, arena: &Arc<Arena>, frame: &Pending) {
+        let sink = self
+            .table
+            .lock()
+            .ok()
+            .and_then(|table| table.sinks.get(&frame.id).cloned());
+        let Some(sink) = sink else {
+            return;
+        };
+        match sink {
+            Sink::Tcp(sender, closed) => {
+                let msg = Msg {
+                    data: Slice {
+                        arena: Arc::clone(arena),
+                        range: frame.off..frame.off + frame.len,
+                    },
+                    end: frame.status == mux::Status::End,
+                };
+                // A full channel is the app not draining yet: park the demux, so the carrier's own window carries the back-pressure instead of a dropped reply ending the download.
+                if sender.send(msg).is_err() {
+                    closed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.drop_sink(frame.id);
+                }
+            }
+            Sink::Udp(deliver, ended, gate) => {
+                if frame.status == mux::Status::End {
+                    let _gate = gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ended.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.release(frame.id);
+                    return;
+                }
+                if frame.has_data {
+                    deliver(&arena.buf[frame.off..frame.off + frame.len], frame.target);
                 }
             }
         }
@@ -783,6 +1034,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{Sender, channel};
 
+    #[cfg(not(feature = "mux-zero-copy"))]
     #[test]
     fn a_reply_buffer_returns_to_the_pool() {
         let pool = Mutex::new(Vec::new());
@@ -795,6 +1047,134 @@ mod tests {
         assert_eq!(got.as_ptr() as usize, base);
         assert_eq!(got.capacity(), capacity);
         assert_eq!(got.len(), 0);
+    }
+
+    #[cfg(feature = "mux-zero-copy")]
+    #[test]
+    fn a_reply_buffer_returns_to_the_pool() {
+        let pool = Mutex::new(Vec::new());
+        let (mut buf, init) = take_arena_from(&pool);
+        buf.extend_from_slice(&[7u8; 64]);
+        let base = buf.as_ptr() as usize;
+        let capacity = buf.capacity();
+        give_arena_to(&pool, buf, init.max(64));
+        let (got, _) = take_arena_from(&pool);
+        assert_eq!(got.as_ptr() as usize, base);
+        assert_eq!(got.capacity(), capacity);
+        assert_eq!(got.len(), 0);
+    }
+
+    /// A reader that answers one whole buffer, so the demo's window boundary is the test's and not a
+    /// socket's: the demux sees both frames in the one read this hands it.
+    #[cfg(feature = "mux-zero-copy")]
+    struct Wire(Receiver<Vec<u8>>);
+
+    #[cfg(feature = "mux-zero-copy")]
+    impl Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(data) = self.0.recv() else {
+                return Ok(0);
+            };
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        }
+    }
+
+    /// A read fills one window and every reply it held keeps a range into it, so the payload reaches
+    /// the app without the copy a per-frame buffer paid: the two payloads are `first_len` apart, the
+    /// exact wire distance between them, and not two separate allocations.
+    #[cfg(feature = "mux-zero-copy")]
+    #[test]
+    fn a_demuxed_batch_hands_one_window_by_pointer() {
+        let (tx, rx) = channel();
+        let slot: Arc<Mutex<Option<Receiver<Vec<u8>>>>> = Arc::new(Mutex::new(Some(rx)));
+        let taken = Arc::clone(&slot);
+        let manager = Manager::with_lifetime(2, LIFETIME, move || {
+            let rx = taken.lock().ok()?.take()?;
+            Some(Uplink {
+                read: Box::new(Wire(rx)),
+                write: Box::new(std::io::sink()),
+                close: Arc::new(|| {}),
+            })
+        });
+        let mut flow = manager.dial(&target()).expect("a flow");
+        let id = flow.id;
+        let replies = flow.take_replies().expect("the flow's replies");
+        let mut wire = Vec::new();
+        let mut first_len = 0;
+        for at in 0..2u8 {
+            let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
+            let mut frame = Vec::new();
+            let header = keep.encode_header_into(&mut frame);
+            keep.patch_payload_len(&mut frame, header, 64);
+            frame.extend_from_slice(&[at + 1; 64]);
+            if at == 0 {
+                first_len = frame.len();
+            }
+            wire.extend_from_slice(&frame);
+        }
+        tx.send(wire).expect("the one window");
+        let first = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first reply never arrived");
+        let second = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second reply never arrived");
+        let a = first.data.as_ptr() as usize;
+        let b = second.data.as_ptr() as usize;
+        assert_eq!(&first.data[..], &[1u8; 64]);
+        assert_eq!(&second.data[..], &[2u8; 64]);
+        assert!(b > a, "the second frame follows the first in one window");
+        assert_eq!(
+            b - a,
+            first_len,
+            "both payloads are ranges into the one window the read filled"
+        );
+    }
+
+    /// A frame decoded before a malformed one is still handed to its flow, then the carrier
+    /// retires: the order the old dispatch-then-retire path kept.
+    #[test]
+    fn a_frame_before_a_malformed_one_is_still_handed_on() {
+        let peers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&peers);
+        let manager = Manager::with_lifetime(2, LIFETIME, move || {
+            let (mine, peer) = UnixStream::pair().ok()?;
+            let read = mine.try_clone().ok()?;
+            held.lock().ok()?.push(peer);
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(mine),
+                close: Arc::new(|| {}),
+            })
+        });
+        let mut flow = manager.dial(&target()).expect("a flow");
+        let id = flow.id;
+        let replies = flow.take_replies().expect("the flow's replies");
+        let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
+        let mut wire = Vec::new();
+        let header = keep.encode_header_into(&mut wire);
+        keep.patch_payload_len(&mut wire, header, 64);
+        wire.extend_from_slice(&[7u8; 64]);
+        wire.extend_from_slice(&[0x00, 0x01]);
+        peers
+            .lock()
+            .expect("the peer")
+            .last_mut()
+            .expect("a peer")
+            .write_all(&wire)
+            .expect("the frame then the malformed head");
+        let good = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the good frame never arrived");
+        assert_eq!(&good.data[..], &[7u8; 64]);
+        assert!(!good.end, "the good frame is not an end");
+        let end = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the demux never retired");
+        assert!(end.end, "the malformed frame retires the carrier");
+        assert!(end.data.is_empty(), "an end carries no payload");
     }
 
     fn target() -> mux::Target<'static> {
@@ -1200,7 +1580,7 @@ mod tests {
             let msg = replies
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap_or_else(|_| panic!("reply {at} of {over} never arrived"));
-            assert_eq!(msg.data, vec![at as u8], "reply {at} crossed in order");
+            assert_eq!(&msg.data[..], &[at as u8], "reply {at} crossed in order");
             assert!(!msg.end, "a keep is not an end");
         }
     }
@@ -1253,6 +1633,10 @@ mod tests {
         let msg = other_replies
             .recv_timeout(Duration::from_secs(5))
             .expect("the other flow's reply never arrived");
-        assert_eq!(msg.data, vec![9], "the demux resumed for the other flow");
+        assert_eq!(
+            &msg.data[..],
+            &[9u8],
+            "the demux resumed for the other flow"
+        );
     }
 }

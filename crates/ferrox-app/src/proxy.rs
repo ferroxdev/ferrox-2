@@ -7464,7 +7464,7 @@ enum PooledReplies {
 }
 
 struct PooledReply {
-    data: Vec<u8>,
+    data: crate::muxpool::Payload,
     end: bool,
     credit: usize,
 }
@@ -7478,7 +7478,7 @@ impl PooledReplies {
                 credit: 0,
             }),
             Self::Sing(replies) => replies.recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: msg.data.into(),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -7493,7 +7493,7 @@ impl PooledReplies {
                 credit: 0,
             }),
             Self::Sing(replies) => replies.try_recv().map(|msg| PooledReply {
-                data: msg.data,
+                data: msg.data.into(),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -7508,11 +7508,17 @@ impl PooledReplies {
     }
 
     /// A Cool payload's window is the demux's pooled buffer, so it returns for the next frame.
+    #[cfg(not(feature = "mux-zero-copy"))]
     fn recycle(&self, reply: PooledReply) {
         if let Self::Cool(_) = self {
             crate::muxpool::give_msg_buf(reply.data);
         }
     }
+
+    /// A Cool payload's `Slice` returns its window to the pool when it drops, so releasing the
+    /// reply is the whole job.
+    #[cfg(feature = "mux-zero-copy")]
+    fn recycle(&self, _reply: PooledReply) {}
 }
 
 enum PooledUdpFlow {
@@ -74650,8 +74656,11 @@ mod tests {
             let data = vec![at; 8 * 1024];
             bases.push(data.as_ptr() as usize);
             want.extend_from_slice(&data);
-            tx.send(crate::muxpool::Msg { data, end: false })
-                .expect("the reply is queued");
+            tx.send(crate::muxpool::Msg {
+                data: data.into(),
+                end: false,
+            })
+            .expect("the reply is queued");
         }
         drop(tx);
         let mut sink = Parts::default();
