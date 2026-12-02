@@ -336,3 +336,17 @@ carrier-foxy  foxy::tests::a_growing_line_rewalked_costs_the_old_pass  ferrox_co
 # The UDP EIH mask: one 128-bit exclusive-or, against the sixteen-octet walk.
 shadowsocks-2022  shadowsocks2022::tests::the_udp_eih_xor_costs_the_word_and_nothing_else  ferrox_core::shadowsocks2022::tests::eih_xor_word
 shadowsocks-2022  shadowsocks2022::tests::the_udp_eih_xor_costs_the_word_and_nothing_else  ferrox_core::shadowsocks2022::tests::eih_xor_byte
+
+# The grown head scan: one walk with a cursor, against the rewound
+# `head_end` pass over the whole prefix, on the same 4 KiB head.
+carrier-foxy  foxy::tests::a_growing_head_is_walked_once  ferrox_core::foxy::tests::a_growing_head_is_walked_once
+carrier-foxy  foxy::tests::a_growing_head_rewalked_costs_the_old_pass  ferrox_core::foxy::tests::a_growing_head_rewalked_costs_the_old_pass
+carrier-foxy  foxy::tests::a_growing_head_rewalked_costs_the_old_pass  ferrox_core::foxy::head_end
+
+# The gecko per-source cap: one map read, against the walk of every key.
+carrier-quic  quic::tests::the_gecko_source_count_reads_one_entry_instead_of_walking_the_table  ferrox_app::quic::tests::gecko_source_walk
+carrier-quic  quic::tests::the_gecko_source_count_reads_one_entry_instead_of_walking_the_table  ferrox_app::quic::tests::gecko_source_map
+
+# The OSL Lagrange field: one log/exp lookup, against the eight-step bit walk.
+carrier-psiphon  psiphon_osl::tests::the_gf_multiply_is_a_table_lookup_instead_of_a_bit_walk  ferrox_app::psiphon_osl::tests::gf_mul_table
+carrier-psiphon  psiphon_osl::tests::the_gf_multiply_is_a_table_lookup_instead_of_a_bit_walk  ferrox_app::psiphon_osl::tests::gf_mul_bit
