@@ -8251,16 +8251,24 @@ fn serve_vless_inner(
             ),
             None => serve_vless_ws(stream, users, path, freedom, decryption.cloned().as_deref()),
         },
-        Carrier::HttpUpgrade { path, host, .. } => {
-            serve_vless_httpupgrade(
+        Carrier::HttpUpgrade { path, host, .. } => match shared {
+            Some(shared) => serve_vless_httpupgrade_parked(
+                stream,
+                VlessUsers::clone(shared),
+                path,
+                host,
+                freedom,
+                decryption.cloned(),
+            ),
+            None => serve_vless_httpupgrade(
                 stream,
                 users,
                 path,
                 host,
                 freedom,
                 decryption.cloned().as_deref(),
-            );
-        }
+            ),
+        },
         Carrier::Grpc(settings) => {
             serve_vless_grpc(
                 stream,
@@ -8436,7 +8444,7 @@ fn prelude_vless_ws(
     freedom: bool,
 ) -> Prelude {
     loop {
-        match step_vless_ws(accum, users, freedom) {
+        match step_vless_prelude(accum, users, freedom) {
             RequestStep::Decoded(got, flow, cmd, target, kind, consumed) => {
                 reader.prepend(accum.split_off(consumed));
                 return Prelude::Decoded(got, flow, cmd, target, kind);
@@ -8460,7 +8468,7 @@ fn prelude_vless_ws(
     }
 }
 
-fn step_vless_ws(accum: &[u8], users: &[VlessUser], freedom: bool) -> RequestStep {
+fn step_vless_prelude(accum: &[u8], users: &[VlessUser], freedom: bool) -> RequestStep {
     let mut cursor = std::io::Cursor::new(accum);
     let gated = decode_request_gated(
         &mut cursor,
@@ -8536,7 +8544,7 @@ fn serve_vless_httpupgrade(
     freedom: bool,
     decryption: Option<&ferrox_core::vless_encryption::Server>,
 ) {
-    let Some((reader, mut write)) = crate::httpupgrade::accept(stream, path, host) else {
+    let Some((reader, write)) = crate::httpupgrade::accept(stream, path, host) else {
         return;
     };
     let mut reader = reader;
@@ -8560,10 +8568,113 @@ fn serve_vless_httpupgrade(
         |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, false),
         direct_request_resolve,
     );
-    reader.set_poll(None);
-    let Some((got, flow, cmd, target, kind)) = decoded else {
+    let Some(decoded) = decoded else {
         return;
     };
+    finish_vless_httpupgrade(reader, write, users, freedom, decoded);
+}
+
+/// The opening header read parked on the relay pool: the peer answers the `101` on its own clock, so a
+/// lane that timed out hands its turn back instead of holding a setup worker through the silence.
+fn serve_vless_httpupgrade_parked(
+    stream: Connection,
+    users: VlessUsers,
+    path: &str,
+    host: &str,
+    freedom: bool,
+    decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
+) {
+    let Some((reader, write)) = crate::httpupgrade::accept(stream, path, host) else {
+        return;
+    };
+    if let Some(decryption) = decryption {
+        let close = connection_closer(&write);
+        return serve_sealed_carried_with(
+            reader,
+            write,
+            &users,
+            freedom,
+            decryption.as_ref(),
+            close,
+            |reader| reader.set_poll(Some(budgets::handshake())),
+            |_| {},
+            |reader| reader.set_poll(Some(RELAY_POLL)),
+        );
+    }
+    let deadline = Instant::now() + budgets::handshake();
+    let mut reader = Some(reader);
+    let mut write = Some(write);
+    let mut accum = Vec::new();
+    lane_pool::submit(
+        Box::new(move || {
+            let outcome = {
+                let reader = reader.as_mut().expect("one vless httpupgrade prelude");
+                reader.set_poll(Some(RELAY_POLL));
+                prelude_vless_httpupgrade(reader, &mut accum, &users, freedom)
+            };
+            match outcome {
+                Prelude::Decoded(got, flow, cmd, target, kind) => {
+                    let reader = reader.take().expect("one vless httpupgrade prelude");
+                    let write = write.take().expect("one vless httpupgrade prelude");
+                    finish_vless_httpupgrade(
+                        reader,
+                        write,
+                        &users,
+                        freedom,
+                        (got, flow, cmd, target, kind),
+                    );
+                    Next::Done
+                }
+                Prelude::Drop => Next::Done,
+                Prelude::More => {
+                    if Instant::now() >= deadline {
+                        Next::Done
+                    } else {
+                        Next::Idle
+                    }
+                }
+            }
+        }),
+        Box::new(|| {}),
+    );
+}
+
+/// Reads what the upgrade head left on the socket without blocking the lane, decoding the header the
+/// moment its last byte lands; the payload behind it rides back on the reader for the relay.
+fn prelude_vless_httpupgrade(
+    reader: &mut crate::httpupgrade::UpReader,
+    accum: &mut Vec<u8>,
+    users: &[VlessUser],
+    freedom: bool,
+) -> Prelude {
+    loop {
+        match step_vless_prelude(accum, users, freedom) {
+            RequestStep::Decoded(got, flow, cmd, target, kind, consumed) => {
+                reader.prepend(accum.split_off(consumed));
+                return Prelude::Decoded(got, flow, cmd, target, kind);
+            }
+            RequestStep::Drop => return Prelude::Drop,
+            RequestStep::Incomplete => {}
+        }
+        let mut buf = [0u8; 4096];
+        match reader.read(&mut buf) {
+            Ok(0) => return Prelude::Drop,
+            Ok(n) => accum.extend_from_slice(&buf[..n]),
+            Err(error) if is_timeout(&error) => return Prelude::More,
+            Err(error) if is_driven_yield(&error) => return Prelude::More,
+            Err(_) => return Prelude::Drop,
+        }
+    }
+}
+
+fn finish_vless_httpupgrade(
+    mut reader: crate::httpupgrade::UpReader,
+    mut write: Connection,
+    users: &[VlessUser],
+    freedom: bool,
+    (got, flow, cmd, target, kind): ([u8; 16], Flow, u8, SocketAddr, TargetKind),
+) {
+    reader.set_poll(None);
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
         let closer = connection_closer(&write);
