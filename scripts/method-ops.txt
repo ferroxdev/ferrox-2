@@ -329,7 +329,6 @@ carrier-xhttp  xhttp_h2::tests::the_response_fields_cost_one_pass  ferrox_app::x
 
 # The grown line scan: one walk with a cursor, against the rewound
 # `windows(2)` pass over the whole prefix.
-carrier-foxy  foxy::tests::a_growing_line_is_walked_once  ferrox_core::foxy::line_end_grown
 carrier-foxy  foxy::tests::a_growing_line_is_walked_once  ferrox_core::foxy::tests::a_growing_line_is_walked_once
 carrier-foxy  foxy::tests::a_growing_line_rewalked_costs_the_old_pass  ferrox_core::foxy::tests::a_growing_line_rewalked_costs_the_old_pass
 carrier-foxy  foxy::tests::a_growing_line_rewalked_costs_the_old_pass  ferrox_core::foxy::line_end
