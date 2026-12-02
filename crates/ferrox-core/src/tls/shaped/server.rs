@@ -913,19 +913,6 @@ impl<S: Stream> Server<S> {
     }
 }
 
-/// Whether any byte is zero, eight at a time, so the RSA padding walk costs one mask a word.
-fn has_zero_byte(bytes: &[u8]) -> bool {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    let mut found = 0u64;
-    for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
-        found |= word.wrapping_sub(ONES) & !word & HIGHS;
-    }
-    found != 0 || remainder.contains(&0)
-}
-
 /// RFC 5246's `EM = 0x00 || 0x02 || PS || 0x00 || M`, with `M` always 48 bytes: the last 48 bytes
 /// are the premaster only when the prefix, a non-empty `PS`, the separator and the
 /// `ClientHello` version all check out. The checks and the fallback selection are
@@ -942,7 +929,9 @@ fn pkcs1_pre_master(block: &[u8], fallback: &[u8; PRE_MASTER], client_version: u
         & u8::from(block[separator] == 0)
         & u8::from(message[0] == hi)
         & u8::from(message[1] == lo);
-    good &= u8::from(!has_zero_byte(&block[2..separator]));
+    for &byte in &block[2..separator] {
+        good &= u8::from(byte != 0);
+    }
     let mask = 0u8.wrapping_sub(good);
     let mut secret = Vec::with_capacity(PRE_MASTER);
     for at in 0..PRE_MASTER {
@@ -1544,111 +1533,5 @@ mod tests {
     fn a_1024_bit_rsa_key_skips_sha512_pss() {
         let key = PKey::from_rsa(boring::rsa::Rsa::generate(1024).expect("a key")).expect("pkey");
         assert_eq!(pick_sigalg(&key, &[0x0806, 0x0401]), Some(0x0401));
-    }
-}
-
-#[cfg(test)]
-mod pkcs1_cost {
-    #[inline(never)]
-    fn pkcs1_word(block: &[u8], fallback: &[u8; 48], version: u16, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let secret = super::pkcs1_pre_master(
-                std::hint::black_box(block),
-                std::hint::black_box(fallback),
-                version,
-            );
-            total = total.wrapping_add(secret[0] as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn pkcs1_byte(block: &[u8], fallback: &[u8; 48], version: u16, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let block = std::hint::black_box(block);
-            if block.len() < 48 + 11 {
-                total = total.wrapping_add(fallback[0] as usize);
-                continue;
-            }
-            let separator = block.len() - 48 - 1;
-            let message = &block[block.len() - 48..];
-            let [hi, lo] = version.to_be_bytes();
-            let mut good = u8::from(block[0] == 0)
-                & u8::from(block[1] == 2)
-                & u8::from(block[separator] == 0)
-                & u8::from(message[0] == hi)
-                & u8::from(message[1] == lo);
-            for &byte in &block[2..separator] {
-                good &= u8::from(byte != 0);
-            }
-            let mask = 0u8.wrapping_sub(good);
-            let mut secret = Vec::with_capacity(48);
-            for (&message, &fallback) in message.iter().zip(fallback) {
-                secret.push((message & mask) | (fallback & !mask));
-            }
-            total = total.wrapping_add(secret[0] as usize);
-        }
-        total
-    }
-
-    fn pkcs1_old(block: &[u8], fallback: &[u8; 48], version: u16) -> Vec<u8> {
-        if block.len() < 48 + 11 {
-            return fallback.to_vec();
-        }
-        let separator = block.len() - 48 - 1;
-        let message = &block[block.len() - 48..];
-        let [hi, lo] = version.to_be_bytes();
-        let mut good = u8::from(block[0] == 0)
-            & u8::from(block[1] == 2)
-            & u8::from(block[separator] == 0)
-            & u8::from(message[0] == hi)
-            & u8::from(message[1] == lo);
-        for &byte in &block[2..separator] {
-            good &= u8::from(byte != 0);
-        }
-        let mask = 0u8.wrapping_sub(good);
-        message
-            .iter()
-            .zip(fallback)
-            .map(|(&message, &fallback)| (message & mask) | (fallback & !mask))
-            .collect()
-    }
-
-    #[test]
-    fn the_padding_check_costs_one_mask_a_word() {
-        let fallback = [0x77u8; 48];
-        let version = 0x0303;
-        let mut valid = vec![0x5au8; 256];
-        valid[0] = 0;
-        valid[1] = 2;
-        valid[256 - 49] = 0;
-        valid[256 - 48] = 0x03;
-        valid[256 - 47] = 0x03;
-        assert_eq!(
-            pkcs1_word(&valid, &fallback, version, 4),
-            pkcs1_byte(&valid, &fallback, version, 4)
-        );
-        let mut blocks = vec![valid.clone()];
-        for at in [0, 1, 207, 208, 209] {
-            let mut block = valid.clone();
-            block[at] = block[at].wrapping_add(1);
-            blocks.push(block);
-        }
-        for at in 2..valid.len() - 49 {
-            let mut block = valid.clone();
-            block[at] = 0;
-            blocks.push(block);
-        }
-        blocks.push(vec![0x5au8; 58]);
-        for block in blocks {
-            assert_eq!(
-                super::pkcs1_pre_master(&block, &fallback, version),
-                pkcs1_old(&block, &fallback, version),
-                "{} bytes",
-                block.len()
-            );
-        }
     }
 }

@@ -1043,7 +1043,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
           f"else ({len(plan['scenarios'])} cell(s), {len(plan['rows'])} row(s), "
           f"suites {sorted(plan['suites'])})")
     shared = build_plan(root, ["crates/ferrox-core/src/record.rs"])
-    ok = len(shared["rows"]) == 10 and len(shared["scenarios"]) == 54 \
+    ok = len(shared["rows"]) == 4 and len(shared["scenarios"]) == 54 \
         and "TestSimpleTLSConnectionPinned" in shared["suites"]["xray-core"] \
         and shared["go_packages"] == ["./common/crypto/..."]
     failed += 0 if ok else 1

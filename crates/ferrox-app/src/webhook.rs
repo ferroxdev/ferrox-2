@@ -850,55 +850,33 @@ fn push_address(out: &mut String, address: Option<SocketAddr>) {
 
 /// One JSON string with the escapes Go's encoder writes, so the bytes match the reference's body.
 fn push_string(out: &mut String, value: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    let bytes = value.as_bytes();
-    let mut start = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        let mut escaped = None;
-        let mut step = 1;
-        match byte {
-            b'"' => escaped = Some("\\\""),
-            b'\\' => escaped = Some("\\\\"),
-            b'\n' => escaped = Some("\\n"),
-            b'\r' => escaped = Some("\\r"),
-            b'\t' => escaped = Some("\\t"),
-            b'<' => escaped = Some("\\u003c"),
-            b'>' => escaped = Some("\\u003e"),
-            b'&' => escaped = Some("\\u0026"),
-            0xE2 if bytes.get(at + 1) == Some(&0x80)
-                && matches!(bytes.get(at + 2), Some(&0xA8 | &0xA9)) =>
-            {
-                escaped = Some(if bytes[at + 2] == 0xA8 {
-                    "\\u2028"
-                } else {
-                    "\\u2029"
-                });
-                step = 3;
-            }
-            byte if byte < 0x20 => {
-                out.push_str(&value[start..at]);
-                out.push_str("\\u00");
-                out.push(HEX[usize::from(byte >> 4)] as char);
-                out.push(HEX[usize::from(byte & 0x0f)] as char);
-                at += 1;
-                start = at;
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(escaped) = escaped {
-            out.push_str(&value[start..at]);
-            out.push_str(escaped);
-            at += step;
-            start = at;
-            continue;
-        }
-        at += 1;
+    if !value
+        .bytes()
+        .any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\' | b'<' | b'>' | b'&' | 0xE2))
+    {
+        out.push_str(value);
+        out.push('"');
+        return;
     }
-    out.push_str(&value[start..]);
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if u32::from(ch) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
     out.push('"');
 }
 

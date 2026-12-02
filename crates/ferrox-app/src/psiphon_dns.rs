@@ -1277,7 +1277,7 @@ fn reachable_owners(
     parsed: &[Answer],
     cnames: &[usize],
 ) -> io::Result<ReachableOwners> {
-    const LINEAR: usize = 16;
+    const LINEAR: usize = 256;
     let mut reachable = Vec::new();
     let mut owners = None;
     let Some(name) = queried else {
@@ -1425,11 +1425,6 @@ fn parse_reply(
     Ok((addresses, ttl))
 }
 
-/// The ASCII lowercase of one name byte without the branch `to_ascii_lowercase` takes.
-fn lower(byte: u8) -> u8 {
-    byte + (u8::from(byte.wrapping_sub(b'A') < 26) << 5)
-}
-
 /// Decode a name, following compression pointers, into lowercase labels joined by dots with a trailing dot. The second value is the offset just past the name as it was written, so a caller can read the record head that follows.
 fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
     let mut out = Vec::new();
@@ -1472,7 +1467,7 @@ fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
         if !out.is_empty() {
             out.push(b'.');
         }
-        out.extend(msg[at + 1..end].iter().map(|&byte| lower(byte)));
+        out.extend(msg[at + 1..end].iter().map(u8::to_ascii_lowercase));
         at = end;
     }
     out.push(b'.');
@@ -2154,40 +2149,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod lower_cost {
-    #[inline(never)]
-    fn lower_word(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            for &byte in std::hint::black_box(bytes) {
-                total = total.wrapping_add(super::lower(byte) as usize);
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn lower_branch(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            for &byte in std::hint::black_box(bytes) {
-                total = total.wrapping_add(byte.to_ascii_lowercase() as usize);
-            }
-        }
-        total
-    }
-
-    #[test]
-    fn the_lowercase_byte_costs_one_add() {
-        let upper = vec![b'A'; 200];
-        assert_eq!(lower_word(&upper, 4), lower_branch(&upper, 4));
-        for byte in 0..=u8::MAX {
-            assert_eq!(super::lower(byte), byte.to_ascii_lowercase(), "{byte}");
-        }
-    }
-}
-
-#[cfg(test)]
 mod cname_cost {
     use super::*;
 
@@ -2298,7 +2259,7 @@ mod cname_cost {
 
     #[test]
     fn the_cname_chain_costs_the_edges() {
-        let (reply, parsed, cnames, queried) = chain(64);
+        let (reply, parsed, cnames, queried) = chain(1024);
         assert_eq!(
             cname_word(&reply, &queried, &parsed, &cnames, 2),
             cname_byte(&reply, &queried, &parsed, &cnames, 2)
@@ -2313,7 +2274,7 @@ mod cname_cost {
     }
 
     #[test]
-    fn the_hash_walk_matches_the_linear_walk() {
+    fn the_short_chain_keeps_the_linear_walk() {
         let dotted: Vec<Vec<u8>> = (0..12)
             .map(|index| format!("n{index}.test.").into_bytes())
             .collect();
@@ -2359,6 +2320,19 @@ mod cname_cost {
             cnames.push(parsed.len() - 1);
         }
         let queried = dotted[0].clone();
+        let (reachable, owners) =
+            super::reachable_owners(&reply, Some(queried.as_slice()), &parsed, &cnames)
+                .expect("a chain");
+        assert!(owners.is_none());
+        assert_eq!(
+            reachable,
+            reachable_linear(&reply, &queried, &parsed, &cnames)
+        );
+    }
+
+    #[test]
+    fn the_hash_walk_matches_the_linear_walk() {
+        let (reply, parsed, cnames, queried) = chain(300);
         let (reachable, owners) =
             super::reachable_owners(&reply, Some(queried.as_slice()), &parsed, &cnames)
                 .expect("a chain");
