@@ -1269,12 +1269,14 @@ fn read_answer(reply: &[u8], at: usize) -> io::Result<(Answer, usize)> {
 
 /// The owners reachable from the queried name through the answer section's CNAMEs. A short answer
 /// keeps the linear walk; a long chain indexes the owners once so the walk stays linear.
+type ReachableOwners = (Vec<Vec<u8>>, Option<HashSet<Vec<u8>>>);
+
 fn reachable_owners(
     reply: &[u8],
     queried: Option<&[u8]>,
     parsed: &[Answer],
     cnames: &[usize],
-) -> io::Result<(Vec<Vec<u8>>, Option<HashSet<Vec<u8>>>)> {
+) -> io::Result<ReachableOwners> {
     const LINEAR: usize = 16;
     let mut reachable = Vec::new();
     let mut owners = None;

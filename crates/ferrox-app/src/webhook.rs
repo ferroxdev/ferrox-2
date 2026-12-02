@@ -869,7 +869,7 @@ fn push_string(out: &mut String, value: &str) {
             b'>' => escaped = Some("\\u003e"),
             b'&' => escaped = Some("\\u0026"),
             0xE2 if bytes.get(at + 1) == Some(&0x80)
-                && matches!(bytes.get(at + 2), Some(&0xA8) | Some(&0xA9)) =>
+                && matches!(bytes.get(at + 2), Some(&0xA8 | &0xA9)) =>
             {
                 escaped = Some(if bytes[at + 2] == 0xA8 {
                     "\\u2028"
