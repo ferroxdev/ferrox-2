@@ -66,21 +66,27 @@ fn foxy_edge_row(edge: &ferrox_core::foxy::Candidate, reading: Option<u64>) -> S
 }
 
 /// The one row writer for both listing modes, so a quote or newline in a catalogue name cannot break the JSON.
-#[allow(clippy::cast_precision_loss)]
 fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> String {
-    let mut fields = Vec::with_capacity(5);
-    fields.push(("host".to_owned(), Json::Str(edge.host.to_string())));
-    fields.push(("port".to_owned(), Json::Num(f64::from(edge.port))));
-    fields.push(("city".to_owned(), Json::Str(edge.city.clone())));
-    fields.push(("country".to_owned(), Json::Str(edge.country.clone())));
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(128);
+    out.push_str("{\"host\":");
+    crate::json::write_string(&edge.host, &mut out);
+    out.push_str(",\"port\":");
+    let _ = write!(out, "{}", edge.port);
+    out.push_str(",\"city\":");
+    crate::json::write_string(&edge.city, &mut out);
+    out.push_str(",\"country\":");
+    crate::json::write_string(&edge.country, &mut out);
     if let FoxyReading::Measured(reading) = reading {
-        fields.push((
-            "ms".to_owned(),
-            reading.map_or(Json::Null, |ms| Json::Num(ms as f64)),
-        ));
+        out.push_str(",\"ms\":");
+        match reading {
+            Some(ms) => {
+                let _ = write!(out, "{ms}");
+            }
+            None => out.push_str("null"),
+        }
     }
-    let mut out = String::new();
-    crate::json::write(&Json::Obj(fields), &mut out);
+    out.push('}');
     out
 }
 
@@ -8641,8 +8647,8 @@ fn serve_vless_httpupgrade_parked(
 
 /// Reads what the upgrade head left on the socket without blocking the lane, decoding the header the
 /// moment its last byte lands; the payload behind it rides back on the reader for the relay.
-fn prelude_vless_httpupgrade(
-    reader: &mut crate::httpupgrade::UpReader,
+fn prelude_vless_httpupgrade<R: std::io::Read>(
+    reader: &mut crate::httpupgrade::UpReader<R>,
     accum: &mut Vec<u8>,
     users: &[VlessUser],
     freedom: bool,
@@ -14872,20 +14878,74 @@ fn serve_session_httpupgrade<
     if let Some(decryption) = decryption {
         return serve_sealed_carried(creader, cwriter, users, freedom, decryption, close);
     }
-    let mut creader = creader;
-    let decoded = decode_request_bounded_gated(
-        &mut creader,
-        |id, flow, cmd, _, _| vless_user_allows(users, &id, flow, cmd, freedom, false),
-        direct_request_resolve,
+    // The 101 is on the wire, so the header read parks on a relay lane and frees the setup lane behind it.
+    let deadline = Instant::now() + budgets::handshake();
+    let users: VlessUsers = Arc::from(users);
+    let mut creader = Some(creader);
+    let mut cwriter = Some(cwriter);
+    let mut raw = Some(raw);
+    let mut close = Some(close);
+    let mut accum = Vec::new();
+    lane_pool::submit(
+        Box::new(move || {
+            let outcome = {
+                let reader = creader.as_mut().expect("one session httpupgrade prelude");
+                prelude_vless_httpupgrade(reader, &mut accum, &users, freedom)
+            };
+            match outcome {
+                Prelude::Decoded(got, flow, cmd, target, kind) => {
+                    let reader = creader.take().expect("one session httpupgrade prelude");
+                    let writer = cwriter.take().expect("one session httpupgrade prelude");
+                    let raw = raw.take().expect("one session httpupgrade prelude");
+                    let close = close.take().expect("one session httpupgrade prelude");
+                    finish_session_httpupgrade(
+                        reader,
+                        writer,
+                        raw,
+                        close,
+                        &users,
+                        freedom,
+                        (got, flow, cmd, target, kind),
+                    );
+                    Next::Done
+                }
+                Prelude::Drop => {
+                    if let Some(raw) = raw.take() {
+                        crate::httpupgrade::quiet(&raw);
+                    }
+                    Next::Done
+                }
+                Prelude::More => {
+                    if Instant::now() >= deadline {
+                        if let Some(raw) = raw.take() {
+                            crate::httpupgrade::quiet(&raw);
+                        }
+                        Next::Done
+                    } else {
+                        Next::Idle
+                    }
+                }
+            }
+        }),
+        Box::new(|| {}),
     );
-    let Some((got, flow, cmd, target, kind)) = decoded else {
-        echo_trace("session httpupgrade vless decode refused");
-        crate::httpupgrade::quiet(&raw);
-        return;
-    };
+}
+
+fn finish_session_httpupgrade<
+    R: Read + Send + 'static + RelayPoll,
+    W: Write + Clone + Send + 'static,
+>(
+    creader: crate::httpupgrade::UpReader<R>,
+    cwriter: W,
+    raw: Arc<Connection>,
+    close: Arc<dyn Fn() + Send + Sync>,
+    users: &[VlessUser],
+    freedom: bool,
+    (got, flow, cmd, target, kind): ([u8; 16], Flow, u8, SocketAddr, TargetKind),
+) {
     let ask = reverse_ask(users, &got, flow, cmd);
     if !matches!(ask, ReverseAsk::NotReverse) {
-        if !reverse_carried(ask, creader, cwriter, Arc::clone(&close)) {
+        if !reverse_carried(ask, creader, cwriter, close) {
             crate::httpupgrade::quiet(&raw);
         }
         return;
@@ -14895,8 +14955,8 @@ fn serve_session_httpupgrade<
         crate::httpupgrade::quiet(&raw);
         return;
     }
+    let mut cwriter = cwriter;
     if is_mux_request(cmd, kind) || is_singmux_request(cmd, kind) {
-        let mut cwriter = cwriter;
         if cwriter.write_all(&[0, 0]).is_err() {
             echo_trace("session httpupgrade vless response refused");
             crate::httpupgrade::quiet(&raw);
@@ -68445,6 +68505,64 @@ mod tests {
             },
             tls_httpupgrade_accept,
         );
+    }
+
+    /// The real TLS-httpupgrade inbound: the header decodes on the parked prelude and the echo returns.
+    #[test]
+    fn vless_httpupgrade_over_tls_is_served_from_the_parked_prelude() {
+        let (server_config, client_config) = carried_tls_configs();
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("binds the echo");
+        let echo_addr = echo.local_addr().expect("addr");
+        thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts");
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => stream.write_all(&buf[..n]).expect("echoes"),
+                }
+            }
+        });
+
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds the server");
+        let server_addr = listener.local_addr().expect("addr");
+        let id = [0x46u8; 16];
+        let carrier = Carrier::HttpUpgrade {
+            path: "/u".to_owned(),
+            host: "127.0.0.1".to_owned(),
+        };
+        let server_carrier = carrier.clone();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            serve_vless_tls(
+                stream,
+                &one_vless_user(&id),
+                true,
+                &server_carrier,
+                &server_config,
+                None,
+                None,
+            );
+        });
+
+        let outbound = tls_vless_out(server_addr.port(), id, carrier, client_config);
+        let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let dport = downstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (client, _) = downstream.accept().expect("accepts");
+            dial_socks_outbound(
+                &client,
+                &outbound,
+                &server_addr,
+                &Destination::from(echo_addr),
+            );
+        });
+
+        let mut sock = Connection::connect(("127.0.0.1", dport)).expect("connects");
+        sock.set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        sock.write_all(b"ping").expect("writes");
+        assert_eq!(&read_echo(&mut sock), b"ping");
     }
 
     #[test]
