@@ -5,7 +5,7 @@
 //! `mldsa65` verifying key is the one the REALITY handshake already checks against xray, and a
 //! sign/verify round trip here proves it matches its seed.
 
-use crate::cli_util::fail;
+use crate::cli_util::{fail, flag_input};
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
@@ -44,28 +44,6 @@ pub(crate) fn mlkem768_command<I: Iterator<Item = String>>(args: &mut I, usage: 
     for line in mlkem768_lines(seed) {
         println!("{line}");
     }
-}
-
-/// Go's `flag` parser: `-i V`, `-i=V`, `--i V` and `--i=V` all set `i`, and parsing stops at
-/// the first positional or `--`; the command ignores the rest.
-fn flag_input<I: Iterator<Item = String>>(args: &mut I, usage: fn() -> !) -> String {
-    let mut input = String::new();
-    while let Some(arg) = args.next() {
-        if arg == "--" || arg == "-" || !arg.starts_with('-') {
-            break;
-        }
-        let (name, inline) = match arg.split_once('=') {
-            Some((name, value)) => (name, Some(value.to_owned())),
-            None => (arg.as_str(), None),
-        };
-        match name {
-            "-i" | "--i" => {
-                input = inline.unwrap_or_else(|| args.next().unwrap_or_else(|| usage()));
-            }
-            _ => usage(),
-        }
-    }
-    input
 }
 
 /// A `-i` value decodes to exactly `N` bytes; an empty value means "generate a fresh seed".
@@ -164,28 +142,6 @@ mod tests {
             seed_from_input::<64>(&short, "ML-KEM-768").unwrap_err(),
             "Invalid length of ML-KEM-768 seed."
         );
-    }
-
-    fn panic_usage() -> ! {
-        panic!("the parser must not ask for usage here")
-    }
-
-    #[test]
-    fn the_i_flag_matches_go_syntax() {
-        let mut spaced = ["-i", "a", "ignored"].into_iter().map(String::from);
-        assert_eq!(flag_input(&mut spaced, panic_usage), "a");
-
-        let mut inline = ["-i=a"].into_iter().map(String::from);
-        assert_eq!(flag_input(&mut inline, panic_usage), "a");
-
-        let mut long = ["--i=a"].into_iter().map(String::from);
-        assert_eq!(flag_input(&mut long, panic_usage), "a");
-
-        let mut positional = ["positional", "-i", "a"].into_iter().map(String::from);
-        assert_eq!(flag_input(&mut positional, panic_usage), "");
-
-        let mut terminator = ["--", "-i", "a"].into_iter().map(String::from);
-        assert_eq!(flag_input(&mut terminator, panic_usage), "");
     }
 
     #[test]

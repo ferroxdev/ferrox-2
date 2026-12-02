@@ -111,6 +111,7 @@ mod webhook;
 mod wg;
 #[cfg(target_os = "linux")]
 mod wg_kernel;
+mod wg_keys;
 mod wg_stack;
 mod wireguard;
 mod ws;
@@ -154,6 +155,9 @@ fn usage() -> ! {
     eprintln!("  ferrox-app mldsa65 [-i SEED]      the ML-DSA-65 verifying key for a 32-byte seed");
     eprintln!(
         "  ferrox-app mlkem768 [-i SEED]     the ML-KEM-768 client key and hash for a 64-byte seed"
+    );
+    eprintln!(
+        "  ferrox-app wg [-i PRIVATE]        the WireGuard public key and hash for a base64 key"
     );
     eprintln!("  ferrox-app run -c <config.json>   serve inbounds until killed");
     eprintln!("  ferrox-app -config=<file|stdin:> [-format=json|pb]   same, xray's own invocation");
@@ -694,12 +698,13 @@ fn cmd_psiphon_broker<I: Iterator<Item = String>>(args: &mut I) {
     }
 }
 
-fn utility_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn() -> !) {
+fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn() -> !) {
     match name {
         "uuid" => cli_util::uuid_command(args, usage),
         "base64" => cli_util::base64_command(args, usage),
         "mldsa65" => pq_keys::mldsa65_command(args, usage),
         "mlkem768" => pq_keys::mlkem768_command(args, usage),
+        "wg" => wg_keys::wg_command(args, usage),
         _ => usage(),
     }
 }
@@ -798,7 +803,7 @@ fn main() {
             }
             proxy::print_x25519();
         }
-        "uuid" | "base64" | "mldsa65" | "mlkem768" => utility_command(&cmd, &mut args, usage),
+        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" => util_command(&cmd, &mut args, usage),
         _ if is_serve_flag(&cmd) => {
             let rest: Vec<String> = std::iter::once(cmd).chain(args).collect();
             serve_from_flags(&rest);
