@@ -2231,6 +2231,7 @@ mod tests {
         );
         let packet = b"abc".to_vec();
         let at = packet.as_ptr();
+        drop(shared.padding.lock());
         let (encoded, counts) = ferrox_core::alloc_count::measure(|| shared.encode_packet(packet));
         assert_eq!(
             encoded.as_ptr(),
