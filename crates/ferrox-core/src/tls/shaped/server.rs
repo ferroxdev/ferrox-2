@@ -917,13 +917,13 @@ impl<S: Stream> Server<S> {
 fn has_zero_byte(bytes: &[u8]) -> bool {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let mut chunks = bytes.chunks_exact(8);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut found = 0u64;
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes(chunk.try_into().expect("an eight-byte chunk"));
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
         found |= word.wrapping_sub(ONES) & !word & HIGHS;
     }
-    found != 0 || chunks.remainder().contains(&0)
+    found != 0 || remainder.contains(&0)
 }
 
 /// RFC 5246's `EM = 0x00 || 0x02 || PS || 0x00 || M`, with `M` always 48 bytes: the last 48 bytes

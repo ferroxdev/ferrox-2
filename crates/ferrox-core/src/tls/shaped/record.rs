@@ -1298,17 +1298,17 @@ mod xor_cost {
 #[cfg(test)]
 mod xor8_cost {
     #[inline(never)]
-    fn xor_word(left: &[u8; 8], right: &[u8; 8], rounds: usize) -> usize {
+    fn xor_word(left: [u8; 8], right: [u8; 8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            let out = super::xor8(std::hint::black_box(left), std::hint::black_box(right));
+            let out = super::xor8(std::hint::black_box(&left), std::hint::black_box(&right));
             total = total.wrapping_add(usize::from(out[0]));
         }
         total
     }
 
     #[inline(never)]
-    fn xor_byte(left: &[u8; 8], right: &[u8; 8], rounds: usize) -> usize {
+    fn xor_byte(left: [u8; 8], right: [u8; 8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
             let left = std::hint::black_box(left);
@@ -1326,7 +1326,7 @@ mod xor8_cost {
     fn the_eight_byte_xor_costs_one_word_and_nothing_else() {
         let left = [0x5au8; 8];
         let right = [0xa5u8; 8];
-        assert_eq!(xor_word(&left, &right, 4), xor_byte(&left, &right, 4));
+        assert_eq!(xor_word(left, right, 4), xor_byte(left, right, 4));
         assert_eq!(super::xor8(&left, &right), [0xffu8; 8]);
         let left: [u8; 8] = std::array::from_fn(|at| (at as u8).wrapping_mul(37).wrapping_add(11));
         let right: [u8; 8] = std::array::from_fn(|at| (at as u8).wrapping_mul(91).wrapping_add(7));
