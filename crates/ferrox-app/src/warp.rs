@@ -1913,7 +1913,7 @@ impl Identity {
 
     /// Write beside the target and rename over it, so a reader never sees half
     /// an identity and a failure leaves the old keys in place; the temporary is
-    /// 0600 on Unix, and on Windows it inherits the directory ACL.
+    /// 0600 on Unix and locked to the owner on Windows before any byte lands.
     fn save(&self, path: &Path) -> Result<(), String> {
         let mut text = String::new();
         crate::json::write(&self.to_json(), &mut text);
@@ -1948,6 +1948,8 @@ impl Identity {
                 .open(&temp)
                 .map_err(|error| format!("warp: cannot write `{}`: {error}", temp.display()))?;
             created = true;
+            #[cfg(windows)]
+            lock_windows_acl(&temp)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -5136,6 +5138,27 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "the deadline bound the wait"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_saved_identity_does_not_inherit_the_directory_acl() {
+        let dir = std::env::temp_dir().join(format!("ferrox-warp-acl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let path = dir.join("identity.json");
+        sample_identity().save(&path).expect("saves");
+        let output = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .expect("icacls runs");
+        assert!(
+            output.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let acl = String::from_utf8_lossy(&output.stdout);
+        assert!(!acl.contains("(I)"), "saved identity still inherits: {acl}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
