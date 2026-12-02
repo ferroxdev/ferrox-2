@@ -45,27 +45,35 @@ pub(crate) fn print_foxy_edges(ping: bool) {
     let edges = crate::foxy_catalog::edges(crate::quic::system_roots());
     let readings = ping.then(|| crate::foxy_latency::readings(&edges));
     for (index, edge) in edges.iter().enumerate() {
-        let reading = readings
-            .as_ref()
-            .map(|readings| readings.get(index).copied().flatten());
+        let reading = readings.as_ref().map_or(FoxyReading::Plain, |readings| {
+            FoxyReading::Measured(readings.get(index).copied().flatten())
+        });
         println!("{}", foxy_edge_json(edge, reading));
     }
+}
+
+/// A listing row either omits the reading or carries one, including the null an unanswered ping earns.
+enum FoxyReading {
+    Plain,
+    Measured(Option<u64>),
 }
 
 /// The measured row a pinged listing prints: a number of milliseconds, or the null an unanswered edge earns.
 #[cfg(test)]
 fn foxy_edge_row(edge: &ferrox_core::foxy::Candidate, reading: Option<u64>) -> String {
-    foxy_edge_json(edge, Some(reading))
+    foxy_edge_json(edge, FoxyReading::Measured(reading))
 }
 
 /// The one row writer for both listing modes, so a quote or newline in a catalogue name cannot break the JSON.
-fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: Option<Option<u64>>) -> String {
-    let mut fields = Vec::with_capacity(if reading.is_some() { 5 } else { 4 });
+#[allow(clippy::cast_precision_loss)]
+fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> String {
+    let measured = matches!(reading, FoxyReading::Measured(_));
+    let mut fields = Vec::with_capacity(if measured { 5 } else { 4 });
     fields.push(("host".to_owned(), Json::Str(edge.host.to_string())));
     fields.push(("port".to_owned(), Json::Num(f64::from(edge.port))));
     fields.push(("city".to_owned(), Json::Str(edge.city.clone())));
     fields.push(("country".to_owned(), Json::Str(edge.country.clone())));
-    if let Some(reading) = reading {
+    if let FoxyReading::Measured(reading) = reading {
         fields.push((
             "ms".to_owned(),
             reading.map_or(Json::Null, |ms| Json::Num(ms as f64)),
@@ -95146,7 +95154,7 @@ mod census_tests {
 
 #[cfg(test)]
 mod foxy_ping_tests {
-    use super::{foxy_edge_json, foxy_edge_row};
+    use super::{FoxyReading, foxy_edge_json, foxy_edge_row};
     use crate::json::{self, Json};
     use ferrox_core::foxy::Candidate;
 
@@ -95184,7 +95192,8 @@ mod foxy_ping_tests {
         assert_eq!(pinged.get("city").and_then(Json::as_str), Some("A\"B\\C\n"));
         assert_eq!(pinged.get("country").and_then(Json::as_str), Some("U\"S\n"));
         assert_eq!(pinged.get("ms").and_then(Json::as_u32), Some(7));
-        let plain = json::parse(&foxy_edge_json(&edge, None)).expect("valid plain JSON");
+        let plain =
+            json::parse(&foxy_edge_json(&edge, FoxyReading::Plain)).expect("valid plain JSON");
         assert_eq!(plain.get("host").and_then(Json::as_str), Some("a\"b\\c\n"));
         assert!(plain.get("ms").is_none(), "a plain row carries no reading");
     }
