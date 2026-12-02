@@ -416,18 +416,14 @@ pub fn ip_answer(
         28 => 16,
         _ => 4,
     };
-    let matching = records
-        .iter()
-        .filter(|record| record.len() == width)
-        .count() as u16;
-
     let mut out =
         Vec::with_capacity(HEADER + question.name().len() + 6 + records.len() * (16 + width));
-    write_header(&mut out, question.id, rcode, 1, matching);
+    write_header(&mut out, question.id, rcode, 1, 0);
     pack_name(&mut out, question.name())?;
     out.extend_from_slice(&question.qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     let pointer = packed_answer_name(question.name());
+    let mut answers = 0usize;
     for ip in records {
         if ip.len() != width {
             continue;
@@ -438,7 +434,10 @@ pub fn ip_answer(
         out.extend_from_slice(&ttl.to_be_bytes());
         out.extend_from_slice(&(ip.len() as u16).to_be_bytes());
         out.extend_from_slice(ip);
+        answers += 1;
     }
+    // The answer count is patched once the records are packed, so the list is walked once instead of counted and then packed.
+    out[6..8].copy_from_slice(&(answers as u16).to_be_bytes());
     Some(out)
 }
 

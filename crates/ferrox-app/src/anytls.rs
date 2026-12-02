@@ -539,7 +539,9 @@ impl Shared {
             .as_ref()
             .and_then(|pending| pending.done.as_ref().map(Arc::clone));
         let combined = pending.map(|pending| {
-            let mut bytes = pending.bytes[pending.at..].to_vec();
+            // The parked write resumes in its own buffer: the consumed prefix is drained in place and the next packet appended, so a resumed write spends no second allocation.
+            let mut bytes = pending.bytes;
+            bytes.drain(..pending.at);
             bytes.extend_from_slice(packet);
             bytes
         });
