@@ -1121,13 +1121,16 @@ mod tests {
         let second = replies
             .recv_timeout(Duration::from_secs(5))
             .expect("the second reply never arrived");
-        let a = first.data.as_ptr() as usize;
-        let b = second.data.as_ptr() as usize;
+        let first_base = first.data.as_ptr() as usize;
+        let second_base = second.data.as_ptr() as usize;
         assert_eq!(&first.data[..], &[1u8; 64]);
         assert_eq!(&second.data[..], &[2u8; 64]);
-        assert!(b > a, "the second frame follows the first in one window");
+        assert!(
+            second_base > first_base,
+            "the second frame follows the first in one window"
+        );
         assert_eq!(
-            b - a,
+            second_base - first_base,
             first_len,
             "both payloads are ranges into the one window the read filled"
         );

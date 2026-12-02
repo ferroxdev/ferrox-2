@@ -7514,11 +7514,6 @@ impl PooledReplies {
             crate::muxpool::give_msg_buf(reply.data);
         }
     }
-
-    /// A Cool payload's `Slice` returns its window to the pool when it drops, so releasing the
-    /// reply is the whole job.
-    #[cfg(feature = "mux-zero-copy")]
-    fn recycle(&self, _reply: PooledReply) {}
 }
 
 enum PooledUdpFlow {
@@ -25539,9 +25534,12 @@ fn mux_pool_downlink(replies: &PooledReplies, down: &mut dyn Write) -> bool {
             for reply in &batch {
                 replies.settle(reply.credit);
             }
+            #[cfg(not(feature = "mux-zero-copy"))]
             for reply in batch.drain(..) {
                 replies.recycle(reply);
             }
+            #[cfg(feature = "mux-zero-copy")]
+            batch.clear();
         }
         for credit in empty.drain(..) {
             replies.settle(credit);
