@@ -97664,6 +97664,15 @@ mod accept_proxy_protocol_tests {
         .expect("parses")
     }
 
+    /// One plaintext httpupgrade inbound with no proxy protocol, for a raw client that sends its own upgrade.
+    fn plain_httpupgrade_inbound(port: u16, path: &str) -> Json {
+        crate::json::parse(&format!(
+            r#"{{"protocol":"vless","port":{port},"settings":{{"clients":[{{"id":"{ID}"}}]}},
+                "streamSettings":{{"network":"httpupgrade","httpupgradeSettings":{{"path":"{path}"}}}}}}"#
+        ))
+        .expect("parses")
+    }
+
     /// The client side of one masked binary ws frame.
     fn write_ws_binary(stream: &mut Connection, payload: &[u8]) {
         let mask = [0x12u8, 0x34, 0x56, 0x78];
@@ -97838,6 +97847,71 @@ mod accept_proxy_protocol_tests {
             closed,
             "a ws client that upgraded and sent no VLESS request outlived the handshake budget"
         );
+    }
+
+    /// A plaintext httpupgrade inbound served through the shared dispatch (the parked prelude) carries a
+    /// split VLESS header and the payload behind it: the parked read decodes on the tail and hands the
+    /// payload back on the reader, so the relay sees it and no byte is lost.
+    #[test]
+    fn a_vless_httpupgrade_header_split_across_reads_is_served_parked() {
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("binds the echo");
+        let echo_addr = echo.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts");
+            let mut buf = [0u8; 256];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let port = free_port();
+        assert!(serve_vless_inbound(
+            &format!("127.0.0.1:{port}"),
+            &plain_httpupgrade_inbound(port, "/u"),
+            true,
+            "test",
+            &crate::reverse::Portals::default(),
+            None
+        ));
+        let mut client = dial(port);
+        client
+            .write_all(
+                b"GET /u HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .expect("writes the upgrade");
+        let head = read_head(&mut client);
+        assert!(
+            head.starts_with(b"HTTP/1.1 101"),
+            "the httpupgrade upgrade was not answered: {head:?}"
+        );
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let id = uuid_bytes(ID).expect("id");
+        let header = vless_header(&id, 1, &Destination::from(echo_addr));
+        let split = header.len() / 2;
+        client
+            .write_all(&header[..split])
+            .expect("writes the first half");
+        std::thread::sleep(Duration::from_millis(15));
+        client.write_all(&header[split..]).expect("writes the tail");
+        std::thread::sleep(Duration::from_millis(5));
+        let payload = b"a header split across two reads";
+        client.write_all(payload).expect("writes the payload");
+        let mut got = vec![0u8; payload.len() + 2];
+        client.read_exact(&mut got).expect("reads the answer");
+        assert_eq!(
+            &got[..2],
+            &[0, 0],
+            "the VLESS response header leads the relay"
+        );
+        assert_eq!(&got[2..2 + payload.len()], payload.as_slice());
     }
 }
 
