@@ -254,7 +254,10 @@ fn edge_over_hop(
             Err(lost) => {
                 failure = lost;
                 let worth = matches!(failure, Failure::Io | Failure::Stream);
-                if attempt + 1 < EDGE_ATTEMPTS && worth {
+                if !worth {
+                    break;
+                }
+                if attempt + 1 < EDGE_ATTEMPTS {
                     std::thread::sleep(after_attempt(attempt));
                 }
             }
@@ -5396,7 +5399,7 @@ pub(crate) mod loopback {
         use ferrox_core::tls::TlsProvider as _;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let (_foreign_roots, server) = minted(b"h2");
+        let (_foreign_roots, server) = minted(b"http/1.1");
         let edge = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let edge_port = edge.local_addr().expect("addr").port();
         std::thread::spawn(move || {

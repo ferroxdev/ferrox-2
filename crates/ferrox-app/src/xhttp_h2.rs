@@ -3180,7 +3180,7 @@ fn client_frame(conn: &H2Conn, kind: u8, flags: u8, sid: u32, body: Vec<u8>) -> 
         }
         T_DATA => queue_data(conn, flags, sid, body),
         T_RST => {
-            conn.reset_stream(sid);
+            conn.fail_stream(sid);
             true
         }
         T_GOAWAY => {
@@ -4916,7 +4916,7 @@ fn pump_frame(
             true
         }
         T_RST => {
-            conn.reset_stream(sid);
+            conn.fail_stream(sid);
             true
         }
         T_GOAWAY => {
