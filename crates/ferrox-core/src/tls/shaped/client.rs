@@ -21,6 +21,15 @@ pub(crate) const MAX_PLAINTEXT: usize = 16384;
 /// How long a shaped handshake may spend waiting for its peer, matching the KCP path's read deadline.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A handshake body split into records no wider than the plaintext limit; an empty body still writes one record.
+fn fragments(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let count = body.chunks(MAX_PLAINTEXT).len().max(1);
+    (0..count).map(move |index| {
+        let start = index * MAX_PLAINTEXT;
+        &body[start..(start + MAX_PLAINTEXT).min(body.len())]
+    })
+}
+
 /// The one deadline a shaped handshake runs under, on either side.
 pub(crate) fn handshake_deadline() -> Instant {
     Instant::now() + HANDSHAKE_TIMEOUT
@@ -851,12 +860,14 @@ impl<S: Stream> Session<S> {
     }
 
     fn send_plain(&mut self, kind: u8, body: &[u8], version: [u8; 2]) -> Result<(), TlsError> {
-        let mut out = Vec::with_capacity(5 + body.len());
-        out.push(kind);
-        out.extend_from_slice(&version);
-        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        out.extend_from_slice(body);
-        self.io.write_all(&out)?;
+        for fragment in fragments(body) {
+            let mut out = Vec::with_capacity(5 + fragment.len());
+            out.push(kind);
+            out.extend_from_slice(&version);
+            out.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+            out.extend_from_slice(fragment);
+            self.io.write_all(&out)?;
+        }
         Ok(())
     }
 
@@ -889,18 +900,20 @@ impl<S: Stream> Session<S> {
     }
 
     fn send_encrypted(&mut self, kind: u8, body: &[u8]) -> Result<(), TlsError> {
-        let mut out = Vec::with_capacity(5 + body.len() + 16);
         let tls12 = self.version == Some(Version::Tls12);
-        let keys = self
-            .write_key
-            .as_mut()
-            .ok_or_else(|| TlsError::Other("no write keys".to_owned()))?;
-        if tls12 {
-            record::seal12(keys, kind, body, &mut out)?;
-        } else {
-            record::seal13(keys, kind, body, &mut out)?;
+        for fragment in fragments(body) {
+            let mut out = Vec::with_capacity(5 + fragment.len() + 16);
+            let keys = self
+                .write_key
+                .as_mut()
+                .ok_or_else(|| TlsError::Other("no write keys".to_owned()))?;
+            if tls12 {
+                record::seal12(keys, kind, fragment, &mut out)?;
+            } else {
+                record::seal13(keys, kind, fragment, &mut out)?;
+            }
+            self.io.write_all(&out)?;
         }
-        self.io.write_all(&out)?;
         Ok(())
     }
 
@@ -2688,6 +2701,75 @@ mod tests {
             Direction::tls13(Suite::Aes128GcmSha256, &[0u8; 32]),
             Direction::tls13(Suite::Aes128GcmSha256, &[0u8; 32]),
         )
+    }
+
+    /// A reader that fails the test if it is ever asked to read.
+    struct NoRead;
+
+    impl Read for NoRead {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the socket was read after close_notify");
+        }
+    }
+
+    impl Write for NoRead {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_large_handshake_message_is_split_at_the_record_limit() {
+        let mut subject = tls13_session(CloseRecorder::default());
+        let body: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        subject
+            .send_plain(HANDSHAKE, &body, [0x03, 0x03])
+            .expect("send");
+
+        let mut reassembled = Vec::new();
+        let mut at = 0usize;
+        let mut records = 0usize;
+        while at < subject.io.bytes.len() {
+            assert!(
+                subject.io.bytes.len() - at >= 5,
+                "a record header is complete"
+            );
+            assert_eq!(subject.io.bytes[at], HANDSHAKE);
+            let len = usize::from(u16::from_be_bytes([
+                subject.io.bytes[at + 3],
+                subject.io.bytes[at + 4],
+            ]));
+            assert!(
+                len <= MAX_PLAINTEXT,
+                "record of {len} bytes exceeds the TLS limit"
+            );
+            reassembled.extend_from_slice(&subject.io.bytes[at + 5..at + 5 + len]);
+            at += 5 + len;
+            records += 1;
+        }
+        assert_eq!(records, 2, "20000 plaintext bytes ride two records");
+        assert_eq!(reassembled, body, "the fragments reassemble the message");
+    }
+
+    #[test]
+    fn a_peer_close_notify_ends_the_read_without_reading_the_socket_again() {
+        let mut subject = tls13_session(NoRead);
+        let mut keys = Direction::tls13(Suite::Aes128GcmSha256, &[0u8; 32]);
+        let mut sealed = Vec::new();
+        record::seal13(&mut keys, ALERT, &[1, 0], &mut sealed).expect("seal close_notify");
+        subject.inbuf = sealed;
+        subject.inbuf_init = subject.inbuf.len();
+        subject.in_at = 0;
+
+        let mut out = [0u8; 64];
+        let got = subject
+            .pump(&mut out)
+            .expect("close_notify is an orderly EOF");
+        assert_eq!(got, 0, "no application bytes follow the alert");
     }
 
     #[test]

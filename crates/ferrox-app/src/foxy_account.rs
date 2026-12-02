@@ -650,13 +650,11 @@ pub(crate) fn read_body<S: BufRead>(
             io.read_exact(&mut tail).map_err(|_| Failure::Stream)?;
         }
     }
-    let close = connection_closes(headers);
     let Some(len) = header("content-length").and_then(|value| value.trim().parse::<usize>().ok())
     else {
+        // No length and no chunked framing: the body ends when the peer closes, whether or not the head names `Connection: close`.
         let mut body = Vec::new();
-        if close {
-            read_to_eof(io, &mut body, chunk, max_body)?;
-        }
+        read_to_eof(io, &mut body, chunk, max_body)?;
         return Ok(body);
     };
     if len > max_body {
@@ -730,14 +728,10 @@ pub(crate) fn read_body_to<S: BufRead, W: Write + ?Sized>(
             io.read_exact(&mut tail).map_err(|_| Failure::Stream)?;
         }
     }
-    let close = connection_closes(headers);
     let Some(len) = header("content-length").and_then(|value| value.trim().parse::<usize>().ok())
     else {
-        return if close {
-            read_to_eof(io, sink, chunk, max_body)
-        } else {
-            Ok(())
-        };
+        // A body without a declared length and without chunked framing ends at close, whether or not the head names `Connection: close`.
+        return read_to_eof(io, sink, chunk, max_body);
     };
     if len > max_body {
         return Err(Failure::Frame);
@@ -2135,6 +2129,13 @@ mod tests {
     #[test]
     fn a_body_without_a_length_is_read_to_eof() {
         let mut raw = &b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello world"[..];
+        let reply = read_reply(&mut raw, 3).expect("reads");
+        assert_eq!(reply.body, b"hello world");
+    }
+
+    #[test]
+    fn a_body_without_a_length_reads_to_eof_without_a_connection_hint() {
+        let mut raw = &b"HTTP/1.1 200 OK\r\n\r\nhello world"[..];
         let reply = read_reply(&mut raw, 3).expect("reads");
         assert_eq!(reply.body, b"hello world");
     }

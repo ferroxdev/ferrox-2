@@ -315,8 +315,9 @@ fn draw() -> Drawn {
     }
     rng.shuffle(&mut sigalgs);
 
+    let hybrid = rng.chance(71);
     let mut curves = Vec::new();
-    if rng.chance(71) {
+    if hybrid {
         curves.push(keys::X25519_MLKEM768);
     }
     curves.extend_from_slice(&[keys::X25519, keys::P256, keys::P384]);
@@ -325,7 +326,9 @@ fn draw() -> Drawn {
     if rng.chance(50) {
         shares.push(keys::P256);
     }
-    if rng.chance(50) {
+    // The second coin is drawn in every case so the generated profile keeps uTLS's sequence; a share is sent only for a group the same draw advertised.
+    let hybrid_share = rng.chance(50);
+    if hybrid && hybrid_share {
         shares.insert(0, keys::X25519_MLKEM768);
     }
 
@@ -595,6 +598,20 @@ pub(crate) fn needs_stock_hello(ids: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The randomized profile never sends a key share for a group the same draw did not advertise.
+    #[test]
+    fn a_hybrid_share_is_never_sent_for_an_unadvertised_group() {
+        for _ in 0..500 {
+            let drawn = draw();
+            if drawn.shares.contains(&keys::X25519_MLKEM768) {
+                assert!(
+                    drawn.curves.contains(&keys::X25519_MLKEM768),
+                    "a hybrid share was sent for a group the draw did not list"
+                );
+            }
+        }
+    }
 
     /// The stock hello a config naming the five unreachable ids rides: Go's preference order,
     /// and the TLS 1.3 trio appended, exactly the field the oracle captured.
