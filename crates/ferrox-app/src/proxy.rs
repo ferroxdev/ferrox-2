@@ -34446,24 +34446,33 @@ fn request_line_attributes(head: &[u8]) -> Option<(String, String)> {
 /// digits stays as it was sent, where the reference's parse would have refused the request.
 fn decoded_path(path: &str) -> std::borrow::Cow<'_, str> {
     let bytes = path.as_bytes();
-    if !bytes.contains(&b'%') {
+    if ferrox_core::foxy::octet_in(bytes, 0, b'%').is_none() {
         return std::borrow::Cow::Borrowed(path);
     }
-    let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&percent_decode(bytes)).into_owned())
+}
+
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
-    while at < bytes.len() {
-        let escape = (bytes[at] == b'%' && at + 2 < bytes.len())
-            .then(|| (hex(bytes[at + 1]), hex(bytes[at + 2])));
-        if let Some((Some(high), Some(low))) = escape {
+    while let Some(escape) = ferrox_core::foxy::octet_in(bytes, at, b'%') {
+        out.extend_from_slice(&bytes[at..escape]);
+        let decoded = (escape + 2 < bytes.len()).then(|| {
+            (
+                ferrox_core::hex::digit(bytes[escape + 1]),
+                ferrox_core::hex::digit(bytes[escape + 2]),
+            )
+        });
+        if let Some((Some(high), Some(low))) = decoded {
             out.push(high << 4 | low);
-            at += 3;
+            at = escape + 3;
         } else {
-            out.push(bytes[at]);
-            at += 1;
+            out.push(b'%');
+            at = escape + 1;
         }
     }
-    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+    out.extend_from_slice(&bytes[at..]);
+    out
 }
 
 /// Every header the reference's hop-by-hop removal leaves, by the name it was sent with, plus the
@@ -98560,5 +98569,61 @@ mod scan_cost {
                 "at {end}"
             );
         }
+    }
+
+    fn old_percent(bytes: &[u8]) -> Vec<u8> {
+        let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            let escape = (bytes[at] == b'%' && at + 2 < bytes.len())
+                .then(|| (hex(bytes[at + 1]), hex(bytes[at + 2])));
+            if let Some((Some(high), Some(low))) = escape {
+                out.push(high << 4 | low);
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn percent_run(path: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(path)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_byte(path: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_percent(std::hint::black_box(path)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_percent_decode_copies_the_run_between_escapes() {
+        for path in [
+            &b""[..],
+            &b"/a"[..],
+            &b"/a%41b"[..],
+            &b"/%"[..],
+            &b"/%2"[..],
+            &b"/%zz"[..],
+            &b"/%41%42"[..],
+            &b"/%4"[..],
+            &b"/%41%"[..],
+        ] {
+            assert_eq!(super::percent_decode(path), old_percent(path), "{path:?}");
+        }
+        let mut path = vec![b'a'; 200];
+        path.extend_from_slice(b"%41b");
+        assert_eq!(percent_run(&path, 4), percent_byte(&path, 4));
     }
 }

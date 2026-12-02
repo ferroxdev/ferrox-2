@@ -3305,15 +3305,24 @@ fn drive_boundary() -> io::Result<String> {
     Ok(ferrox_core::foxy::account::hex_encode(&raw))
 }
 
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = ferrox_core::foxy::octet_in(haystack, from, needle[0]) {
+        if haystack.get(at..at + needle.len()) == Some(needle) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
 /// A random boundary whose delimiter does not occur in either part of the body.
 fn pick_boundary(text: &[u8], data: &[u8]) -> io::Result<String> {
     for _ in 0..8 {
         let boundary = drive_boundary()?;
         let needle = format!("\r\n--{boundary}");
         let needle = needle.as_bytes();
-        if !text.windows(needle.len()).any(|window| window == needle)
-            && !data.windows(needle.len()).any(|window| window == needle)
-        {
+        if !contains(text, needle) && !contains(data, needle) {
             return Ok(boundary);
         }
     }
@@ -4041,11 +4050,7 @@ impl Http {
                     "grant_type=",
                 ]
                 .iter()
-                .any(|key| {
-                    bytes
-                        .windows(key.len())
-                        .any(|window| window == key.as_bytes())
-                })
+                .any(|key| contains(bytes, key.as_bytes()))
         });
         named || signed || form
     }
@@ -9199,5 +9204,95 @@ mod tests {
             drained.allocs + 1,
             "the copied payload is the one allocation the in-place drain removes"
         );
+    }
+}
+
+#[cfg(test)]
+mod boundary_scan_cost {
+    #[inline(never)]
+    fn boundary_octet(haystack: &[u8], needle: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if super::contains(std::hint::black_box(haystack), std::hint::black_box(needle)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn boundary_window(haystack: &[u8], needle: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let needle = std::hint::black_box(needle);
+            if std::hint::black_box(haystack)
+                .windows(needle.len())
+                .any(|window| window == needle)
+            {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_boundary_scan_costs_one_mask_a_word() {
+        let needle = b"\r\n--0123456789abcdef0123456789abcdef";
+        let mut body = vec![b'a'; 8192];
+        assert_eq!(
+            boundary_octet(&body, needle, 4),
+            boundary_window(&body, needle, 4)
+        );
+        body[8000..8000 + needle.len()].copy_from_slice(needle);
+        assert_eq!(
+            boundary_octet(&body, needle, 4),
+            boundary_window(&body, needle, 4)
+        );
+    }
+}
+
+#[cfg(test)]
+mod form_cost {
+    const KEYS: [&[u8]; 4] = [
+        b"client_secret=",
+        b"refresh_token=",
+        b"password=",
+        b"grant_type=",
+    ];
+
+    #[inline(never)]
+    fn form_octet(body: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let body = std::hint::black_box(body);
+            if KEYS.iter().copied().any(|key| super::contains(body, key)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn form_window(body: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let body = std::hint::black_box(body);
+            if KEYS
+                .iter()
+                .copied()
+                .any(|key| body.windows(key.len()).any(|window| window == key))
+            {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_form_key_scan_costs_one_mask_a_word() {
+        let mut body = vec![b'a'; 8192];
+        assert_eq!(form_octet(&body, 4), form_window(&body, 4));
+        body[8000..8014].copy_from_slice(b"client_secret=");
+        assert_eq!(form_octet(&body, 4), form_window(&body, 4));
     }
 }
