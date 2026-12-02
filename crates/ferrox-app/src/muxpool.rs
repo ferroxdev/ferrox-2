@@ -38,6 +38,15 @@ pub(crate) type Payload = Vec<u8>;
 #[cfg(feature = "mux-zero-copy")]
 pub(crate) type Payload = Slice;
 
+#[cfg(not(feature = "mux-zero-copy"))]
+pub(crate) fn payload(buf: Vec<u8>) -> Payload {
+    buf
+}
+#[cfg(feature = "mux-zero-copy")]
+pub(crate) fn payload(buf: Vec<u8>) -> Payload {
+    Slice::from(buf)
+}
+
 /// What one demuxed frame hands its flow.
 pub(crate) struct Msg {
     pub(crate) data: Payload,

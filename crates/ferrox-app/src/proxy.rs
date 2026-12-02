@@ -7478,7 +7478,7 @@ impl PooledReplies {
                 credit: 0,
             }),
             Self::Sing(replies) => replies.recv().map(|msg| PooledReply {
-                data: msg.data.into(),
+                data: crate::muxpool::payload(msg.data),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -7493,7 +7493,7 @@ impl PooledReplies {
                 credit: 0,
             }),
             Self::Sing(replies) => replies.try_recv().map(|msg| PooledReply {
-                data: msg.data.into(),
+                data: crate::muxpool::payload(msg.data),
                 end: msg.end,
                 credit: msg.credit,
             }),
@@ -74655,7 +74655,7 @@ mod tests {
             bases.push(data.as_ptr() as usize);
             want.extend_from_slice(&data);
             tx.send(crate::muxpool::Msg {
-                data: data.into(),
+                data: crate::muxpool::payload(data),
                 end: false,
             })
             .expect("the reply is queued");
