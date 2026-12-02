@@ -1221,7 +1221,7 @@ mod tests {
         record
     }
 
-    /// A `ClientHello` body for a TLS 1.2 full handshake: one ECDHE_RSA cipher, an optional session id, and optional `ec_point_formats`.
+    /// A `ClientHello` body for a TLS 1.2 full handshake: one `ECDHE_RSA` cipher, an optional session id, and optional `ec_point_formats`.
     fn hello_body(session: &[u8], point_formats: bool) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]);
@@ -1241,7 +1241,7 @@ mod tests {
         body
     }
 
-    /// Whether a ServerHello message carries the given extension.
+    /// Whether a `ServerHello` message carries the given extension.
     fn server_hello_has_extension(msg: &[u8], want: u16) -> bool {
         let mut at = 4 + 2 + 32;
         if at >= msg.len() {

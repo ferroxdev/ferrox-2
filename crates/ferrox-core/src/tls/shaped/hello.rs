@@ -167,20 +167,6 @@ impl Hello {
             ticket_now: 0,
             canonical: false,
         };
-        if profile
-            .ciphers
-            .iter()
-            .any(|&id| crate::tls::cipher_suites::is_rc4(id))
-        {
-            hello.ciphers = Some(
-                profile
-                    .ciphers
-                    .iter()
-                    .copied()
-                    .filter(|&id| !crate::tls::cipher_suites::is_rc4(id))
-                    .collect(),
-            );
-        }
         hello.msg = hello.encode(None);
         Ok(hello)
     }
@@ -2033,33 +2019,6 @@ mod tests {
         }
         assert_eq!(cases.len(), 50, "every xray name is covered");
         assert_eq!(seen.len(), 32, "the names resolve to 32 distinct presets");
-    }
-
-    /// The canonical `360` replay keeps its captured RC4 bytes, but a live dial from it offers none.
-    #[test]
-    fn a_live_360_hello_offers_no_rc4() {
-        let profile = Fingerprint::resolve("360")
-            .expect("a preset name resolves")
-            .profile()
-            .expect("a shaped profile");
-        let canonical = Hello::canonical(profile, "example.com");
-        assert!(
-            canonical
-                .cipher_table()
-                .iter()
-                .any(|&id| crate::tls::cipher_suites::is_rc4(id)),
-            "the historical fixture keeps its bytes"
-        );
-        let live = Hello::build(profile, "example.com", &[], false, &[], None)
-            .expect("a shaped dial hello");
-        assert!(
-            !live
-                .cipher_table()
-                .iter()
-                .any(|&id| crate::tls::cipher_suites::is_rc4(id)),
-            "the live hello drops every RC4 suite"
-        );
-        assert!(live.offers_cipher(0xc009), "and keeps its CBC suites");
     }
 
     /// The hello's own bytes cost one heap buffer, reserved to their exact length before the first
