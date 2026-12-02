@@ -28,6 +28,18 @@ impl<R: Read> UpReader<R> {
     pub(crate) fn riding(&self) -> &[u8] {
         &self.prefix[self.at..]
     }
+
+    /// Puts payload a prelude already took from the socket ahead of the octets still unread, so the
+    /// relay flushes it instead of losing it.
+    pub(crate) fn prepend(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut ahead = bytes;
+        ahead.extend_from_slice(&self.prefix[self.at..]);
+        self.prefix = ahead;
+        self.at = 0;
+    }
 }
 
 impl<R: Read + crate::proxy::RelayPoll> crate::proxy::RelayPoll for UpReader<R> {
@@ -595,6 +607,28 @@ mod tests {
             reader.read.reads, 1,
             "the byte past the prefix was not read"
         );
+    }
+
+    /// A prelude that took payload off the socket before the header decoded puts it back ahead of the
+    /// octets still unread, so the relay sees the payload first and the head's consumed prefix stays gone.
+    #[test]
+    fn a_prepended_payload_rides_ahead_of_the_unread_prefix() {
+        let mut reader = UpReader {
+            read: std::io::Cursor::new(b"tail".to_vec()),
+            prefix: b"HEADrest".to_vec(),
+            at: 4,
+        };
+        reader.prepend(b"left".to_vec());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 32];
+        loop {
+            let n = reader.read(&mut buf).expect("reads");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, b"leftresttail", "a prepended payload lost a byte");
     }
 
     /// A head whose final `\r\n\r\n` lands across two read rounds, with the early payload behind it: the kept read must prove the head from both rounds and hand the payload over whole.
