@@ -2220,6 +2220,13 @@ mod tests {
             Padding::new(b"stop=1\n1=100-100").expect("parses"),
             false,
         );
+        // The platform mutex can allocate on its first lock; warm it outside the window.
+        drop(
+            shared
+                .padding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         let packet = b"abc".to_vec();
         let at = packet.as_ptr();
         let (encoded, counts) = ferrox_core::alloc_count::measure(|| shared.encode_packet(packet));
