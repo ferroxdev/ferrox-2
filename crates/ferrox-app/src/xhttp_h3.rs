@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrox_core::foxy::{frames, head_end, hpack};
+use ferrox_core::foxy::{frames, hpack};
 
 use crate::quic::{self, Activity, Datagram, QuicheConnection};
 use crate::xhttp::{XhttpMode, XhttpSettings};
@@ -656,6 +656,7 @@ impl crate::proxy::WindowRead for H3Reader {
 pub(crate) struct H3Writer {
     wire: Wire,
     head: Vec<u8>,
+    scanned: usize,
     headed: bool,
     block: Vec<u8>,
     pending: Vec<u8>,
@@ -669,6 +670,7 @@ impl H3Writer {
         Self {
             wire,
             head: Vec::new(),
+            scanned: 0,
             headed: false,
             block: Vec::new(),
             pending: Vec::new(),
@@ -683,10 +685,11 @@ impl Write for H3Writer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if !self.headed {
             self.head.extend_from_slice(buf);
-            let Some(at) = head_end(&self.head) else {
+            let Some(at) = ferrox_core::foxy::head_end_grown(&self.head, &mut self.scanned) else {
                 return Ok(buf.len());
             };
             let mut head = std::mem::take(&mut self.head);
+            self.scanned = 0;
             let fields = response_fields(&mut head[..at]);
             if !send_fields(&self.wire, frames::H3_HEADERS, &fields) {
                 return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
@@ -750,10 +753,11 @@ impl crate::proxy::LaneWrite for H3Writer {
         }
         if !self.headed {
             self.head.extend_from_slice(data);
-            let Some(at) = head_end(&self.head) else {
+            let Some(at) = ferrox_core::foxy::head_end_grown(&self.head, &mut self.scanned) else {
                 return crate::proxy::Push::Took(data.len());
             };
             let mut head = std::mem::take(&mut self.head);
+            self.scanned = 0;
             let fields = response_fields(&mut head[..at]);
             self.block.clear();
             hpack::qpack_literal_many(&fields, &mut self.block);
