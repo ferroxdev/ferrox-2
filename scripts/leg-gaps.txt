@@ -72,13 +72,14 @@ vless-vision-tls-raw-up-1|client|0.63|683
 vless-vision-tls-raw-up-1|server|0.79|486
 vless-vision-tls-raw-up-1|server-cpu|1.12|486
 # Parking the upgrade head frees the setup lanes, so eight flows reach the relay pool instead of two
-# setup lanes; the throughput legs clear but the pool's on-demand workers peak higher than xray-core's 13-14 (run 46944078984).
-vless-httpupgrade-down-8|server-threads|1.62|696
+# setup lanes; the throughput legs clear but the pool's on-demand workers peak higher than xray-core's 11-14 (run 46976585703).
+vless-httpupgrade-down-8|server-threads|1.75|696
 vless-httpupgrade-ed-down-8|server-threads|1.50|696
 vless-tls-httpupgrade-down-8|server-threads|1.08|696
 vless-tls-httpupgrade-ed-down-8|server-threads|1.08|696
 vless-tls-ws-down-8|server-threads|1.14|696
 vless-tls-ws-ed-down-8|server-threads|1.08|696
+vless-ws-down-8|server-threads|1.08|696
 vless-ws-down-16|server|0.24|1210
 vless-ws-down-16|server-threads|1.23|1210
 vless-xhttp-duplex-8|server-threads|1.29|696
@@ -141,7 +142,6 @@ vless-encryption-raw-down-8|server|0.38|1213
 vless-encryption-reality-raw-down-8|server|0.37|1213
 vless-encryption-tls-raw-down-8|server|0.37|1213
 vless-reality-raw-up-1|client|0.61|1645
-vless-tls-ws-down-8|server|0.41|1208
 vmess-httpupgrade-down-8|server|0.64|1208
 vmess-raw-udp-8|server|0.67|1208
 vmess-tls-httpupgrade-down-8|server|0.72|1208
