@@ -1371,7 +1371,9 @@ fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
         if !out.is_empty() {
             out.push(b'.');
         }
-        out.extend(msg[at + 1..end].iter().map(u8::to_ascii_lowercase));
+        let start = out.len();
+        out.extend_from_slice(&msg[at + 1..end]);
+        out[start..].make_ascii_lowercase();
         at = end;
     }
     out.push(b'.');
@@ -2020,5 +2022,45 @@ mod tests {
             .expires;
         assert!(after > before);
         config.verify_cache_extension("203.0.113.7");
+    }
+}
+
+#[cfg(test)]
+mod lower_cost {
+    #[inline(never)]
+    fn lower_slice(label: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let label = std::hint::black_box(label);
+            let mut out = Vec::with_capacity(label.len());
+            let start = out.len();
+            out.extend_from_slice(label);
+            out[start..].make_ascii_lowercase();
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn lower_map(label: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let label = std::hint::black_box(label);
+            let mut out = Vec::with_capacity(label.len());
+            out.extend(label.iter().map(u8::to_ascii_lowercase));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_label_lower_is_the_map() {
+        let label: Vec<u8> = (0..200u8).map(|byte| byte | 0x20).collect();
+        assert_eq!(lower_slice(&label, 4), lower_map(&label, 4));
+        let mut sliced = Vec::new();
+        sliced.extend_from_slice(&label);
+        sliced.make_ascii_lowercase();
+        let mapped: Vec<u8> = label.iter().map(|byte| byte.to_ascii_lowercase()).collect();
+        assert_eq!(sliced, mapped);
     }
 }

@@ -1735,7 +1735,14 @@ fn reply_snippet(body: &[u8]) -> String {
 /// The P-256 algorithm identifier inside a `SubjectPublicKeyInfo`.
 fn is_p256_spki(der: &[u8]) -> bool {
     const P256: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-    der.windows(P256.len()).any(|window| window == P256)
+    let mut from = 0;
+    while let Some(at) = ferrox_core::foxy::octet_in(der, from, P256[0]) {
+        if der.get(at..at + P256.len()) == Some(&P256[..]) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
 }
 
 /// A save the service cannot read back is not a corrupt identity: only a failed
@@ -7463,5 +7470,43 @@ mod tests {
             .collect();
         assert_eq!(picked, vec![10, 20, 30, 10, 20, 30, 10]);
         assert!(pick_shard(&shard, &[] as &[u8]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod p256_scan_cost {
+    const P256: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+    #[inline(never)]
+    fn p256_octet(der: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if super::is_p256_spki(std::hint::black_box(der)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn p256_window(der: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if std::hint::black_box(der)
+                .windows(P256.len())
+                .any(|window| window == P256)
+            {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_p256_spki_scan_costs_one_mask_a_word() {
+        let mut der = vec![0u8; 4096];
+        assert_eq!(p256_octet(&der, 4), p256_window(&der, 4));
+        der[4080..4090].copy_from_slice(&P256);
+        assert_eq!(p256_octet(&der, 4), p256_window(&der, 4));
     }
 }

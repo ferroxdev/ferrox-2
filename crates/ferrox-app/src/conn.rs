@@ -2993,25 +2993,22 @@ fn decode_userinfo_component(raw: &str) -> Result<Vec<u8>, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%' {
-            let high = userinfo_hex(
-                *bytes
-                    .get(at + 1)
-                    .ok_or("URL userinfo has a short percent escape")?,
-            )?;
-            let low = userinfo_hex(
-                *bytes
-                    .get(at + 2)
-                    .ok_or("URL userinfo has a short percent escape")?,
-            )?;
-            out.push(high << 4 | low);
-            at += 3;
-        } else {
-            out.push(bytes[at]);
-            at += 1;
-        }
+    while let Some(escape) = ferrox_core::foxy::octet_in(bytes, at, b'%') {
+        out.extend_from_slice(&bytes[at..escape]);
+        let high = userinfo_hex(
+            *bytes
+                .get(escape + 1)
+                .ok_or("URL userinfo has a short percent escape")?,
+        )?;
+        let low = userinfo_hex(
+            *bytes
+                .get(escape + 2)
+                .ok_or("URL userinfo has a short percent escape")?,
+        )?;
+        out.push(high << 4 | low);
+        at = escape + 3;
     }
+    out.extend_from_slice(&bytes[at..]);
     Ok(out)
 }
 
@@ -6785,5 +6782,50 @@ mod tests {
             }
         }
         assert_eq!(decoded, plain);
+    }
+}
+
+#[cfg(test)]
+mod userinfo_cost {
+    #[inline(never)]
+    fn userinfo_run(raw: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            if let Ok(out) = super::decode_userinfo_component(std::hint::black_box(raw)) {
+                total = total.wrapping_add(out.len());
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn userinfo_byte(raw: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(raw).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%' {
+                    let high =
+                        super::userinfo_hex(*bytes.get(at + 1).unwrap_or(&b'0')).unwrap_or(0);
+                    let low = super::userinfo_hex(*bytes.get(at + 2).unwrap_or(&b'0')).unwrap_or(0);
+                    out.push(high << 4 | low);
+                    at += 3;
+                } else {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_userinfo_decode_copies_the_run_between_escapes() {
+        for raw in ["", "user", "user%40name", "%41%42%43", "a%2Fb", "plain"] {
+            assert_eq!(userinfo_run(raw, 4), userinfo_byte(raw, 4), "{raw:?}");
+        }
     }
 }

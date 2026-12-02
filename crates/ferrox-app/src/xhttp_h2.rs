@@ -1452,14 +1452,12 @@ pub(crate) struct H2StreamWriter {
 
 /// The h1 fields a stream never forwards: the connection owns them.
 fn hop_by_hop(name: &str) -> bool {
-    [
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-    ]
-    .into_iter()
-    .any(|hop| hop.eq_ignore_ascii_case(name))
+    match name.len() {
+        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        _ => false,
+    }
 }
 
 /// HTTP/2 field names are lowercase (RFC 9113 8.2.1), so the canonical spelling is lowered in place.
@@ -9892,5 +9890,52 @@ mod tests {
         // `content-length` is hop-by-hop for HTTP/2, so the pair keeps only the status and content-type.
         assert_eq!(response_fields(head).len(), 2);
         assert_eq!(fields_probe(head, 4), fields_fold(head, 4));
+    }
+}
+
+#[cfg(test)]
+mod hop_cost {
+    #[inline(never)]
+    fn hop_length(name: &str, rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if super::hop_by_hop(std::hint::black_box(name)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn hop_scan(name: &str, rounds: usize) -> usize {
+        const HOPS: [&str; 4] = [
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+        ];
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            let name = std::hint::black_box(name);
+            if HOPS.iter().any(|hop| hop.eq_ignore_ascii_case(name)) {
+                hits = hits.wrapping_add(1);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_hop_scan_is_one_compare_by_length() {
+        for name in [
+            "content-length",
+            "Content-Length",
+            "transfer-encoding",
+            "connection",
+            "keep-alive",
+            "host",
+            "x",
+        ] {
+            assert_eq!(hop_length(name, 4), hop_scan(name, 4), "{name}");
+        }
     }
 }

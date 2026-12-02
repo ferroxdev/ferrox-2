@@ -657,13 +657,27 @@ pub fn qpack_content_length(block: &[u8]) -> Result<Option<usize>, Malformed> {
 
 /// A `content-length` value as a number: digits only after the optional whitespace, so a sign or a trailing byte is malformed rather than accepted by `parse`. Only SP and HTAB are trimmed: `str::trim` would also take the CR and LF an HTTP field value may not carry.
 fn content_length_of(value: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(value)
-        .ok()?
-        .trim_matches(|ch| ch == ' ' || ch == '\t');
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    let mut start = 0;
+    let mut end = value.len();
+    while start < end && matches!(value[start], b' ' | b'\t') {
+        start += 1;
+    }
+    while end > start && matches!(value[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if start == end {
         return None;
     }
-    text.parse().ok()
+    let mut total = 0usize;
+    for &byte in &value[start..end] {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        total = total
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?;
+    }
+    Some(total)
 }
 
 /// A QPACK section that cannot be read as one `content-length`: a field is malformed, the static index names no entry, or the length repeats with a different value.
@@ -1727,5 +1741,55 @@ mod tests {
         let mut h2 = Vec::new();
         hpack_literal(&mut h2, &name, b"");
         assert_eq!(hpack_status(&h2), None, "not a status field");
+    }
+}
+
+#[cfg(test)]
+mod length_scan_cost {
+    use super::content_length_of;
+
+    #[inline(never)]
+    fn length_bytes(value: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            if let Some(length) = content_length_of(std::hint::black_box(value)) {
+                total = total.wrapping_add(length);
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn length_parse(value: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::str::from_utf8(std::hint::black_box(value))
+                .ok()
+                .map(|text| text.trim_matches(|ch| ch == ' ' || ch == '\t'));
+            if let Some(text) = text
+                && !text.is_empty()
+                && text.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(length) = text.parse::<usize>()
+            {
+                total = total.wrapping_add(length);
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_length_read_costs_the_digits_and_nothing_else() {
+        for value in [
+            &b"0"[..],
+            &b" 1234567890 "[..],
+            &b"\t42\t"[..],
+            &b""[..],
+            &b"  "[..],
+            &b"+5"[..],
+            &b"12x"[..],
+            &b"999999999999999999999999"[..],
+        ] {
+            assert_eq!(length_bytes(value, 4), length_parse(value, 4), "{value:?}");
+        }
     }
 }

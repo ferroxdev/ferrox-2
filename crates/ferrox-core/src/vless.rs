@@ -1016,19 +1016,20 @@ fn uuid_bytes(uuid: &str) -> [u8; 16] {
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push(h << 4 | l);
-            i += 3;
-            continue;
+    let mut at = 0;
+    while let Some(escape) = crate::foxy::octet_in(bytes, at, b'%') {
+        out.extend_from_slice(&bytes[at..escape]);
+        let decoded = (escape + 2 < bytes.len())
+            .then(|| (hex_val(bytes[escape + 1]), hex_val(bytes[escape + 2])));
+        if let Some((Some(high), Some(low))) = decoded {
+            out.push(high << 4 | low);
+            at = escape + 3;
+        } else {
+            out.push(b'%');
+            at = escape + 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
+    out.extend_from_slice(&bytes[at..]);
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
@@ -2113,6 +2114,50 @@ mod tests {
             let n = seal.seal(&mut out, &content, VisionCommand::End, true);
             let base = if uuid_first { 16 } else { 0 } + 5 + len;
             assert_eq!(n, seal_len(len, n - base, uuid_first));
+        }
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    #[inline(never)]
+    fn percent_run(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_byte(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(text).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%'
+                    && at + 2 < bytes.len()
+                    && let (Some(high), Some(low)) =
+                        (super::hex_val(bytes[at + 1]), super::hex_val(bytes[at + 2]))
+                {
+                    out.push(high << 4 | low);
+                    at += 3;
+                    continue;
+                }
+                out.push(bytes[at]);
+                at += 1;
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_percent_decode_copies_the_run_between_escapes() {
+        for text in ["", "a", "a%41b", "%", "%2", "%zz", "%41%42", "%4", "%41%"] {
+            assert_eq!(percent_run(text, 4), percent_byte(text, 4), "{text:?}");
         }
     }
 }

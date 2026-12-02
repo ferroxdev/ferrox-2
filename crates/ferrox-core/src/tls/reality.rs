@@ -1560,10 +1560,7 @@ fn signed_parts(der: &[u8]) -> Option<(usize, &[u8], [u8; 64])> {
 fn spki_key(tbs: &[u8]) -> Option<[u8; 32]> {
     let mut rest = tbs;
     loop {
-        let mut at = rest
-            .windows(OID_ED25519.len())
-            .position(|w| w == OID_ED25519)?;
-        at += OID_ED25519.len();
+        let mut at = find_oid(rest)? + OID_ED25519.len();
         let candidate = rest.get(at..)?;
         if candidate.first() == Some(&0x03)
             && let Some((header, len)) = der_len(candidate)
@@ -1574,6 +1571,17 @@ fn spki_key(tbs: &[u8]) -> Option<[u8; 32]> {
             return body[1..].try_into().ok();
         }
         rest = rest.get(at + 1..)?;
+    }
+}
+
+fn find_oid(rest: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let at = crate::foxy::octet_in(rest, from, OID_ED25519[0])?;
+        if rest.get(at..at + OID_ED25519.len()) == Some(&OID_ED25519[..]) {
+            return Some(at);
+        }
+        from = at + 1;
     }
 }
 
@@ -4192,5 +4200,43 @@ mod tests {
             "an unauthenticated server must fail the handshake, never carry proxy traffic"
         );
         server.join().expect("joins");
+    }
+}
+
+#[cfg(test)]
+mod oid_scan_cost {
+    const OID: [u8; 5] = super::OID_ED25519;
+
+    #[inline(never)]
+    fn oid_octet(rest: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if let Some(at) = super::find_oid(std::hint::black_box(rest)) {
+                hits = hits.wrapping_add(at);
+            }
+        }
+        hits
+    }
+
+    #[inline(never)]
+    fn oid_window(rest: &[u8], rounds: usize) -> usize {
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if let Some(at) = std::hint::black_box(rest)
+                .windows(OID.len())
+                .position(|window| window == OID)
+            {
+                hits = hits.wrapping_add(at);
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn the_oid_scan_costs_one_mask_a_word() {
+        let mut der = vec![0u8; 4096];
+        assert_eq!(oid_octet(&der, 4), oid_window(&der, 4));
+        der[4080..4085].copy_from_slice(&OID);
+        assert_eq!(oid_octet(&der, 4), oid_window(&der, 4));
     }
 }
