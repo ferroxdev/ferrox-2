@@ -10,6 +10,11 @@ description = "ZeroNet-compatible application built on the released ferrox-core 
 [lints]
 workspace = true
 
+[features]
+# Opt-in: the Mux.Cool demux hands each reply a range into one shared read window instead of
+# copying every payload out. Lower client CPU, but a little more peak RSS, so it stays off.
+mux-zero-copy = []
+
 [dependencies]
 aes = "0.9"
 aes-gcm = "0.11"

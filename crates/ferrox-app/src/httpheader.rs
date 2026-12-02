@@ -131,16 +131,16 @@ fn decode_path(path: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
-    while let Some(byte) = bytes.get(at) {
-        if *byte != b'%' {
-            out.push(*byte);
-            at += 1;
-            continue;
-        }
-        let high = hex_digit(*bytes.get(at + 1)?)?;
-        let low = hex_digit(*bytes.get(at + 2)?)?;
+    while at < bytes.len() {
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        let high = hex_digit(*bytes.get(hit + 1)?)?;
+        let low = hex_digit(*bytes.get(hit + 2)?)?;
         out.push(high * 16 + low);
-        at += 3;
+        at = hit + 3;
     }
     Some(std::borrow::Cow::Owned(out))
 }
@@ -961,6 +961,44 @@ mod tests {
             .is_some()
         );
         assert!(check_request(b"GET /two%zzpart HTTP/1.1\r\nHost: h\r\n\r\n", &paths).is_none());
+    }
+
+    #[test]
+    fn decode_path_keeps_every_escape_shape_the_byte_form_kept() {
+        fn before(text: &str) -> Option<Vec<u8>> {
+            let bytes = text.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while let Some(byte) = bytes.get(at) {
+                if *byte != b'%' {
+                    out.push(*byte);
+                    at += 1;
+                    continue;
+                }
+                let high = hex_digit(*bytes.get(at + 1)?)?;
+                let low = hex_digit(*bytes.get(at + 2)?)?;
+                out.push(high * 16 + low);
+                at += 3;
+            }
+            Some(out)
+        }
+        let alphabet = *b"%41zA";
+        let mut buf = [b' '; 6];
+        for len in 0..=6usize {
+            for code in 0..alphabet.len().pow(u32::try_from(len).expect("fits")) {
+                let mut rest = code;
+                for slot in &mut buf[..len] {
+                    *slot = alphabet[rest % alphabet.len()];
+                    rest /= alphabet.len();
+                }
+                let text = std::str::from_utf8(&buf[..len]).expect("ascii");
+                assert_eq!(
+                    decode_path(text).map(std::borrow::Cow::into_owned),
+                    before(text),
+                    "{text:?}"
+                );
+            }
+        }
     }
 
     #[test]

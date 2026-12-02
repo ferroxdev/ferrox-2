@@ -35,6 +35,7 @@ struct State {
     sort: Shared<i32>,
     down_history: Shared<Vec<u64>>,
     up_history: Shared<Vec<u64>>,
+    history_models: Shared<Option<(Vec<f32>, Vec<f32>)>>,
     connected: Arc<std::sync::atomic::AtomicBool>,
     startup: Arc<std::sync::atomic::AtomicBool>,
     toast_seq: Arc<AtomicU64>,
@@ -53,6 +54,7 @@ impl State {
             sort: Arc::new(Mutex::new(0)),
             down_history: Arc::new(Mutex::new(Vec::new())),
             up_history: Arc::new(Mutex::new(Vec::new())),
+            history_models: Arc::new(Mutex::new(None)),
             connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             startup: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             toast_seq: Arc::new(AtomicU64::new(0)),
@@ -1003,8 +1005,16 @@ fn apply_stats(ui: &AppWindow, snapshot: &ferrox_client::Stats, state: &State) {
     push_history(&state.up_history, snapshot.up_speed);
     if ui.get_page() == 0 {
         let (down, up) = normalized_histories(&state.down_history, &state.up_history);
-        ui.set_down_history(ModelRc::new(VecModel::from(down)));
-        ui.set_up_history(ModelRc::new(VecModel::from(up)));
+        let mut cached = state.history_models.lock().expect("history model lock");
+        if cached
+            .as_ref()
+            .is_none_or(|(cached_down, cached_up)| cached_down != &down || cached_up != &up)
+        {
+            *cached = Some((down.clone(), up.clone()));
+            drop(cached);
+            ui.set_down_history(ModelRc::new(VecModel::from(down)));
+            ui.set_up_history(ModelRc::new(VecModel::from(up)));
+        }
     }
     if ui.get_page() == 3 {
         let rows: Vec<ConnectionRow> = snapshot.connections.iter().map(connection_row).collect();

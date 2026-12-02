@@ -2739,7 +2739,7 @@ fn connect_status(head: &[u8]) -> Option<u16> {
         if field.is_empty() {
             break;
         }
-        let colon = field.iter().position(|byte| *byte == b':')?;
+        let colon = ferrox_core::foxy::octet_in(field, 0, b':')?;
         let name = &field[..colon];
         let value = &field[colon + 1..];
         if name.is_empty()

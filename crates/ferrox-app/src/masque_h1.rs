@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use ferrox_core::foxy::{connectip, frames, head_end};
+use ferrox_core::foxy::{connectip, frames};
 use ferrox_core::tls::{TlsConfig, TlsProvider as _};
 
 use crate::httpupgrade::HEAD_LIMIT;
@@ -29,6 +29,7 @@ impl<T: Read + Write> ReadWrite for T {}
 struct Wire {
     stream: Box<dyn ReadWrite + Send>,
     pending: Vec<u8>,
+    scanned: usize,
     closed: bool,
 }
 
@@ -66,7 +67,7 @@ impl Wire {
     fn head(&mut self, budget: Duration) -> Option<usize> {
         let until = Instant::now() + budget;
         loop {
-            if let Some(at) = head_end(&self.pending) {
+            if let Some(at) = ferrox_core::foxy::head_end_grown(&self.pending, &mut self.scanned) {
                 return (at + 4 <= HEAD_LIMIT).then_some(at + 4);
             }
             if self.pending.len() >= HEAD_LIMIT {
@@ -236,6 +237,7 @@ impl Client {
             wire: Wire {
                 stream: Box::new(tls),
                 pending: Vec::new(),
+                scanned: 0,
                 closed: false,
             },
             capsules: Vec::new(),
@@ -273,6 +275,7 @@ impl Client {
             return Err("the edge did not accept connect-ip".to_owned());
         }
         client.wire.pending.drain(..at);
+        client.wire.scanned = 0;
         client.request_addresses()?;
         Ok(client)
     }
@@ -350,6 +353,7 @@ impl Client {
     /// Split pending capsules, handle each, and answer the survivors.
     fn pump(&mut self) {
         let bytes = std::mem::take(&mut self.wire.pending);
+        self.wire.scanned = 0;
         let mut capsules = std::mem::take(&mut self.capsules);
         capsules.extend_from_slice(&bytes);
         let mut at = self.capsule_at;
@@ -464,6 +468,7 @@ pub(crate) fn serve(
     let mut wire = Wire {
         stream: Box::new(stream),
         pending: Vec::new(),
+        scanned: 0,
         closed: false,
     };
     let Some(at) = wire.head(HANDSHAKE) else {
@@ -471,6 +476,7 @@ pub(crate) fn serve(
     };
     let head = wire.pending[..at].to_vec();
     wire.pending.drain(..at);
+    wire.scanned = 0;
     let Some(text) = std::str::from_utf8(&head).ok() else {
         wire.send(&refusal(400));
         return;
@@ -664,6 +670,7 @@ impl Session {
     /// Split pending capsules, forward packets, and answer requests.
     fn pump(&mut self, wire: &mut Wire) {
         let bytes = std::mem::take(&mut wire.pending);
+        wire.scanned = 0;
         self.capsules.extend_from_slice(&bytes);
         let mut answers = Vec::new();
         while let Some((used, capsule)) =
@@ -722,6 +729,7 @@ mod tests {
         let mut wire = Wire {
             stream: Box::new(std::io::Cursor::new(Vec::new())),
             pending: Vec::new(),
+            scanned: 0,
             closed: false,
         };
         session.run(&mut wire);
@@ -771,6 +779,7 @@ mod tests {
             wire: Wire {
                 stream: Box::new(std::io::Cursor::new(Vec::new())),
                 pending: Vec::new(),
+                scanned: 0,
                 closed: false,
             },
             capsules: Vec::new(),
