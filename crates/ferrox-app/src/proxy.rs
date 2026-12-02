@@ -11944,29 +11944,8 @@ impl MuxWire {
         }
     }
 
-    /// An already encoded header and the payload behind it: the same two-part write as
-    /// `write_frame`, without rebuilding metadata a flow already holds.
-    fn write_parts(&self, first: &[u8], second: &[u8]) -> bool {
-        match self {
-            Self::Conn(conn) => write_mux_two(conn, first, second),
-            Self::Tunnel(tunnel) => tunnel.write_frame_parts(first, second),
-            Self::Stream { stream, close } => {
-                let Ok(mut stream) = stream.lock() else {
-                    return false;
-                };
-                let written = stream
-                    .write_all(first)
-                    .and_then(|()| stream.write_all(second));
-                if written.is_err() {
-                    close();
-                }
-                written.is_ok()
-            }
-        }
-    }
-
-    /// A batch of encoded frames: a direct carrier hands every segment to one `writev`, and the
-    /// shared writers fall back to the two-part call that already served each frame.
+    /// A batch of encoded frames: a direct carrier hands every segment to one `writev`, and a
+    /// tunnel passes the whole list to its carrier, which gathers or seals it in one order.
     fn write_batch(&self, parts: &[&[u8]]) -> bool {
         match self {
             Self::Conn(conn) => match conn.lock() {
@@ -11989,14 +11968,7 @@ impl MuxWire {
                 }
                 written.is_ok()
             }
-            Self::Tunnel(_) => {
-                for pair in parts.chunks(2) {
-                    if !self.write_parts(pair[0], pair.get(1).copied().unwrap_or(&[])) {
-                        return false;
-                    }
-                }
-                true
-            }
+            Self::Tunnel(tunnel) => tunnel.write_batch(parts),
         }
     }
 
@@ -74917,6 +74889,36 @@ mod tests {
             seen.bases[1],
             payload.as_ptr() as usize,
             "the payload part is the caller's own buffer, not a copy"
+        );
+        assert_eq!(seen.bytes.len(), MUX_DOWN_FRAMES * (8 + payload.len()));
+    }
+
+    /// A tunnel carrier gets the whole batch in one vectored call, so its writer can seal the
+    /// contiguous stream rather than one frame at a time.
+    #[test]
+    fn a_tunnel_mux_batch_hands_every_frame_over_in_one_call() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Parts::default()));
+        let wire = MuxWire::Tunnel(crate::reverse::Tunnel::new(
+            Box::new(std::io::empty()),
+            Box::new(BatchSink {
+                parts: std::sync::Arc::clone(&seen),
+            }),
+            std::sync::Arc::new(|| {}),
+        ));
+        let payload: Vec<u8> = (0..8 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let heads = [0xAAu8; MUX_DOWN_FRAMES * 8];
+        let mut parts: [&[u8]; MUX_DOWN_PARTS] = [NO_PARTS; MUX_DOWN_PARTS];
+        for i in 0..MUX_DOWN_FRAMES {
+            parts[2 * i] = &heads[i * 8..(i + 1) * 8];
+            parts[2 * i + 1] = &payload;
+        }
+        assert!(wire.write_batch(&parts));
+        let seen = seen.lock().expect("the recorder");
+        assert_eq!(seen.calls, 1, "the tunnel carrier gets one call per batch");
+        assert_eq!(
+            seen.bases.len(),
+            MUX_DOWN_PARTS,
+            "every head and payload reaches the carrier in one vector"
         );
         assert_eq!(seen.bytes.len(), MUX_DOWN_FRAMES * (8 + payload.len()));
     }

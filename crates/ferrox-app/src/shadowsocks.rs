@@ -956,15 +956,53 @@ impl<W: Write> Write for SsMuxWriter<W> {
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
-        let mut total = 0;
-        for buf in bufs {
-            if buf.is_empty() {
-                continue;
+        if matches!(&self.send, Uplink::Stream(_)) {
+            let mut total = 0;
+            for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
+                self.write(buf)?;
+                total += buf.len();
             }
-            self.write(buf)?;
-            total += buf.len();
+            return Ok(total);
         }
-        Ok(total)
+        let mut at = 0usize;
+        let mut offset = 0usize;
+        let mut total = 0usize;
+        loop {
+            while at < bufs.len() && offset >= bufs[at].len() {
+                at += 1;
+                offset = 0;
+            }
+            if at == bufs.len() {
+                return Ok(total);
+            }
+            let mut chunks = 0usize;
+            let mut tail = 0usize;
+            while chunks < CHUNKS_PER_BATCH {
+                while at < bufs.len() && offset >= bufs[at].len() {
+                    at += 1;
+                    offset = 0;
+                }
+                let Some(part) = bufs.get(at) else {
+                    break;
+                };
+                let room = MAX_CHUNK - tail;
+                let take = room.min(part.len() - offset);
+                let slot = chunks * SLOT + SEAL_HEAD + tail;
+                self.buf[slot..slot + take].copy_from_slice(&part[offset..offset + take]);
+                offset += take;
+                tail += take;
+                if tail == MAX_CHUNK {
+                    chunks += 1;
+                    tail = 0;
+                }
+            }
+            let n = chunks * MAX_CHUNK + tail;
+            if n == 0 {
+                return Ok(total);
+            }
+            seal_all(&mut self.send, &mut self.buf, n, &mut self.writer)?;
+            total += n;
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3360,6 +3398,62 @@ mod tests {
         assert_eq!(
             seen, one_by_one,
             "a batch is the chunks written one at a time"
+        );
+    }
+
+    /// A mux batch handed to a sealed carrier is the contiguous stream one chunked write seals:
+    /// the parts are tiled into [`CHUNKS_PER_BATCH`] slots, so a 64 KiB batch costs two sealed
+    /// writes and the bytes are exactly the same stream a single larger write would produce.
+    #[test]
+    fn a_sealed_mux_batch_seals_as_one_contiguous_stream() {
+        let salt = [7u8; SALT_LEN];
+        let method = Method::Aes256Gcm;
+        let password = "an-example-shared-password";
+        let head = [0xAAu8; 8];
+        let payload: Vec<u8> = (0..8 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let mut plain = Vec::new();
+        let mut parts: Vec<IoSlice<'_>> = Vec::new();
+        for _ in 0..8 {
+            parts.push(IoSlice::new(&head));
+            parts.push(IoSlice::new(&payload));
+            plain.extend_from_slice(&head);
+            plain.extend_from_slice(&payload);
+        }
+        let mut seen = Vec::new();
+        let mut writer = SsMuxWriter::new(
+            Vectored {
+                seen: &mut seen,
+                writes: 0,
+                bases: Vec::new(),
+            },
+            Uplink::Aead(Cipher::new(method, password, &salt).expect("derives")),
+        );
+        assert_eq!(
+            writer.write_vectored(&parts).expect("seals"),
+            plain.len(),
+            "every plaintext byte is consumed"
+        );
+        let Vectored { seen, writes, .. } = writer.writer;
+        assert_eq!(
+            writes, 2,
+            "four full chunks and a 68-byte tail leave in two vectored writes"
+        );
+        let sealed = seen.to_vec();
+        let mut expected = Vec::new();
+        let mut again = Uplink::Aead(Cipher::new(method, password, &salt).expect("derives"));
+        let mut rest = &plain[..];
+        while !rest.is_empty() {
+            let take = rest.len().min(MAX_CHUNK * CHUNKS_PER_BATCH);
+            let mut buf = vec![0u8; BATCH];
+            for (i, byte) in rest[..take].iter().enumerate() {
+                buf[SEAL_HEAD + (i / MAX_CHUNK) * SLOT + (i % MAX_CHUNK)] = *byte;
+            }
+            seal_all(&mut again, &mut buf, take, &mut expected).expect("seals");
+            rest = &rest[take..];
+        }
+        assert_eq!(
+            sealed, expected,
+            "the parts are the contiguous stream a chunked write seals"
         );
     }
 
