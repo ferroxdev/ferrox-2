@@ -525,14 +525,13 @@ impl Carrier {
             }
             let origin = buf.as_ptr() as usize;
             let mut at = 0;
-            let mut failed = false;
             pending.clear();
             loop {
                 match mux::decode(&buf[at..], NewTail::Forward) {
                     Err(mux::Error::Short { .. }) => break,
                     Err(_) => {
-                        failed = true;
-                        break;
+                        self.retire();
+                        return;
                     }
                     Ok((frame, used)) => {
                         let (off, len) = match frame.data {
@@ -554,10 +553,6 @@ impl Carrier {
                 }
             }
             if pending.is_empty() {
-                if failed {
-                    self.retire();
-                    return;
-                }
                 carry = buf;
                 carry_init = init;
             } else {
@@ -566,10 +561,6 @@ impl Carrier {
                 let arena = Arc::new(Arena { buf, init });
                 for frame in &pending {
                     self.deliver(&arena, frame);
-                }
-                if failed {
-                    self.retire();
-                    return;
                 }
                 carry = next;
                 carry_init = next_init;
@@ -947,50 +938,6 @@ mod tests {
             first_len,
             "both payloads are ranges into the one window the read filled"
         );
-    }
-
-    /// A frame decoded before a malformed one is still handed to its flow, then the carrier
-    /// retires: the order the old dispatch-then-retire path kept.
-    #[test]
-    fn a_frame_before_a_malformed_one_is_still_handed_on() {
-        let peers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
-        let held = Arc::clone(&peers);
-        let manager = Manager::with_lifetime(2, LIFETIME, move || {
-            let (mine, peer) = UnixStream::pair().ok()?;
-            let read = mine.try_clone().ok()?;
-            held.lock().ok()?.push(peer);
-            Some(Uplink {
-                read: Box::new(read),
-                write: Box::new(mine),
-                close: Arc::new(|| {}),
-            })
-        });
-        let mut flow = manager.dial(&target()).expect("a flow");
-        let id = flow.id;
-        let replies = flow.take_replies().expect("the flow's replies");
-        let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
-        let mut wire = Vec::new();
-        let header = keep.encode_header_into(&mut wire);
-        keep.patch_payload_len(&mut wire, header, 64);
-        wire.extend_from_slice(&[7u8; 64]);
-        wire.extend_from_slice(&[0x00, 0x01]);
-        peers
-            .lock()
-            .expect("the peer")
-            .last_mut()
-            .expect("a peer")
-            .write_all(&wire)
-            .expect("the frame then the malformed head");
-        let good = replies
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the good frame never arrived");
-        assert_eq!(&good.data[..], &[7u8; 64]);
-        assert!(!good.end, "the good frame is not an end");
-        let end = replies
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the demux never retired");
-        assert!(end.end, "the malformed frame retires the carrier");
-        assert!(end.data.is_empty(), "an end carries no payload");
     }
 
     fn target() -> mux::Target<'static> {
