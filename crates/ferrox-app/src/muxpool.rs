@@ -31,12 +31,15 @@ pub(crate) struct Uplink {
     pub(crate) close: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// A reply payload: the default copy path owns a `Vec`; the `mux-zero-copy` feature hands a range
-/// into the demux's shared read window instead, trading a little peak RSS for one copy fewer.
+/// A reply payload: the default copy path owns a `Vec`; the `mux-zero-copy` feature shares one read
+/// window with every reply in it, and keeps a carrier that owns no shared window as `Owned`.
 #[cfg(not(feature = "mux-zero-copy"))]
 pub(crate) type Payload = Vec<u8>;
 #[cfg(feature = "mux-zero-copy")]
-pub(crate) type Payload = Slice;
+pub(crate) enum Payload {
+    Owned(Vec<u8>),
+    Shared(Slice),
+}
 
 #[cfg(not(feature = "mux-zero-copy"))]
 pub(crate) fn payload(buf: Vec<u8>) -> Payload {
@@ -44,7 +47,7 @@ pub(crate) fn payload(buf: Vec<u8>) -> Payload {
 }
 #[cfg(feature = "mux-zero-copy")]
 pub(crate) fn payload(buf: Vec<u8>) -> Payload {
-    Slice::from(buf)
+    Payload::Owned(buf)
 }
 
 /// What one demuxed frame hands its flow.
@@ -121,24 +124,6 @@ pub(crate) struct Slice {
 }
 
 #[cfg(feature = "mux-zero-copy")]
-impl Slice {
-    fn empty() -> Self {
-        static EMPTY: OnceLock<Arc<Arena>> = OnceLock::new();
-        Self {
-            arena: EMPTY
-                .get_or_init(|| {
-                    Arc::new(Arena {
-                        buf: Vec::new(),
-                        init: 0,
-                    })
-                })
-                .clone(),
-            range: 0..0,
-        }
-    }
-}
-
-#[cfg(feature = "mux-zero-copy")]
 impl std::ops::Deref for Slice {
     type Target = [u8];
 
@@ -148,12 +133,13 @@ impl std::ops::Deref for Slice {
 }
 
 #[cfg(feature = "mux-zero-copy")]
-impl From<Vec<u8>> for Slice {
-    fn from(buf: Vec<u8>) -> Self {
-        let init = buf.len();
-        Self {
-            range: 0..buf.len(),
-            arena: Arc::new(Arena { buf, init }),
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(buf) => &buf[..],
+            Self::Shared(slice) => &slice[..],
         }
     }
 }
@@ -569,7 +555,7 @@ impl Carrier {
                     #[cfg(not(feature = "mux-zero-copy"))]
                     data: Vec::new(),
                     #[cfg(feature = "mux-zero-copy")]
-                    data: Slice::empty(),
+                    data: Payload::Owned(Vec::new()),
                     end: true,
                 });
             }
@@ -765,10 +751,10 @@ impl Carrier {
         match sink {
             Sink::Tcp(sender, closed) => {
                 let msg = Msg {
-                    data: Slice {
+                    data: Payload::Shared(Slice {
                         arena: Arc::clone(arena),
                         range: frame.off..frame.off + frame.len,
-                    },
+                    }),
                     end: frame.status == mux::Status::End,
                 };
                 // A full channel is the app not draining yet: park the demux, so the carrier's own window carries the back-pressure instead of a dropped reply ending the download.
