@@ -388,7 +388,11 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # branch rebased onto ce26e56: 256 hellos, 10 instructions fewer than the 349989
 # the hello gate left, same bytes, same draws, same writes. ops.yml run
 # 44245430676.
-ferrox_core::finalmask::tests::merged_hello_probe 371996 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
+# Re-blessed 382492 after d962a310 added the zero-width hello cut skip (an empty
+# record is refused): the same 256 hellos now run the `to == from` test and the
+# segment bump on every cut, same bytes, same draws, same writes. The row was
+# 371996 from b5b89423; this is the audit fix's own cost. ops.yml run 46924866804.
+ferrox_core::finalmask::tests::merged_hello_probe 382492 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
 # through `spare_capacity_mut` and one `copy_nonoverlapping` per field so no
