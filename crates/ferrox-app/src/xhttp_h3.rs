@@ -2415,11 +2415,11 @@ enum Rebound {
     Failed,
 }
 
-fn record_rebind(result: quic::Rebind, generation: &mut u64, now: u64) -> Rebound {
+fn record_rebind(result: &quic::Rebind, generation: &mut u64, now: u64) -> Rebound {
     match result {
         quic::Rebind::Moved(at) => {
             *generation = now;
-            Rebound::Moved(at)
+            Rebound::Moved(*at)
         }
         quic::Rebind::Same | quic::Rebind::Unsupported => {
             *generation = now;
@@ -2455,7 +2455,7 @@ fn pump_connection(
             && let Ok(mut conn) = conn.lock()
         {
             match record_rebind(
-                quic::rebind_path(&mut conn, sock, peer),
+                &quic::rebind_path(&mut conn, sock, peer),
                 &mut generation,
                 now,
             ) {
@@ -2649,12 +2649,12 @@ mod tests {
     fn a_rebind_retry_leaves_the_generation_pending() {
         let mut generation = 7;
         assert_eq!(
-            record_rebind(quic::Rebind::Retry, &mut generation, 8),
+            record_rebind(&quic::Rebind::Retry, &mut generation, 8),
             Rebound::Retry
         );
         assert_eq!(generation, 7, "a retry is not a settled route");
         assert_eq!(
-            record_rebind(quic::Rebind::Same, &mut generation, 8),
+            record_rebind(&quic::Rebind::Same, &mut generation, 8),
             Rebound::Settled
         );
         assert_eq!(generation, 8, "a settled route records the generation");

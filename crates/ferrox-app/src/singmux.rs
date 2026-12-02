@@ -1484,13 +1484,7 @@ impl Inner {
                         let delta = i64::from(
                             u32::from_be_bytes(body[..4].try_into().unwrap()) & 0x7fff_ffff,
                         );
-                        let ok = delta > 0
-                            && if id == 0 {
-                                self.connection_window.add_within(delta, H2_MAX_WINDOW)
-                            } else {
-                                self.add_window_within(id, delta, H2_MAX_WINDOW)
-                            };
-                        if !ok {
+                        if !self.h2_window(id, delta) {
                             self.dead.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -1537,6 +1531,17 @@ impl Inner {
                 h2::T_GOAWAY => return,
                 _ => {}
             }
+        }
+    }
+
+    fn h2_window(&self, id: u32, delta: i64) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        if id == 0 {
+            self.connection_window.add_within(delta, H2_MAX_WINDOW)
+        } else {
+            self.add_window_within(id, delta, H2_MAX_WINDOW)
         }
     }
 
