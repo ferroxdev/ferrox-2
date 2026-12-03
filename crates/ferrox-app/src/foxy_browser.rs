@@ -253,6 +253,21 @@ mod tests {
     }
 
     #[test]
+    fn a_code_query_is_the_exact_parameter() {
+        assert_eq!(
+            parse_code(
+                "https://vpn.mozilla.org/oauth/success?response_code=wrongCODE&code=abcDEF123&state=x"
+            )
+            .as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success?response_code=abcDEF123"),
+            None
+        );
+    }
+
+    #[test]
     fn the_start_url_names_the_method_and_the_agent() {
         let path = login_path("ch");
         assert!(path.contains("code_challenge=ch"), "{path}");

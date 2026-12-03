@@ -993,4 +993,92 @@ mod tests {
         );
         assert_eq!(relay.port(), 8080);
     }
+
+    /// A transport whose one named write returns `WouldBlock`, so the handshake write path is
+    /// the thing under test rather than the scripted reply.
+    struct Stalls {
+        inner: Script,
+        stall_on: usize,
+        writes: usize,
+    }
+
+    impl Read for Stalls {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for Stalls {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.writes == self.stall_on {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn a_stalled_greeting_write_is_retried() {
+        let mut stream = Stalls {
+            inner: Script::new(vec![5, 0]),
+            stall_on: 1,
+            writes: 0,
+        };
+        assert!(Session::open(&mut stream, &Credential::default()).is_some());
+    }
+
+    #[test]
+    fn a_stalled_credential_write_is_retried() {
+        let credential = Credential {
+            user: "u".to_owned(),
+            pass: "p".to_owned(),
+        };
+        let mut stream = Stalls {
+            inner: Script::new(vec![5, 2, 1, 0]),
+            stall_on: 2,
+            writes: 0,
+        };
+        assert!(Session::open(&mut stream, &credential).is_some());
+    }
+
+    #[test]
+    fn a_stalled_request_write_is_retried() {
+        let mut stream = Stalls {
+            inner: Script::new(vec![5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 0]),
+            stall_on: 2,
+            writes: 0,
+        };
+        let mut session = Session::open(&mut stream, &Credential::default()).expect("a session");
+        assert!(session
+            .connect(&Destination::V4([127, 0, 0, 1], 80))
+            .is_some());
+    }
+
+    #[test]
+    fn a_socks4_field_with_an_embedded_nul_is_refused() {
+        let (client, _written) = pair(|server, _seen| {
+            server
+                .write_all(&[0, 90, 0, 0, 0, 0, 0, 0])
+                .expect("the granted reply");
+        });
+        let credential = Credential {
+            user: "u\0wrong.example".to_owned(),
+            pass: String::new(),
+        };
+        let mut session = Session::open4(client);
+        assert!(
+            session
+                .connect4(
+                    &Destination::Name("right.example", 80),
+                    &credential
+                )
+                .is_none(),
+            "a NUL in the user would move the SOCKS4a destination"
+        );
+    }
 }

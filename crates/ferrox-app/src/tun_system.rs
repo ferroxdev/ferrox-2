@@ -1283,4 +1283,60 @@ mod tests {
         );
         assert_eq!(nat_peer("fdfe:dcba:9876::1".parse().unwrap(), 128), None);
     }
+
+    #[test]
+    fn a_client_half_close_keeps_the_fallback_until_the_server_closes() {
+        let local = Ipv4Addr::new(198, 18, 0, 1);
+        let peer = Ipv4Addr::new(198, 18, 0, 2);
+        let remote = Ipv4Addr::new(203, 0, 113, 7);
+        let mut nat = Nat::new(local.into(), peer.into(), 40_000, true);
+        let now = Instant::now();
+        for offset in 0..NAT_MAX {
+            let port = NAT_PORT_BASE + offset as u16;
+            nat.ports.insert(
+                port,
+                Mapping {
+                    key: FlowKey {
+                        source: local.into(),
+                        source_port: offset as u16,
+                        destination: remote.into(),
+                        destination_port: 443,
+                    },
+                    accepted: false,
+                    closed: false,
+                    generation: 0,
+                    last: now,
+                },
+            );
+        }
+        let mut syn = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut syn) == Outcome::UnhandledTcp);
+        let mut client_fin = ipv4_packet(local, remote, 1234, 443, FLAG_FIN | FLAG_ACK);
+        assert!(nat.rewrite(&mut client_fin) == Outcome::UnhandledTcp);
+        let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(
+            nat.rewrite(&mut replacement) == Outcome::UnhandledTcp,
+            "the server still owns the flow after the client half-closes"
+        );
+        let mut server_fin = ipv4_packet(remote, local, 443, 1234, FLAG_FIN | FLAG_ACK);
+        assert!(nat.rewrite(&mut server_fin) == Outcome::UnhandledTcp);
+        let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut replacement) == Outcome::Handled);
+    }
+
+    #[test]
+    fn an_ipv6_extension_header_is_walked_before_the_tcp_header() {
+        let source = Ipv6Addr::LOCALHOST;
+        let destination = "2001:db8::1".parse().expect("address");
+        let base = ipv6_packet(source, destination, 1234, 443, FLAG_SYN);
+        let mut packet = base[..40].to_vec();
+        packet[6] = 60;
+        packet[4..6].copy_from_slice(&28u16.to_be_bytes());
+        packet.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        packet.extend_from_slice(&base[40..]);
+        let view = tcp_view(&packet).expect("the extension is walked");
+        assert_eq!(view.l4, 48);
+        assert_eq!(view.source_port, 1234);
+        assert_eq!(view.destination_port, 443);
+    }
 }
