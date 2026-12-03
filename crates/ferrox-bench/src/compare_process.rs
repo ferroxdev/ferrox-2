@@ -185,6 +185,17 @@ fn insert_startup_and_setup(cell: &mut Json, run: &Run) {
         "startup_rss_mib",
         startup_rss.map_or(Json::Null, |kib| Json::Num(kib as f64 / 1024.0)),
     );
+    let startup_pss = run
+        .outcome
+        .samples
+        .iter()
+        .filter(|(phase, _)| *phase == parity::Phase::Startup)
+        .filter_map(|(_, sample)| sample.pss_kib)
+        .max();
+    cell.insert(
+        "startup_pss_mib",
+        startup_pss.map_or(Json::Null, |kib| Json::Num(kib as f64 / 1024.0)),
+    );
     let mut setups: Vec<u128> = run
         .outcome
         .setup
@@ -223,6 +234,7 @@ fn run_cell_json(run: &Run) -> Json {
         io.map_or(Json::Null, |(_, bytes)| Json::Num(bytes)),
     );
     cell.insert("rss_mib", Json::Num(run.rss_mib()));
+    cell.insert("pss_mib", run.pss_mib().map_or(Json::Null, Json::Num));
     cell.insert("cpu_millis", Json::Num(run.outcome.cpu_millis as f64));
     cell.insert(
         "threads_peak",
@@ -291,6 +303,10 @@ fn run_cell_json(run: &Run) -> Json {
         item.insert(
             "rss_mib",
             run.server_peak_rss_mib().map_or(Json::Null, Json::Num),
+        );
+        item.insert(
+            "pss_mib",
+            run.server_peak_pss_mib().map_or(Json::Null, Json::Num),
         );
         item
     });
@@ -961,9 +977,9 @@ impl Comparison {
         let _ = writeln!(s, "\n### Medians over {} repeats\n", self.repeats);
         let _ = writeln!(
             s,
-            "| engine | throughput MiB/s | vs one-hop ceiling | cpu ms/GiB | peak RSS MiB | setup median us |"
+            "| engine | throughput MiB/s | vs one-hop ceiling | cpu ms/GiB | peak RSS MiB | peak PSS MiB | setup median us |"
         );
-        let _ = writeln!(s, "| --- | ---: | ---: | ---: | ---: | ---: |");
+        let _ = writeln!(s, "| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
         for entry in &self.by_engine {
             let m = self.medians(entry.engine);
             let cell = |values: &[f64], median: f64, places: usize| -> String {
@@ -976,9 +992,12 @@ impl Comparison {
             let bound = self.ceiling_fraction(m.throughput);
             let cpu = cell(&m.cpu_cells, m.cpu, 2);
             let rss = cell(&m.rss_cells, m.rss, 1);
+            let pss = m
+                .pss
+                .map_or_else(|| "\u{2014}".to_owned(), |pss| cell(&m.pss_cells, pss, 1));
             let _ = writeln!(
                 s,
-                "| {} | {throughput} | {bound} | {cpu} | {rss} | {} |",
+                "| {} | {throughput} | {bound} | {cpu} | {rss} | {pss} | {} |",
                 entry.engine, m.setup
             );
         }
@@ -1182,6 +1201,9 @@ impl Comparison {
         let throughput: Vec<f64> = runs.iter().map(Run::throughput_mib_s).collect();
         let cpu: Vec<f64> = runs.iter().map(Run::cpu_millis_per_gib).collect();
         let rss: Vec<f64> = runs.iter().map(Run::rss_mib).collect();
+        let pss_samples: Vec<f64> = runs.iter().filter_map(Run::pss_mib).collect();
+        let pss =
+            (!runs.is_empty() && pss_samples.len() == runs.len()).then(|| median_of(&pss_samples));
         let mut setup_samples: Vec<u128> = runs
             .iter()
             .flat_map(|r| r.outcome.setup.iter().map(|s| s.total_us))
@@ -1191,10 +1213,16 @@ impl Comparison {
             throughput: median_of(&throughput),
             cpu: median_of(&cpu),
             rss: median_of(&rss),
+            pss,
             setup: parity::median(&setup_samples),
             throughput_cells: throughput,
             cpu_cells: cpu,
             rss_cells: rss,
+            pss_cells: if pss.is_some() {
+                pss_samples
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -1221,10 +1249,12 @@ struct Medians {
     throughput: f64,
     cpu: f64,
     rss: f64,
+    pss: Option<f64>,
     setup: u128,
     throughput_cells: Vec<f64>,
     cpu_cells: Vec<f64>,
     rss_cells: Vec<f64>,
+    pss_cells: Vec<f64>,
 }
 
 fn median_of(values: &[f64]) -> f64 {
@@ -1553,6 +1583,7 @@ pub fn revalidate(result_path: &Path, repeat: usize) -> Result<Run, Error> {
     let cpu_millis = num("cpu_millis")?;
     check_derived(&root, bytes_sent + bytes_received, seconds, cpu_millis)?;
     check_samples(&root, cpu_millis)?;
+    check_pss(&root)?;
     check_split(&root, cpu_millis)?;
     check_io(&root, bytes_sent + bytes_received)?;
 
@@ -1599,6 +1630,7 @@ pub fn revalidate(result_path: &Path, repeat: usize) -> Result<Run, Error> {
             ),
             setup,
             peak_rss_kib: num("peak_rss_kib")? as u64,
+            peak_pss_kib: optional("peak_pss_kib"),
             cpu_millis: cpu_millis as u64,
             user_millis: optional("cpu_user_millis"),
             sys_millis: optional("cpu_sys_millis"),
@@ -1653,6 +1685,7 @@ fn read_server(root: &Json, moved: f64) -> Result<Option<parity::Server>, Error>
         user_millis: optional("cpu_user_millis"),
         sys_millis: optional("cpu_sys_millis"),
         peak_rss_kib: num("peak_rss_kib")? as u64,
+        peak_pss_kib: optional("peak_pss_kib"),
         threads_peak: server
             .get("threads_peak")
             .and_then(Json::as_num)
@@ -1731,6 +1764,38 @@ fn check_samples(root: &Json, cpu_millis: f64) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+fn check_pss(root: &Json) -> Result<(), Error> {
+    let samples = root
+        .get("samples")
+        .and_then(Json::as_arr)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("pss_kib").and_then(Json::as_num))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let reported = root.get("peak_pss_kib").and_then(Json::as_num);
+    match (samples.is_empty(), reported) {
+        (true, None) => Ok(()),
+        (true, Some(_)) => Err(Error::Invalid(
+            "result.json reports `peak_pss_kib` without any `pss_kib` samples".into(),
+        )),
+        (false, None) => Err(Error::Invalid(
+            "result.json carries pss samples but no `peak_pss_kib`".into(),
+        )),
+        (false, Some(reported)) => {
+            let peak = samples.iter().copied().fold(0.0f64, f64::max);
+            if (peak - reported).abs() > 1e-6 * peak.max(1.0) {
+                return Err(Error::Invalid(format!(
+                    "peak_pss_kib {reported} does not match the samples' maximum {peak}"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The split is the same cpu counted twice, and every source that reports it rounds once per half,
@@ -1850,6 +1915,7 @@ fn read_samples(root: &Json) -> Vec<(parity::Phase, crate::ps::Sample)> {
                         crate::ps::Sample {
                             elapsed_ms: read("elapsed_ms") as u128,
                             rss_kib: read("rss_kib") as u64,
+                            pss_kib: item.get("pss_kib").and_then(Json::as_num).map(|n| n as u64),
                             cpu_millis: read("cpu_millis") as u64,
                             user_millis: item
                                 .get("user_millis")
@@ -2078,6 +2144,7 @@ mod tests {
                 wall: std::time::Duration::from_secs(1),
                 setup: Vec::new(),
                 peak_rss_kib: rss_kib,
+                peak_pss_kib: None,
                 cpu_millis,
                 user_millis: Some(cpu_millis * 2 / 3),
                 sys_millis: Some(cpu_millis - cpu_millis * 2 / 3),
