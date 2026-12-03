@@ -1231,10 +1231,7 @@ impl H2Connection {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<Reply, String> {
-        use crate::h2::{
-            F_ACK, F_END, F_END_HEADERS, F_PADDED, F_PRIORITY, T_CONT, T_DATA, T_GOAWAY, T_HEADERS,
-            T_PING, T_RST, T_SETTINGS, T_WINDOW, block_encode, frame_head, read_head_bounded,
-        };
+        use crate::h2::{F_END, F_END_HEADERS, T_DATA, T_HEADERS, block_encode, frame_head};
         let authority = endpoint.host_header();
         let mut fields: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::with_capacity(headers.len() + 5);
         fields.push((Cow::Borrowed(":method"), Cow::Borrowed(method)));
@@ -1296,7 +1293,7 @@ impl H2Connection {
 /// Read one stream's reply over a carrier that may split headers across frames or end the stream on a header frame.
 #[allow(clippy::too_many_lines)]
 fn read_h2_reply<R: std::io::Read + std::io::Write>(
-    tls: &mut R,
+    mut tls: &mut R,
     decoder: &mut crate::h2::Decoder,
     stream: u32,
     host: &str,
@@ -1988,7 +1985,8 @@ mod tests {
             Decoder, F_END, F_END_HEADERS, T_CONT, T_HEADERS, block_encode, frame_head,
         };
         let block = block_encode(&[(":status", "200")]);
-        let mut wire = frame_head(0, T_HEADERS, F_END, 1);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_HEADERS, F_END, 1));
         wire.extend_from_slice(&frame_head(block.len(), T_CONT, F_END_HEADERS, 1));
         wire.extend_from_slice(&block);
         let mut frames = Frames::new(wire);
@@ -2000,7 +1998,8 @@ mod tests {
     #[test]
     fn data_before_headers_is_refused() {
         use crate::h2::{Decoder, F_END, T_DATA, frame_head};
-        let mut wire = frame_head(1, T_DATA, F_END, 1);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(1, T_DATA, F_END, 1));
         wire.push(b'x');
         let mut frames = Frames::new(wire);
         let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
