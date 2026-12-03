@@ -3978,15 +3978,14 @@ fn demux(
                     }
                 }
             }
-            quic::Drain::Empty => {}
             quic::Drain::Unbatchable => {
                 let Ok((n, from)) = demux.sock.recv_from(&mut buf) else {
                     continue;
                 };
                 demux.one(&mut buf[..n], from);
             }
-            // A socket that coalesces must not be read one segment wide.
-            quic::Drain::Unreadable => {}
+            // An empty queue is the socket's own arm expiring; a coalescing socket that failed its batched read must not be read one segment wide, so it retries the batch next turn.
+            quic::Drain::Empty | quic::Drain::Unreadable => {}
         }
     }
 }
