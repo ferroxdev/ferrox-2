@@ -2,10 +2,64 @@
 set -euo pipefail
 
 mode="${1:?usage: count-ops.sh report|report-file|check ...}"
-command -v valgrind >/dev/null || { echo "count-ops: valgrind not installed (apt-get install valgrind strace / brew install valgrind)" >&2; exit 2; }
 
 # The shipping profile strips symbols for size, and callgrind can only name frames a symbol table carries; a test binary is never shipped.
 export CARGO_PROFILE_RELEASE_STRIP=none
+
+frame_total() {
+    local symbol="$1"
+    shift
+    python3 - "$@" "$symbol" <<'EOF'
+import sys
+
+def frame_name(line):
+    rest = line[3:]
+    if rest.startswith("("):
+        return rest.split(")", 1)[-1]
+    return rest
+
+row = sys.argv[-1].replace("<", "").replace(">", "")
+total = 0
+for path in sys.argv[1:-1]:
+    active = False
+    with open(path, errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("fn="):
+                name = frame_name(line).replace("<", "").replace(">", "").strip()
+                active = name == row
+            elif active:
+                fields = line.split()
+                if len(fields) >= 2 and fields[0].isdigit() and fields[1].lstrip("-").isdigit():
+                    total += int(fields[1])
+print(total)
+EOF
+}
+
+if [[ "${mode}" == "--selftest" ]]; then
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    cat >"$tmp/callgrind.1" <<'EOF'
+fn=(1) proxy::decode_trojan_request
+1 100
+fn=(2) proxy::decode_trojan_request_index
+1 900
+fn=(3) <ferrox_core::b64::Decoder>::new
+1 7
+fn=proxy::decode_trojan_request
+1 50
+EOF
+    total="$(frame_total "proxy::decode_trojan_request" "$tmp/callgrind.1")"
+    [[ "$total" == "150" ]] ||
+        { echo "count-ops selftest: wrapper total $total, expected 150" >&2; exit 1; }
+    total="$(frame_total "ferrox_core::b64::Decoder::new" "$tmp/callgrind.1")"
+    [[ "$total" == "7" ]] ||
+        { echo "count-ops selftest: bracket total $total, expected 7" >&2; exit 1; }
+    echo "count-ops selftest: ok"
+    exit 0
+fi
+
+command -v valgrind >/dev/null || { echo "count-ops: valgrind not installed (apt-get install valgrind strace / brew install valgrind)" >&2; exit 2; }
 
 outdir="$(mktemp -d)"
 trap 'rm -rf "$outdir"' EXIT
@@ -95,24 +149,7 @@ ir_of() {
     local total
     # callgrind names a frame for an associated function `<Type>::method`, so a row that
     # writes the rustc path `Type::method` finds no frame unless both sides drop the brackets.
-    total="$(python3 - "${profiles[@]}" "$symbol" <<'EOF'
-import sys
-row = sys.argv[-1].replace("<", "").replace(">", "")
-total = 0
-for path in sys.argv[1:-1]:
-    active = False
-    with open(path, errors="ignore") as f:
-        for line in f:
-            line = line.strip()
-            if line.startswith("fn="):
-                active = row in line.replace("<", "").replace(">", "")
-            elif active:
-                fields = line.split()
-                if len(fields) >= 2 and fields[0].isdigit() and fields[1].lstrip("-").isdigit():
-                    total += int(fields[1])
-print(total)
-EOF
-)"
+    total="$(frame_total "$symbol" "${profiles[@]}")"
     # A zero total means no frame was ever active for the symbol, not that the call happened and cost nothing.
     [ "${total:-0}" != "0" ] || {
         echo "count-ops: no frame for symbol: $symbol" >&2

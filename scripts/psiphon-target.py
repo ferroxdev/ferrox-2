@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 
 MEEK_PROTOCOLS = {
@@ -142,8 +143,6 @@ def entry(state, host, selected_port, protocol):
 
 
 def selftest():
-    import tempfile
-
     servers = [
         {
             "ipAddress": "192.0.2.1",
@@ -319,7 +318,47 @@ def selftest():
         }
     finally:
         os.unlink(log)
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "config.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"keep": True}, handle)
+        write_config(path, {"keep": False})
+        with open(path, encoding="utf-8") as handle:
+            assert json.load(handle) == {"keep": False}
+        assert sorted(os.listdir(directory)) == ["config.json"]
+
+        class Unserializable:
+            pass
+
+        try:
+            write_config(path, {"bad": Unserializable()})
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("a failed write must raise")
+        with open(path, encoding="utf-8") as handle:
+            assert json.load(handle) == {"keep": False}
+        assert sorted(os.listdir(directory)) == ["config.json"]
+
     print("psiphon-target selftest: ok")
+
+
+def write_config(path, config):
+    directory = os.path.dirname(os.path.abspath(path))
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, delete=False
+    )
+    try:
+        with handle:
+            json.dump(config, handle)
+        os.replace(handle.name, path)
+    except BaseException:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
 
 
 def main():
@@ -361,8 +400,7 @@ def main():
         return 1
     config["TargetServerEntry"], protocol = target
     config["LimitTunnelProtocols"] = [protocol]
-    with open(args.config, "w", encoding="utf-8") as handle:
-        json.dump(config, handle)
+    write_config(args.config, config)
     print(f"psiphon-target: pinned the reference to {picked[0]}:{picked[1]} over {protocol}")
     return 0
 

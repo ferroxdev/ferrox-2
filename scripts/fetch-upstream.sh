@@ -94,6 +94,11 @@ fetch_one() {
         echo BAD >"$verdict"
         return 1
       fi
+      if [[ "$replace" == "0" && ! -L "$dir" && -e "$dir" && ! -d "$dir/.git" ]]; then
+        echo "::error::$name is not a checkout; refusing to delete it without --replace"
+        echo BAD >"$verdict"
+        return 1
+      fi
       rm -rf "$dir"
       git init --quiet "$dir"
       fetched_from=""
@@ -391,6 +396,22 @@ EOF
   run_all || notes="$notes clearing the notes did not let the move run;"
   [[ "$(git -C upstream/alpha rev-parse HEAD)" == "$rev3" ]] ||
     notes="$notes alpha did not reach its new pin once the notes were cleared;"
+
+  # A directory that is not a checkout is a reader's notes too: refuse it unless replace.
+  rm -rf upstream/alpha
+  mkdir -p upstream/alpha
+  echo "hand notes" >upstream/alpha/notes.md
+  local not_checkout=0
+  run_all || not_checkout=1
+  [[ "$not_checkout" == 1 ]] ||
+    notes="$notes a non-checkout directory was deleted without --replace;"
+  [[ -f upstream/alpha/notes.md ]] ||
+    notes="$notes the refusal deleted a non-checkout directory;"
+  replace=1
+  run_all || notes="$notes --replace did not replace a non-checkout directory;"
+  replace=0
+  [[ -d upstream/alpha/.git ]] ||
+    notes="$notes --replace left a non-checkout directory;"
 
   # --replace is the artifact handoff's opt-in: the tree it names is disposable.
   echo four >"$src/file.txt"

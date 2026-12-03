@@ -19,6 +19,7 @@ TOLERANCE = 0.05
 CHANGE_THRESHOLD = 0.10
 
 COMPARE_METRICS = {
+    "latency_us": ("latency", "us", "lower"),
     "throughput_mib_s": ("throughput", "MiB/s", "higher"),
     "cpu_millis_per_gib": ("CPU per GiB", "ms/GiB", "lower"),
     "rss_mib": ("peak RSS", "MiB", "lower"),
@@ -263,6 +264,19 @@ def selftest():
     assert verdict_for((1.06, 1.10), "lower") == "better"
     assert verdict_for((0.96, 1.04), "lower") == "within-noise"
     assert verdict_for(None, "higher") == "unproven"
+    assert change_for("latency_us", 100, 200)["verdict"] == "regression"
+    before = {
+        "scenarios": [
+            {"id": "a", "medians": {"x": {"latency_us": 100.0, "throughput_mib_s": 10.0}}}
+        ]
+    }
+    after = {
+        "scenarios": [
+            {"id": "a", "medians": {"x": {"latency_us": 200.0, "throughput_mib_s": 10.0}}}
+        ]
+    }
+    changed = [change["metric"] for change in compare_results(after, before)]
+    assert changed == ["latency_us"]
     print("benchstats: selftest ok")
     return 0
 
