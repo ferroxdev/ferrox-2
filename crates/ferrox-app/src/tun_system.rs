@@ -1313,6 +1313,7 @@ mod tests {
         assert!(nat.rewrite(&mut syn) == Outcome::UnhandledTcp);
         let mut client_fin = ipv4_packet(local, remote, 1234, 443, FLAG_FIN | FLAG_ACK);
         assert!(nat.rewrite(&mut client_fin) == Outcome::UnhandledTcp);
+        nat.ports.remove(&NAT_PORT_BASE);
         let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
         assert!(
             nat.rewrite(&mut replacement) == Outcome::UnhandledTcp,
@@ -1320,6 +1321,7 @@ mod tests {
         );
         let mut server_fin = ipv4_packet(remote, local, 443, 1234, FLAG_FIN | FLAG_ACK);
         assert!(nat.rewrite(&mut server_fin) == Outcome::UnhandledTcp);
+        nat.ports.remove(&(NAT_PORT_BASE + 1));
         let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
         assert!(nat.rewrite(&mut replacement) == Outcome::Handled);
     }
