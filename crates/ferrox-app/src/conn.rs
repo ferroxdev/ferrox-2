@@ -6231,7 +6231,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let filler_stop = Arc::clone(&stop);
         let (progress, filled) = mpsc::channel();
-        let filler = std::thread::spawn(move || {
+        let drain = std::thread::spawn(move || {
             let mut held = Vec::new();
             while !filler_stop.load(Ordering::Relaxed) {
                 match std::os::unix::net::UnixStream::connect(&filler_path) {
@@ -6273,7 +6273,7 @@ mod tests {
         );
         stop.store(true, Ordering::Relaxed);
         drop(listener);
-        let held = filler.join().expect("the filler thread");
+        let held = drain.join().expect("the filler thread");
         drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }
