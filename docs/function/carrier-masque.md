@@ -140,6 +140,8 @@ The server leg's 0.15x ack clock points at the inner congestion window: the peer
 
 - **The terminating server's separate packet forwarder.** The reference carries a dedicated CONNECT-IP server with its own netstack; this tree feeds the same `wg_stack` the WireGuard row owns, so the capsule parser, the pool and the demux are the only new code. A client opting into `largeSegments` advertises 65,495/65,475, the server writes 65 KiB TCP segments and splits them into 1,344-byte inner fragments; the default is 1,240/1,220, and the SYN-ACK advertises 1,240 for IPv4 and 1,220 for IPv6 at the default 1,280-byte MTU. `wireguard.md` carries the counts.
 
+- **A syscall per server datagram.** The server's `demux` read one datagram per `recvfrom`; it now drains up to `RECV_SLOTS` per `recvmmsg` and walks them, and the worker's ingress queue holds 4,096 so a burst that lands while the worker is in `server_turn` waits instead of being dropped. What this did not remove: the first read still waits the socket's 100 ms `DEMUX_POLL` arm, so a quiet lane sleeps the same, and the batched read is the kernel path the client's pump already used; the `masque-h2-down-8` cell is the gate.
+
 - **A copy of the flow source.** The client's stack resolves the source from the local CIDR once per flow, and the datagram prefix borrows the packet it was handed; no byte of the IP packet is copied to add the prefix.
 
 - **The reference's per-request address manager.** The pool is one masked prefix per family, assigned and released under one lock, with no goroutines or retry timers; an exhausted family is answered 503 rather than queued.

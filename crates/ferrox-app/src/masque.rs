@@ -122,8 +122,8 @@ pub(crate) const DEFAULT_MTU: usize = 1280;
 /// The smallest inner MTU the stack segments a peer's MSS for, and the nested lane's own floor.
 const MIN_MTU: usize = 576;
 pub(crate) const QUEUE: usize = 512;
-/// Datagrams a worker queues from the demultiplexer before the demultiplexer drops new ones, so a peer sending faster than its worker drains cannot grow process memory.
-const H3_INGRESS_DEPTH: usize = 256;
+/// Datagrams a worker queues from the demultiplexer before the demultiplexer drops new ones: deep enough to absorb a burst of batched reads, still bounded so a peer faster than its worker cannot grow process memory.
+const H3_INGRESS_DEPTH: usize = 4096;
 /// Datagrams a client may hold before its stack attaches, and their total bytes.
 pub(crate) const EARLY_PACKETS: usize = 64;
 pub(crate) const EARLY_BYTES: usize = 1 << 20;
@@ -3834,43 +3834,24 @@ fn admit_worker(live: &Arc<AtomicUsize>, cap: usize) -> Option<WorkerSlot> {
     .map(|_| WorkerSlot(Arc::clone(live)))
 }
 
-#[allow(clippy::needless_pass_by_value)]
-#[allow(clippy::too_many_lines)]
-fn demux(
+struct Demux {
     sock: Arc<Datagram>,
     local: SocketAddr,
     config: Arc<Mutex<quiche::Config>>,
     shared: Arc<Shared>,
     spec: Arc<ServerSpec>,
-    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-) {
-    let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
-    let live = Arc::new(AtomicUsize::new(0));
-    let mut buf = vec![0u8; 65535];
-    loop {
-        if stop
-            .as_ref()
-            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            if let Ok(table) = routes.lock() {
-                for (_, tx) in table.values() {
-                    let _ = tx.send(Arrival::Stop);
-                }
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while live.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            return;
-        }
-        let Ok((n, from)) = sock.recv_from(&mut buf) else {
-            continue;
-        };
+    routes: Routes,
+    live: Arc<AtomicUsize>,
+}
+
+impl Demux {
+    fn one(&self, bytes: &mut [u8], from: SocketAddr) {
         let (kind, queued, dcid) = {
-            let Ok(head) = quiche::Header::from_slice(&mut buf[..n], CID_LEN) else {
-                continue;
+            let Ok(head) = quiche::Header::from_slice(bytes, CID_LEN) else {
+                return;
             };
-            let queued = routes
+            let queued = self
+                .routes
                 .lock()
                 .ok()
                 .and_then(|table| table.get(head.dcid.as_ref()).map(|(_, tx)| tx.clone()));
@@ -3879,27 +3860,28 @@ fn demux(
             (head.ty, queued, dcid)
         };
         if let Some(tx) = queued {
-            let _ = tx.try_send(Arrival::Datagram(buf[..n].to_vec(), from));
-            continue;
+            let _ = tx.try_send(Arrival::Datagram(bytes.to_vec(), from));
+            return;
         }
         if kind != quiche::Type::Initial {
-            continue;
+            return;
         }
         let Some(dcid) = dcid else {
-            continue;
+            return;
         };
         let mut scid = [0u8; CID_LEN];
         if getrandom::fill(&mut scid).is_err() {
-            continue;
+            return;
         }
         let scid = quiche::ConnectionId::from_ref(&scid);
-        let Some(slot) = admit_worker(&live, MAX_WORKERS) else {
-            continue;
+        let Some(slot) = admit_worker(&self.live, MAX_WORKERS) else {
+            return;
         };
-        let Ok(mut guard) = config.lock() else {
-            continue;
+        let Ok(mut guard) = self.config.lock() else {
+            return;
         };
-        if spec
+        if self
+            .spec
             .quic
             .as_ref()
             .is_some_and(|params| params.disable_stateless_reset)
@@ -3908,28 +3890,29 @@ fn demux(
         } else {
             let mut token = [0u8; 16];
             if getrandom::fill(&mut token).is_err() {
-                continue;
+                return;
             }
             guard.set_stateless_reset_token(Some(u128::from_le_bytes(token)));
         }
         let Ok(conn) = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
-            &scid, None, local, from, &mut guard,
+            &scid, None, self.local, from, &mut guard,
         ) else {
-            continue;
+            return;
         };
         drop(guard);
         let server_scid = conn.source_id().to_vec();
         let (tx, rx) = mpsc::sync_channel(H3_INGRESS_DEPTH);
         let worker_id = WORKERS.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut table) = routes.lock() {
+        if let Ok(mut table) = self.routes.lock() {
             table.insert(dcid.clone(), (worker_id, tx.clone()));
             table.insert(server_scid.clone(), (worker_id, tx.clone()));
         }
-        let _ = tx.try_send(Arrival::Datagram(buf[..n].to_vec(), from));
-        let sock = Arc::clone(&sock);
-        let shared = Arc::clone(&shared);
-        let spec = Arc::clone(&spec);
-        let keys = Arc::clone(&routes);
+        let _ = tx.try_send(Arrival::Datagram(bytes.to_vec(), from));
+        let sock = Arc::clone(&self.sock);
+        let shared = Arc::clone(&self.shared);
+        let spec = Arc::clone(&self.spec);
+        let keys = Arc::clone(&self.routes);
+        let local = self.local;
         let worker_tx = tx.clone();
         std::thread::spawn(move || {
             worker(
@@ -3948,6 +3931,63 @@ fn demux(
             }
             drop(slot);
         });
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn demux(
+    sock: Arc<Datagram>,
+    local: SocketAddr,
+    config: Arc<Mutex<quiche::Config>>,
+    shared: Arc<Shared>,
+    spec: Arc<ServerSpec>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    let demux = Demux {
+        sock,
+        local,
+        config,
+        shared,
+        spec,
+        routes: Arc::new(Mutex::new(HashMap::new())),
+        live: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut batch = quic::Batch::new();
+    let mut buf = vec![0u8; 65535];
+    loop {
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            if let Ok(table) = demux.routes.lock() {
+                for (_, tx) in table.values() {
+                    let _ = tx.send(Arrival::Stop);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while demux.live.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return;
+        }
+        match quic::recv_batch(&demux.sock, &mut batch) {
+            quic::Drain::Read => {
+                for at in 0..batch.len() {
+                    if let Some((bytes, from)) = batch.at(at) {
+                        demux.one(bytes, from);
+                    }
+                }
+            }
+            quic::Drain::Empty => {}
+            quic::Drain::Unbatchable => {
+                let Ok((n, from)) = demux.sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                demux.one(&mut buf[..n], from);
+            }
+            // A socket that coalesces must not be read one segment wide.
+            quic::Drain::Unreadable => {}
+        }
     }
 }
 
