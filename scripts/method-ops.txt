@@ -481,5 +481,5 @@ hex  hex::tests::the_encode_fast_costs_the_validation  ferrox_core::hex::tests::
 hex  hex::tests::the_encode_old_costs_the_validation  ferrox_core::hex::tests::the_encode_old_costs_the_validation
 hex  hex::tests::the_encode_into_fast_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_fast_costs_the_capacity_check
 hex  hex::tests::the_encode_into_old_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_old_costs_the_capacity_check
-engine-config  config::grpc_cost::the_grpc_escape_fast_costs_the_format  ferrox_app::config::grpc_cost::the_grpc_escape_fast_costs_the_format
-engine-config  config::grpc_cost::the_grpc_escape_old_costs_the_format  ferrox_app::config::grpc_cost::the_grpc_escape_old_costs_the_format
+carrier-psiphon  psiphon_quic::server_name_cost::the_synthetic_server_name_costs_the_table  ferrox_app::psiphon_quic::server_name_cost::name_fast
+carrier-psiphon  psiphon_quic::server_name_cost::the_synthetic_server_name_costs_the_table  ferrox_app::psiphon_quic::server_name_cost::name_old
