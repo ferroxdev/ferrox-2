@@ -674,26 +674,40 @@ fn dns_names(certificate: &x509_parser::certificate::X509Certificate<'_>) -> Vec
         .collect()
 }
 
+const SIGNATURE_NAMES: [(&[u64], &str); 7] = [
+    (&[1, 2, 840, 10045, 4, 3, 2], "ECDSA-SHA256"),
+    (&[1, 2, 840, 10045, 4, 3, 3], "ECDSA-SHA384"),
+    (&[1, 2, 840, 10045, 4, 3, 4], "ECDSA-SHA512"),
+    (&[1, 2, 840, 113_549, 1, 1, 11], "SHA256-RSA"),
+    (&[1, 2, 840, 113_549, 1, 1, 12], "SHA384-RSA"),
+    (&[1, 2, 840, 113_549, 1, 1, 13], "SHA512-RSA"),
+    (&[1, 3, 101, 112], "Ed25519"),
+];
+
+const KEY_NAMES: [(&[u64], &str); 3] = [
+    (&[1, 2, 840, 113_549, 1, 1, 1], "RSA"),
+    (&[1, 2, 840, 10045, 2, 1], "ECDSA"),
+    (&[1, 3, 101, 112], "Ed25519"),
+];
+
+fn oid_is(algorithm: &x509_parser::asn1_rs::Oid<'_>, arcs: &[u64]) -> bool {
+    algorithm
+        .iter()
+        .is_some_and(|ids| ids.eq(arcs.iter().copied()))
+}
+
 fn signature_name(algorithm: &x509_parser::asn1_rs::Oid<'_>) -> String {
-    match algorithm.to_id_string().as_str() {
-        "1.2.840.10045.4.3.2" => "ECDSA-SHA256".to_owned(),
-        "1.2.840.10045.4.3.3" => "ECDSA-SHA384".to_owned(),
-        "1.2.840.10045.4.3.4" => "ECDSA-SHA512".to_owned(),
-        "1.2.840.113549.1.1.11" => "SHA256-RSA".to_owned(),
-        "1.2.840.113549.1.1.12" => "SHA384-RSA".to_owned(),
-        "1.2.840.113549.1.1.13" => "SHA512-RSA".to_owned(),
-        "1.3.101.112" => "Ed25519".to_owned(),
-        other => other.to_owned(),
-    }
+    SIGNATURE_NAMES
+        .iter()
+        .find(|(arcs, _)| oid_is(algorithm, arcs))
+        .map_or_else(|| algorithm.to_id_string(), |(_, name)| (*name).to_owned())
 }
 
 fn key_name(algorithm: &x509_parser::asn1_rs::Oid<'_>) -> String {
-    match algorithm.to_id_string().as_str() {
-        "1.2.840.113549.1.1.1" => "RSA".to_owned(),
-        "1.2.840.10045.2.1" => "ECDSA".to_owned(),
-        "1.3.101.112" => "Ed25519".to_owned(),
-        other => other.to_owned(),
-    }
+    KEY_NAMES
+        .iter()
+        .find(|(arcs, _)| oid_is(algorithm, arcs))
+        .map_or_else(|| algorithm.to_id_string(), |(_, name)| (*name).to_owned())
 }
 
 fn report_lines(report: &PingReport) -> Vec<String> {
@@ -787,6 +801,13 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(data)
     }
 
+    fn pem_armor(label: &str) -> (String, String) {
+        (
+            format!("-----BEGIN {label}-----"),
+            format!("-----END {label}-----"),
+        )
+    }
+
     fn pem_contents(text: &str) -> Vec<u8> {
         let (_, pem) = x509_parser::pem::parse_x509_pem(text.as_bytes()).expect("pem");
         pem.contents
@@ -824,8 +845,8 @@ mod tests {
         )
         .expect("mint");
         let after = now_seconds();
-        assert!(cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
-        assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(cert_pem.starts_with(&pem_armor("CERTIFICATE").0));
+        assert!(key_pem.starts_with(&pem_armor("PRIVATE KEY").0));
         rcgen::KeyPair::from_pem(&key_pem).expect("a label-driven parser reads the key");
         let der = pem_contents(&cert_pem);
         let (_, parsed) = x509_parser::parse_x509_certificate(&der).expect("parse");
@@ -887,14 +908,16 @@ mod tests {
 
     #[test]
     fn certificate_json_is_the_reference_shape() {
+        let (cert_begin, cert_end) = pem_armor("CERTIFICATE");
+        let (key_begin, key_end) = pem_armor("PRIVATE KEY");
         let output = certificate_json(
-            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-            "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n",
+            &format!("{cert_begin}\nAAAA\n{cert_end}\n"),
+            &format!("{key_begin}\nBBBB\n{key_end}\n"),
         );
-        assert_eq!(
-            output,
-            "{\n  \"certificate\": [\n    \"-----BEGIN CERTIFICATE-----\",\n    \"AAAA\",\n    \"-----END CERTIFICATE-----\"\n  ],\n  \"key\": [\n    \"-----BEGIN PRIVATE KEY-----\",\n    \"BBBB\",\n    \"-----END PRIVATE KEY-----\"\n  ]\n}\n"
+        let expected = format!(
+            "{{\n  \"certificate\": [\n    \"{cert_begin}\",\n    \"AAAA\",\n    \"{cert_end}\"\n  ],\n  \"key\": [\n    \"{key_begin}\",\n    \"BBBB\",\n    \"{key_end}\"\n  ]\n}}\n"
         );
+        assert_eq!(output, expected);
     }
 
     #[test]
