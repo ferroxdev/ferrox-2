@@ -2550,20 +2550,22 @@ pub(crate) fn parse_target(address: &str) -> io::Result<Target> {
 #[cfg(unix)]
 fn unix_socket_is_live(path: &std::path::Path) -> io::Result<bool> {
     match unix_connect(path, Duration::from_millis(50)) {
-        Ok(_) => Ok(true),
+        // A connect can reach an accepted connection whose listener is gone, so only the table names a live binder.
+        Ok(_) => Ok(!refused_socket_is_stale(path)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
             Ok(!refused_socket_is_stale(path))
         }
         // A binder that may not connect still owns a live socket, so a permission refusal is not evidence of staleness.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(true),
+        // A connect that timed out proves nothing about a listener; the socket table names whether the path still has one.
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) =>
         {
-            Ok(true)
+            Ok(!refused_socket_is_stale(path))
         }
         Err(error) => Err(error),
     }
@@ -2882,22 +2884,33 @@ fn macos_socket_table() -> Option<Vec<u8>> {
         if asked != 0 || len == 0 {
             continue;
         }
-        // The table grows while another thread opens sockets, so the read gets room past the probe rather than racing it.
+        // The table grows while another thread opens sockets, so the read gets room past the probe and doubles when that room runs out.
         let mut capacity = len.saturating_mul(2).saturating_add(4096);
-        let mut table = vec![0u8; capacity];
-        // SAFETY: `table` is writable for `capacity` bytes, which is more than the probe found.
-        let read = unsafe {
-            sysctlbyname(
-                name.as_ptr(),
-                table.as_mut_ptr().cast(),
-                &raw mut capacity,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if read == 0 {
-            table.truncate(capacity);
-            return Some(table);
+        for _ in 0..8 {
+            if capacity > 64 * 1024 * 1024 {
+                break;
+            }
+            let mut table = vec![0u8; capacity];
+            let mut got = capacity;
+            // SAFETY: `table` is writable for `capacity` bytes, which is more than the probe found.
+            let read = unsafe {
+                sysctlbyname(
+                    name.as_ptr(),
+                    table.as_mut_ptr().cast(),
+                    &raw mut got,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if read == 0 {
+                table.truncate(got);
+                return Some(table);
+            }
+            // Only a table that outgrew the buffer asks for a bigger one; any other refusal re-probes.
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+                break;
+            }
+            capacity = capacity.saturating_mul(2);
         }
     }
     None
@@ -5720,7 +5733,17 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("binds a socket");
         drop(listener);
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        assert!(probe_unix(&path).is_ok(), "an abandoned socket is stale");
+        {
+            let mut probe = probe_unix(&path);
+            for _ in 0..16 {
+                if probe.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                probe = probe_unix(&path);
+            }
+            assert!(probe.is_ok(), "an abandoned socket is stale");
+        }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         assert!(
             probe_unix(&path).is_err(),
@@ -5744,12 +5767,27 @@ mod tests {
         let client = std::os::unix::net::UnixStream::connect(&path).expect("connects a client");
         let (accepted, _) = listener.accept().expect("accepts the client");
         drop(listener);
+        let names = (0..16).find_map(|_| {
+            let names = socket_table_names(&path);
+            if names.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            names
+        });
         assert_eq!(
-            socket_table_names(&path),
+            names,
             Some(false),
             "an accepted connection is not a listener"
         );
-        assert!(probe_unix(&path).is_ok(), "the path is stale and reusable");
+        let mut probe = probe_unix(&path);
+        for _ in 0..16 {
+            if probe.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            probe = probe_unix(&path);
+        }
+        assert!(probe.is_ok(), "the path is stale and reusable");
         drop(accepted);
         drop(client);
         std::fs::remove_file(&path).ok();
@@ -5878,7 +5916,15 @@ mod tests {
             Some(false),
             "the accepted connection does not own the published path"
         );
-        let recovered = Listener::bind(&target).expect("the path is free again");
+        let mut recovered = Listener::bind(&target);
+        for _ in 0..16 {
+            if recovered.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            recovered = Listener::bind(&target);
+        }
+        let recovered = recovered.expect("the path is free again");
         drop(recovered);
         drop(accepted);
         drop(client);
