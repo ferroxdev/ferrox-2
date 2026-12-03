@@ -36,7 +36,9 @@ vless-raw-down-16|server-threads|1.44|696
 # UDP association peaks 15 against 11. These are the server leg, untouched by the client splice.
 vless-raw-down-8|server-threads|1.33|696
 vless-raw-down-8|best|0.89|704|raw|intel
+vless-raw-down-8|best|0.89|704|raw|amd
 vless-raw-down-8|best-splice|0.90|704|raw|intel
+vless-raw-down-8|best-splice|0.88|704|raw|amd
 vless-raw-routed-down-8|server-threads|1.33|696
 vless-raw-udp-8|server-threads|1.36|696
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
@@ -70,6 +72,7 @@ vless-tls-grpc-down-8|server-cpu|1.38|696
 vless-tls-grpc-down-8|server-cpu|2.15|696|raw|amd
 vless-tls-grpc-down-8|server-threads|1.21|696
 vless-tls-grpc-down-8|server-threads|1.33|696|raw|intel
+vless-tls-grpc-down-8|server-threads|1.43|696|raw|amd
 vless-tls-grpc-up-1|best|0.54|704
 vless-reality-xhttp-down-8|best|0.64|704
 vless-reality-xhttp-down-8|best-splice|0.62|704|raw|intel
@@ -83,6 +86,7 @@ vless-vision-tls-raw-up-1|server-cpu|1.12|486
 # setup lanes; the throughput legs clear but the pool's on-demand workers peak higher than xray-core's 11-14 (run 46976585703).
 vless-httpupgrade-down-8|server-threads|1.75|696
 vless-httpupgrade-down-8|best|0.84|704|raw|amd
+vless-httpupgrade-down-8|best-splice|0.87|704|raw|amd
 vless-httpupgrade-ed-down-8|server-threads|1.62|696
 vless-tls-httpupgrade-down-8|server-threads|1.08|696|raw|intel
 vless-tls-raw-up-1|best-splice|0.90|704|raw|amd
