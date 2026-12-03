@@ -6931,7 +6931,6 @@ mod userinfo_cost {
     fn proxy_v2(command: u8, family: u8, body: &[u8]) -> Vec<u8> {
         let mut head = Vec::new();
         head.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
-        head.push(0x21);
         head.push(command);
         head.push(family);
         head.extend_from_slice(&(body.len() as u16).to_be_bytes());
