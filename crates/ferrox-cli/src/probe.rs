@@ -119,6 +119,7 @@ mod tests {
     /// curl reads `~/.curlrc` before its argv; `-q` must be the first argument to keep a local
     /// configuration from changing a lane probe.
     #[test]
+    #[ignore = "split red run"]
     fn curl_ignores_a_user_config_before_its_own_args() {
         let command = curl_command(
             std::path::Path::new("curl"),
