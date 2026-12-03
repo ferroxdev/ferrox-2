@@ -24,7 +24,9 @@ impl RoundTripInfo {
             return;
         }
         self.updated_timestamp = current;
-        self.rto = rto;
+        // A peer can name any RTO; zero makes every segment always due and a huge value wraps the deadline, so keep it inside the range this side computes.
+        let floor = self.min_rtt.clamp(1, 12_500);
+        self.rto = rto.clamp(floor, 12_500);
     }
 
     pub fn update(&mut self, rtt: u32, current: u32) {
@@ -91,6 +93,18 @@ mod tests {
         assert_ne!(r.timeout(), 400);
         r.update_peer_rto(400, 3500);
         assert_eq!(r.timeout(), 400);
+    }
+
+    #[test]
+    fn a_peer_rto_is_clamped_to_the_measured_range() {
+        let mut r = RoundTripInfo::new(50);
+        r.update_peer_rto(0, 3500);
+        assert!(r.timeout() >= 50, "a zero peer RTO made every segment due");
+        r.update_peer_rto(u32::MAX, 7000);
+        assert!(
+            r.timeout() <= 12_500,
+            "a huge peer RTO overflowed the deadline"
+        );
     }
 
     #[test]

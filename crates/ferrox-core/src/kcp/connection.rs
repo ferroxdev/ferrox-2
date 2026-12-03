@@ -245,6 +245,26 @@ impl std::fmt::Debug for Ctx {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_sending_worker(config: &Config) -> SendingWorker {
+    let local = ([127, 0, 0, 1], 1).into();
+    let ctx = Arc::new(Ctx {
+        meta: ConnMetadata {
+            local,
+            remote: local,
+            conversation: 1,
+        },
+        config: config.clone(),
+        state: AtomicI32::new(0),
+        round_trip: Mutex::new(RoundTripInfo::new(config.tti)),
+        output: Mutex::new(OutputSink {
+            buf: Vec::new(),
+            write: Box::new(|_| Ok(())),
+        }),
+    });
+    SendingWorker::new(config, ctx)
+}
+
 pub struct Connection {
     ctx: Arc<Ctx>,
     state_begin_time: AtomicU32,
@@ -804,8 +824,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CmdOnlySegment, Command, Config, ConnMetadata, Connection, PING_INTERVAL_MS, Segment,
-        SegmentOption, State, WRITE_ATTEMPTS, ping_due,
+        CmdOnlySegment, Command, Config, ConnMetadata, Connection, DataSegment, PING_INTERVAL_MS,
+        Segment, SegmentOption, State, WRITE_ATTEMPTS, ping_due,
     };
 
     struct Recorder {
@@ -889,6 +909,65 @@ mod tests {
             next.saturating_duration_since(now) >= tick,
             "idle poll returned {:?}, not a tick",
             next.saturating_duration_since(now)
+        );
+    }
+
+    #[test]
+    fn a_data_segment_larger_than_the_mss_is_refused() {
+        let local = ([127, 0, 0, 1], 1).into();
+        let conn = Connection::new_unstarted(
+            ConnMetadata {
+                local,
+                remote: local,
+                conversation: 4,
+            },
+            Box::new(|_| Ok(())),
+            Box::new(|| {}),
+            Config::default(),
+        );
+        let oversized = DataSegment {
+            conv: 4,
+            option: SegmentOption::NONE,
+            timestamp: 0,
+            number: 0,
+            sending_next: 0,
+            payload: vec![0u8; 65_535],
+            timeout: 0,
+            transmit: 0,
+        };
+        let mut receiving = conn.receiving.lock().unwrap();
+        receiving.process_segment(oversized);
+        assert!(
+            !receiving.is_data_available(),
+            "an oversized segment entered the receive window"
+        );
+        assert_eq!(
+            receiving.spare_buffers(),
+            0,
+            "the oversized buffer was parked in the spare pool"
+        );
+    }
+
+    #[test]
+    fn close_write_drops_every_queued_segment_before_the_sequence_wraps() {
+        let local = ([127, 0, 0, 1], 1).into();
+        let conn = Connection::new_unstarted(
+            ConnMetadata {
+                local,
+                remote: local,
+                conversation: 4,
+            },
+            Box::new(|_| Ok(())),
+            Box::new(|| {}),
+            Config::default(),
+        );
+        let mut sending = conn.sending.lock().unwrap();
+        assert!(sending.push(b"x"));
+        assert!(!sending.is_empty());
+        sending.close_write();
+        assert!(
+            sending.is_empty(),
+            "close_write left queued data to flush after the peer closed"
         );
     }
 

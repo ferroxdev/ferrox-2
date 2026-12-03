@@ -9,6 +9,12 @@ use super::segment::{
 /// The data-segment header the arena keeps in front of every payload.
 const DATA_HEADER: usize = DATA_SEGMENT_OVERHEAD as usize;
 
+/// `a` is strictly after `b` in sequence-number order, so a comparison stays correct across the 2^32 wrap.
+pub(crate) fn wrapping_after(a: u32, b: u32) -> bool {
+    let ahead = a.wrapping_sub(b);
+    ahead != 0 && ahead < 0x8000_0000
+}
+
 /// One segment the sender still owes the wire. The payload is a half-open range
 /// into `SendingWindow::arena` rather than an owned buffer: at the default
 /// 1 332-byte MSS that was one `malloc` and one `free` per 1 332 bytes sent,
@@ -166,7 +172,7 @@ impl SendingWindow {
         let mut in_flight = 0u32;
         // `self.cache` and `self.arena` are disjoint fields, so a segment's header is written into the arena and the whole range handed out while the entry it came from is still borrowed from the cache.
         for seg in &mut self.cache {
-            if current.wrapping_sub(seg.timeout) >= 0x7FFF_FFFF {
+            if seg.transmit > 0 && wrapping_after(seg.timeout, current) {
                 continue;
             }
             if seg.transmit == 0 {
@@ -174,7 +180,7 @@ impl SendingWindow {
             } else {
                 lost += 1;
             }
-            seg.timeout = current + rto;
+            seg.timeout = current.wrapping_add(rto);
             seg.transmit += 1;
             let start = seg.start;
             let end = seg.end;
@@ -377,7 +383,7 @@ impl AckList {
     pub fn clear(&mut self, una: u32) {
         let mut kept = 0;
         for i in 0..self.entries.len() {
-            if self.entries[i].number < una {
+            if wrapping_after(una, self.entries[i].number) {
                 continue;
             }
             if i != kept {
@@ -415,7 +421,8 @@ impl AckList {
         let timeout = (rto / 2).max(20);
         candidates.clear();
         for entry in entries {
-            if entry.next_flush > current {
+            // A zero deadline is the "never flushed" sentinel, due at any clock; only a real deadline can sit after `current`.
+            if entry.next_flush != 0 && wrapping_after(entry.next_flush, current) {
                 if candidates.len() < FLUSH_CANDIDATES {
                     candidates.push(entry.number);
                 }
@@ -423,7 +430,7 @@ impl AckList {
             }
             scratch.put_number(entry.number);
             scratch.put_timestamp(entry.timestamp);
-            entry.next_flush = current + timeout;
+            entry.next_flush = current.wrapping_add(timeout);
             if scratch.is_full() {
                 write(scratch);
                 scratch.begin(limit);
@@ -657,6 +664,56 @@ mod tests {
         w.release();
         assert!(w.is_empty());
         assert_eq!(w.len(), 0);
+    }
+
+    #[test]
+    fn wrapping_after_orders_numbers_across_the_wrap() {
+        assert!(wrapping_after(0, u32::MAX));
+        assert!(wrapping_after(2, 1));
+        assert!(wrapping_after(u32::MAX, u32::MAX - 1));
+        assert!(!wrapping_after(1, 1));
+        assert!(!wrapping_after(1, 2));
+    }
+
+    #[test]
+    fn ack_list_clear_at_the_wrap_keeps_the_numbers_after_it() {
+        let mut list = AckList::new();
+        list.add(u32::MAX, 0);
+        list.add(0, 0);
+        list.add(1, 0);
+        list.clear(u32::MAX);
+        let kept: Vec<u32> = list.entries.iter().map(|entry| entry.number).collect();
+        assert_eq!(
+            kept,
+            vec![u32::MAX, 0, 1],
+            "clear dropped acks that follow the wrap"
+        );
+    }
+
+    #[test]
+    fn an_ack_deadline_written_before_the_clock_wrap_is_due_after_it() {
+        let mut list = AckList::new();
+        list.add(7, 0);
+        let mut emitted = 0;
+        list.flush(u32::MAX - 30, 40, 16, &mut |_| emitted += 1);
+        assert_eq!(emitted, 1, "the first flush did not send the ack");
+        emitted = 0;
+        list.flush(10, 40, 16, &mut |_| emitted += 1);
+        assert_eq!(emitted, 1, "an ack due after the wrap was withheld");
+    }
+
+    #[test]
+    fn a_never_transmitted_segment_is_due_past_half_the_clock() {
+        let mut w = SendingWindow::new();
+        w.push(0, b"x");
+        let mut emitted = 0;
+        w.flush(0x8000_0000, 100, 16, 0, 1, SegmentOption::NONE, &mut |_| {
+            emitted += 1;
+        });
+        assert_eq!(
+            emitted, 1,
+            "a never-transmitted segment was skipped after the clock passed half its range"
+        );
     }
 
     #[test]

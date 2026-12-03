@@ -1725,7 +1725,7 @@ pub(crate) fn kcp_config(settings: Option<&Json>) -> Option<ferrox_core::kcp::Co
         "max_sending_window",
         base.max_sending_window,
     )?;
-    if mtu < 21
+    if !(21..=65_535).contains(&mtu)
         || !(10..=1000).contains(&tti)
         || cwnd_multiplier < 1
         || max_sending_window / mtu == 0
@@ -4117,6 +4117,17 @@ mod tests {
         keys.extend_from_slice(&(config.len() as u16).to_be_bytes());
         keys.extend_from_slice(&config);
         keys
+    }
+
+    #[test]
+    fn an_mtu_above_the_u16_payload_ceiling_is_refused() {
+        let settings =
+            crate::json::parse(r#"{"kcpSettings":{"mtu":70000,"maxSendingWindow":70000}}"#)
+                .expect("parses");
+        assert!(
+            kcp_config(Some(&settings)).is_none(),
+            "an MTU whose payload cannot fit the u16 length field was accepted"
+        );
     }
 
     #[test]
