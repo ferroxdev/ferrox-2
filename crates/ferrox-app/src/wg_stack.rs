@@ -84,6 +84,11 @@ const LISTENER_TTL: Duration = Duration::from_secs(60);
 /// ready with no tunnel packet to wake the stack, so the wait bounds a request's
 /// round trip and stays short.
 const TICK: Duration = Duration::from_millis(1);
+/// A live flow's origin bytes arrive with no packet to wake the stack, so its wait is shorter.
+#[cfg(unix)]
+const ACTIVE_TICK: Duration = Duration::from_micros(200);
+#[cfg(not(unix))]
+const ACTIVE_TICK: Duration = TICK;
 /// A TUN carries no tunnel reader to wake the stack, so an idle wait is also
 /// the bound on a target's answer; keep it below a request's round trip. A wait
 /// under the millisecond a Windows timer resolves is no wait: the stack spins a
@@ -1547,7 +1552,12 @@ pub(crate) fn server(
         {
             return;
         }
-        if server_turn(&mut stack, &packets, TICK) {
+        let tick = if stack.flows.is_empty() {
+            TICK
+        } else {
+            ACTIVE_TICK
+        };
+        if server_turn(&mut stack, &packets, tick) {
             return;
         }
     }
