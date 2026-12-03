@@ -4,7 +4,8 @@ Reads per-scenario `cell.json` documents (written by `ferrox-bench
 --json-report`, one per matrix cell) plus `manifest.txt`, assembles
 `matrix-results.json`, and draws one multi-metric PNG per test family (all
 servers of that test together) plus the summary charts: CPU per GiB, peak RSS,
-peak threads, cold start, harness ceiling, setup latency and binary size. With `--readme`, rewrites the README
+peak PSS (Linux), peak threads, cold start, harness ceiling, setup latency and
+binary size. With `--readme`, rewrites the README
 section between the benchmark-matrix markers from the same numbers, so the
 table cannot disagree with the plots.
 
@@ -66,12 +67,14 @@ PANELS = (
     ("throughput_mib_s", "throughput", "MiB/s", 1.0, "higher"),
     ("cpu_millis_per_gib", "CPU per GiB", "ms/GiB", 1.0, "lower"),
     ("rss_mib", "peak RSS", "MiB", 1.0, "lower"),
+    ("pss_mib", "peak PSS", "MiB", 1.0, "lower"),
     ("threads_peak", "peak threads", "threads", 1.0, "lower"),
     ("startup_seconds", "cold start", "s", 1.0, "lower"),
     ("kernel_calls_per_gib", "kernel asks", "calls/MiB", 1.0 / 1024.0, "lower"),
 )
 WORKLOAD_PANELS = (
     ("rss_mib", "peak RSS", "MiB", 1.0, "lower"),
+    ("pss_mib", "peak PSS", "MiB", 1.0, "lower"),
     ("threads_peak", "peak threads", "threads", 1.0, "lower"),
     ("cpu_millis", "CPU total", "ms", 1.0, "lower"),
     ("startup_seconds", "cold start", "s", 1.0, "lower"),
@@ -82,6 +85,7 @@ LATENCY_PANELS = (
     ("latency_us", "round trip", "ms", 1.0 / 1000.0, "lower"),
     ("cpu_millis", "CPU total", "ms", 1.0, "lower"),
     ("rss_mib", "peak RSS", "MiB", 1.0, "lower"),
+    ("pss_mib", "peak PSS", "MiB", 1.0, "lower"),
     ("threads_peak", "peak threads", "threads", 1.0, "lower"),
     ("startup_seconds", "cold start", "s", 1.0, "lower"),
     ("kernel_calls_per_gib", "kernel asks", "calls/MiB", 1.0 / 1024.0, "lower"),
@@ -91,6 +95,7 @@ SETUP_PANELS = (
     ("tcp_connect_us", "tcp connect", "ms", 1.0 / 1000.0, "lower"),
     ("socks_setup_us", "SOCKS setup", "ms", 1.0 / 1000.0, "lower"),
     ("rss_mib", "peak RSS", "MiB", 1.0, "lower"),
+    ("pss_mib", "peak PSS", "MiB", 1.0, "lower"),
     ("threads_peak", "peak threads", "threads", 1.0, "lower"),
     ("startup_seconds", "cold start", "s", 1.0, "lower"),
 )
@@ -117,7 +122,7 @@ PALETTE = {
 }
 MISSING = "#BBBBBB"
 STATUS_TEXT = {"pass": "\u2713", "fail": "\u2717", "empty": "\u2014"}
-METRICS = ("throughput_mib_s", "cpu_millis_per_gib", "rss_mib",
+METRICS = ("throughput_mib_s", "cpu_millis_per_gib", "rss_mib", "pss_mib",
            "threads_peak", "startup_seconds", "kernel_calls_per_gib",
            "transfer_seconds")
 HARNESS_BOUND = 0.90
@@ -549,6 +554,12 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         panels = LATENCY_PANELS
     else:
         panels = PANELS
+    if not any(
+        panel_samples(cell, engine, "pss_mib", 1.0, setup_index)
+        for cell in group.values()
+        for engine in ENGINE_ORDER
+    ):
+        panels = tuple(panel for panel in panels if panel[0] != "pss_mib")
     by_server = {scenario_server(scenario): scenario for scenario in group}
     cells_by_server = {
         scenario_server(scenario): group[scenario] for scenario in group
@@ -1056,56 +1067,159 @@ def scenario_name(scenario):
 
 
 def leg_tables(results):
-    """Client and server leg ratios, computed from the same-cell reference."""
+    """The 2x2 client/server legs and the self-pair against the cell's reference server."""
     by_key = {
         (scenario.get("base"), scenario.get("server")): scenario
         for scenario in results.get("scenarios", [])
     }
-    gap_lines = []
-    rows = [
-        "| test | client leg | server leg | client vs xray-core-rust |",
-        "| ---- | ---------- | ---------- | ------------------------ |",
-    ]
+
+    def throughput(base, server, engine):
+        return (
+            by_key.get((base, server), {})
+            .get("medians", {})
+            .get(engine, {})
+            .get("throughput_mib_s")
+        )
+
+    def ratio(numerator, denominator):
+        if numerator is None or not denominator:
+            return None
+        return numerator / denominator
+
+    def missing(numerator, denominator):
+        return ratio(numerator, denominator) is None and (
+            numerator is not None or denominator is not None
+        )
+
+    pending = []
     for base in sorted({key[0] for key in by_key if key[0]}):
         if "setup" in base:
             continue
-        xray_server = by_key.get((base, "xray-core"))
-        ferrox_server = by_key.get((base, "ferrox"))
-        if not xray_server or not ferrox_server:
-            continue
-        xray_ref = xray_server.get("medians", {}).get("xray-core", {}).get("throughput_mib_s")
-        ferrox_on_xray = xray_server.get("medians", {}).get("ferrox", {}).get("throughput_mib_s")
-        xray_on_ferrox = ferrox_server.get("medians", {}).get("xray-core", {}).get("throughput_mib_s")
-        rust_on_xray = xray_server.get("medians", {}).get("xray-core-rust", {}).get("throughput_mib_s")
-        client = ferrox_on_xray / xray_ref if ferrox_on_xray is not None and xray_ref else None
-        server = xray_on_ferrox / xray_ref if xray_on_ferrox is not None and xray_ref else None
-        rust = ferrox_on_xray / rust_on_xray if ferrox_on_xray is not None and rust_on_xray else None
-        def cell(value, measured):
-            """Render one ratio cell or its missing/gap marker."""
-            if value is None:
-                return "missing **gap**" if measured else "\u2014"
-            mark = " **gap**" if value < HARNESS_BOUND else ""
-            return f"{value:.2f}x{mark}"
-        rows.append(
-            f"| `{base}` | {cell(client, bool(xray_ref))} | "
-            f"{cell(server, bool(xray_ref))} | {cell(rust, bool(rust_on_xray))} |"
+        reference = (
+            "xray-core" if by_key.get((base, "xray-core"))
+            else "sing-box" if by_key.get((base, "sing-box"))
+            else None
         )
-        if client is None and xray_ref and not ferrox_on_xray:
-            gap_lines.append(f"`{base}` client leg: ferrox landed no number on the xray-core server")
-        elif client is not None and client < HARNESS_BOUND:
-            gap_lines.append(
-                f"`{base}` client leg {client:.2f}x: ferrox on xray-core "
-                f"{ferrox_on_xray:.0f} MiB/s vs xray-core {xray_ref:.0f} MiB/s"
-            )
-        if server is None and xray_ref and not xray_on_ferrox:
-            gap_lines.append(f"`{base}` server leg: xray-core landed no number on the ferrox server")
-        elif server is not None and server < HARNESS_BOUND:
-            gap_lines.append(
-                f"`{base}` server leg {server:.2f}x: xray-core on ferrox "
-                f"{xray_on_ferrox:.0f} MiB/s vs xray-core server {xray_ref:.0f} MiB/s"
-            )
-    return "\n".join(rows) + ("\n\nLeg gaps (below the 0.90 harness bound):\n\n" + "\n".join(f"- {line}" for line in gap_lines) if gap_lines else "")
+        if reference is None or not by_key.get((base, "ferrox")):
+            continue
+        ref_ref = throughput(base, reference, reference)
+        ferrox_ref = throughput(base, reference, "ferrox")
+        ref_ferrox = throughput(base, "ferrox", reference)
+        ferrox_ferrox = throughput(base, "ferrox", "ferrox")
+        values = {
+            "client_reference": ratio(ferrox_ref, ref_ref),
+            "client_ferrox": ratio(ferrox_ferrox, ref_ferrox),
+            "server_reference": ratio(ref_ferrox, ref_ref),
+            "server_ferrox": ratio(ferrox_ferrox, ferrox_ref),
+            "self_pair": ratio(ferrox_ferrox, ref_ref),
+        }
+        numbers = {
+            "client_reference": (ferrox_ref, ref_ref),
+            "client_ferrox": (ferrox_ferrox, ref_ferrox),
+            "server_reference": (ref_ferrox, ref_ref),
+            "server_ferrox": (ferrox_ferrox, ferrox_ref),
+            "self_pair": (ferrox_ferrox, ref_ref),
+        }
+        absent = {
+            "client_reference": missing(ferrox_ref, ref_ref),
+            "client_ferrox": missing(ferrox_ferrox, ref_ferrox),
+            "server_reference": missing(ref_ferrox, ref_ref),
+            "server_ferrox": missing(ferrox_ferrox, ferrox_ref),
+            "self_pair": missing(ferrox_ferrox, ref_ref),
+        }
+        pending.append((base, reference, values, numbers, absent))
 
+    if not pending:
+        return ""
+
+    def cell(value, absent):
+        """Render one ratio cell or its missing/gap marker."""
+        if value is None:
+            return "missing **gap**" if absent else "\u2014"
+        mark = " **gap**" if value < HARNESS_BOUND else ""
+        return f"{value:.2f}x{mark}"
+
+    def gap_line(base, label, value, pair, left, right):
+        numerator, denominator = pair
+        if value is None:
+            if numerator is not None or denominator is not None:
+                return f"`{base}` {label}: one side of the pair landed no number"
+            return None
+        if value >= HARNESS_BOUND:
+            return None
+        return (
+            f"`{base}` {label} {value:.2f}x: {left} {numerator:.0f} MiB/s "
+            f"vs {right} {denominator:.0f} MiB/s"
+        )
+
+    header = [
+        "test",
+        "reference",
+        "client leg (reference server)",
+        "client leg (ferrox server)",
+        "server leg (reference client)",
+        "server leg (ferrox client)",
+        "self-pair",
+    ]
+    rows = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("----" for _ in header) + " |",
+    ]
+    gap_lines = []
+    for base, reference, values, numbers, absent in pending:
+        rows.append(
+            "| "
+            + " | ".join([
+                f"`{base}`",
+                reference,
+                cell(values["client_reference"], absent["client_reference"]),
+                cell(values["client_ferrox"], absent["client_ferrox"]),
+                cell(values["server_reference"], absent["server_reference"]),
+                cell(values["server_ferrox"], absent["server_ferrox"]),
+                cell(values["self_pair"], absent["self_pair"]),
+            ])
+            + " |"
+        )
+        for label, key, left, right in (
+            (
+                "client leg (reference server)", "client_reference",
+                f"ferrox on {reference}", f"{reference} on {reference}",
+            ),
+            (
+                "client leg (ferrox server)", "client_ferrox",
+                "ferrox on ferrox", f"{reference} on ferrox",
+            ),
+            (
+                "server leg (reference client)", "server_reference",
+                f"{reference} on ferrox", f"{reference} on {reference}",
+            ),
+            (
+                "server leg (ferrox client)", "server_ferrox",
+                "ferrox on ferrox", f"ferrox on {reference}",
+            ),
+            (
+                "self-pair", "self_pair",
+                "ferrox on ferrox", f"{reference} on {reference}",
+            ),
+        ):
+            line = gap_line(base, label, values[key], numbers[key], left, right)
+            if line:
+                gap_lines.append(line)
+
+    legend = (
+        "The reference is xray-core where it serves the cell, otherwise sing-box. The client "
+        "leg compares the ferrox client with the reference client on the named server; the "
+        "server leg compares the ferrox server with the reference server under the named client. "
+        "The self-pair is ferrox-on-ferrox over reference-on-reference, so a test where both "
+        "sides changed cannot hide a regression. A ratio below 0.90 is marked `gap` and is a "
+        "hole in this tree, not variance; a missing side is `missing gap`."
+    )
+    gaps = (
+        "\n\nLeg gaps (below the 0.90 harness bound):\n\n"
+        + "\n".join(f"- {line}" for line in gap_lines)
+        if gap_lines else ""
+    )
+    return "\n".join(rows) + "\n\n" + legend + gaps
 
 def scenario_order(results):
     """Scenarios by test name, then reference server first: the reader scans alphabetically."""
@@ -1201,19 +1315,20 @@ def throughput_table(results):
 
 
 def cost_table(results):
-    """CPU, RSS, thread and startup medians per scenario and engine, best in each row bold."""
+    """CPU, RSS, PSS, thread and startup medians per scenario and engine, best in each row bold."""
     engines = table_engines(results)
     metrics = (
         ("cpu_millis_per_gib", "cpu"),
         ("rss_mib", "rss"),
+        ("pss_mib", "pss"),
         ("threads_peak", "threads"),
         ("startup_seconds", "start"),
         ("latency_us", "latency"),
         ("kernel_calls_per_gib", "kernel"),
     )
     lines = [
-        "| scenario | server | engine | cpu | rss | threads | start | latency | kernel |",
-        "| -------- | ------ | ------ | --- | --- | ------- | ----- | ------- | ------ |",
+        "| scenario | server | engine | cpu | rss | pss | threads | start | latency | kernel |",
+        "| -------- | ------ | ------ | --- | --- | --- | ------- | ----- | ------- | ------ |",
     ]
     rows = []
     for scenario in scenario_order(results):
@@ -1250,6 +1365,7 @@ TABLE_METRICS = (
     ("throughput_mib_s", "throughput", "MiB/s"),
     ("cpu_millis_per_gib", "cpu", "ms/GiB"),
     ("rss_mib", "rss", "MiB"),
+    ("pss_mib", "pss", "MiB"),
     ("threads_peak", "threads", "threads"),
     ("startup_seconds", "startup", "s"),
     ("kernel_calls_per_gib", "kernel", "calls/GiB"),
@@ -1406,10 +1522,6 @@ def table_markdown(results):
         "",
         leg_tables(results),
         "",
-        "The client leg compares ferrox and xray-core as clients of the xray-core server; "
-        "the server leg compares xray-core as a client of the ferrox and xray-core servers. "
-        "A value below 0.90 is marked `gap` and is a hole in this tree, not variance.",
-        "",
         "## Cost",
         "",
         cost_table(results),
@@ -1558,10 +1670,6 @@ def matrix_markdown(results, image_prefix, made=None):
         "",
         leg_tables(results),
         "",
-        "The client leg compares ferrox and xray-core as clients of the xray-core server; "
-        "the server leg compares xray-core as a client of the ferrox and xray-core servers. "
-        "A value below 0.90 is marked `gap` and is a hole in this tree, not variance.",
-        "",
         "## One image per test",
         "",
         "Each image is one test with every server side by side: throughput, CPU per "
@@ -1608,6 +1716,8 @@ def matrix_markdown(results, image_prefix, made=None):
             ]
         if has("memory-rss.png"):
             lines += [f"![peak RSS]({image_prefix}/memory-rss.png)", ""]
+        if has("memory-pss.png"):
+            lines += [f"![peak PSS]({image_prefix}/memory-pss.png)", ""]
         if has("threads.png"):
             lines += [f"![peak threads]({image_prefix}/threads.png)", ""]
     if has("startup.png"):
@@ -1770,6 +1880,11 @@ def main(argv=None):
                 bulk, cells, "rss_mib", "rss", "MiB",
                 "peak RSS (median over cells, lower is better)",
                 str(charts_dir / "memory-rss.png"), foot,
+            ),
+            metric_chart(
+                bulk, cells, "pss_mib", "pss", "MiB",
+                "peak PSS (median over cells, lower is better; Linux only)",
+                str(charts_dir / "memory-pss.png"), foot,
             ),
             threads_chart(bulk, cells, str(charts_dir / "threads.png"), foot),
             startup_chart(

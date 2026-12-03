@@ -133,6 +133,9 @@ impl Io {
 pub struct Sample {
     pub elapsed_ms: u128,
     pub rss_kib: u64,
+    /// Proportional set size: shared pages divided across every mapping, so two processes
+    /// sharing one binary are not charged for it twice. `None` where the host has no rollup.
+    pub pss_kib: Option<u64>,
     pub cpu_millis: u64,
     /// What the process itself ran; `None` on a source that has no split, i.e. a `ps` line.
     pub user_millis: Option<u64>,
@@ -211,6 +214,7 @@ pub fn sample(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleEr
         sample.user_millis = Some(user);
         sample.sys_millis = Some(sys);
         sample.io = proc_io(pid);
+        sample.pss_kib = proc_pss(pid);
     }
     #[cfg(target_os = "macos")]
     if host == Host::Macos {
@@ -261,6 +265,23 @@ fn macos_thread_count(pid: u32) -> Option<u64> {
 /// that hides it, is no tally rather than a failed run.
 fn proc_io(pid: u32) -> Option<Io> {
     walked_io(pid).map(|(io, _tasks)| io)
+}
+
+/// The proportional set from the kernel's rollup, when the host exposes it: a shared page
+/// split across mappings is what makes a ferrox client and server sharing one binary fair.
+fn proc_pss(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_pss(&text)
+}
+
+fn parse_pss(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("Pss:") {
+            return parts.next()?.parse().ok();
+        }
+    }
+    None
 }
 
 /// The tally, with how many of the process's tasks were read into it: one task is the leader alone,
@@ -329,6 +350,7 @@ pub fn parse(line: &str, elapsed_ms: u128) -> Option<Sample> {
     Some(Sample {
         elapsed_ms,
         rss_kib,
+        pss_kib: None,
         cpu_millis,
         user_millis: None,
         sys_millis: None,
@@ -470,6 +492,7 @@ mod win32 {
         Ok(Sample {
             elapsed_ms,
             rss_kib: (counters.PeakWorkingSetSize / 1024) as u64,
+            pss_kib: None,
             cpu_millis,
             user_millis: Some(user_millis),
             sys_millis: Some(sys_millis),
@@ -631,9 +654,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_proportional_set_from_a_rollup() {
+        let text = "5d227e749000-7ffe2dd7a000 ---p 00000000 00:00 0 [rollup]\n\
+                    Rss:               13504 kB\n\
+                    Pss:                6496 kB\n\
+                    Pss_Anon:           1144 kB\n";
+        assert_eq!(parse_pss(text), Some(6496));
+        assert_eq!(parse_pss("Rss: 1 kB\n"), None);
+        assert_eq!(parse_pss("Pss: not-a-number kB\n"), None);
+    }
+
+    #[test]
     fn reads_rss_time_and_threads_in_order() {
         let s = parse("  12345 0:01.23 17 ", 500).expect("sample");
         assert_eq!(s.rss_kib, 12_345);
+        assert_eq!(s.pss_kib, None, "a ps line carries no proportional set");
         assert_eq!(s.cpu_millis, 1230);
         assert_eq!(s.threads, Some(17));
         assert_eq!(s.elapsed_ms, 500);
@@ -643,6 +678,7 @@ mod tests {
     fn macos_line_reports_no_thread_count() {
         let s = parse(" 4096 0:00.50 ", 0).expect("sample");
         assert_eq!(s.rss_kib, 4096);
+        assert_eq!(s.pss_kib, None);
         assert_eq!(s.cpu_millis, 500);
         assert_eq!(s.threads, None, "the ps line carries no thread column");
     }
@@ -1113,6 +1149,10 @@ mod tests {
         assert!(s.rss_kib > 0, "a running process has a resident set");
         match Host::current() {
             Host::Linux => {
+                assert!(
+                    s.pss_kib.is_some_and(|pss| pss > 0 && pss <= s.rss_kib),
+                    "linux reports a proportional set no larger than its resident set: {s:?}"
+                );
                 let before = proc_stat_cpu(pid)
                     .map(|(u, s)| u + s)
                     .expect("this process has a /proc entry");

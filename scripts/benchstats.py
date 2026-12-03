@@ -23,6 +23,7 @@ COMPARE_METRICS = {
     "throughput_mib_s": ("throughput", "MiB/s", "higher"),
     "cpu_millis_per_gib": ("CPU per GiB", "ms/GiB", "lower"),
     "rss_mib": ("peak RSS", "MiB", "lower"),
+    "pss_mib": ("peak PSS", "MiB", "lower"),
     "threads_peak": ("peak threads", "threads", "lower"),
     "startup_seconds": ("cold start", "s", "lower"),
     "kernel_calls_per_gib": ("kernel asks", "calls/GiB", "lower"),
