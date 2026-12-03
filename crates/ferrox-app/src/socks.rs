@@ -189,9 +189,6 @@ fn write_all_within<W: Write>(stream: &mut W, mut buf: &[u8], until: Instant) ->
             Err(_) => return None,
         }
     }
-    if Instant::now() >= until {
-        return None;
-    }
     Some(())
 }
 
@@ -204,10 +201,10 @@ fn read_exact_within<R: Read + RelayPoll>(
     use std::io::ErrorKind;
     let mut at = 0;
     while at < buf.len() {
-        let left = until.saturating_duration_since(Instant::now());
-        if !left.is_zero() {
-            stream.arm_head_poll_for(left);
-        }
+        let left = until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        stream.arm_head_poll_for(left);
         match stream.read(&mut buf[at..]) {
             Ok(0) => return None,
             Ok(n) => at += n,
@@ -393,12 +390,6 @@ impl<S: Read + Write + RelayPoll> Session<S> {
             Destination::Name(name, port) => (*port, [0, 0, 0, 1], Some(*name)),
         };
         let user = credential.user.as_bytes();
-        if user.contains(&0) || name.is_some_and(|name| name.contains(&0)) {
-            return None;
-        }
-        if user.len() > socks::NAME4_MAX || name.is_some_and(|name| name.len() > socks::NAME4_MAX) {
-            return None;
-        }
         if user.is_empty() && name.is_none() {
             let mut request = [0u8; 9];
             let total =
@@ -566,6 +557,7 @@ mod tests {
     struct Polled {
         inner: Script,
         polls: usize,
+        arms: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl Read for Polled {
@@ -590,15 +582,24 @@ mod tests {
 
     impl crate::proxy::RelayPoll for Polled {
         fn arm_relay_poll(&mut self) {}
+
+        fn arm_head_poll_for(&mut self, left: Duration) {
+            self.arms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(left);
+        }
     }
 
     /// A polled transport's timeout is another round: a handshake that reads once would fail here.
     #[test]
     fn a_handshake_read_waits_out_a_polled_transport() {
         let reply = vec![5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+        let arms = Arc::new(Mutex::new(Vec::new()));
         let stream = Polled {
             inner: Script::new(reply),
             polls: 3,
+            arms: Arc::clone(&arms),
         };
         assert!(
             connect(
@@ -608,6 +609,12 @@ mod tests {
                 Version::V5,
             )
             .is_some()
+        );
+        let arms = arms.lock().expect("the arm log");
+        assert!(!arms.is_empty(), "the read armed its deadline");
+        assert!(
+            arms.iter().all(|left| !left.is_zero()),
+            "every arm carried a positive budget: {arms:?}"
         );
     }
 
@@ -1080,6 +1087,34 @@ mod tests {
 
     impl crate::proxy::RelayPoll for Stalls {
         fn arm_relay_poll(&mut self) {}
+    }
+
+    struct LateWrite {
+        buf: Vec<u8>,
+        delay: Duration,
+    }
+
+    impl Write for LateWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.delay);
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_finishes_after_the_deadline_still_counts() {
+        let mut stream = LateWrite {
+            buf: Vec::new(),
+            delay: Duration::from_millis(5),
+        };
+        let until = Instant::now() + Duration::from_millis(1);
+        assert!(write_all_within(&mut stream, b"hello", until).is_some());
+        assert_eq!(stream.buf, b"hello");
     }
 
     #[test]

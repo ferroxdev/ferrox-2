@@ -7487,6 +7487,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_path_mtu_report_shrinks_the_flow_the_handler_looked_up() {
+        let (a, _peer) = unix_socketpair().unwrap();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let quoted = build_tcp_packet(
+            ([203, 0, 113, 7], 443),
+            ([10, 0, 0, 2], 5555),
+            5_001,
+            6_000,
+            FLAG_ACK,
+            4096,
+            b"",
+        );
+        let mut body = vec![3, 4, 0, 0, 0, 0, 0x04, 0xb0];
+        body.extend_from_slice(&quoted[..IPV4_HEADER + 8]);
+        let (key, _) = icmp_error_flow(ICMP_PROTO, &body).expect("the quote names a flow");
+        let flow = test_flow(5_000, 5_000);
+        let mss = Arc::clone(&flow.mss);
+        handler.flows.table().insert(key, Arc::new(flow));
+        let len = IPV4_HEADER + body.len();
+        let mut packet = vec![0u8; len];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = ICMP_PROTO;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        packet[IPV4_HEADER..].copy_from_slice(&body);
+        let sum = ipv4_checksum(&packet[..IPV4_HEADER]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        handler.dispatch(&packet).expect("the report dispatches");
+        assert_eq!(
+            mss.load(Relaxed),
+            path_mss(1_200, false),
+            "the looked-up flow takes the reported segment size"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_path_mtu_report_cannot_shrink_a_replacement_flow() {
         let (device_end, _peer) = unix_socketpair().unwrap();
         let device = Device::from_handle(device_end, DEFAULT_MTU);

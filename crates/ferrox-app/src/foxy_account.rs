@@ -1283,143 +1283,156 @@ impl H2Connection {
             .write_all(&out)
             .and_then(|()| self.tls.flush())
             .map_err(|why| format!("writing {} {path}: {why}", endpoint.host))?;
-        let mut block = Vec::new();
-        let mut reply = Reply {
-            status: 0,
-            headers: Vec::new(),
-            body: Vec::new(),
-        };
-        let mut ended = false;
-        let mut end_stream = false;
-        let mut headers_done = false;
-        while !ended {
-            let (len, kind, flags, id) = read_head_bounded(&mut self.tls)
-                .ok_or_else(|| format!("reading {} {path}: frame head", endpoint.host))?;
-            let mut frame = vec![0u8; len];
-            std::io::Read::read_exact(&mut self.tls, &mut frame)
-                .map_err(|why| format!("reading {} {path}: frame body: {why}", endpoint.host))?;
-            match kind {
-                T_SETTINGS if flags & F_ACK == 0 => {
-                    let head = frame_head(0, T_SETTINGS, F_ACK, 0);
-                    self.tls
-                        .write_all(&head)
-                        .and_then(|()| self.tls.flush())
-                        .map_err(|why| format!("acknowledging settings: {why}"))?;
-                }
-                T_PING if flags & F_ACK == 0 => {
-                    let head = frame_head(frame.len(), T_PING, F_ACK, 0);
-                    self.tls
-                        .write_all(&head)
-                        .and_then(|()| self.tls.write_all(&frame))
-                        .and_then(|()| self.tls.flush())
-                        .map_err(|why| format!("answering ping: {why}"))?;
-                }
-                T_HEADERS | T_CONT if id == stream => {
-                    let mut at = 0;
-                    if kind == T_HEADERS {
-                        if flags & F_PADDED != 0 {
-                            at += 1;
-                        }
-                        if flags & F_PRIORITY != 0 {
-                            at += 5;
-                        }
+        read_h2_reply(
+            &mut self.tls,
+            &mut self.decoder,
+            stream,
+            &endpoint.host,
+            path,
+        )
+    }
+}
+
+/// Read one stream's reply over a carrier that may split headers across frames or end the stream on a header frame.
+#[allow(clippy::too_many_lines)]
+fn read_h2_reply<R: std::io::Read + std::io::Write>(
+    tls: &mut R,
+    decoder: &mut crate::h2::Decoder,
+    stream: u32,
+    host: &str,
+    path: &str,
+) -> Result<Reply, String> {
+    use crate::h2::{
+        F_ACK, F_END, F_END_HEADERS, F_PADDED, F_PRIORITY, T_CONT, T_DATA, T_GOAWAY, T_HEADERS,
+        T_PING, T_RST, T_SETTINGS, T_WINDOW, frame_head, read_head_bounded,
+    };
+    let mut block = Vec::new();
+    let mut reply = Reply {
+        status: 0,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let mut ended = false;
+    let mut end_stream = false;
+    let mut headers_done = false;
+    while !ended {
+        let (len, kind, flags, id) = read_head_bounded(&mut tls)
+            .ok_or_else(|| format!("reading {} {path}: frame head", host))?;
+        let mut frame = vec![0u8; len];
+        std::io::Read::read_exact(&mut tls, &mut frame)
+            .map_err(|why| format!("reading {} {path}: frame body: {why}", host))?;
+        match kind {
+            T_SETTINGS if flags & F_ACK == 0 => {
+                let head = frame_head(0, T_SETTINGS, F_ACK, 0);
+                tls.write_all(&head)
+                    .and_then(|()| tls.flush())
+                    .map_err(|why| format!("acknowledging settings: {why}"))?;
+            }
+            T_PING if flags & F_ACK == 0 => {
+                let head = frame_head(frame.len(), T_PING, F_ACK, 0);
+                tls.write_all(&head)
+                    .and_then(|()| tls.write_all(&frame))
+                    .and_then(|()| tls.flush())
+                    .map_err(|why| format!("answering ping: {why}"))?;
+            }
+            T_HEADERS | T_CONT if id == stream => {
+                let mut at = 0;
+                if kind == T_HEADERS {
+                    if flags & F_PADDED != 0 {
+                        at += 1;
                     }
-                    let padding = if flags & F_PADDED != 0 {
-                        usize::from(frame.first().copied().unwrap_or(0))
-                    } else {
-                        0
-                    };
-                    let end = frame.len().saturating_sub(padding);
-                    block.extend_from_slice(frame.get(at..end).unwrap_or_default());
-                    if flags & F_END != 0 {
-                        end_stream = true;
-                    }
-                    if flags & F_END_HEADERS != 0 {
-                        let mut decode_failed = false;
-                        self.decoder
-                            .decode(&block, &mut |name, value| match name {
-                                b":status" => {
-                                    reply.status = std::str::from_utf8(value)
-                                        .ok()
-                                        .and_then(|text| text.parse().ok())
-                                        .unwrap_or(0);
-                                }
-                                _ if !name.starts_with(b":") => reply.headers.push((
-                                    String::from_utf8_lossy(name).into_owned(),
-                                    String::from_utf8_lossy(value).into_owned(),
-                                )),
-                                _ => {}
-                            })
-                            .or_else(|| {
-                                decode_failed = true;
-                                None
-                            });
-                        if decode_failed {
-                            return Err(format!("reading {} {path}: header block", endpoint.host));
-                        }
-                        block.clear();
-                        headers_done = true;
-                        if end_stream {
-                            ended = true;
-                        }
+                    if flags & F_PRIORITY != 0 {
+                        at += 5;
                     }
                 }
-                T_DATA if id == stream => {
-                    let mut at = 0;
-                    let padding = if flags & F_PADDED != 0 {
-                        at = 1;
-                        usize::from(frame.first().copied().unwrap_or(0))
-                    } else {
-                        0
-                    };
-                    let end = frame.len().saturating_sub(padding);
-                    let add = end.saturating_sub(at);
-                    if reply.body.len().saturating_add(add) > MAX_BODY {
-                        return Err(format!(
-                            "reading {} {path}: body above {MAX_BODY} bytes",
-                            endpoint.host
-                        ));
+                let padding = if flags & F_PADDED != 0 {
+                    usize::from(frame.first().copied().unwrap_or(0))
+                } else {
+                    0
+                };
+                let end = frame.len().saturating_sub(padding);
+                block.extend_from_slice(frame.get(at..end).unwrap_or_default());
+                if flags & F_END != 0 {
+                    end_stream = true;
+                }
+                if flags & F_END_HEADERS != 0 {
+                    let mut decode_failed = false;
+                    decoder
+                        .decode(&block, &mut |name, value| match name {
+                            b":status" => {
+                                reply.status = std::str::from_utf8(value)
+                                    .ok()
+                                    .and_then(|text| text.parse().ok())
+                                    .unwrap_or(0);
+                            }
+                            _ if !name.starts_with(b":") => reply.headers.push((
+                                String::from_utf8_lossy(name).into_owned(),
+                                String::from_utf8_lossy(value).into_owned(),
+                            )),
+                            _ => {}
+                        })
+                        .or_else(|| {
+                            decode_failed = true;
+                            None
+                        });
+                    if decode_failed {
+                        return Err(format!("reading {} {path}: header block", host));
                     }
-                    reply
-                        .body
-                        .extend_from_slice(frame.get(at..end).unwrap_or_default());
-                    if flags & F_END != 0 {
-                        if !headers_done {
-                            return Err(format!(
-                                "reading {} {path}: data before headers",
-                                endpoint.host
-                            ));
-                        }
+                    block.clear();
+                    headers_done = true;
+                    if end_stream {
                         ended = true;
                     }
-                    if !ended && !frame.is_empty() {
-                        let increment = u32::try_from(frame.len()).unwrap_or(u32::MAX);
-                        let mut updates = Vec::with_capacity(36);
-                        for window in [stream, 0] {
-                            updates.extend_from_slice(&frame_head(4, T_WINDOW, 0, window));
-                            updates.extend_from_slice(&increment.to_be_bytes());
-                        }
-                        self.tls
-                            .write_all(&updates)
-                            .and_then(|()| self.tls.flush())
-                            .map_err(|why| format!("crediting stream {stream}: {why}"))?;
-                    }
                 }
-                T_RST => return Err(format!("reading {} {path}: stream reset", endpoint.host)),
-                T_GOAWAY => {
+            }
+            T_DATA if id == stream => {
+                let mut at = 0;
+                let padding = if flags & F_PADDED != 0 {
+                    at = 1;
+                    usize::from(frame.first().copied().unwrap_or(0))
+                } else {
+                    0
+                };
+                let end = frame.len().saturating_sub(padding);
+                let add = end.saturating_sub(at);
+                if reply.body.len().saturating_add(add) > MAX_BODY {
                     return Err(format!(
-                        "reading {} {path}: connection closed",
-                        endpoint.host
+                        "reading {} {path}: body above {MAX_BODY} bytes",
+                        host
                     ));
                 }
-                _ => {}
+                reply
+                    .body
+                    .extend_from_slice(frame.get(at..end).unwrap_or_default());
+                if flags & F_END != 0 {
+                    if !headers_done {
+                        return Err(format!("reading {} {path}: data before headers", host));
+                    }
+                    ended = true;
+                }
+                if !ended && !frame.is_empty() {
+                    let increment = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+                    let mut updates = Vec::with_capacity(36);
+                    for window in [stream, 0] {
+                        updates.extend_from_slice(&frame_head(4, T_WINDOW, 0, window));
+                        updates.extend_from_slice(&increment.to_be_bytes());
+                    }
+                    tls.write_all(&updates)
+                        .and_then(|()| tls.flush())
+                        .map_err(|why| format!("crediting stream {stream}: {why}"))?;
+                }
             }
+            T_RST => return Err(format!("reading {} {path}: stream reset", host)),
+            T_GOAWAY => {
+                return Err(format!("reading {} {path}: connection closed", host));
+            }
+            _ => {}
         }
-        if reply.status == 0 {
-            return Err(format!("reading {} {path}: no status", endpoint.host));
-        }
-        Ok(reply)
     }
+    if reply.status == 0 {
+        return Err(format!("reading {} {path}: no status", host));
+    }
+    Ok(reply)
 }
 
 pub(crate) fn h2_ask(
@@ -1932,6 +1945,68 @@ pub(crate) fn pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Frames {
+        input: Vec<u8>,
+        at: usize,
+        written: Vec<u8>,
+    }
+
+    impl Frames {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                input,
+                at: 0,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl std::io::Read for Frames {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(self.input.len() - self.at);
+            buf[..take].copy_from_slice(&self.input[self.at..self.at + take]);
+            self.at += take;
+            Ok(take)
+        }
+    }
+
+    impl std::io::Write for Frames {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_end_stream_header_waits_for_its_continuation() {
+        use crate::h2::{
+            Decoder, F_END, F_END_HEADERS, T_CONT, T_HEADERS, block_encode, frame_head,
+        };
+        let block = block_encode(&[(":status", "200")]);
+        let mut wire = frame_head(0, T_HEADERS, F_END, 1);
+        wire.extend_from_slice(&frame_head(block.len(), T_CONT, F_END_HEADERS, 1));
+        wire.extend_from_slice(&block);
+        let mut frames = Frames::new(wire);
+        let reply = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
+            .expect("the continuation completes the head");
+        assert_eq!(reply.status, 200);
+    }
+
+    #[test]
+    fn data_before_headers_is_refused() {
+        use crate::h2::{Decoder, F_END, T_DATA, frame_head};
+        let mut wire = frame_head(1, T_DATA, F_END, 1);
+        wire.push(b'x');
+        let mut frames = Frames::new(wire);
+        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
+            .expect_err("data before headers has no status");
+        assert!(error.contains("data before headers"), "{error}");
+    }
 
     fn piped(bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
