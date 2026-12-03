@@ -155,6 +155,19 @@ matrix_server_serves() {
 # skipped list, so a reader sees which side is behind instead of a zero.
 matrix_engine_skip_reason() {
   local engine="$1" id="$2" role="${3:-client}"
+  if [[ "$engine" == ferrox-splice ]]; then
+    if [[ "$role" == server ]]; then
+      printf '%s\n' "ferrox-splice is a client relay variant, not a server"
+      return 0
+    fi
+    case "$id" in
+      vless-*) return 1 ;;
+      *)
+        printf '%s\n' "ferrox-splice names the VLESS relay handoff; this scenario has no VLESS outbound"
+        return 0
+        ;;
+    esac
+  fi
   if [[ "$engine" == clash-rs || "$engine" == corduit ]]; then
     if [[ "$role" == server ]]; then
       printf '%s\n' "$engine is a client-only comparator"

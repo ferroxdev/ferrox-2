@@ -103,6 +103,7 @@ SETUP_PANELS = (
 ENGINE_ORDER = [
     "xray-core",
     "ferrox",
+    "ferrox-splice",
     "aether",
     "xray-core-rust",
     "sing-box",
@@ -113,6 +114,7 @@ ENGINE_ORDER = [
 PALETTE = {
     "xray-core": "#4C78A8",
     "ferrox": "#F58518",
+    "ferrox-splice": "#D4520A",
     "aether": "#9467BD",
     "xray-core-rust": "#72B7B2",
     "sing-box": "#B279A2",
@@ -1066,20 +1068,57 @@ def scenario_name(scenario):
     return scenario.get("base", scenario["id"]), scenario.get("server") or "\u2014"
 
 
+FERRORX_VARIANTS = ("ferrox", "ferrox-splice")
+REFERENCE_SERVERS = ("xray-core", "sing-box")
+
+
 def leg_tables(results):
-    """The 2x2 client/server legs and the self-pair against the cell's reference server."""
+    """Each ferrox relay implementation against the best client and both server legs."""
     by_key = {
         (scenario.get("base"), scenario.get("server")): scenario
         for scenario in results.get("scenarios", [])
     }
+    servers_by_base = {}
+    engine_names = set()
+    for base, server in by_key:
+        servers_by_base.setdefault(base, set()).add(server)
+    for scenario in results.get("scenarios", []):
+        engine_names.update(scenario.get("medians", {}))
 
     def throughput(base, server, engine):
+        if server is None:
+            return None
         return (
             by_key.get((base, server), {})
             .get("medians", {})
             .get(engine, {})
             .get("throughput_mib_s")
         )
+
+    def present(base, server, engine):
+        scenario = by_key.get((base, server))
+        if scenario is None:
+            return False
+        if engine in scenario.get("medians", {}):
+            return True
+        return any(
+            item.get("engine") == engine
+            for item in scenario.get("skipped", []) + scenario.get("failures", [])
+        )
+
+    def best_on(base, server):
+        measured = {
+            engine: throughput(base, server, engine)
+            for engine in engine_names
+            if engine not in FERRORX_VARIANTS
+        }
+        measured = {
+            engine: value for engine, value in measured.items() if value is not None
+        }
+        if not measured:
+            return None, None
+        engine = max(measured, key=lambda name: (measured[name], name))
+        return engine, measured[engine]
 
     def ratio(numerator, denominator):
         if numerator is None or not denominator:
@@ -1095,39 +1134,57 @@ def leg_tables(results):
     for base in sorted({key[0] for key in by_key if key[0]}):
         if "setup" in base:
             continue
-        reference = (
-            "xray-core" if by_key.get((base, "xray-core"))
-            else "sing-box" if by_key.get((base, "sing-box"))
-            else None
+        reference = next(
+            (
+                server for server in REFERENCE_SERVERS
+                if by_key.get((base, server), {}).get("medians")
+            ),
+            None,
         )
-        if reference is None or not by_key.get((base, "ferrox")):
+        variants = [
+            variant
+            for variant in FERRORX_VARIANTS
+            if any(present(base, server, variant) for server in servers_by_base.get(base, ()))
+        ]
+        if not variants:
             continue
         ref_ref = throughput(base, reference, reference)
-        ferrox_ref = throughput(base, reference, "ferrox")
         ref_ferrox = throughput(base, "ferrox", reference)
-        ferrox_ferrox = throughput(base, "ferrox", "ferrox")
-        values = {
-            "client_reference": ratio(ferrox_ref, ref_ref),
-            "client_ferrox": ratio(ferrox_ferrox, ref_ferrox),
-            "server_reference": ratio(ref_ferrox, ref_ref),
-            "server_ferrox": ratio(ferrox_ferrox, ferrox_ref),
-            "self_pair": ratio(ferrox_ferrox, ref_ref),
-        }
-        numbers = {
-            "client_reference": (ferrox_ref, ref_ref),
-            "client_ferrox": (ferrox_ferrox, ref_ferrox),
-            "server_reference": (ref_ferrox, ref_ref),
-            "server_ferrox": (ferrox_ferrox, ferrox_ref),
-            "self_pair": (ferrox_ferrox, ref_ref),
-        }
-        absent = {
-            "client_reference": missing(ferrox_ref, ref_ref),
-            "client_ferrox": missing(ferrox_ferrox, ref_ferrox),
-            "server_reference": missing(ref_ferrox, ref_ref),
-            "server_ferrox": missing(ferrox_ferrox, ferrox_ref),
-            "self_pair": missing(ferrox_ferrox, ref_ref),
-        }
-        pending.append((base, reference, values, numbers, absent))
+        best_ref_name, best_ref = best_on(base, reference)
+        best_ferrox_name, best_ferrox = best_on(base, "ferrox")
+        for variant in variants:
+            var_ref = throughput(base, reference, variant)
+            var_ferrox = throughput(base, "ferrox", variant)
+            values = {
+                "client_reference": ratio(var_ref, best_ref),
+                "client_ferrox": ratio(var_ferrox, best_ferrox),
+                "server_reference": ratio(ref_ferrox, ref_ref),
+                "server_ferrox": ratio(var_ferrox, var_ref),
+                "self_pair": ratio(var_ferrox, ref_ref),
+            }
+            numbers = {
+                "client_reference": (var_ref, best_ref),
+                "client_ferrox": (var_ferrox, best_ferrox),
+                "server_reference": (ref_ferrox, ref_ref),
+                "server_ferrox": (var_ferrox, var_ref),
+                "self_pair": (var_ferrox, ref_ref),
+            }
+            has_reference = reference is not None
+            has_ferrox = by_key.get((base, "ferrox")) is not None
+            applicable = {
+                "client_reference": has_reference and best_ref is not None,
+                "client_ferrox": has_ferrox and best_ferrox is not None,
+                "server_reference": has_reference and has_ferrox,
+                "server_ferrox": has_reference and has_ferrox,
+                "self_pair": has_reference and has_ferrox,
+            }
+            absent = {
+                key: applicable[key] and missing(*numbers[key]) for key in numbers
+            }
+            pending.append((
+                base, reference, variant, best_ref_name, best_ferrox_name,
+                values, numbers, absent,
+            ))
 
     if not pending:
         return ""
@@ -1139,24 +1196,30 @@ def leg_tables(results):
         mark = " **gap**" if value < HARNESS_BOUND else ""
         return f"{value:.2f}x{mark}"
 
-    def gap_line(base, label, value, pair, left, right):
+    def gap_line(base, variant, label, value, pair, left, right, absent):
         numerator, denominator = pair
         if value is None:
-            if numerator is not None or denominator is not None:
-                return f"`{base}` {label}: one side of the pair landed no number"
+            if absent:
+                return (
+                    f"`{base}` {variant} {label}: one side of the pair landed no number"
+                )
             return None
         if value >= HARNESS_BOUND:
             return None
         return (
-            f"`{base}` {label} {value:.2f}x: {left} {numerator:.0f} MiB/s "
+            f"`{base}` {variant} {label} {value:.2f}x: {left} {numerator:.0f} MiB/s "
             f"vs {right} {denominator:.0f} MiB/s"
         )
 
+    def implementation_label(variant):
+        return "copy" if variant == "ferrox" else "splice"
+
     header = [
         "test",
+        "implementation",
         "reference",
-        "client leg (reference server)",
-        "client leg (ferrox server)",
+        "client leg (best client)",
+        "client leg (best client, ferrox server)",
         "server leg (reference client)",
         "server leg (ferrox client)",
         "self-pair",
@@ -1166,12 +1229,13 @@ def leg_tables(results):
         "| " + " | ".join("----" for _ in header) + " |",
     ]
     gap_lines = []
-    for base, reference, values, numbers, absent in pending:
+    for base, reference, variant, best_ref_name, best_ferrox_name, values, numbers, absent in pending:
         rows.append(
             "| "
             + " | ".join([
                 f"`{base}`",
-                reference,
+                implementation_label(variant),
+                reference or "\u2014",
                 cell(values["client_reference"], absent["client_reference"]),
                 cell(values["client_ferrox"], absent["client_ferrox"]),
                 cell(values["server_reference"], absent["server_reference"]),
@@ -1180,14 +1244,16 @@ def leg_tables(results):
             ])
             + " |"
         )
+        best_ref = best_ref_name or "no comparator"
+        best_ferrox = best_ferrox_name or "no comparator"
         for label, key, left, right in (
             (
                 "client leg (reference server)", "client_reference",
-                f"ferrox on {reference}", f"{reference} on {reference}",
+                f"{variant} on {reference}", f"{best_ref} on {reference}",
             ),
             (
                 "client leg (ferrox server)", "client_ferrox",
-                "ferrox on ferrox", f"{reference} on ferrox",
+                f"{variant} on ferrox", f"{best_ferrox} on ferrox",
             ),
             (
                 "server leg (reference client)", "server_reference",
@@ -1195,24 +1261,29 @@ def leg_tables(results):
             ),
             (
                 "server leg (ferrox client)", "server_ferrox",
-                "ferrox on ferrox", f"ferrox on {reference}",
+                f"{variant} on ferrox", f"{variant} on {reference}",
             ),
             (
                 "self-pair", "self_pair",
-                "ferrox on ferrox", f"{reference} on {reference}",
+                f"{variant} on ferrox", f"{reference} on {reference}",
             ),
         ):
-            line = gap_line(base, label, values[key], numbers[key], left, right)
+            line = gap_line(
+                base, implementation_label(variant), label, values[key],
+                numbers[key], left, right, absent[key],
+            )
             if line:
                 gap_lines.append(line)
 
     legend = (
-        "The reference is xray-core where it serves the cell, otherwise sing-box. The client "
-        "leg compares the ferrox client with the reference client on the named server; the "
-        "server leg compares the ferrox server with the reference server under the named client. "
-        "The self-pair is ferrox-on-ferrox over reference-on-reference, so a test where both "
-        "sides changed cannot hide a regression. A ratio below 0.90 is marked `gap` and is a "
-        "hole in this tree, not variance; a missing side is `missing gap`."
+        "The reference is xray-core where it serves the cell, otherwise sing-box. "
+        "Each client leg compares that ferrox implementation with the fastest non-ferrox client "
+        "on the named server; the server legs compare the ferrox server with the reference server "
+        "under the same client. The self-pair is ferrox-on-ferrox over reference-on-reference, so "
+        "a test where both sides changed cannot hide a regression. Copy is the default ferrox "
+        "client; splice is the explicit relay handoff. A ratio below 0.90 is marked `gap` and is "
+        "a hole in this tree, not variance; a missing side is `missing gap`, and a missing server "
+        "control is `\u2014`."
     )
     gaps = (
         "\n\nLeg gaps (below the 0.90 harness bound):\n\n"
@@ -1220,6 +1291,7 @@ def leg_tables(results):
         if gap_lines else ""
     )
     return "\n".join(rows) + "\n\n" + legend + gaps
+
 
 def scenario_order(results):
     """Scenarios by test name, then reference server first: the reader scans alphabetically."""
@@ -1291,13 +1363,22 @@ def throughput_table(results):
         if best and best > 0:
             leader_engines = [engine for engine, value in measured.items() if value == best]
             leader = ", ".join(
-                f"**{engine}**" if engine == "ferrox" else engine for engine in leader_engines
+                f"**{engine}**" if engine in FERRORX_VARIANTS else engine
+                for engine in leader_engines
             )
-            if "ferrox" in measured:
-                ratio = measured["ferrox"] / best
+            ferrox_values = {
+                engine: value for engine, value in measured.items()
+                if engine in FERRORX_VARIANTS
+            }
+            other_values = {
+                engine: value for engine, value in measured.items()
+                if engine not in FERRORX_VARIANTS
+            }
+            if ferrox_values and other_values:
+                ratio = max(ferrox_values.values()) / max(other_values.values())
                 ferrox_ratio = f"**{ratio:.2f}x**" if ratio >= 0.999 else f"{ratio:.2f}x"
                 positioned += 1
-                if "ferrox" in leader_engines:
+                if any(engine in leader_engines for engine in ferrox_values):
                     leading += 1
         verdict = throughput_verdict(scenario)
         base, server = scenario_name(scenario)
@@ -1309,7 +1390,8 @@ def throughput_table(results):
         f"Ferrox leads {leading} of {positioned} priced rows. A row is priced only when it "
         "moved bytes; idle, held-open and reconnect cells carry no throughput and are judged "
         "on cost below. Bold is the best median in that row across every engine, not only the "
-        "reference."
+        "reference. `ferrox / best` is the fastest ferrox implementation over the fastest "
+        "non-ferrox client, so copy and splice are both read against the best comparator."
     )
     return intro + "\n\n" + "\n".join(lines)
 

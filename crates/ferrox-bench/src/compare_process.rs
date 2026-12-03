@@ -185,7 +185,7 @@ fn insert_startup_and_setup(cell: &mut Json, run: &Run) {
         "startup_rss_mib",
         startup_rss.map_or(Json::Null, |kib| Json::Num(kib as f64 / 1024.0)),
     );
-    let startup_pss = run
+    let pss_peak = run
         .outcome
         .samples
         .iter()
@@ -194,7 +194,7 @@ fn insert_startup_and_setup(cell: &mut Json, run: &Run) {
         .max();
     cell.insert(
         "startup_pss_mib",
-        startup_pss.map_or(Json::Null, |kib| Json::Num(kib as f64 / 1024.0)),
+        pss_peak.map_or(Json::Null, |kib| Json::Num(kib as f64 / 1024.0)),
     );
     let mut setups: Vec<u128> = run
         .outcome
@@ -1770,13 +1770,12 @@ fn check_pss(root: &Json) -> Result<(), Error> {
     let samples = root
         .get("samples")
         .and_then(Json::as_arr)
-        .map(|items| {
+        .map_or_else(Vec::new, |items| {
             items
                 .iter()
                 .filter_map(|item| item.get("pss_kib").and_then(Json::as_num))
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
     let reported = root.get("peak_pss_kib").and_then(Json::as_num);
     match (samples.is_empty(), reported) {
         (true, None) => Ok(()),

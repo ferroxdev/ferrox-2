@@ -44,6 +44,7 @@ SETUP_CHART = "setup-latency.png"
 THROUGHPUT_ENGINES = [
     "xray-core",
     "ferrox",
+    "ferrox-splice",
     "aether",
     "xray-core-rust",
     "sing-box",

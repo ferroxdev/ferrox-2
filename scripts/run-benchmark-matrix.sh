@@ -197,6 +197,14 @@ selftest_gaps() {
     && { echo "selftest: the randomized vision cell is skipped" >&2; failed=1; }
   matrix_engine_skip_reason ferrox vless-vision-reality-edge-down-8 server >/dev/null \
     && { echo "selftest: the ferrox edge server is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox-splice vless-raw-down-8 client >/dev/null \
+    && { echo "selftest: the ferrox splice client is skipped" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox-splice vmess-raw-down-8 client \
+    | grep -q "no VLESS outbound" \
+    || { echo "selftest: the ferrox splice VMess skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason ferrox-splice vless-raw-down-8 server \
+    | grep -q "not a server" \
+    || { echo "selftest: the ferrox splice server skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason clash-rs vless-raw-down-8 client \
     | grep -q "first client write" \
     || { echo "selftest: the clash-rs VLESS download skip lost its reason" >&2; failed=1; }
@@ -306,9 +314,9 @@ fi
 
 if [[ -z "$engines_list" ]]; then
   if [[ "$tier" == "smoke" ]]; then
-    engines_list="ferrox,xray-core,xray-core-rust,sing-box"
+    engines_list="ferrox,ferrox-splice,xray-core,xray-core-rust,sing-box"
   else
-    engines_list="ferrox,xray-core,aether,xray-core-rust,sing-box,xray-rust"
+    engines_list="ferrox,ferrox-splice,xray-core,aether,xray-core-rust,sing-box,xray-rust"
   fi
 fi
 if [[ -z "$repeats" ]]; then
@@ -339,7 +347,7 @@ for entry in $engine_list; do
   label="${entry%%=*}"
   source="${entry#*=}"
   [[ "$label" != "$entry" ]] || label="$source"
-  if [[ "$label" == "ferrox" ]]; then
+  if [[ "$label" == "ferrox" || "$label" == "ferrox-splice" ]]; then
     path="$ferrox_bin"
   elif [[ "$source" == /* ]]; then
     path="$source"
@@ -368,7 +376,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox aether xray-core-rust sing-box xray-rust clash-rs corduit; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust sing-box xray-rust clash-rs corduit; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done
@@ -814,11 +822,10 @@ while read -r id traffic connections iterations payload duration_ms; do
         client_args+=(--outbound-config-for "$label=$gool_config")
       fi
       case "$label" in
-        ferrox)
-          # Splice wins against our own server, whose handoff already splices; a copy client
-          # starves that server's reply and loses. Every other server cell keeps the copy default.
-          if [[ "$server" == ferrox ]]; then
-            splice_client="$(python3 - "$celldir/client.json" <<'PY'
+        ferrox-splice)
+          # The default ferrox client copies; this lane names the splice relay as its own row,
+          # so both implementations are measured against the same server.
+          splice_client="$(python3 - "$celldir/client.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1]))
 for outbound in doc.get("outbounds", []):
@@ -827,8 +834,7 @@ for outbound in doc.get("outbounds", []):
 print(json.dumps(doc, separators=(",", ":")))
 PY
 )"
-            client_args+=(--outbound-config-for "ferrox=$splice_client")
-          fi
+          client_args+=(--outbound-config-for "ferrox-splice=$splice_client")
           ;;
         sing-box)
           if [[ "$id" == wireguard-raw-* ]]; then
