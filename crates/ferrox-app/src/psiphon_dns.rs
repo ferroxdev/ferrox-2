@@ -1165,6 +1165,34 @@ fn query_one(
     parse_reply(id, &reply[..count], record, sent, question_match)
 }
 
+/// One bit per QNAME octet, so a cased name spends one system draw for the whole name.
+struct CasingBits {
+    bytes: [u8; 32],
+    at: usize,
+    bit: u8,
+}
+
+impl CasingBits {
+    fn new(bytes: [u8; 32]) -> Self {
+        Self {
+            bytes,
+            at: 0,
+            bit: 0,
+        }
+    }
+
+    fn next(&mut self) -> bool {
+        if self.bit == 8 {
+            self.bit = 0;
+            self.at += 1;
+        }
+        let byte = self.bytes.get(self.at).copied().unwrap_or(0);
+        let upper = (byte >> self.bit) & 1 == 0;
+        self.bit += 1;
+        upper
+    }
+}
+
 /// Build the query, optionally with EDNS0 and randomized QNAME casing.
 fn query_packet(
     id: [u8; 2],
@@ -1180,6 +1208,11 @@ fn query_packet(
     let mut packet = Vec::with_capacity(12 + name.len() + 6 + 11);
     packet.extend_from_slice(&id);
     packet.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, u8::from(edns0)]);
+    let mut bits = CasingBits::new(if casing {
+        crate::psiphon_ssh::random::<32>()
+    } else {
+        [0u8; 32]
+    });
     for label in name.split('.') {
         let length = u8::try_from(label.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS label too long"))?;
@@ -1189,7 +1222,7 @@ fn query_packet(
         packet.push(length);
         if casing {
             for byte in label.bytes() {
-                let upper = crate::psiphon_ssh::random::<1>()[0] & 1 == 0;
+                let upper = bits.next();
                 packet.push(if upper {
                     byte.to_ascii_uppercase()
                 } else {
@@ -2367,5 +2400,74 @@ mod cname_cost {
             reachable,
             reachable_linear(&reply, &queried, &parsed, &cnames)
         );
+    }
+}
+
+#[cfg(test)]
+mod casing_cost {
+    struct ByteBits {
+        bytes: [u8; 32],
+        at: usize,
+    }
+
+    impl ByteBits {
+        fn new(bytes: [u8; 32]) -> Self {
+            Self { bytes, at: 0 }
+        }
+
+        fn next(&mut self) -> bool {
+            let byte = self.bytes.get(self.at).copied().unwrap_or(0);
+            self.at += 1;
+            byte & 1 == 0
+        }
+    }
+
+    #[inline(never)]
+    fn case_fast(label: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut bits = super::CasingBits::new([0xa5; 32]);
+            let mut out = Vec::with_capacity(label.len());
+            for byte in std::hint::black_box(label).bytes() {
+                let upper = bits.next();
+                out.push(if upper {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte.to_ascii_lowercase()
+                });
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn case_old(label: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut bits = ByteBits::new([0xa5; 32]);
+            let mut out = Vec::with_capacity(label.len());
+            for byte in std::hint::black_box(label).bytes() {
+                let upper = bits.next();
+                out.push(if upper {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte.to_ascii_lowercase()
+                });
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_qname_casing_costs_one_bit_a_byte() {
+        let label = "a-long-qname-label-for-casing.example.com";
+        assert_eq!(case_fast(label, 4), case_old(label, 4));
+        let mut bits = super::CasingBits::new([0xa5; 32]);
+        for _ in 0..label.len() {
+            bits.next();
+        }
+        assert_eq!(bits.at + usize::from(bits.bit > 0), label.len().div_ceil(8));
     }
 }

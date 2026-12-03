@@ -63,19 +63,32 @@ fn verify_body(code: &str, verifier: &str) -> String {
 
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return text.to_owned();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%' && at + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok();
-            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                out.push(byte);
-                at += 3;
-                continue;
-            }
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        let high = bytes
+            .get(hit + 1)
+            .copied()
+            .and_then(ferrox_core::hex::digit);
+        let low = bytes
+            .get(hit + 2)
+            .copied()
+            .and_then(ferrox_core::hex::digit);
+        if let (Some(high), Some(low)) = (high, low) {
+            out.push(high << 4 | low);
+            at = hit + 3;
+        } else {
+            out.push(b'%');
+            at = hit + 1;
         }
-        out.push(bytes[at]);
-        at += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -252,5 +265,52 @@ mod tests {
         let body = verify_body("c", "v");
         assert!(body.contains(r#""code":"c""#), "{body}");
         assert!(body.contains(r#""code_verifier":"v""#), "{body}");
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    #[inline(never)]
+    fn percent_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(text).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%' && at + 2 < bytes.len() {
+                    let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok();
+                    if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                        out.push(byte);
+                        at += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[at]);
+                at += 1;
+            }
+            total = total.wrapping_add(String::from_utf8_lossy(&out).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_callback_percent_decode_costs_the_run() {
+        let plain = "a-plain-code-with-no-escape".repeat(8);
+        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let escaped = "a%20b%2Fc%3Dd".repeat(16);
+        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+        for value in ["", "%", "%2", "%2G", "a%2fb", "%FF"] {
+            assert_eq!(percent_fast(value, 1), percent_old(value, 1), "{value}");
+        }
     }
 }

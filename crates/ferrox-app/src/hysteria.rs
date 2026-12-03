@@ -1956,6 +1956,12 @@ fn directory_listing(dir: &std::path::Path) -> String {
 
 /// The characters that must not leak raw into a listing's HTML, so a crafted filename cannot inject markup into the cover page.
 fn html_escape(text: &str) -> String {
+    if !text
+        .bytes()
+        .any(|byte| matches!(byte, b'&' | b'<' | b'>' | b'"'))
+    {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -4719,5 +4725,45 @@ mod tests {
             shared.try_lock().is_ok(),
             "the relay holds no connection lock"
         );
+    }
+}
+
+#[cfg(test)]
+mod escape_cost {
+    #[inline(never)]
+    fn escape_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::html_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_plain_listing_name_costs_the_copy() {
+        let plain = "a plain directory entry with no markup ".repeat(8);
+        assert_eq!(escape_fast(&plain, 4), escape_old(&plain, 4));
+        let escaped = "<a href=\"x\">&</a>".repeat(8);
+        assert_eq!(escape_fast(&escaped, 4), escape_old(&escaped, 4));
     }
 }

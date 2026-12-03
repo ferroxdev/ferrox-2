@@ -128,6 +128,9 @@ impl FoxyLink {
 
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
+    if !bytes.iter().any(|&byte| byte == b'%' || byte == b'+') {
+        return text.to_owned();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
@@ -151,12 +154,7 @@ fn percent_decode(text: &str) -> String {
 }
 
 const fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    crate::hex::digit(byte)
 }
 
 #[cfg(test)]
@@ -307,5 +305,63 @@ mod tests {
                 .email(),
             "a+b"
         );
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn percent_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(text).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%'
+                    && at + 2 < bytes.len()
+                    && let (Some(hi), Some(lo)) = (old_hex(bytes[at + 1]), old_hex(bytes[at + 2]))
+                {
+                    out.push(hi << 4 | lo);
+                    at += 3;
+                    continue;
+                }
+                if bytes[at] == b'+' {
+                    out.push(b' ');
+                    at += 1;
+                    continue;
+                }
+                out.push(bytes[at]);
+                at += 1;
+            }
+            total = total.wrapping_add(String::from_utf8_lossy(&out).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_link_percent_decode_costs_the_run() {
+        let plain = "a-plain-link-value-with-no-escape".repeat(4);
+        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let escaped = "a%20b%2Fc+d".repeat(16);
+        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
     }
 }

@@ -5566,6 +5566,9 @@ fn escape_endpoint_path(path: &str) -> String {
 
 fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return bytes.to_vec();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
@@ -5584,12 +5587,7 @@ fn percent_decode(text: &str) -> Vec<u8> {
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    ferrox_core::hex::digit(byte)
 }
 
 fn s3_escape(value: &str) -> String {
@@ -9294,5 +9292,59 @@ mod form_cost {
         assert_eq!(form_octet(&body, 4), form_window(&body, 4));
         body[8000..8014].copy_from_slice(b"client_secret=");
         assert_eq!(form_octet(&body, 4), form_window(&body, 4));
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn percent_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(text).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%'
+                    && at + 2 < bytes.len()
+                    && let (Some(high), Some(low)) =
+                        (old_hex(bytes[at + 1]), old_hex(bytes[at + 2]))
+                {
+                    out.push(high << 4 | low);
+                    at += 3;
+                    continue;
+                }
+                out.push(bytes[at]);
+                at += 1;
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_endpoint_percent_decode_costs_the_run() {
+        let plain = "a-plain-endpoint-path-with-no-escape".repeat(4);
+        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let escaped = "a%20b%2Fc%3Dd".repeat(16);
+        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
     }
 }
