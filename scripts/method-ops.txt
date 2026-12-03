@@ -464,3 +464,5 @@ http-proxy  userinfo_cost::the_proxy_userinfo_costs_the_copy  ferrox_app::userin
 http-proxy  userinfo_cost::the_proxy_userinfo_costs_the_copy  ferrox_app::userinfo_cost::userinfo_old
 engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_fast
 engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_old
+carrier-psiphon  psiphon::hex_encode_cost::the_psiphon_hex_costs_the_table  ferrox_app::psiphon::hex_encode_cost::hex_fast
+carrier-psiphon  psiphon::hex_encode_cost::the_psiphon_hex_costs_the_table  ferrox_app::psiphon::hex_encode_cost::hex_old

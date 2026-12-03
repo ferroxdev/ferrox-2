@@ -12088,9 +12088,11 @@ fn race<T: Send + 'static>(
 
 /// Lowercase hex for a byte slice.
 pub(crate) fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     out
 }
@@ -19401,5 +19403,41 @@ mod tests {
         let disabled = json::parse(r#"{"DisableDSLFetcher":true}"#).expect("config");
         let enabled = json::parse(r#"{"EnableDSLFetcher":true}"#).expect("tactics");
         assert!(!Dsl::resolved(Some(&disabled), Some(&enabled)).enable);
+    }
+}
+
+#[cfg(test)]
+mod hex_encode_cost {
+    fn old_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn hex_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::hex(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hex_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_hex(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_psiphon_hex_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(hex_fast(&bytes, 4), hex_old(&bytes, 4));
+        assert_eq!(super::hex(&bytes), old_hex(&bytes));
     }
 }
