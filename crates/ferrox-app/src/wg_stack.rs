@@ -6370,17 +6370,18 @@ mod client_tests {
         let to_tunnel: ToTunnel = to_tunnel.into();
         let mut config = config();
         config.mtu = 576;
+        let headroom = WG_TAG_SIZE;
         assert!(lane_send(
             &config,
             1234,
             "192.0.2.1:53".parse().expect("target"),
             &[0x5a; 2_000],
             &to_tunnel,
-            0,
+            headroom,
         ));
         let mut fragments = Vec::new();
         while let Ok(packet) = packets.try_recv() {
-            let total = u16::from_be_bytes([packet[2], packet[3]]);
+            let total = u16::from_be_bytes([packet[headroom + 2], packet[headroom + 3]]);
             assert!(
                 usize::from(total) <= config.mtu,
                 "a fragment exceeds the limit"
