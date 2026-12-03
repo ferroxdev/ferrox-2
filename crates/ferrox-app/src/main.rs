@@ -93,6 +93,7 @@ mod sniff;
 mod sockopt;
 mod socks;
 mod stats;
+mod tls_tool;
 mod transparent;
 mod tuic;
 mod tun;
@@ -163,6 +164,7 @@ fn usage() -> ! {
     eprintln!(
         "  ferrox-app vlessenc              the VLESS encryption decryption/encryption JSON pair"
     );
+    eprintln!("  ferrox-app tls <cert|hash|ping|ech> ...   xray's tls utility group");
     eprintln!("  ferrox-app run -c <config.json>   serve inbounds until killed");
     eprintln!("  ferrox-app -config=<file|stdin:> [-format=json|pb]   same, xray's own invocation");
     eprintln!(
@@ -710,6 +712,7 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
         "mlkem768" => pq_keys::mlkem768_command(args, usage),
         "wg" => wg_keys::wg_command(args, usage),
         "vlessenc" => vlessenc::vlessenc_command(args, usage),
+        "tls" => tls_tool::tls_command(args, usage),
         _ => usage(),
     }
 }
@@ -717,7 +720,7 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
 fn is_util_command(name: &str) -> bool {
     matches!(
         name,
-        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc"
+        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc" | "tls"
     )
 }
 
