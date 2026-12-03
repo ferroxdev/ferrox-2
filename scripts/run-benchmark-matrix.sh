@@ -921,7 +921,8 @@ PY
         -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
       perf_pid=$!
       # A blocked server shows a flat on-CPU profile, so the switch-out stack is where the wait lives.
-      perf record -e sched:sched_switch -g --call-graph fp -p "$server_pid" \
+      # The tracepoint lives under tracefs, which needs root even with perf_event_paranoid relaxed.
+      sudo perf record -e sched:sched_switch -g --call-graph fp -p "$server_pid" \
         -o "$PROFILE_DIR/$cell.offcpu.perf.data" -- sleep 600 &
       offcpu_pid=$!
       sleep 1
@@ -979,6 +980,7 @@ PY
     if [[ -n "$offcpu_pid" ]]; then
       kill -INT "$offcpu_pid" 2>/dev/null || true
       wait "$offcpu_pid" 2>/dev/null || true
+      sudo chown "$(id -u):$(id -g)" "$PROFILE_DIR/$cell.offcpu.perf.data" 2>/dev/null || true
     fi
     if [[ -n "$client_perf_pid" ]]; then
       kill -INT "$client_perf_pid" 2>/dev/null || true
