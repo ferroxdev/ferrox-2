@@ -120,6 +120,13 @@ jobs:
             perf report --stdio --no-children -g caller -i "$data" \
               --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
           done
+          for data in profile/*.sched.data; do
+            base="${data%.sched.data}"
+            perf sched timehist -i "$data" > "$base.timehist.all.txt" 2>&1 || true
+            grep -E "ferrox-(wg-server|masque-relay|masque-dispatch|masque-h2)" \
+              "$base.timehist.all.txt" > "$base.timehist.txt" 2>/dev/null || true
+            rm -f "$base.timehist.all.txt"
+          done
           du -sh profile || true
       - uses: actions/upload-artifact@v4
         if: always()

@@ -3125,7 +3125,10 @@ pub(crate) fn serve_inbound(
     let listener_done = ListenerDone::new(1 + usize::from(h2_listener.is_some()), stop);
     let dispatcher = Arc::clone(&shared);
     let dispatch_stop = stop.map(|stop| stop.shared());
-    std::thread::spawn(move || dispatch(&dispatcher, from_stack, dispatch_stop));
+    std::thread::Builder::new()
+        .name("ferrox-masque-dispatch".into())
+        .spawn(move || dispatch(&dispatcher, from_stack, dispatch_stop))
+        .expect("a masque dispatch thread");
     if let Some(listener) = h2_listener {
         crate::masque_h2::serve(
             Arc::clone(&identity),
@@ -3149,11 +3152,14 @@ pub(crate) fn serve_inbound(
     };
     let stack_out = out.clone();
     let stack_stop = stop.map(|stop| stop.shared());
-    std::thread::spawn(move || {
-        wg_stack::server(
-            device, to_tunnel, packets_rx, stack_out, 0, None, stack_stop,
-        );
-    });
+    std::thread::Builder::new()
+        .name("ferrox-wg-server".into())
+        .spawn(move || {
+            wg_stack::server(
+                device, to_tunnel, packets_rx, stack_out, 0, None, stack_stop,
+            );
+        })
+        .expect("a masque stack thread");
     let demux_config = Arc::new(Mutex::new(config));
     let demux_sock = Arc::clone(&sock);
     let demux_shared = Arc::clone(&shared);
@@ -3200,7 +3206,10 @@ fn serve_cleartext_inbound(
     let (to_tunnel, from_stack) = mpsc::sync_channel(QUEUE);
     let dispatcher = Arc::clone(&shared);
     let dispatch_stop = stop.map(|stop| stop.shared());
-    std::thread::spawn(move || dispatch(&dispatcher, from_stack, dispatch_stop));
+    std::thread::Builder::new()
+        .name("ferrox-masque-dispatch".into())
+        .spawn(move || dispatch(&dispatcher, from_stack, dispatch_stop))
+        .expect("a masque dispatch thread");
     let clear_stop = stop.map(|stop| stop.shared());
     let clear_done = ListenerDone::new(1, stop);
     crate::masque_h2::serve_cleartext(
@@ -3223,11 +3232,14 @@ fn serve_cleartext_inbound(
     };
     let stack_out = out.clone();
     let stack_stop = stop.map(|stop| stop.shared());
-    std::thread::spawn(move || {
-        wg_stack::server(
-            device, to_tunnel, packets_rx, stack_out, 0, None, stack_stop,
-        );
-    });
+    std::thread::Builder::new()
+        .name("ferrox-wg-server".into())
+        .spawn(move || {
+            wg_stack::server(
+                device, to_tunnel, packets_rx, stack_out, 0, None, stack_stop,
+            );
+        })
+        .expect("a masque stack thread");
     Ok(local.port())
 }
 

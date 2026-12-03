@@ -2415,17 +2415,22 @@ impl ServerStack {
             let out = self.out.clone();
             let stopping = Arc::clone(&self.stopping);
             // Keep the handoff dial's handle, so dropping the stack cancels and joins an upstream connect instead of reporting removal while it is pending.
-            self.workers.push(std::thread::spawn(move || {
-                let _ = crate::proxy::with_dial_cancel(stopping, || {
-                    serve_device_flow(
-                        proxy.with_peer(peer),
-                        None,
-                        &out,
-                        &Destination::Address(destination),
-                        &Destination::Address(dial),
-                    )
-                });
-            }));
+            self.workers.push(
+                std::thread::Builder::new()
+                    .name("ferrox-masque-relay".into())
+                    .spawn(move || {
+                        let _ = crate::proxy::with_dial_cancel(stopping, || {
+                            serve_device_flow(
+                                proxy.with_peer(peer),
+                                None,
+                                &out,
+                                &Destination::Address(destination),
+                                &Destination::Address(dial),
+                            )
+                        });
+                    })
+                    .expect("a masque relay thread"),
+            );
             if tun.set_nonblocking(true).is_err() {
                 self.sockets.remove(handle);
                 continue;
