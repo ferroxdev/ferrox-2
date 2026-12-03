@@ -577,12 +577,9 @@ fn sniff_utp(bytes: &[u8]) -> bool {
     if bytes.len() < 20 || bytes[0] != 0x41 || bytes[8..12] != [0, 0, 0, 0] {
         return false;
     }
-    if bytes.len() == 20 {
-        return bytes[1] == 0;
-    }
     let mut extension = bytes[1];
     let mut at = 20;
-    while at < bytes.len() {
+    while extension != 0 {
         let Some(next) = bytes.get(at).copied() else {
             return false;
         };
@@ -599,12 +596,9 @@ fn sniff_utp(bytes: &[u8]) -> bool {
         if bytes.len() < at {
             return false;
         }
-        if next == 0 {
-            break;
-        }
         extension = next;
     }
-    at == bytes.len()
+    true
 }
 
 struct QuicVersion {
@@ -1139,5 +1133,18 @@ mod tests {
         assert!(!sniff_utp(&packet));
         packet[1] = 0;
         assert!(sniff_utp(&packet));
+        let mut payload = packet.to_vec();
+        payload.extend_from_slice(&[1, 2, 3]);
+        assert!(
+            sniff_utp(&payload),
+            "a base header without extensions carries its payload"
+        );
+        let mut missing = packet.to_vec();
+        missing[1] = 1;
+        missing.push(0);
+        assert!(
+            !sniff_utp(&missing),
+            "the announced extension header is short"
+        );
     }
 }

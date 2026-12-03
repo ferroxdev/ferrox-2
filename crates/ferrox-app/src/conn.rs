@@ -6229,8 +6229,7 @@ mod tests {
                 self.stop.store(true, Ordering::Relaxed);
                 self.thread
                     .take()
-                    .map(|thread| thread.join().expect("the filler thread"))
-                    .unwrap_or_default()
+                    .map_or_default(|thread| thread.join().expect("the filler thread"))
             }
         }
 
@@ -6270,7 +6269,7 @@ mod tests {
             }
             held
         });
-        let filler = Filler {
+        let queued = Filler {
             listener: Some(listener),
             stop,
             thread: Some(drain),
@@ -6303,7 +6302,7 @@ mod tests {
             "the budget's error, not another: {:?}",
             error.kind()
         );
-        let held = filler.finish();
+        let held = queued.finish();
         drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }
