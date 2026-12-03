@@ -298,7 +298,7 @@ mod tests {
         let text = encode(&(0..128u8).collect::<Vec<_>>());
         let mut total = 0usize;
         for _ in 0..8 {
-            let mut out = Vec::with_capacity(text.len() / 2);
+            let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
             for pair in std::hint::black_box(text.as_bytes()).as_chunks::<2>().0 {
                 let hi = VALUES[usize::from(pair[0])];
                 let lo = VALUES[usize::from(pair[1])];
