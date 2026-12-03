@@ -4097,7 +4097,9 @@ mod tests {
         {
             let mut cache = wireguard.resolved.lock().expect("cache");
             let entry = cache.get_mut("example.test").expect("entry");
-            entry.until = Instant::now() - Duration::from_secs(1);
+            entry.until = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("the clock has a past");
         }
         wireguard.remember("example.test".to_owned(), &negative, DNS_NEGATIVE_TTL);
         let cache = wireguard.resolved.lock().expect("cache");

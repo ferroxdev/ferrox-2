@@ -744,8 +744,7 @@ impl QuicStream {
             Some(psk),
             &crate::psiphon_ssh::TlsShape::default(),
             Some(secret),
-            // Every offer mints a new session name, so a prior ticket cannot exist: take the
-            // normal handshake instead of asking rustls for early data that can never resume.
+            // Every offer mints a new session name, so no prior ticket exists to resume from.
             Some(false),
         )
     }
