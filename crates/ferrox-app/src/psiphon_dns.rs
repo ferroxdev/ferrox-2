@@ -1268,6 +1268,7 @@ fn read_answer(reply: &[u8], at: usize) -> io::Result<(Answer, usize)> {
 }
 
 /// Parse a reply, checking the ID, question echo, and answer record type.
+#[allow(clippy::too_many_lines)]
 fn parse_reply(
     id: [u8; 2],
     reply: &[u8],
