@@ -122,12 +122,18 @@ fn inodes_in(table: &str, address: &str, port: Option<&str>) -> (Option<String>,
 /// the port. IPv4 is one word; IPv6 is four.
 #[cfg(target_os = "linux")]
 fn local_hex(octets: &[u8], port: u16) -> String {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut address = String::with_capacity(octets.len() * 2 + 5);
     for word in octets.as_chunks::<4>().0 {
-        let _ = write!(address, "{:08X}", u32::from_ne_bytes(*word));
+        let word = u32::from_ne_bytes(*word);
+        for shift in (0..32).step_by(4).rev() {
+            address.push(HEX[((word >> shift) & 0x0f) as usize] as char);
+        }
     }
-    let _ = write!(address, ":{port:04X}");
+    address.push(':');
+    for shift in (0..16).step_by(4).rev() {
+        address.push(HEX[((u32::from(port) >> shift) & 0x0f) as usize] as char);
+    }
     address
 }
 
@@ -232,5 +238,49 @@ mod tests {
             found.name,
             exe.file_name().expect("basename").to_str().expect("utf-8")
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod local_hex_cost {
+    fn old_local_hex(octets: &[u8], port: u16) -> String {
+        use std::fmt::Write as _;
+        let mut address = String::with_capacity(octets.len() * 2 + 5);
+        for word in octets.as_chunks::<4>().0 {
+            let _ = write!(address, "{:08X}", u32::from_ne_bytes(*word));
+        }
+        let _ = write!(address, ":{port:04X}");
+        address
+    }
+
+    #[inline(never)]
+    fn hex_fast(octets: &[u8], port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::local_hex(std::hint::black_box(octets), std::hint::black_box(port)).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hex_old(octets: &[u8], port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_local_hex(std::hint::black_box(octets), std::hint::black_box(port)).len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_proc_local_address_costs_the_table() {
+        let v4 = [127, 0, 0, 1];
+        assert_eq!(hex_fast(&v4, 8080, 4), hex_old(&v4, 8080, 4));
+        let v6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(hex_fast(&v6, 443, 4), hex_old(&v6, 443, 4));
+        assert_eq!(super::local_hex(&v6, 443), old_local_hex(&v6, 443));
     }
 }

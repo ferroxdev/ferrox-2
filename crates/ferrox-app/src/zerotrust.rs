@@ -490,12 +490,14 @@ fn percent_decode(raw: &str) -> String {
 }
 
 fn percent_encode(out: &mut String, text: &str) {
+    if text.bytes().all(percent_keep) {
+        out.push_str(text);
+        return;
+    }
     for byte in text.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(char::from(byte));
-            }
             b' ' => out.push('+'),
+            other if percent_keep(other) => out.push(char::from(other)),
             _ => {
                 const HEX: &[u8; 16] = b"0123456789ABCDEF";
                 out.push('%');
@@ -504,6 +506,13 @@ fn percent_encode(out: &mut String, text: &str) {
             }
         }
     }
+}
+
+fn percent_keep(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
+    )
 }
 
 fn form_encode(form: &[(&str, &str)]) -> String {
@@ -2889,5 +2898,60 @@ mod tests {
             token.len(),
             INSTALL_ID_LEN + ":APA91b".len() + FCM_SUFFIX_LEN
         );
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    fn old_encode(out: &mut String, text: &str) {
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    out.push(char::from(byte));
+                }
+                b' ' => out.push('+'),
+                _ => {
+                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    out.push('%');
+                    out.push(char::from(HEX[usize::from(byte >> 4)]));
+                    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn encode_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            super::percent_encode(&mut out, std::hint::black_box(text));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn encode_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            old_encode(&mut out, std::hint::black_box(text));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_form_value_costs_the_copy() {
+        let plain = "install_id-7.token_abc~xyz";
+        assert_eq!(encode_fast(plain, 4), encode_old(plain, 4));
+        let escaped = "a value with spaces & symbols";
+        assert_eq!(encode_fast(escaped, 4), encode_old(escaped, 4));
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::percent_encode(&mut fast, escaped);
+        old_encode(&mut old, escaped);
+        assert_eq!(fast, old);
     }
 }
