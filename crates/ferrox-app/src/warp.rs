@@ -7490,6 +7490,45 @@ mod tests {
         assert_eq!(picked, vec![10, 20, 30, 10, 20, 30, 10]);
         assert!(pick_shard(&shard, &[] as &[u8]).is_none());
     }
+
+    #[test]
+    fn a_wireguard_only_identity_is_not_a_masque_registration() {
+        let directory = std::env::temp_dir().join(format!(
+            "ferrox-warp-masque-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |span| span.as_nanos())
+        ));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let base = directory.join("account.json");
+        let wireguard = directory.join("account-wireguard.json");
+        let masque = directory.join("account-masque.json");
+        let paths = KeyPaths::new(&base, Some(&wireguard), Some(&masque));
+        let path = Slot::Masque.path(&paths);
+        sample_identity()
+            .save(&path)
+            .expect("saves the wireguard half");
+        let register = |_: &WarpSpec, _: bool| -> Result<Identity, String> {
+            panic!("a saved identity must not be registered again")
+        };
+        let refresh = |_: &WarpSpec, saved: &Identity| -> Result<Identity, RegisterError> {
+            Ok(saved.clone())
+        };
+        let error = match provision_kind_with(
+            &sample_spec(),
+            KeyKind::Masque,
+            &paths,
+            &register,
+            &refresh,
+            false,
+        ) {
+            Ok(_) => panic!("a MASQUE slot needs a MASQUE key"),
+            Err(error) => error,
+        };
+        assert!(error.contains("MASQUE"), "{error}");
+        let _ = std::fs::remove_dir_all(directory);
+    }
 }
 
 #[cfg(test)]

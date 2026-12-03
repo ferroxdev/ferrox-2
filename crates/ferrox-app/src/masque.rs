@@ -7878,4 +7878,51 @@ mod tests {
         );
         assert_eq!(stream.packets.len(), EARLY_PACKETS);
     }
+
+    #[test]
+    fn an_address_the_tunnel_cannot_hold_is_refused_by_its_own_request() {
+        let v4 = "172.16.0.9".parse::<IpAddr>().expect("v4");
+        let mut wire = Vec::new();
+        connectip::address_assign_encode(
+            &[
+                connectip::Assigned {
+                    request_id: 7,
+                    version: 4,
+                    address: [0u8; 16],
+                    prefix: 32,
+                },
+                connectip::Assigned {
+                    request_id: 9,
+                    version: 6,
+                    address: [0u8; 16],
+                    prefix: 128,
+                },
+            ],
+            &mut wire,
+        );
+        let (_, connectip::Capsule::AddressAssign(body)) =
+            connectip::capsule_split(&wire).expect("a capsule")
+        else {
+            panic!("an assignment capsule");
+        };
+        let assigned = respond(body, &[v4]);
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(
+            (
+                assigned[0].request_id,
+                assigned[0].version,
+                assigned[0].prefix
+            ),
+            (7, 4, 32)
+        );
+        assert_eq!(
+            (
+                assigned[1].request_id,
+                assigned[1].version,
+                assigned[1].prefix
+            ),
+            (9, 6, 128)
+        );
+        assert_eq!(assigned[1].address, [0u8; 16]);
+    }
 }

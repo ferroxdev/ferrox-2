@@ -72,6 +72,14 @@ pub(crate) trait Storage: Send + Sync {
     fn delete(&self, name: &str) -> io::Result<()>;
     fn list(&self, prefix: &str) -> io::Result<Vec<Entry>>;
 
+    fn list_names(&self, prefix: &str) -> io::Result<Vec<String>> {
+        Ok(self
+            .list(prefix)?
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect())
+    }
+
     /// Whether a batch of gets is worth a thread each: a store read from the local filesystem answers one in less time than a thread takes to start, so the pump reads it in order.
     fn threaded(&self) -> bool {
         true
@@ -3037,14 +3045,13 @@ impl Server {
     }
 
     fn collect(&self, rd: &Rd) -> io::Result<()> {
-        let listed = rd.storage.list(STREAMS_DIR)?;
+        let listed = rd.storage.list_names(STREAMS_DIR)?;
         let now = Instant::now();
         let mut expired: Vec<String> = Vec::new();
         {
             let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
             let mut present: HashSet<String> = HashSet::new();
-            for entry in &listed {
-                let session = &entry.name;
+            for session in &listed {
                 present.insert(session.clone());
                 if claims.active.contains(session.as_str()) {
                     claims.idle.remove(session.as_str());
@@ -8464,6 +8471,26 @@ mod tests {
             &request[head..],
             want.as_slice(),
             "the whole object in one body"
+        );
+    }
+
+    #[test]
+    fn a_cleanup_listing_asks_for_names_without_descriptions() {
+        let fake = Fake::start();
+        let host = format!("127.0.0.1:{}", fake.port);
+        let drive = drive_over(&fake);
+        fake.push(200, r#"{"access_token":"atok","expires_in":3600}"#);
+        fake.push(
+            200,
+            r#"{"files":[{"id":"f1","name":"streams~a~c2s~000000000.seg"}]}"#,
+        );
+        let names = drive.list_names("streams/a").expect("lists");
+        assert_eq!(names, vec!["c2s"]);
+        assert_eq!(
+            fake.text(1),
+            format!(
+                "GET /drive/files?fields=nextPageToken%2Cfiles%28id%2Cname%29&includeItemsFromAllDrives=true&pageSize=1000&q=%27root%27+in+parents+and+trashed+%3D+false+and+name+contains+%27streams~a~%27&supportsAllDrives=true HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer atok\r\n\r\n"
+            )
         );
     }
 

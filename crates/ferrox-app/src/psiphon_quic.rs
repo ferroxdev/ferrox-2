@@ -3988,4 +3988,32 @@ mod tests {
             (10, 20, 30)
         );
     }
+
+    #[test]
+    fn a_peer_fin_closes_the_read_half_and_not_the_write_half() {
+        use std::io::Write as _;
+
+        let shared = Arc::new(super::Shared {
+            state: Mutex::new(super::State {
+                send: VecDeque::new(),
+                send_bytes: 0,
+                recv: Vec::new(),
+                read_at: 0,
+                error: None,
+                eof: true,
+                write_closed: false,
+                close_requested: false,
+                timeout: None,
+                write_timeout: None,
+            }),
+            readable: Condvar::new(),
+            writable: Condvar::new(),
+        });
+        let mut stream = super::QuicStream {
+            shared: Arc::clone(&shared),
+        };
+        assert_eq!(stream.write(b"after-fin").expect("write"), 9);
+        let mut byte = [0u8; 1];
+        assert_eq!(stream.read(&mut byte).expect("read"), 0);
+    }
 }

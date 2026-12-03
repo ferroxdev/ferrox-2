@@ -713,6 +713,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_store_whose_file_cannot_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory =
+            std::env::temp_dir().join(format!("ferrox-osl-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("sloks");
+        std::fs::write(&path, b"original").expect("original");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable");
+        let store = SlokStore::open(Some(path.clone()));
+        assert!(!store.seed(vec![1; 32], vec![2; 32]));
+        assert!(store.save().is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("readable");
+        assert_eq!(std::fs::read(&path).expect("kept"), b"original");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     #[test]
     fn a_failed_save_stays_dirty_and_is_retried() {
         let directory =
