@@ -1785,16 +1785,16 @@ fn drive_handshake_watching(
             return None;
         }
         let quiet = now.saturating_duration_since(start);
-        // A path that drops QUIC answers no packet at all, so silence past the floor is the path rather than a slow handshake.
-        if quiet >= silence && conn.stats().recv == 0 {
-            debug_handshake(trace, "silent", turns, conn);
-            return None;
-        }
         flush_egress(conn, sock);
         let left = deadline.saturating_duration_since(Instant::now());
         // Cut the wait to the silence floor, so a dead path is abandoned on time rather than at the next backoff.
         if !pump_once(conn, sock, local, left.min(silence.saturating_sub(quiet))) {
             debug_handshake(trace, "socket", turns, conn);
+            return None;
+        }
+        // A path that drops QUIC answers no packet at all, so silence past the floor is the path rather than a slow handshake. The read comes first: an answer already queued behind a starved thread is not a dropped path.
+        if start.elapsed() >= silence && conn.stats().recv == 0 {
+            debug_handshake(trace, "silent", turns, conn);
             return None;
         }
     }
@@ -5355,7 +5355,7 @@ impl Read for QuicStream {
             if relayed {
                 self.note_datagram_wait();
                 // The pump thread reads this socket too and can take the datagram this wait arms for, so the park keeps a quantum behind the descriptor wake.
-                crate::proxy::note_wait_idle(STREAM_QUANTUM);
+                crate::proxy::note_carrier_idle(STREAM_QUANTUM);
                 return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
             }
             if Instant::now() >= deadline {

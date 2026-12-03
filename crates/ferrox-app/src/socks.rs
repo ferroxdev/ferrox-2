@@ -166,9 +166,6 @@ fn read_exact_within(stream: &mut impl Read, buf: &mut [u8], until: Instant) -> 
     use std::io::ErrorKind;
     let mut at = 0;
     while at < buf.len() {
-        if Instant::now() >= until {
-            return None;
-        }
         match stream.read(&mut buf[at..]) {
             Ok(0) => return None,
             Ok(n) => at += n,
@@ -179,14 +176,18 @@ fn read_exact_within(stream: &mut impl Read, buf: &mut [u8], until: Instant) -> 
                 ) =>
             {
                 if error.kind() != ErrorKind::Interrupted {
+                    if Instant::now() >= until {
+                        return None;
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
             Err(_) => return None,
         }
-    }
-    if Instant::now() >= until {
-        return None;
+        // The budget bounds the wait for the rest; a reply that arrived whole behind a starved thread is still a reply.
+        if at < buf.len() && Instant::now() >= until {
+            return None;
+        }
     }
     Some(())
 }
@@ -965,19 +966,11 @@ mod tests {
     /// own stack room: the reply builds no `Vec` and no `String` for a relay it only dials.
     #[test]
     fn an_association_bound_name_is_read_without_a_heap_buffer() {
-        let (client, _written) = pair(|server, _seen| {
-            let mut greeting = [0u8; 3];
-            server.read_exact(&mut greeting).expect("the greeting");
-            server.write_all(&[5, 0]).expect("the method reply");
-            let mut request = [0u8; 10];
-            server.read_exact(&mut request).expect("the request");
-            let name = b"127.0.0.1";
-            let mut reply = vec![5, 0, 0, 3, name.len() as u8];
-            reply.extend_from_slice(name);
-            reply.extend_from_slice(&53u16.to_be_bytes());
-            server.write_all(&reply).expect("the reply");
-        });
-        let mut session = Session::open(client, &Credential::default()).expect("a session");
+        let mut reply = vec![5, 0, 5, 0, 0, 3, 9];
+        reply.extend_from_slice(b"127.0.0.1");
+        reply.extend_from_slice(&53u16.to_be_bytes());
+        let mut session =
+            Session::open(Script::new(reply), &Credential::default()).expect("a session");
         let (relay, counts) = ferrox_core::alloc_count::measure(|| session.associate());
         assert_eq!(relay.expect("a relay").port(), 53);
         assert_eq!(counts.allocs, 0, "the bound name is read on the stack");
@@ -988,19 +981,11 @@ mod tests {
     /// answers here without a wire, so the association carries the loopback relay.
     #[test]
     fn an_association_dials_the_relay_the_server_bound_by_name() {
-        let (client, _written) = pair(|server, _seen| {
-            let mut greeting = [0u8; 3];
-            server.read_exact(&mut greeting).expect("the greeting");
-            server.write_all(&[5, 0]).expect("the method reply");
-            let mut request = [0u8; 10];
-            server.read_exact(&mut request).expect("the request");
-            server
-                .write_all(&[
-                    5, 0, 0, 3, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x1f, 0x90,
-                ])
-                .expect("the reply");
-        });
-        let mut session = Session::open(client, &Credential::default()).expect("a session");
+        let mut reply = vec![5, 0, 5, 0, 0, 3, 9];
+        reply.extend_from_slice(b"localhost");
+        reply.extend_from_slice(&8080u16.to_be_bytes());
+        let mut session =
+            Session::open(Script::new(reply), &Credential::default()).expect("a session");
         let relay = session.associate().expect("an association");
         assert!(
             relay.ip().is_loopback(),
