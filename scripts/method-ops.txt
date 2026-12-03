@@ -458,3 +458,9 @@ engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_a
 engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_app::commander::percent_cost::percent_old
 engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_fast
 engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_old
+engine-api  commander::uuid_string_cost::the_vmess_uuid_costs_the_table  ferrox_app::commander::uuid_string_cost::uuid_fast
+engine-api  commander::uuid_string_cost::the_vmess_uuid_costs_the_table  ferrox_app::commander::uuid_string_cost::uuid_old
+http-proxy  userinfo_cost::the_proxy_userinfo_costs_the_copy  ferrox_app::userinfo_cost::userinfo_fast
+http-proxy  userinfo_cost::the_proxy_userinfo_costs_the_copy  ferrox_app::userinfo_cost::userinfo_old
+engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_fast
+engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_old

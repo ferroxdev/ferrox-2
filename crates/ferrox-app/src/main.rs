@@ -1507,6 +1507,13 @@ fn credentials(base: &crate::conn::HttpUrl) -> String {
 }
 
 fn encode_userinfo(userinfo: &[u8]) -> String {
+    if userinfo.iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':')
+    }) {
+        return std::str::from_utf8(userinfo)
+            .map(str::to_owned)
+            .unwrap_or_default();
+    }
     let mut out = String::new();
     for byte in userinfo {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':') {
@@ -2411,5 +2418,51 @@ mod tests {
             (1, 64, 1),
             "this test binary is not running on the allocator whose window `measure` opens"
         );
+    }
+}
+
+#[cfg(test)]
+mod userinfo_cost {
+    fn old_encode(userinfo: &[u8]) -> String {
+        let mut out = String::new();
+        for byte in userinfo {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':') {
+                out.push(*byte as char);
+            } else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn userinfo_fast(userinfo: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::encode_userinfo(std::hint::black_box(userinfo)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn userinfo_old(userinfo: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_encode(std::hint::black_box(userinfo)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_proxy_userinfo_costs_the_copy() {
+        let plain = b"user:pass-word_7";
+        assert_eq!(userinfo_fast(plain, 4), userinfo_old(plain, 4));
+        let escaped = b"user name:p@ss/word";
+        assert_eq!(userinfo_fast(escaped, 4), userinfo_old(escaped, 4));
+        assert_eq!(super::encode_userinfo(escaped), old_encode(escaped));
     }
 }

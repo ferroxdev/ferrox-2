@@ -1976,18 +1976,16 @@ fn vmess_user(user: &vmess::User) -> Vec<u8> {
 }
 
 fn uuid_string(id: [u8; 16]) -> String {
-    let mut hex = String::with_capacity(32);
-    for byte in id {
-        let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (index, byte) in id.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+    out
 }
 
 // ---- RoutingService ----
@@ -4386,5 +4384,51 @@ mod percent_cost {
         let escaped = "a service/path?x=1&y=2";
         assert_eq!(percent_fast(escaped, 4), percent_old(escaped, 4));
         assert_eq!(super::percent(escaped), old_percent(escaped));
+    }
+}
+
+#[cfg(test)]
+mod uuid_string_cost {
+    fn old_uuid_string(id: [u8; 16]) -> String {
+        let mut hex = String::with_capacity(32);
+        for byte in id {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        }
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        )
+    }
+
+    #[inline(never)]
+    fn uuid_fast(id: [u8; 16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::uuid_string(std::hint::black_box(id)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn uuid_old(id: [u8; 16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_uuid_string(std::hint::black_box(id)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_vmess_uuid_costs_the_table() {
+        let id = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        assert_eq!(uuid_fast(id, 4), uuid_old(id, 4));
+        assert_eq!(super::uuid_string(id), old_uuid_string(id));
     }
 }
