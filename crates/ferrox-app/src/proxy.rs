@@ -93056,7 +93056,7 @@ mod poll_relay {
     use std::io::{Read, Write};
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
@@ -93120,6 +93120,55 @@ mod poll_relay {
     #[cfg(not(test))]
     #[inline]
     fn note_spliced(_moved: usize) {}
+
+    static IN_BYTES: AtomicU64 = AtomicU64::new(0);
+    static OUT_BYTES: AtomicU64 = AtomicU64::new(0);
+    static IN_EAGAIN: AtomicU64 = AtomicU64::new(0);
+    static OUT_EAGAIN: AtomicU64 = AtomicU64::new(0);
+    static COPY_IN_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_OUT_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_IN_EAGAIN: AtomicU64 = AtomicU64::new(0);
+    static COPY_OUT_EAGAIN: AtomicU64 = AtomicU64::new(0);
+
+    /// Temporary diagnostic: dump per-2s relay bytes and EAGAINs so the profile names the starving side.
+    fn start_reporter() {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("ferrox-relay-stat".into())
+                .spawn(|| {
+                    use std::io::Write as _;
+                    let mut prev = [0u64; 8];
+                    loop {
+                        std::thread::sleep(Duration::from_secs(2));
+                        let cur = [
+                            IN_BYTES.load(Ordering::Relaxed),
+                            OUT_BYTES.load(Ordering::Relaxed),
+                            IN_EAGAIN.load(Ordering::Relaxed),
+                            OUT_EAGAIN.load(Ordering::Relaxed),
+                            COPY_IN_BYTES.load(Ordering::Relaxed),
+                            COPY_OUT_BYTES.load(Ordering::Relaxed),
+                            COPY_IN_EAGAIN.load(Ordering::Relaxed),
+                            COPY_OUT_EAGAIN.load(Ordering::Relaxed),
+                        ];
+                        let d: Vec<u64> =
+                            cur.iter().zip(prev.iter()).map(|(c, p)| c - p).collect();
+                        prev = cur;
+                        let line = format!(
+                            "relay-stat splice_in={} splice_out={} splice_in_eagain={} splice_out_eagain={} copy_in={} copy_out={} copy_in_eagain={} copy_out_eagain={}\n",
+                            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+                        );
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open("/tmp/relay-stat.log")
+                        {
+                            let _ = f.write_all(line.as_bytes());
+                        }
+                    }
+                });
+        });
+    }
 
     /// A blocking socket parks the worker inside a splice when a wake arrives for a
     /// queue that has gone — `SPLICE_F_NONBLOCK` guards the pipe half only. `held` stops
@@ -93355,9 +93404,12 @@ mod poll_relay {
                                 let _ = copy.filled(n);
                             }
                             self.filled = n;
+                            COPY_IN_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                             moved = true;
                         }
-                        Err(_) if retryable() => {}
+                        Err(_) if retryable() => {
+                            COPY_IN_EAGAIN.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(_) => {
                             self.end();
                             return;
@@ -93376,10 +93428,12 @@ mod poll_relay {
                         }
                         Ok(n) => {
                             self.off += n;
+                            COPY_OUT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                             self.stalled = None;
                             moved = true;
                         }
                         Err(_) if retryable() => {
+                            COPY_OUT_EAGAIN.fetch_add(1, Ordering::Relaxed);
                             self.stalled.get_or_insert_with(std::time::Instant::now);
                             return;
                         }
@@ -93432,6 +93486,7 @@ mod poll_relay {
                     if moved > 0 {
                         self.pending += moved as usize;
                         note_spliced(moved as usize);
+                        IN_BYTES.fetch_add(moved as u64, Ordering::Relaxed);
                         self.ingest_stalled = false;
                         progressed = true;
                     } else if moved == 0 {
@@ -93441,6 +93496,7 @@ mod poll_relay {
                         return;
                     } else {
                         note_idle_ingest(self.pending, capacity);
+                        IN_EAGAIN.fetch_add(1, Ordering::Relaxed);
                         self.ingest_stalled = true;
                     }
                 }
@@ -93460,6 +93516,7 @@ mod poll_relay {
                     };
                     if moved > 0 {
                         self.pending -= moved as usize;
+                        OUT_BYTES.fetch_add(moved as u64, Ordering::Relaxed);
                         self.ingest_stalled = false;
                         self.stalled = None;
                         progressed = true;
@@ -93472,6 +93529,7 @@ mod poll_relay {
                     if moved < 0
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
                     {
+                        OUT_EAGAIN.fetch_add(1, Ordering::Relaxed);
                         self.stalled.get_or_insert_with(std::time::Instant::now);
                     }
                     break;
@@ -93969,6 +94027,7 @@ mod poll_relay {
     }
 
     fn run(worker: &Worker) {
+        start_reporter();
         let mut jobs: Vec<Job> = Vec::new();
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(64);
         let mut owners: Vec<Owner> = Vec::with_capacity(64);
