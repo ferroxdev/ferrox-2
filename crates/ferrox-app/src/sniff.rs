@@ -393,11 +393,8 @@ fn sniff_http(
     if !known.iter().any(|name| method.eq_ignore_ascii_case(name)) {
         return None;
     }
-    let mut attrs = attrs;
     let want_attrs = attrs.is_some();
-    if let Some(attrs) = attrs.as_deref_mut() {
-        attrs.clear();
-    }
+    let mut staged = Vec::new();
     let mut host = None;
     let mut complete = false;
     let mut at = end + 1;
@@ -414,24 +411,28 @@ fn sniff_http(
         if let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') {
             let name = line[..colon].trim_ascii();
             let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
-            if let (Some(attrs), Some(value)) = (attrs.as_deref_mut(), value)
-                && let Ok(name) = std::str::from_utf8(name)
-            {
-                set_attr(attrs, name, value);
-            }
-            if name.eq_ignore_ascii_case(b"host") {
-                host = Some(("http1", http_host(value?)?.to_ascii_lowercase()));
-                if attrs.is_none() {
-                    break;
+            if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
+                if want_attrs {
+                    set_attr(&mut staged, name, value);
                 }
+                if name.eq_ignore_ascii_case("host") {
+                    if host.is_some() {
+                        return None;
+                    }
+                    host = Some(("http1", http_host(value)?.to_ascii_lowercase()));
+                }
+            } else if name.eq_ignore_ascii_case(b"host") {
+                return None;
             }
         }
         at = line_end + 1;
     }
-    if want_attrs && !complete {
+    if !complete {
         return None;
     }
     if let Some(attrs) = attrs {
+        attrs.clear();
+        attrs.extend(staged);
         let mut parts = first.split(|byte| *byte == b' ');
         if let (Some(method), Some(path), Some(_), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -575,6 +576,9 @@ fn sniff_bittorrent(bytes: &[u8]) -> bool {
 fn sniff_utp(bytes: &[u8]) -> bool {
     if bytes.len() < 20 || bytes[0] != 0x41 || bytes[8..12] != [0, 0, 0, 0] {
         return false;
+    }
+    if bytes.len() == 20 {
+        return bytes[1] == 0;
     }
     let mut extension = bytes[1];
     let mut at = 20;

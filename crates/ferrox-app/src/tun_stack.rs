@@ -300,7 +300,7 @@ pub(crate) fn build(
             )));
         }
     }
-    attach_addresses(&device, &extra);
+    attach_addresses(&device, &extra, primary)?;
     #[cfg(target_os = "linux")]
     let offload = device.tcp_gso();
     #[cfg(not(target_os = "linux"))]
@@ -340,7 +340,7 @@ pub(crate) fn build(
 }
 
 /// Attach the addresses the builder's single IPv4 slot cannot carry: the device is already up with its primary address, so a platform that refuses one says so in a line rather than taking the inbound down.
-fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
+fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) -> io::Result<()> {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -350,14 +350,20 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
         target_os = "openbsd"
     ))]
     {
+        let mut attached = 0;
         for (address, prefix) in extra {
-            let attached = match address {
+            let ok = match address {
                 IpAddr::V4(address) => device.add_address_v4(*address, *prefix).is_ok(),
                 IpAddr::V6(address) => device.add_address_v6(*address, *prefix).is_ok(),
             };
-            if !attached {
+            if ok {
+                attached += 1;
+            } else {
                 eprintln!("tun inbound: the device refused the address {address}/{prefix}");
             }
+        }
+        if primary || attached > 0 {
+            return Ok(());
         }
     }
     #[cfg(not(any(
@@ -376,7 +382,13 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
                 extra.len()
             );
         }
+        if primary {
+            return Ok(());
+        }
     }
+    Err(io::Error::other(
+        "tun inbound: the device carries none of the configured addresses",
+    ))
 }
 
 /// The kernel offers UDP segment offload with the TCP offloads, but this handler dispatches one datagram per read and does not split an aggregate, so the device is narrowed back to the TCP mask the reference takes.

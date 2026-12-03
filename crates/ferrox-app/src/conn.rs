@@ -2342,12 +2342,12 @@ pub(crate) fn read_proxy_header(
     }
     match family {
         0 | 3 => Ok(None),
-        1 if body.len() >= 12 => {
+        1 if transport == 1 && body.len() >= 12 => {
             let source = std::net::Ipv4Addr::new(body[0], body[1], body[2], body[3]);
             let port = u16::from_be_bytes([body[8], body[9]]);
             Ok(Some(SocketAddr::from((source, port))))
         }
-        2 if body.len() >= 36 => {
+        2 if transport == 1 && body.len() >= 36 => {
             let mut source = [0u8; 16];
             source.copy_from_slice(&body[..16]);
             let port = u16::from_be_bytes([body[32], body[33]]);
@@ -2356,6 +2356,9 @@ pub(crate) fn read_proxy_header(
                 port,
             ))))
         }
+        1 | 2 => Err(bad_proxy(
+            "the PROXY v2 header is not a stream transport with its address",
+        )),
         _ => Err(bad_proxy(
             "the PROXY v2 header is shorter than its family needs",
         )),
@@ -6210,7 +6213,8 @@ mod tests {
     #[test]
     fn a_full_unix_backlog_ends_the_dial_at_its_budget() {
         use socket2::{Domain, SockAddr, Socket, Type};
-        use std::sync::mpsc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
         use std::time::Instant;
 
         let dir = std::env::temp_dir().join(format!("ferrox-unix-full-{}", std::process::id()));
@@ -6224,16 +6228,20 @@ mod tests {
 
         // Queue connections until a blocking dial stops answering: the next dial then has no room.
         let filler_path = path.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let filler_stop = Arc::clone(&stop);
         let (progress, filled) = mpsc::channel();
-        std::thread::spawn(move || {
-            loop {
+        let filler = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !filler_stop.load(Ordering::Relaxed) {
                 match std::os::unix::net::UnixStream::connect(&filler_path) {
                     // A queued connection keeps its slot; dropping it would free the room the dial needs to find full.
-                    Ok(stream) => std::mem::forget(stream),
+                    Ok(stream) => held.push(stream),
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
                 let _ = progress.send(());
             }
+            held
         });
         let started = Instant::now();
         while filled.recv_timeout(Duration::from_millis(150)).is_ok() {
@@ -6263,6 +6271,10 @@ mod tests {
             "the budget's error, not another: {:?}",
             error.kind()
         );
+        stop.store(true, Ordering::Relaxed);
+        drop(listener);
+        let held = filler.join().expect("the filler thread");
+        drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6873,6 +6885,8 @@ mod tests {
 
 #[cfg(test)]
 mod userinfo_cost {
+    use super::{Connection, read_proxy_header};
+
     const fn old_hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -6941,7 +6955,6 @@ mod userinfo_cost {
     fn proxy_v2(command: u8, family: u8, body: &[u8]) -> Vec<u8> {
         let mut head = Vec::new();
         head.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
-        head.push(0x21);
         head.push(command);
         head.push(family);
         head.extend_from_slice(&(body.len() as u16).to_be_bytes());
@@ -6949,7 +6962,7 @@ mod userinfo_cost {
         head
     }
 
-    fn read_proxy(bytes: Vec<u8>) -> std::io::Result<Option<(String, u16)>> {
+    fn read_proxy(bytes: Vec<u8>) -> std::io::Result<Option<std::net::SocketAddr>> {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let address = listener.local_addr().expect("address");

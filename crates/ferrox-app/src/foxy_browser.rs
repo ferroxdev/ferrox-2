@@ -95,16 +95,22 @@ fn percent_decode(text: &str) -> String {
 
 fn parse_code(input: &str) -> Option<String> {
     let text = input.trim();
-    let found = text.split_once("code=");
-    if found.is_none() && text.contains("://") {
-        return None;
-    }
-    let coded = found
-        .map_or(text, |(_, tail)| {
-            tail.split(['&', '#', ' ', '\n', '\r', '\t'])
-                .next()
-                .unwrap_or("")
-        })
+    let coded = if text.contains("://") {
+        let query = text
+            .split_once('?')
+            .map(|(_, query)| query)
+            .or_else(|| text.split_once('#').map(|(_, fragment)| fragment))?;
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == "code").then_some(value)
+        })?
+    } else {
+        text
+    };
+    let coded = coded
+        .split(['&', '#', ' ', '\n', '\r', '\t'])
+        .next()
+        .unwrap_or("")
         .trim_matches(['"', '\'']);
     let clean: String = percent_decode(coded)
         .chars()

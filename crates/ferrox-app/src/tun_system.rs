@@ -59,6 +59,12 @@ struct Mapping {
     last: Instant,
 }
 
+struct Fallback {
+    last: Instant,
+    client_fin: bool,
+    remote_fin: bool,
+}
+
 struct Nat {
     local: IpAddr,
     peer: IpAddr,
@@ -68,7 +74,7 @@ struct Nat {
     next: u16,
     created: u64,
     hybrid: bool,
-    fallback: HashMap<FlowKey, Instant>,
+    fallback: HashMap<FlowKey, Fallback>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,10 +129,25 @@ impl Nat {
             None
         };
         if let Some(fallback) = fallback
-            && let Some(last) = self.fallback.get_mut(&fallback)
+            && self.fallback.contains_key(&fallback)
         {
-            *last = now;
-            if view.flags & (FLAG_FIN | FLAG_RST) != 0 {
+            let remove = {
+                let state = self.fallback.get_mut(&fallback).expect("checked");
+                state.last = now;
+                if view.flags & FLAG_RST != 0 {
+                    true
+                } else if view.flags & FLAG_FIN != 0 {
+                    if view.source == local {
+                        state.client_fin = true;
+                    } else {
+                        state.remote_fin = true;
+                    }
+                    state.client_fin && state.remote_fin
+                } else {
+                    false
+                }
+            };
+            if remove {
                 self.fallback.remove(&fallback);
             }
             return Outcome::UnhandledTcp;
@@ -201,15 +222,22 @@ impl Nat {
             let Some(oldest) = self
                 .fallback
                 .iter()
-                .filter(|(_, last)| now.saturating_duration_since(**last) > NAT_IDLE)
-                .min_by_key(|(_, last)| **last)
+                .filter(|(_, state)| now.saturating_duration_since(state.last) > NAT_IDLE)
+                .min_by_key(|(_, state)| state.last)
                 .map(|(key, _)| *key)
             else {
                 return false;
             };
             self.fallback.remove(&oldest);
         }
-        self.fallback.insert(key, now);
+        self.fallback.insert(
+            key,
+            Fallback {
+                last: now,
+                client_fin: view.flags & FLAG_FIN != 0,
+                remote_fin: false,
+            },
+        );
         true
     }
 
@@ -334,12 +362,13 @@ fn tcp_view(packet: &[u8]) -> Option<TcpView> {
         }
         6 => {
             let (head, body) = ipv6_head(packet)?;
+            let (protocol, transport) = crate::tun::walk_extensions(head.next_header, body)?;
             (
                 IpAddr::V6(Ipv6Addr::from(head.source)),
                 IpAddr::V6(Ipv6Addr::from(head.destination)),
-                IPV6_HEADER,
+                packet.len() - transport.len(),
                 IPV6_HEADER + body.len(),
-                head.next_header,
+                protocol,
             )
         }
         _ => return None,
@@ -1237,6 +1266,10 @@ mod tests {
         assert!(nat.rewrite(&mut reverse) == Outcome::UnhandledTcp);
         let mut fin = ipv4_packet(local, remote, 1234, 443, FLAG_FIN | FLAG_ACK);
         assert!(nat.rewrite(&mut fin) == Outcome::UnhandledTcp);
+        let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut replacement) == Outcome::UnhandledTcp);
+        let mut server_fin = ipv4_packet(remote, local, 443, 1234, FLAG_FIN | FLAG_ACK);
+        assert!(nat.rewrite(&mut server_fin) == Outcome::UnhandledTcp);
         let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
         assert!(nat.rewrite(&mut replacement) == Outcome::Handled);
     }

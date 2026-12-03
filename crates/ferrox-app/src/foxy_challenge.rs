@@ -146,12 +146,21 @@ impl Jar {
                 continue;
             };
             let response_host = host.to_ascii_lowercase();
-            let named_domain = pair.find_map(|attribute| {
-                let (key, value) = attribute.trim().split_once('=')?;
-                key.trim()
-                    .eq_ignore_ascii_case("domain")
-                    .then(|| value.trim_start_matches('.').to_ascii_lowercase())
-            });
+            let mut named_domain = None;
+            let mut expired = false;
+            for attribute in pair {
+                let Some((key, value)) = attribute.trim().split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("domain") {
+                    named_domain = Some(value.trim_start_matches('.').to_ascii_lowercase());
+                } else if key.trim().eq_ignore_ascii_case("max-age") {
+                    expired = value
+                        .trim()
+                        .parse::<i64>()
+                        .is_ok_and(|seconds| seconds <= 0);
+                }
+            }
             let host_only = named_domain.is_none();
             let domain = named_domain.unwrap_or_else(|| response_host.clone());
             // A Domain attribute may name the response host or one of its parents, but not a public suffix like `com`.
@@ -160,11 +169,14 @@ impl Jar {
             {
                 continue;
             }
+            let name = name.trim().to_owned();
+            if expired {
+                self.by_name.remove(&(name, domain));
+                continue;
+            }
             let value = value.split('"').next().unwrap_or_default();
-            self.by_name.insert(
-                (name.trim().to_owned(), domain),
-                (value.to_owned(), host_only),
-            );
+            self.by_name
+                .insert((name, domain), (value.to_owned(), host_only));
         }
     }
 }

@@ -1007,7 +1007,7 @@ impl Endpoint {
             cipher_suites: std::sync::Arc::default(),
             curves: std::sync::Arc::clone(&self.curves),
             insecure: self.insecure,
-            resumption: true,
+            resumption: !self.no_resumption,
             fingerprint: None,
             ech_config_list: self.ech_config_list.clone(),
             fragment: self.fragment.clone(),
@@ -1027,9 +1027,6 @@ impl Endpoint {
         cfg.fingerprint = self
             .h2_fingerprint
             .or_else(|| ferrox_core::tls::shaped::Fingerprint::resolve("firefox_148"));
-        if self.no_resumption {
-            cfg.resumption = false;
-        }
         cfg
     }
 
@@ -1293,6 +1290,8 @@ impl H2Connection {
             body: Vec::new(),
         };
         let mut ended = false;
+        let mut end_stream = false;
+        let mut headers_done = false;
         while !ended {
             let (len, kind, flags, id) = read_head_bounded(&mut self.tls)
                 .ok_or_else(|| format!("reading {} {path}: frame head", endpoint.host))?;
@@ -1332,6 +1331,9 @@ impl H2Connection {
                     };
                     let end = frame.len().saturating_sub(padding);
                     block.extend_from_slice(frame.get(at..end).unwrap_or_default());
+                    if flags & F_END != 0 {
+                        end_stream = true;
+                    }
                     if flags & F_END_HEADERS != 0 {
                         let mut decode_failed = false;
                         self.decoder
@@ -1356,8 +1358,11 @@ impl H2Connection {
                             return Err(format!("reading {} {path}: header block", endpoint.host));
                         }
                         block.clear();
+                        headers_done = true;
+                        if end_stream {
+                            ended = true;
+                        }
                     }
-                    ended = flags & F_END != 0;
                 }
                 T_DATA if id == stream => {
                     let mut at = 0;
@@ -1378,7 +1383,15 @@ impl H2Connection {
                     reply
                         .body
                         .extend_from_slice(frame.get(at..end).unwrap_or_default());
-                    ended = flags & F_END != 0;
+                    if flags & F_END != 0 {
+                        if !headers_done {
+                            return Err(format!(
+                                "reading {} {path}: data before headers",
+                                endpoint.host
+                            ));
+                        }
+                        ended = true;
+                    }
                     if !ended && !frame.is_empty() {
                         let increment = u32::try_from(frame.len()).unwrap_or(u32::MAX);
                         let mut updates = Vec::with_capacity(36);
@@ -1547,14 +1560,18 @@ pub(crate) fn ask_to_file(
                 endpoint.host
             ));
         }
-        if let Some(content_range) = reply.header("Content-Range") {
-            let expected = format!("bytes {existing}-");
-            if !content_range.starts_with(&expected) {
-                return Err(format!(
-                    "reading {} {url}: the server resumed at {content_range:?}, not {expected:?}",
-                    endpoint.host
-                ));
-            }
+        let Some(content_range) = reply.header("Content-Range") else {
+            return Err(format!(
+                "reading {} {url}: the partial body carries no Content-Range",
+                endpoint.host
+            ));
+        };
+        let expected = format!("bytes {existing}-");
+        if !content_range.starts_with(&expected) {
+            return Err(format!(
+                "reading {} {url}: the server resumed at {content_range:?}, not {expected:?}",
+                endpoint.host
+            ));
         }
     }
     let remaining = max_body
@@ -2496,7 +2513,7 @@ mod tests {
 
 #[cfg(test)]
 mod activation {
-    use super::loopback::{ACTIVE, ACTIVATION_QUOTA, EDGE, TWO_FACTOR};
+    use super::loopback::{ACTIVATION_QUOTA, ACTIVE, EDGE, TWO_FACTOR};
 
     /// An account that never activated its entitlement is refused a pass: activate, mint again, one retry.
     #[test]
@@ -2834,15 +2851,21 @@ impl Account {
 
     fn activate(&self, access_token: &str) -> Result<(), Denied> {
         let bearer = format!("Bearer {access_token}");
-        foxy_challenge::send_with_challenge(
+        let reply = foxy_challenge::send_with_challenge(
             &self.guardian,
             &self.jar,
             "POST",
             "/api/v1/fpn/activate",
             &[("Authorization", &bearer), ("Content-Type", JSON_ACCEPT)],
             b"",
-        )
-        .map(|_| ())
+        )?;
+        if let Some(denied) = reply.denied() {
+            return Err(denied);
+        }
+        if !(200..300).contains(&reply.status) {
+            return Err(Denied::Other(reply.status));
+        }
+        Ok(())
     }
 
     /// Refreshes a stale token and mints a new pass, rotated in place so no tunnel is rebuilt to carry it.
@@ -3234,6 +3257,14 @@ mod loopback {
         }
     }
 
+    fn activation_answer() -> Vec<u8> {
+        if ACTIVATION_QUOTA.load(std::sync::atomic::Ordering::Relaxed) {
+            return reply(429, &[("Retry-After", "37")], "");
+        }
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
+    }
+
     fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
         let _ = tx.send(seen.clone());
         if REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
@@ -3315,13 +3346,7 @@ mod loopback {
             ("POST", "/v1/oauth/token" | "/v1/token") => token_answer(seen),
             ("POST", "/v1/session/verify_code") => code_answer(seen, false),
             ("POST", "/v1/session/verify/totp") => code_answer(seen, true),
-            ("POST", "/api/v1/fpn/activate") => {
-                if ACTIVATION_QUOTA.load(std::sync::atomic::Ordering::Relaxed) {
-                    return reply(429, &[("Retry-After", "37")], "");
-                }
-                ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-                reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
-            }
+            ("POST", "/api/v1/fpn/activate") => activation_answer(),
             ("GET", "/api/v1/fpn/token") if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) => {
                 reply(401, &[], "")
             }

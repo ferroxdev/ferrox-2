@@ -641,7 +641,7 @@ fn ip_head(packet: &[u8]) -> Option<(IpHead, &[u8])> {
 }
 
 /// Skip the IPv6 extension headers this handler can walk, handing back the transport protocol and its slice.
-fn walk_extensions(mut protocol: u8, mut body: &[u8]) -> Option<(u8, &[u8])> {
+pub(crate) fn walk_extensions(mut protocol: u8, mut body: &[u8]) -> Option<(u8, &[u8])> {
     loop {
         match protocol {
             0 | 43 | 60 => {
@@ -3608,7 +3608,7 @@ impl Handler {
                 return Ok(());
             }
             if let Some(mtu) = reported_mtu(ip.protocol, body) {
-                self.shrink_flow(key, mtu);
+                shrink_flow(&flow, mtu);
             } else {
                 self.close_flow(key, flow.id, Some(FLAG_RST | FLAG_ACK));
             }
@@ -3617,11 +3617,9 @@ impl Handler {
     }
 
     /// Take a path-MTU report for the rest of a flow: only a smaller segment size is believed, and the floor keeps a forged report from stopping the flow.
-    fn shrink_flow(&mut self, key: FlowKey, mtu: u32) {
-        if let Some(flow) = self.flows.table().get(&key).cloned() {
-            let mss = path_mss(mtu, flow.remote.0.is_ipv6());
-            flow.mss.fetch_min(mss, Relaxed);
-        }
+    fn shrink_flow(flow: &Flow, mtu: u32) {
+        let mss = path_mss(mtu, flow.remote.0.is_ipv6());
+        flow.mss.fetch_min(mss, Relaxed);
     }
 
     /// Remove and retire the flow a key names, unless the entry has been replaced since the caller looked: a late error must not close the connection that took the tuple.
@@ -7499,14 +7497,14 @@ mod tests {
             destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             destination_port: 80,
         };
-        let first = test_flow(5_000, 2_000);
-        handler.flows.table().insert(key, Arc::new(first));
-        handler.shrink_flow(key, 1_200);
+        let first = Arc::new(test_flow(5_000, 2_000));
+        handler.flows.table().insert(key, Arc::clone(&first));
+        Handler::shrink_flow(&first, 1_200);
         let mut replacement = test_flow(6_000, 3_000);
         replacement.id = 2;
         let replacement_mss = Arc::clone(&replacement.mss);
         handler.flows.table().insert(key, Arc::new(replacement));
-        handler.shrink_flow(key, 600);
+        Handler::shrink_flow(&first, 600);
         assert_eq!(
             replacement_mss.load(Relaxed),
             1_460,
