@@ -4777,4 +4777,100 @@ mod escape_cost {
         let escaped = "<a href=\"x\">&</a>".repeat(8);
         assert_eq!(escape_fast(&escaped, 4), escape_old(&escaped, 4));
     }
+
+    fn h3_varint(bytes: &[u8]) -> Option<(u64, usize)> {
+        let first = *bytes.first()?;
+        let len = 1usize << (first >> 6);
+        let mut value = u64::from(first & 0x3f);
+        for &byte in bytes.get(1..len)? {
+            value = (value << 8) | u64::from(byte);
+        }
+        Some((value, len))
+    }
+
+    fn h3_response_fields(out: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let (kind, at) = h3_varint(out).expect("frame type");
+        assert_eq!(kind, ferrox_core::foxy::frames::H3_HEADERS);
+        let (len, used) = h3_varint(&out[at..]).expect("frame length");
+        let start = at + used;
+        let block = &out[start..start + len as usize];
+        ferrox_core::foxy::hpack::qpack_fields(block).expect("fields")
+    }
+
+    #[test]
+    fn an_origin_path_does_not_enter_the_host_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let origin = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let n = std::io::Read::read(&mut stream, &mut buf).expect("read");
+            tx.send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                .expect("send");
+            std::io::Write::write_all(&mut stream, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .expect("write");
+        });
+        let request = hysteria::H3Request {
+            method: "GET".to_owned(),
+            path: "/x".to_owned(),
+            authority: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = fetch_origin(
+            &format!("http://{addr}/cover"),
+            &request,
+            true,
+            false,
+            false,
+            None,
+        );
+        assert!(response.is_some());
+        let head = rx.recv().expect("request");
+        origin.join().expect("origin");
+        assert!(head.contains(&format!("Host: {addr}\r\n")), "{head}");
+        assert!(!head.contains("/cover"), "{head}");
+    }
+
+    #[test]
+    fn an_origin_connection_token_is_dropped_like_the_hop_it_names() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf).expect("read");
+            std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nConnection: X-Private\r\nX-Private: secret\r\nContent-Length: 2\r\n\r\nok",
+            )
+            .expect("write");
+        });
+        let request = hysteria::H3Request {
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            authority: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let mut out = Vec::new();
+        serve_proxy(
+            &format!("http://{addr}/"),
+            false,
+            false,
+            false,
+            &request,
+            None,
+            &mut out,
+        );
+        origin.join().expect("origin");
+        let fields = h3_response_fields(&out);
+        assert!(
+            !fields
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(b"x-private")),
+            "{fields:?}"
+        );
+    }
 }

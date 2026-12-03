@@ -3293,4 +3293,83 @@ mod tests {
         assert!(gecko_chunk_range(10, 0, 0).is_none());
         assert!(gecko_chunk_range(10, 3, 3).is_none());
     }
+
+    #[test]
+    fn a_reversed_port_range_counts_no_ports() {
+        let range = PortRange { start: 5, end: 3 };
+        assert_eq!(range.count(), 0);
+    }
+
+    #[test]
+    fn overlapping_port_ranges_do_not_expand_before_they_are_deduped() {
+        let hop = Hop {
+            ranges: vec![
+                PortRange {
+                    start: 0,
+                    end: u16::MAX,
+                },
+                PortRange {
+                    start: 0,
+                    end: u16::MAX,
+                },
+            ],
+            interval_ms: (1, 1),
+        };
+        let ports = hop.ports();
+        assert_eq!(ports.len(), 65_536);
+        assert!(
+            ports.capacity() <= 65_536,
+            "overlap grew the set to {}",
+            ports.capacity()
+        );
+    }
+
+    #[test]
+    fn a_full_width_stay_range_does_not_overflow() {
+        assert_eq!(stay_ms((0, u64::MAX), 7), 7);
+        assert_eq!(stay_ms((0, u64::MAX), u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_content_type_ignores_a_dot_in_the_query() {
+        assert_eq!(content_type("/cover?file=.js"), OCTET);
+        assert_eq!(
+            content_type("/cover.js?file=.png"),
+            "text/javascript; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn a_transfer_encoding_token_is_matched_whole() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\nbody";
+        let response = parse_origin_response(raw, "GET").expect("a response");
+        assert_eq!(response.body, b"body");
+    }
+
+    #[test]
+    fn a_chunked_origin_drops_its_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        let response = parse_origin_response(raw, "GET").expect("a response");
+        assert_eq!(response.body, b"body");
+        assert!(
+            !response
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-length")),
+            "{:?}",
+            response.headers
+        );
+    }
+
+    #[test]
+    fn a_zero_chunk_must_end_with_its_terminator() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n";
+        assert!(parse_origin_response(raw, "GET").is_none());
+    }
+
+    #[test]
+    fn a_chunk_size_cannot_overflow_the_bounds_check() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(parse_origin_response(raw, "GET").is_none());
+    }
 }
