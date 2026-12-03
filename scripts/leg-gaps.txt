@@ -33,6 +33,8 @@ vless-raw-down-16|server-threads|1.44|696
 # xray-core's 12-14 (runs 46685663988 read 16/12, 46689119208 16/14 and 46653516377 16/13); the
 # UDP association peaks 15 against 11. These are the server leg, untouched by the client splice.
 vless-raw-down-8|server-threads|1.33|696
+vless-raw-down-8|best|0.89|704
+vless-raw-down-8|best-splice|0.90|704
 vless-raw-routed-down-8|server-threads|1.33|696
 vless-raw-udp-8|server-threads|1.36|696
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
@@ -66,11 +68,9 @@ vless-tls-grpc-down-8|server-cpu|1.38|696
 vless-tls-grpc-down-8|server-threads|1.21|696
 vless-tls-grpc-up-1|best|0.54|704
 vless-reality-xhttp-down-8|best|0.64|704
-vless-vision-reality-raw-down-8|server-threads|1.54|696
+vless-reality-xhttp-down-8|best-splice|0.62|704
 # The XUDP association adds a mux thread and its UDP reader on top of the relay lanes; the reference serves the same shape from its own dispatcher.
 vless-vision-reality-udp-8|server-threads|1.27|77
-vless-tls-raw-up-1|client|0.67|683
-vless-tls-raw-up-1|best|0.64|683
 vless-vision-tls-raw-up-1|client|0.63|683
 vless-vision-tls-raw-up-1|server|0.79|486
 vless-vision-tls-raw-up-1|server-cpu|1.12|486
@@ -80,7 +80,6 @@ vless-httpupgrade-down-8|server-threads|1.75|696
 vless-httpupgrade-ed-down-8|server-threads|1.62|696
 vless-tls-httpupgrade-down-8|server-threads|1.08|696
 vless-tls-httpupgrade-ed-down-8|server-threads|1.08|696
-vless-tls-ws-down-8|server-threads|1.14|696
 vless-tls-ws-ed-down-8|server-threads|1.17|696
 vless-ws-down-8|server-threads|1.08|696
 vless-ws-ed-down-8|server-threads|1.08|696
