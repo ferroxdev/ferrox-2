@@ -34856,10 +34856,13 @@ fn exit_agrees(pin: &str, seen: &str) -> bool {
 
 /// Whether the trace grew a blank line, walking the octets since the last ask rather than the whole buffer.
 fn grew_blank_line(head: &[u8], scanned: &mut usize) -> bool {
-    let mut at = head.len().min(*scanned).saturating_sub(1);
+    let mut at = head.len().min(*scanned).saturating_sub(2);
     *scanned = head.len();
     while let Some(hit) = ferrox_core::foxy::octet_in(head, at, b'\n') {
-        if head.get(hit + 1) == Some(&b'\n') {
+        let blank = head.get(hit.wrapping_sub(1)) == Some(&b'\n')
+            || (head.get(hit.wrapping_sub(1)) == Some(&b'\r')
+                && head.get(hit.wrapping_sub(2)) == Some(&b'\n'));
+        if blank {
             return true;
         }
         at = hit + 1;
@@ -98784,11 +98787,24 @@ mod scan_cost {
     }
 
     #[test]
+    fn a_crlf_terminator_is_a_blank_line() {
+        let mut scanned = 0usize;
+        assert!(crate::proxy::grew_blank_line(
+            b"HTTP/1.1 200 OK\r\nA: b\r\n\r\n",
+            &mut scanned
+        ));
+    }
+
+    #[test]
     fn the_grown_blank_line_agrees_with_the_windows_walk_at_every_step() {
         fn before(head: &[u8], scanned: &mut usize) -> bool {
-            let from = head.len().min(*scanned).saturating_sub(1);
+            let from = head.len().min(*scanned).saturating_sub(2);
             *scanned = head.len();
-            head[from..].windows(2).any(|pair| pair == b"\n\n")
+            (from..head.len()).any(|hit| {
+                head[hit] == b'\n'
+                    && ((hit > 0 && head[hit - 1] == b'\n')
+                        || (hit > 1 && head[hit - 1] == b'\r' && head[hit - 2] == b'\n'))
+            })
         }
         let body = b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nsecond\n\nrest";
         let mut grown = 0usize;

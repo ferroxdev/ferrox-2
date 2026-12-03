@@ -95,8 +95,13 @@ impl SendingWindow {
     }
 
     pub fn clear(&mut self, una: u32) {
+        let first = self.first_number();
+        if una.wrapping_sub(first) >= 0x8000_0000 {
+            return;
+        }
+        let target = una.wrapping_sub(first);
         while let Some(seg) = self.cache.front() {
-            if seg.header.number >= una {
+            if seg.header.number.wrapping_sub(first) >= target {
                 break;
             }
             if seg.transmit > 0 {
@@ -120,9 +125,11 @@ impl SendingWindow {
     }
 
     pub fn remove(&mut self, number: u32) -> bool {
+        let first = self.first_number();
+        let target = number.wrapping_sub(first);
         let Ok(index) = self
             .cache
-            .binary_search_by(|s| s.header.number.cmp(&number))
+            .binary_search_by(|s| s.header.number.wrapping_sub(first).cmp(&target))
         else {
             return false;
         };
@@ -572,6 +579,33 @@ mod tests {
             live.push((seg_number(segment), seg_payload(segment)[0]));
         });
         assert_eq!(live, vec![(u32::MAX, 0xAA), (0, 0xBB)]);
+    }
+
+    /// An ACK that lands after the sequence wraps must still find its segment: the
+    /// cache is ordered in wrapping order, not by raw `u32`, so a bisect on the raw
+    /// value misses `u32::MAX` when `0` follows it.
+    #[test]
+    fn a_wrapped_ack_finds_and_removes_the_front_segment() {
+        let mut w = SendingWindow::new();
+        w.push(u32::MAX, b"a");
+        w.push(0, b"b");
+        assert!(w.remove(u32::MAX), "the wrapped front segment is found");
+        assert_eq!(w.len(), 1);
+        assert!(w.remove(0));
+        assert!(w.is_empty());
+    }
+
+    /// The same ordering rule for the cumulative ACK: `una = 1` after the wrap
+    /// acknowledges `u32::MAX` and `0`, and only those.
+    #[test]
+    fn a_wrapped_cumulative_ack_drops_only_the_acked_front() {
+        let mut w = SendingWindow::new();
+        w.push(u32::MAX, b"a");
+        w.push(0, b"b");
+        w.push(1, b"c");
+        w.clear(1);
+        assert_eq!(w.first_number(), 1, "the wrap acknowledged through 0");
+        assert_eq!(w.len(), 1);
     }
 
     /// The emit path's copy claim, proved by pointer identity rather than by
