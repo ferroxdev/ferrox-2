@@ -10387,6 +10387,12 @@ impl<T: Write> Write for MeteredIo<T> {
         Ok(n)
     }
 
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let n = self.inner.write_vectored(bufs)?;
+        self.meter.write(n);
+        Ok(n)
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
@@ -50705,6 +50711,49 @@ fn b64url(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A metered carrier forwards the vectored write, so a batch of sealed chunks leaves in one
+    /// `writev` instead of one syscall per chunk when the carrier sits behind the meter.
+    #[test]
+    fn a_metered_carrier_forwards_the_vectored_write() {
+        use std::io::IoSlice;
+
+        #[derive(Default)]
+        struct Sink {
+            plain: usize,
+            vectored: usize,
+            bytes: usize,
+        }
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.plain += 1;
+                self.bytes += buf.len();
+                Ok(buf.len())
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.vectored += 1;
+                let total: usize = bufs.iter().map(|part| part.len()).sum();
+                self.bytes += total;
+                Ok(total)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let parts: [&[u8]; 3] = [b"ab", b"cd", b"ef"];
+        let mut carrier = metered(Sink::default(), crate::stats::Meter::default());
+        write_all_parts::<3>(&mut carrier, &parts).expect("writes");
+        assert_eq!(
+            carrier.inner.vectored, 1,
+            "one gathered write for the batch"
+        );
+        assert_eq!(carrier.inner.plain, 0, "the chunk runs leave in one writev");
+        assert_eq!(carrier.inner.bytes, 6);
+    }
 
     /// A bridge datagram borrows the configured outbound and its tag; the clone belongs to the
     /// lane spawn, not to every datagram.
