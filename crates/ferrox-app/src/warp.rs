@@ -6776,7 +6776,7 @@ mod tests {
         app.read_exact(&mut answer)
             .map_err(|error| error.to_string())?;
         if &answer != b"headhello" {
-            return Err(format!("the nested echo answered {:?}", &answer));
+            return Err(format!("the nested echo answered {answer:?}"));
         }
         Ok(())
     }
