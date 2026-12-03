@@ -1118,12 +1118,15 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_host_headers_are_refused_in_both_modes() {
+    fn duplicate_host_headers_take_the_last_line_in_both_modes() {
         let head = b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n";
-        assert!(sniff_http(head, None).is_none());
+        assert_eq!(sniff_http(head, None), Some(("http1", "b.test".to_owned())));
         let mut attrs = Vec::new();
-        assert!(sniff_http(head, Some(&mut attrs)).is_none());
-        assert!(attrs.is_empty(), "a refused head left {attrs:?}");
+        assert_eq!(
+            sniff_http(head, Some(&mut attrs)),
+            Some(("http1", "b.test".to_owned()))
+        );
+        assert!(attrs.contains(&("Host".to_owned(), "b.test".to_owned())));
     }
 
     #[test]
@@ -1136,10 +1139,7 @@ mod tests {
         assert!(sniff_utp(&packet));
         let mut payload = packet.to_vec();
         payload.extend_from_slice(&[1, 2, 3]);
-        assert!(
-            sniff_utp(&payload),
-            "a base header without extensions carries its payload"
-        );
+        assert!(!sniff_utp(&payload), "a ST_SYN ends at its extensions");
         let mut missing = packet.to_vec();
         missing[1] = 1;
         missing.push(0);
