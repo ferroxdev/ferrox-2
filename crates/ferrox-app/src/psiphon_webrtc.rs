@@ -618,15 +618,12 @@ impl MediaRng {
     }
 
     fn id(&mut self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let length = usize::try_from(self.range(1, MEDIA_MAX_ID)).unwrap_or(1);
-        let mut id = String::with_capacity(length * 2);
-        for _ in 0..length {
-            let byte = self.next() as u8;
-            id.push(char::from(HEX[usize::from(byte >> 4)]));
-            id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        let mut raw = [0u8; MEDIA_MAX_ID as usize];
+        for slot in &mut raw[..length] {
+            *slot = self.next() as u8;
         }
-        id
+        ferrox_core::hex::encode(&raw[..length])
     }
 }
 
@@ -666,16 +663,15 @@ fn media_properties(secret: [u8; 32]) -> MediaProperties {
     }
 }
 
+fn label_hex(bytes: &[u8]) -> String {
+    ferrox_core::hex::encode(bytes)
+}
+
 /// Return a random lowercase hex data-channel label.
 fn label() -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let length = usize::from(u16::from_be_bytes(dial_random::<2>()) % 32) + 1;
-    let mut label = String::with_capacity(length * 2);
-    for byte in &dial_random::<32>()[..length] {
-        label.push(char::from(HEX[usize::from(byte >> 4)]));
-        label.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    label
+    let bytes = dial_random::<32>();
+    label_hex(&bytes[..length])
 }
 
 /// Bind a UDP socket on the interface the destination routes through.
@@ -2689,5 +2685,90 @@ mod tests {
         }
         let public: IpAddr = "2606:4700:4700::1111".parse().expect("address");
         assert!(!is_bogon(public), "{public}");
+    }
+}
+
+#[cfg(test)]
+mod hex_cost {
+    fn old_id(rng: &mut super::MediaRng) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let length = usize::try_from(rng.range(1, super::MEDIA_MAX_ID)).unwrap_or(1);
+        let mut id = String::with_capacity(length * 2);
+        for _ in 0..length {
+            let byte = rng.next() as u8;
+            id.push(char::from(HEX[usize::from(byte >> 4)]));
+            id.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        id
+    }
+
+    fn old_label(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut label = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            label.push(char::from(HEX[usize::from(byte >> 4)]));
+            label.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        label
+    }
+
+    #[inline(never)]
+    fn id_fast(seed: u64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut rng = super::MediaRng {
+                state: std::hint::black_box(seed),
+            };
+            total = total.wrapping_add(rng.id().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn id_old(seed: u64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut rng = super::MediaRng {
+                state: std::hint::black_box(seed),
+            };
+            total = total.wrapping_add(old_id(&mut rng).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn label_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::label_hex(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn label_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_label(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_media_ids_cost_the_table() {
+        assert_eq!(
+            id_fast(0x1234_5678_9abc_def0, 4),
+            id_old(0x1234_5678_9abc_def0, 4)
+        );
+        let mut rng = super::MediaRng {
+            state: 0x1234_5678_9abc_def0,
+        };
+        let mut old = super::MediaRng {
+            state: 0x1234_5678_9abc_def0,
+        };
+        assert_eq!(rng.id(), old_id(&mut old));
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(super::label_hex(&bytes), old_label(&bytes));
+        assert_eq!(label_fast(&bytes, 4), label_old(&bytes, 4));
     }
 }

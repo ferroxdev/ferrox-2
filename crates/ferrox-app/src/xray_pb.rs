@@ -3436,15 +3436,8 @@ fn client_ver(bytes: &[u8]) -> Result<String, String> {
     Ok(format!("{}.{}.{}", bytes[0], bytes[1], bytes[2]))
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    out
+    ferrox_core::hex::encode(bytes)
 }
 
 /// `base64.RawURLEncoding`, the alphabet xray's REALITY key spellings read with.
@@ -12373,5 +12366,43 @@ mod tests {
         ]))
         .expect("certificate");
         assert_eq!(json.get("buildChain"), Some(&Json::Bool(true)));
+    }
+}
+
+#[cfg(test)]
+mod hex_cost {
+    fn old_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn hex_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::hex(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hex_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_hex(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_xray_hex_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(hex_fast(&bytes, 4), hex_old(&bytes, 4));
+        assert_eq!(super::hex(&bytes), old_hex(&bytes));
     }
 }

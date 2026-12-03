@@ -1068,15 +1068,15 @@ fn team_registration_body(
     json_bytes(&obj_pairs(pairs))
 }
 
+fn serial_hex(bytes: &[u8]) -> String {
+    ferrox_core::hex::encode(bytes)
+}
+
 /// A serial of eight random bytes in hex, the shape the API's POST reads.
 fn android_serial() -> String {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("the OS entropy");
-    let mut serial = String::with_capacity(16);
-    for byte in bytes {
-        std::fmt::Write::write_fmt(&mut serial, format_args!("{byte:02x}")).expect("a hex pair");
-    }
-    serial
+    serial_hex(&bytes)
 }
 
 /// The body that enrolls the P-256 key the MASQUE half presents.
@@ -7722,5 +7722,42 @@ mod crlf_cost {
         bytes[250] = b'\r';
         bytes[251] = b'\n';
         assert_eq!(crlf_kernel(&bytes, 4), crlf_window(&bytes, 4));
+    }
+}
+
+#[cfg(test)]
+mod serial_cost {
+    fn old_serial(bytes: &[u8]) -> String {
+        let mut serial = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            std::fmt::Write::write_fmt(&mut serial, format_args!("{byte:02x}"))
+                .expect("a hex pair");
+        }
+        serial
+    }
+
+    #[inline(never)]
+    fn serial_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::serial_hex(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn serial_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_serial(std::hint::black_box(bytes)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_android_serial_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(serial_fast(&bytes, 4), serial_old(&bytes, 4));
+        assert_eq!(super::serial_hex(&bytes), old_serial(&bytes));
     }
 }
