@@ -3390,6 +3390,43 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_href_escapes_url_syntax() {
+        let dir = std::env::temp_dir().join(format!("ferrox-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the listing directory");
+        std::fs::write(dir.join("a#b c.txt"), b"x").expect("the listed file");
+        let html = directory_listing(&dir);
+        assert!(html.contains("href=\"a%23b%20c.txt\""), "{html}");
+        assert!(html.contains(">a#b c.txt</a>"), "{html}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_error_below_the_cap_is_not_a_complete_response() {
+        struct FailsAfter {
+            raw: Vec<u8>,
+            at: usize,
+        }
+        impl Read for FailsAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.at == self.raw.len() {
+                    return Err(std::io::Error::other("origin reset"));
+                }
+                let len = buf.len().min(self.raw.len() - self.at);
+                buf[..len].copy_from_slice(&self.raw[self.at..self.at + len]);
+                self.at += len;
+                Ok(len)
+            }
+        }
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let mut stream = FailsAfter { raw, at: 0 };
+        assert!(
+            read_origin(&mut stream, b"GET / HTTP/1.1\r\n").is_none(),
+            "an error after a complete head and body is not a clean close"
+        );
+    }
+
+    #[test]
     fn a_response_clipped_at_the_cap_reports_the_size_limit() {
         let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n".to_vec();
         raw.resize(MASQ_BODY_CAP, b'x');

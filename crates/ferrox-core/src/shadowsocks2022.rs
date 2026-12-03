@@ -586,6 +586,25 @@ mod tests {
     }
 
     #[test]
+    fn a_counter_at_the_ceiling_leaves_the_chunk_sealed() {
+        let method = Method::Aes128Gcm;
+        let psk = vec![0x77u8; method.key_len()];
+        let salt = vec![0x5au8; method.key_len()];
+        let mut sender = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut receiver = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        receiver.counter = u64::MAX;
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut wire = Vec::new();
+        sender
+            .seal_with_nonce(&nonce, b"payload", &mut wire)
+            .expect("seals");
+        let as_sent = wire.clone();
+        assert!(receiver.open_in_place(&mut wire).is_none());
+        assert_eq!(wire, as_sent, "a spent counter leaves the chunk sealed");
+    }
+
+    #[test]
     fn seals_match_the_crates_they_replace() {
         let psk16 = [0x11u8; 16];
         let salt16 = [0x22u8; 16];

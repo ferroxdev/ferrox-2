@@ -12374,4 +12374,95 @@ mod tests {
         .expect("certificate");
         assert_eq!(json.get("buildChain"), Some(&Json::Bool(true)));
     }
+
+    #[test]
+    fn an_absent_network_does_not_select_a_websocket_entry() {
+        let ws = message(&[bytes_field(1, b"example.com"), bytes_field(2, b"/ws")]);
+        let transport = message(&[
+            bytes_field(2, &typed("xray.transport.internet.websocket.Config", &ws)),
+            bytes_field(3, b"ws"),
+        ]);
+        let stream = message(&[bytes_field(2, &transport)]);
+        let json = stream_settings(&stream).expect("the stream decodes");
+        assert_eq!(json.get("network").and_then(Json::as_str), Some("tcp"));
+        assert!(json.get("wsSettings").is_none(), "{json:?}");
+    }
+
+    #[test]
+    fn a_handler_tag_keeps_the_last_occurrence() {
+        let raw = message(&[bytes_field(1, b"first"), bytes_field(1, b"last")]);
+        assert_eq!(handler_tag(&raw), "last");
+    }
+
+    #[test]
+    fn a_transport_name_must_match_its_payload_kind() {
+        let grpc = message(&[]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.grpc.encoding.Config", &grpc),
+            ),
+            bytes_field(3, b"ws"),
+        ]);
+        assert!(transport_config(&raw).is_err());
+    }
+
+    #[test]
+    fn a_camouflage_request_header_keeps_every_value() {
+        let header = message(&[
+            bytes_field(1, b"X-Test"),
+            bytes_field(2, b"one"),
+            bytes_field(2, b"two"),
+        ]);
+        let request = message(&[bytes_field(4, &header)]);
+        let config = message(&[bytes_field(1, &request)]);
+        let json = tcp_http_header(&config)
+            .expect("the header decodes")
+            .expect("a request block");
+        let headers = json
+            .get("request")
+            .and_then(|request| request.get("headers"))
+            .and_then(Json::as_arr)
+            .expect("request headers");
+        assert_eq!(
+            headers,
+            &[
+                Json::Str("X-Test: one".to_owned()),
+                Json::Str("X-Test: two".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ip_or_domain_keeps_the_last_member() {
+        let domain_last = message(&[
+            bytes_field(1, &[198, 51, 100, 1]),
+            bytes_field(2, b"example.com"),
+        ]);
+        assert_eq!(
+            ip_or_domain(&domain_last).expect("the domain wins"),
+            "example.com"
+        );
+        let ip_last = message(&[
+            bytes_field(2, b"example.com"),
+            bytes_field(1, &[198, 51, 100, 1]),
+        ]);
+        assert_eq!(
+            ip_or_domain(&ip_last).expect("the address wins"),
+            "198.51.100.1"
+        );
+    }
+
+    #[test]
+    fn a_varint_tenth_byte_cannot_carry_payload_bits() {
+        let overflowing = vec![0xff; 9];
+        overflowing.push(0x7f);
+        let mut reader = Reader::new(&overflowing, "test");
+        assert!(reader.varint().is_err());
+
+        let largest = vec![0xff; 9];
+        largest.push(0x01);
+        let mut reader = Reader::new(&largest, "test");
+        assert_eq!(reader.varint().expect("u64 max"), u64::MAX);
+    }
 }
