@@ -220,42 +220,31 @@ fn path_matches(target: &str, path: &str) -> bool {
     if !bytes.contains(&b'%') {
         return bytes == want;
     }
+    let mut want = want.iter();
     let mut at = 0;
-    let mut want_at = 0;
     while at < bytes.len() {
-        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
-            return want.get(want_at..) == Some(&bytes[at..]);
+        let byte = if bytes[at] == b'%' {
+            let Some(high) = bytes.get(at + 1).copied().and_then(hex_digit) else {
+                return false;
+            };
+            let Some(low) = bytes.get(at + 2).copied().and_then(hex_digit) else {
+                return false;
+            };
+            at += 3;
+            high << 4 | low
+        } else {
+            at += 1;
+            bytes[at - 1]
         };
-        let run = hit - at;
-        if !want
-            .get(want_at..)
-            .is_some_and(|tail| tail.starts_with(&bytes[at..hit]))
-        {
+        if want.next() != Some(&byte) {
             return false;
         }
-        want_at += run;
-        let Some(high) = bytes.get(hit + 1).copied().and_then(hex_digit) else {
-            return false;
-        };
-        let Some(low) = bytes.get(hit + 2).copied().and_then(hex_digit) else {
-            return false;
-        };
-        if want.get(want_at) != Some(&(high << 4 | low)) {
-            return false;
-        }
-        want_at += 1;
-        at = hit + 3;
     }
-    want_at == want.len()
+    want.next().is_none()
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    ferrox_core::hex::digit(byte)
 }
 
 /// The key the accepted request carried, or an empty slice when it carried none.
@@ -1982,6 +1971,15 @@ mod tests {
 
 #[cfg(test)]
 mod path_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn path_fast(target: &str, path: &str, rounds: usize) -> usize {
         let mut hits = 0usize;
@@ -2006,11 +2004,11 @@ mod path_cost {
             let mut matched = true;
             while at < bytes.len() {
                 let byte = if bytes[at] == b'%' {
-                    let Some(hi) = bytes.get(at + 1).copied().and_then(super::hex_digit) else {
+                    let Some(hi) = bytes.get(at + 1).copied().and_then(old_hex) else {
                         matched = false;
                         break;
                     };
-                    let Some(lo) = bytes.get(at + 2).copied().and_then(super::hex_digit) else {
+                    let Some(lo) = bytes.get(at + 2).copied().and_then(old_hex) else {
                         matched = false;
                         break;
                     };
@@ -2039,10 +2037,10 @@ mod path_cost {
         let mut at = 0;
         while at < bytes.len() {
             let byte = if bytes[at] == b'%' {
-                let Some(hi) = bytes.get(at + 1).copied().and_then(super::hex_digit) else {
+                let Some(hi) = bytes.get(at + 1).copied().and_then(old_hex) else {
                     return false;
                 };
-                let Some(lo) = bytes.get(at + 2).copied().and_then(super::hex_digit) else {
+                let Some(lo) = bytes.get(at + 2).copied().and_then(old_hex) else {
                     return false;
                 };
                 at += 3;

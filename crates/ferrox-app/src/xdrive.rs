@@ -5572,31 +5572,22 @@ fn percent_decode(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
-            out.extend_from_slice(&bytes[at..]);
-            break;
-        };
-        out.extend_from_slice(&bytes[at..hit]);
-        if hit + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_digit(bytes[hit + 1]), hex_digit(bytes[hit + 2]))
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_digit(bytes[at + 1]), hex_digit(bytes[at + 2]))
         {
             out.push(high << 4 | low);
-            at = hit + 3;
-        } else {
-            out.push(b'%');
-            at = hit + 1;
+            at += 3;
+            continue;
         }
+        out.push(bytes[at]);
+        at += 1;
     }
     out
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    ferrox_core::hex::digit(byte)
 }
 
 fn s3_escape(value: &str) -> String {
@@ -9306,6 +9297,15 @@ mod form_cost {
 
 #[cfg(test)]
 mod percent_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn percent_fast(text: &str, rounds: usize) -> usize {
         let mut total = 0usize;
@@ -9325,10 +9325,8 @@ mod percent_cost {
             while at < bytes.len() {
                 if bytes[at] == b'%'
                     && at + 2 < bytes.len()
-                    && let (Some(high), Some(low)) = (
-                        super::hex_digit(bytes[at + 1]),
-                        super::hex_digit(bytes[at + 2]),
-                    )
+                    && let (Some(high), Some(low)) =
+                        (old_hex(bytes[at + 1]), old_hex(bytes[at + 2]))
                 {
                     out.push(high << 4 | low);
                     at += 3;

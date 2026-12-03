@@ -411,8 +411,6 @@ vless  vless::percent_cost::the_escape_path_costs_the_copy  ferrox_core::vless::
 vless  vless::percent_cost::the_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_byte
 
 # The plain JSON string: the whole value copied once, against the per-character escape walk.
-carrier-foxy  foxy::account::escape_cost::the_plain_identity_costs_the_copy  ferrox_core::foxy::account::escape_cost::escape_fast
-carrier-foxy  foxy::account::escape_cost::the_plain_identity_costs_the_copy  ferrox_core::foxy::account::escape_cost::escape_byte
 carrier-psiphon  psiphon_tactics::escape_cost::the_plain_tactics_costs_the_copy  ferrox_app::psiphon_tactics::escape_cost::escape_fast
 carrier-psiphon  psiphon_tactics::escape_cost::the_plain_tactics_costs_the_copy  ferrox_app::psiphon_tactics::escape_cost::escape_byte
 carrier-psiphon  psiphon_ssh::escape_cost::the_plain_request_costs_the_copy  ferrox_app::psiphon_ssh::escape_cost::escape_fast
@@ -423,8 +421,6 @@ carrier-foxy  json::canonical_cost::the_canonical_string_plain_path_costs_the_co
 carrier-foxy  json::canonical_cost::the_canonical_string_plain_path_costs_the_copy  json::canonical_cost::canonical_old
 carrier-hysteria  hysteria::escape_cost::the_plain_listing_name_costs_the_copy  hysteria::escape_cost::escape_fast
 carrier-hysteria  hysteria::escape_cost::the_plain_listing_name_costs_the_copy  hysteria::escape_cost::escape_old
-carrier-foxy  foxy_account::identity_cost::the_plain_identity_costs_the_copy  foxy_account::identity_cost::identity_fast
-carrier-foxy  foxy_account::identity_cost::the_plain_identity_costs_the_copy  foxy_account::identity_cost::identity_old
 carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  foxy_browser::percent_cost::percent_fast
 carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  foxy_browser::percent_cost::percent_old
 http-proxy  conn::userinfo_cost::the_userinfo_percent_decode_costs_the_run  conn::userinfo_cost::userinfo_fast

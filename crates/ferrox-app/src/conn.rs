@@ -2997,34 +2997,30 @@ fn decode_userinfo_component(raw: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
-            out.extend_from_slice(&bytes[at..]);
-            break;
-        };
-        out.extend_from_slice(&bytes[at..hit]);
-        let high = userinfo_hex(
-            *bytes
-                .get(hit + 1)
-                .ok_or("URL userinfo has a short percent escape")?,
-        )?;
-        let low = userinfo_hex(
-            *bytes
-                .get(hit + 2)
-                .ok_or("URL userinfo has a short percent escape")?,
-        )?;
-        out.push(high << 4 | low);
-        at = hit + 3;
+        if bytes[at] == b'%' {
+            let high = userinfo_hex(
+                *bytes
+                    .get(at + 1)
+                    .ok_or("URL userinfo has a short percent escape")?,
+            )?;
+            let low = userinfo_hex(
+                *bytes
+                    .get(at + 2)
+                    .ok_or("URL userinfo has a short percent escape")?,
+            )?;
+            out.push(high << 4 | low);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
     }
     Ok(out)
 }
 
 fn userinfo_hex(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err("URL userinfo has an invalid percent escape".to_owned()),
-    }
+    ferrox_core::hex::digit(byte)
+        .ok_or_else(|| "URL userinfo has an invalid percent escape".to_owned())
 }
 
 impl HttpUrl {
@@ -6793,6 +6789,15 @@ mod tests {
 
 #[cfg(test)]
 mod userinfo_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn userinfo_fast(raw: &str, rounds: usize) -> usize {
         let mut total = 0usize;
@@ -6815,14 +6820,14 @@ mod userinfo_cost {
             let mut at = 0;
             while at < bytes.len() {
                 if bytes[at] == b'%' {
-                    let high = super::userinfo_hex(
+                    let high = old_hex(
                         *bytes
                             .get(at + 1)
                             .ok_or("URL userinfo has a short percent escape")
                             .expect("valid"),
                     )
                     .expect("valid");
-                    let low = super::userinfo_hex(
+                    let low = old_hex(
                         *bytes
                             .get(at + 2)
                             .ok_or("URL userinfo has a short percent escape")

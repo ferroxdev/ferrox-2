@@ -134,45 +134,27 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        let hit = match (
-            crate::foxy::octet_in(bytes, at, b'%'),
-            crate::foxy::octet_in(bytes, at, b'+'),
-        ) {
-            (Some(percent), Some(plus)) => Some(percent.min(plus)),
-            (Some(percent), None) => Some(percent),
-            (None, Some(plus)) => Some(plus),
-            (None, None) => None,
-        };
-        let Some(hit) = hit else {
-            out.extend_from_slice(&bytes[at..]);
-            break;
-        };
-        out.extend_from_slice(&bytes[at..hit]);
-        if bytes[hit] == b'%' {
-            if hit + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex(bytes[hit + 1]), hex(bytes[hit + 2]))
-            {
-                out.push(hi << 4 | lo);
-                at = hit + 3;
-                continue;
-            }
-            out.push(b'%');
-            at = hit + 1;
-        } else {
-            out.push(b' ');
-            at = hit + 1;
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+        {
+            out.push(hi << 4 | lo);
+            at += 3;
+            continue;
         }
+        if bytes[at] == b'+' {
+            out.push(b' ');
+            at += 1;
+            continue;
+        }
+        out.push(bytes[at]);
+        at += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
 const fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    crate::hex::digit(byte)
 }
 
 #[cfg(test)]
@@ -328,6 +310,15 @@ mod tests {
 
 #[cfg(test)]
 mod percent_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn percent_fast(text: &str, rounds: usize) -> usize {
         let mut total = 0usize;
@@ -347,8 +338,7 @@ mod percent_cost {
             while at < bytes.len() {
                 if bytes[at] == b'%'
                     && at + 2 < bytes.len()
-                    && let (Some(hi), Some(lo)) =
-                        (super::hex(bytes[at + 1]), super::hex(bytes[at + 2]))
+                    && let (Some(hi), Some(lo)) = (old_hex(bytes[at + 1]), old_hex(bytes[at + 2]))
                 {
                     out.push(hi << 4 | lo);
                     at += 3;

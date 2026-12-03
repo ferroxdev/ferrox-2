@@ -1019,33 +1019,24 @@ fn percent_decode(s: &str) -> String {
         return s.to_owned();
     }
     let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let Some(hit) = crate::foxy::octet_in(bytes, at, b'%') else {
-            out.extend_from_slice(&bytes[at..]);
-            break;
-        };
-        out.extend_from_slice(&bytes[at..hit]);
-        if hit + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_val(bytes[hit + 1]), hex_val(bytes[hit + 2]))
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
             out.push(high << 4 | low);
-            at = hit + 3;
-        } else {
-            out.push(b'%');
-            at = hit + 1;
+            i += 3;
+            continue;
         }
+        out.push(bytes[i]);
+        i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    crate::hex::digit(b)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2126,6 +2117,15 @@ mod tests {
 
 #[cfg(test)]
 mod percent_cost {
+    const fn old_hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
     #[inline(never)]
     fn percent_fast(value: &str, rounds: usize) -> usize {
         let mut total = 0usize;
@@ -2145,8 +2145,7 @@ mod percent_cost {
             while i < bytes.len() {
                 if bytes[i] == b'%'
                     && i + 2 < bytes.len()
-                    && let (Some(h), Some(l)) =
-                        (super::hex_val(bytes[i + 1]), super::hex_val(bytes[i + 2]))
+                    && let (Some(h), Some(l)) = (old_hex(bytes[i + 1]), old_hex(bytes[i + 2]))
                 {
                     out.push(h << 4 | l);
                     i += 3;
@@ -2167,8 +2166,7 @@ mod percent_cost {
         while i < bytes.len() {
             if bytes[i] == b'%'
                 && i + 2 < bytes.len()
-                && let (Some(h), Some(l)) =
-                    (super::hex_val(bytes[i + 1]), super::hex_val(bytes[i + 2]))
+                && let (Some(h), Some(l)) = (old_hex(bytes[i + 1]), old_hex(bytes[i + 2]))
             {
                 out.push(h << 4 | l);
                 i += 3;
