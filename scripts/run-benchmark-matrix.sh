@@ -917,11 +917,11 @@ PY
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
       mkdir -p "$PROFILE_DIR"
-      perf record -F 997 -g --call-graph fp -p "$server_pid" \
+      perf record -F 99 -g --call-graph fp -p "$server_pid" \
         -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
       perf_pid=$!
-      # Off-CPU: `perf sched record` captures every switch so timehist can report per-task wait time, naming the blocked stage.
-      perf sched record -o "$PROFILE_DIR/$cell.sched.data" -- sleep 600 &
+      # Off-CPU: `perf sched record` (root reads tracefs) captures every switch so timehist can report per-task wait time.
+      sudo perf sched record -o "$PROFILE_DIR/$cell.sched.data" -- sleep 90 &
       sched_pid=$!
       sleep 1
     fi
@@ -949,7 +949,7 @@ PY
         sleep 0.05
       done
       if [[ -n "$client_pid" ]]; then
-        perf record -F 997 -g --call-graph fp -p "$client_pid" \
+        perf record -F 99 -g --call-graph fp -p "$client_pid" \
           -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
         client_perf_pid=$!
       fi
@@ -976,8 +976,8 @@ PY
       wait "$perf_pid" 2>/dev/null || true
     fi
     if [[ -n "$sched_pid" ]]; then
-      kill -INT "$sched_pid" 2>/dev/null || true
       wait "$sched_pid" 2>/dev/null || true
+      sudo chmod -R a+rX "$PROFILE_DIR" 2>/dev/null || true
     fi
     if [[ -n "$client_perf_pid" ]]; then
       kill -INT "$client_perf_pid" 2>/dev/null || true
