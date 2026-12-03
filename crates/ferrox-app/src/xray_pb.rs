@@ -157,18 +157,13 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
                 tag.clear();
                 tag.push_str(value);
             }
-            Ok(Some((_, 0))) => {
-                if reader.varint().is_err() {
-                    return String::new();
-                }
-            }
-            Ok(Some((_, 2))) => {
-                if reader.bytes().is_err() {
+            Ok(Some((_, wire))) => {
+                if reader.skip(wire).is_err() {
                     return String::new();
                 }
             }
             Ok(None) => return tag,
-            Ok(Some(_)) | Err(_) => return String::new(),
+            Err(_) => return String::new(),
         }
     }
 }
@@ -1477,7 +1472,7 @@ fn transport_payload(settings: &[u8], mut name: String) -> Result<(Option<Json>,
         "xray.transport.internet.kcp.Config" => "kcp",
         message => return Err(format!("transport settings `{message}` is not carried")),
     };
-    if !name.is_empty() && transport_lookup(&name) != "tcp" && transport_lookup(&name) != kind {
+    if !name.is_empty() && name != "tcp" && transport_lookup(&name) != kind {
         return Err(format!(
             "transport settings are `{kind}`, but the transport names `{name}`"
         ));
@@ -6920,6 +6915,12 @@ mod tests {
     fn fixed32_field(field: u64, value: f32) -> Vec<u8> {
         let mut out = varint(field << 3 | 5);
         out.extend_from_slice(&value.to_bits().to_le_bytes());
+        out
+    }
+
+    fn fixed64_field(field: u64, value: u64) -> Vec<u8> {
+        let mut out = varint(field << 3 | 1);
+        out.extend_from_slice(&value.to_le_bytes());
         out
     }
 
@@ -12421,7 +12422,12 @@ mod tests {
 
     #[test]
     fn a_handler_tag_keeps_the_last_occurrence() {
-        let raw = message(&[bytes_field(1, b"first"), bytes_field(1, b"last")]);
+        let raw = message(&[
+            bytes_field(1, b"first"),
+            fixed32_field(9, 1.0),
+            fixed64_field(10, 2),
+            bytes_field(1, b"last"),
+        ]);
         assert_eq!(handler_tag(&raw), "last");
     }
 
@@ -12434,6 +12440,13 @@ mod tests {
                 &typed("xray.transport.internet.grpc.encoding.Config", &grpc),
             ),
             bytes_field(3, b"ws"),
+        ]);
+        assert!(transport_config(&raw).is_err());
+
+        let ws = message(&[]);
+        let raw = message(&[
+            bytes_field(2, &typed("xray.transport.internet.websocket.Config", &ws)),
+            bytes_field(3, b"raw"),
         ]);
         assert!(transport_config(&raw).is_err());
     }
