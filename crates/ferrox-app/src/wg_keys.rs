@@ -47,11 +47,16 @@ fn decode_private(input: &str) -> Option<[u8; 32]> {
     STD.decode(data.as_str()).ok()?.as_slice().try_into().ok()
 }
 
-fn wg_lines(mut private: [u8; 32]) -> [String; 3] {
+pub(crate) fn clamped_x25519(mut private: [u8; 32]) -> ([u8; 32], [u8; 32]) {
     private[0] &= 0xF8;
     private[31] &= 0x7F;
     private[31] |= 0x40;
     let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
+    (private, public)
+}
+
+fn wg_lines(private: [u8; 32]) -> [String; 3] {
+    let (private, public) = clamped_x25519(private);
     let hash = blake3::hash(&public);
     [
         format!("PrivateKey: {}", STD.encode(private)),

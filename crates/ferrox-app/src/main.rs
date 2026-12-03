@@ -103,6 +103,7 @@ mod tun_system;
 mod tun_tap;
 mod veepn;
 mod vision;
+mod vlessenc;
 mod vmess;
 mod warp;
 mod warp_scan;
@@ -158,6 +159,9 @@ fn usage() -> ! {
     );
     eprintln!(
         "  ferrox-app wg [-i PRIVATE]        the WireGuard public key and hash for a base64 key"
+    );
+    eprintln!(
+        "  ferrox-app vlessenc              the VLESS encryption decryption/encryption JSON pair"
     );
     eprintln!("  ferrox-app run -c <config.json>   serve inbounds until killed");
     eprintln!("  ferrox-app -config=<file|stdin:> [-format=json|pb]   same, xray's own invocation");
@@ -705,8 +709,16 @@ fn util_command<I: Iterator<Item = String>>(name: &str, args: &mut I, usage: fn(
         "mldsa65" => pq_keys::mldsa65_command(args, usage),
         "mlkem768" => pq_keys::mlkem768_command(args, usage),
         "wg" => wg_keys::wg_command(args, usage),
+        "vlessenc" => vlessenc::vlessenc_command(args, usage),
         _ => usage(),
     }
+}
+
+fn is_util_command(name: &str) -> bool {
+    matches!(
+        name,
+        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" | "vlessenc"
+    )
 }
 
 fn main() {
@@ -803,7 +815,7 @@ fn main() {
             }
             proxy::print_x25519();
         }
-        "uuid" | "base64" | "mldsa65" | "mlkem768" | "wg" => util_command(&cmd, &mut args, usage),
+        _ if is_util_command(&cmd) => util_command(&cmd, &mut args, usage),
         _ if is_serve_flag(&cmd) => {
             let rest: Vec<String> = std::iter::once(cmd).chain(args).collect();
             serve_from_flags(&rest);
