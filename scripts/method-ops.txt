@@ -394,3 +394,26 @@ carrier-xhttp  xhttp::chunked_cost::the_chunked_scan_costs_one_mask_a_word  ferr
 # The probe response head: the CRLF kernel, against the two-byte `windows` walk.
 warp  warp::crlf_cost::the_crlf_probe_costs_one_mask_a_word  ferrox_app::warp::crlf_cost::crlf_kernel
 warp  warp::crlf_cost::the_crlf_probe_costs_one_mask_a_word  ferrox_app::warp::crlf_cost::crlf_window
+
+# The math-35 probes: the CNAME chain, the no-escape paths, the stack seed
+# decode, and the webhook strings each against the walk they replaced.
+carrier-psiphon  psiphon_dns::cname_cost::the_cname_chain_costs_the_edges  ferrox_app::psiphon_dns::cname_cost::cname_word
+carrier-psiphon  psiphon_dns::cname_cost::the_cname_chain_costs_the_edges  ferrox_app::psiphon_dns::cname_cost::cname_byte
+vless  vless::percent_cost::the_no_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_fast
+vless  vless::percent_cost::the_no_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_byte
+carrier-httpupgrade  httpupgrade::path_cost::the_no_escape_path_is_one_comparison  ferrox_app::httpupgrade::path_cost::path_fast
+carrier-httpupgrade  httpupgrade::path_cost::the_no_escape_path_is_one_comparison  ferrox_app::httpupgrade::path_cost::path_byte
+engine-config  pq_keys::seed_cost::the_stack_decode_costs_the_bytes_and_nothing_else  ferrox_app::pq_keys::seed_cost::seed_stack
+engine-config  pq_keys::seed_cost::the_stack_decode_costs_the_bytes_and_nothing_else  ferrox_app::pq_keys::seed_cost::seed_vec
+engine-api  webhook::string_cost::the_plain_string_costs_the_copy  ferrox_app::webhook::string_cost::push_fast
+engine-api  webhook::string_cost::the_plain_string_costs_the_copy  ferrox_app::webhook::string_cost::push_byte
+vless  vless::percent_cost::the_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_fast
+vless  vless::percent_cost::the_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_byte
+
+# The plain JSON string: the whole value copied once, against the per-character escape walk.
+carrier-foxy  foxy::account::escape_cost::the_plain_identity_costs_the_copy  ferrox_core::foxy::account::escape_cost::escape_fast
+carrier-foxy  foxy::account::escape_cost::the_plain_identity_costs_the_copy  ferrox_core::foxy::account::escape_cost::escape_byte
+carrier-psiphon  psiphon_tactics::escape_cost::the_plain_tactics_costs_the_copy  ferrox_app::psiphon_tactics::escape_cost::escape_fast
+carrier-psiphon  psiphon_tactics::escape_cost::the_plain_tactics_costs_the_copy  ferrox_app::psiphon_tactics::escape_cost::escape_byte
+carrier-psiphon  psiphon_ssh::escape_cost::the_plain_request_costs_the_copy  ferrox_app::psiphon_ssh::escape_cost::escape_fast
+carrier-psiphon  psiphon_ssh::escape_cost::the_plain_request_costs_the_copy  ferrox_app::psiphon_ssh::escape_cost::escape_byte
