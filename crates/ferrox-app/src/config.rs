@@ -538,12 +538,7 @@ fn short_id(hex: &str) -> Option<[u8; 8]> {
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    ferrox_core::hex::digit(byte)
 }
 
 const B64URL: [u8; 256] = {
@@ -569,15 +564,65 @@ fn key32(text: &str) -> Option<[u8; 32]> {
 }
 
 fn key_n<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if !bytes.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
+        let mut out = [0u8; N];
+        let mut at = 0usize;
+        let mut groups = bytes.chunks_exact(4);
+        for chunk in &mut groups {
+            let a = B64URL[usize::from(chunk[0])];
+            let b = B64URL[usize::from(chunk[1])];
+            let c = B64URL[usize::from(chunk[2])];
+            let d = B64URL[usize::from(chunk[3])];
+            if (a | b | c | d) == 0xff {
+                return None;
+            }
+            if at + 3 > N {
+                return None;
+            }
+            let word =
+                (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+            out[at] = (word >> 16) as u8;
+            out[at + 1] = (word >> 8) as u8;
+            out[at + 2] = word as u8;
+            at += 3;
+        }
+        match groups.remainder() {
+            [] => {}
+            [a, b] => {
+                let a = B64URL[usize::from(*a)];
+                let b = B64URL[usize::from(*b)];
+                if (a | b) == 0xff || at + 1 > N {
+                    return None;
+                }
+                out[at] = (((u32::from(a) << 6) | u32::from(b)) >> 4) as u8;
+                at += 1;
+            }
+            [a, b, c] => {
+                let a = B64URL[usize::from(*a)];
+                let b = B64URL[usize::from(*b)];
+                let c = B64URL[usize::from(*c)];
+                if (a | b | c) == 0xff || at + 2 > N {
+                    return None;
+                }
+                let word = (u32::from(a) << 12) | (u32::from(b) << 6) | u32::from(c);
+                out[at] = (word >> 10) as u8;
+                out[at + 1] = (word >> 2) as u8;
+                at += 2;
+            }
+            _ => return None,
+        }
+        return (at == N).then_some(out);
+    }
     let mut word = 0u32;
     let mut bits = 0;
     let mut out = [0u8; N];
     let mut at = 0;
-    for byte in text.bytes() {
-        if byte == b'\r' || byte == b'\n' {
+    for byte in bytes {
+        if *byte == b'\r' || *byte == b'\n' {
             continue;
         }
-        let value = B64URL[byte as usize];
+        let value = B64URL[usize::from(*byte)];
         if value == 0xff {
             return None;
         }
@@ -1038,12 +1083,7 @@ pub(crate) fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
         if byte == b'-' {
             continue;
         }
-        let digit = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            b'A'..=b'F' => byte - b'A' + 10,
-            _ => return None,
-        };
+        let digit = hex_nibble(byte)?;
         match high.take() {
             Some(h) => {
                 if index >= 16 {
@@ -1883,15 +1923,13 @@ impl GrpcSettings {
 
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
+    if service.bytes().all(grpc_keep) {
+        return service.to_owned();
+    }
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(service.len());
     for byte in service.bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
-            );
-        if keep {
+        if grpc_keep(byte) {
             out.push(byte as char);
         } else {
             out.push('%');
@@ -1900,6 +1938,14 @@ fn grpc_escape(service: &str) -> String {
         }
     }
     out
+}
+
+fn grpc_keep(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+        )
 }
 
 /// The tcp-http header block the config names: `rawSettings` replaces `tcpSettings` whole when it is present, as the reference does before it builds the transport.
@@ -6926,5 +6972,268 @@ mod tests {
         };
         assert_eq!(settings.path, "/svc/tun");
         assert_eq!(settings.multi_path, "/svc/tun");
+    }
+}
+
+#[cfg(test)]
+mod key_n_cost {
+    fn old_key_n<const N: usize>(text: &str) -> Option<[u8; N]> {
+        let mut word = 0u32;
+        let mut bits = 0;
+        let mut out = [0u8; N];
+        let mut at = 0;
+        for byte in text.bytes() {
+            if byte == b'\r' || byte == b'\n' {
+                continue;
+            }
+            let value = super::B64URL[usize::from(byte)];
+            if value == 0xff {
+                return None;
+            }
+            word = (word << 6) | u32::from(value);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                *out.get_mut(at)? = (word >> bits) as u8;
+                at += 1;
+            }
+        }
+        (at == N).then_some(out)
+    }
+
+    #[inline(never)]
+    fn key_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::key_n::<32>(std::hint::black_box(text))
+                    .map(|key| key[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_key_n::<32>(std::hint::black_box(text))
+                    .map(|key| key[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_long_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::key_n::<1952>(std::hint::black_box(text))
+                    .map(|key| key[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_long_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_key_n::<1952>(std::hint::black_box(text))
+                    .map(|key| key[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_key_decode_costs_one_group_a_read() {
+        let key = "A".repeat(43);
+        assert_eq!(key_fast(&key, 4), key_old(&key, 4));
+        let long = "A".repeat(2603);
+        assert_eq!(key_long_fast(&long, 2), key_long_old(&long, 2));
+        assert_eq!(super::key_n::<1952>(&long), old_key_n::<1952>(&long));
+        let wrapped = format!("{}\r\n{}", &key[..20], &key[20..]);
+        assert_eq!(super::key_n::<32>(&wrapped), old_key_n::<32>(&wrapped));
+    }
+}
+
+#[cfg(test)]
+mod grpc_cost {
+    fn old_escape(service: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(service.len());
+        for byte in service.bytes() {
+            let keep = byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+                );
+            if keep {
+                out.push(byte as char);
+            } else {
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0f)] as char);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn escape_fast(service: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::grpc_escape(std::hint::black_box(service)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_old(service: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_escape(std::hint::black_box(service)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_grpc_name_costs_the_copy() {
+        let plain = "com.example.ServiceName_7";
+        assert_eq!(escape_fast(plain, 4), escape_old(plain, 4));
+        let escaped = "a service/with?escapes";
+        assert_eq!(escape_fast(escaped, 4), escape_old(escaped, 4));
+        assert_eq!(super::grpc_escape(escaped), old_escape(escaped));
+    }
+}
+
+#[cfg(test)]
+mod short_id_cost {
+    fn old_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn old_short_id(hex: &str) -> Option<[u8; 8]> {
+        let mut out = [0u8; 8];
+        if hex.is_empty() {
+            return Some(out);
+        }
+        if hex.len() > 16 || !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        for (i, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            out[i] = (old_nibble(pair[0])? << 4) | old_nibble(pair[1])?;
+        }
+        Some(out)
+    }
+
+    #[inline(never)]
+    fn short_fast(hex: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::short_id(std::hint::black_box(hex))
+                    .map(|id| id[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn short_old(hex: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_short_id(std::hint::black_box(hex))
+                    .map(|id| id[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_short_id_costs_one_table_walk() {
+        let hex = "a8b9c0d1e2f3a4b5";
+        assert_eq!(short_fast(hex, 4), short_old(hex, 4));
+        assert_eq!(super::short_id(hex), old_short_id(hex));
+    }
+}
+
+#[cfg(test)]
+mod uuid_cost {
+    fn old_uuid(text: &str) -> Option<[u8; 16]> {
+        let mut out = [0u8; 16];
+        let mut index = 0;
+        let mut high: Option<u8> = None;
+        for byte in text.bytes() {
+            if byte == b'-' {
+                continue;
+            }
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return None,
+            };
+            match high.take() {
+                Some(h) => {
+                    if index >= 16 {
+                        return None;
+                    }
+                    out[index] = (h << 4) | digit;
+                    index += 1;
+                }
+                None => high = Some(digit),
+            }
+        }
+        (index == 16 && high.is_none()).then_some(out)
+    }
+
+    #[inline(never)]
+    fn uuid_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::uuid_bytes(std::hint::black_box(text))
+                    .map(|id| id[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn uuid_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_uuid(std::hint::black_box(text))
+                    .map(|id| id[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_uuid_costs_one_table_walk() {
+        let text = "00112233-4455-6677-8899-aabbccddeeff";
+        assert_eq!(uuid_fast(text, 4), uuid_old(text, 4));
+        assert_eq!(super::uuid_bytes(text), old_uuid(text));
     }
 }

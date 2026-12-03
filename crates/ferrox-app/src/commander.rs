@@ -1888,15 +1888,25 @@ fn grpc_message(body: &[u8]) -> Option<&[u8]> {
 }
 
 fn percent(text: &str) -> String {
+    if text.bytes().all(percent_keep) {
+        return text.to_owned();
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+        if percent_keep(byte) {
             out.push(byte as char);
         } else {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+            out.push('%');
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
         }
     }
     out
+}
+
+fn percent_keep(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte)
 }
 
 /// The handler config this tree can synthesize for a JSON inbound: its tag, and nothing else.
@@ -4334,5 +4344,47 @@ end
             Err((2, "Routing statistics not enabled.".to_owned())),
             "the reference registers this service without a statistics channel"
         );
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    fn old_percent(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                out.push(byte as char);
+            } else {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn percent_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_percent(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_commander_path_costs_the_copy() {
+        let plain = "a-plain-service-path_7.txt";
+        assert_eq!(percent_fast(plain, 4), percent_old(plain, 4));
+        let escaped = "a service/path?x=1&y=2";
+        assert_eq!(percent_fast(escaped, 4), percent_old(escaped, 4));
+        assert_eq!(super::percent(escaped), old_percent(escaped));
     }
 }

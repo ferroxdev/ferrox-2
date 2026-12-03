@@ -4434,6 +4434,10 @@ fn pct(out: &mut String, byte: u8) {
 
 /// One form key or value: unreserved bytes verbatim, a space as `+`, everything else percent-quoted.
 fn form_component(out: &mut String, value: &str) {
+    if value.bytes().all(|byte| !reserved(byte)) {
+        out.push_str(value);
+        return;
+    }
     for byte in value.as_bytes() {
         match byte {
             b' ' => out.push('+'),
@@ -9346,5 +9350,53 @@ mod percent_cost {
         assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+    }
+}
+
+#[cfg(test)]
+mod form_component_cost {
+    fn old_form(out: &mut String, value: &str) {
+        for byte in value.as_bytes() {
+            match byte {
+                b' ' => out.push('+'),
+                other if super::reserved(*other) => super::pct(out, *other),
+                other => out.push(*other as char),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn form_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            super::form_component(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn form_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            old_form(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_form_component_costs_the_copy() {
+        let plain = "client_id-7.folder_name~x";
+        assert_eq!(form_fast(plain, 4), form_old(plain, 4));
+        let escaped = "a key&with=spaces and/slashes";
+        assert_eq!(form_fast(escaped, 4), form_old(escaped, 4));
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::form_component(&mut fast, escaped);
+        old_form(&mut old, escaped);
+        assert_eq!(fast, old);
     }
 }

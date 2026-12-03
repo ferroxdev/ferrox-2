@@ -425,7 +425,35 @@ fn open(key: &[u8], boxed: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|_| "psiphon osl: unbox failed".to_owned())
 }
 
-/// Lagrange interpolation at zero over GF(2^8) with the AES polynomial.
+/// The AES field's nonzero elements as powers of three: `EXP` is doubled past 255 so a product's
+/// two logarithms add without a modulus, and `LOG` maps an octet back to its exponent.
+const GF: ([u8; 512], [u8; 256]) = gf_tables();
+
+const fn gf_tables() -> ([u8; 512], [u8; 256]) {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut value = 1u16;
+    let mut exponent = 0usize;
+    while exponent < 255 {
+        exp[exponent] = value as u8;
+        log[value as usize] = exponent as u8;
+        value ^= value << 1;
+        if value & 0x100 != 0 {
+            value ^= 0x11b;
+        }
+        exponent += 1;
+    }
+    let mut at = 255usize;
+    while at < 512 {
+        exp[at] = exp[at - 255];
+        at += 1;
+    }
+    (exp, log)
+}
+
+/// Lagrange interpolation at zero over GF(2^8) with the AES polynomial. The weights depend only
+/// on the share indices, so they are computed once and each secret octet costs one multiply per
+/// share instead of a full divide per pair per octet.
 fn combine(shares: &[Option<Vec<u8>>]) -> Vec<u8> {
     let present: Vec<(u8, &[u8])> = shares
         .iter()
@@ -444,62 +472,41 @@ fn combine(shares: &[Option<Vec<u8>>]) -> Vec<u8> {
         .map(|(_, share)| share.len())
         .min()
         .unwrap_or(0);
+    let weights: Vec<u8> = (0..present.len())
+        .map(|index| {
+            let ax = present[index].0;
+            present
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .fold(1u8, |weight, (_, (bx, _))| {
+                    mul(weight, divide(*bx, ax ^ *bx))
+                })
+        })
+        .collect();
     let mut secret = vec![0u8; length];
     for (at, byte) in secret.iter_mut().enumerate() {
-        *byte = interpolate_shares(&present, at);
+        let mut value = 0u8;
+        for (weight, (_, share)) in weights.iter().zip(&present) {
+            value ^= mul(*weight, share[at]);
+        }
+        *byte = value;
     }
     secret
 }
 
-fn interpolate_shares(points: &[(u8, &[u8])], at: usize) -> u8 {
-    let mut value = 0u8;
-    for (index, (ax, share)) in points.iter().enumerate() {
-        let mut weight = 1u8;
-        for (other, (bx, _)) in points.iter().enumerate() {
-            if index != other {
-                weight = mul(weight, divide(*bx, *ax ^ *bx));
-            }
-        }
-        value ^= mul(weight, share[at]);
+fn mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
     }
-    value
-}
-
-fn mul(mut a: u8, mut b: u8) -> u8 {
-    let mut product = 0u8;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let carry = a & 0x80;
-        a <<= 1;
-        if carry != 0 {
-            a ^= 0x1b;
-        }
-        b >>= 1;
-    }
-    product
+    GF.0[usize::from(GF.1[usize::from(a)]) + usize::from(GF.1[usize::from(b)])]
 }
 
 fn divide(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }
-    mul(a, inverse(b))
-}
-
-fn inverse(value: u8) -> u8 {
-    let mut result = 1u8;
-    let mut base = value;
-    let mut exponent = 254u16;
-    while exponent > 0 {
-        if exponent & 1 != 0 {
-            result = mul(result, base);
-        }
-        base = mul(base, base);
-        exponent >>= 1;
-    }
-    result
+    GF.0[usize::from(GF.1[usize::from(a)]) + 255 - usize::from(GF.1[usize::from(b)])]
 }
 
 #[cfg(test)]
@@ -727,5 +734,139 @@ mod tests {
         assert!(store.save().is_err());
         assert!(store.dirty.load(Ordering::Acquire));
         let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+#[cfg(test)]
+mod gf_cost {
+    fn old_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut product = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                product ^= a;
+            }
+            let carry = a & 0x80;
+            a <<= 1;
+            if carry != 0 {
+                a ^= 0x1b;
+            }
+            b >>= 1;
+        }
+        product
+    }
+
+    fn old_inverse(value: u8) -> u8 {
+        let mut result = 1u8;
+        let mut base = value;
+        let mut exponent = 254u16;
+        while exponent > 0 {
+            if exponent & 1 != 0 {
+                result = old_mul(result, base);
+            }
+            base = old_mul(base, base);
+            exponent >>= 1;
+        }
+        result
+    }
+
+    fn old_divide(a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            return 0;
+        }
+        old_mul(a, old_inverse(b))
+    }
+
+    fn old_interpolate(points: &[(u8, &[u8])], at: usize) -> u8 {
+        let mut value = 0u8;
+        for (index, (ax, share)) in points.iter().enumerate() {
+            let mut weight = 1u8;
+            for (other, (bx, _)) in points.iter().enumerate() {
+                if index != other {
+                    weight = old_mul(weight, old_divide(*bx, *ax ^ *bx));
+                }
+            }
+            value ^= old_mul(weight, share[at]);
+        }
+        value
+    }
+
+    fn old_combine(shares: &[Option<Vec<u8>>]) -> Vec<u8> {
+        let present: Vec<(u8, &[u8])> = shares
+            .iter()
+            .enumerate()
+            .filter_map(|(index, share)| {
+                share
+                    .as_deref()
+                    .map(|share| (u8::try_from(index + 1).unwrap_or(u8::MAX), share))
+            })
+            .collect();
+        if present.len() == 1 {
+            return present[0].1.to_vec();
+        }
+        let length = present
+            .iter()
+            .map(|(_, share)| share.len())
+            .min()
+            .unwrap_or(0);
+        let mut secret = vec![0u8; length];
+        for (at, byte) in secret.iter_mut().enumerate() {
+            *byte = old_interpolate(&present, at);
+        }
+        secret
+    }
+
+    fn shares(secret: &[u8], degree: u8) -> Vec<Option<Vec<u8>>> {
+        let mut polynomial: Vec<Vec<u8>> = vec![secret.to_vec()];
+        for coefficient in 1..=degree {
+            polynomial.push(vec![coefficient; secret.len()]);
+        }
+        (1..=3u8)
+            .map(|x| {
+                let mut share = vec![0u8; secret.len()];
+                for (at, byte) in share.iter_mut().enumerate() {
+                    let mut value = 0u8;
+                    for coefficient in polynomial.iter().rev() {
+                        value = super::mul(value, x) ^ coefficient[at];
+                    }
+                    *byte = value;
+                }
+                Some(share)
+            })
+            .collect()
+    }
+
+    #[inline(never)]
+    fn combine_fast(shares: &[Option<Vec<u8>>], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::combine(std::hint::black_box(shares)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn combine_old(shares: &[Option<Vec<u8>>], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_combine(std::hint::black_box(shares)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_field_tables_agree_with_the_bit_loop_at_every_pair() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                assert_eq!(super::mul(a, b), old_mul(a, b), "{a} * {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gf_combine_costs_the_weights_once() {
+        let secret: Vec<u8> = (0..256).map(|at| at as u8).collect();
+        let shares = shares(&secret, 2);
+        assert_eq!(combine_fast(&shares, 2), combine_old(&shares, 2));
+        assert_eq!(super::combine(&shares), secret);
     }
 }

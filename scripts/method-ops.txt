@@ -433,3 +433,32 @@ carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  f
 carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  foxy::link::percent_cost::percent_old
 carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_fast
 carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_old
+
+# math-37: finite-field weights once, grouped base64, and the remaining table/plain
+# paths, each paired with the walk it replaced.
+carrier-psiphon  psiphon_osl::gf_cost::the_gf_combine_costs_the_weights_once  ferrox_app::psiphon_osl::gf_cost::combine_fast
+carrier-psiphon  psiphon_osl::gf_cost::the_gf_combine_costs_the_weights_once  ferrox_app::psiphon_osl::gf_cost::combine_old
+engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_fast
+engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_old
+engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_long_fast
+engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_long_old
+engine-config  config::grpc_cost::the_grpc_name_costs_the_copy  ferrox_app::config::grpc_cost::escape_fast
+engine-config  config::grpc_cost::the_grpc_name_costs_the_copy  ferrox_app::config::grpc_cost::escape_old
+engine-config  config::short_id_cost::the_short_id_costs_one_table_walk  ferrox_app::config::short_id_cost::short_fast
+engine-config  config::short_id_cost::the_short_id_costs_one_table_walk  ferrox_app::config::short_id_cost::short_old
+engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::config::uuid_cost::uuid_fast
+engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::config::uuid_cost::uuid_old
+carrier-tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_fast
+carrier-tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_old
+carrier-psiphon  psiphon_broker::hex_cost::the_hex_decode_costs_one_table_walk  ferrox_app::psiphon_broker::hex_cost::hex_fast
+carrier-psiphon  psiphon_broker::hex_cost::the_hex_decode_costs_one_table_walk  ferrox_app::psiphon_broker::hex_cost::hex_old
+http-proxy  proxy::freedom_hex_cost::the_noise_hex_costs_one_table_walk  ferrox_app::proxy::freedom_hex_cost::hex_fast
+http-proxy  proxy::freedom_hex_cost::the_noise_hex_costs_one_table_walk  ferrox_app::proxy::freedom_hex_cost::hex_old
+carrier-xdrive  xdrive::form_component_cost::the_form_component_costs_the_copy  ferrox_app::xdrive::form_component_cost::form_fast
+carrier-xdrive  xdrive::form_component_cost::the_form_component_costs_the_copy  ferrox_app::xdrive::form_component_cost::form_old
+engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_app::commander::percent_cost::percent_fast
+engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_app::commander::percent_cost::percent_old
+engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_fast
+engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_old
+carrier-foxy  foxy_challenge::encode_cost::the_challenge_path_costs_the_copy  ferrox_app::foxy_challenge::encode_cost::encode_fast
+carrier-foxy  foxy_challenge::encode_cost::the_challenge_path_costs_the_copy  ferrox_app::foxy_challenge::encode_cost::encode_old

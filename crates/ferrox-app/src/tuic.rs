@@ -1545,12 +1545,7 @@ fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
         if digits > 32 {
             return None;
         }
-        let digit = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            b'A'..=b'F' => byte - b'A' + 10,
-            _ => return None,
-        };
+        let digit = ferrox_core::hex::digit(byte)?;
         match high.take() {
             Some(high) => {
                 if index >= 16 {
@@ -3792,5 +3787,74 @@ mod tests {
         let (n, _) = client.recv_from(&mut buf).expect("the reply arrives");
         assert!(n > 5);
         assert!(!idle(&sink), "the reply refreshed the stamp");
+    }
+}
+
+#[cfg(test)]
+mod uuid_cost {
+    fn old_uuid(text: &str) -> Option<[u8; 16]> {
+        let mut out = [0u8; 16];
+        let mut index = 0;
+        let mut high = None;
+        let mut digits = 0;
+        for byte in text.bytes() {
+            if byte == b'-' {
+                continue;
+            }
+            digits += 1;
+            if digits > 32 {
+                return None;
+            }
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return None,
+            };
+            match high.take() {
+                Some(high) => {
+                    if index >= 16 {
+                        return None;
+                    }
+                    out[index] = (high << 4) | digit;
+                    index += 1;
+                }
+                None => high = Some(digit),
+            }
+        }
+        (digits == 32 && high.is_none()).then_some(out)
+    }
+
+    #[inline(never)]
+    fn uuid_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::uuid_bytes(std::hint::black_box(text))
+                    .map(|id| id[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn uuid_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_uuid(std::hint::black_box(text))
+                    .map(|id| id[0] as usize)
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_uuid_costs_one_table_walk() {
+        let text = "00112233-4455-6677-8899-aabbccddeeff";
+        assert_eq!(uuid_fast(text, 4), uuid_old(text, 4));
+        assert_eq!(super::uuid_bytes(text), old_uuid(text));
     }
 }

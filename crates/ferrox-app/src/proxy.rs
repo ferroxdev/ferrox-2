@@ -48042,22 +48042,8 @@ fn freedom_hex(text: &str) -> Result<Vec<u8>, String> {
     if !text.len().is_multiple_of(2) {
         return Err("freedom: hex noise has an odd number of digits".to_owned());
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().as_chunks::<2>().0 {
-        let high = freedom_hex_digit(pair[0])?;
-        let low = freedom_hex_digit(pair[1])?;
-        out.push((high << 4) | low);
-    }
-    Ok(out)
-}
-
-fn freedom_hex_digit(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err("freedom: hex noise is not hexadecimal".to_owned()),
-    }
+    ferrox_core::hex::decode(text.as_bytes())
+        .ok_or_else(|| "freedom: hex noise is not hexadecimal".to_owned())
 }
 
 /// The reference's `finalRules`, read in order: the first rule a destination matches decides.
@@ -98879,5 +98865,63 @@ mod scan_cost {
         let mut path = vec![b'a'; 200];
         path.extend_from_slice(b"%41b");
         assert_eq!(percent_run(&path, 4), percent_byte(&path, 4));
+    }
+}
+
+#[cfg(test)]
+mod freedom_hex_cost {
+    fn old_digit(byte: u8) -> Result<u8, String> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err("freedom: hex noise is not hexadecimal".to_owned()),
+        }
+    }
+
+    fn old_hex(text: &str) -> Result<Vec<u8>, String> {
+        if !text.len().is_multiple_of(2) {
+            return Err("freedom: hex noise has an odd number of digits".to_owned());
+        }
+        let mut out = Vec::with_capacity(text.len() / 2);
+        for pair in text.as_bytes().as_chunks::<2>().0 {
+            let high = old_digit(pair[0])?;
+            let low = old_digit(pair[1])?;
+            out.push((high << 4) | low);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn hex_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::freedom_hex(std::hint::black_box(text))
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hex_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_hex(std::hint::black_box(text))
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_noise_hex_costs_one_table_walk() {
+        let text = "00112233445566778899aabbccddeeff".repeat(8);
+        assert_eq!(hex_fast(&text, 4), hex_old(&text, 4));
+        assert_eq!(super::freedom_hex(&text), old_hex(&text));
     }
 }
