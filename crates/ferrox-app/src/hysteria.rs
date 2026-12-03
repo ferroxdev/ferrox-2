@@ -2021,7 +2021,13 @@ fn serve_proxy(
             let fields: Vec<(&str, &str)> = origin
                 .headers
                 .iter()
-                .filter(|(name, _)| !is_hop_by_hop(name))
+                .filter(|(name, _)| {
+                    !is_hop_by_hop(name)
+                        && !origin.headers.iter().any(|(header, value)| {
+                            header.eq_ignore_ascii_case("connection")
+                                && connection_names(value, name)
+                        })
+                })
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
             hysteria::encode_h3_response(origin.status, &fields, &origin.body, out);
@@ -2045,9 +2051,14 @@ fn fetch_origin(
     peer: Option<&str>,
 ) -> Option<hysteria::OriginResponse> {
     let (scheme, rest) = url.split_once("://")?;
+    let authority = if scheme == "unix" {
+        rest
+    } else {
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    };
     let head = origin_request(
         request,
-        rest,
+        authority,
         rewrite_host,
         x_forwarded,
         peer,
@@ -2175,6 +2186,13 @@ fn origin_request(
 /// Browser credentials a plaintext origin must not receive, since the cover hop is not encrypted.
 fn is_credential_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
+}
+
+/// A name the origin's own `Connection` field lists as hop-by-hop, beside the fixed set.
+fn connection_names(value: &str, name: &str) -> bool {
+    value
+        .split(',')
+        .any(|token| name.eq_ignore_ascii_case(token.trim()))
 }
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
@@ -4758,7 +4776,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof already observed; core tests run next"]
     fn an_origin_path_does_not_enter_the_host_header() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -4795,7 +4812,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof already observed; core tests run next"]
     fn an_origin_connection_token_is_dropped_like_the_hop_it_names() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
