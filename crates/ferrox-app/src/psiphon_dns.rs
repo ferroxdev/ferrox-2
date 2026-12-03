@@ -1267,7 +1267,68 @@ fn read_answer(reply: &[u8], at: usize) -> io::Result<(Answer, usize)> {
     ))
 }
 
+/// The owners reachable from the queried name through the answer section's CNAMEs. A short answer
+/// keeps the linear walk; a long chain indexes the owners once so the walk stays linear.
+type ReachableOwners = (Vec<Vec<u8>>, Option<HashSet<Vec<u8>>>);
+
+fn reachable_owners(
+    reply: &[u8],
+    queried: Option<&[u8]>,
+    parsed: &[Answer],
+    cnames: &[usize],
+) -> io::Result<ReachableOwners> {
+    const LINEAR: usize = 256;
+    let mut reachable = Vec::new();
+    let mut owners = None;
+    let Some(name) = queried else {
+        return Ok((reachable, owners));
+    };
+    reachable.push(name.to_vec());
+    if cnames.len() > LINEAR {
+        let mut seen = HashSet::new();
+        seen.insert(name.to_vec());
+        let mut by_owner: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for index in cnames {
+            by_owner
+                .entry(parsed[*index].owner.clone())
+                .or_default()
+                .push(*index);
+        }
+        let mut cursor = 0;
+        while cursor < reachable.len() {
+            let current = reachable[cursor].clone();
+            if let Some(indices) = by_owner.remove(&current) {
+                for index in indices {
+                    let target = decode_name(reply, parsed[index].data_start)?.0;
+                    if seen.insert(target.clone()) {
+                        reachable.push(target);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        owners = Some(seen);
+    } else {
+        let mut cursor = 0;
+        while cursor < reachable.len() {
+            let current = reachable[cursor].clone();
+            for index in cnames {
+                let answer = &parsed[*index];
+                if answer.owner == current {
+                    let target = decode_name(reply, answer.data_start)?.0;
+                    if !reachable.contains(&target) {
+                        reachable.push(target);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+    }
+    Ok((reachable, owners))
+}
+
 /// Parse a reply, checking the ID, question echo, and answer record type.
+#[allow(clippy::too_many_lines)]
 fn parse_reply(
     id: [u8; 2],
     reply: &[u8],
@@ -1310,10 +1371,20 @@ fn parse_reply(
                 ));
             }
         }
-        at = at
-            .checked_add(4)
-            .filter(|at| *at <= reply.len())
+        let tail = reply
+            .get(at..at + 4)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short DNS question"))?;
+        if index == 0 && question_match != QuestionMatch::None {
+            let kind = u16::from_be_bytes([tail[0], tail[1]]);
+            let class = u16::from_be_bytes([tail[2], tail[3]]);
+            if kind != record || class != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DNS question changed",
+                ));
+            }
+        }
+        at += 4;
     }
     let queried = match (question_match, sent_name) {
         (QuestionMatch::None, _) | (_, None) => None,
@@ -1331,27 +1402,15 @@ fn parse_reply(
             parsed.push(answer);
         }
     }
-    let mut reachable = Vec::new();
-    if let Some(name) = &queried {
-        reachable.push(name.clone());
-        let mut cursor = 0;
-        while cursor < reachable.len() {
-            let current = reachable[cursor].clone();
-            for index in &cnames {
-                let answer = &parsed[*index];
-                if answer.owner == current {
-                    let target = decode_name(reply, answer.data_start)?.0;
-                    if !reachable.contains(&target) {
-                        reachable.push(target);
-                    }
-                }
-            }
-            cursor += 1;
-        }
-    }
+    let (reachable, owners) = reachable_owners(reply, queried.as_deref(), &parsed, &cnames)?;
     let (mut addresses, mut ttl) = (Vec::new(), Duration::MAX);
     for answer in &parsed {
-        if queried.is_some() && !reachable.contains(&answer.owner) {
+        if queried.is_some()
+            && !owners.as_ref().map_or_else(
+                || reachable.contains(&answer.owner),
+                |owners| owners.contains(&answer.owner),
+            )
+        {
             continue;
         }
         ttl = ttl.min(Duration::from_secs(u64::from(answer.seconds)));
@@ -1852,6 +1911,21 @@ mod tests {
     }
 
     #[test]
+    /// A reply that echoes a different question type is refused rather than cached for this one.
+    fn a_changed_question_type_is_refused() {
+        let id = [0x12, 0x34];
+        let name = b"\x07psiphon\x04test\x00";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&id);
+        reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 28, 0, 1]);
+        assert!(
+            super::parse_reply(id, &reply, 1, Some(name), super::QuestionMatch::Exact).is_err()
+        );
+    }
+
+    #[test]
     /// A matching reply needs a question when matching is required.
     fn a_matching_reply_needs_a_question() {
         let id = [0x12, 0x34];
@@ -2097,5 +2171,201 @@ mod tests {
             .expires;
         assert!(after > before);
         config.verify_cache_extension("203.0.113.7");
+    }
+}
+
+#[cfg(test)]
+mod cname_cost {
+    use super::*;
+
+    fn wire_name(label: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in label.split('.') {
+            out.push(part.len() as u8);
+            out.extend_from_slice(part.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn chain(count: usize) -> (Vec<u8>, Vec<Answer>, Vec<usize>, Vec<u8>) {
+        let mut reply = Vec::new();
+        let mut parsed = Vec::new();
+        let mut cnames = Vec::new();
+        let owners: Vec<Vec<u8>> = (0..=count)
+            .map(|index| format!("c{index}.test.").into_bytes())
+            .collect();
+        let wire: Vec<Vec<u8>> = (0..=count)
+            .map(|index| wire_name(&format!("c{index}.test")))
+            .collect();
+        for index in 0..count {
+            let target = &wire[index + 1];
+            let data_start = reply.len();
+            reply.extend_from_slice(target);
+            parsed.push(Answer {
+                owner: owners[index].clone(),
+                kind: 5,
+                class: 1,
+                seconds: 60,
+                data_start,
+                length: target.len(),
+            });
+            cnames.push(index);
+        }
+        (reply, parsed, cnames, owners[0].clone())
+    }
+
+    fn reachable_linear(
+        reply: &[u8],
+        queried: &[u8],
+        parsed: &[Answer],
+        cnames: &[usize],
+    ) -> Vec<Vec<u8>> {
+        let mut reachable = vec![queried.to_vec()];
+        let mut cursor = 0;
+        while cursor < reachable.len() {
+            let current = reachable[cursor].clone();
+            for index in cnames {
+                let answer = &parsed[*index];
+                if answer.owner == current {
+                    let target = decode_name(reply, answer.data_start).expect("a target").0;
+                    if !reachable.contains(&target) {
+                        reachable.push(target);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        reachable
+    }
+
+    #[inline(never)]
+    fn cname_word(
+        reply: &[u8],
+        queried: &[u8],
+        parsed: &[Answer],
+        cnames: &[usize],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let queried = std::hint::black_box(queried).to_vec();
+            let (reachable, _) = super::reachable_owners(
+                std::hint::black_box(reply),
+                Some(queried.as_slice()),
+                std::hint::black_box(parsed),
+                std::hint::black_box(cnames),
+            )
+            .expect("a chain");
+            total = total.wrapping_add(reachable.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn cname_byte(
+        reply: &[u8],
+        queried: &[u8],
+        parsed: &[Answer],
+        cnames: &[usize],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let reachable = reachable_linear(
+                std::hint::black_box(reply),
+                std::hint::black_box(queried),
+                std::hint::black_box(parsed),
+                std::hint::black_box(cnames),
+            );
+            total = total.wrapping_add(reachable.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_cname_chain_costs_the_edges() {
+        let (reply, parsed, cnames, queried) = chain(1024);
+        assert_eq!(
+            cname_word(&reply, &queried, &parsed, &cnames, 2),
+            cname_byte(&reply, &queried, &parsed, &cnames, 2)
+        );
+        let (reachable, _) =
+            super::reachable_owners(&reply, Some(queried.as_slice()), &parsed, &cnames)
+                .expect("a chain");
+        assert_eq!(
+            reachable,
+            reachable_linear(&reply, &queried, &parsed, &cnames)
+        );
+    }
+
+    #[test]
+    fn the_short_chain_keeps_the_linear_walk() {
+        let dotted: Vec<Vec<u8>> = (0..12)
+            .map(|index| format!("n{index}.test.").into_bytes())
+            .collect();
+        let wire: Vec<Vec<u8>> = (0..12)
+            .map(|index| wire_name(&format!("n{index}.test")))
+            .collect();
+        let edges = [
+            (0, 1),
+            (0, 2),
+            (1, 3),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 9),
+            (9, 10),
+            (10, 11),
+            (11, 0),
+            (1, 2),
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (5, 4),
+            (6, 5),
+            (7, 6),
+        ];
+        let mut reply = Vec::new();
+        let mut parsed = Vec::new();
+        let mut cnames = Vec::new();
+        for &(owner, target) in &edges {
+            let data_start = reply.len();
+            reply.extend_from_slice(&wire[target]);
+            parsed.push(Answer {
+                owner: dotted[owner].clone(),
+                kind: 5,
+                class: 1,
+                seconds: 60,
+                data_start,
+                length: wire[target].len(),
+            });
+            cnames.push(parsed.len() - 1);
+        }
+        let queried = dotted[0].clone();
+        let (reachable, owners) =
+            super::reachable_owners(&reply, Some(queried.as_slice()), &parsed, &cnames)
+                .expect("a chain");
+        assert!(owners.is_none());
+        assert_eq!(
+            reachable,
+            reachable_linear(&reply, &queried, &parsed, &cnames)
+        );
+    }
+
+    #[test]
+    fn the_hash_walk_matches_the_linear_walk() {
+        let (reply, parsed, cnames, queried) = chain(300);
+        let (reachable, owners) =
+            super::reachable_owners(&reply, Some(queried.as_slice()), &parsed, &cnames)
+                .expect("a chain");
+        assert!(owners.is_some());
+        assert_eq!(
+            reachable,
+            reachable_linear(&reply, &queried, &parsed, &cnames)
+        );
     }
 }

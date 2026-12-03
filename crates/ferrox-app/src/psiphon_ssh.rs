@@ -5802,6 +5802,13 @@ fn relay_round_trip(
 }
 
 fn json_escape(text: &str) -> String {
+    if !text
+        .as_bytes()
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+    {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -5817,6 +5824,80 @@ fn json_escape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod escape_cost {
+    #[inline(never)]
+    fn escape_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::json_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_byte(text: &str, rounds: usize) -> usize {
+        use std::fmt::Write as _;
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    ch if ch < ' ' => {
+                        let _ = write!(out, "\\u{:04x}", u32::from(ch));
+                    }
+                    ch => out.push(ch),
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    fn escape_old(text: &str) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                ch if ch < ' ' => {
+                    let _ = write!(out, "\\u{:04x}", u32::from(ch));
+                }
+                ch => out.push(ch),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_plain_request_costs_the_copy() {
+        let plain = "a".repeat(512);
+        assert_eq!(escape_fast(&plain, 4), escape_byte(&plain, 4));
+        for value in [
+            "",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "\u{1}",
+            "€",
+            "a😀b",
+            plain.as_str(),
+        ] {
+            assert_eq!(super::json_escape(value), escape_old(value));
+        }
+    }
 }
 
 /// What the dispatcher did with the packet buffer it was handed.

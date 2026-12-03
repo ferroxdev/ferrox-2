@@ -58,6 +58,10 @@ pub struct TlsConfig {
     /// own anchor. Empty pins nothing and refuses nothing, which is the default
     /// because a lane with no pins is the ordinary case.
     pub pins: crate::foxy::pin::Pins,
+    /// Leaf keys that are the whole identity, as WARP's edge public key is: a
+    /// matching SPKI accepts without a chain or a name, and a mismatch refuses
+    /// before the client certificate is sent. Empty is the default.
+    pub spki_pins: crate::foxy::pin::Pins,
     /// The `cipher_suites` ids a client advertises, in `crypto/tls` order, from xray's
     /// `tlsSettings.cipherSuites`, behind one allocation: the config names the order once and
     /// the cache keys on it per dial, so a copy would be a heap buffer on every handshake.

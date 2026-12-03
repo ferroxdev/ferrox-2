@@ -179,9 +179,16 @@ def _wireguard_server(inbound):
     }
 
 
-def _tls(stream):
+def _security(stream):
     security = str(stream.get("security", "none")).lower()
-    if security not in ("tls", "reality"):
+    if security not in ("none", "tls", "reality"):
+        raise ValueError(f"unsupported `security`: {security}")
+    return security
+
+
+def _tls(stream):
+    security = _security(stream)
+    if security == "none":
         return None
     settings = stream.get("tlsSettings" if security == "tls" else "realitySettings") or {}
     tls = {"enabled": True}
@@ -372,7 +379,7 @@ def _certificate(settings):
 
 
 def _server_tls(stream):
-    security = str(stream.get("security", "none")).lower()
+    security = _security(stream)
     if security == "reality":
         settings = stream.get("realitySettings") or {}
         short_ids = settings.get("shortIds") or []

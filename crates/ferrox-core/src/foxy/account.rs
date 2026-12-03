@@ -282,6 +282,14 @@ pub fn escape_json_into(value: &str, out: &mut String) {
 }
 
 fn escape_into(value: &str, out: &mut String) {
+    if !value
+        .as_bytes()
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+    {
+        out.push_str(value);
+        return;
+    }
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -295,6 +303,82 @@ fn escape_into(value: &str, out: &mut String) {
                 out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
             }
             _ => out.push(ch),
+        }
+    }
+}
+
+#[cfg(test)]
+mod escape_cost {
+    #[inline(never)]
+    fn escape_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::escape_json(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_byte(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{00}'..='\u{1f}' => {
+                        out.push_str("\\u00");
+                        out.push(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
+                        out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
+                    }
+                    _ => out.push(ch),
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    fn escape_old(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{00}'..='\u{1f}' => {
+                    out.push_str("\\u00");
+                    out.push(char::from_digit(ch as u32 >> 4, 16).unwrap_or('0'));
+                    out.push(char::from_digit(ch as u32 & 0x0f, 16).unwrap_or('0'));
+                }
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_plain_identity_costs_the_copy() {
+        let plain = "a".repeat(512);
+        assert_eq!(escape_fast(&plain, 4), escape_byte(&plain, 4));
+        for value in [
+            "",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "\u{1}",
+            "€",
+            "a😀b",
+            plain.as_str(),
+        ] {
+            assert_eq!(super::escape_json(value), escape_old(value));
         }
     }
 }
