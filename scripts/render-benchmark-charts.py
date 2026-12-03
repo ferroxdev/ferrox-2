@@ -582,10 +582,13 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         for server in servers
     ]
     columns = 3 if setup else 4
+    panel_count = len(panels) + 2
+    panel_rows = max(2, (panel_count + columns - 1) // columns)
+    base_height = 8.8 if setup else 9.6
     fig, axes = plt.subplots(
-        2,
+        panel_rows,
         columns,
-        figsize=(12.4 if setup else 13.6, 8.8 if setup else 9.6),
+        figsize=(12.4 if setup else 13.6, base_height * panel_rows / 2),
         sharey=True,
     )
     fig.subplots_adjust(
@@ -596,6 +599,8 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         hspace=0.52,
         wspace=0.12,
     )
+    for ax in axes.flat[panel_count:]:
+        ax.set_axis_off()
     if not present:
         for ax in axes.flat:
             ax.set_axis_off()
