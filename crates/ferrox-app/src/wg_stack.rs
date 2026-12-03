@@ -3174,7 +3174,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
                     &reply_tx,
                     port,
                 ) else {
-                    break 'lane;
+                    continue;
                 };
                 let (targets, len) = lane_targets(&destination, resolve, &config.addresses, winner);
                 for target in &targets[..len] {
@@ -6866,6 +6866,76 @@ mod client_tests {
             stack.device.capabilities().max_transmission_unit,
             INNER_MTU,
             "one peer narrowed the MTU every peer shares"
+        );
+    }
+
+    fn named_udp_frame(name: &str) -> Vec<u8> {
+        let mut frame = vec![0, 0, 0, 3, name.len() as u8];
+        frame.extend_from_slice(name.as_bytes());
+        frame.extend_from_slice(&53u16.to_be_bytes());
+        frame.extend_from_slice(b"q");
+        frame
+    }
+
+    #[test]
+    fn a_full_name_budget_drops_the_datagram_not_the_lane() {
+        crate::budgets::apply(&crate::config::Budgets {
+            udp_idle: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let relay = UdpSocket::bind("127.0.0.1:0").expect("relay");
+        let relay_address = relay.local_addr().expect("address");
+        let port = relay_address.port();
+        let app = UdpSocket::bind("127.0.0.1:0").expect("app");
+        app.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (to_tunnel, _packets) = std::sync::mpsc::channel();
+        let routes: UdpRoutes = Arc::default();
+        let thread_relay = relay.try_clone().expect("clone");
+        let thread_routes = Arc::clone(&routes);
+        std::thread::spawn(move || {
+            let resolve = |_: &str, _: u16| Vec::new();
+            client_udp(
+                &thread_relay,
+                &config(),
+                &to_tunnel,
+                &thread_routes,
+                None,
+                None,
+                &resolve,
+                0,
+            );
+        });
+        for _ in 0..100 {
+            if routes.lock().expect("routes").contains_key(&port) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(routes.lock().expect("routes").contains_key(&port));
+
+        for index in 0..LANE_PORTS - 1 {
+            let name = format!("n{index}.example");
+            app.send_to(&named_udp_frame(&name), relay_address)
+                .expect("send");
+            let want = index + 2;
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while routes.lock().expect("routes").len() < want {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the name {name} was lost"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let overflow = named_udp_frame("overflow.example");
+        for _ in 0..10 {
+            app.send_to(&overflow, relay_address).expect("send");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            routes.lock().expect("routes").contains_key(&port),
+            "a full name budget removed the whole lane"
         );
     }
 }

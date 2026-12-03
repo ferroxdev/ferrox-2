@@ -4551,6 +4551,13 @@ pub(crate) fn respond(body: &[u8], addrs: &[IpAddr]) -> Vec<Assigned> {
         });
         if let Some(address) = wanted {
             assignments.extend(grants(std::slice::from_ref(address), request.request_id));
+        } else {
+            assignments.push(Assigned {
+                request_id: request.request_id,
+                version: request.version,
+                address: [0u8; 16],
+                prefix: if request.version == 4 { 32 } else { 128 },
+            });
         }
     }
     assignments
@@ -7877,5 +7884,52 @@ mod tests {
             "masque: the edge sent too many datagrams before assigning an address"
         );
         assert_eq!(stream.packets.len(), EARLY_PACKETS);
+    }
+
+    #[test]
+    fn an_address_the_tunnel_cannot_hold_is_refused_by_its_own_request() {
+        let v4 = "172.16.0.9".parse::<IpAddr>().expect("v4");
+        let mut wire = Vec::new();
+        connectip::address_assign_encode(
+            &[
+                connectip::Assigned {
+                    request_id: 7,
+                    version: 4,
+                    address: [0u8; 16],
+                    prefix: 32,
+                },
+                connectip::Assigned {
+                    request_id: 9,
+                    version: 6,
+                    address: [0u8; 16],
+                    prefix: 128,
+                },
+            ],
+            &mut wire,
+        );
+        let (_, connectip::Capsule::AddressAssign(body)) =
+            connectip::capsule_split(&wire).expect("a capsule")
+        else {
+            panic!("an assignment capsule");
+        };
+        let assigned = respond(body, &[v4]);
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(
+            (
+                assigned[0].request_id,
+                assigned[0].version,
+                assigned[0].prefix
+            ),
+            (7, 4, 32)
+        );
+        assert_eq!(
+            (
+                assigned[1].request_id,
+                assigned[1].version,
+                assigned[1].prefix
+            ),
+            (9, 6, 128)
+        );
+        assert_eq!(assigned[1].address, [0u8; 16]);
     }
 }

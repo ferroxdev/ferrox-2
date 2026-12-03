@@ -596,11 +596,16 @@ fn read_headers_block(session: &Session, stream: u64, deadline: Instant) -> Opti
     }
 }
 
-fn control_settings(session: &Session) -> bool {
+fn control_settings_frame() -> Vec<u8> {
     let mut settings = Vec::new();
+    frames::quic_varint(&mut settings, 0);
     frames::quic_varint(&mut settings, 0x04);
     frames::quic_varint(&mut settings, 0);
-    send_all(session, 2, &settings, false)
+    settings
+}
+
+fn control_settings(session: &Session) -> bool {
+    send_all(session, 2, &control_settings_frame(), false)
 }
 
 const PADDING_CHARS: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -2907,10 +2912,7 @@ impl Router<'_> {
             }
             // The server's SETTINGS go out before its auth answer: a client whose H3 stack waits for them, as the pinned one does, posts its auth only after they arrive.
             if !inbound.settings_sent {
-                let mut settings = Vec::new();
-                frames::quic_varint(&mut settings, 0x04);
-                frames::quic_varint(&mut settings, 0);
-                let _ = conn.stream_send(3, &settings, false);
+                let _ = conn.stream_send(3, &control_settings_frame(), false);
                 crate::quic::flush_egress(&mut conn, sock);
                 inbound.settings_sent = true;
             }
@@ -4724,6 +4726,15 @@ mod tests {
         assert!(
             shared.try_lock().is_ok(),
             "the relay holds no connection lock"
+        );
+    }
+
+    #[test]
+    fn the_control_stream_names_its_type_before_settings() {
+        assert_eq!(
+            control_settings_frame(),
+            [0x00, 0x04, 0x00],
+            "HTTP/3 control stream type 0 precedes the SETTINGS frame"
         );
     }
 }

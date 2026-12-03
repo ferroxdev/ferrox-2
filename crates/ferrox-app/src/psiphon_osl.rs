@@ -17,18 +17,26 @@ pub(crate) struct SlokStore {
     path: Option<PathBuf>,
     keys: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
     dirty: AtomicBool,
+    blocked: bool,
 }
 
 impl SlokStore {
     pub(crate) fn open(path: Option<PathBuf>) -> Arc<Self> {
-        let keys = path
-            .as_deref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map_or_default(|text| load(&text));
+        let (keys, blocked) = match path.as_deref() {
+            None => (HashMap::new(), false),
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => (load(&text), false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (HashMap::new(), false)
+                }
+                Err(_) => (HashMap::new(), true),
+            },
+        };
         Arc::new(Self {
             path,
             keys: Mutex::new(keys),
             dirty: AtomicBool::new(false),
+            blocked,
         })
     }
 
@@ -61,6 +69,9 @@ impl SlokStore {
     }
 
     fn save(&self) -> Result<(), String> {
+        if self.blocked {
+            return Err("slok store: the saved keys could not be read; keeping them".to_owned());
+        }
         if !self.dirty.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -710,6 +721,26 @@ mod tests {
         drop(store);
         let reopened = SlokStore::open(Some(path));
         assert_eq!(reopened.get(&[1; 32]), Some(vec![3; 32]));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_whose_file_cannot_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory =
+            std::env::temp_dir().join(format!("ferrox-osl-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("sloks");
+        std::fs::write(&path, b"original").expect("original");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            .expect("unreadable");
+        let store = SlokStore::open(Some(path.clone()));
+        assert!(!store.seed(vec![1; 32], vec![2; 32]));
+        assert!(store.save().is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("readable");
+        assert_eq!(std::fs::read(&path).expect("kept"), b"original");
         let _ = std::fs::remove_dir_all(directory);
     }
 

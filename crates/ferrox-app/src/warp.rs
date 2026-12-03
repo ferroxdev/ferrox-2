@@ -4184,6 +4184,12 @@ fn provision_kind_with(
             identity.save(&path)?;
             (identity, true)
         };
+        if slot.enrolls_masque() && identity.masque.is_none() {
+            return Err(format!(
+                "warp-register: the saved {} identity has no MASQUE key",
+                slot.label()
+            ));
+        }
         ready.push(PlannedSlot {
             slot,
             path,
@@ -4777,6 +4783,16 @@ mod tests {
         }
     }
 
+    fn sample_masque_identity() -> Identity {
+        let mut identity = sample_identity();
+        identity.masque = Some(MasqueIdentity {
+            private: vec![9u8; 32],
+            server: vec![10u8; 32],
+            addresses: vec!["192.0.2.2".parse().expect("a MASQUE address")],
+        });
+        identity
+    }
+
     fn sample_reply(peer_key: &str) -> Reply {
         reply_with_ports(peer_key, &[500, 2408])
     }
@@ -5302,9 +5318,13 @@ mod tests {
             ..sample_spec()
         };
         let registrations = std::cell::Cell::new(0u32);
-        let counting = |_: &WarpSpec, _: bool| {
+        let counting = |_: &WarpSpec, enroll: bool| {
             registrations.set(registrations.get() + 1);
-            Ok(sample_identity())
+            Ok(if enroll {
+                sample_masque_identity()
+            } else {
+                sample_identity()
+            })
         };
         let fresh = |_: &WarpSpec, saved: &Identity| Ok(saved.clone());
         let Err(error) = provision_kind_with(&spec, KeyKind::All, &paths, &counting, &fresh, true)
@@ -5334,7 +5354,7 @@ mod tests {
         let masque = dir.join("identity-masque.json");
         let paths = KeyPaths::new(&base, None, Some(&masque));
         let first = Slot::Masque.allocation(&paths);
-        let original = sample_identity();
+        let original = sample_masque_identity();
         original.save(&first).expect("the saved identity");
         let backup = corrupt_target(&first);
         let spec = WarpSpec {
@@ -5344,10 +5364,14 @@ mod tests {
             ..sample_spec()
         };
         let registrations = std::cell::Cell::new(0u32);
-        let register = |_: &WarpSpec, _: bool| {
+        let register = |_: &WarpSpec, enroll: bool| {
             registrations.set(registrations.get() + 1);
             if registrations.get() == 1 {
-                let mut replacement = sample_identity();
+                let mut replacement = if enroll {
+                    sample_masque_identity()
+                } else {
+                    sample_identity()
+                };
                 replacement.device_id = "replacement".to_owned();
                 Ok(replacement)
             } else {
@@ -5388,7 +5412,7 @@ mod tests {
         let masque = dir.join("identity-masque.json");
         let paths = KeyPaths::new(&base, None, Some(&masque));
         let first = Slot::Masque.allocation(&paths);
-        let mut saved = sample_identity();
+        let mut saved = sample_masque_identity();
         saved.team = Some("acme".to_owned());
         saved.gateway = Some("http://gateway.example".to_owned());
         saved.save(&first).expect("the saved identity");
@@ -6260,9 +6284,13 @@ mod tests {
             ..sample_spec()
         };
         let registrations = std::cell::Cell::new(0u32);
-        let counting = |_: &WarpSpec, _: bool| {
+        let counting = |_: &WarpSpec, enroll: bool| {
             registrations.set(registrations.get() + 1);
-            Ok(sample_identity())
+            Ok(if enroll {
+                sample_masque_identity()
+            } else {
+                sample_identity()
+            })
         };
         let fresh = |_: &WarpSpec, saved: &Identity| Ok(saved.clone());
         let first = provision_kind_with(&spec, KeyKind::Gool, &paths, &counting, &fresh, true)
@@ -7581,6 +7609,44 @@ mod tests {
             .collect();
         assert_eq!(picked, vec![10, 20, 30, 10, 20, 30, 10]);
         assert!(pick_shard(&shard, &[] as &[u8]).is_none());
+    }
+
+    #[test]
+    fn a_wireguard_only_identity_is_not_a_masque_registration() {
+        let directory = std::env::temp_dir().join(format!(
+            "ferrox-warp-masque-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |span| span.as_nanos())
+        ));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let base = directory.join("account.json");
+        let wireguard = directory.join("account-wireguard.json");
+        let masque = directory.join("account-masque.json");
+        let paths = KeyPaths::new(&base, Some(&wireguard), Some(&masque));
+        let path = Slot::Masque.path(&paths);
+        sample_identity()
+            .save(&path)
+            .expect("saves the wireguard half");
+        let register = |_: &WarpSpec, _: bool| -> Result<Identity, String> {
+            panic!("a saved identity must not be registered again")
+        };
+        let refresh = |_: &WarpSpec, saved: &Identity| -> Result<Identity, RegisterError> {
+            Ok(saved.clone())
+        };
+        let Err(error) = provision_kind_with(
+            &sample_spec(),
+            KeyKind::Masque,
+            &paths,
+            &register,
+            &refresh,
+            false,
+        ) else {
+            panic!("a MASQUE slot needs a MASQUE key");
+        };
+        assert!(error.contains("MASQUE"), "{error}");
+        let _ = std::fs::remove_dir_all(directory);
     }
 }
 

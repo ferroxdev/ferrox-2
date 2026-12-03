@@ -897,16 +897,12 @@ fn stop_lane(paths: &Paths) -> i32 {
 }
 
 fn stop_lane_locked(paths: &Paths) -> i32 {
-    let saved_pid = lane::pid(paths);
     if let Err(error) = lane::stop(paths) {
         eprintln!("ferrox-cli: {error}");
         return 1;
     }
     if let Err(error) = proxy::clear(paths) {
         eprintln!("ferrox-cli: {error}");
-        if let Some(pid) = saved_pid {
-            let _ = paths::write_private(&paths.pid_file, &format!("{pid}\n"));
-        }
         return 1;
     }
     0
@@ -1390,6 +1386,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_lane_is_not_put_back_when_the_proxy_cannot_be_cleared() {
+        let root = scratch("stopped-lane");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::write(&paths.pid_file, "999999\n").unwrap();
+        std::fs::create_dir_all(&paths.proxy_owner).unwrap();
+        assert_eq!(stop_lane_locked(&paths), 1);
+        assert!(
+            !paths.pid_file.exists(),
+            "the dead lane must not be recorded again"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

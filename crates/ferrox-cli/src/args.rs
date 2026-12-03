@@ -373,47 +373,56 @@ fn udp_via(value: &str) -> String {
     .to_owned()
 }
 
+fn command(options: &mut Options, action: Action, seen: &mut bool) {
+    if *seen {
+        die("only one command may be given; nothing was started.");
+    }
+    *seen = true;
+    options.action = action;
+}
+
 pub fn parse() -> Options {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut options = Options::default();
+    let mut command_seen = false;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
             "up" => {
-                options.action = Action::Up;
+                command(&mut options, Action::Up, &mut command_seen);
                 index += 1;
             }
             "serve" => {
-                options.action = Action::Serve;
+                command(&mut options, Action::Serve, &mut command_seen);
                 index += 1;
             }
             "down" => {
-                options.action = Action::Down;
+                command(&mut options, Action::Down, &mut command_seen);
                 index += 1;
             }
             "status" => {
-                options.action = Action::Status;
+                command(&mut options, Action::Status, &mut command_seen);
                 index += 1;
             }
             "ports" => {
-                options.action = Action::Ports;
+                command(&mut options, Action::Ports, &mut command_seen);
                 index += 1;
             }
             "tun" => {
-                options.action = Action::Tun;
+                command(&mut options, Action::Tun, &mut command_seen);
                 index += 1;
             }
             "login" => {
-                options.action = Action::Login;
+                command(&mut options, Action::Login, &mut command_seen);
                 index += 1;
             }
             "logout" => {
-                options.action = Action::Logout;
+                command(&mut options, Action::Logout, &mut command_seen);
                 index += 1;
             }
             "locations" => {
-                options.action = Action::Locations;
+                command(&mut options, Action::Locations, &mut command_seen);
                 index += 1;
                 if index < args.len() && args[index] == "--ping" {
                     options.ping = true;
@@ -425,7 +434,7 @@ pub fn parse() -> Options {
                 }
             }
             "location" => {
-                options.action = Action::Location;
+                command(&mut options, Action::Location, &mut command_seen);
                 index += 1;
                 if index < args.len() && !args[index].starts_with('-') {
                     options.loc_country = args[index].clone();
@@ -437,11 +446,11 @@ pub fn parse() -> Options {
                 }
             }
             "version" => {
-                options.action = Action::Version;
+                command(&mut options, Action::Version, &mut command_seen);
                 index += 1;
             }
             "__supervise" => {
-                options.action = Action::Supervise;
+                command(&mut options, Action::Supervise, &mut command_seen);
                 index += 1;
                 if index < args.len() {
                     options.supervise_pid = args[index].parse().ok();
@@ -1016,7 +1025,7 @@ pub fn parse() -> Options {
                 usage();
             }
             "-V" | "--version" => {
-                options.action = Action::Version;
+                command(&mut options, Action::Version, &mut command_seen);
                 index += 1;
             }
             other if !other.starts_with('-') && options.action == Action::Locations => {

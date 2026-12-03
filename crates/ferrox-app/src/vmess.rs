@@ -2614,6 +2614,10 @@ pub(crate) fn serve_grpc_muxed_with(
     );
 }
 
+fn opens_shared(cmd: u8, freedom: bool) -> bool {
+    freedom && (1..=3).contains(&cmd)
+}
+
 /// One gRPC stream of a shared connection: the demux has already answered the HTTP/2 head, so this
 /// decodes the `VMess` header and runs the same codec and relay the single-stream carrier does, on
 /// its own reader and writer pair. Closing here sends the stream's end, never the connection's.
@@ -2627,8 +2631,7 @@ pub(crate) fn serve_grpc_muxed(
     reader.arm_mux_poll();
     let decoded = under_handshake(&mut reader, |read| accept_request(read, users));
     if let Some(Accepted { cmd, .. }) = &decoded
-        && freedom
-        && matches!(*cmd, 1 | 2)
+        && opens_shared(*cmd, freedom)
     {
         opened.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -6392,5 +6395,13 @@ mod tests {
         assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
         assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
         assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_mux_tunnel_marks_the_shared_connection_open() {
+        assert!(opens_shared(1, true));
+        assert!(opens_shared(2, true));
+        assert!(opens_shared(3, true));
+        assert!(!opens_shared(3, false));
     }
 }
