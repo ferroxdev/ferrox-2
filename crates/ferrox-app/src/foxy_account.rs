@@ -1293,7 +1293,7 @@ impl H2Connection {
 /// Read one stream's reply over a carrier that may split headers across frames or end the stream on a header frame.
 #[allow(clippy::too_many_lines)]
 fn read_h2_reply<R: std::io::Read + std::io::Write>(
-    mut tls: &mut R,
+    tls: &mut R,
     decoder: &mut crate::h2::Decoder,
     stream: u32,
     host: &str,
