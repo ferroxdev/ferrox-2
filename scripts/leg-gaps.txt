@@ -1,6 +1,8 @@
 # Measured legs below the 0.90 bound that are filed already. A new leg, or one
 # worse than its last filed ratio by more than 0.10, still fails the matrix.
-# base|leg|ratio|issue|basis, where basis is raw (default) or ceiling.
+# base|leg|ratio|issue|basis, where basis is raw (default) or ceiling. A `best`
+# row compares the copy client with the fastest non-ferrox client; `best-splice`
+# does the same for the splice relay.
 # Full-tier runs 43669590474 (83d7235f), 43674011752/43675054535 (cbb2f8a1) and 43688223029
 # (b0c4d66b), linux-x86_64, three repeats, the hysteria cells alone: down-8's server leg is at
 # parity, so the old 0.04 entry is gone. The relay peaks at 15 threads against 11 on down-8 and 15
@@ -62,13 +64,13 @@ vless-reality-xhttp-down-8|server-threads|2.08|696
 # host-model dependent: 0.95x on EPYC 9V45 (42091428145), 1.38x on 9V74 (42093273330); the wider pairing is filed.
 vless-tls-grpc-down-8|server-cpu|1.38|696
 vless-tls-grpc-down-8|server-threads|1.21|696
-vless-tls-grpc-up-1|rust|0.54|704
-vless-reality-xhttp-down-8|rust|0.64|704
+vless-tls-grpc-up-1|best|0.54|704
+vless-reality-xhttp-down-8|best|0.64|704
 vless-vision-reality-raw-down-8|server-threads|1.54|696
 # The XUDP association adds a mux thread and its UDP reader on top of the relay lanes; the reference serves the same shape from its own dispatcher.
 vless-vision-reality-udp-8|server-threads|1.27|77
 vless-tls-raw-up-1|client|0.67|683
-vless-tls-raw-up-1|rust|0.64|683
+vless-tls-raw-up-1|best|0.64|683
 vless-vision-tls-raw-up-1|client|0.63|683
 vless-vision-tls-raw-up-1|server|0.79|486
 vless-vision-tls-raw-up-1|server-cpu|1.12|486

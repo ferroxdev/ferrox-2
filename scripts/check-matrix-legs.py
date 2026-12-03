@@ -1,17 +1,19 @@
 """Attribute a slow cell to the leg that lost: client or server.
 
-Every scenario runs against both servers, and every admitted client runs against
-each server, so the same corpus already carries the two controls a gap needs:
+Every scenario with an xray-core server runs the admitted clients against it, so
+the same corpus already carries the controls a gap needs:
 
     xray-core server + xray-core client      the reference
-    xray-core server + ferrox client         the client leg
+    xray-core server + best non-ferrox       the client control
+    xray-core server + ferrox copy/splice    the client legs
     ferrox server + xray-core client         the server leg
 
-When the client leg is below the reference the client has the hole; when the
-server leg is, the server does. A ferrox-vs-xray-core cell that loses while both
-controls hold its own comparison is noise, and this check leaves it to the ratio
-rows rather than guessing a leg. A scenario with no xray-core server cell, such
-as standalone Hysteria v1, has no legs to attribute and is skipped.
+When either ferrox implementation is below the best non-ferrox client it has the
+hole; when the server leg is below the reference under the xray-core client, the
+server does. A ferrox-vs-xray-core cell that loses while both controls hold is
+noise, and this check leaves it to the ratio rows rather than guessing a leg. A
+scenario with no xray-core server cell, such as standalone Hysteria v1, has no
+server control and is skipped.
 """
 
 import argparse
@@ -25,6 +27,7 @@ from pathlib import Path
 
 REFERENCE = "xray-core"
 FERRORX = "ferrox"
+FERRORX_VARIANTS = ("ferrox", "ferrox-splice")
 
 
 def load(path):
@@ -52,6 +55,22 @@ def median_metric(cell, engine, metric):
 
 def median_throughput(cell, engine):
     return median_metric(cell, engine, "throughput_mib_s")
+
+
+def best_client(cell):
+    """The fastest non-ferrox client in the cell and its median throughput."""
+    measured = {}
+    for entry in cell.get("engines", []):
+        engine = entry.get("name")
+        if engine in FERRORX_VARIANTS:
+            continue
+        value = median_throughput(cell, engine)
+        if value is not None:
+            measured[engine] = value
+    if not measured:
+        return None, None
+    engine = max(measured, key=lambda name: (measured[name], name))
+    return engine, measured[engine]
 
 
 def median_server_metric(cell, engine, metric):
@@ -253,14 +272,12 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 reference_mib_s / reference_ceiling
             )
         server_ratio = ceiling_ratio if ceiling_ratio is not None else raw_ratio
-        rust_client = median_throughput(reference, "xray-core-rust")
+        best_name, best_mib_s = best_client(reference)
         checked += 1
         if client_leg is not None:
             measured.add((base, "client"))
         if server_ratio is not None:
             measured.add((base, "server"))
-        if rust_client is not None and client_leg is not None:
-            measured.add((base, "rust"))
         if client_leg is None and attempted(reference, FERRORX):
             holes.append({
                 "base": base,
@@ -278,6 +295,32 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                         f"{reference_mib_s:.1f} MiB/s (xray-core client) on the xray-core "
                         f"server, {client_leg / reference_mib_s:.2f}x: the client leg lost",
             })
+        for variant in FERRORX_VARIANTS:
+            leg = "best" if variant == FERRORX else "best-splice"
+            variant_leg = median_throughput(reference, variant)
+            if variant_leg is None:
+                if attempted(reference, variant):
+                    holes.append({
+                        "base": base,
+                        "leg": leg,
+                        "ratio": 0.0,
+                        "unmeasured": True,
+                        "text": f"{base}: {variant} landed no number on the xray-core server: "
+                                f"the client leg lost",
+                    })
+                continue
+            if best_mib_s is None:
+                continue
+            measured.add((base, leg))
+            if variant_leg < best_mib_s * threshold:
+                holes.append({
+                    "base": base,
+                    "leg": leg,
+                    "ratio": variant_leg / best_mib_s,
+                    "text": f"{base}: {variant} client {variant_leg:.1f} MiB/s vs "
+                            f"{best_mib_s:.1f} MiB/s (best client {best_name}) on the "
+                            f"xray-core server, {variant_leg / best_mib_s:.2f}x",
+                })
         if server_leg is None and server_cell is not None and attempted(server_cell, REFERENCE):
             holes.append({
                 "base": base,
@@ -297,19 +340,6 @@ def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
                 "text": f"{base}: ferrox server {server_leg:.1f} MiB/s vs "
                         f"{reference_mib_s:.1f} MiB/s (xray-core server) with the xray-core "
                         f"client, {server_ratio:.2f}x{basis}: the server leg lost",
-            })
-        if (
-            rust_client is not None
-            and client_leg is not None
-            and client_leg < rust_client * threshold
-        ):
-            holes.append({
-                "base": base,
-                "leg": "rust",
-                "ratio": client_leg / rust_client,
-                "text": f"{base}: ferrox client {client_leg:.1f} MiB/s vs "
-                        f"{rust_client:.1f} MiB/s (xray-core-rust client) on the "
-                        f"xray-core server, {client_leg / rust_client:.2f}x",
             })
         if server_cell is not None and attempted(server_cell, REFERENCE):
             ref_cpu = median_server_metric(reference, REFERENCE, "cpu_millis_per_gib")
@@ -530,6 +560,38 @@ def selftest():
         if proc.returncode != 0 or "no longer gaps" in proc.stderr:
             return f"an unmeasured server leg was reported fixed: {proc.stderr}"
 
+        # Both ferrox relay implementations are measured against the best client,
+        # not only xray-core-rust; the client leg still keeps its reference gate.
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        for server, throughput, comparator in (
+            ("xray-core", 1000.0, 1200.0),
+            ("ferrox", 1000.0, 1000.0),
+        ):
+            write_fixture(cells, server, 100.0, 8.0, throughput, comparator=comparator)
+        baseline.write_text("")
+        proc = run_self(cells, baseline)
+        if proc.returncode == 0:
+            return "a ferrox client below the best non-ferrox client passed the gate"
+        if "best client xray-core-rust" not in proc.stderr:
+            return f"the best-client gate lost its comparator: {proc.stderr}"
+
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        for server, throughput, comparator, splice in (
+            ("xray-core", 1200.0, 1200.0, 500.0),
+            ("ferrox", 1200.0, 1200.0, 500.0),
+        ):
+            write_fixture(
+                cells, server, 100.0, 8.0, throughput,
+                comparator=comparator, splice=splice,
+            )
+        proc = run_self(cells, baseline)
+        if proc.returncode == 0:
+            return "a ferrox-splice client below the best client passed the gate"
+        if "ferrox-splice client 500.0 MiB/s" not in proc.stderr:
+            return f"the splice best-client gate lost its row: {proc.stderr}"
+
         # A non-finite filed ratio cannot bless a hole.
         for path in cells.glob("*/cell.json"):
             path.unlink()
@@ -566,7 +628,8 @@ def selftest():
     return None
 
 
-def write_fixture(cells, server, cpu, threads, throughput, ceiling=None):
+def write_fixture(cells, server, cpu, threads, throughput, ceiling=None, comparator=None,
+                  splice=None):
     """One scenario for both servers; `cpu`/`threads` None omits the measurement."""
     base = "selftest-vless-raw-down-8"
     scenario = f"{base}--srv-{server}"
@@ -579,12 +642,23 @@ def write_fixture(cells, server, cpu, threads, throughput, ceiling=None):
                 "threads_peak": threads,
             }
         runs.append(run)
+    engines = [
+        {"name": "xray-core", "runs": runs},
+        {"name": "ferrox", "runs": [{"throughput_mib_s": throughput} for _ in range(3)]},
+    ]
+    if comparator is not None:
+        engines.append({
+            "name": "xray-core-rust",
+            "runs": [{"throughput_mib_s": comparator} for _ in range(3)],
+        })
+    if splice is not None:
+        engines.append({
+            "name": "ferrox-splice",
+            "runs": [{"throughput_mib_s": splice} for _ in range(3)],
+        })
     doc = {
         "scenario": scenario,
-        "engines": [
-            {"name": "xray-core", "runs": runs},
-            {"name": "ferrox", "runs": [{"throughput_mib_s": throughput} for _ in range(3)]},
-        ],
+        "engines": engines,
         "failures": [],
     }
     if ceiling is not None:
