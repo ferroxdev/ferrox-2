@@ -6861,6 +6861,8 @@ mod tests {
 
 #[cfg(test)]
 mod userinfo_cost {
+    use super::{Connection, read_proxy_header};
+
     const fn old_hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -6937,7 +6939,7 @@ mod userinfo_cost {
         head
     }
 
-    fn read_proxy(bytes: Vec<u8>) -> std::io::Result<Option<(String, u16)>> {
+    fn read_proxy(bytes: Vec<u8>) -> std::io::Result<Option<std::net::SocketAddr>> {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let address = listener.local_addr().expect("address");

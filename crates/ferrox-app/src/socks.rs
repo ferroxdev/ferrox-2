@@ -1074,7 +1074,7 @@ mod tests {
         assert!(
             session
                 .connect4(
-                    &Destination::Name("right.example", 80),
+                    &Destination::Name(b"right.example", 80),
                     &credential
                 )
                 .is_none(),
