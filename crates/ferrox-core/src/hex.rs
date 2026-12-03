@@ -61,12 +61,12 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
-    // SAFETY: capacity is one slot per pair, and a bad pair returns before committing the length.
+    // SAFETY: capacity holds one slot per pair, bad pairs return before set_len, and u8 indexes VALUES.
     unsafe {
         let dst = out.as_mut_ptr();
         for (index, pair) in text.as_chunks::<2>().0.iter().enumerate() {
-            let hi = VALUES[usize::from(pair[0])];
-            let lo = VALUES[usize::from(pair[1])];
+            let hi = *VALUES.get_unchecked(usize::from(pair[0]));
+            let lo = *VALUES.get_unchecked(usize::from(pair[1]));
             if (hi | lo) == 0xFF {
                 return None;
             }
