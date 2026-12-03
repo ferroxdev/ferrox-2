@@ -1954,7 +1954,10 @@ fn grpc_escape(service: &str) -> String {
         if keep {
             out.push(byte as char);
         } else {
-            out.extend_from_slice(&PERCENT[usize::from(byte)]);
+            // SAFETY: PERCENT holds only `%` and uppercase ASCII hex digits.
+            unsafe {
+                out.push_str(std::str::from_utf8_unchecked(&PERCENT[usize::from(byte)]));
+            }
         }
     }
     out
