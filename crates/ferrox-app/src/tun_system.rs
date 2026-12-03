@@ -1336,8 +1336,9 @@ mod tests {
         packet[4..6].copy_from_slice(&28u16.to_be_bytes());
         packet.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
         packet.extend_from_slice(&base[40..]);
+        packet.extend_from_slice(&[0u8; 4]);
         let view = tcp_view(&packet).expect("the extension is walked");
-        assert_eq!(view.l4, 48);
+        assert_eq!(view.l4, 48, "the offset is not the packet's trailing bytes");
         assert_eq!(view.source_port, 1234);
         assert_eq!(view.destination_port, 443);
     }
