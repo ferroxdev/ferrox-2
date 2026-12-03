@@ -1533,6 +1533,9 @@ fn bool_field(node: &Json, name: &str) -> bool {
 }
 
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
+    if !text.as_bytes().contains(&b'-') {
+        return ferrox_core::hex::decode_into::<16>(text.as_bytes());
+    }
     let mut out = [0u8; 16];
     let mut index = 0;
     let mut high = None;
@@ -3853,8 +3856,10 @@ mod uuid_cost {
 
     #[test]
     fn the_uuid_costs_one_table_walk() {
-        let text = "00112233-4455-6677-8899-aabbccddeeff";
+        let text = "00112233445566778899aabbccddeeff";
         assert_eq!(uuid_fast(text, 4), uuid_old(text, 4));
         assert_eq!(super::uuid_bytes(text), old_uuid(text));
+        let dashed = "00112233-4455-6677-8899-aabbccddeeff";
+        assert_eq!(super::uuid_bytes(dashed), old_uuid(dashed));
     }
 }

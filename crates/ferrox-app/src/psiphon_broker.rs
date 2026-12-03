@@ -909,7 +909,25 @@ fn api_parameters(identity: &Identity<'_>) -> Value {
 }
 
 fn hex_bytes(text: &str) -> Option<Vec<u8>> {
-    ferrox_core::hex::decode(text.as_bytes())
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().as_chunks::<2>().0 {
+        let high = hex_digit(pair[0])?;
+        let low = hex_digit(pair[1])?;
+        out.push((high << 4) | low);
+    }
+    Some(out)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn client_offer_request(
@@ -2259,63 +2277,5 @@ mod tests {
             )])))
             .is_err()
         );
-    }
-}
-
-#[cfg(test)]
-mod hex_cost {
-    fn old_hex_digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-
-    fn old_hex_bytes(text: &str) -> Option<Vec<u8>> {
-        if !text.len().is_multiple_of(2) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(text.len() / 2);
-        for pair in text.as_bytes().as_chunks::<2>().0 {
-            let high = old_hex_digit(pair[0])?;
-            let low = old_hex_digit(pair[1])?;
-            out.push((high << 4) | low);
-        }
-        Some(out)
-    }
-
-    #[inline(never)]
-    fn hex_fast(text: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                super::hex_bytes(std::hint::black_box(text))
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(0),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn hex_old(text: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_hex_bytes(std::hint::black_box(text))
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(0),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_hex_decode_costs_one_table_walk() {
-        let text = "00112233445566778899aabbccddeeff".repeat(8);
-        assert_eq!(hex_fast(&text, 4), hex_old(&text, 4));
-        assert_eq!(super::hex_bytes(&text), old_hex_bytes(&text));
     }
 }

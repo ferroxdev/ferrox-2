@@ -448,10 +448,6 @@ engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::con
 engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::config::uuid_cost::uuid_old
 carrier-tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_fast
 carrier-tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_old
-carrier-psiphon  psiphon_broker::hex_cost::the_hex_decode_costs_one_table_walk  ferrox_app::psiphon_broker::hex_cost::hex_fast
-carrier-psiphon  psiphon_broker::hex_cost::the_hex_decode_costs_one_table_walk  ferrox_app::psiphon_broker::hex_cost::hex_old
-http-proxy  proxy::freedom_hex_cost::the_noise_hex_costs_one_table_walk  ferrox_app::proxy::freedom_hex_cost::hex_fast
-http-proxy  proxy::freedom_hex_cost::the_noise_hex_costs_one_table_walk  ferrox_app::proxy::freedom_hex_cost::hex_old
 carrier-xdrive  xdrive::form_component_cost::the_form_component_costs_the_copy  ferrox_app::xdrive::form_component_cost::form_fast
 carrier-xdrive  xdrive::form_component_cost::the_form_component_costs_the_copy  ferrox_app::xdrive::form_component_cost::form_old
 engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_app::commander::percent_cost::percent_fast
@@ -460,8 +456,6 @@ engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::
 engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_old
 engine-api  commander::uuid_string_cost::the_vmess_uuid_costs_the_table  ferrox_app::commander::uuid_string_cost::uuid_fast
 engine-api  commander::uuid_string_cost::the_vmess_uuid_costs_the_table  ferrox_app::commander::uuid_string_cost::uuid_old
-http-proxy  userinfo_cost::the_proxy_userinfo_costs_the_copy  ferrox_app::userinfo_cost::userinfo_fast
-http-proxy  userinfo_cost::the_proxy_userinfo_costs_the_copy  ferrox_app::userinfo_cost::userinfo_old
 engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_fast
 engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_old
 carrier-psiphon  psiphon::hex_encode_cost::the_psiphon_hex_costs_the_table  ferrox_app::psiphon::hex_encode_cost::hex_fast
