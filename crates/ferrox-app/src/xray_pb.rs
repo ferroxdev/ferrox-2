@@ -154,7 +154,8 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
                 else {
                     return String::new();
                 };
-                tag = value.to_owned();
+                tag.clear();
+                tag.push_str(value);
             }
             Ok(Some((_, 0))) => {
                 if reader.varint().is_err() {

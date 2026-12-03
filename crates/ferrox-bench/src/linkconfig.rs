@@ -440,7 +440,7 @@ mod tests {
     fn an_xray_config_keeps_a_websocket_link_on_ws() {
         let link = VlessLink::parse(
             "vless://11111111-2222-4333-8444-555555555555@198.51.100.7:443\
-             ?security=none&encryption=none&type=websocket#x",
+             ?security=tls&encryption=none&type=websocket&sni=example.com#x",
         )
         .expect("the synthetic link parses");
         let doc = doc_text(&link, EngineFamily::XrayCore);
