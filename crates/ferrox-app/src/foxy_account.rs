@@ -2496,7 +2496,7 @@ mod tests {
 
 #[cfg(test)]
 mod activation {
-    use super::loopback::{ACTIVE, ACTIVATION_QUOTA, EDGE, TWO_FACTOR};
+    use super::loopback::{ACTIVATION_QUOTA, ACTIVE, EDGE, TWO_FACTOR};
 
     /// An account that never activated its entitlement is refused a pass: activate, mint again, one retry.
     #[test]

@@ -1054,9 +1054,11 @@ mod tests {
             writes: 0,
         };
         let mut session = Session::open(&mut stream, &Credential::default()).expect("a session");
-        assert!(session
-            .connect(&Destination::V4([127, 0, 0, 1], 80))
-            .is_some());
+        assert!(
+            session
+                .connect(&Destination::V4([127, 0, 0, 1], 80))
+                .is_some()
+        );
     }
 
     #[test]
@@ -1073,10 +1075,7 @@ mod tests {
         let mut session = Session::open4(client);
         assert!(
             session
-                .connect4(
-                    &Destination::Name(b"right.example", 80),
-                    &credential
-                )
+                .connect4(&Destination::Name(b"right.example", 80), &credential)
                 .is_none(),
             "a NUL in the user would move the SOCKS4a destination"
         );
