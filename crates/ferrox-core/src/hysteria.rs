@@ -63,7 +63,11 @@ impl PortRange {
 
     #[must_use]
     pub fn count(self) -> usize {
-        usize::from(self.end - self.start) + 1
+        if self.end < self.start {
+            0
+        } else {
+            usize::from(self.end - self.start) + 1
+        }
     }
 }
 
@@ -82,24 +86,34 @@ pub struct Hop {
 impl Hop {
     /// The distinct ports the plan covers, ascending, an overlap named once.
     /// Expanded once per dial so the rotation and the wire's source-port check
-    /// share one view of the set. The set is opened at the ranges' total
-    /// capped at the distinct-port ceiling (65,536), so a plan whose pushed
-    /// ports stay under the ceiling pays one allocation; a plan that pushes
-    /// past it grows before `dedup` and its allocation count is not claimed.
-    /// The sorted pass replaces the old `contains`-per-port scan's linear
-    /// check per new port on top of its growth reallocations.
+    /// share one view of the set. A plan whose ranges total at most the
+    /// distinct-port ceiling (65,536) pays one allocation; a plan that
+    /// overlaps past it marks ports in a stack bitset, so the output never
+    /// grows beyond the ceiling. The sorted pass replaces the old
+    /// `contains`-per-port scan's linear check per new port.
     #[must_use]
     pub fn ports(&self) -> Vec<u16> {
         let total = self
             .ranges
             .iter()
-            .map(|range| {
-                usize::from(range.end)
-                    .checked_sub(usize::from(range.start))
-                    .map_or(0, |span| span + 1)
-            })
-            .sum::<usize>()
-            .min(65536);
+            .fold(0usize, |sum, range| sum.saturating_add(range.count()));
+        if total > 65_536 {
+            let mut seen = [0u64; 1024];
+            let mut set = Vec::with_capacity(65_536);
+            for range in &self.ranges {
+                for port in range.start..=range.end {
+                    let at = usize::from(port);
+                    let bit = 1u64 << (at % 64);
+                    let word = &mut seen[at / 64];
+                    if *word & bit == 0 {
+                        *word |= bit;
+                        set.push(port);
+                    }
+                }
+            }
+            set.sort_unstable();
+            return set;
+        }
         let mut set = Vec::with_capacity(total);
         for range in &self.ranges {
             for port in range.start..=range.end {
@@ -154,7 +168,11 @@ pub fn stay_ms(interval: (u64, u64), roll: u64) -> u64 {
     if high <= low {
         return low;
     }
-    low + roll % (high - low + 1)
+    let span = high - low;
+    if span == u64::MAX {
+        return low.wrapping_add(roll);
+    }
+    low + roll % (span + 1)
 }
 
 /// Whether a reply's source port belongs to the hop: the nominal port the
@@ -1298,9 +1316,10 @@ const ZIP: u64 = extension_key("zip");
 /// The `content-type` a static masquerade file answers with, guessed from the extension of the last path segment and falling back to the octet stream; a cover page is only convincing if a browser reads it as the kind of file it is.
 #[must_use]
 pub fn content_type(path: &str) -> &'static str {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = name.split(['?', '#']).next().unwrap_or(name);
     let tail = match name.rfind('.') {
-        Some(dot) => name[dot + 1..].split(['?', '#']).next().unwrap_or_default(),
+        Some(dot) => &name[dot + 1..],
         None => return OCTET,
     };
     let bytes = tail.as_bytes();
@@ -1367,6 +1386,7 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             .and_then(|code| code.parse::<u16>().ok())?;
         let mut headers = Vec::new();
         let mut chunked = false;
+        let mut chunked_only = true;
         let mut length = None;
         for line in lines {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -1381,13 +1401,18 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             };
             let name = String::from_utf8_lossy(name).into_owned();
             let value = String::from_utf8_lossy(value).into_owned();
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && value
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                if value
                     .as_bytes()
                     .windows(7)
                     .any(|window| window.eq_ignore_ascii_case(b"chunked"))
-            {
-                chunked = true;
+                {
+                    chunked = true;
+                }
+                chunked_only &= value.split(',').all(|coding| {
+                    let coding = coding.trim();
+                    coding.is_empty() || coding.eq_ignore_ascii_case("chunked")
+                });
             } else if name.eq_ignore_ascii_case("content-length") {
                 let parsed = content_length(&value)?;
                 if length.is_some_and(|known| known != parsed) {
@@ -1409,6 +1434,10 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             });
         }
         if chunked {
+            if !chunked_only {
+                return None;
+            }
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
             return Some(OriginResponse {
                 status,
                 headers,
@@ -1447,11 +1476,23 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
         let header = std::str::from_utf8(&body[..end]).ok()?;
         let size = usize::from_str_radix(header.split(';').next()?.trim(), 16).ok()?;
         if size == 0 {
-            return Some(out);
+            let mut tail = body.get(end + 2..)?;
+            loop {
+                let line = line_end(tail)?;
+                if line == 0 {
+                    return Some(out);
+                }
+                tail = tail.get(line + 2..)?;
+            }
         }
         let start = end + 2;
-        out.extend_from_slice(body.get(start..start + size)?);
-        body = body.get(start + size + 2..)?;
+        let data_end = start.checked_add(size)?;
+        out.extend_from_slice(body.get(start..data_end)?);
+        let next = data_end.checked_add(2)?;
+        if body.get(data_end..next) != Some(b"\r\n".as_slice()) {
+            return None;
+        }
+        body = body.get(next..)?;
     }
 }
 
@@ -3292,5 +3333,88 @@ mod tests {
         }
         assert!(gecko_chunk_range(10, 0, 0).is_none());
         assert!(gecko_chunk_range(10, 3, 3).is_none());
+    }
+
+    #[test]
+    fn a_reversed_port_range_counts_no_ports() {
+        let range = PortRange { start: 5, end: 3 };
+        assert_eq!(range.count(), 0);
+    }
+
+    #[test]
+    fn overlapping_port_ranges_do_not_expand_before_they_are_deduped() {
+        let hop = Hop {
+            ranges: vec![
+                PortRange {
+                    start: 0,
+                    end: u16::MAX,
+                },
+                PortRange {
+                    start: 0,
+                    end: u16::MAX,
+                },
+            ],
+            interval_ms: (1, 1),
+        };
+        let ports = hop.ports();
+        assert_eq!(ports.len(), 65_536);
+        assert!(
+            ports.capacity() <= 65_536,
+            "overlap grew the set to {}",
+            ports.capacity()
+        );
+    }
+
+    #[test]
+    fn a_full_width_stay_range_does_not_overflow() {
+        assert_eq!(stay_ms((0, u64::MAX), 7), 7);
+        assert_eq!(stay_ms((0, u64::MAX), u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn a_content_type_ignores_a_dot_in_the_query() {
+        assert_eq!(content_type("/cover?file=.js"), OCTET);
+        assert_eq!(
+            content_type("/cover.js?file=.png"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type(r"\\?\C:\Temp\hello.txt"),
+            "text/plain; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn a_transfer_coding_beside_chunked_is_not_forwarded_as_identity() {
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        assert!(parse_origin_response(raw, "GET").is_none());
+    }
+
+    #[test]
+    fn a_chunked_origin_drops_its_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 999\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        let response = parse_origin_response(raw, "GET").expect("a response");
+        assert_eq!(response.body, b"body");
+        assert!(
+            !response
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-length")),
+            "{:?}",
+            response.headers
+        );
+    }
+
+    #[test]
+    fn a_zero_chunk_must_end_with_its_terminator() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n";
+        assert!(parse_origin_response(raw, "GET").is_none());
+    }
+
+    #[test]
+    fn a_chunk_size_cannot_overflow_the_bounds_check() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(parse_origin_response(raw, "GET").is_none());
     }
 }
