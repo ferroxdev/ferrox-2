@@ -2774,7 +2774,7 @@ mod resolver_tests {
     /// subnet instead of resetting to an occupied base until the counter runs out.
     #[test]
     fn a_highest_subnet_advances_past_an_occupied_base() {
-        let base = u128::MAX & !3u128;
+        let base = !3u128;
         let mut pool = FakePool {
             family: Family::Aaaa,
             base,
