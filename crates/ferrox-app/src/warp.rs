@@ -4761,6 +4761,16 @@ mod tests {
         }
     }
 
+    fn sample_masque_identity() -> Identity {
+        let mut identity = sample_identity();
+        identity.masque = Some(MasqueIdentity {
+            private: vec![9u8; 32],
+            server: vec![10u8; 32],
+            addresses: vec!["192.0.2.2".parse().expect("a MASQUE address")],
+        });
+        identity
+    }
+
     fn sample_reply(peer_key: &str) -> Reply {
         reply_with_ports(peer_key, &[500, 2408])
     }
@@ -5262,9 +5272,13 @@ mod tests {
             ..sample_spec()
         };
         let registrations = std::cell::Cell::new(0u32);
-        let counting = |_: &WarpSpec, _: bool| {
+        let counting = |_: &WarpSpec, enroll: bool| {
             registrations.set(registrations.get() + 1);
-            Ok(sample_identity())
+            Ok(if enroll {
+                sample_masque_identity()
+            } else {
+                sample_identity()
+            })
         };
         let fresh = |_: &WarpSpec, saved: &Identity| Ok(saved.clone());
         let Err(error) = provision_kind_with(&spec, KeyKind::All, &paths, &counting, &fresh, true)
@@ -5294,7 +5308,7 @@ mod tests {
         let masque = dir.join("identity-masque.json");
         let paths = KeyPaths::new(&base, None, Some(&masque));
         let first = Slot::Masque.allocation(&paths);
-        let original = sample_identity();
+        let original = sample_masque_identity();
         original.save(&first).expect("the saved identity");
         let backup = corrupt_target(&first);
         let spec = WarpSpec {
@@ -5304,10 +5318,14 @@ mod tests {
             ..sample_spec()
         };
         let registrations = std::cell::Cell::new(0u32);
-        let register = |_: &WarpSpec, _: bool| {
+        let register = |_: &WarpSpec, enroll: bool| {
             registrations.set(registrations.get() + 1);
             if registrations.get() == 1 {
-                let mut replacement = sample_identity();
+                let mut replacement = if enroll {
+                    sample_masque_identity()
+                } else {
+                    sample_identity()
+                };
                 replacement.device_id = "replacement".to_owned();
                 Ok(replacement)
             } else {
@@ -5348,7 +5366,7 @@ mod tests {
         let masque = dir.join("identity-masque.json");
         let paths = KeyPaths::new(&base, None, Some(&masque));
         let first = Slot::Masque.allocation(&paths);
-        let mut saved = sample_identity();
+        let mut saved = sample_masque_identity();
         saved.team = Some("acme".to_owned());
         saved.gateway = Some("http://gateway.example".to_owned());
         saved.save(&first).expect("the saved identity");
@@ -6174,9 +6192,13 @@ mod tests {
             ..sample_spec()
         };
         let registrations = std::cell::Cell::new(0u32);
-        let counting = |_: &WarpSpec, _: bool| {
+        let counting = |_: &WarpSpec, enroll: bool| {
             registrations.set(registrations.get() + 1);
-            Ok(sample_identity())
+            Ok(if enroll {
+                sample_masque_identity()
+            } else {
+                sample_identity()
+            })
         };
         let fresh = |_: &WarpSpec, saved: &Identity| Ok(saved.clone());
         let first = provision_kind_with(&spec, KeyKind::Gool, &paths, &counting, &fresh, true)
