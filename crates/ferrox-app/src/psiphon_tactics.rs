@@ -458,7 +458,9 @@ mod escape_cost {
     fn escape_fast(text: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(super::json_escape(std::hint::black_box(text)).len());
+            total = total
+                .wrapping_add(super::json_escape(std::hint::black_box(text)).len())
+                .wrapping_add(1);
         }
         total
     }
@@ -483,7 +485,7 @@ mod escape_cost {
                     ch => out.push(ch),
                 }
             }
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(out.len()).wrapping_add(1);
         }
         total
     }
