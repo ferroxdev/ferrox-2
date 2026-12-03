@@ -290,7 +290,7 @@ impl Cipher {
         Some(tag)
     }
     pub fn open_in_place(&mut self, chunk: &mut [u8]) -> Option<usize> {
-        if chunk.len() < TAG_LEN {
+        if chunk.len() < TAG_LEN || self.counter == u64::MAX {
             return None;
         }
         let nonce = self.nonce();

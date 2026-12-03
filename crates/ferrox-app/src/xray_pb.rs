@@ -143,15 +143,18 @@ pub(crate) fn to_json_seeded(bytes: &[u8]) -> Result<(Json, Seed), String> {
 /// The tag a handler config names, so a listed handler keeps the name the seed was keyed by.
 pub(crate) fn handler_tag(bytes: &[u8]) -> String {
     let mut reader = Reader::new(bytes, "handler tag");
+    let mut tag = String::new();
     loop {
         match reader.field() {
             Ok(Some((1, 2))) => {
-                return reader
+                let Some(value) = reader
                     .bytes()
                     .ok()
                     .and_then(|tag| std::str::from_utf8(tag).ok())
-                    .unwrap_or("")
-                    .to_owned();
+                else {
+                    return String::new();
+                };
+                tag = value.to_owned();
             }
             Ok(Some((_, 0))) => {
                 if reader.varint().is_err() {
@@ -163,7 +166,8 @@ pub(crate) fn handler_tag(bytes: &[u8]) -> String {
                     return String::new();
                 }
             }
-            Ok(None | Some(_)) | Err(_) => return String::new(),
+            Ok(None) => return tag,
+            Ok(Some(_)) | Err(_) => return String::new(),
         }
     }
 }
@@ -1306,13 +1310,11 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
             }
         }
         selected.map(|index| transports.remove(index))
-    } else if let Some(index) = transports
-        .iter()
-        .position(|(name, _)| transport_lookup(name) == "tcp")
-    {
-        Some(transports.remove(index))
     } else {
-        transports.into_iter().next()
+        let tcp = transports
+            .iter()
+            .position(|(name, _)| transport_lookup(name) == "tcp");
+        tcp.map(|index| transports.remove(index))
     };
     let mut transport_settings = None;
     if let Some((name, settings)) = selected {
@@ -1462,6 +1464,23 @@ fn transport_config(bytes: &[u8]) -> Result<(Option<Json>, String), String> {
 
 fn transport_payload(settings: &[u8], mut name: String) -> Result<(Option<Json>, String), String> {
     let (message, value) = typed_message(settings)?;
+    let kind = match message.as_str() {
+        "xray.transport.internet.tcp.Config" => "tcp",
+        "xray.transport.internet.websocket.Config" => "ws",
+        "xray.transport.internet.grpc.encoding.Config" => "grpc",
+        "xray.transport.internet.httpupgrade.Config" => "httpupgrade",
+        "xray.transport.internet.splithttp.Config" => "xhttp",
+        "xray.transport.internet.hysteria.Config" => "hysteria",
+        "xray.transport.internet.xdrive.Config" => "xdrive",
+        "xray.transport.internet.masque.Config" => "masque",
+        "xray.transport.internet.kcp.Config" => "kcp",
+        message => return Err(format!("transport settings `{message}` is not carried")),
+    };
+    if !name.is_empty() && transport_lookup(&name) != "tcp" && transport_lookup(&name) != kind {
+        return Err(format!(
+            "transport settings are `{kind}`, but the transport names `{name}`"
+        ));
+    }
     match message.as_str() {
         "xray.transport.internet.tcp.Config" => tcp_transport(value).map(|json| (json, name)),
         "xray.transport.internet.websocket.Config" => {
@@ -1820,14 +1839,15 @@ fn tcp_http_request_config(bytes: &[u8]) -> Result<Json, String> {
             (3, 2) => paths.push(Json::Str(account_text(&mut reader)?)),
             (4, 2) => {
                 let (name, value) = tcp_http_request_header(reader.bytes()?)?;
-                let Some(value) = value
-                    .as_arr()
-                    .and_then(|values| values.first())
-                    .and_then(Json::as_str)
-                else {
+                let Some(values) = value.as_arr() else {
                     continue;
                 };
-                headers.push(format!("{name}: {value}"));
+                for value in values {
+                    let Some(value) = value.as_str() else {
+                        continue;
+                    };
+                    headers.push(format!("{name}: {value}"));
+                }
             }
             _ => return Err(reader.refuse(field, wire)),
         }
@@ -3522,11 +3542,15 @@ fn ip_or_domain(bytes: &[u8]) -> Result<String, String> {
     let mut domain = None;
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
-            (1, 2) => ip = Some(reader.bytes()?),
+            (1, 2) => {
+                ip = Some(reader.bytes()?);
+                domain = None;
+            }
             (2, 2) => {
                 domain = Some(std::str::from_utf8(reader.bytes()?).map_err(|_| {
                     "xray.common.net.IPOrDomain: the domain is not utf-8".to_owned()
                 })?);
+                ip = None;
             }
             _ => return Err(reader.refuse(field, wire)),
         }
@@ -6614,6 +6638,12 @@ impl<'a> Reader<'a> {
                 .ok_or_else(|| format!("{}: a varint runs past the message", self.message))?;
             self.pos += 1;
             if shift >= 64 {
+                return Err(format!(
+                    "{}: a varint is longer than ten bytes",
+                    self.message
+                ));
+            }
+            if shift == 63 && byte > 1 {
                 return Err(format!(
                     "{}: a varint is longer than ten bytes",
                     self.message
@@ -12376,7 +12406,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof: core and bench run next"]
     fn an_absent_network_does_not_select_a_websocket_entry() {
         let ws = message(&[bytes_field(1, b"example.com"), bytes_field(2, b"/ws")]);
         let transport = message(&[
@@ -12390,14 +12419,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof: core and bench run next"]
     fn a_handler_tag_keeps_the_last_occurrence() {
         let raw = message(&[bytes_field(1, b"first"), bytes_field(1, b"last")]);
         assert_eq!(handler_tag(&raw), "last");
     }
 
     #[test]
-    #[ignore = "red proof: core and bench run next"]
     fn a_transport_name_must_match_its_payload_kind() {
         let grpc = message(&[]);
         let raw = message(&[
@@ -12411,7 +12438,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof: core and bench run next"]
     fn a_camouflage_request_header_keeps_every_value() {
         let header = message(&[
             bytes_field(1, b"X-Test"),
@@ -12438,7 +12464,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof: core and bench run next"]
     fn an_ip_or_domain_keeps_the_last_member() {
         let domain_last = message(&[
             bytes_field(1, &[198, 51, 100, 1]),
@@ -12459,7 +12484,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red proof: core and bench run next"]
     fn a_varint_tenth_byte_cannot_carry_payload_bits() {
         let mut overflowing = vec![0xff; 9];
         overflowing.push(0x7f);
