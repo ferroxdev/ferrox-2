@@ -1944,23 +1944,29 @@ const PERCENT: [[u8; 3]; 256] = percent_table();
 
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
-    let mut out = String::with_capacity(service.len());
-    for byte in service.bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
-            );
-        if keep {
-            out.push(byte as char);
-        } else {
-            // SAFETY: PERCENT holds only `%` and uppercase ASCII hex digits.
-            unsafe {
-                out.push_str(std::str::from_utf8_unchecked(&PERCENT[usize::from(byte)]));
+    let mut out = Vec::with_capacity(service.len() * 3);
+    let mut at = 0usize;
+    // SAFETY: every write stays inside the three-bytes-per-input reserve.
+    unsafe {
+        let dst = out.as_mut_ptr();
+        for byte in service.bytes() {
+            let keep = byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+                );
+            if keep {
+                dst.add(at).write(byte);
+                at += 1;
+            } else {
+                std::ptr::copy_nonoverlapping(PERCENT[usize::from(byte)].as_ptr(), dst.add(at), 3);
+                at += 3;
             }
         }
+        out.set_len(at);
     }
-    out
+    // SAFETY: PERCENT holds only `%` and uppercase ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// The tcp-http header block the config names: `rawSettings` replaces `tcpSettings` whole when it is present, as the reference does before it builds the transport.
@@ -7213,6 +7219,7 @@ mod grpc_cost {
     #[test]
     fn the_grpc_escape_fast_costs_the_format() {
         let service = "/?".repeat(16);
+        assert_eq!(super::grpc_escape(&service), old_escape(&service));
         let mut total = 0usize;
         for _ in 0..4 {
             total = total.wrapping_add(
