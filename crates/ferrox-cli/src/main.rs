@@ -897,16 +897,12 @@ fn stop_lane(paths: &Paths) -> i32 {
 }
 
 fn stop_lane_locked(paths: &Paths) -> i32 {
-    let saved_pid = lane::pid(paths);
     if let Err(error) = lane::stop(paths) {
         eprintln!("ferrox-cli: {error}");
         return 1;
     }
     if let Err(error) = proxy::clear(paths) {
         eprintln!("ferrox-cli: {error}");
-        if let Some(pid) = saved_pid {
-            let _ = paths::write_private(&paths.pid_file, &format!("{pid}\n"));
-        }
         return 1;
     }
     0
