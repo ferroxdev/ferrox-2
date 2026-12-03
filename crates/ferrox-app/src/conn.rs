@@ -6958,9 +6958,18 @@ mod userinfo_cost {
     #[test]
     fn a_proxy_v2_header_with_an_unsupported_transport_is_refused() {
         let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
-        let error = read_proxy(proxy_v2(0x21, 0x12, &body))
-            .expect_err("a datagram transport has no TCP address");
+        let error = read_proxy(proxy_v2(0x21, 0x10, &body))
+            .expect_err("an unspecified transport has no address to trust");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_proxy_v2_datagram_header_names_the_source() {
+        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
+        assert_eq!(
+            read_proxy(proxy_v2(0x21, 0x12, &body)).expect("a datagram header"),
+            Some("127.0.0.1:8080".parse().expect("address"))
+        );
     }
 
     #[test]

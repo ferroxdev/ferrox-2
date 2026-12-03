@@ -268,6 +268,16 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_or_fragment_code_keeps_its_value() {
+        assert_eq!(parse_code("code=abcDEF123").as_deref(), Some("abcDEF123"));
+        assert_eq!(parse_code("?code=abcDEF123").as_deref(), Some("abcDEF123"));
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success?state=x#code=abcDEF123").as_deref(),
+            Some("abcDEF123")
+        );
+    }
+
+    #[test]
     fn the_start_url_names_the_method_and_the_agent() {
         let path = login_path("ch");
         assert!(path.contains("code_challenge=ch"), "{path}");
