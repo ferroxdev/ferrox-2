@@ -2328,12 +2328,9 @@ pub(crate) fn read_proxy_header(
     let command = head[0] & 0x0f;
     let family = head[1] >> 4;
     let transport = head[1] & 0x0f;
-    if !matches!(
-        (family, transport),
-        (0, 0) | (1, 1) | (1, 2) | (2, 1) | (2, 2) | (3, 1) | (3, 2)
-    ) {
+    if matches!(family, 1 | 2) && !matches!(transport, 1 | 2) {
         return Err(bad_proxy(
-            "the PROXY v2 header names an unknown family and transport",
+            "the PROXY v2 header is not a stream or datagram transport with its address",
         ));
     }
     let length = usize::from(u16::from_be_bytes([head[2], head[3]]));
@@ -2346,8 +2343,7 @@ pub(crate) fn read_proxy_header(
         return Err(bad_proxy("the PROXY v2 header names an unknown command"));
     }
     match family {
-        0 => Err(bad_proxy("the PROXY v2 header names no address family")),
-        3 => Ok(None),
+        0 | 3 => Ok(None),
         1 if body.len() >= 12 => {
             let source = std::net::Ipv4Addr::new(body[0], body[1], body[2], body[3]);
             let port = u16::from_be_bytes([body[8], body[9]]);
@@ -7026,14 +7022,6 @@ mod userinfo_cost {
             read_proxy(proxy_v2(0x21, 0x12, &body)).expect("a datagram header"),
             Some("127.0.0.1:8080".parse().expect("address"))
         );
-    }
-
-    #[test]
-    fn a_proxy_v2_unspec_family_is_refused() {
-        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
-        let error = read_proxy(proxy_v2(0x21, 0x00, &body))
-            .expect_err("an unspecified family has no address");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
