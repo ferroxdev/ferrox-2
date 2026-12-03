@@ -1200,4 +1200,19 @@ mod tests {
             "https://api.example/v1/chat/completions"
         );
     }
+
+    #[test]
+    fn a_cookie_expiring_at_zero_is_removed() {
+        let mut jar = Jar::default();
+        jar.absorb(
+            "vpn.mozilla.org",
+            &reply(&[("Set-Cookie", "edge=abc; Path=/")], ""),
+        );
+        assert_eq!(jar.header("vpn.mozilla.org").as_deref(), Some("edge=abc"));
+        jar.absorb(
+            "vpn.mozilla.org",
+            &reply(&[("Set-Cookie", "edge=; Max-Age=0; Path=/")], ""),
+        );
+        assert_eq!(jar.header("vpn.mozilla.org"), None);
+    }
 }

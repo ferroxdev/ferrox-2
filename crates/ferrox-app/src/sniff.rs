@@ -1104,4 +1104,36 @@ mod tests {
             "the probe puts the caller's timeout back"
         );
     }
+
+    #[test]
+    fn an_incomplete_http_head_publishes_no_attributes() {
+        let mut attrs = Vec::new();
+        assert!(
+            sniff_http(
+                b"GET / HTTP/1.1\r\nHost: example.test\r\n",
+                Some(&mut attrs)
+            )
+            .is_none()
+        );
+        assert!(attrs.is_empty(), "a partial head left {attrs:?}");
+    }
+
+    #[test]
+    fn duplicate_host_headers_are_refused_in_both_modes() {
+        let head = b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n";
+        assert!(sniff_http(head, None).is_none());
+        let mut attrs = Vec::new();
+        assert!(sniff_http(head, Some(&mut attrs)).is_none());
+        assert!(attrs.is_empty(), "a refused head left {attrs:?}");
+    }
+
+    #[test]
+    fn a_utp_header_that_announces_an_extension_needs_it() {
+        let mut packet = [0u8; 20];
+        packet[0] = 0x41;
+        packet[1] = 1;
+        assert!(!sniff_utp(&packet));
+        packet[1] = 0;
+        assert!(sniff_utp(&packet));
+    }
 }

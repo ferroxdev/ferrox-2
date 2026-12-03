@@ -2485,11 +2485,18 @@ mod tests {
             "a token refusal is asked by nothing: is_final ends the clock before the gap"
         );
     }
+
+    #[test]
+    fn a_tls_endpoint_without_resumption_disables_it() {
+        let endpoint = Endpoint::parse("https://example.test", Vec::new().into()).expect("parses");
+        assert!(endpoint.tls().resumption);
+        assert!(!endpoint.without_resumption().tls().resumption);
+    }
 }
 
 #[cfg(test)]
 mod activation {
-    use super::loopback::{ACTIVE, EDGE, TWO_FACTOR};
+    use super::loopback::{ACTIVE, ACTIVATION_QUOTA, EDGE, TWO_FACTOR};
 
     /// An account that never activated its entitlement is refused a pass: activate, mint again, one retry.
     #[test]
@@ -2510,6 +2517,23 @@ mod activation {
             "the pass arrives after one activation"
         );
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_activation_quota_denial_reaches_the_caller() {
+        let _turn = EDGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVATION_QUOTA.store(true, std::sync::atomic::Ordering::Relaxed);
+        TWO_FACTOR.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (address, roots) = super::loopback::edge();
+        let account = super::loopback::account(address, roots);
+        let result = account.sign_in("person@example.com", "hunter2");
+        ACTIVATION_QUOTA.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let denied = result.expect_err("the activation was refused for quota");
+        assert_eq!(denied, super::Denied::Quota(37));
     }
 }
 
@@ -2999,6 +3023,9 @@ mod loopback {
     /// Whether the plane treats the entitlement as activated, which the activate-and-mint-again path turns on.
     pub(crate) static ACTIVE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(true);
+    /// Whether activation is refused for quota, the one refusal the account path must surface.
+    pub(crate) static ACTIVATION_QUOTA: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     /// Whether the edge refuses the `MozillaVPN` agent on `FxA` calls, the UA-class denial the pinned Firefox identity clears.
     pub(crate) static REFUSE_VPN_AGENT: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -3289,6 +3316,9 @@ mod loopback {
             ("POST", "/v1/session/verify_code") => code_answer(seen, false),
             ("POST", "/v1/session/verify/totp") => code_answer(seen, true),
             ("POST", "/api/v1/fpn/activate") => {
+                if ACTIVATION_QUOTA.load(std::sync::atomic::Ordering::Relaxed) {
+                    return reply(429, &[("Retry-After", "37")], "");
+                }
                 ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                 reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
             }
@@ -3307,6 +3337,7 @@ mod loopback {
                     other => panic!("a resumed grant mints with the token it carries: {other:?}"),
                 }
             }
+            ("GET", "/partial") => reply(206, &[], "partial"),
             _ => reply(404, &[], "{}"),
         }
     }
@@ -4194,6 +4225,33 @@ mod loopback {
             after.access_token, "access-2",
             "the path names the grant the writer saved"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_partial_answer_without_content_range_is_refused_before_the_file() {
+        let (address, roots) = edge();
+        let account = account(address, roots);
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-partial-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"seed").expect("the seed");
+        let error = ask_to_file(
+            &account.guardian,
+            "GET",
+            "/partial",
+            &[],
+            &[],
+            &path,
+            true,
+            1_024,
+        )
+        .expect_err("a 206 without Content-Range cannot say where it resumes");
+        assert!(error.contains("Content-Range"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("the seed"), b"seed");
         let _ = std::fs::remove_file(&path);
     }
 }

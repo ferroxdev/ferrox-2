@@ -7486,4 +7486,31 @@ mod tests {
             .server_isn;
         assert_eq!(syn_ack.seq, expected, "the server sequence is its own");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_mtu_report_cannot_shrink_a_replacement_flow() {
+        let (device_end, _peer) = unix_socketpair().unwrap();
+        let device = Device::from_handle(device_end, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let key = FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            source_port: 44444,
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            destination_port: 80,
+        };
+        let first = test_flow(5_000, 2_000);
+        handler.flows.table().insert(key, Arc::new(first));
+        handler.shrink_flow(key, 1_200);
+        let mut replacement = test_flow(6_000, 3_000);
+        replacement.id = 2;
+        let replacement_mss = Arc::clone(&replacement.mss);
+        handler.flows.table().insert(key, Arc::new(replacement));
+        handler.shrink_flow(key, 600);
+        assert_eq!(
+            replacement_mss.load(Relaxed),
+            1_460,
+            "the report was for the flow that left"
+        );
+    }
 }

@@ -6937,4 +6937,48 @@ mod userinfo_cost {
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(userinfo_fast(&escaped, 4), userinfo_old(&escaped, 4));
     }
+
+    fn proxy_v2(command: u8, family: u8, body: &[u8]) -> Vec<u8> {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        head.push(0x21);
+        head.push(command);
+        head.push(family);
+        head.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        head.extend_from_slice(body);
+        head
+    }
+
+    fn read_proxy(bytes: Vec<u8>) -> std::io::Result<Option<(String, u16)>> {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let peer = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).expect("connects");
+            stream.write_all(&bytes).expect("writes");
+            stream.flush().expect("flushes");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut connection = Connection::Tcp(stream);
+        let result = read_proxy_header(&mut connection, std::time::Duration::from_secs(1));
+        peer.join().expect("the peer");
+        result
+    }
+
+    #[test]
+    fn a_proxy_v2_header_with_an_unsupported_transport_is_refused() {
+        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
+        let error = read_proxy(proxy_v2(0x21, 0x12, &body))
+            .expect_err("a datagram transport has no TCP address");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_proxy_v2_local_header_ignores_the_address_block() {
+        assert_eq!(
+            read_proxy(proxy_v2(0x20, 0x12, &[])).expect("a local header"),
+            None
+        );
+    }
 }
