@@ -3169,7 +3169,7 @@ pub(crate) fn client_udp<T: Clone + Into<ToTunnel>>(
                     &reply_tx,
                     port,
                 ) else {
-                    break 'lane;
+                    continue;
                 };
                 let (targets, len) = lane_targets(&destination, resolve, &config.addresses, winner);
                 for target in &targets[..len] {

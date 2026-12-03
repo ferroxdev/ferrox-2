@@ -954,7 +954,7 @@ impl Write for QuicStream {
             return Ok(0);
         }
         let mut state = lock(&self.shared.state);
-        if state.write_closed || state.eof {
+        if state.write_closed {
             return Err(io::Error::new(
                 ErrorKind::BrokenPipe,
                 "psiphon quic is shut down",
@@ -973,7 +973,7 @@ impl Write for QuicStream {
                     "psiphon quic write timed out",
                 ));
             }
-            if state.write_closed || state.eof {
+            if state.write_closed {
                 return Err(io::Error::new(
                     ErrorKind::BrokenPipe,
                     "psiphon quic is shut down",
@@ -996,7 +996,7 @@ impl Write for QuicStream {
             return Ok(0);
         }
         let mut state = lock(&self.shared.state);
-        if state.write_closed || state.eof {
+        if state.write_closed {
             return Err(io::Error::new(
                 ErrorKind::BrokenPipe,
                 "psiphon quic is shut down",
@@ -1015,7 +1015,7 @@ impl Write for QuicStream {
                     "psiphon quic write timed out",
                 ));
             }
-            if state.write_closed || state.eof {
+            if state.write_closed {
                 return Err(io::Error::new(
                     ErrorKind::BrokenPipe,
                     "psiphon quic is shut down",

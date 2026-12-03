@@ -4551,6 +4551,13 @@ pub(crate) fn respond(body: &[u8], addrs: &[IpAddr]) -> Vec<Assigned> {
         });
         if let Some(address) = wanted {
             assignments.extend(grants(std::slice::from_ref(address), request.request_id));
+        } else {
+            assignments.push(Assigned {
+                request_id: request.request_id,
+                version: request.version,
+                address: [0u8; 16],
+                prefix: if request.version == 4 { 32 } else { 128 },
+            });
         }
     }
     assignments

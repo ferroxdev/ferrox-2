@@ -2615,7 +2615,7 @@ pub(crate) fn serve_grpc_muxed_with(
 }
 
 fn opens_shared(cmd: u8, freedom: bool) -> bool {
-    freedom && matches!(cmd, 1 | 2)
+    freedom && matches!(cmd, 1 | 2 | 3)
 }
 
 /// One gRPC stream of a shared connection: the demux has already answered the HTTP/2 head, so this

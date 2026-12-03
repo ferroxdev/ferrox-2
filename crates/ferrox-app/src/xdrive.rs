@@ -5877,6 +5877,14 @@ impl Drive {
 
     /// One page of a Drive listing, and every page after it, keeping the last answer for a name as the reference does.
     fn query(&self, condition: &str) -> io::Result<HashMap<String, Found>> {
+        self.query_with(condition, "nextPageToken,files(id,name,description)")
+    }
+
+    fn query_names(&self, condition: &str) -> io::Result<HashMap<String, Found>> {
+        self.query_with(condition, "nextPageToken,files(id,name)")
+    }
+
+    fn query_with(&self, condition: &str, fields: &str) -> io::Result<HashMap<String, Found>> {
         let mut found: HashMap<String, Found> = HashMap::new();
         let mut page = String::new();
         let mut seen = HashSet::new();
@@ -5887,10 +5895,7 @@ impl Drive {
                 return Err(carrier_error("the Drive listing did not end"));
             }
             let mut pairs = vec![
-                (
-                    "fields",
-                    "nextPageToken,files(id,name,description)".to_owned(),
-                ),
+                ("fields", fields.to_owned()),
                 ("includeItemsFromAllDrives", "true".to_owned()),
                 ("pageSize", DRIVE_PAGE_SIZE.to_string()),
                 (
@@ -5952,6 +5957,24 @@ impl Drive {
             }
             page = next;
         }
+    }
+
+    fn walk(prefix: &str, found: HashMap<String, Found>) -> Vec<(String, Option<Vec<u8>>)> {
+        let flat = format!("{}{FLAT_SEP}", flatten(prefix));
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for (name, file) in found {
+            let Some(rest) = under(&name, &flat) else {
+                continue;
+            };
+            let direct = !rest.contains(FLAT_SEP);
+            let step = first_step(rest).to_owned();
+            if !seen.insert(step.clone()) {
+                continue;
+            }
+            out.push((step, direct.then_some(file.description).flatten()));
+        }
+        out
     }
 
     fn resolve(&self, flat: &str) -> io::Result<String> {
@@ -6163,23 +6186,19 @@ impl Storage for Drive {
     fn list(&self, prefix: &str) -> io::Result<Vec<Entry>> {
         let flat = format!("{}{FLAT_SEP}", flatten(prefix));
         let found = self.query(&format!("name contains '{}'", quoted(&flat)))?;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut out = Vec::new();
-        for (name, file) in found {
-            let Some(rest) = under(&name, &flat) else {
-                continue;
-            };
-            let direct = !rest.contains(FLAT_SEP);
-            let step = first_step(rest).to_owned();
-            if !seen.insert(step.clone()) {
-                continue;
-            }
-            out.push(Entry {
-                inline: direct.then_some(file.description).flatten(),
-                name: step,
-            });
-        }
-        Ok(out)
+        Ok(Self::walk(prefix, found)
+            .into_iter()
+            .map(|(name, inline)| Entry { name, inline })
+            .collect())
+    }
+
+    fn list_names(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let flat = format!("{}{FLAT_SEP}", flatten(prefix));
+        let found = self.query_names(&format!("name contains '{}'", quoted(&flat)))?;
+        Ok(Self::walk(prefix, found)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
     }
 
     fn slot_store(&self) -> Option<&dyn SlotStore> {

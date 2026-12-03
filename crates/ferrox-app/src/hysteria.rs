@@ -598,6 +598,7 @@ fn read_headers_block(session: &Session, stream: u64, deadline: Instant) -> Opti
 
 fn control_settings_frame() -> Vec<u8> {
     let mut settings = Vec::new();
+    frames::quic_varint(&mut settings, 0);
     frames::quic_varint(&mut settings, 0x04);
     frames::quic_varint(&mut settings, 0);
     settings

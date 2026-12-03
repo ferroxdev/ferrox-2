@@ -4162,6 +4162,12 @@ fn provision_kind_with(
             identity.save(&path)?;
             (identity, true)
         };
+        if slot.enrolls_masque() && identity.masque.is_none() {
+            return Err(format!(
+                "warp-register: the saved {} identity has no MASQUE key",
+                slot.label()
+            ));
+        }
         ready.push(PlannedSlot {
             slot,
             path,
