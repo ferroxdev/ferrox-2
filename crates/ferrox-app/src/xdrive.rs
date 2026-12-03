@@ -4491,6 +4491,9 @@ fn query(pairs: &[(&str, &str)]) -> String {
 
 /// A `'`-quoted value inside a Drive query, with its own quotes and backslashes escaped.
 fn quoted(value: &str) -> String {
+    if !value.bytes().any(|byte| matches!(byte, b'\\' | b'\'')) {
+        return value.to_owned();
+    }
     value.replace('\\', r"\\").replace('\'', r"\'")
 }
 
@@ -9511,5 +9514,39 @@ mod form_component_cost {
         super::form_component(&mut fast, escaped);
         old_form(&mut old, escaped);
         assert_eq!(fast, old);
+    }
+}
+
+#[cfg(test)]
+mod quoted_cost {
+    fn old_quoted(value: &str) -> String {
+        value.replace('\\', r"\\").replace('\'', r"\'")
+    }
+
+    #[inline(never)]
+    fn quoted_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::quoted(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn quoted_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_quoted(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_plain_query_value_costs_one_copy() {
+        let value = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
+        assert_eq!(quoted_fast(value, 4), quoted_old(value, 4));
+        for escaped in ["a'b", r"a\b", r"a\'b", ""] {
+            assert_eq!(super::quoted(escaped), old_quoted(escaped));
+        }
     }
 }

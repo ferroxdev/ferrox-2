@@ -441,16 +441,14 @@ fn team_nonce(url: &str, team_domain: &str) -> Option<String> {
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    ferrox_core::hex::digit(byte)
 }
 
 fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'+') {
+        return raw.to_owned();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -2953,5 +2951,85 @@ mod percent_cost {
         super::percent_encode(&mut fast, escaped);
         old_encode(&mut old, escaped);
         assert_eq!(fast, old);
+    }
+}
+
+#[cfg(test)]
+mod decode_cost {
+    fn old_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn old_decode(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'%' && bytes[index] != b'+' {
+                index += 1;
+            }
+            out.extend_from_slice(&bytes[start..index]);
+            if index == bytes.len() {
+                break;
+            }
+            if bytes[index] == b'+' {
+                out.push(b' ');
+                index += 1;
+                continue;
+            }
+            if index + 2 < bytes.len() {
+                let pair = &bytes[index + 1..index + 3];
+                let decoded = old_nibble(pair[0])
+                    .zip(old_nibble(pair[1]))
+                    .map(|(high, low)| (high << 4) | low)
+                    .or_else(|| {
+                        std::str::from_utf8(pair)
+                            .ok()
+                            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                    });
+                if let Some(byte) = decoded {
+                    out.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+            out.push(b'%');
+            index += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[inline(never)]
+    fn decode_fast(raw: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(raw)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_old(raw: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_decode(std::hint::black_box(raw)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_query_decode_costs_the_plain_copy() {
+        let plain = "a-plain-query-value_7";
+        assert_eq!(decode_fast(plain, 4), decode_old(plain, 4));
+        assert_eq!(super::percent_decode(plain), old_decode(plain));
+        let escaped = "a+query%20value%2Fwith%3Fescapes";
+        assert_eq!(decode_fast(escaped, 4), decode_old(escaped, 4));
+        assert_eq!(super::percent_decode(escaped), old_decode(escaped));
     }
 }

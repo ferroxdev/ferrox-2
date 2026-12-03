@@ -1069,6 +1069,10 @@ impl UserData for IpList {
 
 struct MaskUser(Vec<u8>);
 
+fn mask_hex(bytes: &[u8]) -> String {
+    ferrox_core::hex::encode(bytes)
+}
+
 impl UserData for MaskUser {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.0.len()));
@@ -1093,13 +1097,7 @@ impl UserData for MaskUser {
                 Err::<(), _>(LuaError::RuntimeError("mask is read-only".into()))
             },
         );
-        methods.add_method("String", |_, this, ()| {
-            let mut out = String::with_capacity(this.0.len() * 2);
-            for byte in &this.0 {
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
-            }
-            Ok(out)
-        });
+        methods.add_method("String", |_, this, ()| Ok(mask_hex(&this.0)));
         methods.add_method("Size", |_, this, ()| {
             let ones = this.0.iter().map(|byte| byte.count_ones()).sum::<u32>();
             Ok((ones, u32::try_from(this.0.len() * 8).unwrap_or(u32::MAX)))
@@ -2091,5 +2089,56 @@ assert(#rest == 2 and rest[1] == "198.51.100.3" and rest[2] == "2001:db8::1", ta
             ScriptRouter::parse_in(&dir.join("alias.dat").display().to_string(), vec![dir])
                 .expect("a symlink to .lua parses");
         }
+    }
+}
+
+#[cfg(test)]
+mod mask_cost {
+    fn old_mask(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn mask_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(super::mask_hex(std::hint::black_box(bytes))).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn mask_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(std::hint::black_box(old_mask(std::hint::black_box(bytes))).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_lua_mask_string_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(mask_fast(&bytes, 4), mask_old(&bytes, 4));
+        assert_eq!(super::mask_hex(&bytes), old_mask(&bytes));
+    }
+
+    #[test]
+    fn the_mask_fast_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(mask_fast(&bytes, 4), 64);
+    }
+
+    #[test]
+    fn the_mask_old_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(mask_old(&bytes, 4), 64);
     }
 }

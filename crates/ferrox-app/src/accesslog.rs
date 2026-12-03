@@ -414,6 +414,27 @@ fn push_escape(out: &mut String, byte: u8) {
     }
 }
 
+fn push_braced_escape(out: &mut String, ch: char) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 6];
+    let mut length = 0usize;
+    let mut value = ch as u32;
+    loop {
+        digits[length] = HEX[(value & 0x0f) as usize];
+        length += 1;
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str("\\u{");
+    while length > 0 {
+        length -= 1;
+        out.push(char::from(digits[length]));
+    }
+    out.push('}');
+}
+
 /// The code-point half a byte outside ASCII hands the rest of the field to.
 fn push_escaped_codepoints(out: &mut String, value: &str) {
     let mut start = 0;
@@ -434,7 +455,7 @@ fn push_escaped_codepoints(out: &mut String, value: &str) {
             start = at + ch.len_utf8();
         } else if ch.is_whitespace() {
             out.push_str(&value[start..at]);
-            let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{{{:x}}}", ch as u32));
+            push_braced_escape(out, ch);
             start = at + ch.len_utf8();
         }
     }
@@ -1191,5 +1212,67 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+    }
+}
+
+#[cfg(test)]
+mod braced_cost {
+    fn old_codepoints(out: &mut String, value: &str) {
+        let mut start = 0;
+        for (at, ch) in value.char_indices() {
+            let escaped = match ch {
+                '\\' => Some("\\\\"),
+                '[' => Some("\\["),
+                ']' => Some("\\]"),
+                _ => None,
+            };
+            if let Some(escaped) = escaped {
+                out.push_str(&value[start..at]);
+                out.push_str(escaped);
+                start = at + 1;
+            } else if ch.is_control() {
+                out.push_str(&value[start..at]);
+                out.extend(ch.escape_default());
+                start = at + ch.len_utf8();
+            } else if ch.is_whitespace() {
+                out.push_str(&value[start..at]);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{{{:x}}}", ch as u32));
+                start = at + ch.len_utf8();
+            }
+        }
+        out.push_str(&value[start..]);
+    }
+
+    #[inline(never)]
+    fn braced_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            super::push_escaped_codepoints(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn braced_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            old_codepoints(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_whitespace_codepoint_costs_the_table() {
+        let value = "\u{a0}\u{2000}\u{2028}\u{3000}a plain tail";
+        assert_eq!(braced_fast(value, 4), braced_old(value, 4));
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::push_escaped_codepoints(&mut fast, value);
+        old_codepoints(&mut old, value);
+        assert_eq!(fast, old);
     }
 }

@@ -460,3 +460,26 @@ engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  fer
 engine-api  process::local_hex_cost::the_proc_local_address_costs_the_table  ferrox_app::process::local_hex_cost::hex_old
 carrier-psiphon  psiphon::hex_encode_cost::the_psiphon_hex_costs_the_table  ferrox_app::psiphon::hex_encode_cost::hex_fast
 carrier-psiphon  psiphon::hex_encode_cost::the_psiphon_hex_costs_the_table  ferrox_app::psiphon::hex_encode_cost::hex_old
+
+# math-38: hex walks through the one table, plain decode fast paths, and the
+# cased and braced spellings, each paired with the walk it replaced.
+warp  warp::serial_cost::the_serial_fast_costs_the_table  ferrox_app::warp::serial_cost::the_serial_fast_costs_the_table
+warp  warp::serial_cost::the_serial_old_costs_the_table  ferrox_app::warp::serial_cost::the_serial_old_costs_the_table
+engine-router  router_script::lua::mask_cost::the_mask_fast_costs_the_table  ferrox_app::router_script::lua::mask_cost::the_mask_fast_costs_the_table
+engine-router  router_script::lua::mask_cost::the_mask_old_costs_the_table  ferrox_app::router_script::lua::mask_cost::the_mask_old_costs_the_table
+carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::id_fast
+carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::id_old
+carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::label_fast
+carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::label_old
+engine-api  xray_pb::hex_cost::the_hex_fast_costs_the_table  ferrox_app::xray_pb::hex_cost::the_hex_fast_costs_the_table
+engine-api  xray_pb::hex_cost::the_hex_old_costs_the_table  ferrox_app::xray_pb::hex_cost::the_hex_old_costs_the_table
+engine-api  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_fast
+engine-api  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_old
+engine-api  accesslog::braced_cost::the_whitespace_codepoint_costs_the_table  ferrox_app::accesslog::braced_cost::braced_fast
+engine-api  accesslog::braced_cost::the_whitespace_codepoint_costs_the_table  ferrox_app::accesslog::braced_cost::braced_old
+hex  hex::tests::the_encode_fast_costs_the_validation  ferrox_core::hex::tests::the_encode_fast_costs_the_validation
+hex  hex::tests::the_encode_old_costs_the_validation  ferrox_core::hex::tests::the_encode_old_costs_the_validation
+hex  hex::tests::the_encode_into_fast_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_fast_costs_the_capacity_check
+hex  hex::tests::the_encode_into_old_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_old_costs_the_capacity_check
+carrier-xdrive  xdrive::quoted_cost::the_plain_query_value_costs_one_copy  ferrox_app::xdrive::quoted_cost::quoted_fast
+carrier-xdrive  xdrive::quoted_cost::the_plain_query_value_costs_one_copy  ferrox_app::xdrive::quoted_cost::quoted_old
