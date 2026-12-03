@@ -670,6 +670,39 @@ mod tests {
         assert_eq!(ladder.climbs(), 2, "the delayed failure climbs nothing");
     }
 
+    /// A cheaper probe that fails with a final error must not inherit the successes that chose it:
+    /// the same successes would choose it again on the next dial.
+    #[test]
+    fn a_final_failure_at_a_cheaper_probe_clears_the_successes_that_chose_it() {
+        let ladder = Ladder::new();
+        assert_eq!(
+            ladder.record_failure(
+                Rung::Raw,
+                &Failure::new(Stage::SocketConnected, Kind::Unreachable),
+            ),
+            Some(Rung::Ws)
+        );
+        for _ in 0..16 {
+            assert_eq!(
+                ladder.record_success(Rung::Ws, Stage::FirstByte, false),
+                None
+            );
+        }
+        assert_eq!(ladder.start_rung(), Rung::Raw);
+        assert_eq!(
+            ladder.record_failure(
+                Rung::Raw,
+                &Failure::new(Stage::SocketConnected, Kind::Refused)
+            ),
+            None
+        );
+        assert_eq!(
+            ladder.start_rung(),
+            Rung::Ws,
+            "the refused cheaper probe must not be retried on the old successes"
+        );
+    }
+
     #[test]
     fn a_refusal_and_a_local_build_error_hold_the_rung() {
         let ladder = Ladder::new();

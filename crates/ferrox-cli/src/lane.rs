@@ -996,6 +996,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Only a missing record means "already stopped"; an unreadable one must be kept so a later
+    /// `down` still knows a lane may be running.
+    #[test]
+    fn an_unreadable_pid_record_is_not_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "ferrox-unreadable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).expect("the config directory");
+        std::fs::write(
+            &paths.pid_file,
+            vec![b'x'; crate::paths::MAX_PRIVATE_BYTES as usize + 1],
+        )
+        .expect("an oversized pid record");
+        let error = stop(&paths).expect_err("an unreadable record cannot be stopped");
+        assert!(
+            error.contains(&paths.pid_file.display().to_string()),
+            "the refusal names the pid file: {error}"
+        );
+        assert!(
+            paths.pid_file.exists(),
+            "the unreadable record is left in place"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_live_foreign_pid_is_kept_for_retry() {

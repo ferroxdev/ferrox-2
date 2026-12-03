@@ -2770,6 +2770,31 @@ mod resolver_tests {
         }
     }
 
+    /// The highest `/126` has `base + span` wrapping to zero; a fixed loop must advance inside the
+    /// subnet instead of resetting to an occupied base until the counter runs out.
+    #[test]
+    fn a_highest_subnet_advances_past_an_occupied_base() {
+        let base = u128::MAX & !3u128;
+        let mut pool = FakePool {
+            family: Family::Aaaa,
+            base,
+            rooms: 2,
+            lru_size: 2,
+            by_name: HashMap::new(),
+            by_ip: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        };
+        let first = pool.place("held", 0).expect("the base address");
+        assert_eq!(first, IpAddr::V6(Ipv6Addr::from(base)));
+        let second = pool
+            .place("next", 0)
+            .expect("the next address after an occupied base");
+        assert_eq!(second, IpAddr::V6(Ipv6Addr::from(base + 1)));
+    }
+
     /// The slot pool is the queue pool at every request: three thousand draws over two hundred names on a pool of sixty-four, every address, every eviction and the whole recency order compared step for step.
     #[test]
     fn the_slot_pool_is_the_queue_pool_at_every_request() {

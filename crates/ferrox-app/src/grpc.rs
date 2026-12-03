@@ -6257,6 +6257,73 @@ mod tests {
         assert!(reader.eof);
     }
 
+    /// A terminal `HEADERS` over a partial message is the same refusal as `END_STREAM` on its `DATA`:
+    /// the trailers cannot turn a short body into a clean call.
+    #[test]
+    fn a_terminal_header_over_a_partial_message_delivers_nothing() {
+        let mut body = message(b"ping");
+        body.truncate(body.len() - 2);
+        let mut wire = frame(
+            T_HEADERS,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200"), ("content-type", "application/grpc")]),
+        );
+        wire.extend_from_slice(&frame(T_DATA, 0, 1, &body));
+        wire.extend_from_slice(&frame(
+            T_HEADERS,
+            F_END | F_END_HEADERS,
+            1,
+            &block_encode(&[("grpc-status", "0")]),
+        ));
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        let mut got = [0u8; 8];
+        let error = reader
+            .read(&mut got)
+            .expect_err("a terminal header over a partial message is not a delivery");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// The client has no gzip decoder, so advertising it invites a reply the lane cannot read.
+    #[test]
+    fn a_client_advertises_only_the_encoding_it_decodes() {
+        let calls = Calls::default();
+        let seen = Arc::clone(&calls.0);
+        let (reader, writer) = connect_split_with(
+            std::io::Cursor::new(Vec::new()),
+            calls,
+            "edge.example",
+            &GrpcSettings::path("/svc/tun"),
+        )
+        .expect("dials");
+        drop(reader);
+        drop(writer);
+        let chunks = seen.lock().expect("writes");
+        let mut decoder = Decoder::default();
+        let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for chunk in chunks.iter() {
+            if chunk.get(3) == Some(&T_HEADERS) {
+                decoder
+                    .decode(&chunk[9..], &mut |name, value| {
+                        headers.push((name.to_vec(), value.to_vec()));
+                    })
+                    .expect("decodes");
+            }
+        }
+        let accepted = headers
+            .iter()
+            .find(|(name, _)| name == b"grpc-accept-encoding")
+            .map(|(_, value)| value.as_slice());
+        assert_eq!(accepted, Some(b"identity".as_slice()));
+    }
+
     #[test]
     fn messages_frame_identically_at_every_chunk_size() {
         for max in [1usize, 2, 5, 6, 7, 8, 11, 16, 100, 16_384] {

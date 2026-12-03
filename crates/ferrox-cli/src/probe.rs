@@ -30,25 +30,28 @@ fn candidates() -> Vec<PathBuf> {
     }
 }
 
+fn curl_command(binary: &std::path::Path, args: &[String], timeout: u64) -> Command {
+    let timeout = timeout.to_string();
+    let mut command = Command::new(binary);
+    command.args(args).args([
+        "--noproxy",
+        "",
+        "--fail",
+        "--max-filesize",
+        "65536",
+        "--max-time",
+        &timeout,
+    ]);
+    command.stdin(Stdio::null()).stderr(Stdio::null());
+    command
+}
+
 fn curl(args: &[String], timeout: u64) -> String {
     for binary in candidates() {
         if binary.is_absolute() && !binary.exists() {
             continue;
         }
-        let output = Command::new(&binary)
-            .args(args)
-            .args([
-                "--noproxy",
-                "",
-                "--fail",
-                "--max-filesize",
-                "65536",
-                "--max-time",
-                &timeout.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
+        let output = curl_command(&binary, args, timeout).output();
         match output {
             Ok(output) if output.status.success() => {
                 return String::from_utf8_lossy(&output.stdout).into_owned();
@@ -106,4 +109,23 @@ pub fn carries_trace(answer: &str) -> bool {
     answer
         .lines()
         .any(|line| line.starts_with("ip=") || line.starts_with("loc="))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// curl reads `~/.curlrc` before its argv; `-q` must be the first argument to keep a local
+    /// configuration from changing a lane probe.
+    #[test]
+    fn curl_ignores_a_user_config_before_its_own_args() {
+        let command = curl_command(
+            std::path::Path::new("curl"),
+            &["-s".to_owned(), "https://example.com".to_owned()],
+            1,
+        );
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args.first().copied(), Some(OsStr::new("-q")));
+    }
 }

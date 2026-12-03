@@ -797,6 +797,47 @@ mod tests {
         }
     }
 
+    fn assignment(grant: &connectip::Assigned) -> Vec<u8> {
+        let mut body = Vec::new();
+        ferrox_core::foxy::frames::quic_varint(&mut body, grant.request_id);
+        body.push(grant.version);
+        body.extend_from_slice(grant.bytes());
+        body.push(grant.prefix);
+        body
+    }
+
+    /// A proxy may grant IPv4 and IPv6 in separate `ADDRESS_ASSIGN` capsules: the second family is
+    /// added to what the first granted rather than dropped because the list was no longer empty.
+    #[test]
+    fn a_later_address_assignment_adds_the_missing_family() {
+        let mut v4 = [0u8; 16];
+        v4[..4].copy_from_slice(&[192, 0, 2, 1]);
+        let mut v6 = [0u8; 16];
+        v6.copy_from_slice(&std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        let mut client = bare_client();
+        let first = connectip::Assigned {
+            request_id: 0,
+            version: 4,
+            address: v4,
+            prefix: 32,
+        };
+        client.handle(connectip::Capsule::AddressAssign(&assignment(&first)));
+        let second = connectip::Assigned {
+            request_id: 0,
+            version: 6,
+            address: v6,
+            prefix: 128,
+        };
+        client.handle(connectip::Capsule::AddressAssign(&assignment(&second)));
+        assert_eq!(
+            client.addresses,
+            vec![
+                "192.0.2.1".parse().expect("a v4 address"),
+                "2001:db8::1".parse().expect("a v6 address"),
+            ]
+        );
+    }
+
     /// The count and byte caps both bound datagrams held before the stack attaches.
     #[test]
     fn a_pre_stack_datagram_flood_is_bounded() {
