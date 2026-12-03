@@ -2719,7 +2719,7 @@ mod hex_cost {
             let mut rng = super::MediaRng {
                 state: std::hint::black_box(seed),
             };
-            total = total.wrapping_add(rng.id().len());
+            total = total.wrapping_add(std::hint::black_box(rng.id()).len());
         }
         total
     }
@@ -2731,7 +2731,7 @@ mod hex_cost {
             let mut rng = super::MediaRng {
                 state: std::hint::black_box(seed),
             };
-            total = total.wrapping_add(old_id(&mut rng).len());
+            total = total.wrapping_add(std::hint::black_box(old_id(&mut rng)).len());
         }
         total
     }
@@ -2740,7 +2740,9 @@ mod hex_cost {
     fn label_fast(bytes: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(super::label_hex(std::hint::black_box(bytes)).len());
+            total = total.wrapping_add(
+                std::hint::black_box(super::label_hex(std::hint::black_box(bytes))).len(),
+            );
         }
         total
     }
@@ -2749,7 +2751,8 @@ mod hex_cost {
     fn label_old(bytes: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(old_label(std::hint::black_box(bytes)).len());
+            total = total
+                .wrapping_add(std::hint::black_box(old_label(std::hint::black_box(bytes))).len());
         }
         total
     }

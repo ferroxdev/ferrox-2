@@ -471,8 +471,6 @@ carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_
 carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::id_old
 carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::label_fast
 carrier-psiphon  psiphon_webrtc::hex_cost::the_media_ids_cost_the_table  ferrox_app::psiphon_webrtc::hex_cost::label_old
-carrier-psiphon  psiphon_dns::case_table_cost::the_table_fast_costs_the_table  ferrox_app::psiphon_dns::case_table_cost::the_table_fast_costs_the_table
-carrier-psiphon  psiphon_dns::case_table_cost::the_table_old_costs_the_table  ferrox_app::psiphon_dns::case_table_cost::the_table_old_costs_the_table
 engine-api  xray_pb::hex_cost::the_hex_fast_costs_the_table  ferrox_app::xray_pb::hex_cost::the_hex_fast_costs_the_table
 engine-api  xray_pb::hex_cost::the_hex_old_costs_the_table  ferrox_app::xray_pb::hex_cost::the_hex_old_costs_the_table
 engine-api  zerotrust::decode_cost::the_query_decode_costs_the_plain_copy  ferrox_app::zerotrust::decode_cost::decode_fast
@@ -483,5 +481,5 @@ hex  hex::tests::the_encode_fast_costs_the_validation  ferrox_core::hex::tests::
 hex  hex::tests::the_encode_old_costs_the_validation  ferrox_core::hex::tests::the_encode_old_costs_the_validation
 hex  hex::tests::the_encode_into_fast_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_fast_costs_the_capacity_check
 hex  hex::tests::the_encode_into_old_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_old_costs_the_capacity_check
-engine-api  accesslog::braced_cost::the_control_escape_fast_costs_the_format  ferrox_app::accesslog::braced_cost::the_control_escape_fast_costs_the_format
-engine-api  accesslog::braced_cost::the_control_escape_old_costs_the_format  ferrox_app::accesslog::braced_cost::the_control_escape_old_costs_the_format
+hex  hex::tests::the_decode_fast_costs_the_push  ferrox_core::hex::tests::the_decode_fast_costs_the_push
+hex  hex::tests::the_decode_old_costs_the_push  ferrox_core::hex::tests::the_decode_old_costs_the_push

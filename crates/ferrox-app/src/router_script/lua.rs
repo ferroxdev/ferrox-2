@@ -2106,7 +2106,9 @@ mod mask_cost {
     fn mask_fast(bytes: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(super::mask_hex(std::hint::black_box(bytes)).len());
+            total = total.wrapping_add(
+                std::hint::black_box(super::mask_hex(std::hint::black_box(bytes))).len(),
+            );
         }
         total
     }
@@ -2115,7 +2117,8 @@ mod mask_cost {
     fn mask_old(bytes: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(old_mask(std::hint::black_box(bytes)).len());
+            total = total
+                .wrapping_add(std::hint::black_box(old_mask(std::hint::black_box(bytes))).len());
         }
         total
     }

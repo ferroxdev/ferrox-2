@@ -12385,7 +12385,8 @@ mod hex_cost {
     fn hex_fast(bytes: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(super::hex(std::hint::black_box(bytes)).len());
+            total = total
+                .wrapping_add(std::hint::black_box(super::hex(std::hint::black_box(bytes))).len());
         }
         total
     }
@@ -12394,7 +12395,8 @@ mod hex_cost {
     fn hex_old(bytes: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(old_hex(std::hint::black_box(bytes)).len());
+            total = total
+                .wrapping_add(std::hint::black_box(old_hex(std::hint::black_box(bytes))).len());
         }
         total
     }

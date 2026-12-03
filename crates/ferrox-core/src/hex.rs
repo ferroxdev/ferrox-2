@@ -61,13 +61,18 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_chunks::<2>().0 {
-        let hi = VALUES[usize::from(pair[0])];
-        let lo = VALUES[usize::from(pair[1])];
-        if (hi | lo) == 0xFF {
-            return None;
+    // SAFETY: capacity is one slot per pair, and a bad pair returns before committing the length.
+    unsafe {
+        let dst = out.as_mut_ptr();
+        for (index, pair) in text.as_chunks::<2>().0.iter().enumerate() {
+            let hi = VALUES[usize::from(pair[0])];
+            let lo = VALUES[usize::from(pair[1])];
+            if (hi | lo) == 0xFF {
+                return None;
+            }
+            dst.add(index).write((hi << 4) | lo);
         }
-        out.push((hi << 4) | lo);
+        out.set_len(text.len() / 2);
     }
     Some(out)
 }
@@ -152,7 +157,7 @@ mod tests {
         for _ in 0..rounds {
             out.clear();
             encode_into(std::hint::black_box(buf), &mut out);
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(std::hint::black_box(&out).len());
         }
         total
     }
@@ -172,7 +177,7 @@ mod tests {
                     }));
                 }
             }
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(std::hint::black_box(&out).len());
         }
         total
     }
@@ -225,7 +230,8 @@ mod tests {
         let bytes: Vec<u8> = (0..128u8).collect();
         let mut total = 0usize;
         for _ in 0..8 {
-            total = total.wrapping_add(encode(std::hint::black_box(&bytes)).len());
+            total = total
+                .wrapping_add(std::hint::black_box(encode(std::hint::black_box(&bytes))).len());
         }
         assert_eq!(total, 2048);
     }
@@ -239,7 +245,8 @@ mod tests {
             for &byte in std::hint::black_box(&bytes) {
                 out.extend_from_slice(&PAIRS[usize::from(byte) * 2..][..2]);
             }
-            total = total.wrapping_add(String::from_utf8(out).expect("hex").len());
+            total = total
+                .wrapping_add(std::hint::black_box(String::from_utf8(out).expect("hex")).len());
         }
         assert_eq!(total, 2048);
     }
@@ -252,7 +259,7 @@ mod tests {
         for _ in 0..8 {
             out.clear();
             encode_into(std::hint::black_box(&bytes), &mut out);
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(std::hint::black_box(&out).len());
         }
         assert_eq!(total, 2048);
     }
@@ -267,8 +274,41 @@ mod tests {
             for &byte in std::hint::black_box(&bytes) {
                 out.extend_from_slice(&PAIRS[usize::from(byte) * 2..][..2]);
             }
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(std::hint::black_box(&out).len());
         }
         assert_eq!(total, 2048);
+    }
+
+    #[test]
+    fn the_decode_fast_costs_the_push() {
+        let text = encode(&(0..128u8).collect::<Vec<_>>());
+        let mut total = 0usize;
+        for _ in 0..8 {
+            total = total.wrapping_add(
+                std::hint::black_box(decode(std::hint::black_box(text.as_bytes())))
+                    .unwrap()
+                    .len(),
+            );
+        }
+        assert_eq!(total, 1024);
+    }
+
+    #[test]
+    fn the_decode_old_costs_the_push() {
+        let text = encode(&(0..128u8).collect::<Vec<_>>());
+        let mut total = 0usize;
+        for _ in 0..8 {
+            let mut out = Vec::with_capacity(text.len() / 2);
+            for pair in std::hint::black_box(text.as_bytes()).as_chunks::<2>().0 {
+                let hi = VALUES[usize::from(pair[0])];
+                let lo = VALUES[usize::from(pair[1])];
+                if (hi | lo) == 0xFF {
+                    break;
+                }
+                out.push((hi << 4) | lo);
+            }
+            total = total.wrapping_add(std::hint::black_box(out).len());
+        }
+        assert_eq!(total, 1024);
     }
 }

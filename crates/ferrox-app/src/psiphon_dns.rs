@@ -1193,31 +1193,6 @@ impl CasingBits {
     }
 }
 
-const fn case_table(upper: bool) -> [u8; 256] {
-    let mut table = [0u8; 256];
-    let mut byte = 0usize;
-    while byte < 256 {
-        table[byte] = byte as u8;
-        byte += 1;
-    }
-    let mut letter = 0u8;
-    while letter < 26 {
-        if upper {
-            table[(b'a' + letter) as usize] = b'A' + letter;
-        } else {
-            table[(b'A' + letter) as usize] = b'a' + letter;
-        }
-        letter += 1;
-    }
-    table
-}
-
-const CASED: [[u8; 256]; 2] = [case_table(false), case_table(true)];
-
-fn cased(byte: u8, upper: bool) -> u8 {
-    CASED[upper as usize][usize::from(byte)]
-}
-
 /// Build the query, optionally with EDNS0 and randomized QNAME casing.
 fn query_packet(
     id: [u8; 2],
@@ -1247,7 +1222,12 @@ fn query_packet(
         packet.push(length);
         if casing {
             for byte in label.bytes() {
-                packet.push(cased(byte, bits.next()));
+                let upper = bits.next();
+                packet.push(if upper {
+                    byte.to_ascii_uppercase()
+                } else {
+                    byte.to_ascii_lowercase()
+                });
             }
         } else {
             packet.extend_from_slice(label.as_bytes());
@@ -2489,66 +2469,5 @@ mod casing_cost {
             bits.next();
         }
         assert_eq!(bits.at + usize::from(bits.bit > 0), label.len().div_ceil(8));
-    }
-}
-
-#[cfg(test)]
-mod case_table_cost {
-    fn old_cased(byte: u8, upper: bool) -> u8 {
-        if upper {
-            byte.to_ascii_uppercase()
-        } else {
-            byte.to_ascii_lowercase()
-        }
-    }
-
-    #[inline(never)]
-    fn table_fast(label: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut bits = super::CasingBits::new([0xa5; 32]);
-            let mut out = Vec::with_capacity(label.len());
-            for byte in std::hint::black_box(label).bytes() {
-                out.push(super::cased(byte, bits.next()));
-            }
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn table_old(label: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut bits = super::CasingBits::new([0xa5; 32]);
-            let mut out = Vec::with_capacity(label.len());
-            for byte in std::hint::black_box(label).bytes() {
-                out.push(old_cased(byte, bits.next()));
-            }
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_qname_casing_costs_the_table() {
-        let label = "a-long-qname-label-for-casing.example.com";
-        assert_eq!(table_fast(label, 4), table_old(label, 4));
-        for byte in 0..=255u8 {
-            assert_eq!(super::cased(byte, true), old_cased(byte, true));
-            assert_eq!(super::cased(byte, false), old_cased(byte, false));
-        }
-    }
-
-    #[test]
-    fn the_table_fast_costs_the_table() {
-        let label = "a-long-qname-label-for-casing.example.com";
-        assert_eq!(table_fast(label, 4), label.len() * 4);
-    }
-
-    #[test]
-    fn the_table_old_costs_the_table() {
-        let label = "a-long-qname-label-for-casing.example.com";
-        assert_eq!(table_old(label, 4), label.len() * 4);
     }
 }
