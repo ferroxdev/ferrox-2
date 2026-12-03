@@ -1402,8 +1402,9 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             let value = String::from_utf8_lossy(value).into_owned();
             if name.eq_ignore_ascii_case("transfer-encoding")
                 && value
-                    .split(',')
-                    .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+                    .as_bytes()
+                    .windows(7)
+                    .any(|window| window.eq_ignore_ascii_case(b"chunked"))
             {
                 chunked = true;
             } else if name.eq_ignore_ascii_case("content-length") {
@@ -3371,10 +3372,10 @@ mod tests {
     }
 
     #[test]
-    fn a_transfer_encoding_token_is_matched_whole() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\nbody";
-        let response = parse_origin_response(raw, "GET").expect("a response");
-        assert_eq!(response.body, b"body");
+    fn a_transfer_coding_beside_chunked_is_not_forwarded_as_identity() {
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        assert!(parse_origin_response(raw, "GET").is_none());
     }
 
     #[test]
