@@ -87,6 +87,15 @@ struct InFlight {
     saturated: bool,
 }
 
+/// The POST slot a worker owns: dropped on every exit, including an unwind, so a panicking diagnostic cannot leave the notifier saturated.
+struct Posting(Arc<Webhook>);
+
+impl Drop for Posting {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 /// The facts a matched flow hands the event, as the reference's `buildEvent` reads them. A destination
 /// or original the flow does not name is null, which is what a tested context's event carries.
 pub(crate) struct Event<'a> {
@@ -188,8 +197,8 @@ impl Webhook {
         if let Err(error) = std::thread::Builder::new()
             .name("webhook".to_owned())
             .spawn(move || {
+                let _posting = Posting(Arc::clone(&webhook));
                 webhook.post(&body);
-                webhook.release();
             })
         {
             self.release();
@@ -413,6 +422,15 @@ impl Webhook {
         }
         if let Some(path) = &self.socket {
             return dial_socket(path, left(deadline));
+        }
+        if let Ok(ip) = url
+            .host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+        {
+            let addr = std::net::SocketAddr::new(ip, url.port);
+            return crate::conn::connect(&Target::Ip(addr), left(deadline))
+                .map_err(|error| format!("{addr}: {error}"));
         }
         let mut last = format!("{} resolved to no address", url.host);
         let host = url.host.clone();
@@ -906,6 +924,43 @@ mod tests {
     fn notifier(url: &str) -> Arc<Webhook> {
         let field = crate::json::parse(&format!(r#"{{"url":"{url}"}}"#)).expect("json");
         parse(&field).expect("parses").expect("a notifier")
+    }
+
+    /// The POST slot is returned by the guard's drop even when the diagnostic unwinds, so one panic
+    /// cannot leave the notifier saturated for the rest of the process.
+    #[test]
+    fn a_panicking_post_returns_its_slot() {
+        let webhook = notifier("http://127.0.0.1:9/hook");
+        assert!(webhook.acquire(), "the first slot is free");
+        let held = Arc::clone(&webhook);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _posting = Posting(held);
+            panic!("the diagnostic panics");
+        }));
+        assert!(unwound.is_err(), "the closure panicked");
+        let state = webhook.in_flight.lock().expect("in flight");
+        assert_eq!(state.active, 0, "the slot is released on unwind");
+    }
+
+    /// A numeric host needs no name resolution, so a saturated resolver table must not stop it.
+    #[test]
+    fn a_numeric_host_dials_without_a_resolver_slot() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let acceptor = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let mut slots = Vec::new();
+        while let Some(slot) = ResolverSlot::acquire() {
+            slots.push(slot);
+        }
+        assert_eq!(slots.len(), MAX_IN_FLIGHT, "every resolver slot is held");
+        let webhook = notifier(&format!("http://127.0.0.1:{port}/hook"));
+        let url = HttpUrl::parse(&webhook.url).expect("parses");
+        let dialed = webhook.dial(&url, Instant::now() + Duration::from_secs(5));
+        assert!(dialed.is_ok(), "a numeric host needs no resolution");
+        drop(slots);
+        acceptor.join().expect("acceptor");
     }
 
     #[test]

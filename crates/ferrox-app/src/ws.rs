@@ -75,17 +75,17 @@ fn apply_mask(buf: &mut [u8], mask: [u8; 4]) {
 /// The masked write's staging fill: the payload is read once and its masked bytes are written once, by the same rungs that unmask in place — a `ymm` per thirty-two bytes where the host reports `avx2`, the sixteen-byte ladder under it. The two-pass shape this replaces walked the same bytes three times: a memcpy's read and write, then the mask's own read-modify-write.
 #[allow(
     clippy::uninit_vec,
-    reason = "the ladder fills the extended bytes on every rung before this returns"
+    reason = "the ladder fills the spare capacity through its pointer before the length counts it"
 )]
 fn mask_copy(frame: &mut Vec<u8>, src: &[u8], mask: [u8; 4]) {
     frame.reserve(src.len());
     let base = frame.len();
-    // SAFETY: the ladder below writes every extended byte from `src` before this returns, on every rung.
+    // SAFETY: `reserve` leaves `src.len()` writable bytes past `base`, disjoint from the live-immutable `src` when the caller stages a separate buffer.
+    let dst = unsafe { frame.as_mut_ptr().add(base) };
+    // SAFETY: `dst` names that spare capacity, and the ladder writes every byte from `src` before the length counts them.
+    unsafe { mask_wide_dispatch(src.as_ptr(), dst, src.len(), mask) };
+    // SAFETY: every byte in `base..base + src.len()` was initialised by the ladder.
     unsafe { frame.set_len(base + src.len()) };
-    let (_filled, rest) = frame.split_at_mut(base);
-    debug_assert_eq!(rest.len(), src.len());
-    // SAFETY: `rest` is exactly `src.len()` fresh bytes disjoint from the live-immutable `src`, and the ladder reads each chunk before storing that same chunk.
-    unsafe { mask_wide_dispatch(src.as_ptr(), rest.as_mut_ptr(), src.len(), mask) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -460,13 +460,24 @@ impl<R: Read> WsReader<R> {
     }
 
     /// One complete frame parsed out of the window, or `None` when the bytes are not there.
+    #[allow(clippy::too_many_lines)]
     fn frame(&mut self, fill: bool) -> std::io::Result<Option<Frame>> {
         loop {
             let at = self.at;
             let avail = self.have.len() - at;
             if avail < 2 {
-                if !fill || self.eof || !self.pull()? {
+                if !fill {
                     return Ok(None);
+                }
+                if self.eof || !self.pull()? {
+                    return if avail > 0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "websocket frame header ended early",
+                        ))
+                    } else {
+                        Ok(None)
+                    };
                 }
                 continue;
             }
@@ -495,8 +506,14 @@ impl<R: Read> WsReader<R> {
             };
             let head_len = 2 + ext_len + usize::from(masked) * 4;
             if avail < head_len {
-                if !fill || self.eof || !self.pull()? {
+                if !fill {
                     return Ok(None);
+                }
+                if self.eof || !self.pull()? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "websocket frame header ended early",
+                    ));
                 }
                 continue;
             }
@@ -527,8 +544,14 @@ impl<R: Read> WsReader<R> {
                 ));
             }
             if avail < head_len + len {
-                if !fill || self.eof || !self.pull()? {
+                if !fill {
                     return Ok(None);
+                }
+                if self.eof || !self.pull()? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "websocket frame ended early",
+                    ));
                 }
                 continue;
             }
@@ -1140,7 +1163,7 @@ fn check_request<'a>(head: &'a [u8], path: &str) -> Option<Upgrade<'a>> {
         ],
     );
     let key = key?;
-    if key.is_empty()
+    if ferrox_core::b64::decode(key.as_bytes()).is_none_or(|key| key.len() != 16)
         || !has_token(text, "upgrade", "websocket")
         || !has_token(text, "connection", "upgrade")
         || version != Some("13")
@@ -2051,6 +2074,70 @@ mod tests {
         );
         assert_eq!(&buf[..n], &[0x33u8; 300]);
         assert_eq!(reader.reads(), 1);
+    }
+
+    fn reader_for_frames(frames: Vec<u8>) -> WsReader<std::io::Cursor<Vec<u8>>> {
+        WsReader {
+            read: std::io::Cursor::new(frames),
+            shared: Arc::new(Shared {
+                stream: Mutex::new(Box::new(Sink::default())),
+                closed: AtomicBool::new(false),
+                open: AtomicUsize::new(0),
+                cut: AtomicUsize::new(0),
+                pending: Mutex::new(Vec::new()),
+                masked: false,
+            }),
+            have: Vec::new(),
+            have_init: 0,
+            at: 0,
+            msg_end: 0,
+            early: Vec::new(),
+            eat: 0,
+            eof: false,
+            coalesce: false,
+            assembling: false,
+            handshake: None,
+            deferred: None,
+            reads: 0,
+        }
+    }
+
+    /// A stream that stops inside a frame's payload is a truncation, not the message it promised.
+    #[test]
+    fn a_frame_that_ends_inside_its_payload_is_an_error() {
+        let mut wire = vec![0x80 | OP_DATA, 5];
+        wire.extend_from_slice(&[0xAA; 3]);
+        let mut reader = reader_for_frames(wire);
+        let mut buf = [0u8; 16];
+        let error = reader.read(&mut buf).expect_err("the payload is short");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A head cut after its first byte is a truncation too, so the reader cannot pass it off as a clean end.
+    #[test]
+    fn a_frame_head_that_ends_after_one_byte_is_an_error() {
+        let mut reader = reader_for_frames(vec![0x80 | OP_DATA]);
+        let mut buf = [0u8; 16];
+        let error = reader.read(&mut buf).expect_err("the head is short");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A handshake key is base64 for exactly sixteen bytes; anything else cannot be the nonce the
+    /// accept hash names, so it must not upgrade.
+    #[test]
+    fn a_handshake_key_that_is_not_sixteen_bytes_is_refused() {
+        const HEAD: &str = "GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: cGluZw\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        assert!(
+            check_request(HEAD.as_bytes(), "/tunnel").is_some(),
+            "the sample key is the sixteen-byte nonce"
+        );
+        for bad in ["AAAA", "dGhlIHNhbXBsZSBub25j"] {
+            let head = HEAD.replace("dGhlIHNhbXBsZSBub25jZQ==", bad);
+            assert!(
+                check_request(head.as_bytes(), "/tunnel").is_none(),
+                "`{bad}` is not a sixteen-byte nonce"
+            );
+        }
     }
 
     /// Ready data must leave before a buffered control reply, and a fragmented message must keep its offsets and answer its ping once across reads.

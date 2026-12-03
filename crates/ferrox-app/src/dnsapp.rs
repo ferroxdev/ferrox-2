@@ -420,6 +420,42 @@ pub(crate) struct Resolver {
     pool: OnceLock<Arc<Pool>>,
 }
 
+/// A UDP reply that matches the query and sets `TC`, even when its answer section is too short to parse, so the resolver retries it over TCP.
+fn truncated_reply(query: &[u8], answer: &[u8]) -> bool {
+    if query.len() < 12 || answer.len() < 12 {
+        return false;
+    }
+    if answer[..2] != query[..2] || answer[4..6] != query[4..6] {
+        return false;
+    }
+    if answer[2] & 0x80 == 0 || answer[2] & 0x02 == 0 {
+        return false;
+    }
+    let Some(end) = question_end(query) else {
+        return false;
+    };
+    answer.len() >= end && answer[12..end] == query[12..end]
+}
+
+fn question_end(msg: &[u8]) -> Option<usize> {
+    let mut at = 12;
+    loop {
+        let len = usize::from(*msg.get(at)?);
+        if len == 0 {
+            at += 1;
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        at = at.checked_add(1 + len)?;
+        if at > msg.len() {
+            return None;
+        }
+    }
+    at.checked_add(4).filter(|end| *end <= msg.len())
+}
+
 impl Resolver {
     /// The built resolver a root config names, or `None` when the config has
     /// no `dns` block. A block with no servers is the reference's localhost
@@ -1235,7 +1271,9 @@ impl Resolver {
                 let Ok(answer) = routed else {
                     return Lookup::Failed;
                 };
-                if parse_answer(&answer).is_some_and(|answer| answer.truncated) {
+                if parse_answer(&answer).is_some_and(|answer| answer.truncated)
+                    || truncated_reply(&query, &answer)
+                {
                     let timeout = system_budget(server.timeout);
                     if timeout.is_zero() {
                         return Lookup::Failed;
@@ -2332,6 +2370,73 @@ mod resolver_tests {
 
     fn root(text: &str) -> Json {
         crate::json::parse(text).expect("config")
+    }
+
+    /// A `TC` reply is retried over TCP even when its answer section is too short to parse, because
+    /// the truncation is what the header says and the parser never gets to see a record.
+    #[test]
+    fn a_truncated_reply_is_recognised_without_a_parseable_answer() {
+        let query = build_query(7, b"example.com", 1, None).expect("query");
+        let end = question_end(&query).expect("question end");
+        let mut reply = query[..end].to_vec();
+        reply[2] |= 0x82;
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert!(
+            truncated_reply(&query, &reply),
+            "the TC bit and the echoed question are enough"
+        );
+        let mut other = reply.clone();
+        other[0] ^= 0xff;
+        assert!(
+            !truncated_reply(&query, &other),
+            "another transaction is not this reply"
+        );
+    }
+
+    /// The resolver follows a truncated UDP reply to TCP on the same endpoint, so a short answer
+    /// section that fails to parse still yields the records the TCP server sends.
+    #[test]
+    fn a_truncated_udp_reply_retries_over_tcp() {
+        use std::io::{Read as _, Write as _};
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+        udp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let port = udp.local_addr().expect("addr").port();
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", port)).expect("tcp on the same port");
+        let udp_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (len, peer) = udp.recv_from(&mut buf).expect("query");
+            let end = question_end(&buf[..len]).expect("question end");
+            let mut reply = buf[..end].to_vec();
+            reply[2] |= 0x82;
+            reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+            udp.send_to(&reply, peer).expect("truncated reply");
+        });
+        let tcp_thread = std::thread::spawn(move || {
+            let (mut stream, _) = tcp.accept().expect("accepts");
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).expect("length");
+            let mut query = vec![0u8; usize::from(u16::from_be_bytes(head))];
+            stream.read_exact(&mut query).expect("query");
+            let question = parse_query(&query).expect("question");
+            let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 9]]).expect("answer");
+            stream
+                .write_all(&(answer.len() as u16).to_be_bytes())
+                .expect("length");
+            stream.write_all(&answer).expect("answer");
+        });
+        let resolver = Arc::new(
+            Resolver::from_root(&root(&format!(
+                r#"{{"dns":{{"queryStrategy":"UseIPv4","servers":["udp://127.0.0.1:{port}"]}}}}"#
+            )))
+            .expect("resolver")
+            .expect("configured"),
+        );
+        let (ips, _) = resolver.lookup("example.com").expect("tcp retry answers");
+        assert_eq!(ips, vec!["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        udp_thread.join().expect("udp");
+        tcp_thread.join().expect("tcp");
     }
 
     fn tun_root(mode: &str, address: &str) -> Json {

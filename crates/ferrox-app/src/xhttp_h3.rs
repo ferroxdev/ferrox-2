@@ -603,6 +603,7 @@ impl H3Reader {
                 continue;
             }
             if self.ended {
+                self.finish()?;
                 return Ok(0);
             }
             self.parse()?;

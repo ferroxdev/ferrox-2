@@ -1024,6 +1024,17 @@ pub(crate) fn connect(
                 .ok_or_else(|| format!("ech: {host} resolved to nothing"))?,
         },
     };
+    if let Some(options) = options
+        && options.dialer_proxy().is_some()
+    {
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| format!("ech: connect {addr}: deadline exceeded during resolution"))?;
+        return options
+            .connect_edge(addr, remaining)
+            .map_err(|e| format!("ech: connect {addr}: {e}"));
+    }
     let socket = Socket::new(domain_of(addr), Type::STREAM, Some(Protocol::TCP))
         .map_err(|e| format!("ech: tcp socket: {e}"))?;
     if let Some(options) = options {
@@ -1517,6 +1528,16 @@ mod tests {
     fn refused(text: &str) -> String {
         let json = crate::json::parse(text).expect("parses");
         parse(Some(&json)).expect_err("refuses")
+    }
+
+    /// A DNS transport with a `dialerProxy` dials through that outbound, so a missing handler is
+    /// reported as a proxy failure rather than silently leaking a direct connection.
+    #[test]
+    fn a_dialer_proxy_owns_the_ech_tcp_dial() {
+        let options = parsed(r#"{"dialerProxy":"missing"}"#);
+        let error = connect(Some(&options), "127.0.0.1", 1, Duration::from_secs(1))
+            .expect_err("no outbound handler is installed");
+        assert!(error.contains("dialerProxy"), "{error}");
     }
 
     #[test]

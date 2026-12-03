@@ -2336,6 +2336,10 @@ pub(crate) fn read_proxy_header(
         return Err(bad_proxy("the PROXY v2 header names an unknown command"));
     }
     let family = head[1] >> 4;
+    let transport = head[1] & 0x0f;
+    if matches!(family, 1 | 2) && transport > 2 {
+        return Err(bad_proxy("the PROXY v2 header names an unknown transport"));
+    }
     match family {
         0 | 3 => Ok(None),
         1 if body.len() >= 12 => {
@@ -5016,6 +5020,27 @@ mod winunix {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
+
+    /// A v2 header that sets the `AF_INET` family but a transport nibble above UDP names no
+    /// transport this proxy reads, so the address behind it must not be trusted.
+    #[test]
+    fn a_proxy_v2_header_with_an_unknown_transport_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let writer = std::thread::spawn(move || {
+            let mut peer = std::net::TcpStream::connect(addr).expect("connects");
+            let mut header = Vec::from(&b"\r\n\r\n\0\r\nQUIT\n"[..]);
+            header.extend_from_slice(&[0x21, 0x13, 0, 12]);
+            header.extend_from_slice(&[127, 0, 0, 1, 192, 0, 2, 1, 0x1f, 0x90, 0x1f, 0x91]);
+            peer.write_all(&header).expect("writes");
+        });
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut conn: Connection = stream.into();
+        let error = read_proxy_header(&mut conn, std::time::Duration::from_secs(1))
+            .expect_err("transport 3 is neither stream nor datagram");
+        writer.join().expect("writer");
+        assert!(error.to_string().contains("transport"), "{error}");
+    }
 
     #[cfg(windows)]
     #[test]
