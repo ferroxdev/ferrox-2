@@ -4737,46 +4737,6 @@ mod tests {
             "HTTP/3 control stream type 0 precedes the SETTINGS frame"
         );
     }
-}
-
-#[cfg(test)]
-mod escape_cost {
-    #[inline(never)]
-    fn escape_fast(text: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::html_escape(std::hint::black_box(text)).len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn escape_old(text: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let text = std::hint::black_box(text);
-            let mut out = String::with_capacity(text.len());
-            for ch in text.chars() {
-                match ch {
-                    '&' => out.push_str("&amp;"),
-                    '<' => out.push_str("&lt;"),
-                    '>' => out.push_str("&gt;"),
-                    '"' => out.push_str("&quot;"),
-                    other => out.push(other),
-                }
-            }
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_plain_listing_name_costs_the_copy() {
-        let plain = "a plain directory entry with no markup ".repeat(8);
-        assert_eq!(escape_fast(&plain, 4), escape_old(&plain, 4));
-        let escaped = "<a href=\"x\">&</a>".repeat(8);
-        assert_eq!(escape_fast(&escaped, 4), escape_old(&escaped, 4));
-    }
 
     fn h3_varint(bytes: &[u8]) -> Option<(u64, usize)> {
         let first = *bytes.first()?;
@@ -4872,5 +4832,45 @@ mod escape_cost {
                 .any(|(name, _)| name.eq_ignore_ascii_case(b"x-private")),
             "{fields:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod escape_cost {
+    #[inline(never)]
+    fn escape_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::html_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_plain_listing_name_costs_the_copy() {
+        let plain = "a plain directory entry with no markup ".repeat(8);
+        assert_eq!(escape_fast(&plain, 4), escape_old(&plain, 4));
+        let escaped = "<a href=\"x\">&</a>".repeat(8);
+        assert_eq!(escape_fast(&escaped, 4), escape_old(&escaped, 4));
     }
 }
