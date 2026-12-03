@@ -972,10 +972,12 @@ dependencies = [
  "snow",
  "socket2",
  "str0m",
+ "time",
  "toml",
  "tun-rs",
  "windows-sys 0.61.2",
  "x25519-dalek",
+ "x509-parser",
  "zeroize",
 ]
 

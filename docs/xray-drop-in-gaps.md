@@ -121,15 +121,23 @@ These are rows the matrix marks partial or that code shows are incomplete:
 ## 4. Tooling gap (CLI, not config execution)
 
 `crates/ferrox-app/src/main.rs` dispatches `run`, `version`, `x25519`, `uuid`,
-`base64`, `mldsa65`, `mlkem768`, `wg`, `vlessenc`, `check`, `mint-foxy-pass`,
-`browser-login`, `warp-register`, `edges` and the `psiphon-*` commands. `uuid`,
-`base64`, `mldsa65`, `mlkem768`, `wg` and `vlessenc` now ship, gated by
+`base64`, `mldsa65`, `mlkem768`, `wg`, `vlessenc`, `tls`, `check`,
+`mint-foxy-pass`, `browser-login`, `warp-register`, `edges` and the
+`psiphon-*` commands. `uuid`, `base64`, `mldsa65`, `mlkem768`, `wg`, `vlessenc`
+and the `tls` group (`cert`, `hash`, `ping`, `ech`) now ship, gated by
 `cli_util::tests`, `pq_keys::tests` (the `mlkem768` client key is pinned to Go's
 `crypto/mlkem`), `wg_keys::tests` (the `wg` public key is pinned to Go's
-`crypto/ecdh`) and `vlessenc::tests` (the pair reuses those two primitives).
-Xray's remaining utility subcommands are absent: **`api`**, **`convert`**,
-**`tls`**, **`lua`**. None of these is needed to run a config,
-so they do not break drop-in execution; they are a drop-in *CLI* surface gap.
+`crypto/ecdh`), `vlessenc::tests` (the pair reuses those two primitives) and
+`tls_tool::tests` (the ECH config and key buffers are pinned to xray's Go
+encoder for a fixed private key; the `cert` fields, the `hash` layout and a
+loopback `ping` handshake are covered). `cert` writes the PKCS#8 key under
+`PRIVATE KEY`, not the reference's `RSA PRIVATE KEY`: the reference labels an
+ECDSA PKCS#8 key as RSA, which its own parser tolerates and label-driven
+parsers do not. Xray's remaining utility subcommands are absent: **`api`** and
+**`convert`**. `lua` is not one of them: at the pin its registrar lines are
+commented out (`main/commands/all/commands.go`), so xray does not expose it
+either. None of the remaining two is needed to run a config, so they do not
+break drop-in execution; they are a drop-in *CLI* surface gap.
 
 ## 5. Repository prose reconciled
 
@@ -165,6 +173,7 @@ Each item names the checker that proves it:
 4. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
 5. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
 6. **CLI utility subcommands.** `uuid`, `base64`, `mldsa65`, `mlkem768`,
-   `wg` and `vlessenc` ship, gated by `cli_util::tests`, `pq_keys::tests`,
-   `wg_keys::tests` and `vlessenc::tests`; `api`, `convert`, `tls` and `lua`
-   remain, each needing a smoke test; none gates config execution.
+   `wg`, `vlessenc` and `tls` ship, gated by `cli_util::tests`,
+   `pq_keys::tests`, `wg_keys::tests`, `vlessenc::tests` and `tls_tool::tests`;
+   `api` and `convert` remain, each needing a smoke test; none gates config
+   execution.
