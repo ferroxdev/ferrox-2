@@ -1135,5 +1135,18 @@ mod tests {
         assert!(!sniff_utp(&packet));
         packet[1] = 0;
         assert!(sniff_utp(&packet));
+        let mut payload = packet.to_vec();
+        payload.extend_from_slice(&[1, 2, 3]);
+        assert!(
+            sniff_utp(&payload),
+            "a base header without extensions carries its payload"
+        );
+        let mut missing = packet.to_vec();
+        missing[1] = 1;
+        missing.push(0);
+        assert!(
+            !sniff_utp(&missing),
+            "the announced extension header is short"
+        );
     }
 }
