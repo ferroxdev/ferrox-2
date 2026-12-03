@@ -822,10 +822,10 @@ impl WireGuardOut {
     /// Publish one answer, keeping a fresh positive entry a concurrent query installed while this
     /// one was still waiting: a late negative must not replace a usable address list.
     fn remember(&self, key: String, addrs: &Arc<[IpAddr]>, ttl: u32) {
-        let now = Instant::now();
         let Ok(mut cache) = self.resolved.lock() else {
             return;
         };
+        let now = Instant::now();
         if addrs.is_empty()
             && cache
                 .get(&key)
