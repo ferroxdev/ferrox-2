@@ -7490,7 +7490,7 @@ mod tests {
     fn a_path_mtu_report_cannot_shrink_a_replacement_flow() {
         let (device_end, _peer) = unix_socketpair().unwrap();
         let device = Device::from_handle(device_end, DEFAULT_MTU);
-        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
         let key = FlowKey {
             source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             source_port: 44444,
