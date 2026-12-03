@@ -382,18 +382,22 @@ impl Client {
     fn handle(&mut self, capsule: connectip::Capsule<'_>) -> Option<Vec<u8>> {
         match capsule {
             connectip::Capsule::AddressAssign(body) => {
-                if self.addresses.is_empty() {
-                    let mut assigned = Vec::new();
-                    if connectip::address_assign(body, &mut assigned).is_some() {
-                        self.addresses.extend(assigned.iter().filter_map(|grant| {
-                            (!grant.refused())
-                                .then(|| masque::address_of(grant))
-                                .flatten()
-                        }));
-                    }
-                } else if let Some(address) = withdrawn(body, &self.addresses) {
+                if let Some(address) = withdrawn(body, &self.addresses) {
                     eprintln!("masque: the proxy withdrew {address}");
                     self.end = true;
+                } else {
+                    let mut assigned = Vec::new();
+                    if connectip::address_assign(body, &mut assigned).is_some() {
+                        for address in assigned
+                            .iter()
+                            .filter(|grant| !grant.refused())
+                            .filter_map(masque::address_of)
+                        {
+                            if !self.addresses.contains(&address) {
+                                self.addresses.push(address);
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -795,6 +799,49 @@ mod tests {
             routes: None,
             end: false,
         }
+    }
+
+    fn assignment(grant: &connectip::Assigned) -> Vec<u8> {
+        let mut body = Vec::new();
+        ferrox_core::foxy::frames::quic_varint(&mut body, grant.request_id);
+        body.push(grant.version);
+        body.extend_from_slice(grant.bytes());
+        body.push(grant.prefix);
+        body
+    }
+
+    /// A proxy may grant IPv4 and IPv6 in separate `ADDRESS_ASSIGN` capsules: the second family is
+    /// added to what the first granted rather than dropped because the list was no longer empty.
+    #[test]
+    fn a_later_address_assignment_adds_the_missing_family() {
+        let mut v4 = [0u8; 16];
+        v4[..4].copy_from_slice(&[192, 0, 2, 1]);
+        let mut v6 = [0u8; 16];
+        v6.copy_from_slice(&std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
+        let mut client = bare_client();
+        let first = connectip::Assigned {
+            request_id: 0,
+            version: 4,
+            address: v4,
+            prefix: 32,
+        };
+        client.handle(connectip::Capsule::AddressAssign(&assignment(&first)));
+        let second = connectip::Assigned {
+            request_id: 0,
+            version: 6,
+            address: v6,
+            prefix: 128,
+        };
+        let mut cumulative = assignment(&first);
+        cumulative.extend_from_slice(&assignment(&second));
+        client.handle(connectip::Capsule::AddressAssign(&cumulative));
+        assert_eq!(
+            client.addresses,
+            vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            ]
+        );
     }
 
     /// The count and byte caps both bound datagrams held before the stack attaches.

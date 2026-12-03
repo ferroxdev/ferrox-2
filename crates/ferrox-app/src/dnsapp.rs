@@ -2062,9 +2062,9 @@ impl FakePool {
     /// The candidate walk from a given instant: the pool's own clock reads it, and the oracle beside this type is handed the same instant so the two search from one place.
     fn place(&mut self, name: &str, now: u128) -> Option<IpAddr> {
         let span = 1u128.checked_shl(self.rooms).unwrap_or(u128::MAX);
-        let mut candidate = self.base.wrapping_add(now % span);
+        let mut offset = now % span;
         for _ in 0..span {
-            let ip = self.ip(candidate);
+            let ip = self.ip(self.base.wrapping_add(offset));
             if !self.by_ip.contains_key(&ip) {
                 // The oldest name makes room before the new one is linked, so the pool holds exactly `lru_size` names and evicts the one the queue's front would have.
                 if self.by_name.len() >= self.lru_size
@@ -2080,9 +2080,9 @@ impl FakePool {
                 self.hold(name, ip);
                 return Some(ip);
             }
-            candidate = candidate.wrapping_add(1);
-            if candidate >= self.base.wrapping_add(span) {
-                candidate = self.base;
+            offset = offset.wrapping_add(1);
+            if offset >= span {
+                offset = 0;
             }
         }
         None
@@ -2683,9 +2683,9 @@ mod resolver_tests {
 
         fn place(&mut self, name: &str, now: u128) -> Option<IpAddr> {
             let span = 1u128.checked_shl(self.rooms).unwrap_or(u128::MAX);
-            let mut candidate = self.base.wrapping_add(now % span);
+            let mut offset = now % span;
             for _ in 0..span {
-                let ip = self.ip(candidate);
+                let ip = self.ip(self.base.wrapping_add(offset));
                 if !self.by_ip.contains_key(&ip) {
                     if self.order.len() >= self.lru_size
                         && let Some(old) = self.order.pop_front()
@@ -2698,9 +2698,9 @@ mod resolver_tests {
                     self.order.push_back(name.to_owned());
                     return Some(ip);
                 }
-                candidate = candidate.wrapping_add(1);
-                if candidate >= self.base.wrapping_add(span) {
-                    candidate = self.base;
+                offset = offset.wrapping_add(1);
+                if offset >= span {
+                    offset = 0;
                 }
             }
             None
@@ -2768,6 +2768,31 @@ mod resolver_tests {
                 u32::from_be_bytes([a, b, c, d])
             }
         }
+    }
+
+    /// The highest `/126` has `base + span` wrapping to zero; a fixed loop must advance inside the
+    /// subnet instead of resetting to an occupied base until the counter runs out.
+    #[test]
+    fn a_highest_subnet_advances_past_an_occupied_base() {
+        let base = !3u128;
+        let mut pool = FakePool {
+            family: Family::Aaaa,
+            base,
+            rooms: 2,
+            lru_size: 2,
+            by_name: HashMap::new(),
+            by_ip: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        };
+        let first = pool.place("held", 0).expect("the base address");
+        assert_eq!(first, IpAddr::V6(Ipv6Addr::from(base)));
+        let second = pool
+            .place("next", 0)
+            .expect("the next address after an occupied base");
+        assert_eq!(second, IpAddr::V6(Ipv6Addr::from(base + 1)));
     }
 
     /// The slot pool is the queue pool at every request: three thousand draws over two hundred names on a pool of sixty-four, every address, every eviction and the whole recency order compared step for step.

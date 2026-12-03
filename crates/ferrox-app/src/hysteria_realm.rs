@@ -205,7 +205,7 @@ impl Client {
         !self.is_https() && !token.is_empty()
     }
 
-    /// `POST /v1/{id}/` with the locals this side announces, answered with `{session_id, ttl}`.
+    /// `POST /v1/{id}` with the locals this side announces, answered with `{session_id, ttl}`.
     #[must_use]
     pub(crate) fn register(
         &self,
@@ -227,7 +227,7 @@ impl Client {
         ))
     }
 
-    /// `DELETE /v1/{id}/` under the session token. The body is the deregistration the run loop
+    /// `DELETE /v1/{id}` under the session token. The body is the deregistration the run loop
     /// issues when it closes; a failure to deregister is logged by the caller, never fatal.
     pub(crate) fn deregister(&self, id: &str, session: &str) -> bool {
         self.exchange("DELETE", &join_path(id, ""), session, None)
@@ -518,7 +518,7 @@ impl EventStream {
 fn join_path(id: &str, sub: &str) -> String {
     let id = sanitize_id(id);
     if sub.is_empty() {
-        format!("/v1/{id}/")
+        format!("/v1/{id}")
     } else {
         format!("/v1/{id}/{sub}")
     }
@@ -1787,6 +1787,14 @@ mod tests {
             listener.accept().is_err(),
             "the events request was refused before a dial"
         );
+    }
+
+    /// The rendezvous registers and deregisters at `/v1/{id}`; only a named sub-slot adds a slash.
+    #[test]
+    fn a_slot_without_a_subpath_has_no_trailing_slash() {
+        assert_eq!(join_path("realm-a", ""), "/v1/realm-a");
+        assert_eq!(join_path("realm-a", "heartbeat"), "/v1/realm-a/heartbeat");
+        assert_eq!(join_path("realm-a", "connect"), "/v1/realm-a/connect");
     }
 
     /// The pending punch still reads its own hello and hands the source to the waiter.

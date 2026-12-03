@@ -1197,6 +1197,15 @@ fn register(spec: &WarpSpec, enroll: bool) -> Result<Identity, String> {
     Err(last)
 }
 
+fn require_tunnel_address(registered: &Registered) -> Result<(), RegisterError> {
+    if registered.addresses.is_empty() {
+        return Err(RegisterError::fatal(
+            "the WARP reply has no usable tunnel address",
+        ));
+    }
+    Ok(())
+}
+
 /// The calls, with the transport injected so a test records them and a real run
 /// sends them over TLS. A device is saved only once WARP is enabled on it.
 fn register_with<F>(
@@ -1241,6 +1250,7 @@ where
             eprintln!("warp: could not delete the failed device registration: {reason}");
         }
     };
+    require_tunnel_address(&registered).inspect_err(|_| discard())?;
     let mut masque = None;
 
     if enroll {
@@ -4043,11 +4053,23 @@ fn derive_sibling_path(base: &Path, suffix: &str) -> PathBuf {
     base.with_file_name(derived)
 }
 
+fn resolved_destination(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    path.parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .map_or_else(|| path.to_path_buf(), |parent| parent.join(name))
+}
+
 fn planned_slots(kind: KeyKind, paths: &KeyPaths) -> Result<Vec<(Slot, PathBuf)>, String> {
     let mut planned: Vec<(Slot, PathBuf)> = Vec::new();
     for &slot in kind.slots() {
         let path = slot.allocation(paths);
-        if planned.iter().any(|(_, other)| *other == path) {
+        if planned
+            .iter()
+            .any(|(_, other)| resolved_destination(other) == resolved_destination(&path))
+        {
             return Err(format!(
                 "warp-register: the {} identity would share {}; give each slot its own file",
                 slot.label(),
@@ -4798,6 +4820,30 @@ mod tests {
             config.push(("services", obj_pairs(vec![("http_proxy", string(proxy))])));
         }
         let config = obj_pairs(config);
+        let root = obj_pairs(vec![
+            ("id", string("a-device")),
+            ("token", string("a-token")),
+            ("config", config),
+        ]);
+        Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: json_bytes(&root),
+        }
+    }
+
+    fn reply_without_interface_addresses(peer_key: &str) -> Reply {
+        let peer = obj_pairs(vec![
+            ("public_key", string(peer_key)),
+            (
+                "endpoint",
+                obj_pairs(vec![("v4", string("192.0.2.1:2408"))]),
+            ),
+        ]);
+        let config = obj_pairs(vec![
+            ("client_id", string(&b64(&[9, 8, 7]))),
+            ("peers", crate::json::Json::Arr(vec![peer])),
+        ]);
         let root = obj_pairs(vec![
             ("id", string("a-device")),
             ("token", string("a-token")),
@@ -5622,6 +5668,52 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    /// A device with no tunnel address cannot be enabled or saved: `Identity::from_json` rejects the
+    /// empty array later, so the freshly minted registration is deleted now.
+    #[test]
+    fn a_registration_without_a_tunnel_address_is_discarded() {
+        let spec = WarpSpec::for_command(Mode::Auto, None, None);
+        let reply = reply_without_interface_addresses(&b64(&[0x42; 32]));
+        let deletes = Mutex::new(0usize);
+        let patched = Mutex::new(0usize);
+        let call = |method: &str, _path: &str, _headers: &[(&str, &str)], _body: &[u8]| {
+            if method == "DELETE" {
+                *deletes.lock().expect("the delete count") += 1;
+            }
+            if method == "PATCH" {
+                *patched.lock().expect("the patch count") += 1;
+            }
+            Ok::<_, RegisterError>(reply.clone())
+        };
+        let error = register_with(&spec, false, None, &call)
+            .expect_err("a reply without a tunnel address is not a registration");
+        assert!(error.fatal, "{}", error.reason);
+        assert!(error.reason.contains("tunnel address"), "{}", error.reason);
+        assert_eq!(*deletes.lock().expect("the delete count"), 1);
+        assert_eq!(*patched.lock().expect("the patch count"), 0);
+    }
+
+    /// `sub/../account.json` names the same file as `account.json` when `sub` is a real directory,
+    /// so the two slots would write and then load one identity.
+    #[test]
+    fn parent_directory_aliases_are_one_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-warp-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("sub")).expect("a scratch directory");
+        let paths = KeyPaths {
+            wireguard: dir.join("account.json"),
+            masque: dir.join("sub").join("..").join("account.json"),
+            named_masque: None,
+        };
+        let error = planned_slots(KeyKind::All, &paths).expect_err("the slots collide");
+        assert!(error.contains("share"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
