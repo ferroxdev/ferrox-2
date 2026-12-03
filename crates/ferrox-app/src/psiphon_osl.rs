@@ -92,7 +92,7 @@ impl SlokStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options
             .open(&temporary)
@@ -564,6 +564,28 @@ mod tests {
             & 0o777;
         let _ = std::fs::remove_dir_all(&directory);
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_temporary_file_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let directory =
+            std::env::temp_dir().join(format!("ferrox-osl-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("osl-sloks");
+        let victim = directory.join("victim");
+        std::fs::write(&victim, b"do not touch").expect("victim");
+        let temporary = directory.join(format!("osl-sloks.{}.tmp", std::process::id()));
+        symlink(&victim, &temporary).expect("symlink");
+        let store = SlokStore::open(Some(path));
+        store.seed(b"id".to_vec(), vec![7u8; KEY_LEN]);
+        let saved = store.save();
+        let victim_after = std::fs::read(&victim).expect("victim after");
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(saved.is_err(), "a symlink at the temporary path is refused");
+        assert_eq!(victim_after, b"do not touch");
     }
 
     #[cfg(unix)]
