@@ -1316,7 +1316,7 @@ const ZIP: u64 = extension_key("zip");
 /// The `content-type` a static masquerade file answers with, guessed from the extension of the last path segment and falling back to the octet stream; a cover page is only convincing if a browser reads it as the kind of file it is.
 #[must_use]
 pub fn content_type(path: &str) -> &'static str {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let name = name.split(['?', '#']).next().unwrap_or(name);
     let tail = match name.rfind('.') {
         Some(dot) => &name[dot + 1..],
@@ -3377,6 +3377,10 @@ mod tests {
         assert_eq!(
             content_type("/cover.js?file=.png"),
             "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type(r"\\?\C:\Temp\hello.txt"),
+            "text/plain; charset=utf-8"
         );
     }
 
