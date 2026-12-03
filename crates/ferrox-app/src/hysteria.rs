@@ -1949,8 +1949,9 @@ fn directory_listing(dir: &std::path::Path) -> String {
     names.sort();
     for entry in names {
         let esc = html_escape(&entry);
+        let href = href_escape(&entry);
         html.push_str("<li><a href=\"");
-        html.push_str(&esc);
+        html.push_str(&href);
         html.push_str("\">");
         html.push_str(&esc);
         html.push_str("</a></li>");
@@ -1975,6 +1976,22 @@ fn html_escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Percent-encodes one path segment for a listing's href, so a name with `#`, `?` or a space names the file rather than changing the URL.
+fn href_escape(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
+    for &byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
         }
     }
     out
@@ -2260,9 +2277,15 @@ fn read_origin<R: Read>(stream: &mut R, head: &[u8]) -> Option<hysteria::OriginR
     let mut chunk = [0u8; 8 * 1024];
     let mut clipped = false;
     let mut probe_failed = false;
+    let mut read_error = false;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                read_error = true;
+                break;
+            }
             Ok(n) => {
                 if raw.len() + n > MASQ_BODY_CAP {
                     clipped = true;
@@ -2290,6 +2313,9 @@ fn read_origin<R: Read>(stream: &mut R, head: &[u8]) -> Option<hysteria::OriginR
         .and_then(|method| std::str::from_utf8(method).ok())
         .unwrap_or("");
     let parsed = hysteria::parse_origin_response(&raw, method);
+    if read_error && !origin_frames_its_body(&raw) {
+        return None;
+    }
     let indeterminate_close = probe_failed && !origin_frames_its_body(&raw);
     if clipped || indeterminate_close || (parsed.is_none() && raw.len() >= MASQ_BODY_CAP) {
         return Some(hysteria::OriginResponse {
@@ -3387,6 +3413,43 @@ mod tests {
             .expect("a head reply");
         assert_eq!(response.status, 200);
         assert_eq!(response.body, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_listing_href_escapes_url_syntax() {
+        let dir = std::env::temp_dir().join(format!("ferrox-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the listing directory");
+        std::fs::write(dir.join("a#b c.txt"), b"x").expect("the listed file");
+        let html = directory_listing(&dir);
+        assert!(html.contains("href=\"a%23b%20c.txt\""), "{html}");
+        assert!(html.contains(">a#b c.txt</a>"), "{html}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_error_below_the_cap_is_not_a_complete_response() {
+        struct FailsAfter {
+            raw: Vec<u8>,
+            at: usize,
+        }
+        impl Read for FailsAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.at == self.raw.len() {
+                    return Err(std::io::Error::other("origin reset"));
+                }
+                let len = buf.len().min(self.raw.len() - self.at);
+                buf[..len].copy_from_slice(&self.raw[self.at..self.at + len]);
+                self.at += len;
+                Ok(len)
+            }
+        }
+        let raw = b"HTTP/1.1 200 OK\r\n\r\npartial".to_vec();
+        let mut stream = FailsAfter { raw, at: 0 };
+        assert!(
+            read_origin(&mut stream, b"GET / HTTP/1.1\r\n").is_none(),
+            "an error on a close-delimited body is not a clean close"
+        );
     }
 
     #[test]

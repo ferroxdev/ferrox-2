@@ -267,11 +267,17 @@ impl Cipher {
         nonce
     }
     pub fn seal_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        if self.counter == u64::MAX {
+            return None;
+        }
         let at = out.len();
         out.extend_from_slice(plaintext);
         self.seal_tail_in_place(out, at)
     }
     pub fn seal_tail_in_place(&mut self, out: &mut Vec<u8>, at: usize) -> Option<()> {
+        if self.counter == u64::MAX {
+            return None;
+        }
         let tag = self.seal_piece_in_place(&mut out[at..])?;
         out.extend_from_slice(&tag);
         Some(())
@@ -280,6 +286,9 @@ impl Cipher {
     /// no room for the tag (a full read buffer) can carry it beside the piece
     /// instead of staging the piece through a second buffer.
     pub fn seal_piece_in_place(&mut self, body: &mut [u8]) -> Option<[u8; TAG_LEN]> {
+        if self.counter == u64::MAX {
+            return None;
+        }
         let nonce = self.nonce();
         let tag = match &self.aead {
             Aead::Aes128(c) => c.seal_in_place(&nonce, b"", body),
@@ -290,7 +299,7 @@ impl Cipher {
         Some(tag)
     }
     pub fn open_in_place(&mut self, chunk: &mut [u8]) -> Option<usize> {
-        if chunk.len() < TAG_LEN {
+        if chunk.len() < TAG_LEN || self.counter == u64::MAX {
             return None;
         }
         let nonce = self.nonce();
@@ -583,6 +592,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_counter_at_the_ceiling_leaves_the_chunk_sealed() {
+        let method = Method::Aes128Gcm;
+        let psk = vec![0x77u8; method.key_len()];
+        let salt = vec![0x5au8; method.key_len()];
+        let sender = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let mut receiver = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        receiver.counter = u64::MAX;
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut wire = Vec::new();
+        sender
+            .seal_with_nonce(&nonce, b"payload", &mut wire)
+            .expect("seals");
+        let as_sent = wire.clone();
+        assert!(receiver.open_in_place(&mut wire).is_none());
+        assert_eq!(wire, as_sent, "a spent counter leaves the chunk sealed");
+    }
+
+    #[test]
+    fn a_counter_at_the_ceiling_does_not_seal_in_place() {
+        let method = Method::Aes128Gcm;
+        let psk = vec![0x77u8; method.key_len()];
+        let salt = vec![0x5au8; method.key_len()];
+        let mut sender = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        sender.counter = u64::MAX;
+        let mut body = b"payload".to_vec();
+        let as_sent = body.clone();
+        assert!(sender.seal_piece_in_place(&mut body).is_none());
+        assert_eq!(body, as_sent, "a spent counter leaves the body unsealed");
+    }
+
+    #[test]
+    fn a_counter_at_the_ceiling_does_not_append_plaintext() {
+        let method = Method::Aes128Gcm;
+        let psk = vec![0x77u8; method.key_len()];
+        let salt = vec![0x5au8; method.key_len()];
+        let mut sender = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        sender.counter = u64::MAX;
+        let mut out = Vec::new();
+        assert!(sender.seal_into(b"payload", &mut out).is_none());
+        assert!(out.is_empty(), "a spent counter does not leave plaintext");
     }
 
     #[test]

@@ -143,27 +143,27 @@ pub(crate) fn to_json_seeded(bytes: &[u8]) -> Result<(Json, Seed), String> {
 /// The tag a handler config names, so a listed handler keeps the name the seed was keyed by.
 pub(crate) fn handler_tag(bytes: &[u8]) -> String {
     let mut reader = Reader::new(bytes, "handler tag");
+    let mut tag = String::new();
     loop {
         match reader.field() {
             Ok(Some((1, 2))) => {
-                return reader
+                let Some(value) = reader
                     .bytes()
                     .ok()
                     .and_then(|tag| std::str::from_utf8(tag).ok())
-                    .unwrap_or("")
-                    .to_owned();
+                else {
+                    return String::new();
+                };
+                tag.clear();
+                tag.push_str(value);
             }
-            Ok(Some((_, 0))) => {
-                if reader.varint().is_err() {
+            Ok(Some((_, wire))) => {
+                if reader.skip(wire).is_err() {
                     return String::new();
                 }
             }
-            Ok(Some((_, 2))) => {
-                if reader.bytes().is_err() {
-                    return String::new();
-                }
-            }
-            Ok(None | Some(_)) | Err(_) => return String::new(),
+            Ok(None) => return tag,
+            Err(_) => return String::new(),
         }
     }
 }
@@ -1306,13 +1306,11 @@ fn stream_settings(bytes: &[u8]) -> Result<Json, String> {
             }
         }
         selected.map(|index| transports.remove(index))
-    } else if let Some(index) = transports
-        .iter()
-        .position(|(name, _)| transport_lookup(name) == "tcp")
-    {
-        Some(transports.remove(index))
     } else {
-        transports.into_iter().next()
+        let tcp = transports
+            .iter()
+            .position(|(name, _)| transport_lookup(name) == "tcp");
+        tcp.map(|index| transports.remove(index))
     };
     let mut transport_settings = None;
     if let Some((name, settings)) = selected {
@@ -1462,6 +1460,23 @@ fn transport_config(bytes: &[u8]) -> Result<(Option<Json>, String), String> {
 
 fn transport_payload(settings: &[u8], mut name: String) -> Result<(Option<Json>, String), String> {
     let (message, value) = typed_message(settings)?;
+    let kind = match message.as_str() {
+        "xray.transport.internet.tcp.Config" => "tcp",
+        "xray.transport.internet.websocket.Config" => "ws",
+        "xray.transport.internet.grpc.encoding.Config" => "grpc",
+        "xray.transport.internet.httpupgrade.Config" => "httpupgrade",
+        "xray.transport.internet.splithttp.Config" => "xhttp",
+        "xray.transport.internet.hysteria.Config" => "hysteria",
+        "xray.transport.internet.xdrive.Config" => "xdrive",
+        "xray.transport.internet.masque.Config" => "masque",
+        "xray.transport.internet.kcp.Config" => "kcp",
+        message => return Err(format!("transport settings `{message}` is not carried")),
+    };
+    if !name.is_empty() && name != "tcp" && transport_lookup(&name) != kind {
+        return Err(format!(
+            "transport settings are `{kind}`, but the transport names `{name}`"
+        ));
+    }
     match message.as_str() {
         "xray.transport.internet.tcp.Config" => tcp_transport(value).map(|json| (json, name)),
         "xray.transport.internet.websocket.Config" => {
@@ -1820,14 +1835,15 @@ fn tcp_http_request_config(bytes: &[u8]) -> Result<Json, String> {
             (3, 2) => paths.push(Json::Str(account_text(&mut reader)?)),
             (4, 2) => {
                 let (name, value) = tcp_http_request_header(reader.bytes()?)?;
-                let Some(value) = value
-                    .as_arr()
-                    .and_then(|values| values.first())
-                    .and_then(Json::as_str)
-                else {
+                let Some(values) = value.as_arr() else {
                     continue;
                 };
-                headers.push(format!("{name}: {value}"));
+                for value in values {
+                    let Some(value) = value.as_str() else {
+                        continue;
+                    };
+                    headers.push(format!("{name}: {value}"));
+                }
             }
             _ => return Err(reader.refuse(field, wire)),
         }
@@ -3522,11 +3538,15 @@ fn ip_or_domain(bytes: &[u8]) -> Result<String, String> {
     let mut domain = None;
     while let Some((field, wire)) = reader.field()? {
         match (field, wire) {
-            (1, 2) => ip = Some(reader.bytes()?),
+            (1, 2) => {
+                ip = Some(reader.bytes()?);
+                domain = None;
+            }
             (2, 2) => {
                 domain = Some(std::str::from_utf8(reader.bytes()?).map_err(|_| {
                     "xray.common.net.IPOrDomain: the domain is not utf-8".to_owned()
                 })?);
+                ip = None;
             }
             _ => return Err(reader.refuse(field, wire)),
         }
@@ -6619,6 +6639,12 @@ impl<'a> Reader<'a> {
                     self.message
                 ));
             }
+            if shift == 63 && byte > 1 {
+                return Err(format!(
+                    "{}: a varint is longer than ten bytes",
+                    self.message
+                ));
+            }
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -6889,6 +6915,12 @@ mod tests {
     fn fixed32_field(field: u64, value: f32) -> Vec<u8> {
         let mut out = varint(field << 3 | 5);
         out.extend_from_slice(&value.to_bits().to_le_bytes());
+        out
+    }
+
+    fn fixed64_field(field: u64, value: u64) -> Vec<u8> {
+        let mut out = varint(field << 3 | 1);
+        out.extend_from_slice(&value.to_le_bytes());
         out
     }
 
@@ -12373,5 +12405,108 @@ mod tests {
         ]))
         .expect("certificate");
         assert_eq!(json.get("buildChain"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn an_absent_network_does_not_select_a_websocket_entry() {
+        let ws = message(&[bytes_field(1, b"example.com"), bytes_field(2, b"/ws")]);
+        let transport = message(&[
+            bytes_field(2, &typed("xray.transport.internet.websocket.Config", &ws)),
+            bytes_field(3, b"ws"),
+        ]);
+        let stream = message(&[bytes_field(2, &transport)]);
+        let json = stream_settings(&stream).expect("the stream decodes");
+        assert_eq!(json.get("network").and_then(Json::as_str), Some("tcp"));
+        assert!(json.get("wsSettings").is_none(), "{json:?}");
+    }
+
+    #[test]
+    fn a_handler_tag_keeps_the_last_occurrence() {
+        let raw = message(&[
+            bytes_field(1, b"first"),
+            fixed32_field(9, 1.0),
+            fixed64_field(10, 2),
+            bytes_field(1, b"last"),
+        ]);
+        assert_eq!(handler_tag(&raw), "last");
+    }
+
+    #[test]
+    fn a_transport_name_must_match_its_payload_kind() {
+        let grpc = message(&[]);
+        let raw = message(&[
+            bytes_field(
+                2,
+                &typed("xray.transport.internet.grpc.encoding.Config", &grpc),
+            ),
+            bytes_field(3, b"ws"),
+        ]);
+        assert!(transport_config(&raw).is_err());
+
+        let ws = message(&[]);
+        let raw = message(&[
+            bytes_field(2, &typed("xray.transport.internet.websocket.Config", &ws)),
+            bytes_field(3, b"raw"),
+        ]);
+        assert!(transport_config(&raw).is_err());
+    }
+
+    #[test]
+    fn a_camouflage_request_header_keeps_every_value() {
+        let header = message(&[
+            bytes_field(1, b"X-Test"),
+            bytes_field(2, b"one"),
+            bytes_field(2, b"two"),
+        ]);
+        let request = message(&[bytes_field(4, &header)]);
+        let config = message(&[bytes_field(1, &request)]);
+        let json = tcp_http_header(&config)
+            .expect("the header decodes")
+            .expect("a request block");
+        let headers = json
+            .get("request")
+            .and_then(|request| request.get("headers"))
+            .and_then(Json::as_arr)
+            .expect("request headers");
+        assert_eq!(
+            headers,
+            &[
+                Json::Str("X-Test: one".to_owned()),
+                Json::Str("X-Test: two".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ip_or_domain_keeps_the_last_member() {
+        let domain_last = message(&[
+            bytes_field(1, &[198, 51, 100, 1]),
+            bytes_field(2, b"example.com"),
+        ]);
+        assert_eq!(
+            ip_or_domain(&domain_last).expect("the domain wins"),
+            "example.com"
+        );
+        let ip_last = message(&[
+            bytes_field(2, b"example.com"),
+            bytes_field(1, &[198, 51, 100, 1]),
+        ]);
+        assert_eq!(
+            ip_or_domain(&ip_last).expect("the address wins"),
+            "198.51.100.1"
+        );
+    }
+
+    #[test]
+    fn a_varint_tenth_byte_cannot_carry_payload_bits() {
+        let mut overflowing = vec![0xff; 9];
+        overflowing.push(0x7f);
+        let mut reader = Reader::new(&overflowing, "test");
+        assert!(reader.varint().is_err());
+
+        let mut largest = vec![0xff; 9];
+        largest.push(0x01);
+        let mut reader = Reader::new(&largest, "test");
+        assert_eq!(reader.varint().expect("u64 max"), u64::MAX);
     }
 }

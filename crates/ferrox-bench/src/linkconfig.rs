@@ -160,10 +160,9 @@ fn xray_outbound(link: &VlessLink) -> Json {
 
 fn xray_stream(link: &VlessLink) -> Json {
     let mut stream = Json::object();
-    let network = if link.param("type") == "ws" {
-        "ws"
-    } else {
-        "tcp"
+    let network = match link.transport_kind() {
+        ferrox_core::transport::TransportKind::Ws => "ws",
+        _ => "tcp",
     };
     stream.insert("network", Json::Str(network.into()));
     match link.security() {
@@ -435,6 +434,17 @@ mod tests {
             !doc.contains("realitySettings"),
             "no Xray spelling leaks in"
         );
+    }
+
+    #[test]
+    fn an_xray_config_keeps_a_websocket_link_on_ws() {
+        let link = VlessLink::parse(
+            "vless://11111111-2222-4333-8444-555555555555@198.51.100.7:443\
+             ?security=tls&encryption=none&type=websocket&sni=example.com#x",
+        )
+        .expect("the synthetic link parses");
+        let doc = doc_text(&link, EngineFamily::XrayCore);
+        assert!(doc.contains("\"network\":\"ws\""), "{doc}");
     }
 
     #[test]
