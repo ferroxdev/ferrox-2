@@ -2550,22 +2550,22 @@ pub(crate) fn parse_target(address: &str) -> io::Result<Target> {
 #[cfg(unix)]
 fn unix_socket_is_live(path: &std::path::Path) -> io::Result<bool> {
     match unix_connect(path, Duration::from_millis(50)) {
-        // A connect can reach an accepted connection whose listener is gone, so only the table names a live binder.
-        Ok(_) => Ok(!refused_socket_is_stale(path)),
+        // Only macOS lets a connect reach an accepted connection whose listener is gone; elsewhere a success is a live binder.
+        Ok(_) => Ok(!cfg!(target_os = "macos") || !refused_socket_is_stale(path)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
             Ok(!refused_socket_is_stale(path))
         }
         // A binder that may not connect still owns a live socket, so a permission refusal is not evidence of staleness.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(true),
-        // A connect that timed out proves nothing about a listener; the socket table names whether the path still has one.
+        // A timeout preserves a path the table cannot disprove; only macOS's stale accepted name needs the table's verdict.
         Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) =>
         {
-            Ok(!refused_socket_is_stale(path))
+            Ok(!cfg!(target_os = "macos") || !refused_socket_is_stale(path))
         }
         Err(error) => Err(error),
     }
