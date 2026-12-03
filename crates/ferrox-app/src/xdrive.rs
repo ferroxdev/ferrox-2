@@ -3167,8 +3167,13 @@ fn create_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
-impl Storage for Local {
-    fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+impl Local {
+    /// Write a temporary file and move it into place; either half failing removes the temporary.
+    fn commit(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    ) -> io::Result<()> {
         let full = self.resolve(name)?;
         let dir = full
             .parent()
@@ -3188,12 +3193,19 @@ impl Storage for Local {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
-        file.write_all(data)?;
-        let committed = std::fs::rename(&temp, &full);
+        let written = write(&mut file);
+        drop(file);
+        let committed = written.and_then(|()| std::fs::rename(&temp, &full));
         if committed.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
         committed
+    }
+}
+
+impl Storage for Local {
+    fn put(&self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.commit(name, |file| file.write_all(data))
     }
 
     fn get(&self, name: &str) -> io::Result<Vec<u8>> {
@@ -4374,6 +4386,13 @@ impl Token {
         self.value = value;
         self.until = Instant::now() + kept;
     }
+
+    /// Clear the cached token only when it is the one the refused request carried.
+    fn forget_if(&mut self, used: &str) {
+        if self.value == used {
+            self.value.clear();
+        }
+    }
 }
 
 /// A byte below `top`, the way the reference jitters a backoff: no entropy is a roll of zero, which is the smallest wait rather than a failure.
@@ -4521,6 +4540,12 @@ impl Vars {
             return;
         }
         self.0.push((key.to_owned(), value));
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find_map(|(name, value)| (name == key).then_some(value.as_str()))
     }
 
     /// Every `{name}` this holds, and nothing else: an unknown brace is left as the config wrote it, which is what the reference's per-key replace leaves.
@@ -4844,11 +4869,11 @@ impl Template {
                 Err(why) => return Control::Again(format!("request failed: {why}")),
             };
             if status == 401 && self.auth.kind == "oauth2" && !op.presigned {
+                let used = slots.get("token").unwrap_or_default();
                 self.token
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .value
-                    .clear();
+                    .forget_if(used);
                 return Control::Again("the service rejected the token".to_owned());
             }
             if self.retryable(status, &payload) {
@@ -5848,8 +5873,7 @@ impl Drive {
                 self.token
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .value
-                    .clear();
+                    .forget_if(&token);
                 return Control::Again("Drive rejected the access token".to_owned());
             }
             if status == 403 && Self::rate_limited(&payload) {
@@ -7047,6 +7071,49 @@ mod tests {
             "an absent folder lists empty rather than failing the poll"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_write_failure_removes_the_temporary_object() {
+        let dir = scratch("write-failure");
+        let text = dir.to_str().expect("utf-8 folder").to_owned();
+        let store = Local::new(&text).expect("opens");
+        let error = store
+            .commit("streams/a/c2s/000000000.seg", |file| {
+                file.write_all(b"partial")?;
+                Err(io::Error::other("the disk filled"))
+            })
+            .expect_err("the write fails");
+        assert_eq!(error.to_string(), "the disk filled");
+        let left = std::fs::read_dir(dir.join("streams/a/c2s"))
+            .expect("the folder was made")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>();
+        assert!(
+            left.iter()
+                .all(|name| !name.to_string_lossy().starts_with(TEMP_PREFIX)),
+            "a failed write left {left:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_token_clears_only_the_token_the_request_used() {
+        let mut token = Token::default();
+        token.set("a".to_owned(), Duration::from_secs(3600));
+        token.set("b".to_owned(), Duration::from_secs(3600));
+        token.forget_if("a");
+        assert_eq!(
+            token.fresh(Instant::now()),
+            Some("b"),
+            "a stale 401 cleared a newer token"
+        );
+        token.forget_if("b");
+        assert!(
+            token.fresh(Instant::now()).is_none(),
+            "the used token was not cleared"
+        );
     }
 
     #[test]

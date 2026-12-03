@@ -923,16 +923,30 @@ fn nat_mapping(socket: &UdpSocket, target: SocketAddr, deadline: Instant) -> Res
     let second_target = SocketAddr::new(other.ip(), target.port());
     let second = nat_round_trip(socket, second_target, false, false, deadline)?
         .ok_or_else(|| "psiphon NAT discovery: second mapping test timed out".to_owned())?;
-    if second.mapped == Some(mapped) {
+    let second_mapped = second
+        .mapped
+        .ok_or_else(|| "psiphon NAT discovery: second response has no mapped address".to_owned())?;
+    if second_mapped == mapped {
         return Ok(NAT_MAPPING_ENDPOINT_INDEPENDENT);
     }
     let third = nat_round_trip(socket, other, false, false, deadline)?
         .ok_or_else(|| "psiphon NAT discovery: third mapping test timed out".to_owned())?;
-    if third.mapped == second.mapped {
-        Ok(NAT_MAPPING_ADDRESS_DEPENDENT)
+    mapping_comparison(Some(second_mapped), third.mapped)
+}
+
+fn mapping_comparison(
+    second: Option<SocketAddr>,
+    third: Option<SocketAddr>,
+) -> Result<u64, String> {
+    let second = second
+        .ok_or_else(|| "psiphon NAT discovery: second response has no mapped address".to_owned())?;
+    let third = third
+        .ok_or_else(|| "psiphon NAT discovery: third response has no mapped address".to_owned())?;
+    Ok(if third == second {
+        NAT_MAPPING_ADDRESS_DEPENDENT
     } else {
-        Ok(NAT_MAPPING_ADDRESS_PORT_DEPENDENT)
-    }
+        NAT_MAPPING_ADDRESS_PORT_DEPENDENT
+    })
 }
 
 fn nat_filtering(socket: &UdpSocket, target: SocketAddr, deadline: Instant) -> Result<u64, String> {
@@ -2254,6 +2268,24 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mapping_comparison_requires_both_mapped_addresses() {
+        let address: SocketAddr = "192.0.2.7:1234".parse().unwrap();
+        let error = mapping_comparison(None, None).expect_err("a missing second address");
+        assert!(error.contains("second"), "{error}");
+        let error = mapping_comparison(Some(address), None).expect_err("a missing third address");
+        assert!(error.contains("third"), "{error}");
+        assert_eq!(
+            mapping_comparison(Some(address), Some(address)).expect("equal"),
+            NAT_MAPPING_ADDRESS_DEPENDENT
+        );
+        assert_eq!(
+            mapping_comparison(Some(address), Some("192.0.2.8:1234".parse().unwrap()))
+                .expect("differ"),
+            NAT_MAPPING_ADDRESS_PORT_DEPENDENT
+        );
+    }
 
     /// Input queued before a terminal failure is returned before the terminal datagram.
     #[test]

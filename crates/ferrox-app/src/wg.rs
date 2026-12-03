@@ -815,19 +815,34 @@ impl WireGuardOut {
             (addrs, DNS_NEGATIVE_TTL)
         });
         let addrs: Arc<[IpAddr]> = addrs.into();
-        if let Ok(mut cache) = self.resolved.lock() {
-            if cache.len() >= DNS_CACHE {
-                cache.clear();
-            }
-            cache.insert(
-                key.into_owned(),
-                Resolved {
-                    addrs: Arc::clone(&addrs),
-                    until: Instant::now() + Duration::from_secs(u64::from(ttl)),
-                },
-            );
-        }
+        self.remember(key.into_owned(), &addrs, ttl);
         addrs
+    }
+
+    /// Publish one answer, keeping a fresh positive entry a concurrent query installed while this
+    /// one was still waiting: a late negative must not replace a usable address list.
+    fn remember(&self, key: String, addrs: &Arc<[IpAddr]>, ttl: u32) {
+        let Ok(mut cache) = self.resolved.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if addrs.is_empty()
+            && cache
+                .get(&key)
+                .is_some_and(|entry| !entry.addrs.is_empty() && entry.until > now)
+        {
+            return;
+        }
+        if cache.len() >= DNS_CACHE {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            Resolved {
+                addrs: Arc::clone(addrs),
+                until: now + Duration::from_secs(u64::from(ttl)),
+            },
+        );
     }
 
     pub(crate) fn probe(&self, host: &str, _port: u16) -> bool {
@@ -4046,6 +4061,57 @@ mod tests {
     }
 
     #[test]
+    fn a_late_negative_keeps_a_fresh_positive_answer() {
+        let config = DeviceConfig {
+            secret: [0x11; 32],
+            addresses: vec!["10.0.0.2".parse().unwrap()],
+            peers: vec![PeerConfig {
+                public: [0x22; 32],
+                preshared: [0; 32],
+                endpoint: Some("127.0.0.1:9".parse().unwrap()),
+                endpoints: Vec::new(),
+                keepalive: 0,
+                allowed: vec![("192.0.2.0".parse().unwrap(), 24)],
+            }],
+            mtu: 1420,
+            reserved: [0; 3],
+            is_client: Some(true),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: vec!["127.0.0.1".parse().unwrap()],
+        };
+        let wireguard = WireGuardOut::with_dns_port(config, 0).expect("outbound");
+        let positive: Arc<[IpAddr]> = vec!["192.0.2.7".parse().unwrap()].into();
+        let negative: Arc<[IpAddr]> = Vec::new().into();
+        wireguard.remember("example.test".to_owned(), &positive, 60);
+        wireguard.remember("example.test".to_owned(), &negative, DNS_NEGATIVE_TTL);
+        {
+            let cache = wireguard.resolved.lock().expect("cache");
+            let entry = cache.get("example.test").expect("entry");
+            assert_eq!(
+                entry.addrs.as_ref(),
+                positive.as_ref(),
+                "the late miss replaced a fresh answer"
+            );
+        }
+        {
+            let mut cache = wireguard.resolved.lock().expect("cache");
+            let entry = cache.get_mut("example.test").expect("entry");
+            entry.until = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("the clock has a past");
+        }
+        wireguard.remember("example.test".to_owned(), &negative, DNS_NEGATIVE_TTL);
+        let cache = wireguard.resolved.lock().expect("cache");
+        assert!(
+            cache
+                .get("example.test")
+                .is_some_and(|entry| entry.addrs.is_empty()),
+            "an expired positive must yield to the negative"
+        );
+    }
+
+    #[test]
     fn a_failed_name_is_remembered() {
         let config = DeviceConfig {
             secret: [0x11; 32],
@@ -4352,13 +4418,17 @@ mod tests {
 
         let client = DeviceConfig::from_json(
             &crate::json::parse(&format!(
-                r#"{{"secretKey":"{}","address":["10.0.0.2"],"remoteDNS":["127.0.0.1"],"peers":[{{"publicKey":"{}","endpoint":"127.0.0.1:{port}"}}]}}"#,
+                r#"{{"secretKey":"{}","address":["10.0.0.2"],"remoteDNS":["127.0.0.1"],"kernelMode":false,"peers":[{{"publicKey":"{}","endpoint":"127.0.0.1:{port}"}}]}}"#,
                 hex(&client_private),
                 hex(&server_public)
             ))
             .expect("client config"),
         )
         .expect("device");
+        assert!(
+            client.no_kernel_tun,
+            "kernelMode:false must keep the userspace UDP stack"
+        );
         let wireguard = WireGuardOut::with_dns_port(client, dns_address.port()).expect("outbound");
         // The exchange's own five seconds measure the runner under a 1 700-test suite rather than the tunnel, and a give-up caches its empty answer for five more, so the wall clock bounds the wait, the answer stays the assertion, and a stale negative goes first.
         let until = Instant::now() + Duration::from_secs(30);

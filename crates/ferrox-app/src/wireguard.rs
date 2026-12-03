@@ -145,9 +145,11 @@ fn peer_from_json(peer: &Json) -> Result<PeerConfig, String> {
             .and_then(Json::as_str)
             .ok_or("wireguard peer: no `publicKey`")?,
     )?;
-    let preshared = match account.get("preSharedKey").and_then(Json::as_str) {
-        Some(key) if !key.is_empty() => parse_key(key)?,
-        _ => [0u8; 32],
+    let preshared = match account.get("preSharedKey") {
+        None | Some(Json::Null) => [0u8; 32],
+        Some(Json::Str(key)) if key.is_empty() => [0u8; 32],
+        Some(Json::Str(key)) => parse_key(key)?,
+        Some(_) => return Err("wireguard peer: preSharedKey is not a string".to_owned()),
     };
     let endpoints = account
         .get("endpoint")
@@ -427,6 +429,17 @@ mod tests {
             16,
             "10.0.0.1".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn a_non_string_preshared_key_is_refused() {
+        let error = DeviceConfig::from_json(&json(
+            r#"{"secretKey":"0000000000000000000000000000000000000000000000000000000000000001",
+                "peers":[{"publicKey":"0000000000000000000000000000000000000000000000000000000000000002",
+                          "preSharedKey":7}]}"#,
+        ))
+        .expect_err("a number is not a key");
+        assert!(error.contains("preSharedKey"), "{error}");
     }
 
     #[test]

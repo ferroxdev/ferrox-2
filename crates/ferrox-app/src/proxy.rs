@@ -4397,10 +4397,10 @@ impl RouteShared {
                 return Ok(None);
             };
             let first = probe.flow(probe.targets[0], probe.sources[0], probe.locals[0]);
-            if let Some(tag) = crate::router::with_committed_assets(|| {
+            if let Some(route) = crate::router::with_committed_assets(|| {
                 script.route_locked(&first, callbacks, false)
             })? {
-                return Ok(Some(tag));
+                return Ok(Some(route.outbound));
             }
         }
         let (target, webhook) = {
@@ -5137,9 +5137,9 @@ impl RoutePlan {
             match crate::router::with_committed_assets(|| {
                 script.route_locked(&flow, callbacks, self.skip_dns)
             }) {
-                Ok(Some(tag)) => {
-                    let out = self.target(&tag);
-                    return (out, Some(std::borrow::Cow::Owned(tag)));
+                Ok(Some(route)) => {
+                    let out = self.target(&route.outbound);
+                    return (out, Some(std::borrow::Cow::Owned(route.outbound)));
                 }
                 Ok(None) => {}
                 Err(error) => {

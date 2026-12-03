@@ -744,7 +744,8 @@ impl QuicStream {
             Some(psk),
             &crate::psiphon_ssh::TlsShape::default(),
             Some(secret),
-            Some(true),
+            // Every offer mints a new session name, so no prior ticket exists to resume from.
+            Some(false),
         )
     }
 
@@ -2287,7 +2288,6 @@ impl Engine {
         if let Err(at) = seen.binary_search(&pn) {
             seen.insert(at, pn);
         }
-        self.ack_pending[space] = true;
         self.handle_frames(space, &packet[header_end..header_end + plain_len], now)?;
         Ok(true)
     }
@@ -2299,6 +2299,9 @@ impl Engine {
             let Some(kind) = get_varint(payload, &mut at) else {
                 break;
             };
+            if !matches!(kind, 0x00 | 0x02 | 0x03 | 0x1c | 0x1d) {
+                self.ack_pending[space] = true;
+            }
             match kind {
                 0x00 | 0x01 => {}
                 0x1e if space == ONE_RTT => self.discard_space(HANDSHAKE),
@@ -3306,6 +3309,36 @@ mod tests {
             .receive(&mut retry, Instant::now())
             .expect_err("retry");
         assert!(discardable(&error), "{error}");
+    }
+
+    #[test]
+    fn an_ack_only_packet_does_not_schedule_another_ack() {
+        let mut engine = ready_engine();
+        engine.ack_pending[ONE_RTT] = false;
+        engine
+            .handle_frames(ONE_RTT, &[0x02, 0x00, 0x00, 0x00, 0x00], Instant::now())
+            .expect("ack");
+        assert!(
+            !engine.ack_pending[ONE_RTT],
+            "an ACK-only packet scheduled another ACK"
+        );
+        engine
+            .handle_frames(ONE_RTT, &[0x01], Instant::now())
+            .expect("ping");
+        assert!(
+            engine.ack_pending[ONE_RTT],
+            "an ack-eliciting packet did not schedule an ACK"
+        );
+        for frame in [&[0x1c, 0x00, 0x00, 0x00][..], &[0x1d, 0x00, 0x00][..]] {
+            engine.ack_pending[ONE_RTT] = false;
+            engine
+                .handle_frames(ONE_RTT, frame, Instant::now())
+                .expect_err("a close ends the connection");
+            assert!(
+                !engine.ack_pending[ONE_RTT],
+                "a CONNECTION_CLOSE scheduled an ACK"
+            );
+        }
     }
 
     #[test]

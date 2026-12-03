@@ -2403,6 +2403,7 @@ impl Routing {
         for network in [Network::Tcp, Network::Udp] {
             for rule in &self.rules {
                 if rule.protocols.as_ref().is_some_and(Vec::is_empty)
+                    || rule.users.as_ref().is_some_and(UserSelector::is_empty)
                     || !rule.reachable(inbound, network)
                     || !rule.local_os_matches()
                 {
@@ -9827,6 +9828,29 @@ mod tests {
             .expect("routing");
         assert_eq!(routing.source_refusal(Some("tun")), Some("source"));
         assert_eq!(routing.source_refusal(Some("other")), None);
+    }
+
+    #[test]
+    fn an_empty_user_selector_does_not_refuse_the_tun() {
+        let root = object(vec![(
+            "routing",
+            routing(vec![rule(
+                "direct",
+                vec![
+                    ("inboundTag", array(vec![text("tun")])),
+                    ("user", array(vec![text("")])),
+                    ("source", array(vec![text("192.0.2.0/24")])),
+                ],
+            )]),
+        )]);
+        let routing = Routing::parse_in(&root, vec![dir()])
+            .expect("parses")
+            .expect("routing");
+        assert_eq!(
+            routing.source_refusal(Some("tun")),
+            None,
+            "a user selector that can never match makes the rule unreachable"
+        );
     }
 
     #[test]
