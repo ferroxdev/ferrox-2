@@ -160,9 +160,10 @@ fn xray_outbound(link: &VlessLink) -> Json {
 
 fn xray_stream(link: &VlessLink) -> Json {
     let mut stream = Json::object();
-    let network = match link.transport_kind() {
-        ferrox_core::transport::TransportKind::Ws => "ws",
-        _ => "tcp",
+    let network = if link.param("type") == "ws" {
+        "ws"
+    } else {
+        "tcp"
     };
     stream.insert("network", Json::Str(network.into()));
     match link.security() {
