@@ -349,7 +349,7 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
         target_os = "netbsd",
         target_os = "openbsd"
     ))]
-    {
+    let attached = {
         let mut attached = 0;
         for (address, prefix) in extra {
             let ok = match address {
@@ -362,10 +362,8 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
                 eprintln!("tun inbound: the device refused the address {address}/{prefix}");
             }
         }
-        if primary || attached > 0 {
-            return Ok(());
-        }
-    }
+        attached
+    };
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
@@ -374,7 +372,7 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
         target_os = "netbsd",
         target_os = "openbsd"
     )))]
-    {
+    let attached = {
         let _ = device;
         if !extra.is_empty() {
             eprintln!(
@@ -382,13 +380,19 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
                 extra.len()
             );
         }
-        if primary {
-            return Ok(());
-        }
+        0
+    };
+    installed(primary, attached)
+}
+
+fn installed(primary: bool, attached: usize) -> io::Result<()> {
+    if primary || attached > 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "tun inbound: the device carries none of the configured addresses",
+        ))
     }
-    Err(io::Error::other(
-        "tun inbound: the device carries none of the configured addresses",
-    ))
 }
 
 /// The kernel offers UDP segment offload with the TCP offloads, but this handler dispatches one datagram per read and does not split an aggregate, so the device is narrowed back to the TCP mask the reference takes.
@@ -950,6 +954,22 @@ mod tests {
     const DEAD: i32 = libc::EBADF;
     #[cfg(windows)]
     const DEAD: i32 = 10009;
+
+    #[test]
+    fn a_device_without_an_installed_address_fails_startup() {
+        assert!(
+            installed(false, 0).is_err(),
+            "no configured address reached the device"
+        );
+        assert!(
+            installed(true, 0).is_ok(),
+            "the builder installed the primary"
+        );
+        assert!(
+            installed(false, 1).is_ok(),
+            "one extra address was installed"
+        );
+    }
 
     #[test]
     #[cfg(any(unix, windows))]

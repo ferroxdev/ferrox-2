@@ -6217,6 +6217,33 @@ mod tests {
         use std::sync::{Arc, mpsc};
         use std::time::Instant;
 
+        struct Filler {
+            listener: Option<Socket>,
+            stop: Arc<AtomicBool>,
+            thread: Option<std::thread::JoinHandle<Vec<std::os::unix::net::UnixStream>>>,
+        }
+
+        impl Filler {
+            fn finish(mut self) -> Vec<std::os::unix::net::UnixStream> {
+                self.listener.take();
+                self.stop.store(true, Ordering::Relaxed);
+                self.thread
+                    .take()
+                    .map(|thread| thread.join().expect("the filler thread"))
+                    .unwrap_or_default()
+            }
+        }
+
+        impl Drop for Filler {
+            fn drop(&mut self) {
+                self.listener.take();
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("ferrox-unix-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let path = dir.join("sock");
@@ -6243,6 +6270,11 @@ mod tests {
             }
             held
         });
+        let filler = Filler {
+            listener: Some(listener),
+            stop,
+            thread: Some(drain),
+        };
         let started = Instant::now();
         while filled.recv_timeout(Duration::from_millis(150)).is_ok() {
             assert!(
@@ -6271,9 +6303,7 @@ mod tests {
             "the budget's error, not another: {:?}",
             error.kind()
         );
-        stop.store(true, Ordering::Relaxed);
-        drop(listener);
-        let held = drain.join().expect("the filler thread");
+        let held = filler.finish();
         drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }

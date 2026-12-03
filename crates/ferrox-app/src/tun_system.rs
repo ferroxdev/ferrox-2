@@ -363,10 +363,11 @@ fn tcp_view(packet: &[u8]) -> Option<TcpView> {
         6 => {
             let (head, body) = ipv6_head(packet)?;
             let (protocol, transport) = crate::tun::walk_extensions(head.next_header, body)?;
+            let l4 = IPV6_HEADER + body.len() - transport.len();
             (
                 IpAddr::V6(Ipv6Addr::from(head.source)),
                 IpAddr::V6(Ipv6Addr::from(head.destination)),
-                packet.len() - transport.len(),
+                l4,
                 IPV6_HEADER + body.len(),
                 protocol,
             )
@@ -1370,8 +1371,9 @@ mod tests {
         packet[4..6].copy_from_slice(&28u16.to_be_bytes());
         packet.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
         packet.extend_from_slice(&base[40..]);
+        packet.extend_from_slice(&[0u8; 4]);
         let view = tcp_view(&packet).expect("the extension is walked");
-        assert_eq!(view.l4, 48);
+        assert_eq!(view.l4, 48, "the offset is not the packet's trailing bytes");
         assert_eq!(view.source_port, 1234);
         assert_eq!(view.destination_port, 443);
     }
