@@ -5651,7 +5651,7 @@ mod tests {
     /// A device with no tunnel address cannot be enabled or saved: `Identity::from_json` rejects the
     /// empty array later, so the freshly minted registration is deleted now.
     #[test]
-    #[ignore]
+    #[ignore = "split red run"]
     fn a_registration_without_a_tunnel_address_is_discarded() {
         let spec = WarpSpec::for_command(Mode::Auto, None, None);
         let reply = reply_without_interface_addresses(&b64(&[0x42; 32]));
@@ -5677,7 +5677,7 @@ mod tests {
     /// `sub/../account.json` names the same file as `account.json` when `sub` is a real directory,
     /// so the two slots would write and then load one identity.
     #[test]
-    #[ignore]
+    #[ignore = "split red run"]
     fn parent_directory_aliases_are_one_slot() {
         let dir = std::env::temp_dir().join(format!(
             "ferrox-warp-alias-{}-{:?}",

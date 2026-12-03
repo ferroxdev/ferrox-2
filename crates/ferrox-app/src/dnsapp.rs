@@ -2773,7 +2773,7 @@ mod resolver_tests {
     /// The highest `/126` has `base + span` wrapping to zero; a fixed loop must advance inside the
     /// subnet instead of resetting to an occupied base until the counter runs out.
     #[test]
-    #[ignore]
+    #[ignore = "split red run"]
     fn a_highest_subnet_advances_past_an_occupied_base() {
         let base = !3u128;
         let mut pool = FakePool {
