@@ -1944,7 +1944,7 @@ const PERCENT: [[u8; 3]; 256] = percent_table();
 
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
-    let mut out = Vec::with_capacity(service.len() * 3);
+    let mut out: Vec<u8> = Vec::with_capacity(service.len() * 3);
     let mut at = 0usize;
     // SAFETY: every write stays inside the three-bytes-per-input reserve.
     unsafe {
