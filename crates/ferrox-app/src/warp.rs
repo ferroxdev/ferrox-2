@@ -3263,6 +3263,33 @@ impl WarpOut {
         }
     }
 
+    /// Every edge a lane this outbound may pick can dial first: both halves of an auto race and
+    /// every shard, so a startup capture pins a fallback before the race chooses it.
+    pub(crate) fn edges(&self) -> Vec<SocketAddr> {
+        let mut edges = Vec::new();
+        let mut push = |edge: Option<SocketAddr>| {
+            if let Some(edge) = edge
+                && !edges.contains(&edge)
+            {
+                edges.push(edge);
+            }
+        };
+        if let Some(wireguard) = &self.wireguard {
+            for edge in wireguard.edges() {
+                push(Some(edge));
+            }
+        }
+        push(self.masque.as_ref().and_then(|half| half.edge()));
+        for shard in &self.gool {
+            push(shard.edge());
+        }
+        for shard in &self.gool_classic {
+            push(shard.edge());
+        }
+        push(self.mim.as_ref().and_then(|half| half.edge()));
+        edges
+    }
+
     pub(crate) fn serve_tcp(
         &self,
         client: crate::conn::Connection,
@@ -4813,6 +4840,30 @@ mod tests {
         reply_with_ports(peer_key, &[500, 2408])
     }
 
+    fn reply_without_interface_addresses(peer_key: &str) -> Reply {
+        let peer = obj_pairs(vec![
+            ("public_key", string(peer_key)),
+            (
+                "endpoint",
+                obj_pairs(vec![("v4", string("192.0.2.1:2408"))]),
+            ),
+        ]);
+        let config = obj_pairs(vec![
+            ("client_id", string(&b64(&[9, 8, 7]))),
+            ("peers", crate::json::Json::Arr(vec![peer])),
+        ]);
+        let root = obj_pairs(vec![
+            ("id", string("a-device")),
+            ("token", string("a-token")),
+            ("config", config),
+        ]);
+        Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: json_bytes(&root),
+        }
+    }
+
     fn reply_with_ports(peer_key: &str, ports: &[u16]) -> Reply {
         reply_with_ports_and_gateway(peer_key, ports, None)
     }
@@ -4852,30 +4903,6 @@ mod tests {
             config.push(("services", obj_pairs(vec![("http_proxy", string(proxy))])));
         }
         let config = obj_pairs(config);
-        let root = obj_pairs(vec![
-            ("id", string("a-device")),
-            ("token", string("a-token")),
-            ("config", config),
-        ]);
-        Reply {
-            status: 200,
-            headers: Vec::new(),
-            body: json_bytes(&root),
-        }
-    }
-
-    fn reply_without_interface_addresses(peer_key: &str) -> Reply {
-        let peer = obj_pairs(vec![
-            ("public_key", string(peer_key)),
-            (
-                "endpoint",
-                obj_pairs(vec![("v4", string("192.0.2.1:2408"))]),
-            ),
-        ]);
-        let config = obj_pairs(vec![
-            ("client_id", string(&b64(&[9, 8, 7]))),
-            ("peers", crate::json::Json::Arr(vec![peer])),
-        ]);
         let root = obj_pairs(vec![
             ("id", string("a-device")),
             ("token", string("a-token")),

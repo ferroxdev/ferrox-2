@@ -848,8 +848,11 @@ impl Endpoint {
     pub(crate) fn parse(url: &str, roots: ferrox_core::tls::Anchors) -> Option<Self> {
         let rest = url.strip_prefix("https://")?;
         let (hostport, path) = match rest.find('/') {
-            Some(at) => (&rest[..at], rest[at..].trim_end_matches('/')),
-            None => (rest, ""),
+            Some(at) => {
+                let path = rest[at..].trim_end_matches('/');
+                (&rest[..at], if path.is_empty() { "/" } else { path })
+            }
+            None => (rest, "/"),
         };
         let (host, port) = match hostport.strip_prefix('[') {
             Some(rest) => {
@@ -2474,6 +2477,15 @@ mod tests {
                 .port,
             8443
         );
+        for url in ["https://host", "https://host/"] {
+            assert_eq!(
+                Endpoint::parse(url, Vec::new().into())
+                    .expect("parses")
+                    .url(""),
+                "/",
+                "a root URL keeps the origin-form target the server expects"
+            );
+        }
     }
 
     #[test]

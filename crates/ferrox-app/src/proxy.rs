@@ -3858,6 +3858,13 @@ impl Outbound {
                     }
                 }
             }
+            Self::Warp(warp) => {
+                for edge in warp.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
             Self::Psiphon(lane) => lane.edges(&mut edges),
             Self::Foxy(foxy) => {
                 for address in foxy
@@ -32667,6 +32674,7 @@ pub(crate) fn device_dial(out: &Outbound) -> crate::tun::Dial {
                         &socks.credential,
                         socks.version,
                         &socks_destination(target),
+                        budgets::handshake(),
                     ) {
                         Some(tunnel) => crate::tun::DialOutcome::Direct(tunnel),
                         None => crate::tun::DialOutcome::Refused,
@@ -33796,6 +33804,7 @@ fn dial_socks_outbound(
                     &socks.credential,
                     socks.version,
                     &destination,
+                    budgets::handshake(),
                 );
             } else {
                 dial_socks_tls_client(client, server, socks, &destination);
@@ -33804,7 +33813,14 @@ fn dial_socks_outbound(
         Outbound::Psiphon(lane) => {
             let destination = socks_destination(target);
             let (version, credential) = lane.session(&destination);
-            dial_socks_client(client, server, credential, version, &destination);
+            dial_socks_client(
+                client,
+                server,
+                credential,
+                version,
+                &destination,
+                budgets::PSIPHON_DIAL,
+            );
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -33848,13 +33864,15 @@ fn connect_socks(
     credential: &crate::socks::Credential,
     version: crate::socks::Version,
     destination: &crate::socks::Destination<'_>,
+    wait: Duration,
 ) -> Option<Connection> {
     let upstream = dial_or_report(server)?;
     let read = upstream.read_timeout().ok().flatten();
     let _ = upstream.set_read_timeout(Some(budgets::SESSION_POLL));
-    let _ = upstream.set_write_timeout(Some(budgets::handshake()));
+    let _ = upstream.set_write_timeout(Some(wait));
     let cancel = watch_dial_cancel(&upstream);
-    let tunnel = crate::socks::connect(upstream, credential, destination, version)?;
+    let tunnel = crate::socks::connect_for(upstream, credential, destination, version, wait);
+    let tunnel = tunnel?;
     drop(cancel);
     if dial_cancelled() {
         let _ = tunnel.shutdown(Shutdown::Both);
@@ -33871,8 +33889,9 @@ fn dial_socks_client(
     credential: &crate::socks::Credential,
     version: crate::socks::Version,
     destination: &crate::socks::Destination<'_>,
+    wait: Duration,
 ) {
-    let Some(tunnel) = connect_socks(server, credential, version, destination) else {
+    let Some(tunnel) = connect_socks(server, credential, version, destination, wait) else {
         return;
     };
     relay_handoff(client, &tunnel);

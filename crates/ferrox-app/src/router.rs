@@ -5158,6 +5158,12 @@ fn add_geosite(
     let entries = match assets.site(file, code, &attrs) {
         Ok(entries) => entries,
         Err(_) if private_fallback => return add_private_sites(matcher, assets),
+        // A missing asset is a hole in the rules, not a reason to refuse the whole
+        // config: warn once per rule and let the remaining rules route.
+        Err(error) if asset_missing(&error) => {
+            eprintln!("routing: {error}; `{file}:{code}` matches nothing");
+            return Ok(());
+        }
         Err(error) => return Err(error),
     };
     for entry in entries.iter() {
@@ -5384,10 +5390,24 @@ fn add_geoip(
         return add_private(positive, negative, reverse);
     }
     let target = if reverse { negative } else { positive };
-    for (ip, prefix) in assets.ip(file, code)?.iter() {
+    let ranges = match assets.ip(file, code) {
+        Ok(ranges) => ranges,
+        Err(error) if asset_missing(&error) => {
+            eprintln!("routing: {error}; `{file}:{code}` matches nothing");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    for (ip, prefix) in ranges.iter() {
         target.add(*ip, *prefix)?;
     }
     Ok(())
+}
+
+/// A config can name a geo asset the install never staged; the reference refuses,
+/// but a lane that still routes the other rules is more useful than one that does not start.
+fn asset_missing(error: &str) -> bool {
+    error.contains("was not found under the asset directories")
 }
 
 fn parse_cidr(value: &str) -> Result<(IpAddr, u32), String> {
