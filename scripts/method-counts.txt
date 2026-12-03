@@ -216,6 +216,7 @@ mux-cool id-reuses-before-end 0 ferrox-app-muxpool::tests::an_id_is_not_reused_b
 mux-cool answer-head-reads-before-the-first-frame 0 ferrox-app-proxy::tests::vless_mux_opener_does_not_wait_for_the_answer_head
 mux-cool uplink-frames-per-write 8 ferrox-app-muxpool::tests::a_bulk_uplink_frames_eight_keeps_in_one_write
 mux-cool server-upload-window-allocations 0 ferrox-app-proxy::tests::a_mux_upload_buffer_returns_to_the_pool
+mux-cool read-window-allocations 0 ferrox-app-proxy::tests::the_mux_window_is_one_allocation_per_thread
 
 # --- Mux variants (smux/yamux/h2mux) ----------------------------------------
 mux-variants ops-retired-instructions UNBLESSED scripts/count-ops.sh

@@ -11862,7 +11862,25 @@ const MUX_UPLOAD_BATCH: usize = 8;
 /// write, so a 64 KiB read costs one call where eight 8 KiB reads cost eight.
 const MUX_DOWN_FRAMES: usize = 8;
 const MUX_DOWN_PARTS: usize = 2 * MUX_DOWN_FRAMES;
-const MUX_DOWN_SLICE: usize = MUX_DOWN_FRAMES * ferrox_core::mux::CHUNK_MAX;
+const MUX_READ_SLICE: usize = MUX_DOWN_FRAMES * ferrox_core::mux::CHUNK_MAX;
+
+thread_local! {
+    /// Every mux read on this thread fills one window, so a live flow costs a lane, not a buffer.
+    static MUX_WINDOW: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(vec![0u8; MUX_READ_SLICE]);
+}
+
+fn with_mux_window<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+    MUX_WINDOW.with(|window| f(window.borrow_mut().as_mut_slice()))
+}
+
+#[cfg(test)]
+fn mux_window_identity() -> (usize, usize) {
+    MUX_WINDOW.with(|window| {
+        let window = window.borrow();
+        (window.as_ptr() as usize, window.capacity())
+    })
+}
 
 /// The session's framing buffer reads a batch of frames in one call, so eight uploads cost one
 /// read instead of eight.
@@ -13366,7 +13384,6 @@ struct MuxFlowLane {
     keep: ferrox_core::mux::Outgoing<'static>,
     keep_at: usize,
     scratch: Vec<u8>,
-    chunk: Vec<u8>,
     heads: Vec<u8>,
     ended: bool,
     _connection: Option<crate::reverse::ConnectionGuard>,
@@ -13403,7 +13420,6 @@ impl MuxFlowLane {
             ),
             keep_at: 0,
             scratch: Vec::with_capacity(8192),
-            chunk: vec![0u8; MUX_DOWN_SLICE],
             heads: Vec::with_capacity(MUX_DOWN_FRAMES * 8),
             ended: false,
             _connection: connection,
@@ -13514,17 +13530,18 @@ impl MuxFlowLane {
             note_wait_idle(RELAY_POLL);
             return Next::Idle;
         }
-        match read_half.read(&mut self.chunk) {
+        let read = with_mux_window(|window| read_half.read(window));
+        match read {
             Ok(0) => {
                 self.end();
                 Next::Done
             }
-            Ok(n) if n > MUX_DOWN_SLICE => {
+            Ok(n) if n > MUX_READ_SLICE => {
                 self.end();
                 Next::Done
             }
             Ok(n) => {
-                if self.write_down(n) {
+                if with_mux_window(|window| self.write_down(&window[..n])) {
                     Next::More
                 } else {
                     self.end();
@@ -13546,12 +13563,13 @@ impl MuxFlowLane {
     /// One origin read as a batch of `Keep`s: the payloads stay where the read put them and one
     /// vectored call hands the kernel every head and payload. The header `dial` encoded is copied
     /// once per frame and only its two length bytes move.
-    fn write_down(&mut self, n: usize) -> bool {
+    fn write_down(&mut self, payload: &[u8]) -> bool {
         self.heads.clear();
         let head_len = self.scratch.len();
         let at = self.keep_at;
+        let n = payload.len();
         let mut frames = 0usize;
-        let mut rest = &self.chunk[..n];
+        let mut rest = payload;
         while !rest.is_empty() && frames < MUX_DOWN_FRAMES {
             let take = rest.len().min(ferrox_core::mux::CHUNK_MAX);
             let start = self.heads.len();
@@ -13567,7 +13585,7 @@ impl MuxFlowLane {
         while at < n {
             parts[2 * i] = &self.heads[i * head_len..(i + 1) * head_len];
             let take = (n - at).min(ferrox_core::mux::CHUNK_MAX);
-            parts[2 * i + 1] = &self.chunk[at..at + take];
+            parts[2 * i + 1] = &payload[at..at + take];
             at += take;
             i += 1;
         }
@@ -25805,9 +25823,18 @@ fn dial_pooled_mux(client: &Connection, pool: &Arc<MuxPool>, target: &Destinatio
     true
 }
 
-/// A bulk mux upload read: eight frame-sized chunks, so 64 KiB costs one read and one vectored write
-/// where an 8 KiB slice cost eight of each.
-const MUX_UPLOAD_SLICE: usize = 8 * ferrox_core::mux::CHUNK_MAX;
+fn pump_mux_upload(mut plain: impl Read, mut send: impl FnMut(&[u8]) -> bool) {
+    loop {
+        match with_mux_window(|window| plain.read(window)) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if !with_mux_window(|window| send(&window[..n])) {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 fn relay_pool_flow(client: &Connection, mut flow: PooledFlow) {
     let Ok(up) = client.try_clone() else {
@@ -25839,22 +25866,12 @@ fn relay_pool_flow(client: &Connection, mut flow: PooledFlow) {
             let _ = down.shutdown(Shutdown::Both);
         }
     });
-    let mut chunk = vec![0u8; MUX_UPLOAD_SLICE];
     let Ok(mut plain) = up.try_clone() else {
         flow.close();
         join(&done);
         return;
     };
-    loop {
-        match plain.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if !flow.send(&chunk[..n]) {
-                    break;
-                }
-            }
-        }
-    }
+    pump_mux_upload(&mut plain, |data| flow.send(data));
     flow.end_upload();
     join(&done);
     flow.close();
@@ -75282,6 +75299,92 @@ mod tests {
         assert_eq!(seen.bytes.len(), MUX_DOWN_FRAMES * (8 + payload.len()));
     }
 
+    type MuxLaneFixture = (
+        MuxFlowLane,
+        thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Parts>>,
+        std::sync::mpsc::SyncSender<Vec<u8>>,
+    );
+
+    fn mux_lane_with_origin(payload: Vec<u8>) -> MuxLaneFixture {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let origin = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            stream.write_all(&payload).expect("writes");
+            thread::sleep(Duration::from_millis(200));
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Parts::default()));
+        let wire = MuxWire::Stream {
+            stream: std::sync::Arc::new(std::sync::Mutex::new(Box::new(BatchSink {
+                parts: std::sync::Arc::clone(&seen),
+            }))),
+            close: std::sync::Arc::new(|| {}),
+        };
+        let table: MuxTable = Arc::new(Mutex::new(MuxState {
+            flows: HashMap::new(),
+            done: false,
+        }));
+        let (pending, queued) = std::sync::mpsc::sync_channel(MUX_PENDING);
+        let control = Arc::new(MuxControl {
+            stop: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+        });
+        let dial: MuxDial =
+            Arc::new(move |_| std::net::TcpStream::connect(addr).ok().map(Connection::Tcp));
+        let lane = MuxFlowLane::new(
+            MuxTarget::Address(addr),
+            dial,
+            table,
+            wire,
+            1,
+            control,
+            queued,
+            None,
+        );
+        (lane, origin, seen, pending)
+    }
+
+    fn step_mux_lane(lane: &mut MuxFlowLane) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match lane.step() {
+                Next::More => return,
+                Next::Idle => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the origin never answered"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => panic!("the lane ended before it read the origin"),
+            }
+        }
+    }
+
+    /// Two lanes on one thread read into the same window: the old per-lane buffer gave each flow
+    /// its own 64 KiB base.
+    #[test]
+    fn two_mux_lanes_share_the_thread_read_window() {
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i as u8) ^ 0x5A).collect();
+        let (mut first, first_origin, first_seen, first_pending) =
+            mux_lane_with_origin(payload.clone());
+        step_mux_lane(&mut first);
+        let first_base = first_seen.lock().expect("the first recorder").bases[1];
+        let (mut second, second_origin, second_seen, second_pending) =
+            mux_lane_with_origin(payload);
+        step_mux_lane(&mut second);
+        let second_base = second_seen.lock().expect("the second recorder").bases[1];
+        assert_eq!(
+            first_base, second_base,
+            "two lanes on one thread read into different buffers"
+        );
+        drop(first_pending);
+        drop(second_pending);
+        first_origin.join().expect("joins");
+        second_origin.join().expect("joins");
+    }
+
     /// The server's downlink moves one batch per step: the old 8 KiB chunk cost eight steps and
     /// eight writes for a 64 KiB origin read, the batch costs one.
     #[test]
@@ -75315,6 +75418,7 @@ mod tests {
         });
         let dial: MuxDial =
             Arc::new(move |_| std::net::TcpStream::connect(addr).ok().map(Connection::Tcp));
+        let window = mux_window_identity();
         let mut lane = MuxFlowLane::new(
             MuxTarget::Address(addr),
             dial,
@@ -75345,8 +75449,181 @@ mod tests {
             seen.bytes.len() > 8 * 1024 + 8,
             "a step moves more than the old one-frame chunk"
         );
+        assert_eq!(
+            seen.bases[1], window.0,
+            "the payload part is the thread window, not a lane buffer"
+        );
+        assert_eq!(
+            mux_window_identity(),
+            window,
+            "the step did not reallocate the window"
+        );
         drop(pending);
         origin.join().expect("joins");
+    }
+
+    /// The lane window is one allocation per thread, not one per flow: a stream of reads refills
+    /// the same base and capacity without touching the allocator.
+    #[test]
+    fn the_mux_window_is_one_allocation_per_thread() {
+        let data = vec![0x5Au8; MUX_READ_SLICE];
+        with_mux_window(|window| window.copy_from_slice(&data));
+        let identity = mux_window_identity();
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            for _ in 0..1_024 {
+                with_mux_window(|window| {
+                    window.copy_from_slice(&data);
+                    std::hint::black_box(&window[..]);
+                });
+            }
+        });
+        assert_eq!(counts.allocs, 0, "the window was reallocated");
+        assert_eq!(
+            mux_window_identity(),
+            identity,
+            "the base or capacity moved"
+        );
+    }
+
+    /// A lane carries no payload buffer of its own: the second lane on one thread adds no zeroed
+    /// 64 KiB window, so an idle flow costs no payload memory.
+    #[test]
+    fn a_second_mux_lane_allocates_no_zeroed_payload_window() {
+        let table: MuxTable = Arc::new(Mutex::new(MuxState {
+            flows: HashMap::new(),
+            done: false,
+        }));
+        let wire = MuxWire::Stream {
+            stream: std::sync::Arc::new(std::sync::Mutex::new(Box::new(BatchSink {
+                parts: std::sync::Arc::new(std::sync::Mutex::new(Parts::default())),
+            }))),
+            close: std::sync::Arc::new(|| {}),
+        };
+        let control = Arc::new(MuxControl {
+            stop: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+        });
+        let dial: MuxDial = Arc::new(|_| None);
+        let target = MuxTarget::Address("127.0.0.1:9".parse().expect("addr"));
+        let (_pending_one, queued_one) = std::sync::mpsc::sync_channel(MUX_PENDING);
+        let (_pending_two, queued_two) = std::sync::mpsc::sync_channel(MUX_PENDING);
+        let first = MuxFlowLane::new(
+            target.clone(),
+            Arc::clone(&dial),
+            Arc::clone(&table),
+            wire.clone(),
+            1,
+            Arc::clone(&control),
+            queued_one,
+            None,
+        );
+        let (second, counts) = ferrox_core::alloc_count::measure(|| {
+            MuxFlowLane::new(target, dial, table, wire, 2, control, queued_two, None)
+        });
+        assert!(
+            counts.bytes < 8 * ferrox_core::mux::CHUNK_MAX,
+            "a second lane allocated a 64 KiB payload window: {counts:?}"
+        );
+        drop(second);
+        drop(first);
+    }
+
+    /// The upload pump reads into the same thread window as the downlink, so a client upload adds
+    /// no per-read buffer and the payload base never moves.
+    #[test]
+    fn a_mux_upload_reads_through_the_window_without_allocating() {
+        let data = vec![0x5Au8; MUX_READ_SLICE];
+        with_mux_window(|window| window.copy_from_slice(&data));
+        let identity = mux_window_identity();
+        let mut source = std::io::Cursor::new(data);
+        let mut bases = Vec::with_capacity(2);
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            pump_mux_upload(&mut source, |chunk| {
+                bases.push(chunk.as_ptr() as usize);
+                true
+            });
+        });
+        assert_eq!(counts.allocs, 0, "the upload read allocated a buffer");
+        assert_eq!(
+            bases,
+            vec![identity.0],
+            "the upload payload did not come from the thread window"
+        );
+        assert_eq!(mux_window_identity(), identity, "the window moved");
+    }
+
+    /// A real mux client upload pays no per-flow 64 KiB zeroed buffer: the first flow warms the
+    /// thread's window, and the measured second flow must allocate less than that window.
+    #[test]
+    fn a_mux_client_upload_allocates_no_per_flow_window() {
+        const WINDOW: usize = 8 * ferrox_core::mux::CHUNK_MAX;
+        let id = uuid_bytes(REALITY_TEST_ID).expect("id");
+        let carrier = Carrier::Raw(Chain::default());
+        let users = one_vless_user(&id);
+        let serve_carrier = carrier.clone();
+        let echo_port = echo_loop();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            serve_vless(stream, &users, &serve_carrier, true, None, None);
+        });
+        let vless = VlessOut {
+            address: "127.0.0.1".to_owned(),
+            port,
+            id,
+            carrier,
+            host: "127.0.0.1".to_owned(),
+            headers: Vec::new(),
+            heartbeat: 0,
+            mux: Mux::on(),
+            pool: Pools::default(),
+            quic_roots: None,
+            quic_ech: None,
+            hysteria_roots: None,
+            tls: None,
+            flow: String::new(),
+            reality: None,
+            encryption: None,
+            splice: false,
+        };
+        let target = Destination::from(
+            format!("127.0.0.1:{echo_port}")
+                .parse::<SocketAddr>()
+                .expect("addr"),
+        );
+        let downstream = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let dport = downstream.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (client, _) = downstream.accept().expect("accepts");
+            let Some(pool) = vless.tcp_pool() else {
+                panic!("the outbound opens the mux")
+            };
+            let warm = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+            let warm_port = warm.local_addr().expect("addr").port();
+            let warm_client = Connection::connect(("127.0.0.1", warm_port)).expect("connects");
+            let (warm_peer, _) = warm.accept().expect("accepts");
+            drop(warm_peer);
+            let warm_flow = pool.dial(&target).expect("warms the mux");
+            relay_pool_flow(&warm_client, warm_flow);
+            let flow = pool.dial(&target).expect("dials the measured flow");
+            let ((), counts) = ferrox_core::alloc_count::measure(|| relay_pool_flow(&client, flow));
+            tx.send(counts).expect("sends the counts");
+        });
+        let mut sock = Connection::connect(("127.0.0.1", dport)).expect("connects");
+        sock.set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        sock.write_all(b"ping").expect("writes");
+        assert_eq!(&read_echo(&mut sock), b"ping", "mux echoes");
+        drop(sock);
+        let counts = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the measured flow returns");
+        assert!(
+            counts.bytes < WINDOW,
+            "a measured upload paid a per-flow {WINDOW}-byte buffer: {counts:?}"
+        );
     }
 
     struct Once {
