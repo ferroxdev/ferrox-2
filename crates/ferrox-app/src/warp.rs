@@ -7515,16 +7515,15 @@ mod tests {
         let refresh = |_: &WarpSpec, saved: &Identity| -> Result<Identity, RegisterError> {
             Ok(saved.clone())
         };
-        let error = match provision_kind_with(
+        let Err(error) = provision_kind_with(
             &sample_spec(),
             KeyKind::Masque,
             &paths,
             &register,
             &refresh,
             false,
-        ) {
-            Ok(_) => panic!("a MASQUE slot needs a MASQUE key"),
-            Err(error) => error,
+        ) else {
+            panic!("a MASQUE slot needs a MASQUE key");
         };
         assert!(error.contains("MASQUE"), "{error}");
         let _ = std::fs::remove_dir_all(directory);
