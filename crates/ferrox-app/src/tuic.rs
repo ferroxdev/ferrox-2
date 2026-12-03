@@ -3833,9 +3833,7 @@ mod uuid_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                super::uuid_bytes(std::hint::black_box(text))
-                    .map(|id| id[0] as usize)
-                    .unwrap_or(0),
+                super::uuid_bytes(std::hint::black_box(text)).map_or(0, |id| id[0] as usize),
             );
         }
         total
@@ -3845,11 +3843,8 @@ mod uuid_cost {
     fn uuid_old(text: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_uuid(std::hint::black_box(text))
-                    .map(|id| id[0] as usize)
-                    .unwrap_or(0),
-            );
+            total = total
+                .wrapping_add(old_uuid(std::hint::black_box(text)).map_or(0, |id| id[0] as usize));
         }
         total
     }

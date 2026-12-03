@@ -1888,10 +1888,10 @@ fn grpc_message(body: &[u8]) -> Option<&[u8]> {
 }
 
 fn percent(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     if text.bytes().all(percent_keep) {
         return text.to_owned();
     }
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if percent_keep(byte) {

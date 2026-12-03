@@ -446,8 +446,8 @@ engine-config  config::short_id_cost::the_short_id_costs_one_table_walk  ferrox_
 engine-config  config::short_id_cost::the_short_id_costs_one_table_walk  ferrox_app::config::short_id_cost::short_old
 engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::config::uuid_cost::uuid_fast
 engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::config::uuid_cost::uuid_old
-carrier-tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_fast
-carrier-tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_old
+tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_fast
+tuic  tuic::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::tuic::uuid_cost::uuid_old
 carrier-xdrive  xdrive::form_component_cost::the_form_component_costs_the_copy  ferrox_app::xdrive::form_component_cost::form_fast
 carrier-xdrive  xdrive::form_component_cost::the_form_component_costs_the_copy  ferrox_app::xdrive::form_component_cost::form_old
 engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_app::commander::percent_cost::percent_fast

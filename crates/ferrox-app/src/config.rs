@@ -568,8 +568,8 @@ fn key_n<const N: usize>(text: &str) -> Option<[u8; N]> {
     if !bytes.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
         let mut out = [0u8; N];
         let mut at = 0usize;
-        let mut groups = bytes.chunks_exact(4);
-        for chunk in &mut groups {
+        let (chunks, remainder) = bytes.as_chunks::<4>();
+        for chunk in chunks {
             let a = B64URL[usize::from(chunk[0])];
             let b = B64URL[usize::from(chunk[1])];
             let c = B64URL[usize::from(chunk[2])];
@@ -587,7 +587,7 @@ fn key_n<const N: usize>(text: &str) -> Option<[u8; N]> {
             out[at + 2] = word as u8;
             at += 3;
         }
-        match groups.remainder() {
+        match remainder {
             [] => {}
             [a, b] => {
                 let a = B64URL[usize::from(*a)];
@@ -7003,9 +7003,7 @@ mod key_n_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                super::key_n::<32>(std::hint::black_box(text))
-                    .map(|key| key[0] as usize)
-                    .unwrap_or(0),
+                super::key_n::<32>(std::hint::black_box(text)).map_or(0, |key| key[0] as usize),
             );
         }
         total
@@ -7016,9 +7014,7 @@ mod key_n_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                old_key_n::<32>(std::hint::black_box(text))
-                    .map(|key| key[0] as usize)
-                    .unwrap_or(0),
+                old_key_n::<32>(std::hint::black_box(text)).map_or(0, |key| key[0] as usize),
             );
         }
         total
@@ -7029,9 +7025,7 @@ mod key_n_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                super::key_n::<1952>(std::hint::black_box(text))
-                    .map(|key| key[0] as usize)
-                    .unwrap_or(0),
+                super::key_n::<1952>(std::hint::black_box(text)).map_or(0, |key| key[0] as usize),
             );
         }
         total
@@ -7042,9 +7036,7 @@ mod key_n_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                old_key_n::<1952>(std::hint::black_box(text))
-                    .map(|key| key[0] as usize)
-                    .unwrap_or(0),
+                old_key_n::<1952>(std::hint::black_box(text)).map_or(0, |key| key[0] as usize),
             );
         }
         total
@@ -7092,9 +7084,7 @@ mod short_id_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                super::short_id(std::hint::black_box(hex))
-                    .map(|id| id[0] as usize)
-                    .unwrap_or(0),
+                super::short_id(std::hint::black_box(hex)).map_or(0, |id| id[0] as usize),
             );
         }
         total
@@ -7105,9 +7095,7 @@ mod short_id_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                old_short_id(std::hint::black_box(hex))
-                    .map(|id| id[0] as usize)
-                    .unwrap_or(0),
+                old_short_id(std::hint::black_box(hex)).map_or(0, |id| id[0] as usize),
             );
         }
         total
@@ -7156,9 +7144,7 @@ mod uuid_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                super::uuid_bytes(std::hint::black_box(text))
-                    .map(|id| id[0] as usize)
-                    .unwrap_or(0),
+                super::uuid_bytes(std::hint::black_box(text)).map_or(0, |id| id[0] as usize),
             );
         }
         total
@@ -7168,11 +7154,8 @@ mod uuid_cost {
     fn uuid_old(text: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_uuid(std::hint::black_box(text))
-                    .map(|id| id[0] as usize)
-                    .unwrap_or(0),
-            );
+            total = total
+                .wrapping_add(old_uuid(std::hint::black_box(text)).map_or(0, |id| id[0] as usize));
         }
         total
     }
