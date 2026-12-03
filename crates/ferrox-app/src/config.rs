@@ -1944,29 +1944,23 @@ const PERCENT: [[u8; 3]; 256] = percent_table();
 
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
-    let mut out: Vec<u8> = Vec::with_capacity(service.len() * 3);
-    let mut at = 0usize;
-    // SAFETY: every write stays inside the three-bytes-per-input reserve.
-    unsafe {
-        let dst = out.as_mut_ptr();
-        for byte in service.bytes() {
-            let keep = byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
-                );
-            if keep {
-                dst.add(at).write(byte);
-                at += 1;
-            } else {
-                std::ptr::copy_nonoverlapping(PERCENT[usize::from(byte)].as_ptr(), dst.add(at), 3);
-                at += 3;
+    let mut out = String::with_capacity(service.len() * 3);
+    for byte in service.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+            );
+        if keep {
+            out.push(byte as char);
+        } else {
+            // SAFETY: PERCENT holds only `%` and uppercase ASCII hex digits.
+            unsafe {
+                out.push_str(std::str::from_utf8_unchecked(&PERCENT[usize::from(byte)]));
             }
         }
-        out.set_len(at);
     }
-    // SAFETY: PERCENT holds only `%` and uppercase ASCII hex digits.
-    unsafe { String::from_utf8_unchecked(out) }
+    out
 }
 
 /// The tcp-http header block the config names: `rawSettings` replaces `tcpSettings` whole when it is present, as the reference does before it builds the transport.
