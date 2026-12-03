@@ -832,8 +832,8 @@ mod tests {
         assert_eq!(
             client.addresses,
             vec![
-                "192.0.2.1".parse().expect("a v4 address"),
-                "2001:db8::1".parse().expect("a v6 address"),
+                IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
             ]
         );
     }
