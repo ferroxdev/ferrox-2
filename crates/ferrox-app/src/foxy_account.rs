@@ -3234,6 +3234,14 @@ mod loopback {
         }
     }
 
+    fn activation_answer() -> Vec<u8> {
+        if ACTIVATION_QUOTA.load(std::sync::atomic::Ordering::Relaxed) {
+            return reply(429, &[("Retry-After", "37")], "");
+        }
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
+    }
+
     fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
         let _ = tx.send(seen.clone());
         if REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
@@ -3315,13 +3323,7 @@ mod loopback {
             ("POST", "/v1/oauth/token" | "/v1/token") => token_answer(seen),
             ("POST", "/v1/session/verify_code") => code_answer(seen, false),
             ("POST", "/v1/session/verify/totp") => code_answer(seen, true),
-            ("POST", "/api/v1/fpn/activate") => {
-                if ACTIVATION_QUOTA.load(std::sync::atomic::Ordering::Relaxed) {
-                    return reply(429, &[("Retry-After", "37")], "");
-                }
-                ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-                reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
-            }
+            ("POST", "/api/v1/fpn/activate") => activation_answer(),
             ("GET", "/api/v1/fpn/token") if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) => {
                 reply(401, &[], "")
             }
