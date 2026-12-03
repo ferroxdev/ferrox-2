@@ -28,6 +28,7 @@ from pathlib import Path
 REFERENCE = "xray-core"
 FERRORX = "ferrox"
 FERRORX_VARIANTS = ("ferrox", "ferrox-splice")
+VENDORS = ("intel", "amd", "apple")
 
 
 def load(path):
@@ -37,6 +38,25 @@ def load(path):
     except (OSError, ValueError) as exc:
         print(f"::error::{path}: {exc}", file=sys.stderr)
         return None
+
+
+def cpu_vendor(cells, override):
+    """The measuring host's vendor class, from --cpu-class or the bundle manifest."""
+    if override != "any":
+        return override
+    manifest = Path(cells).parent / "manifest.txt"
+    try:
+        lines = manifest.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if not line.startswith("cpu:"):
+            continue
+        cpu = line.partition(":")[2].lower()
+        for vendor in VENDORS:
+            if vendor in cpu:
+                return vendor
+    return None
 
 
 def median_metric(cell, engine, metric):
@@ -160,7 +180,11 @@ def attempted(cell, engine):
 
 
 def load_baseline(path, strict=False):
-    """(base, leg) -> (ratio, issue, basis) for holes already filed and owned."""
+    """(base, leg, vendor) -> (ratio, issue, basis) for filed holes.
+
+    A trailing vendor field confines a row to that CPU class; a row without one
+    applies to every class, which is what older entries mean.
+    """
     known = {}
     try:
         lines = Path(path).read_text().splitlines()
@@ -171,15 +195,20 @@ def load_baseline(path, strict=False):
         if not line or line.startswith("#"):
             continue
         parts = [part.strip() for part in line.split("|")]
-        if len(parts) not in (4, 5):
+        if len(parts) not in (4, 5, 6):
             if strict:
-                raise ValueError(f"{path}:{number}: expected 4 or 5 fields")
+                raise ValueError(f"{path}:{number}: expected 4, 5 or 6 fields")
             continue
         base, leg, ratio, issue = parts[:4]
-        basis = parts[4] if len(parts) == 5 else "raw"
+        basis = parts[4] if len(parts) >= 5 else "raw"
+        vendor = parts[5] if len(parts) == 6 else None
         if basis not in ("raw", "ceiling"):
             if strict:
                 raise ValueError(f"{path}:{number}: basis {basis!r} is not raw or ceiling")
+            continue
+        if vendor is not None and vendor not in VENDORS:
+            if strict:
+                raise ValueError(f"{path}:{number}: vendor {vendor!r} is not intel, amd or apple")
             continue
         try:
             value = float(ratio)
@@ -191,11 +220,22 @@ def load_baseline(path, strict=False):
             if strict:
                 raise ValueError(f"{path}:{number}: ratio {ratio!r} is not finite")
             continue
-        key = (base, leg)
+        key = (base, leg, vendor)
         if strict and key in known:
-            raise ValueError(f"{path}:{number}: duplicate baseline for {base} / {leg}")
+            raise ValueError(
+                f"{path}:{number}: duplicate baseline for {base} / {leg} / {vendor or 'any'}"
+            )
         known[key] = (value, issue, basis)
     return known
+
+
+def filed_baseline(baseline, base, leg, vendor):
+    """The row that governs this host: the vendor's own, else the classless one."""
+    if vendor is not None:
+        filed = baseline.get((base, leg, vendor))
+        if filed is not None:
+            return filed
+    return baseline.get((base, leg, None))
 
 
 def filed_gap_bases(path):
@@ -205,7 +245,7 @@ def filed_gap_bases(path):
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return None
-    return sorted({base for base, _leg in known})
+    return sorted({base for base, _leg, _vendor in known})
 
 
 def filed_basis_ratio(hole, basis):
@@ -611,6 +651,23 @@ def selftest():
         if proc.returncode == 0 or "duplicate baseline" not in proc.stderr:
             return f"a duplicate baseline row was accepted: {proc.stderr}"
 
+        # A vendor row governs that class only: the same hole is new on the
+        # other class, and a vendor row is preferred to a classless one.
+        for path in cells.glob("*/cell.json"):
+            path.unlink()
+        for server, throughput, comparator in (
+            ("xray-core", 1000.0, 1200.0),
+            ("ferrox", 1000.0, 1200.0),
+        ):
+            write_fixture(cells, server, 100.0, 8.0, throughput, comparator=comparator)
+        baseline.write_text("selftest-vless-raw-down-8|best|0.80|1|raw|amd\n")
+        proc = run_self(cells, baseline, cpu_class="intel")
+        if proc.returncode == 0:
+            return "an AMD baseline blessed the same hole on Intel"
+        proc = run_self(cells, baseline, cpu_class="amd")
+        if proc.returncode != 0:
+            return f"an AMD baseline did not bless its own class: {proc.stderr}"
+
     for leg, ratio, filed, want in (
         ("client", 0.50, 0.56, True),
         ("client", 0.40, 0.56, False),
@@ -668,8 +725,9 @@ def write_fixture(cells, server, cpu, threads, throughput, ceiling=None, compara
     path.write_text(json.dumps(doc))
 
 
-def run_self(cells, baseline=None):
-    command = [sys.executable, __file__, "--cells", str(cells)]
+def run_self(cells, baseline=None, cpu_class="any"):
+    command = [sys.executable, __file__, "--cells", str(cells),
+               "--cpu-class", cpu_class]
     if baseline is None:
         command.append("--no-baseline")
     else:
@@ -686,6 +744,12 @@ def main():
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cells", help="cells/ directory")
+    parser.add_argument(
+        "--cpu-class",
+        choices=("any",) + VENDORS,
+        default="any",
+        help="pin the vendor class, or derive it from the bundle manifest (default any)",
+    )
     parser.add_argument(
         "--bases",
         action="store_true",
@@ -758,9 +822,10 @@ def main():
         )
         return 1
 
+    vendor = cpu_vendor(args.cells, args.cpu_class)
     new, known, fixed = [], [], []
     for hole in holes:
-        filed = baseline.get((hole["base"], hole["leg"]))
+        filed = filed_baseline(baseline, hole["base"], hole["leg"], vendor)
         if filed is None or hole.get("unmeasured"):
             new.append(hole)
         elif within_baseline(hole["leg"], filed_basis_ratio(hole, filed[2]), filed[0]):
@@ -768,9 +833,14 @@ def main():
         else:
             new.append(hole)
     seen = {(hole["base"], hole["leg"]) for hole in holes}
-    for key, (ratio, issue, _basis) in sorted(baseline.items()):
-        if key in measured and key not in seen:
-            fixed.append((key, ratio, issue))
+    for key, (ratio, issue, _basis) in sorted(
+        baseline.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
+    ):
+        base, leg, row_vendor = key
+        if row_vendor is not None and row_vendor != vendor:
+            continue
+        if (base, leg) in measured and (base, leg) not in seen:
+            fixed.append(((base, leg), ratio, issue))
 
     for hole in new:
         print(f"::error::leg gap: {hole['text']}", file=sys.stderr)
@@ -781,7 +851,7 @@ def main():
     print(
         f"legs checked: {checked}, holes: {len(holes)} "
         f"(new {len(new)}, known {len(known)}, fixed {len(fixed)}; "
-        f"threshold {args.threshold:.2f}, server CPU "
+        f"vendor {vendor or 'any'}, threshold {args.threshold:.2f}, server CPU "
         f"{args.server_cpu_threshold:.2f}, server threads "
         f"{args.server_threads_threshold:.2f})",
         file=sys.stderr,

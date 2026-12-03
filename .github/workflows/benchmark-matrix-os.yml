@@ -240,7 +240,7 @@ jobs:
       - name: refuse a leg that fell off its record
         if: ${{ !cancelled() }}
         shell: bash
-        run: python3 scripts/check-matrix-legs.py --cells target/benchmark-matrix/cells --baseline scripts/leg-gaps.txt
+        run: python3 scripts/check-matrix-legs.py --cells target/benchmark-matrix/cells --baseline scripts/leg-gaps.txt --cpu-class "${{ inputs.cpu_class }}"
       - name: refuse a comparator row ferrox fell below
         if: ${{ !cancelled() }}
         shell: bash
