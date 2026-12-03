@@ -2299,7 +2299,7 @@ impl Engine {
             let Some(kind) = get_varint(payload, &mut at) else {
                 break;
             };
-            if !matches!(kind, 0x00 | 0x02 | 0x03) {
+            if !matches!(kind, 0x00 | 0x02 | 0x03 | 0x1c | 0x1d) {
                 self.ack_pending[space] = true;
             }
             match kind {
@@ -3329,6 +3329,16 @@ mod tests {
             engine.ack_pending[ONE_RTT],
             "an ack-eliciting packet did not schedule an ACK"
         );
+        for frame in [&[0x1c, 0x00, 0x00, 0x00][..], &[0x1d, 0x00, 0x00][..]] {
+            engine.ack_pending[ONE_RTT] = false;
+            engine
+                .handle_frames(ONE_RTT, frame, Instant::now())
+                .expect_err("a close ends the connection");
+            assert!(
+                !engine.ack_pending[ONE_RTT],
+                "a CONNECTION_CLOSE scheduled an ACK"
+            );
+        }
     }
 
     #[test]
