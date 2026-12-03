@@ -117,8 +117,11 @@ jobs:
               --sort comm,dso,symbol --percent-limit 0.2 > "$base.report.txt" 2>&1 || true
             perf report --stdio --no-children -g none -i "$data" \
               --sort symbol --percent-limit 0.5 > "$base.symbols.txt" 2>&1 || true
-            perf report --stdio --no-children -g caller -i "$data" \
-              --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
+            # The on-CPU caller tree is the slow one that overran the job; the off-CPU tree is the one that names the wait.
+            if [[ "$data" == *.offcpu.perf.data ]]; then
+              perf report --stdio --no-children -g caller -i "$data" \
+                --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
+            fi
           done
           du -sh profile || true
       - uses: actions/upload-artifact@v4

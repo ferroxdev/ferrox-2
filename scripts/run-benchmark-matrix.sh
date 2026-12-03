@@ -912,6 +912,7 @@ PY
     fi
     perf_pid=""
     client_perf_pid=""
+    offcpu_pid=""
     profiling=""
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
@@ -919,6 +920,10 @@ PY
       perf record -F 997 -g --call-graph fp -p "$server_pid" \
         -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
       perf_pid=$!
+      # A blocked server shows a flat on-CPU profile, so the switch-out stack is where the wait lives.
+      perf record -e sched:sched_switch -g --call-graph fp -p "$server_pid" \
+        -o "$PROFILE_DIR/$cell.offcpu.perf.data" -- sleep 600 &
+      offcpu_pid=$!
       sleep 1
     fi
     bench_cmd=(env RUST_BACKTRACE=full "$bench_bin" "${engine_args[@]}"
@@ -970,6 +975,10 @@ PY
     if [[ -n "$perf_pid" ]]; then
       kill -INT "$perf_pid" 2>/dev/null || true
       wait "$perf_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$offcpu_pid" ]]; then
+      kill -INT "$offcpu_pid" 2>/dev/null || true
+      wait "$offcpu_pid" 2>/dev/null || true
     fi
     if [[ -n "$client_perf_pid" ]]; then
       kill -INT "$client_perf_pid" 2>/dev/null || true
