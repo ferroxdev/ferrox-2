@@ -111,7 +111,7 @@ fn huffman() -> &'static Huffman {
     &HUFFMAN
 }
 
-/// Decodes one Huffman-coded string: the 257th entry is the EOS code rather than a symbol, so a block decoding one is malformed, and only the all-ones prefix under eight bits may follow the last symbol. The unread bits sit in one register, refilled a byte at a time, so a symbol costs a shift and a load of the 4096-entry static table beside the probe rows — it answers every code of length `PEEK` or shorter, which is most of the printable ASCII range — and a miss hands the register's high bits to the same serial probe the pre-table decoder ran, for the 13..30-bit codes, without reading a byte for it.
+/// Decodes one Huffman-coded string: the 257th entry is the EOS code rather than a symbol, so a block decoding one is malformed, and only the all-ones prefix under eight bits may follow the last symbol. The unread bits sit in one register, refilled up to eight bytes at a time, so a symbol costs a shift and a load of the 4096-entry static table beside the probe rows — it answers every code of length `PEEK` or shorter, which is most of the printable ASCII range — and a miss hands the register's high bits to the same serial probe the pre-table decoder ran, for the 13..30-bit codes, without reading a byte for it.
 pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let table = huffman();
     // The register is left-justified at the next unread bit, so consuming a symbol is one shift, and `held + 8 * (code.len() - cursor)` is the string's remaining bit count at every point of the walk.
@@ -120,9 +120,19 @@ pub fn huffman_decode(code: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let mut cursor = 0usize;
     'symbol: loop {
         while bits <= 56 && cursor < code.len() {
-            held |= u64::from(code[cursor]) << (56 - bits);
-            bits += 8;
-            cursor += 1;
+            let take = ((64 - bits) / 8).min(code.len() - cursor);
+            if cursor + 8 <= code.len() {
+                let raw =
+                    u64::from_be_bytes(code[cursor..cursor + 8].try_into().expect("eight bytes"));
+                let take_bits = take * 8;
+                held |= (raw >> (64 - take_bits)) << (64 - bits - take_bits);
+                bits += take_bits;
+                cursor += take;
+            } else {
+                held |= u64::from(code[cursor]) << (56 - bits);
+                bits += 8;
+                cursor += 1;
+            }
         }
         if bits < PEEK {
             break;
