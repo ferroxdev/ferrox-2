@@ -433,5 +433,3 @@ carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  f
 carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  foxy::link::percent_cost::percent_old
 carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_fast
 carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_old
-carrier-httpupgrade  httpupgrade::path_cost::the_escape_path_costs_the_decode  httpupgrade::path_cost::path_fast
-carrier-httpupgrade  httpupgrade::path_cost::the_escape_path_costs_the_decode  httpupgrade::path_cost::path_byte

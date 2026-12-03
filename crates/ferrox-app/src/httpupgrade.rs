@@ -244,7 +244,12 @@ fn path_matches(target: &str, path: &str) -> bool {
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
-    ferrox_core::hex::digit(byte)
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The key the accepted request carried, or an empty slice when it carried none.
@@ -1971,15 +1976,6 @@ mod tests {
 
 #[cfg(test)]
 mod path_cost {
-    const fn old_hex(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-
     #[inline(never)]
     fn path_fast(target: &str, path: &str, rounds: usize) -> usize {
         let mut hits = 0usize;
@@ -2004,11 +2000,11 @@ mod path_cost {
             let mut matched = true;
             while at < bytes.len() {
                 let byte = if bytes[at] == b'%' {
-                    let Some(hi) = bytes.get(at + 1).copied().and_then(old_hex) else {
+                    let Some(hi) = bytes.get(at + 1).copied().and_then(super::hex_digit) else {
                         matched = false;
                         break;
                     };
-                    let Some(lo) = bytes.get(at + 2).copied().and_then(old_hex) else {
+                    let Some(lo) = bytes.get(at + 2).copied().and_then(super::hex_digit) else {
                         matched = false;
                         break;
                     };
@@ -2037,10 +2033,10 @@ mod path_cost {
         let mut at = 0;
         while at < bytes.len() {
             let byte = if bytes[at] == b'%' {
-                let Some(hi) = bytes.get(at + 1).copied().and_then(old_hex) else {
+                let Some(hi) = bytes.get(at + 1).copied().and_then(super::hex_digit) else {
                     return false;
                 };
-                let Some(lo) = bytes.get(at + 2).copied().and_then(old_hex) else {
+                let Some(lo) = bytes.get(at + 2).copied().and_then(super::hex_digit) else {
                     return false;
                 };
                 at += 3;
