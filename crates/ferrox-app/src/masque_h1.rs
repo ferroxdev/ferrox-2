@@ -832,7 +832,9 @@ mod tests {
             address: v6,
             prefix: 128,
         };
-        client.handle(connectip::Capsule::AddressAssign(&assignment(&second)));
+        let mut cumulative = assignment(&first);
+        cumulative.extend_from_slice(&assignment(&second));
+        client.handle(connectip::Capsule::AddressAssign(&cumulative));
         assert_eq!(
             client.addresses,
             vec![

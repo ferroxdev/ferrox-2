@@ -1197,6 +1197,15 @@ fn register(spec: &WarpSpec, enroll: bool) -> Result<Identity, String> {
     Err(last)
 }
 
+fn require_tunnel_address(registered: &Registered) -> Result<(), RegisterError> {
+    if registered.addresses.is_empty() {
+        return Err(RegisterError::fatal(
+            "the WARP reply has no usable tunnel address",
+        ));
+    }
+    Ok(())
+}
+
 /// The calls, with the transport injected so a test records them and a real run
 /// sends them over TLS. A device is saved only once WARP is enabled on it.
 fn register_with<F>(
@@ -1241,12 +1250,7 @@ where
             eprintln!("warp: could not delete the failed device registration: {reason}");
         }
     };
-    if registered.addresses.is_empty() {
-        discard();
-        return Err(RegisterError::fatal(
-            "the WARP reply has no usable tunnel address",
-        ));
-    }
+    require_tunnel_address(&registered).inspect_err(|_| discard())?;
     let mut masque = None;
 
     if enroll {
