@@ -1924,9 +1924,26 @@ impl GrpcSettings {
     }
 }
 
+const fn percent_table() -> [[u8; 3]; 256] {
+    let mut table = [[0u8; 3]; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let hi = (byte >> 4) as u8;
+        let lo = (byte & 0x0f) as u8;
+        table[byte] = [
+            b'%',
+            if hi < 10 { b'0' + hi } else { b'A' + hi - 10 },
+            if lo < 10 { b'0' + lo } else { b'A' + lo - 10 },
+        ];
+        byte += 1;
+    }
+    table
+}
+
+const PERCENT: [[u8; 3]; 256] = percent_table();
+
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(service.len());
     for byte in service.bytes() {
         let keep = byte.is_ascii_alphanumeric()
@@ -1937,9 +1954,7 @@ fn grpc_escape(service: &str) -> String {
         if keep {
             out.push(byte as char);
         } else {
-            out.push('%');
-            out.push(HEX[usize::from(byte >> 4)] as char);
-            out.push(HEX[usize::from(byte & 0x0f)] as char);
+            out.extend_from_slice(&PERCENT[usize::from(byte)]);
         }
     }
     out
@@ -7167,5 +7182,52 @@ mod uuid_cost {
         assert_eq!(super::uuid_bytes(text), old_uuid(text));
         let dashed = "00112233-4455-6677-8899-aabbccddeeff";
         assert_eq!(super::uuid_bytes(dashed), old_uuid(dashed));
+    }
+}
+
+#[cfg(test)]
+mod grpc_cost {
+    fn old_escape(service: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(service.len());
+        for byte in service.bytes() {
+            let keep = byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+                );
+            if keep {
+                out.push(byte as char);
+            } else {
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0f)] as char);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_grpc_escape_fast_costs_the_format() {
+        let service = "/?".repeat(16);
+        let mut total = 0usize;
+        for _ in 0..4 {
+            total = total.wrapping_add(
+                std::hint::black_box(super::grpc_escape(std::hint::black_box(&service))).len(),
+            );
+        }
+        assert_eq!(total, service.len() * 3 * 4);
+    }
+
+    #[test]
+    fn the_grpc_escape_old_costs_the_format() {
+        let service = "/?".repeat(16);
+        let mut total = 0usize;
+        for _ in 0..4 {
+            total = total.wrapping_add(
+                std::hint::black_box(old_escape(std::hint::black_box(&service))).len(),
+            );
+        }
+        assert_eq!(total, service.len() * 3 * 4);
     }
 }

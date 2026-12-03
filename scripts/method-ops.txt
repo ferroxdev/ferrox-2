@@ -481,5 +481,5 @@ hex  hex::tests::the_encode_fast_costs_the_validation  ferrox_core::hex::tests::
 hex  hex::tests::the_encode_old_costs_the_validation  ferrox_core::hex::tests::the_encode_old_costs_the_validation
 hex  hex::tests::the_encode_into_fast_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_fast_costs_the_capacity_check
 hex  hex::tests::the_encode_into_old_costs_the_capacity_check  ferrox_core::hex::tests::the_encode_into_old_costs_the_capacity_check
-hex  hex::tests::the_decode_fast_costs_the_push  ferrox_core::hex::tests::the_decode_fast_costs_the_push
-hex  hex::tests::the_decode_old_costs_the_push  ferrox_core::hex::tests::the_decode_old_costs_the_push
+engine-config  config::grpc_cost::the_grpc_escape_fast_costs_the_format  ferrox_app::config::grpc_cost::the_grpc_escape_fast_costs_the_format
+engine-config  config::grpc_cost::the_grpc_escape_old_costs_the_format  ferrox_app::config::grpc_cost::the_grpc_escape_old_costs_the_format

@@ -60,19 +60,14 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
-    // SAFETY: capacity holds one slot per pair, bad pairs return before set_len, and u8 indexes VALUES.
-    unsafe {
-        let dst = out.as_mut_ptr();
-        for (index, pair) in text.as_chunks::<2>().0.iter().enumerate() {
-            let hi = *VALUES.get_unchecked(usize::from(pair[0]));
-            let lo = *VALUES.get_unchecked(usize::from(pair[1]));
-            if (hi | lo) == 0xFF {
-                return None;
-            }
-            dst.add(index).write((hi << 4) | lo);
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_chunks::<2>().0 {
+        let hi = VALUES[usize::from(pair[0])];
+        let lo = VALUES[usize::from(pair[1])];
+        if (hi | lo) == 0xFF {
+            return None;
         }
-        out.set_len(text.len() / 2);
+        out.push((hi << 4) | lo);
     }
     Some(out)
 }
@@ -277,38 +272,5 @@ mod tests {
             total = total.wrapping_add(std::hint::black_box(&out).len());
         }
         assert_eq!(total, 2048);
-    }
-
-    #[test]
-    fn the_decode_fast_costs_the_push() {
-        let text = encode(&(0..128u8).collect::<Vec<_>>());
-        let mut total = 0usize;
-        for _ in 0..8 {
-            total = total.wrapping_add(
-                std::hint::black_box(decode(std::hint::black_box(text.as_bytes())))
-                    .unwrap()
-                    .len(),
-            );
-        }
-        assert_eq!(total, 1024);
-    }
-
-    #[test]
-    fn the_decode_old_costs_the_push() {
-        let text = encode(&(0..128u8).collect::<Vec<_>>());
-        let mut total = 0usize;
-        for _ in 0..8 {
-            let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
-            for pair in std::hint::black_box(text.as_bytes()).as_chunks::<2>().0 {
-                let hi = VALUES[usize::from(pair[0])];
-                let lo = VALUES[usize::from(pair[1])];
-                if (hi | lo) == 0xFF {
-                    break;
-                }
-                out.push((hi << 4) | lo);
-            }
-            total = total.wrapping_add(std::hint::black_box(out).len());
-        }
-        assert_eq!(total, 1024);
     }
 }
