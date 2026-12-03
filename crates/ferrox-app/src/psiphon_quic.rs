@@ -2929,11 +2929,13 @@ fn quic_server_name(remote: SocketAddr, proof_key: &str) -> String {
     hash.update(remote.to_string().as_bytes());
     hash.update(proof_key.as_bytes());
     let digest = hash.finalize();
-    let mut name = Vec::with_capacity(20);
-    ferrox_core::hex::encode_into(&digest[..8], &mut name);
-    name.extend_from_slice(b".com");
-    // SAFETY: encode_into writes ASCII hex and the suffix is ASCII.
-    unsafe { String::from_utf8_unchecked(name) }
+    let mut name = String::with_capacity(16 + 4);
+    for byte in &digest[..8] {
+        name.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+        name.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
+    }
+    name.push_str(".com");
+    name
 }
 
 /// Draw one probability coin from the system entropy source.
@@ -4046,65 +4048,5 @@ mod tests {
         assert_eq!(stream.write(b"after-fin").expect("write"), 9);
         let mut byte = [0u8; 1];
         assert_eq!(stream.read(&mut byte).expect("read"), 0);
-    }
-}
-
-#[cfg(test)]
-mod server_name_cost {
-    use sha2::{Digest as _, Sha256};
-
-    fn old_name(remote: std::net::SocketAddr, proof_key: &str) -> String {
-        let mut hash = Sha256::new();
-        hash.update(remote.to_string().as_bytes());
-        hash.update(proof_key.as_bytes());
-        let digest = hash.finalize();
-        let mut name = String::with_capacity(16 + 4);
-        for byte in &digest[..8] {
-            name.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-            name.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
-        }
-        name.push_str(".com");
-        name
-    }
-
-    #[inline(never)]
-    fn name_fast(remote: std::net::SocketAddr, proof_key: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                std::hint::black_box(super::quic_server_name(
-                    std::hint::black_box(remote),
-                    std::hint::black_box(proof_key),
-                ))
-                .len(),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn name_old(remote: std::net::SocketAddr, proof_key: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                std::hint::black_box(old_name(
-                    std::hint::black_box(remote),
-                    std::hint::black_box(proof_key),
-                ))
-                .len(),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_synthetic_server_name_costs_the_table() {
-        let remote: std::net::SocketAddr = "203.0.113.9:443".parse().expect("address");
-        let proof = "0123456789abcdef0123456789abcdef";
-        assert_eq!(name_fast(remote, proof, 4), name_old(remote, proof, 4));
-        assert_eq!(
-            super::quic_server_name(remote, proof),
-            old_name(remote, proof)
-        );
     }
 }
