@@ -442,8 +442,6 @@ engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox
 engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_old
 engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_long_fast
 engine-config  config::key_n_cost::the_key_decode_costs_one_group_a_read  ferrox_app::config::key_n_cost::key_long_old
-engine-config  config::grpc_cost::the_grpc_name_costs_the_copy  ferrox_app::config::grpc_cost::escape_fast
-engine-config  config::grpc_cost::the_grpc_name_costs_the_copy  ferrox_app::config::grpc_cost::escape_old
 engine-config  config::short_id_cost::the_short_id_costs_one_table_walk  ferrox_app::config::short_id_cost::short_fast
 engine-config  config::short_id_cost::the_short_id_costs_one_table_walk  ferrox_app::config::short_id_cost::short_old
 engine-config  config::uuid_cost::the_uuid_costs_one_table_walk  ferrox_app::config::uuid_cost::uuid_fast
@@ -460,5 +458,3 @@ engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_a
 engine-api  commander::percent_cost::the_commander_path_costs_the_copy  ferrox_app::commander::percent_cost::percent_old
 engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_fast
 engine-api  zerotrust::percent_cost::the_form_value_costs_the_copy  ferrox_app::zerotrust::percent_cost::encode_old
-carrier-foxy  foxy_challenge::encode_cost::the_challenge_path_costs_the_copy  ferrox_app::foxy_challenge::encode_cost::encode_fast
-carrier-foxy  foxy_challenge::encode_cost::the_challenge_path_costs_the_copy  ferrox_app::foxy_challenge::encode_cost::encode_old

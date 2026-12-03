@@ -1923,13 +1923,15 @@ impl GrpcSettings {
 
 /// Go's `url.PathEscape` for one segment, the way Xray escapes a service name.
 fn grpc_escape(service: &str) -> String {
-    if service.bytes().all(grpc_keep) {
-        return service.to_owned();
-    }
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(service.len());
     for byte in service.bytes() {
-        if grpc_keep(byte) {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+            );
+        if keep {
             out.push(byte as char);
         } else {
             out.push('%');
@@ -1938,14 +1940,6 @@ fn grpc_escape(service: &str) -> String {
         }
     }
     out
-}
-
-fn grpc_keep(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
-        )
 }
 
 /// The tcp-http header block the config names: `rawSettings` replaces `tcpSettings` whole when it is present, as the reference does before it builds the transport.
@@ -7062,56 +7056,6 @@ mod key_n_cost {
         assert_eq!(super::key_n::<1952>(&long), old_key_n::<1952>(&long));
         let wrapped = format!("{}\r\n{}", &key[..20], &key[20..]);
         assert_eq!(super::key_n::<32>(&wrapped), old_key_n::<32>(&wrapped));
-    }
-}
-
-#[cfg(test)]
-mod grpc_cost {
-    fn old_escape(service: &str) -> String {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        let mut out = String::with_capacity(service.len());
-        for byte in service.bytes() {
-            let keep = byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'-' | b'_' | b'.' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
-                );
-            if keep {
-                out.push(byte as char);
-            } else {
-                out.push('%');
-                out.push(HEX[usize::from(byte >> 4)] as char);
-                out.push(HEX[usize::from(byte & 0x0f)] as char);
-            }
-        }
-        out
-    }
-
-    #[inline(never)]
-    fn escape_fast(service: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::grpc_escape(std::hint::black_box(service)).len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn escape_old(service: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_escape(std::hint::black_box(service)).len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_grpc_name_costs_the_copy() {
-        let plain = "com.example.ServiceName_7";
-        assert_eq!(escape_fast(plain, 4), escape_old(plain, 4));
-        let escaped = "a service/with?escapes";
-        assert_eq!(escape_fast(escaped, 4), escape_old(escaped, 4));
-        assert_eq!(super::grpc_escape(escaped), old_escape(escaped));
     }
 }
 

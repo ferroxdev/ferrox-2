@@ -850,28 +850,29 @@ fn solve_pow(base: &str, target: &str) -> Option<[u8; 2]> {
 }
 
 pub(crate) fn encode(text: &str) -> String {
-    if text.bytes().all(encode_keep) {
-        return text.to_owned();
-    }
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
-        if encode_keep(byte) {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[usize::from(byte >> 4)] as char);
-            out.push(HEX[usize::from(byte & 0x0f)] as char);
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => {
+                out.push('%');
+                out.push(
+                    char::from_digit(u32::from(byte >> 4), 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit(u32::from(byte & 0x0f), 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+            }
         }
     }
     out
-}
-
-fn encode_keep(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
-    )
 }
 
 #[cfg(test)]
@@ -1198,61 +1199,5 @@ mod tests {
             vision_url("https://api.example"),
             "https://api.example/v1/chat/completions"
         );
-    }
-}
-
-#[cfg(test)]
-mod encode_cost {
-    fn old_encode(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        for byte in text.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(byte as char);
-                }
-                b' ' => out.push_str("%20"),
-                _ => {
-                    out.push('%');
-                    out.push(
-                        char::from_digit(u32::from(byte >> 4), 16)
-                            .unwrap_or('0')
-                            .to_ascii_uppercase(),
-                    );
-                    out.push(
-                        char::from_digit(u32::from(byte & 0x0f), 16)
-                            .unwrap_or('0')
-                            .to_ascii_uppercase(),
-                    );
-                }
-            }
-        }
-        out
-    }
-
-    #[inline(never)]
-    fn encode_fast(text: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::encode(std::hint::black_box(text)).len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn encode_old(text: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_encode(std::hint::black_box(text)).len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_challenge_path_costs_the_copy() {
-        let plain = "a-plain-challenge-path_7~x";
-        assert_eq!(encode_fast(plain, 4), encode_old(plain, 4));
-        let escaped = "a path with spaces & symbols";
-        assert_eq!(encode_fast(escaped, 4), encode_old(escaped, 4));
-        assert_eq!(super::encode(escaped), old_encode(escaped));
     }
 }
