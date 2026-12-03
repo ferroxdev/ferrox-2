@@ -2850,16 +2850,26 @@ fn read_connect_head(
                 "the gateway sent no complete head",
             ));
         }
+        // The budget bounds the wait for the head, not a head already queued behind a starved thread.
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the gateway did not finish its CONNECT head in time",
-            ));
-        }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
         let mut source = stream;
-        let read = source.read(&mut buf)?;
+        let read = match source.read(&mut buf) {
+            Ok(read) => read,
+            Err(error)
+                if remaining.is_zero()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the gateway did not finish its CONNECT head in time",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -7361,13 +7371,11 @@ mod tests {
     fn a_small_gateway_head_is_read_without_a_heap_buffer() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let addr = listener.local_addr().expect("addr");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .expect("head");
-        });
         let stream = TcpStream::connect(addr).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        server
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .expect("head");
         let connection = crate::conn::Connection::from(stream);
         let deadline = Instant::now() + Duration::from_secs(5);
         let (head, counts) =
@@ -7376,7 +7384,7 @@ mod tests {
         assert!(accepted);
         assert_eq!(extra.len(), 0, "the head carried a tail");
         assert_eq!(counts.allocs, 0, "the small head allocated {counts:?}");
-        server.join().expect("server");
+        drop(server);
     }
 
     #[test]

@@ -17323,17 +17323,32 @@ thread_local! {
     static WAIT_IDLE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
-pub(crate) fn note_wait_idle(idle: Duration) {
+thread_local! {
+    /// Whether the idle above is the carrier's own clock: the socket a carrier shares with a pump
+    /// names the clock it must wake on, so a relay's late-reply grace must not stretch it.
+    static WAIT_CARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn note_carrier_idle(idle: Duration) {
     if relay_step_owns_poll() {
+        WAIT_IDLE.with(|slot| slot.set(Some(idle)));
+        WAIT_CARRIER.with(|slot| slot.set(true));
+    }
+}
+
+pub(crate) fn note_wait_idle(idle: Duration) {
+    if relay_step_owns_poll() && !WAIT_CARRIER.with(std::cell::Cell::get) {
         WAIT_IDLE.with(|slot| slot.set(Some(idle)));
     }
 }
 
 pub(crate) fn take_wait_idle() -> Option<Duration> {
+    WAIT_CARRIER.with(|slot| slot.set(false));
     WAIT_IDLE.with(std::cell::Cell::take)
 }
 
 pub(crate) fn forget_wait_idle() {
+    WAIT_CARRIER.with(|slot| slot.set(false));
     WAIT_IDLE.with(|slot| slot.set(None));
 }
 
@@ -66257,20 +66272,28 @@ mod tests {
                     "tlsSettings": {{"certificates": [{{"certificate": {cert}, "key": {key}}}]}}}}}}"#
         ))
         .expect("parses");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
-        let address = format!("127.0.0.1:{port}");
-        serve_shadowsocks_inbound(
-            &address,
-            &inbound,
-            true,
-            &std::collections::HashSet::new(),
-            None,
-        );
+        let mut served = 0;
+        let mut address = String::new();
+        for _ in 0..8 {
+            let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let port = probe.local_addr().expect("addr").port();
+            drop(probe);
+            address = format!("127.0.0.1:{port}");
+            served = serve_shadowsocks_inbound(
+                &address,
+                &inbound,
+                true,
+                &std::collections::HashSet::new(),
+                None,
+            );
+            if served > 0 {
+                break;
+            }
+        }
+        assert!(served > 0, "the inbound bound its front");
         let echo_port = echo_loop();
         let conn = ferrox_core::kcp::dial(
-            format!("127.0.0.1:{port}").parse().expect("addr"),
+            address.parse().expect("addr"),
             ferrox_core::kcp::Config::default(),
             ferrox_core::kcp::fresh_conversation(),
         )

@@ -2882,19 +2882,21 @@ fn macos_socket_table() -> Option<Vec<u8>> {
         if asked != 0 || len == 0 {
             continue;
         }
-        let mut table = vec![0u8; len];
-        // SAFETY: `table` is writable for `len` bytes and `len` is a little over what the probe found.
+        // The table grows while another thread opens sockets, so the read gets room past the probe rather than racing it.
+        let mut capacity = len.saturating_mul(2).saturating_add(4096);
+        let mut table = vec![0u8; capacity];
+        // SAFETY: `table` is writable for `capacity` bytes, which is more than the probe found.
         let read = unsafe {
             sysctlbyname(
                 name.as_ptr(),
                 table.as_mut_ptr().cast(),
-                &raw mut len,
+                &raw mut capacity,
                 std::ptr::null_mut(),
                 0,
             )
         };
         if read == 0 {
-            table.truncate(len);
+            table.truncate(capacity);
             return Some(table);
         }
     }
@@ -5781,24 +5783,23 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("ferrox-unix-registry-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
-        let path = dir.join("sock");
-        let staged = |path: &std::path::Path| {
+        let staged = || {
             STAGED_BINDINGS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .filter(|binding| binding.published == path)
+                .filter(|binding| binding.published.parent() == Some(dir.as_path()))
                 .count()
         };
-        for _ in 0..32 {
+        for at in 0..32 {
+            let path = dir.join(format!("sock-{at}"));
             let target =
                 parse_target(&format!("unix:{},0750", path.display())).expect("parses a mode");
             let listener = Listener::bind(&target).expect("binds under the staged mode");
-            assert_eq!(staged(&path), 1, "one live staged listener owns one entry");
+            assert_eq!(staged(), 1, "one live staged listener owns one entry");
             drop(listener);
+            assert_eq!(staged(), 0, "a closed listener left an entry behind");
         }
-        assert_eq!(staged(&path), 0, "closed listeners left entries behind");
-        std::fs::remove_file(&path).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 

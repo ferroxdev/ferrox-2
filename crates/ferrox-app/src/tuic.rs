@@ -1303,7 +1303,7 @@ fn client_reply(
     sink: &UdpSink,
     head: &mut Vec<u8>,
 ) {
-    let Some((destination, payload)) = take_packet(reassembly, packet) else {
+    let Some((destination, payload)) = take_packet(reassembly, packet, Instant::now()) else {
         return;
     };
     let Some(source) = sink.source.get().copied() else {
@@ -1341,6 +1341,7 @@ fn millis(born: Instant) -> u64 {
 fn take_packet<'a>(
     reassembly: &mut HashMap<(u16, u16), Parts>,
     packet: &wire::Packet<'a>,
+    now: Instant,
 ) -> Option<(Destination, Cow<'a, [u8]>)> {
     let size = packet.payload.len();
     if packet.total == 1 {
@@ -1353,7 +1354,7 @@ fn take_packet<'a>(
     let key = (packet.association, packet.packet);
     if reassembly
         .get(&key)
-        .is_some_and(|entry| entry.at.elapsed() >= REASSEMBLY_TTL)
+        .is_some_and(|entry| now.saturating_duration_since(entry.at) >= REASSEMBLY_TTL)
     {
         reassembly.remove(&key);
     }
@@ -1361,7 +1362,7 @@ fn take_packet<'a>(
         let mut per_assoc = 0usize;
         let mut retained = 0usize;
         reassembly.retain(|(assoc, _), parts| {
-            if parts.at.elapsed() < REASSEMBLY_TTL {
+            if now.saturating_duration_since(parts.at) < REASSEMBLY_TTL {
                 per_assoc += usize::from(*assoc == packet.association);
                 retained += parts.buffer.len();
                 true
@@ -1391,7 +1392,7 @@ fn take_packet<'a>(
         slots: vec![None; usize::from(packet.total)],
         buffer: Vec::new(),
         received: 0,
-        at: Instant::now(),
+        at: now,
     });
     if let Some((address, port)) = packet.destination {
         entry.address = Some(destination_of(address, port));
@@ -2704,7 +2705,7 @@ fn accept_packet(inner: &mut Inner, packet: &wire::Packet<'_>, stream: bool, now
     let Some(generation) = select_assoc(inner, packet.association, stream) else {
         return;
     };
-    let Some((destination, payload)) = take_packet(&mut inner.reassembly, packet) else {
+    let Some((destination, payload)) = take_packet(&mut inner.reassembly, packet, now) else {
         return;
     };
     match destination {
@@ -3506,8 +3507,9 @@ mod tests {
             destination: address,
             payload: &empty,
         };
-        let (_, base) =
-            ferrox_core::alloc_count::measure(|| take_packet(&mut HashMap::new(), &empty_packet));
+        let (_, base) = ferrox_core::alloc_count::measure(|| {
+            take_packet(&mut HashMap::new(), &empty_packet, Instant::now())
+        });
         let payload = vec![7u8; 32];
         let packet = wire::Packet {
             association: 1,
@@ -3518,8 +3520,9 @@ mod tests {
             payload: &payload,
         };
         let source = payload.as_ptr();
-        let (taken, counts) =
-            ferrox_core::alloc_count::measure(|| take_packet(&mut HashMap::new(), &packet));
+        let (taken, counts) = ferrox_core::alloc_count::measure(|| {
+            take_packet(&mut HashMap::new(), &packet, Instant::now())
+        });
         let (destination, copied) = taken.expect("one packet");
         assert_eq!(
             destination,
@@ -3536,7 +3539,8 @@ mod tests {
         let address = Some((wire::Address::V4([192, 0, 2, 1]), 53));
         let payload = vec![7u8; 32];
         let mut reassembly = HashMap::new();
-        let stale = Instant::now()
+        let now = Instant::now();
+        let stale = now
             .checked_sub(REASSEMBLY_TTL + Duration::from_secs(1))
             .expect("the process has run for six seconds");
         for index in 0..MAX_REASSEMBLIES as u16 {
@@ -3560,7 +3564,7 @@ mod tests {
             destination: address,
             payload: &payload,
         };
-        assert!(take_packet(&mut reassembly, &packet).is_none());
+        assert!(take_packet(&mut reassembly, &packet, now).is_none());
         assert_eq!(reassembly.len(), 1, "an expired piece made room");
         assert!(reassembly.contains_key(&(1, 700)));
     }
@@ -3572,6 +3576,7 @@ mod tests {
         let address = Some((wire::Address::V4([192, 0, 2, 1]), 53));
         let payload = vec![7u8; 32];
         let mut reassembly = HashMap::new();
+        let now = Instant::now();
         for index in 0..MAX_REASSEMBLIES_PER_ASSOC as u16 {
             reassembly.insert(
                 (1, index),
@@ -3581,7 +3586,7 @@ mod tests {
                     slots: vec![Some((0, 32)), None],
                     buffer: vec![0u8; 32],
                     received: 1,
-                    at: Instant::now(),
+                    at: now,
                 },
             );
         }
@@ -3594,7 +3599,7 @@ mod tests {
             payload: &payload,
         };
         assert!(
-            take_packet(&mut reassembly, &packet).is_none(),
+            take_packet(&mut reassembly, &packet, now).is_none(),
             "the association's live cap still binds"
         );
         assert_eq!(
@@ -3610,7 +3615,7 @@ mod tests {
             destination: address,
             payload: &payload,
         };
-        assert!(take_packet(&mut reassembly, &other).is_none());
+        assert!(take_packet(&mut reassembly, &other, now).is_none());
         assert!(
             reassembly.contains_key(&(2, 700)),
             "another association has room"
@@ -3622,6 +3627,7 @@ mod tests {
         let mut buffer = Vec::with_capacity(64);
         buffer.extend_from_slice(&[1u8; 4]);
         let base = buffer.as_ptr();
+        let now = Instant::now();
         let mut reassembly = HashMap::new();
         reassembly.insert(
             (9, 1),
@@ -3634,7 +3640,7 @@ mod tests {
                 slots: vec![Some((0, 4)), None],
                 buffer,
                 received: 1,
-                at: Instant::now(),
+                at: now,
             },
         );
         let second = [2u8; 4];
@@ -3647,7 +3653,7 @@ mod tests {
             payload: &second,
         };
         let (taken, counts) =
-            ferrox_core::alloc_count::measure(|| take_packet(&mut reassembly, &packet));
+            ferrox_core::alloc_count::measure(|| take_packet(&mut reassembly, &packet, now));
         let (_, payload) = taken.expect("both fragments");
         assert_eq!(&*payload, &[1, 1, 1, 1, 2, 2, 2, 2]);
         assert_eq!(counts.allocs, 0, "the fragment's room was already there");
@@ -3665,6 +3671,7 @@ mod tests {
     #[test]
     fn a_reassembly_in_arrival_order_is_put_back_in_packet_order() {
         let mut reassembly = HashMap::new();
+        let now = Instant::now();
         let address = Some((wire::Address::V4([192, 0, 2, 1]), 53));
         let high = [2u8; 4];
         let low = [1u8; 4];
@@ -3676,7 +3683,7 @@ mod tests {
             destination: None,
             payload: &high,
         };
-        assert!(take_packet(&mut reassembly, &second).is_none());
+        assert!(take_packet(&mut reassembly, &second, now).is_none());
         let first = wire::Packet {
             association: 3,
             packet: 5,
@@ -3685,7 +3692,7 @@ mod tests {
             destination: address,
             payload: &low,
         };
-        let (_, payload) = take_packet(&mut reassembly, &first).expect("both fragments");
+        let (_, payload) = take_packet(&mut reassembly, &first, now).expect("both fragments");
         assert_eq!(&*payload, &[1, 1, 1, 1, 2, 2, 2, 2]);
     }
 
