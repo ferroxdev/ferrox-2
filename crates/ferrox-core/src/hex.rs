@@ -60,7 +60,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
     // SAFETY: capacity is one slot per pair, and a bad pair returns before committing the length.
     unsafe {
         let dst = out.as_mut_ptr();
