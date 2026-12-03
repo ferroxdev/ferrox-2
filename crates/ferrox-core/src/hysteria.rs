@@ -1386,6 +1386,7 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             .and_then(|code| code.parse::<u16>().ok())?;
         let mut headers = Vec::new();
         let mut chunked = false;
+        let mut chunked_only = true;
         let mut length = None;
         for line in lines {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -1400,13 +1401,18 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             };
             let name = String::from_utf8_lossy(name).into_owned();
             let value = String::from_utf8_lossy(value).into_owned();
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && value
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                if value
                     .as_bytes()
                     .windows(7)
                     .any(|window| window.eq_ignore_ascii_case(b"chunked"))
-            {
-                chunked = true;
+                {
+                    chunked = true;
+                }
+                chunked_only &= value.split(',').all(|coding| {
+                    let coding = coding.trim();
+                    coding.is_empty() || coding.eq_ignore_ascii_case("chunked")
+                });
             } else if name.eq_ignore_ascii_case("content-length") {
                 let parsed = content_length(&value)?;
                 if length.is_some_and(|known| known != parsed) {
@@ -1428,6 +1434,9 @@ pub fn parse_origin_response(raw: &[u8], method: &str) -> Option<OriginResponse>
             });
         }
         if chunked {
+            if !chunked_only {
+                return None;
+            }
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
             return Some(OriginResponse {
                 status,
