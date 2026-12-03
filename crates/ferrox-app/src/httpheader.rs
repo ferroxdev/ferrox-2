@@ -232,7 +232,7 @@ enum Body {
 }
 
 fn response_body(head: &[u8], status: u16) -> Option<Body> {
-    if status == 101 || status == 204 || status == 304 {
+    if status == 101 || status == 204 || status == 205 || status == 304 {
         return Some(Body::None);
     }
     let mut length = None;
@@ -677,6 +677,12 @@ mod tests {
         let headers = vec![("X-Custom".to_owned(), "1".to_owned())];
         connect(stream, "oracle.example", "/camouflage", &headers).expect("headers");
         server.join().expect("joins");
+    }
+
+    #[test]
+    fn a_reset_content_response_has_no_body() {
+        let head = b"HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n\r\n";
+        assert!(matches!(response_body(head, 205), Some(Body::None)));
     }
 
     #[test]

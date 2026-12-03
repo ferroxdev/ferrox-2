@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use super::config::Config;
 use super::connection::{Ctx, State};
 use super::segment::{AckSegment, DataSegment, SegmentOption};
-use super::window::{AckList, ReceivingWindow, SendingWindow};
+use super::window::{AckList, ReceivingWindow, SendingWindow, wrapping_after};
 
 pub struct SendingWorker {
     ctx: Arc<Ctx>,
@@ -91,7 +91,7 @@ impl SendingWorker {
         if self.closed {
             return;
         }
-        if self.remote_next_number < seg.receiving_window {
+        if wrapping_after(seg.receiving_window, self.remote_next_number) {
             self.remote_next_number = seg.receiving_window;
         }
         self.window.clear(seg.receiving_next);
@@ -99,16 +99,17 @@ impl SendingWorker {
         if seg.numbers.is_empty() {
             return;
         }
-        let mut maxack = 0u32;
+        let mut maxack = None;
         let mut maxack_removed = false;
         for &number in &seg.numbers {
             let removed = self.process_ack(number);
-            if maxack < number {
-                maxack = number;
+            let later = maxack.is_none_or(|max| wrapping_after(number, max));
+            if later {
+                maxack = Some(number);
                 maxack_removed = removed;
             }
         }
-        if maxack_removed {
+        if maxack_removed && let Some(maxack) = maxack {
             self.window.handle_fast_ack(maxack, rto);
             if current.wrapping_sub(seg.timestamp) < 10000 {
                 self.ctx
@@ -128,7 +129,7 @@ impl SendingWorker {
             return false;
         }
         self.window.push(self.next_number, payload);
-        self.next_number += 1;
+        self.next_number = self.next_number.wrapping_add(1);
         true
     }
 
@@ -198,7 +199,7 @@ impl SendingWorker {
     }
 
     pub fn close_write(&mut self) {
-        self.window.clear(u32::MAX);
+        self.window.release();
     }
 
     pub fn release(&mut self) {
@@ -276,14 +277,20 @@ impl ReceivingWorker {
     }
 
     fn recycle(&mut self, payload: Vec<u8>) {
-        if self.spare.len() < self.window_size as usize {
+        // A payload longer than this side's MSS never entered the window; keeping its buffer would let a peer park attacker-sized allocations in the spare pool.
+        if payload.len() <= self.ctx.config.payload_size() as usize
+            && self.spare.len() < self.window_size as usize
+        {
             self.spare.push(payload);
         }
     }
 
     pub fn process_segment(&mut self, seg: DataSegment) {
         let number = seg.number;
-        if number.wrapping_sub(self.next_number) >= self.window_size {
+        // The receive buffer is sized for the MSS; a longer segment is the reference's parse failure, not a valid arrival to acknowledge.
+        if seg.payload.len() > self.ctx.config.payload_size() as usize
+            || number.wrapping_sub(self.next_number) >= self.window_size
+        {
             self.recycle(seg.payload);
             return;
         }
@@ -298,7 +305,7 @@ impl ReceivingWorker {
     /// Drains every segment the window holds so `next_number` reaches the end of what arrived before `read` gets the caller's buffer: lazily it lags by whatever one read did not consume, and `process_segment` refuses anything `window_size` ahead, so a lazy pull drops segments an eager drain accepts.
     fn drain_window(&mut self) {
         while let Some(mut seg) = self.window.remove(self.next_number) {
-            self.next_number += 1;
+            self.next_number = self.next_number.wrapping_add(1);
             self.left_over.push_back(std::mem::take(&mut seg.payload));
         }
     }
@@ -355,7 +362,7 @@ impl ReceivingWorker {
             .flush(current, rto, limit, &mut |a: &mut AckSegment| {
                 a.conv = ctx.meta.conversation;
                 a.receiving_next = next_number;
-                a.receiving_window = next_number + window_size;
+                a.receiving_window = next_number.wrapping_add(window_size);
                 a.option = if ctx.state.load(Ordering::SeqCst) == State::ReadyToClose as i32 {
                     SegmentOption::CLOSE
                 } else {
@@ -372,5 +379,50 @@ impl ReceivingWorker {
         self.left_over_off = 0;
         self.spare.clear();
         self.window.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kcp::connection::test_sending_worker;
+    use crate::kcp::segment::AckSegment;
+
+    #[test]
+    fn pushing_past_the_wrap_does_not_overflow() {
+        let config = Config::default();
+        let mut worker = test_sending_worker(&config);
+        worker.next_number = u32::MAX;
+        assert!(worker.push(b"x"));
+        assert_eq!(worker.next_number, 0, "the send counter did not wrap");
+    }
+
+    #[test]
+    fn the_fast_ack_target_is_the_wrapping_max_number() {
+        let config = Config::default();
+        let mut worker = test_sending_worker(&config);
+        worker.next_number = u32::MAX - 1;
+        for _ in 0..5 {
+            assert!(worker.push(b"x"));
+        }
+        worker
+            .window
+            .flush(0, 300, 16, 0, 0, SegmentOption::NONE, &mut |_| {});
+        let mut ack = AckSegment::new(16);
+        ack.conv = 1;
+        ack.receiving_next = 0;
+        ack.receiving_window = 0;
+        ack.timestamp = 0;
+        ack.put_number(u32::MAX);
+        ack.put_number(0);
+        ack.put_number(2);
+        worker.process_segment(0, &ack, 300);
+        let mut emitted = 0;
+        worker
+            .window
+            .flush(250, 300, 16, 0, 0, SegmentOption::NONE, &mut |_| {
+                emitted += 1;
+            });
+        assert_eq!(emitted, 1, "the fast ack used a raw, not wrapping, max");
     }
 }
