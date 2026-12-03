@@ -549,6 +549,9 @@ impl<R: Read> GrpcReader<R> {
         self.decoder.decode(block, &mut |name, value| {
             gate.take(name, value, path, multi_path);
         })?;
+        if flags & F_END != 0 && !self.whole() {
+            return None;
+        }
         if self.server {
             return self.serve_headers(id, flags, &gate);
         }
@@ -3427,7 +3430,7 @@ pub(crate) fn connect_split_with<R: Read, W: crate::proxy::FrameWrite + 'static>
         ("content-type", "application/grpc"),
         ("te", "trailers"),
         ("grpc-encoding", "identity"),
-        ("grpc-accept-encoding", "gzip,identity"),
+        ("grpc-accept-encoding", "identity"),
     ];
     let agent = user_agent(&settings.user_agent);
     if !agent.is_empty() {
@@ -6260,7 +6263,6 @@ mod tests {
     /// A terminal `HEADERS` over a partial message is the same refusal as `END_STREAM` on its `DATA`:
     /// the trailers cannot turn a short body into a clean call.
     #[test]
-    #[ignore = "split red run"]
     fn a_terminal_header_over_a_partial_message_delivers_nothing() {
         let mut body = message(b"ping");
         body.truncate(body.len() - 2);
@@ -6294,7 +6296,6 @@ mod tests {
 
     /// The client has no gzip decoder, so advertising it invites a reply the lane cannot read.
     #[test]
-    #[ignore = "split red run"]
     fn a_client_advertises_only_the_encoding_it_decodes() {
         let calls = Calls::default();
         let seen = Arc::clone(&calls.0);

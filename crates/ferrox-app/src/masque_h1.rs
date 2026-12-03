@@ -382,18 +382,22 @@ impl Client {
     fn handle(&mut self, capsule: connectip::Capsule<'_>) -> Option<Vec<u8>> {
         match capsule {
             connectip::Capsule::AddressAssign(body) => {
-                if self.addresses.is_empty() {
-                    let mut assigned = Vec::new();
-                    if connectip::address_assign(body, &mut assigned).is_some() {
-                        self.addresses.extend(assigned.iter().filter_map(|grant| {
-                            (!grant.refused())
-                                .then(|| masque::address_of(grant))
-                                .flatten()
-                        }));
-                    }
-                } else if let Some(address) = withdrawn(body, &self.addresses) {
+                if let Some(address) = withdrawn(body, &self.addresses) {
                     eprintln!("masque: the proxy withdrew {address}");
                     self.end = true;
+                } else {
+                    let mut assigned = Vec::new();
+                    if connectip::address_assign(body, &mut assigned).is_some() {
+                        for address in assigned
+                            .iter()
+                            .filter(|grant| !grant.refused())
+                            .filter_map(masque::address_of)
+                        {
+                            if !self.addresses.contains(&address) {
+                                self.addresses.push(address);
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -809,7 +813,6 @@ mod tests {
     /// A proxy may grant IPv4 and IPv6 in separate `ADDRESS_ASSIGN` capsules: the second family is
     /// added to what the first granted rather than dropped because the list was no longer empty.
     #[test]
-    #[ignore = "split red run"]
     fn a_later_address_assignment_adds_the_missing_family() {
         let mut v4 = [0u8; 16];
         v4[..4].copy_from_slice(&[192, 0, 2, 1]);

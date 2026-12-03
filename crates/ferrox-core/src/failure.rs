@@ -187,6 +187,8 @@ impl Ladder {
         counts.attempts[rung.as_u8() as usize] =
             counts.attempts[rung.as_u8() as usize].saturating_add(1);
         if !failure.worth_retrying() {
+            let (current, _) = Self::unpack(self.packed.load(Ordering::Relaxed));
+            self.packed.store(Self::pack(current, 0), Ordering::Relaxed);
             return None;
         }
         let (current, _) = Self::unpack(self.packed.load(Ordering::Relaxed));

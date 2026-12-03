@@ -1241,6 +1241,12 @@ where
             eprintln!("warp: could not delete the failed device registration: {reason}");
         }
     };
+    if registered.addresses.is_empty() {
+        discard();
+        return Err(RegisterError::fatal(
+            "the WARP reply has no usable tunnel address",
+        ));
+    }
     let mut masque = None;
 
     if enroll {
@@ -4043,11 +4049,23 @@ fn derive_sibling_path(base: &Path, suffix: &str) -> PathBuf {
     base.with_file_name(derived)
 }
 
+fn resolved_destination(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    path.parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .map_or_else(|| path.to_path_buf(), |parent| parent.join(name))
+}
+
 fn planned_slots(kind: KeyKind, paths: &KeyPaths) -> Result<Vec<(Slot, PathBuf)>, String> {
     let mut planned: Vec<(Slot, PathBuf)> = Vec::new();
     for &slot in kind.slots() {
         let path = slot.allocation(paths);
-        if planned.iter().any(|(_, other)| *other == path) {
+        if planned
+            .iter()
+            .any(|(_, other)| resolved_destination(other) == resolved_destination(&path))
+        {
             return Err(format!(
                 "warp-register: the {} identity would share {}; give each slot its own file",
                 slot.label(),
@@ -5651,7 +5669,6 @@ mod tests {
     /// A device with no tunnel address cannot be enabled or saved: `Identity::from_json` rejects the
     /// empty array later, so the freshly minted registration is deleted now.
     #[test]
-    #[ignore = "split red run"]
     fn a_registration_without_a_tunnel_address_is_discarded() {
         let spec = WarpSpec::for_command(Mode::Auto, None, None);
         let reply = reply_without_interface_addresses(&b64(&[0x42; 32]));
@@ -5677,7 +5694,6 @@ mod tests {
     /// `sub/../account.json` names the same file as `account.json` when `sub` is a real directory,
     /// so the two slots would write and then load one identity.
     #[test]
-    #[ignore = "split red run"]
     fn parent_directory_aliases_are_one_slot() {
         let dir = std::env::temp_dir().join(format!(
             "ferrox-warp-alias-{}-{:?}",

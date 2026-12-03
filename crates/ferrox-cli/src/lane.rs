@@ -698,7 +698,23 @@ fn privileged_kill(pid: u32, signal: &str) -> bool {
 }
 
 pub fn stop(paths: &Paths) -> Result<(), String> {
-    if let Some(pid) = pid(paths)
+    let recorded = match read_trim_checked(&paths.pid_file) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!("cannot read {}: {error}", paths.pid_file.display()));
+        }
+    };
+    let pid = match recorded.as_deref() {
+        Some("") | None => None,
+        Some(text) => Some(text.parse::<u32>().map_err(|_| {
+            format!(
+                "{} does not name a process; the lane record is left in place",
+                paths.pid_file.display()
+            )
+        })?),
+    };
+    if let Some(pid) = pid
         && alive(pid)
     {
         let executable = process_exe(pid);
@@ -999,7 +1015,6 @@ mod tests {
     /// Only a missing record means "already stopped"; an unreadable one must be kept so a later
     /// `down` still knows a lane may be running.
     #[test]
-    #[ignore = "split red run"]
     fn an_unreadable_pid_record_is_not_removed() {
         let root = std::env::temp_dir().join(format!(
             "ferrox-unreadable-{}-{:?}",
