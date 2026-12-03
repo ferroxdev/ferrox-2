@@ -2991,26 +2991,29 @@ fn decode_userinfo(raw: &str) -> Result<Vec<u8>, String> {
 
 fn decode_userinfo_component(raw: &str) -> Result<Vec<u8>, String> {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Ok(bytes.to_vec());
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%' {
-            let high = userinfo_hex(
-                *bytes
-                    .get(at + 1)
-                    .ok_or("URL userinfo has a short percent escape")?,
-            )?;
-            let low = userinfo_hex(
-                *bytes
-                    .get(at + 2)
-                    .ok_or("URL userinfo has a short percent escape")?,
-            )?;
-            out.push(high << 4 | low);
-            at += 3;
-        } else {
-            out.push(bytes[at]);
-            at += 1;
-        }
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        let high = userinfo_hex(
+            *bytes
+                .get(hit + 1)
+                .ok_or("URL userinfo has a short percent escape")?,
+        )?;
+        let low = userinfo_hex(
+            *bytes
+                .get(hit + 2)
+                .ok_or("URL userinfo has a short percent escape")?,
+        )?;
+        out.push(high << 4 | low);
+        at = hit + 3;
     }
     Ok(out)
 }
@@ -6785,5 +6788,64 @@ mod tests {
             }
         }
         assert_eq!(decoded, plain);
+    }
+}
+
+#[cfg(test)]
+mod userinfo_cost {
+    #[inline(never)]
+    fn userinfo_fast(raw: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::decode_userinfo_component(std::hint::black_box(raw))
+                    .expect("valid")
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn userinfo_old(raw: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(raw).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%' {
+                    let high = super::userinfo_hex(
+                        *bytes
+                            .get(at + 1)
+                            .ok_or("URL userinfo has a short percent escape")
+                            .expect("valid"),
+                    )
+                    .expect("valid");
+                    let low = super::userinfo_hex(
+                        *bytes
+                            .get(at + 2)
+                            .ok_or("URL userinfo has a short percent escape")
+                            .expect("valid"),
+                    )
+                    .expect("valid");
+                    out.push(high << 4 | low);
+                    at += 3;
+                } else {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_userinfo_percent_decode_costs_the_run() {
+        let plain = "a-plain-user-name-with-no-escape".repeat(4);
+        assert_eq!(userinfo_fast(&plain, 4), userinfo_old(&plain, 4));
+        let escaped = "a%20b%2Fc%3Dd".repeat(16);
+        assert_eq!(userinfo_fast(&escaped, 4), userinfo_old(&escaped, 4));
     }
 }

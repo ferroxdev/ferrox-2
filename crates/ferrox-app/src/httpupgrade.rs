@@ -216,30 +216,37 @@ fn write_switch_answer<W: Write>(write: &mut W, key: &str) -> Option<()> {
 fn path_matches(target: &str, path: &str) -> bool {
     let base = target.split_once('?').map_or(target, |(base, _)| base);
     let bytes = base.as_bytes();
-    if bytes.iter().position(|&byte| byte == b'%').is_none() {
-        return bytes == path.as_bytes();
+    let want = path.as_bytes();
+    if !bytes.contains(&b'%') {
+        return bytes == want;
     }
-    let mut want = path.as_bytes().iter();
     let mut at = 0;
+    let mut want_at = 0;
     while at < bytes.len() {
-        let byte = if bytes[at] == b'%' {
-            let Some(hi) = bytes.get(at + 1).copied().and_then(hex_digit) else {
-                return false;
-            };
-            let Some(lo) = bytes.get(at + 2).copied().and_then(hex_digit) else {
-                return false;
-            };
-            at += 3;
-            hi << 4 | lo
-        } else {
-            at += 1;
-            bytes[at - 1]
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            return want.get(want_at..) == Some(&bytes[at..]);
         };
-        if want.next() != Some(&byte) {
+        let run = hit - at;
+        if !want
+            .get(want_at..)
+            .is_some_and(|tail| tail.starts_with(&bytes[at..hit]))
+        {
             return false;
         }
+        want_at += run;
+        let Some(high) = bytes.get(hit + 1).copied().and_then(hex_digit) else {
+            return false;
+        };
+        let Some(low) = bytes.get(hit + 2).copied().and_then(hex_digit) else {
+            return false;
+        };
+        if want.get(want_at) != Some(&(high << 4 | low)) {
+            return false;
+        }
+        want_at += 1;
+        at = hit + 3;
     }
-    want.next().is_none()
+    want_at == want.len()
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {

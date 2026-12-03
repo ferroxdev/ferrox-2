@@ -1660,7 +1660,7 @@ fn normalize_identity(email: &str) -> String {
     if email.is_ascii() {
         let mut out = String::with_capacity(email.len());
         for byte in email.bytes() {
-            if !char::from(byte).is_whitespace() {
+            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
                 out.push(char::from(byte.to_ascii_lowercase()));
             }
         }
@@ -4296,5 +4296,42 @@ mod reply_fields {
             body: br#"{"access_token" : "granted"}"#.to_vec(),
         };
         assert_eq!(reply.field("access_token").as_deref(), Some("granted"));
+    }
+}
+
+#[cfg(test)]
+mod identity_cost {
+    #[inline(never)]
+    fn identity_fast(email: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::normalize_identity(std::hint::black_box(email)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn identity_old(email: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let email = std::hint::black_box(email);
+            let mut out = String::with_capacity(email.len());
+            for byte in email.bytes() {
+                if !char::from(byte).is_whitespace() {
+                    out.push(char::from(byte.to_ascii_lowercase()));
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_plain_identity_costs_the_copy() {
+        let plain = "User.Name+tag@Example.COM";
+        assert_eq!(identity_fast(plain, 4), identity_old(plain, 4));
+        let padded = " User\tName\u{0b}@Example.COM\r\n";
+        assert_eq!(identity_fast(padded, 4), identity_old(padded, 4));
     }
 }

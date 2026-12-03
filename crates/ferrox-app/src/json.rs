@@ -296,6 +296,13 @@ fn write_canonical_number(number: f64, out: &mut String) {
 
 fn write_canonical_string(text: &str, out: &mut String) {
     out.push('"');
+    if text.bytes().all(|byte| {
+        byte.is_ascii() && !matches!(byte, b'"' | b'\\' | b'<' | b'>' | b'&' | 0x00..=0x1f)
+    }) {
+        out.push_str(text);
+        out.push('"');
+        return;
+    }
     for character in text.chars() {
         match character {
             '"' => out.push_str("\\\""),
@@ -2125,5 +2132,63 @@ mod tests {
             0,
             "an untouched tag keeps its value"
         );
+    }
+}
+
+#[cfg(test)]
+mod canonical_cost {
+    #[inline(never)]
+    fn canonical_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(value.len() + 2);
+            super::write_canonical_string(std::hint::black_box(value), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn canonical_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(value);
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('"');
+            for character in text.chars() {
+                match character {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\u{8}' => out.push_str("\\u0008"),
+                    '\u{c}' => out.push_str("\\u000c"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '<' => out.push_str("\\u003c"),
+                    '>' => out.push_str("\\u003e"),
+                    '&' => out.push_str("\\u0026"),
+                    '\u{2028}' => out.push_str("\\u2028"),
+                    '\u{2029}' => out.push_str("\\u2029"),
+                    character if character <= '\u{1f}' => {
+                        out.push_str("\\u00");
+                        let byte = character as u8;
+                        out.push(super::HEX[(byte >> 4) as usize] as char);
+                        out.push(super::HEX[(byte & 0x0f) as usize] as char);
+                    }
+                    character => out.push(character),
+                }
+            }
+            out.push('"');
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_canonical_string_plain_path_costs_the_copy() {
+        let plain = "the quick brown fox jumps over the lazy dog ".repeat(16);
+        assert_eq!(canonical_fast(&plain, 4), canonical_old(&plain, 4));
+        let escaped = "a\"b\\c<d>e&f\n".repeat(16);
+        assert_eq!(canonical_fast(&escaped, 4), canonical_old(&escaped, 4));
     }
 }

@@ -417,3 +417,25 @@ carrier-psiphon  psiphon_tactics::escape_cost::the_plain_tactics_costs_the_copy 
 carrier-psiphon  psiphon_tactics::escape_cost::the_plain_tactics_costs_the_copy  ferrox_app::psiphon_tactics::escape_cost::escape_byte
 carrier-psiphon  psiphon_ssh::escape_cost::the_plain_request_costs_the_copy  ferrox_app::psiphon_ssh::escape_cost::escape_fast
 carrier-psiphon  psiphon_ssh::escape_cost::the_plain_request_costs_the_copy  ferrox_app::psiphon_ssh::escape_cost::escape_byte
+
+# math-36: plain-path and run-copy probes; each row pairs the new path with the old one.
+carrier-foxy  json::canonical_cost::the_canonical_string_plain_path_costs_the_copy  json::canonical_cost::canonical_fast
+carrier-foxy  json::canonical_cost::the_canonical_string_plain_path_costs_the_copy  json::canonical_cost::canonical_old
+carrier-hysteria  hysteria::escape_cost::the_plain_listing_name_costs_the_copy  hysteria::escape_cost::escape_fast
+carrier-hysteria  hysteria::escape_cost::the_plain_listing_name_costs_the_copy  hysteria::escape_cost::escape_old
+carrier-foxy  foxy_account::identity_cost::the_plain_identity_costs_the_copy  foxy_account::identity_cost::identity_fast
+carrier-foxy  foxy_account::identity_cost::the_plain_identity_costs_the_copy  foxy_account::identity_cost::identity_old
+carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  foxy_browser::percent_cost::percent_fast
+carrier-foxy  foxy_browser::percent_cost::the_callback_percent_decode_costs_the_run  foxy_browser::percent_cost::percent_old
+http-proxy  conn::userinfo_cost::the_userinfo_percent_decode_costs_the_run  conn::userinfo_cost::userinfo_fast
+http-proxy  conn::userinfo_cost::the_userinfo_percent_decode_costs_the_run  conn::userinfo_cost::userinfo_old
+carrier-psiphon  psiphon_ssh::percent_cost::the_handshake_percent_decode_costs_the_run  psiphon_ssh::percent_cost::percent_fast
+carrier-psiphon  psiphon_ssh::percent_cost::the_handshake_percent_decode_costs_the_run  psiphon_ssh::percent_cost::percent_old
+carrier-xdrive  xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run  xdrive::percent_cost::percent_fast
+carrier-xdrive  xdrive::percent_cost::the_endpoint_percent_decode_costs_the_run  xdrive::percent_cost::percent_old
+carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  foxy::link::percent_cost::percent_fast
+carrier-foxy  foxy::link::percent_cost::the_link_percent_decode_costs_the_run  foxy::link::percent_cost::percent_old
+carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_fast
+carrier-psiphon  psiphon_dns::casing_cost::the_qname_casing_costs_one_bit_a_byte  psiphon_dns::casing_cost::case_old
+carrier-httpupgrade  httpupgrade::path_cost::the_escape_path_costs_the_decode  httpupgrade::path_cost::path_fast
+carrier-httpupgrade  httpupgrade::path_cost::the_escape_path_costs_the_decode  httpupgrade::path_cost::path_byte

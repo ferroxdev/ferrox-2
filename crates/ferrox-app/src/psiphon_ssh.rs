@@ -1804,19 +1804,26 @@ fn authority_host(host: &str, port: u16) -> String {
 
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return text.to_owned();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b'%'
-            && let Some(hex) = bytes.get(at + 1..at + 3)
+        let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..hit]);
+        if let Some(hex) = bytes.get(hit + 1..hit + 3)
             && let Some(byte) = hex_pair(hex[0], hex[1])
         {
             out.push(byte);
-            at += 3;
-            continue;
+            at = hit + 3;
+        } else {
+            out.push(b'%');
+            at = hit + 1;
         }
-        out.push(bytes[at]);
-        at += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -8233,5 +8240,49 @@ mod tests {
             "a full-length pattern leaves the salt's fresh tail"
         );
         assert!(generated.iter().all(|byte| *byte == b'A'));
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    #[inline(never)]
+    fn percent_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(text).as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut at = 0;
+            while at < bytes.len() {
+                if bytes[at] == b'%'
+                    && let Some(hex) = bytes.get(at + 1..at + 3)
+                    && let Some(byte) = super::hex_pair(hex[0], hex[1])
+                {
+                    out.push(byte);
+                    at += 3;
+                    continue;
+                }
+                out.push(bytes[at]);
+                at += 1;
+            }
+            total = total.wrapping_add(String::from_utf8_lossy(&out).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_handshake_percent_decode_costs_the_run() {
+        let plain = "a-plain-handshake-query-with-no-escape".repeat(4);
+        assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
+        let escaped = "a%20b%2Fc%3Dd".repeat(16);
+        assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
     }
 }
