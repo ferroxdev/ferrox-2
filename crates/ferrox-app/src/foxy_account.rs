@@ -4260,7 +4260,10 @@ mod loopback {
         let path = std::env::temp_dir().join(format!(
             "ferrox-partial-{}-{}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
         ));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, b"seed").expect("the seed");
