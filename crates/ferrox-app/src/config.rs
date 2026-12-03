@@ -3572,6 +3572,9 @@ fn hysteria_realm(
     let token = field("token", "token")
         .and_then(Json::as_str)
         .map_or_default(str::to_owned);
+    if scheme == "http" && !token.is_empty() {
+        return Err("realm http origin cannot carry a bearer token; use https".to_owned());
+    }
     let mut stun_servers = Vec::new();
     if let Some(servers) = field("stun_servers", "stunServers") {
         if let Some(items) = servers.as_arr() {
@@ -4887,12 +4890,12 @@ mod tests {
         assert_eq!(parsed.stun_servers, vec!["stun.example.com:3478"]);
         assert_eq!(parsed.family, Family::V4);
         // The xray spelling: `scheme`/`host`/`port` with `ID`, read from `finalmask.realm`.
-        let xray_form = r#"{"streamSettings": {"network": "hysteria", "hysteriaSettings": {"version": 2}, "finalmask": {"realm": {"scheme": "http", "host": "realm.example", "port": 8080, "token": "tok", "ID": "slot_2", "stun_servers": ["192.0.2.1"], "IPMode": "v6"}}}}"#;
+        let xray_form = r#"{"streamSettings": {"network": "hysteria", "hysteriaSettings": {"version": 2}, "finalmask": {"realm": {"scheme": "https", "host": "realm.example", "port": 8443, "token": "tok", "ID": "slot_2", "stun_servers": ["192.0.2.1"], "IPMode": "v6"}}}}"#;
         let parsed = realm(xray_form).expect("a realm");
         let parsed = &*parsed;
-        assert_eq!(parsed.scheme, "http");
+        assert_eq!(parsed.scheme, "https");
         assert_eq!(parsed.host, "realm.example");
-        assert_eq!(parsed.port, 8080);
+        assert_eq!(parsed.port, 8443);
         assert_eq!(parsed.id, "slot_2");
         assert_eq!(parsed.family, Family::V6);
         // The udp chain's `type: realm` entry is the same dial through a third spelling.
@@ -6748,6 +6751,17 @@ mod tests {
             carrier_headers(Some(&doc)).0,
             vec![("X-Split".to_owned(), "1".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_cleartext_realm_may_not_name_a_bearer_token() {
+        let doc = crate::json::parse(
+            r#"{"finalmask":{"realm":{"scheme":"http","host":"realm.test","port":80,"ID":"slot","token":"tok","stun_servers":["stun.test"]}}}"#,
+        )
+        .expect("realm");
+        let error = hysteria_realm(Some(&doc), None)
+            .expect_err("an http origin with a token would send the bearer in clear");
+        assert!(error.contains("bearer"), "{error}");
     }
 
     #[test]

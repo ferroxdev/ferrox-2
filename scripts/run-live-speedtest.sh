@@ -96,10 +96,12 @@ main() {
     fi
   done
 
+  redacted_target="$(python3 scripts/live_speedtest_redact.py "$target_url")" || fail \
+    "could not redact the target URL"
   {
     echo "date: $(date -u +%FT%TZ)"
     echo "host: $(uname -a)"
-    echo "target: $target_url"
+    echo "target: $redacted_target"
     echo "target_sha256: ${target_sha256:-unverified}"
     echo "target_md5: ${target_md5:-unverified}"
     echo "repeats: $repeats"

@@ -97,14 +97,17 @@ impl SlokStore {
         let mut file = options
             .open(&temporary)
             .map_err(|error| format!("create temporary state file: {error}"))?;
-        if let Err(error) = file.write_all(text.as_bytes()) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("write state file: {error}"));
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(format!("restrict temporary state file: {error}"));
+            }
+        }
+        if let Err(error) = file.write_all(text.as_bytes()) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("write state file: {error}"));
         }
         if let Err(error) = file.sync_all() {
             let _ = std::fs::remove_file(&temporary);
@@ -239,10 +242,17 @@ impl ServerEvents {
         if self.emit_alerts {
             let reason = alert.get("reason").and_then(Json::as_str).unwrap_or("");
             let subject = alert.get("subject").and_then(Json::as_str).unwrap_or("");
-            eprintln!("psiphon: server alert: {reason}: {subject}");
+            eprintln!(
+                "psiphon: server alert: {}: {}",
+                escaped_name(reason.as_bytes()),
+                escaped_name(subject.as_bytes())
+            );
             if let Some(actions) = alert.get("action").and_then(Json::as_arr) {
                 for action in actions.iter().filter_map(Json::as_str) {
-                    eprintln!("psiphon: server alert action: {action}");
+                    eprintln!(
+                        "psiphon: server alert action: {}",
+                        escaped_name(action.as_bytes())
+                    );
                 }
             }
         }
@@ -519,6 +529,7 @@ mod tests {
     #[test]
     fn a_peer_controlled_request_name_cannot_forge_a_log_line() {
         assert_eq!(escaped_name(b"psiphon-osl\nforged"), "psiphon-osl\\nforged");
+        assert_eq!(escaped_name(b"alert\x1b[31m"), "alert\\x1b[31m");
     }
 
     #[test]
@@ -529,6 +540,30 @@ mod tests {
         assert_ne!(combine(&[all[0].clone(), all[2].clone(), None]), secret);
         let all = shares(&secret, 1);
         assert_eq!(combine(&[all[0].clone(), all[1].clone(), None]), secret);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_temporary_file_is_restricted_before_the_keys_are_written() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory =
+            std::env::temp_dir().join(format!("ferrox-osl-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("osl-sloks");
+        let temporary = directory.join(format!("osl-sloks.{}.tmp", std::process::id()));
+        std::fs::write(&temporary, b"stale").expect("stale temporary");
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644))
+            .expect("widen the stale file");
+        let store = SlokStore::open(Some(path.clone()));
+        store.seed(b"id".to_vec(), vec![7u8; KEY_LEN]);
+        store.save().expect("save");
+        let mode = std::fs::metadata(&path)
+            .expect("slok file")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&directory);
+        assert_eq!(mode, 0o600);
     }
 
     #[cfg(unix)]

@@ -309,6 +309,67 @@ pub fn verify_cert_pinned(
     .is_ok()
 }
 
+/// The key is the identity: a WARP edge is named by its public key alone, so a
+/// matching SPKI accepts without a chain or a hostname and a mismatch refuses
+/// before the handshake can ask for the client certificate.
+#[derive(Debug)]
+struct SpkiPinned {
+    pins: crate::foxy::pin::Pins,
+}
+
+impl rustls::client::danger::ServerCertVerifier for SpkiPinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self.pins.holds(end_entity) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 impl rustls::client::danger::ServerCertVerifier for Pinned {
     fn verify_server_cert(
         &self,
@@ -440,6 +501,7 @@ struct Material {
 pub(crate) struct MaterialKey {
     roots: crate::tls::Anchors,
     pins: crate::foxy::pin::Pins,
+    spki_pins: crate::foxy::pin::Pins,
     cert_pins: Arc<[[u8; 32]]>,
     verify_names: Arc<[String]>,
     cipher_suites: std::sync::Arc<[u16]>,
@@ -457,6 +519,7 @@ impl PartialEq for MaterialKey {
     fn eq(&self, other: &Self) -> bool {
         same_roots(&self.roots, &other.roots)
             && self.pins == other.pins
+            && self.spki_pins == other.spki_pins
             && self.cert_pins.as_ref() == other.cert_pins.as_ref()
             && self.verify_names == other.verify_names
             && self.cipher_suites == other.cipher_suites
@@ -470,6 +533,7 @@ impl MaterialKey {
         Self {
             roots: Arc::clone(&cfg.roots),
             pins: cfg.pins.clone(),
+            spki_pins: cfg.spki_pins.clone(),
             cert_pins: Arc::clone(&cfg.cert_pins),
             verify_names: Arc::clone(&cfg.verify_names),
             cipher_suites: Arc::clone(&cfg.cipher_suites),
@@ -509,7 +573,12 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
 
     let chain = OnceLock::new();
     let names = Arc::clone(&cfg.verify_names);
-    let verifier = if !cfg.cert_pins.is_empty() {
+    let verifier = if !cfg.spki_pins.is_empty() {
+        Some(Arc::new(SpkiPinned {
+            pins: cfg.spki_pins.clone(),
+        })
+            as Arc<dyn rustls::client::danger::ServerCertVerifier>)
+    } else if !cfg.cert_pins.is_empty() {
         // No anchor work: a cert-pin verdict never needs the webpki chain builder.
         Some(Arc::new(CertPinned {
             cert_pins: Arc::clone(&cfg.cert_pins),
@@ -4574,6 +4643,38 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&built, &empty),
             "a dial that names no anchor stores a different store"
+        );
+    }
+
+    /// A WARP edge is named by its key alone: a matching SPKI accepts without anchors or a name,
+    /// and a wrong key refuses in the verifier, before the handshake can ask for a client cert.
+    #[cfg_attr(miri, ignore = "needs a loopback socket")]
+    #[test]
+    fn a_spki_pin_is_the_whole_identity() {
+        let pin = crate::foxy::pin::spki_pin(ANCHOR).expect("pin");
+        let attempt = |pinned: &str| {
+            let identity = plain_identity();
+            let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let (stream, _) = listener.accept().expect("accepts");
+                    let mut server = crate::tls::accept(&identity, stream).expect("accepts");
+                    let _ = server.handshake();
+                });
+                let mut cfg = client("wrong.test", &[]);
+                cfg.roots = Vec::new().into();
+                cfg.insecure = true;
+                cfg.spki_pins = crate::foxy::pin::Pins::parse([pinned.to_owned()]);
+                let stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+                let mut session = crate::tls::connect(&cfg, stream).expect("dials");
+                session.handshake().is_ok()
+            })
+        };
+        assert!(attempt(&pin), "the pinned key is the identity");
+        assert!(
+            !attempt("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            "another key is refused"
         );
     }
 
