@@ -1397,6 +1397,7 @@ mod tests {
     fn a_stopped_lane_is_not_put_back_when_the_proxy_cannot_be_cleared() {
         let root = scratch("stopped-lane");
         let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
         std::fs::create_dir_all(&paths.state_dir).unwrap();
         std::fs::write(&paths.pid_file, "999999\n").unwrap();
         std::fs::create_dir_all(&paths.proxy_owner).unwrap();
