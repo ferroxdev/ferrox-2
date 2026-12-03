@@ -6973,6 +6973,14 @@ mod userinfo_cost {
     }
 
     #[test]
+    fn a_proxy_v2_unspec_family_is_refused() {
+        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
+        let error = read_proxy(proxy_v2(0x21, 0x00, &body))
+            .expect_err("an unspecified family has no address");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn a_proxy_v2_local_header_ignores_the_address_block() {
         assert_eq!(
             read_proxy(proxy_v2(0x20, 0x12, &[])).expect("a local header"),
