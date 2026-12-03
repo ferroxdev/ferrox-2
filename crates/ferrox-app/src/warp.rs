@@ -7760,4 +7760,16 @@ mod serial_cost {
         assert_eq!(serial_fast(&bytes, 4), serial_old(&bytes, 4));
         assert_eq!(super::serial_hex(&bytes), old_serial(&bytes));
     }
+
+    #[test]
+    fn the_serial_fast_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(serial_fast(&bytes, 4), 64);
+    }
+
+    #[test]
+    fn the_serial_old_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(serial_old(&bytes, 4), 64);
+    }
 }

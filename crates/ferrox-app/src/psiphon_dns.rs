@@ -2539,4 +2539,16 @@ mod case_table_cost {
             assert_eq!(super::cased(byte, false), old_cased(byte, false));
         }
     }
+
+    #[test]
+    fn the_table_fast_costs_the_table() {
+        let label = "a-long-qname-label-for-casing.example.com";
+        assert_eq!(table_fast(label, 4), label.len() * 4);
+    }
+
+    #[test]
+    fn the_table_old_costs_the_table() {
+        let label = "a-long-qname-label-for-casing.example.com";
+        assert_eq!(table_old(label, 4), label.len() * 4);
+    }
 }

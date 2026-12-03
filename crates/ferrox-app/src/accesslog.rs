@@ -410,7 +410,10 @@ fn push_escape(out: &mut String, byte: u8) {
         b'[' => out.push_str("\\["),
         b']' => out.push_str("\\]"),
         b' ' => out.push_str("\\u{20}"),
-        control => out.extend((control as char).escape_default()),
+        b'\t' => out.push_str("\\t"),
+        b'\n' => out.push_str("\\n"),
+        b'\r' => out.push_str("\\r"),
+        control => push_braced_escape(out, char::from(control)),
     }
 }
 
@@ -1274,5 +1277,33 @@ mod braced_cost {
         super::push_escaped_codepoints(&mut fast, value);
         old_codepoints(&mut old, value);
         assert_eq!(fast, old);
+    }
+
+    #[test]
+    fn the_control_escape_fast_costs_the_format() {
+        let bytes = [0u8, 1, 8, 9, 10, 11, 12, 13, 27, 31, 127];
+        let mut total = 0usize;
+        for _ in 0..8 {
+            for byte in bytes {
+                let mut out = String::new();
+                super::push_escape(&mut out, byte);
+                total = total.wrapping_add(out.len());
+            }
+        }
+        assert_eq!(total, 392);
+    }
+
+    #[test]
+    fn the_control_escape_old_costs_the_format() {
+        let bytes = [0u8, 1, 8, 9, 10, 11, 12, 13, 27, 31, 127];
+        let mut total = 0usize;
+        for _ in 0..8 {
+            for byte in bytes {
+                let mut out = String::new();
+                out.extend((byte as char).escape_default());
+                total = total.wrapping_add(out.len());
+            }
+        }
+        assert_eq!(total, 392);
     }
 }

@@ -12405,4 +12405,16 @@ mod hex_cost {
         assert_eq!(hex_fast(&bytes, 4), hex_old(&bytes, 4));
         assert_eq!(super::hex(&bytes), old_hex(&bytes));
     }
+
+    #[test]
+    fn the_hex_fast_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(hex_fast(&bytes, 4), 64);
+    }
+
+    #[test]
+    fn the_hex_old_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(hex_old(&bytes, 4), 64);
+    }
 }

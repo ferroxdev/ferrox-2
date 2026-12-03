@@ -2126,4 +2126,16 @@ mod mask_cost {
         assert_eq!(mask_fast(&bytes, 4), mask_old(&bytes, 4));
         assert_eq!(super::mask_hex(&bytes), old_mask(&bytes));
     }
+
+    #[test]
+    fn the_mask_fast_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(mask_fast(&bytes, 4), 64);
+    }
+
+    #[test]
+    fn the_mask_old_costs_the_table() {
+        let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
+        assert_eq!(mask_old(&bytes, 4), 64);
+    }
 }

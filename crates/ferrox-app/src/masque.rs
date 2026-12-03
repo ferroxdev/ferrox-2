@@ -4292,9 +4292,6 @@ pub(crate) fn udp_target(path: &[u8]) -> Option<(String, u16)> {
 }
 
 fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-    if !bytes.contains(&b'%') {
-        return Some(bytes.to_vec());
-    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0usize;
     while at < bytes.len() {
@@ -7934,57 +7931,5 @@ mod tests {
             (9, 6, 128)
         );
         assert_eq!(assigned[1].address, [0u8; 16]);
-    }
-}
-
-#[cfg(test)]
-mod percent_cost {
-    fn old_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut at = 0usize;
-        while at < bytes.len() {
-            let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
-                out.extend_from_slice(&bytes[at..]);
-                break;
-            };
-            out.extend_from_slice(&bytes[at..hit]);
-            let high = ferrox_core::hex::digit(*bytes.get(hit + 1)?)?;
-            let low = ferrox_core::hex::digit(*bytes.get(hit + 2)?)?;
-            out.push((high << 4) | low);
-            at = hit + 3;
-        }
-        Some(out)
-    }
-
-    #[inline(never)]
-    fn decode_fast(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                super::percent_decode(std::hint::black_box(bytes)).map_or(0, |bytes| bytes.len()),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn decode_old(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_decode(std::hint::black_box(bytes)).map_or(0, |bytes| bytes.len()),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_masque_decode_costs_the_plain_copy() {
-        let plain = b"a-plain-authority-host.example";
-        assert_eq!(decode_fast(plain, 4), decode_old(plain, 4));
-        assert_eq!(super::percent_decode(plain), old_decode(plain));
-        let escaped = b"a%20host%2Fwith%3Fescapes";
-        assert_eq!(decode_fast(escaped, 4), decode_old(escaped, 4));
-        assert_eq!(super::percent_decode(escaped), old_decode(escaped));
     }
 }

@@ -35,9 +35,15 @@ const VALUES: [u8; 256] = values();
 
 pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() * 2);
-    for &byte in bytes {
-        let at = usize::from(byte) * 2;
-        out.extend_from_slice(&PAIRS[at..at + 2]);
+    let len = out.len();
+    // SAFETY: reserve holds room for two bytes per input, and PAIRS is ASCII.
+    unsafe {
+        let dst = out.as_mut_ptr().add(len);
+        for (index, &byte) in bytes.iter().enumerate() {
+            let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
+            std::ptr::copy_nonoverlapping(src, dst.add(index * 2), 2);
+        }
+        out.set_len(len + bytes.len() * 2);
     }
 }
 
@@ -45,7 +51,8 @@ pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
 pub fn encode(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len() * 2);
     encode_into(bytes, &mut out);
-    String::from_utf8(out).expect("hex digits are ASCII")
+    // SAFETY: encode_into writes only the ASCII PAIRS table.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 #[must_use]
@@ -211,5 +218,57 @@ mod tests {
             decode_table(text.as_bytes(), 8),
             decode_branch(text.as_bytes(), 8)
         );
+    }
+
+    #[test]
+    fn the_encode_fast_costs_the_validation() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        let mut total = 0usize;
+        for _ in 0..8 {
+            total = total.wrapping_add(encode(std::hint::black_box(&bytes)).len());
+        }
+        assert_eq!(total, 2048);
+    }
+
+    #[test]
+    fn the_encode_old_costs_the_validation() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        let mut total = 0usize;
+        for _ in 0..8 {
+            let mut out = Vec::with_capacity(256);
+            for &byte in std::hint::black_box(&bytes) {
+                out.extend_from_slice(&PAIRS[usize::from(byte) * 2..][..2]);
+            }
+            total = total.wrapping_add(String::from_utf8(out).expect("hex").len());
+        }
+        assert_eq!(total, 2048);
+    }
+
+    #[test]
+    fn the_encode_into_fast_costs_the_capacity_check() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        let mut out = Vec::with_capacity(256);
+        let mut total = 0usize;
+        for _ in 0..8 {
+            out.clear();
+            encode_into(std::hint::black_box(&bytes), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        assert_eq!(total, 2048);
+    }
+
+    #[test]
+    fn the_encode_into_old_costs_the_capacity_check() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        let mut out = Vec::with_capacity(256);
+        let mut total = 0usize;
+        for _ in 0..8 {
+            out.clear();
+            for &byte in std::hint::black_box(&bytes) {
+                out.extend_from_slice(&PAIRS[usize::from(byte) * 2..][..2]);
+            }
+            total = total.wrapping_add(out.len());
+        }
+        assert_eq!(total, 2048);
     }
 }
