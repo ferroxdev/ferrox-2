@@ -27530,7 +27530,13 @@ impl Sealed {
                 if paced && !wire.writable(RELAY_POLL)? {
                     return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
                 }
-                wire.write(buf)
+                let result = wire.write(buf);
+                // A full socket parks the lane on its writability instead of the worker in a sleep.
+                #[cfg(unix)]
+                if result.as_ref().is_err_and(is_descriptor_wait) {
+                    note_wait_fd_write(wait_key(&*wire));
+                }
+                result
             }
             None => transport.write(buf),
         }
