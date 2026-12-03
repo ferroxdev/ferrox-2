@@ -1313,11 +1313,11 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
     let mut end_stream = false;
     let mut headers_done = false;
     while !ended {
-        let (len, kind, flags, id) = read_head_bounded(&mut tls)
-            .ok_or_else(|| format!("reading {} {path}: frame head", host))?;
+        let (len, kind, flags, id) = read_head_bounded(&mut *tls)
+            .ok_or_else(|| format!("reading {host} {path}: frame head"))?;
         let mut frame = vec![0u8; len];
-        std::io::Read::read_exact(&mut tls, &mut frame)
-            .map_err(|why| format!("reading {} {path}: frame body: {why}", host))?;
+        std::io::Read::read_exact(&mut *tls, &mut frame)
+            .map_err(|why| format!("reading {host} {path}: frame body: {why}"))?;
         match kind {
             T_SETTINGS if flags & F_ACK == 0 => {
                 let head = frame_head(0, T_SETTINGS, F_ACK, 0);
@@ -1373,7 +1373,7 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                             None
                         });
                     if decode_failed {
-                        return Err(format!("reading {} {path}: header block", host));
+                        return Err(format!("reading {host} {path}: header block"));
                     }
                     block.clear();
                     headers_done = true;
@@ -1394,8 +1394,7 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                 let add = end.saturating_sub(at);
                 if reply.body.len().saturating_add(add) > MAX_BODY {
                     return Err(format!(
-                        "reading {} {path}: body above {MAX_BODY} bytes",
-                        host
+                        "reading {host} {path}: body above {MAX_BODY} bytes"
                     ));
                 }
                 reply
@@ -1403,7 +1402,7 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     .extend_from_slice(frame.get(at..end).unwrap_or_default());
                 if flags & F_END != 0 {
                     if !headers_done {
-                        return Err(format!("reading {} {path}: data before headers", host));
+                        return Err(format!("reading {host} {path}: data before headers"));
                     }
                     ended = true;
                 }
@@ -1419,15 +1418,15 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                         .map_err(|why| format!("crediting stream {stream}: {why}"))?;
                 }
             }
-            T_RST => return Err(format!("reading {} {path}: stream reset", host)),
+            T_RST => return Err(format!("reading {host} {path}: stream reset")),
             T_GOAWAY => {
-                return Err(format!("reading {} {path}: connection closed", host));
+                return Err(format!("reading {host} {path}: connection closed"));
             }
             _ => {}
         }
     }
     if reply.status == 0 {
-        return Err(format!("reading {} {path}: no status", host));
+        return Err(format!("reading {host} {path}: no status"));
     }
     Ok(reply)
 }

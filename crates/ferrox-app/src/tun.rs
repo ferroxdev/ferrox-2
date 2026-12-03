@@ -7494,7 +7494,7 @@ mod tests {
         let quoted = build_tcp_packet(
             ([203, 0, 113, 7], 443),
             ([10, 0, 0, 2], 5555),
-            5_001,
+            5_000,
             6_000,
             FLAG_ACK,
             4096,
@@ -7504,6 +7504,7 @@ mod tests {
         body.extend_from_slice(&quoted[..IPV4_HEADER + 8]);
         let (key, _) = icmp_error_flow(ICMP_PROTO, &body).expect("the quote names a flow");
         let flow = test_flow(5_000, 5_000);
+        flow.snd_nxt.store(5_001, Relaxed);
         let mss = Arc::clone(&flow.mss);
         handler.flows.table().insert(key, Arc::new(flow));
         let len = IPV4_HEADER + body.len();
