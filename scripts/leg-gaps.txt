@@ -16,8 +16,9 @@ wireguard-raw-down-8|server|0.18|861|ceiling
 masque-down-8|server-threads|1.40|861
 shadowsocks-raw-duplex-8|client|0.84|696
 # Serving the xray client's shared gRPC connection reveals the cost the single-stream row never produced: one control thread per connection and the xray client's small stream window, both #696.
+# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.31 across runs 47011520383/47025886864/47027804387/47029653319. Filed at the top of that spread.
 shadowsocks-grpc-down-8|server-cpu|1.50|696
-shadowsocks-grpc-down-8|server-threads|1.08|696
+shadowsocks-grpc-down-8|server-threads|1.31|696
 shadowsocks2022-raw-up-1|server|0.72|696
 # Run 46605969972 (2db964d3) serves each relay without pinning a handler thread: down-8's server peaks at 16 vs 11 (1.45x).
 vless-hysteria-down-8|server-threads|1.45|696

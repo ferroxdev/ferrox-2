@@ -1966,6 +1966,42 @@ impl std::io::Write for GrpcWriter {
         }
     }
 
+    /// A sealed batch's runs into one `Gather`: a lane that hands four chunks over costs one window
+    /// take and one offer instead of one of each per chunk.
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let total: usize = bufs.iter().map(|buf| buf.len()).sum();
+        if total == 0 {
+            return Ok(0);
+        }
+        let max = self.max_frame();
+        let cap = usize::try_from(self.opening_cap()).unwrap_or(usize::MAX);
+        let payload = message_payload(max.saturating_sub(1).min(cap)).max(1);
+        let ok = if self.multi {
+            bufs.iter()
+                .all(|buf| buf.is_empty() || self.send_multi(buf, payload))
+        } else {
+            let mut batch = Gather::new();
+            let mut added = true;
+            for buf in bufs {
+                for piece in buf.chunks(payload) {
+                    if !self.message(piece, max, false, &mut batch) {
+                        added = false;
+                        break;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            added && batch.flush_blocking(&self.shared)
+        };
+        if ok {
+            Ok(total)
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -4130,6 +4166,25 @@ mod tests {
             multi: false,
             trailers: false,
         }
+    }
+
+    /// A sealed batch's runs reach the peer as one offer, not one flush per run: the metered carrier
+    /// forwards the vectored write and the gRPC writer gathers it before the window is taken.
+    #[test]
+    fn a_sealed_batch_crosses_the_grpc_writer_as_one_offer() {
+        let calls = Calls::default();
+        let seen = Arc::clone(&calls.0);
+        let writer = writer_over(calls, HUNK, 1 << 20);
+        let mut carrier = crate::proxy::metered(writer, crate::stats::Meter::default());
+        let parts: [&[u8]; 3] = [b"aaa", b"bbb", b"ccc"];
+        crate::proxy::write_all_parts::<3>(&mut carrier, &parts).expect("one gathered write");
+        let offers = seen.lock().unwrap();
+        assert_eq!(offers.len(), 1, "one offer for the batch");
+        let expected: Vec<u8> = parts
+            .iter()
+            .flat_map(|part| frame(T_DATA, 0, 1, &message(part)))
+            .collect();
+        assert_eq!(offers[0], expected);
     }
 
     /// The same writer over the same sink, but sending a `MultiHunk` batch rather than one `Hunk`;
