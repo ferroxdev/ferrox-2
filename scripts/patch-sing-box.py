@@ -26,6 +26,7 @@ FILTER = '''\tfor _, extension := range uConn.Extensions {
 \tif err != nil {
 \t\treturn nil, err
 \t}
+
 '''
 
 
@@ -48,11 +49,32 @@ def selftest() -> None:
     with tempfile.TemporaryDirectory() as root:
         path = pathlib.Path(root) / "common/tls/reality_client.go"
         path.parent.mkdir(parents=True)
-        pinned = (
-            "func f() {\n"
-            + FILTER.rstrip("\n")
-            + "\n\tif len(uConfig.NextProtos) > 0 {\n\t}\n"
-        )
+        pinned = '''func f() {
+\terr := uConn.BuildHandshakeState()
+\tif err != nil {
+\t\treturn nil, err
+\t}
+\tfor _, extension := range uConn.Extensions {
+\t\tif ce, ok := extension.(*utls.SupportedCurvesExtension); ok {
+\t\t\tce.Curves = common.Filter(ce.Curves, func(curveID utls.CurveID) bool {
+\t\t\t\treturn curveID != utls.X25519MLKEM768
+\t\t\t})
+\t\t}
+\t\tif ks, ok := extension.(*utls.KeyShareExtension); ok {
+\t\t\tks.KeyShares = common.Filter(ks.KeyShares, func(share utls.KeyShare) bool {
+\t\t\t\treturn share.Group != utls.X25519MLKEM768
+\t\t\t})
+\t\t}
+\t}
+\terr = uConn.BuildHandshakeState()
+\tif err != nil {
+\t\treturn nil, err
+\t}
+
+\tif len(uConfig.NextProtos) > 0 {
+\t}
+}
+'''
         path.write_text(pinned)
         patch(pathlib.Path(root))
         text = path.read_text()
