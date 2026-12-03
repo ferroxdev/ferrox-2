@@ -61,8 +61,11 @@ pub(crate) fn resolve(
 }
 
 fn split<'a>(text: &'a str, server_name: &str) -> Result<(String, &'a str), String> {
-    let (name, server) = match text.split_once('+') {
-        Some((name, server)) => (name, server),
+    let (name, server) = match text.find("://") {
+        Some(scheme) => match text[..scheme].split_once('+') {
+            Some((name, _)) => (name, &text[name.len() + 1..]),
+            None => (server_name, text),
+        },
         None => (server_name, text),
     };
     if name.is_empty() || name.parse::<std::net::IpAddr>().is_ok() {
@@ -271,6 +274,7 @@ fn parse_response(packet: &[u8], id: Option<u16>, name: &str) -> Result<(Vec<u8>
 }
 
 fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, String> {
+    let name = name.strip_suffix('.').unwrap_or(name);
     if packet.len() < 12 {
         return Err("ech: short DNS response".to_owned());
     }
@@ -582,7 +586,18 @@ mod tests {
         let (name, server) = split("https://192.0.2.53/dns-query", "edge.test").unwrap();
         assert_eq!(name, "edge.test");
         assert_eq!(server, "https://192.0.2.53/dns-query");
+        let (name, server) = split("https://192.0.2.53/dns-query?a=1+2", "edge.test").unwrap();
+        assert_eq!(name, "edge.test");
+        assert_eq!(server, "https://192.0.2.53/dns-query?a=1+2");
         assert!(split("https://192.0.2.53/dns-query", "192.0.2.53").is_err());
+    }
+
+    #[test]
+    fn a_trailing_dot_in_the_query_name_matches_the_owner() {
+        let mut packet = Vec::new();
+        response(&mut packet, "example.com", &[1, 2, 3, 4], 0);
+        let (ech, _) = parse_response(&packet, Some(0), "example.com.").expect("the owner matches");
+        assert_eq!(ech, [1, 2, 3, 4]);
     }
 
     #[test]

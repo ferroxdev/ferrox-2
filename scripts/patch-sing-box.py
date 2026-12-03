@@ -43,5 +43,49 @@ def patch(root: pathlib.Path) -> None:
     path.write_text(text)
 
 
+def selftest() -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as root:
+        path = pathlib.Path(root) / "common/tls/reality_client.go"
+        path.parent.mkdir(parents=True)
+        pinned = '''func f() {
+\terr := uConn.BuildHandshakeState()
+\tif err != nil {
+\t\treturn nil, err
+\t}
+\tfor _, extension := range uConn.Extensions {
+\t\tif ce, ok := extension.(*utls.SupportedCurvesExtension); ok {
+\t\t\tce.Curves = common.Filter(ce.Curves, func(curveID utls.CurveID) bool {
+\t\t\t\treturn curveID != utls.X25519MLKEM768
+\t\t\t})
+\t\t}
+\t\tif ks, ok := extension.(*utls.KeyShareExtension); ok {
+\t\t\tks.KeyShares = common.Filter(ks.KeyShares, func(share utls.KeyShare) bool {
+\t\t\t\treturn share.Group != utls.X25519MLKEM768
+\t\t\t})
+\t\t}
+\t}
+\terr = uConn.BuildHandshakeState()
+\tif err != nil {
+\t\treturn nil, err
+\t}
+
+\tif len(uConfig.NextProtos) > 0 {
+\t}
+}
+'''
+        path.write_text(pinned)
+        patch(pathlib.Path(root))
+        text = path.read_text()
+        assert "X25519MLKEM768" not in text
+        assert "if len(uConfig.NextProtos) > 0 {" in text
+        assert "\n\n\tif len(uConfig.NextProtos)" not in text
+    print("patch-sing-box: selftest ok")
+
+
 if __name__ == "__main__":
-    patch(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "upstream/sing-box"))
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    else:
+        patch(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "upstream/sing-box"))

@@ -603,6 +603,7 @@ impl H3Reader {
                 continue;
             }
             if self.ended {
+                self.finish()?;
                 return Ok(0);
             }
             self.parse()?;
@@ -3128,6 +3129,23 @@ mod tests {
             .ask(head, "localhost", None, None)
             .expect_err("a short body is a truncation");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// A stream that ends with a frame header still buffered is a truncation even when no
+    /// content-length names the missing body, because the head's own end must be a frame edge.
+    #[test]
+    fn a_partial_h3_frame_header_at_the_end_is_a_truncation() {
+        let (identity, roots) = minted_identity("localhost");
+        let port = serve_scripted(&identity, |_| {});
+        let client = client(port, roots);
+        let mut reader = H3Reader::new(raw_stream(&client));
+        frames::quic_varint(&mut reader.buf, frames::H3_DATA);
+        reader.ended = true;
+        let mut buf = [0u8; 16];
+        let error = reader
+            .read_answer(&mut buf)
+            .expect_err("a frame header cut at the end is a truncation");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

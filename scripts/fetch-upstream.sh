@@ -81,16 +81,21 @@ fetch_one() {
     # A relative link is this script's own alias, which the name that owns a
     # checkout may not read through; an absolute one is scripts/new-worktree.sh's
     # pointer into another tree's copy, and re-cloning it is the waste to avoid.
-    if [[ -d "$dir/.git" && ( -z "$link" || "$link" = /* ) ]] &&
+    if [[ -e "$dir/.git" && ( -z "$link" || "$link" = /* ) ]] &&
       [[ "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" == "$rev" ]]; then
       echo "ok: $name already at $rev"
     else
       # The alias path refuses a dirty clone; a primary that drifted off its pin is
       # the same loss waiting to happen, and only this branch reaches for rm.
       # --replace is the artifact handoff saying its trees are disposable.
-      if [[ "$replace" == "0" && ! -L "$dir" ]] && [[ -d "$dir/.git" ]] &&
+      if [[ "$replace" == "0" && ! -L "$dir" ]] && [[ -e "$dir/.git" ]] &&
         [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]]; then
         echo "::error::$name holds uncommitted reading notes; moving it to $rev would discard them"
+        echo BAD >"$verdict"
+        return 1
+      fi
+      if [[ "$replace" == "0" && ! -L "$dir" && -e "$dir" && ! -e "$dir/.git" ]]; then
+        echo "::error::$name is not a checkout; refusing to delete it without --replace"
         echo BAD >"$verdict"
         return 1
       fi
@@ -140,7 +145,7 @@ link_one() {
   local log="$tmp/$name.log" verdict="$tmp/$name.verdict"
   {
     local dir="upstream/$name" pdir="upstream/$primary"
-    if [[ ! -d "$pdir/.git" ]]; then
+    if [[ ! -e "$pdir/.git" ]]; then
       echo "::error::$name shares $primary, whose checkout is not in place at $rev"
       echo BAD >"$verdict"
       return 1
@@ -153,7 +158,7 @@ link_one() {
       echo "ok: $name shares $pdir"
     else
       if [[ -e "$dir" && ! -L "$dir" ]]; then
-        if [[ ! -d "$dir/.git" ]]; then
+        if [[ ! -e "$dir/.git" ]]; then
           echo "::error::$name is a directory that is not a pinned checkout; leaving it alone"
           echo BAD >"$verdict"
           return 1
@@ -391,6 +396,65 @@ EOF
   run_all || notes="$notes clearing the notes did not let the move run;"
   [[ "$(git -C upstream/alpha rev-parse HEAD)" == "$rev3" ]] ||
     notes="$notes alpha did not reach its new pin once the notes were cleared;"
+
+  # A directory that is not a checkout is a reader's notes too: refuse it unless replace.
+  rm -rf upstream/alpha
+  mkdir -p upstream/alpha
+  echo "hand notes" >upstream/alpha/notes.md
+  local refusal not_checkout=0
+  refusal="$(run_all 2>&1)" || not_checkout=1
+  [[ "$not_checkout" == 1 ]] ||
+    notes="$notes a non-checkout directory was deleted without --replace;"
+  [[ "$refusal" == *"not a checkout"* ]] ||
+    notes="$notes the refusal did not name the non-checkout directory;"
+  [[ -f upstream/alpha/notes.md ]] ||
+    notes="$notes the refusal deleted a non-checkout directory;"
+  replace=1
+  run_all || notes="$notes --replace did not replace a non-checkout directory;"
+  replace=0
+  [[ -d upstream/alpha/.git ]] ||
+    notes="$notes --replace left a non-checkout directory;"
+
+  # A worktree's `.git` is a file, not a directory, and is still a checkout.
+  rm -rf upstream/alpha
+  mkdir -p upstream/alpha
+  echo "gitdir: elsewhere" >upstream/alpha/.git
+  echo "worktree notes" >upstream/alpha/notes.md
+  run_all || notes="$notes a .git-file checkout was refused;"
+  [[ -d upstream/alpha/.git ]] ||
+    notes="$notes the .git-file checkout was not replaced;"
+
+  # A real worktree keeps a `.git` file: at its pin it is left alone, and off its
+  # pin with notes it is refused rather than deleted.
+  rm -rf upstream/alpha
+  git -C "$src" worktree add --quiet --detach "$root/upstream/alpha" "$rev3"
+  echo "worktree note" >upstream/alpha/notes.md
+  run_all || notes="$notes a .git-file worktree at its pin exited red;"
+  [[ -f upstream/alpha/notes.md ]] ||
+    notes="$notes a .git-file worktree at its pin was re-cloned;"
+  echo five >"$src/file.txt"
+  git -C "$src" commit --quiet -am five
+  local rev5
+  rev5="$(git -C "$src" rev-parse HEAD)"
+  cat >upstream/pins.toml <<EOF
+[sources.alpha]
+repo = "$src"
+rev  = "$rev5"
+EOF
+  local worktree_refusal worktree_status=0
+  worktree_refusal="$(run_all 2>&1)" || worktree_status=1
+  [[ "$worktree_status" == 1 ]] ||
+    notes="$notes a dirty .git-file worktree was replaced;"
+  [[ "$worktree_refusal" == *"uncommitted reading notes"* ]] ||
+    notes="$notes the worktree refusal did not name the notes;"
+  [[ -f upstream/alpha/notes.md ]] ||
+    notes="$notes the worktree refusal deleted the notes;"
+  [[ "$(git -C upstream/alpha rev-parse HEAD)" == "$rev3" ]] ||
+    notes="$notes the worktree refusal moved off its commit;"
+  rm -f upstream/alpha/notes.md
+  run_all || notes="$notes clearing the worktree notes did not let the move run;"
+  [[ "$(git -C upstream/alpha rev-parse HEAD)" == "$rev5" ]] ||
+    notes="$notes the worktree checkout did not reach its new pin;"
 
   # --replace is the artifact handoff's opt-in: the tree it names is disposable.
   echo four >"$src/file.txt"

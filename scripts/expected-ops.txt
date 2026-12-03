@@ -251,11 +251,11 @@ ferrox_app::vision::tests::Fake::pump 26304 vision::tests::the_frame_parser_prob
 # byte-level IPv4 reader, 1315 after the literal arm and key fold, 80397/80812
 # before them; the reads, wire bytes, leading-zero refusal and the resolver path
 # for a real name are unchanged.
-# The stats landing (#1722) split the parser into `decode_trojan_request_index`, so
-# the wrapper the probe names now pays one call and a destructure: 1170 -> 1182.
+# The stats landing (#1722) split the parser into `decode_trojan_request_index`; the
+# wrapper is inlined, so the row names the index frame the probe leaves.
 # Re-blessed 1292 by the proxy landings on main (a737c11, 4f4658a, ce26e56),
 # not by this branch: main's own ops is red on this row. ops.yml run 44245430676.
-proxy::decode_trojan_request 1285 proxy::tests::the_trojan_header_costs_two_reads_not_seven
+proxy::decode_trojan_request_index 1285 proxy::tests::the_trojan_header_costs_two_reads_not_seven
 
 # Blessed 73251 by grpc-common-varint: the probe's one-byte varints and sub-128
 # envelope lengths now take a straight path instead of the loop; the same row
