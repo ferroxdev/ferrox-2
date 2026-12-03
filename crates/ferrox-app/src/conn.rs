@@ -2337,17 +2337,19 @@ pub(crate) fn read_proxy_header(
     }
     let family = head[1] >> 4;
     let transport = head[1] & 0x0f;
-    if matches!(family, 1 | 2) && transport > 2 {
-        return Err(bad_proxy("the PROXY v2 header names an unknown transport"));
+    if matches!(family, 1 | 2) && !matches!(transport, 1 | 2) {
+        return Err(bad_proxy(
+            "the PROXY v2 header is not a stream or datagram transport with its address",
+        ));
     }
     match family {
         0 | 3 => Ok(None),
-        1 if transport == 1 && body.len() >= 12 => {
+        1 if body.len() >= 12 => {
             let source = std::net::Ipv4Addr::new(body[0], body[1], body[2], body[3]);
             let port = u16::from_be_bytes([body[8], body[9]]);
             Ok(Some(SocketAddr::from((source, port))))
         }
-        2 if transport == 1 && body.len() >= 36 => {
+        2 if body.len() >= 36 => {
             let mut source = [0u8; 16];
             source.copy_from_slice(&body[..16]);
             let port = u16::from_be_bytes([body[32], body[33]]);
@@ -2356,9 +2358,6 @@ pub(crate) fn read_proxy_header(
                 port,
             ))))
         }
-        1 | 2 => Err(bad_proxy(
-            "the PROXY v2 header is not a stream transport with its address",
-        )),
         _ => Err(bad_proxy(
             "the PROXY v2 header is shorter than its family needs",
         )),
@@ -7011,9 +7010,18 @@ mod userinfo_cost {
     #[test]
     fn a_proxy_v2_header_with_an_unsupported_transport_is_refused() {
         let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
-        let error = read_proxy(proxy_v2(0x21, 0x12, &body))
-            .expect_err("a datagram transport has no TCP address");
+        let error = read_proxy(proxy_v2(0x21, 0x10, &body))
+            .expect_err("an unspecified transport has no address to trust");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_proxy_v2_datagram_header_names_the_source() {
+        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
+        assert_eq!(
+            read_proxy(proxy_v2(0x21, 0x12, &body)).expect("a datagram header"),
+            Some("127.0.0.1:8080".parse().expect("address"))
+        );
     }
 
     #[test]

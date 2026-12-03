@@ -427,7 +427,7 @@ fn sniff_http(
         }
         at = line_end + 1;
     }
-    if !complete {
+    if want_attrs && !complete {
         return None;
     }
     if let Some(attrs) = attrs {
@@ -1105,15 +1105,14 @@ mod tests {
 
     #[test]
     fn an_incomplete_http_head_publishes_no_attributes() {
+        let head = b"GET / HTTP/1.1\r\nHost: example.test\r\n";
         let mut attrs = Vec::new();
-        assert!(
-            sniff_http(
-                b"GET / HTTP/1.1\r\nHost: example.test\r\n",
-                Some(&mut attrs)
-            )
-            .is_none()
-        );
+        assert!(sniff_http(head, Some(&mut attrs)).is_none());
         assert!(attrs.is_empty(), "a partial head left {attrs:?}");
+        assert!(
+            sniff_http(head, None).is_some(),
+            "the host is still sniffed when attributes are not collected"
+        );
     }
 
     #[test]
