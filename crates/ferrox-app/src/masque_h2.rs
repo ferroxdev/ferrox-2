@@ -2746,11 +2746,7 @@ mod tests {
             stream.read(&mut idle).is_err(),
             "the burst's tail timed out"
         );
-        assert_eq!(
-            stream.armed(),
-            READ_TAIL,
-            "a write burst parks on the tail"
-        );
+        assert_eq!(stream.armed(), READ_TAIL, "a write burst parks on the tail");
         assert!(stream.read(&mut idle).is_err(), "the idle read timed out");
         assert_eq!(
             stream.armed(),
