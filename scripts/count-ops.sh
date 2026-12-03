@@ -18,6 +18,15 @@ def frame_name(line):
         return rest.split(")", 1)[-1]
     return rest
 
+def matches(name, row):
+    at = name.find(row)
+    while at >= 0:
+        end = at + len(row)
+        if end == len(name) or not (name[end].isalnum() or name[end] == "_"):
+            return True
+        at = name.find(row, at + 1)
+    return False
+
 row = sys.argv[-1].replace("<", "").replace(">", "")
 total = 0
 for path in sys.argv[1:-1]:
@@ -27,7 +36,7 @@ for path in sys.argv[1:-1]:
             line = line.strip()
             if line.startswith("fn="):
                 name = frame_name(line).replace("<", "").replace(">", "").strip()
-                active = name == row
+                active = matches(name, row)
             elif active:
                 fields = line.split()
                 if len(fields) >= 2 and fields[0].isdigit() and fields[1].lstrip("-").isdigit():
@@ -46,6 +55,12 @@ fn=(2) proxy::decode_trojan_request_index
 1 900
 fn=(3) <ferrox_core::b64::Decoder>::new
 1 7
+fn=(4) <ferrox_app::vision::Link<ferrox_app::vision::tests::Fake>>::pump
+1 11
+fn=(5) ferrox_app::dns::tests::probe::{{closure}}
+1 13
+fn=(6) ferrox_app::dns::tests::probe
+1 17
 fn=proxy::decode_trojan_request
 1 50
 EOF
@@ -55,6 +70,15 @@ EOF
     total="$(frame_total "ferrox_core::b64::Decoder::new" "$tmp/callgrind.1")"
     [[ "$total" == "7" ]] ||
         { echo "count-ops selftest: bracket total $total, expected 7" >&2; exit 1; }
+    total="$(frame_total "decode_trojan_request" "$tmp/callgrind.1")"
+    [[ "$total" == "150" ]] ||
+        { echo "count-ops selftest: short-name total $total, expected 150" >&2; exit 1; }
+    total="$(frame_total "ferrox_app::vision::tests::Fake::pump" "$tmp/callgrind.1")"
+    [[ "$total" == "11" ]] ||
+        { echo "count-ops selftest: generic total $total, expected 11" >&2; exit 1; }
+    total="$(frame_total "ferrox_app::dns::tests::probe" "$tmp/callgrind.1")"
+    [[ "$total" == "30" ]] ||
+        { echo "count-ops selftest: closure total $total, expected 30" >&2; exit 1; }
     echo "count-ops selftest: ok"
     exit 0
 fi
