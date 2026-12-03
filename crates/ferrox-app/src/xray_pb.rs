@@ -12455,12 +12455,12 @@ mod tests {
 
     #[test]
     fn a_varint_tenth_byte_cannot_carry_payload_bits() {
-        let overflowing = vec![0xff; 9];
+        let mut overflowing = vec![0xff; 9];
         overflowing.push(0x7f);
         let mut reader = Reader::new(&overflowing, "test");
         assert!(reader.varint().is_err());
 
-        let largest = vec![0xff; 9];
+        let mut largest = vec![0xff; 9];
         largest.push(0x01);
         let mut reader = Reader::new(&largest, "test");
         assert_eq!(reader.varint().expect("u64 max"), u64::MAX);

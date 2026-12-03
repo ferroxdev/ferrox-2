@@ -590,7 +590,7 @@ mod tests {
         let method = Method::Aes128Gcm;
         let psk = vec![0x77u8; method.key_len()];
         let salt = vec![0x5au8; method.key_len()];
-        let mut sender = Cipher::from_psk(method, &psk, &salt).expect("derives");
+        let sender = Cipher::from_psk(method, &psk, &salt).expect("derives");
         let mut receiver = Cipher::from_psk(method, &psk, &salt).expect("derives");
         receiver.counter = u64::MAX;
         let mut nonce = [0u8; NONCE_LEN];
