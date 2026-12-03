@@ -4178,13 +4178,13 @@ mod tests {
         let mut carrier = crate::proxy::metered(writer, crate::stats::Meter::default());
         let parts: [&[u8]; 3] = [b"aaa", b"bbb", b"ccc"];
         crate::proxy::write_all_parts::<3>(&mut carrier, &parts).expect("one gathered write");
-        let writes = seen.lock().unwrap();
-        assert_eq!(writes.len(), 1, "one offer for the batch");
+        let offers = seen.lock().unwrap();
+        assert_eq!(offers.len(), 1, "one offer for the batch");
         let expected: Vec<u8> = parts
             .iter()
-            .flat_map(|part| frame(T_DATA, 0, 1, &message(*part)))
+            .flat_map(|part| frame(T_DATA, 0, 1, &message(part)))
             .collect();
-        assert_eq!(writes[0], expected);
+        assert_eq!(offers[0], expected);
     }
 
     /// The same writer over the same sink, but sending a `MultiHunk` batch rather than one `Hunk`;
