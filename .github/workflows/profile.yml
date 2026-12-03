@@ -114,7 +114,7 @@ jobs:
           for data in profile/*.sched.data; do
             base="${data%.sched.data}"
             perf sched timehist -i "$data" > "$base.timehist.all.txt" 2>&1 || true
-            grep -E "ferrox-(wg-server|masque-relay|masque-dispatch|masque-h2)" \
+            grep -E "ferrox-" \
               "$base.timehist.all.txt" > "$base.timehist.txt" 2>/dev/null || true
             rm -f "$base.timehist.all.txt"
           done
