@@ -1874,7 +1874,8 @@ mod tests {
             reads: 0,
         };
         let mut byte = [0u8; 1];
-        assert_eq!(reader.read(&mut byte).expect("reads"), 0);
+        let error = reader.read(&mut byte).expect_err("the payload is missing");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         assert!(
             reader.have.capacity() <= READ_AHEAD * 2,
             "a header reserved {} bytes before its payload",
