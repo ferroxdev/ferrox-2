@@ -9882,7 +9882,7 @@ mod tests {
                     let info = quiche::RecvInfo { from, to: local };
                     let _ = conn.recv(&mut buf[..n], info);
                 }
-                let _ = conn.on_timeout();
+                conn.on_timeout();
                 while let Ok((written, info)) = conn.send(&mut out) {
                     let _ = server.send_to(&out[..written], info.to);
                 }
