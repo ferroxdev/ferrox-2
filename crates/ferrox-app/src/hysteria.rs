@@ -2239,6 +2239,7 @@ fn is_credential_header(name: &str) -> bool {
 }
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
+#[inline(always)]
 fn is_hop_by_hop(name: &str) -> bool {
     match name
         .as_bytes()

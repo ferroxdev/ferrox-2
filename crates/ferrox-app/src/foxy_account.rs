@@ -594,6 +594,7 @@ pub(crate) fn connection_closes(headers: &[(String, String)]) -> bool {
 }
 
 /// The first transfer-encoding and content-length values, read in one pass.
+#[inline(always)]
 fn body_framing(headers: &[(String, String)]) -> (Option<&str>, Option<&str>) {
     let mut transfer = None;
     let mut length = None;
@@ -1299,16 +1300,6 @@ impl H2Connection {
     }
 }
 
-/// Read one frame into a buffer that keeps its capacity across frames.
-fn read_h2_frame<R: std::io::Read>(
-    tls: &mut R,
-    frame: &mut Vec<u8>,
-    len: usize,
-) -> std::io::Result<()> {
-    frame.resize(len, 0);
-    tls.read_exact(frame)
-}
-
 /// Read one stream's reply over a carrier that may split headers across frames or end the stream on a header frame.
 #[allow(clippy::too_many_lines)]
 fn read_h2_reply<R: std::io::Read + std::io::Write>(
@@ -1331,11 +1322,11 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
     let mut ended = false;
     let mut end_stream = false;
     let mut headers_done = false;
-    let mut frame = Vec::new();
     while !ended {
         let (len, kind, flags, id) = read_head_bounded(&mut *tls)
             .ok_or_else(|| format!("reading {host} {path}: frame head"))?;
-        read_h2_frame(&mut *tls, &mut frame, len)
+        let mut frame = vec![0u8; len];
+        std::io::Read::read_exact(&mut *tls, &mut frame)
             .map_err(|why| format!("reading {host} {path}: frame body: {why}"))?;
         match kind {
             T_SETTINGS if flags & F_ACK == 0 => {
@@ -4526,53 +4517,5 @@ mod body_framing_cost {
         let headers = headers(512);
         assert_eq!(super::body_framing(&headers), old_framing(&headers));
         assert_eq!(framing_fast(&headers, 4), framing_old(&headers, 4));
-    }
-}
-
-#[cfg(test)]
-mod h2_frame_cost {
-    use std::io::Read;
-
-    #[inline(never)]
-    fn frame_fast(bytes: &[u8], frame: &mut Vec<u8>, len: usize, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut cursor = std::io::Cursor::new(std::hint::black_box(bytes));
-            super::read_h2_frame(&mut cursor, frame, len).expect("the frame");
-            total = total.wrapping_add(frame.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn frame_old(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let mut cursor = std::io::Cursor::new(std::hint::black_box(bytes));
-            let mut frame = vec![0u8; bytes.len()];
-            cursor.read_exact(&mut frame).expect("the frame");
-            total = total.wrapping_add(frame.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_h2_frame_buffer_holds_its_capacity() {
-        let bytes = vec![7u8; 16_384];
-        let mut frame = Vec::new();
-        super::read_h2_frame(&mut std::io::Cursor::new(&bytes), &mut frame, bytes.len())
-            .expect("the frame");
-        assert_eq!(frame.as_slice(), bytes.as_slice());
-        let base = frame.as_ptr();
-        let capacity = frame.capacity();
-        super::read_h2_frame(&mut std::io::Cursor::new(&bytes), &mut frame, bytes.len())
-            .expect("the next frame");
-        assert_eq!(frame.as_slice(), bytes.as_slice());
-        assert_eq!(frame.as_ptr(), base);
-        assert_eq!(frame.capacity(), capacity);
-        assert_eq!(
-            frame_fast(&bytes, &mut frame, bytes.len(), 4),
-            frame_old(&bytes, 4)
-        );
     }
 }
