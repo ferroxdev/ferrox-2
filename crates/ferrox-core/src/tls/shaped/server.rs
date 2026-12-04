@@ -22,15 +22,13 @@ const CURVES: [u16; 3] = [0x001d, 0x0017, 0x0018];
 /// carries and to what the hello offered, or the stock order when the config names no curves.
 fn server_group(curves: &[u16], offered: &[u16]) -> Option<u16> {
     let wants = |group: &u16| offered.is_empty() || offered.contains(group);
-    let named: Vec<u16> = curves
-        .iter()
-        .copied()
-        .filter(|group| CURVES.contains(group))
-        .collect();
     if curves.is_empty() {
         CURVES.iter().find(|group| wants(group)).copied()
     } else {
-        named.into_iter().find(|group| wants(group))
+        curves
+            .iter()
+            .copied()
+            .find(|group| CURVES.contains(group) && wants(group))
     }
 }
 
@@ -1590,5 +1588,67 @@ mod tests {
     fn a_1024_bit_rsa_key_skips_sha512_pss() {
         let key = PKey::from_rsa(boring::rsa::Rsa::generate(1024).expect("a key")).expect("pkey");
         assert_eq!(pick_sigalg(&key, &[0x0806, 0x0401]), Some(0x0401));
+    }
+}
+
+#[cfg(test)]
+mod group_cost {
+    fn old_server_group(curves: &[u16], offered: &[u16]) -> Option<u16> {
+        let wants = |group: &u16| offered.is_empty() || offered.contains(group);
+        let named: Vec<u16> = curves
+            .iter()
+            .copied()
+            .filter(|group| super::CURVES.contains(group))
+            .collect();
+        if curves.is_empty() {
+            super::CURVES.iter().find(|group| wants(group)).copied()
+        } else {
+            named.into_iter().find(|group| wants(group))
+        }
+    }
+
+    fn curves(count: usize) -> Vec<u16> {
+        let mut curves = Vec::with_capacity(count + 1);
+        curves.push(0x001d);
+        curves.extend(0..count as u16);
+        curves
+    }
+
+    #[inline(never)]
+    fn group_fast(curves: &[u16], offered: &[u16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::server_group(std::hint::black_box(curves), std::hint::black_box(offered))
+                    .unwrap_or_default() as usize,
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn group_old(curves: &[u16], offered: &[u16], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_server_group(std::hint::black_box(curves), std::hint::black_box(offered))
+                    .unwrap_or_default() as usize,
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_group_list_costs_the_collect() {
+        let curves = curves(512);
+        let offered = [0x001d];
+        assert_eq!(
+            super::server_group(&curves, &offered),
+            old_server_group(&curves, &offered)
+        );
+        assert_eq!(
+            group_fast(&curves, &offered, 4),
+            group_old(&curves, &offered, 4)
+        );
     }
 }

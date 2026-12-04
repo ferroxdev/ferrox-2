@@ -1969,14 +1969,23 @@ fn html_escape(text: &str) -> String {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
+    let mut start = 0;
+    for (at, &byte) in text.as_bytes().iter().enumerate() {
+        let escaped = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if start < at {
+            out.push_str(&text[start..at]);
         }
+        out.push_str(escaped);
+        start = at + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
     }
     out
 }
@@ -2030,6 +2039,27 @@ fn hex_val(byte: u8) -> Option<u8> {
     ferrox_core::hex::digit(byte)
 }
 
+/// The origin fields an HTTP/3 answer may carry: the fixed hop-by-hop set plus every name the
+/// origin's own `Connection` field lists, with the connection tokens read once instead of once per
+/// field.
+fn response_fields(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+    let connection: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(',').map(str::trim))
+        .collect();
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !is_hop_by_hop(name)
+                && !connection
+                    .iter()
+                    .any(|token| name.eq_ignore_ascii_case(token))
+        })
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
 /// Forwards a browser request to a masquerade origin over a hand-written HTTP/1.1 exchange and re-emits the reply as HTTP/3, dropping the origin's hop-by-hop headers. One connection per request, closed on the origin's `connection: close`; any failure to reach or parse the origin answers the bad-gateway line.
 fn serve_proxy(
     url: &str,
@@ -2042,18 +2072,7 @@ fn serve_proxy(
 ) {
     match fetch_origin(url, request, rewrite_host, x_forwarded, insecure, peer) {
         Some(origin) => {
-            let fields: Vec<(&str, &str)> = origin
-                .headers
-                .iter()
-                .filter(|(name, _)| {
-                    !is_hop_by_hop(name)
-                        && !origin.headers.iter().any(|(header, value)| {
-                            header.eq_ignore_ascii_case("connection")
-                                && connection_names(value, name)
-                        })
-                })
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .collect();
+            let fields = response_fields(&origin.headers);
             hysteria::encode_h3_response(origin.status, &fields, &origin.body, out);
         }
         None => hysteria::encode_h3_response(
@@ -2182,15 +2201,22 @@ fn origin_request(
         request.method.as_str()
     };
     let mut head = Vec::with_capacity(256 + request.body.len());
-    let _ = write!(&mut head, "{method} {target} HTTP/1.1\r\n");
-    let _ = write!(&mut head, "Host: {host}\r\n");
+    head.extend_from_slice(method.as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(target.as_bytes());
+    head.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    head.extend_from_slice(host.as_bytes());
+    head.extend_from_slice(b"\r\n");
     let mut has_content_length = false;
     for (name, value) in &request.headers {
         if is_hop_by_hop(name) || (withhold_credentials && is_credential_header(name)) {
             continue;
         }
         has_content_length |= name.eq_ignore_ascii_case("content-length");
-        let _ = write!(&mut head, "{name}: {value}\r\n");
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
     }
     if !has_content_length && !request.body.is_empty() {
         let _ = write!(&mut head, "Content-Length: {}\r\n", request.body.len());
@@ -2212,31 +2238,28 @@ fn is_credential_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
 }
 
-/// A name the origin's own `Connection` field lists as hop-by-hop, beside the fixed set.
-fn connection_names(value: &str, name: &str) -> bool {
-    value
-        .split(',')
-        .any(|token| name.eq_ignore_ascii_case(token.trim()))
-}
-
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
 fn is_hop_by_hop(name: &str) -> bool {
-    for hop in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        if name.eq_ignore_ascii_case(hop) {
-            return true;
+    match name
+        .as_bytes()
+        .first()
+        .map(|byte| byte.to_ascii_lowercase())
+    {
+        Some(b'c') => name.eq_ignore_ascii_case("connection"),
+        Some(b'k') => name.eq_ignore_ascii_case("keep-alive"),
+        Some(b'p') => {
+            name.eq_ignore_ascii_case("proxy-authenticate")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+                || name.eq_ignore_ascii_case("proxy-connection")
         }
+        Some(b't') => {
+            name.eq_ignore_ascii_case("te")
+                || name.eq_ignore_ascii_case("trailer")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+        }
+        Some(b'u') => name.eq_ignore_ascii_case("upgrade"),
+        _ => false,
     }
-    false
 }
 
 /// Reads an origin's whole HTTP/1.1 reply to its close, then reduces it to status, headers, and body; the buffered bytes stop at the cover's cap so a runaway origin never exhausts memory.
@@ -2258,11 +2281,16 @@ fn origin_frames_its_body(raw: &[u8]) -> bool {
             };
             let name = &line[..colon];
             let value = &line[colon + 1..];
-            name.eq_ignore_ascii_case(b"content-length")
-                || (name.eq_ignore_ascii_case(b"transfer-encoding")
-                    && value
-                        .windows(7)
-                        .any(|window| window.eq_ignore_ascii_case(b"chunked")))
+            match name.first().map(|byte| byte.to_ascii_lowercase()) {
+                Some(b'c') => name.eq_ignore_ascii_case(b"content-length"),
+                Some(b't') => {
+                    name.eq_ignore_ascii_case(b"transfer-encoding")
+                        && value
+                            .windows(7)
+                            .any(|window| window.eq_ignore_ascii_case(b"chunked"))
+                }
+                _ => false,
+            }
         });
     }
 }
@@ -5013,5 +5041,376 @@ mod href_cost {
         ] {
             assert_eq!(super::href_escape(text), old_href_escape(text), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod markup_cost {
+    #[inline(never)]
+    fn markup_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::html_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn markup_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_markup_run_costs_the_byte_walk() {
+        let escaped = "<a href=\"x\">&</a>".repeat(8);
+        assert_eq!(markup_fast(&escaped, 4), markup_old(&escaped, 4));
+        assert_eq!(super::html_escape(&escaped), {
+            let mut out = String::new();
+            for ch in escaped.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            out
+        });
+    }
+}
+
+#[cfg(test)]
+mod fields_cost {
+    fn old_fields(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+        headers
+            .iter()
+            .filter(|(name, _)| {
+                !super::is_hop_by_hop(name)
+                    && !headers.iter().any(|(header, value)| {
+                        header.eq_ignore_ascii_case("connection")
+                            && value
+                                .split(',')
+                                .any(|token| name.eq_ignore_ascii_case(token.trim()))
+                    })
+            })
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    fn headers(count: usize) -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("Connection".to_owned(), "X-Private, Keep-Alive".to_owned()),
+            ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+            ("X-Private".to_owned(), "secret".to_owned()),
+        ];
+        for at in 0..count {
+            headers.push((format!("X-Cover-{at}"), format!("value-{at}")));
+        }
+        headers
+    }
+
+    #[inline(never)]
+    fn fields_fast(headers: &[(String, String)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::response_fields(std::hint::black_box(headers)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fields_old(headers: &[(String, String)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_fields(std::hint::black_box(headers)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_connection_token_scan_costs_one_walk() {
+        let headers = headers(512);
+        assert_eq!(super::response_fields(&headers), old_fields(&headers));
+        assert_eq!(fields_fast(&headers, 4), fields_old(&headers, 4));
+    }
+}
+
+#[cfg(test)]
+mod hop_cost {
+    fn old_is_hop_by_hop(name: &str) -> bool {
+        for hop in [
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ] {
+            if name.eq_ignore_ascii_case(hop) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn hop_fast(names: &[&str], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for name in std::hint::black_box(names) {
+                total += usize::from(super::is_hop_by_hop(name));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hop_old(names: &[&str], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for name in std::hint::black_box(names) {
+                total += usize::from(old_is_hop_by_hop(name));
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_hop_name_costs_its_first_byte() {
+        let names = [
+            "content-length",
+            "x-cover",
+            "date",
+            "server",
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ];
+        for name in names {
+            assert_eq!(super::is_hop_by_hop(name), old_is_hop_by_hop(name));
+        }
+        assert_eq!(hop_fast(&names, 4), hop_old(&names, 4));
+    }
+}
+
+#[cfg(test)]
+mod request_cost {
+    use super::hysteria;
+
+    fn old_origin_request(
+        request: &hysteria::H3Request,
+        authority: &str,
+        rewrite_host: bool,
+        x_forwarded: bool,
+        peer: Option<&str>,
+        withhold_credentials: bool,
+    ) -> Vec<u8> {
+        use std::fmt::Write as _;
+        let host = if rewrite_host || request.authority.is_empty() {
+            authority
+        } else {
+            &request.authority
+        };
+        let target = if request.path.is_empty() {
+            "/"
+        } else {
+            request.path.as_str()
+        };
+        let method = if request.method.is_empty() {
+            "GET"
+        } else {
+            request.method.as_str()
+        };
+        let mut head = Vec::with_capacity(256 + request.body.len());
+        let _ = write!(&mut head, "{method} {target} HTTP/1.1\r\n");
+        let _ = write!(&mut head, "Host: {host}\r\n");
+        let mut has_content_length = false;
+        for (name, value) in &request.headers {
+            if super::is_hop_by_hop(name)
+                || (withhold_credentials && super::is_credential_header(name))
+            {
+                continue;
+            }
+            has_content_length |= name.eq_ignore_ascii_case("content-length");
+            let _ = write!(&mut head, "{name}: {value}\r\n");
+        }
+        if !has_content_length && !request.body.is_empty() {
+            let _ = write!(&mut head, "Content-Length: {}\r\n", request.body.len());
+        }
+        if x_forwarded {
+            if let Some(for_ip) = peer {
+                let _ = write!(&mut head, "X-Forwarded-For: {for_ip}\r\n");
+            }
+            let _ = write!(&mut head, "X-Forwarded-Proto: https\r\n");
+        }
+        let _ = write!(&mut head, "Connection: close\r\n");
+        head.extend_from_slice(b"\r\n");
+        head.extend_from_slice(&request.body);
+        head
+    }
+
+    fn request(count: usize) -> hysteria::H3Request {
+        hysteria::H3Request {
+            method: "GET".to_owned(),
+            path: "/cover".to_owned(),
+            authority: "origin.example".to_owned(),
+            headers: (0..count)
+                .map(|at| (format!("X-Cover-{at}"), format!("value-{at}")))
+                .collect(),
+            body: b"body".to_vec(),
+        }
+    }
+
+    #[inline(never)]
+    fn request_fast(request: &hysteria::H3Request, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::origin_request(
+                    std::hint::black_box(request),
+                    "origin.example",
+                    true,
+                    true,
+                    Some("127.0.0.1"),
+                    true,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn request_old(request: &hysteria::H3Request, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_origin_request(
+                    std::hint::black_box(request),
+                    "origin.example",
+                    true,
+                    true,
+                    Some("127.0.0.1"),
+                    true,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_header_append_costs_the_format() {
+        let request = request(128);
+        assert_eq!(
+            super::origin_request(
+                &request,
+                "origin.example",
+                true,
+                true,
+                Some("127.0.0.1"),
+                true
+            ),
+            old_origin_request(
+                &request,
+                "origin.example",
+                true,
+                true,
+                Some("127.0.0.1"),
+                true
+            )
+        );
+        assert_eq!(request_fast(&request, 4), request_old(&request, 4));
+    }
+}
+
+#[cfg(test)]
+mod frames_cost {
+    fn old_origin_frames_its_body(raw: &[u8]) -> bool {
+        let mut rest = raw;
+        loop {
+            let Some(end) = ferrox_core::foxy::head_end(rest) else {
+                return false;
+            };
+            let head = &rest[..end];
+            if super::informational_head(head) {
+                rest = &rest[end + 4..];
+                continue;
+            }
+            return head.split(|byte| *byte == b'\n').any(|line| {
+                let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
+                    return false;
+                };
+                let name = &line[..colon];
+                let value = &line[colon + 1..];
+                name.eq_ignore_ascii_case(b"content-length")
+                    || (name.eq_ignore_ascii_case(b"transfer-encoding")
+                        && value
+                            .windows(7)
+                            .any(|window| window.eq_ignore_ascii_case(b"chunked")))
+            });
+        }
+    }
+
+    fn raw(count: usize) -> Vec<u8> {
+        let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for at in 0..count {
+            raw.extend_from_slice(format!("X-Cover-{at}: value-{at}\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"Content-Length: 4\r\n\r\nbody");
+        raw
+    }
+
+    #[inline(never)]
+    fn frames_fast(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(super::origin_frames_its_body(std::hint::black_box(raw)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn frames_old(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(old_origin_frames_its_body(std::hint::black_box(raw)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_body_name_costs_its_first_byte() {
+        let raw = raw(512);
+        assert_eq!(
+            super::origin_frames_its_body(&raw),
+            old_origin_frames_its_body(&raw)
+        );
+        assert_eq!(frames_fast(&raw, 4), frames_old(&raw, 4));
     }
 }

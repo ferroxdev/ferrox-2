@@ -503,3 +503,26 @@ tls-tool  vlessenc::dot_cost::the_key_join_costs_the_separator  ferrox_app::vles
 tls-tool  vlessenc::dot_cost::the_key_join_costs_the_separator  ferrox_app::vlessenc::dot_cost::dot_old
 tls-tool  hysteria::href_cost::the_safe_run_costs_the_byte_walk  ferrox_app::hysteria::href_cost::href_fast
 tls-tool  hysteria::href_cost::the_safe_run_costs_the_byte_walk  ferrox_app::hysteria::href_cost::href_old
+
+# math-40: one walk where the cover read the list again, first-byte name checks,
+# borrowed tags, and reused HTTP/2 and framing buffers.
+carrier-hysteria  hysteria::fields_cost::the_connection_token_scan_costs_one_walk  ferrox_app::hysteria::fields_cost::fields_fast
+carrier-hysteria  hysteria::fields_cost::the_connection_token_scan_costs_one_walk  ferrox_app::hysteria::fields_cost::fields_old
+carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  ferrox_app::hysteria::markup_cost::markup_fast
+carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  ferrox_app::hysteria::markup_cost::markup_old
+carrier-hysteria  hysteria::request_cost::the_header_append_costs_the_format  ferrox_app::hysteria::request_cost::request_fast
+carrier-hysteria  hysteria::request_cost::the_header_append_costs_the_format  ferrox_app::hysteria::request_cost::request_old
+carrier-hysteria  hysteria::hop_cost::the_hop_name_costs_its_first_byte  ferrox_app::hysteria::hop_cost::hop_fast
+carrier-hysteria  hysteria::hop_cost::the_hop_name_costs_its_first_byte  ferrox_app::hysteria::hop_cost::hop_old
+carrier-hysteria  hysteria::frames_cost::the_body_name_costs_its_first_byte  ferrox_app::hysteria::frames_cost::frames_fast
+carrier-hysteria  hysteria::frames_cost::the_body_name_costs_its_first_byte  ferrox_app::hysteria::frames_cost::frames_old
+engine-api  xray_pb::header_line_cost::the_header_line_costs_the_format  ferrox_app::xray_pb::header_line_cost::line_fast
+engine-api  xray_pb::header_line_cost::the_header_line_costs_the_format  ferrox_app::xray_pb::header_line_cost::line_old
+tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_collect  ferrox_core::tls::shaped::server::group_cost::group_fast
+tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_collect  ferrox_core::tls::shaped::server::group_cost::group_old
+wireguard  proxy::direct_tag_cost::the_existing_tag_costs_the_borrow  ferrox_app::proxy::direct_tag_cost::tag_fast
+wireguard  proxy::direct_tag_cost::the_existing_tag_costs_the_borrow  ferrox_app::proxy::direct_tag_cost::tag_old
+carrier-foxy  foxy_account::body_framing_cost::the_body_framing_costs_one_walk  ferrox_app::foxy_account::body_framing_cost::framing_fast
+carrier-foxy  foxy_account::body_framing_cost::the_body_framing_costs_one_walk  ferrox_app::foxy_account::body_framing_cost::framing_old
+carrier-foxy  foxy_account::h2_frame_cost::the_h2_frame_buffer_holds_its_capacity  ferrox_app::foxy_account::h2_frame_cost::frame_fast
+carrier-foxy  foxy_account::h2_frame_cost::the_h2_frame_buffer_holds_its_capacity  ferrox_app::foxy_account::h2_frame_cost::frame_old

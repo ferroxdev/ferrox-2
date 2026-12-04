@@ -32483,6 +32483,17 @@ fn serve_lane(
     }
 }
 
+/// The outbound name a direct lane installs, lent from the caller's tag instead of copied when the
+/// tag already exists.
+fn direct_lane_tag<'a>(
+    tag: Option<&'a std::borrow::Cow<'_, str>>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match tag {
+        Some(tag) => Some(std::borrow::Cow::Borrowed(tag.as_ref())),
+        None => default_outbound_tag().map(std::borrow::Cow::Owned),
+    }
+}
+
 /// The stream a plain `freedom` lane dials for this request: no PROXY protocol, no mask, and no
 /// block rule, so the front can drive the origin itself. Every other shape keeps the relay, which
 /// owns the rewrite the front must not skip.
@@ -32501,7 +32512,7 @@ fn direct_freedom_stream(
     if freedom.blocks(crate::router::Network::Tcp, target.ip(), target.port()) {
         return None;
     }
-    let owned = tag.map(ToString::to_string).or_else(default_outbound_tag);
+    let owned = direct_lane_tag(tag);
     let _outbound = OutboundTag::enter(owned.as_deref());
     let _source = SendThroughGuard::enter(SEND_THROUGH.with(std::cell::Cell::take));
     let _sockopts = DialSockoptsGuard::enter(DIAL_SOCKOPTS.with(|cell| cell.borrow_mut().take()));
@@ -99326,5 +99337,45 @@ mod scan_cost {
         let mut path = vec![b'a'; 200];
         path.extend_from_slice(b"%41b");
         assert_eq!(percent_run(&path, 4), percent_byte(&path, 4));
+    }
+}
+
+#[cfg(test)]
+mod direct_tag_cost {
+    use std::borrow::Cow;
+
+    fn old_direct_tag<'a>(tag: Option<&'a Cow<'_, str>>) -> Option<String> {
+        tag.map(ToString::to_string)
+            .or_else(super::default_outbound_tag)
+    }
+
+    #[inline(never)]
+    fn tag_fast(tag: Option<&Cow<'_, str>>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let tag = std::hint::black_box(tag);
+            total = total.wrapping_add(super::direct_lane_tag(tag).map_or(0, |tag| tag.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn tag_old(tag: Option<&Cow<'_, str>>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let tag = std::hint::black_box(tag);
+            total = total.wrapping_add(old_direct_tag(tag).map_or(0, |tag| tag.len()));
+        }
+        total
+    }
+
+    #[test]
+    fn the_existing_tag_costs_the_borrow() {
+        let tag = Cow::Borrowed("direct");
+        assert_eq!(
+            super::direct_lane_tag(Some(&tag)).as_deref(),
+            old_direct_tag(Some(&tag)).as_deref()
+        );
+        assert_eq!(tag_fast(Some(&tag), 4), tag_old(Some(&tag), 4));
     }
 }
