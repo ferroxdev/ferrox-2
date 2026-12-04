@@ -9935,7 +9935,8 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("the first handshake");
         assert!(saturate_sessions(&dial), "the lane holds every stream");
-        let (client, _server) = tcp_pair();
+        let (client, server) = tcp_pair();
+        drop(server);
         client.shutdown(Shutdown::Write).expect("half-closes");
         dial_pooled_with(&client, &dial, b"opening", false);
         second_rx
