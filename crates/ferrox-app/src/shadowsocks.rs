@@ -3905,7 +3905,7 @@ mod tests {
                 v4: UdpSocket::bind("127.0.0.1:0").expect("bind"),
                 v6: None,
                 hop: None,
-                last: now - Duration::from_secs(10),
+                last: now.checked_sub(Duration::from_secs(10)).expect("past"),
                 idle: Duration::from_secs(5),
             },
         );

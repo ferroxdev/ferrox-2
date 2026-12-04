@@ -1624,7 +1624,7 @@ impl Engine {
             at = end;
         }
         if let Some(max) = max_udp.map(|max| usize::try_from(max).unwrap_or(usize::MAX))
-            && max >= MIN_DATAGRAM
+            && max >= MAX_PAYLOAD
         {
             self.packet_limit = self.packet_limit.min(max);
             self.max_datagram = self.max_datagram.min(self.packet_limit);
