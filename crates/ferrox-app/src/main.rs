@@ -827,6 +827,18 @@ fn main() {
     }
 }
 
+/// A boolean flag's explicit value: the bare flag is true, and xray accepts `false` and `0`.
+fn inline_bool(flag: &str, value: Option<&str>) -> bool {
+    match value {
+        None | Some("true") | Some("1") => true,
+        Some("false") | Some("0") => false,
+        Some(_) => {
+            eprintln!("{flag} takes true or false");
+            usage()
+        }
+    }
+}
+
 /// A flag xray itself takes for a config; `run <link> --allow-unsafe-fp` is link mode.
 fn is_serve_flag(arg: &str) -> bool {
     matches!(
@@ -863,8 +875,13 @@ fn serve_from_flags(args: &[String]) -> ! {
                     _ => configs.push(value),
                 }
             }
-            "-test" => TEST_ONLY.store(true, std::sync::atomic::Ordering::Relaxed),
-            "-dump" => dump = true,
+            "-test" => {
+                TEST_ONLY.store(
+                    inline_bool(flag, inline.as_deref()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            "-dump" => dump = inline_bool(flag, inline.as_deref()),
             _ => usage(),
         }
         i += 1;

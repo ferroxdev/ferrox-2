@@ -516,7 +516,7 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
         install_dns_route(route.clone(), outbound.as_ref());
         start_bridges(root, outbound.as_ref(), route.as_ref());
     }
-    let inbounds = serve_inbounds_counted(
+    let (inbounds, refused_inbounds) = serve_inbounds_counted(
         label,
         root,
         outbound.as_ref(),
@@ -534,6 +534,11 @@ fn serve_root(label: &str, root: &Json, seed: Option<&crate::xray_pb::Seed>, tes
             Some(reason) => exit(&format!("bad config {label}: {reason}")),
             None => exit(&format!("no servable inbound in {label}")),
         }
+    }
+    if test && refused_inbounds > 0 {
+        exit(&format!(
+            "bad config {label}: {refused_inbounds} configured inbound(s) refused"
+        ));
     }
     if test {
         println!("Configuration OK.");
@@ -744,7 +749,7 @@ fn serve_inbounds_counted(
     seed: Option<&crate::xray_pb::Seed>,
     test: bool,
     fallible: bool,
-) -> usize {
+) -> (usize, usize) {
     if fallible {
         FALLIBLE_BIND.with(|fallible| fallible.set(true));
         let requested = if test {
@@ -777,13 +782,16 @@ fn serve_inbounds_counted(
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
     let redirect_targets = collect_redirect_targets(route, outbound);
     let mut inbounds = 0;
+    let mut refused = 0;
     let configured = configured_emails(root);
     if let Some(list) = root.get("inbounds").and_then(Json::as_arr) {
         for inbound in list {
+            let served_before = inbounds;
             let protocol =
                 canonical_protocol(inbound.get("protocol").and_then(Json::as_str).unwrap_or(""));
             // The reference expands a port list and datagram carrier to one listener per port.
             let Some(addresses) = serve_addresses(inbound, protocol) else {
+                refused += 1;
                 continue;
             };
             // `-test` takes an ephemeral loopback port so the one a running instance holds is never touched.
@@ -806,10 +814,12 @@ fn serve_inbounds_counted(
             let bind = listening.as_ref().unwrap_or(&addresses);
             if !inbound_served(protocol) {
                 refuse_inbound(protocol, label, inbound);
+                refused += 1;
                 continue;
             }
             if fallible && let Err(reason) = preflight_inbound(inbound, protocol, &addresses) {
                 eprintln!("inbound `{protocol}` in {label}: {reason}");
+                refused += 1;
                 continue;
             }
             if prove && let Some(shared) = route {
@@ -1237,6 +1247,7 @@ fn serve_inbounds_counted(
                     }
                 }
                 inbounds = before;
+                refused += 1;
                 if !vmess_cached_before
                     && let (Some(shared), Some(tag)) = (route, handler_tag.as_deref())
                 {
@@ -1272,10 +1283,13 @@ fn serve_inbounds_counted(
                     handler_stops,
                 );
             }
+            if inbounds == served_before {
+                refused += 1;
+            }
         }
     }
     FALLIBLE_BIND.with(|fallible| fallible.set(false));
-    inbounds
+    (inbounds, refused)
 }
 
 fn register_inbound_sniffing(inbound: &Json, label: &str, addresses: &[String]) {
@@ -1310,6 +1324,7 @@ fn serve_inbounds(
         false,
         true,
     )
+    .0
 }
 
 /// The listener lanes an inbound opens: the device's own (a tun names no socket), else one
@@ -4767,6 +4782,7 @@ pub(crate) fn serve_dynamic_inbounds(
         false,
         true,
     )
+    .0
 }
 
 /// What an inbound already resolved about a flow besides its destination: the protocol it read, the

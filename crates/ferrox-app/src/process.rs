@@ -95,7 +95,7 @@ fn inodes_in(
     table: &str,
     address: &str,
     port: Option<&str>,
-    _wildcard_len: Option<usize>,
+    wildcard_len: Option<usize>,
 ) -> (Option<String>, Option<String>) {
     let mut wildcard = None;
     for line in table.lines().skip(1) {
@@ -118,7 +118,7 @@ fn inodes_in(
         }
         if let Some(suffix) = port
             && let Some(bound) = local.strip_suffix(suffix)
-            && matches!(bound.len(), 8 | 32)
+            && wildcard_len == Some(bound.len())
             && bound.bytes().all(|byte| byte == b'0')
         {
             wildcard = Some(inode.to_owned());

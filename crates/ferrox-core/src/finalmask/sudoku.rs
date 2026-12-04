@@ -469,8 +469,9 @@ impl Encoder {
         let pad = padding_max != 0;
         let rng = &mut self.rng;
         let chance = &mut self.chance;
+        let mut table_index = self.table_index;
         for &byte in p {
-            let table = &tables[self.table_index];
+            let table = &tables[table_index];
             if pad && should_pad(rng, chance, padding_min, padding_max)? {
                 push_pure_pad(rng, &mut out, &table.layout)?;
             }
@@ -493,12 +494,13 @@ impl Encoder {
                 }
                 out.push(hints[index as usize]);
             }
-            self.table_index = next_slot(self.table_index, len);
+            table_index = next_slot(table_index, len);
         }
-        let table = &tables[self.table_index];
+        let table = &tables[table_index];
         if pad && should_pad(rng, chance, padding_min, padding_max)? {
             push_pure_pad(rng, &mut out, &table.layout)?;
         }
+        self.table_index = table_index;
         self.out = out;
         Ok(())
     }
@@ -513,17 +515,18 @@ impl Encoder {
         let pad = padding_max != 0;
         let rng = &mut self.rng;
         let chance = &mut self.chance;
+        let mut group_index = self.group_index;
         let (chunks, rest) = p.as_chunks::<3>();
         for chunk in chunks {
             let word =
                 (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
             for shift in [18, 12, 6, 0] {
-                let layout = &tables[self.group_index].layout;
+                let layout = &tables[group_index].layout;
                 if pad && should_pad(rng, chance, padding_min, padding_max)? {
                     push_packed_pad(rng, &mut out, layout)?;
                 }
                 out.push(layout.wire_group[((word >> shift) as u8 & 0x3f) as usize]);
-                self.group_index = next_slot(self.group_index, len);
+                group_index = next_slot(group_index, len);
             }
         }
         let mut bit_buf = 0u64;
@@ -533,12 +536,12 @@ impl Encoder {
             bit_count += 8;
             while bit_count >= 6 {
                 bit_count -= 6;
-                let layout = &tables[self.group_index].layout;
+                let layout = &tables[group_index].layout;
                 if pad && should_pad(rng, chance, padding_min, padding_max)? {
                     push_packed_pad(rng, &mut out, layout)?;
                 }
                 out.push(layout.wire_group[((bit_buf >> bit_count) as u8 & 0x3f) as usize]);
-                self.group_index = next_slot(self.group_index, len);
+                group_index = next_slot(group_index, len);
                 bit_buf = if bit_count > 0 {
                     bit_buf & ((1u64 << bit_count) - 1)
                 } else {
@@ -547,20 +550,21 @@ impl Encoder {
             }
         }
         if bit_count > 0 {
-            let layout = &tables[self.group_index].layout;
+            let layout = &tables[group_index].layout;
             if pad && should_pad(rng, chance, padding_min, padding_max)? {
                 push_packed_pad(rng, &mut out, layout)?;
             }
             let group = ((bit_buf << (6 - bit_count)) & 0x3f) as u8;
             out.push(layout.wire_group[group as usize]);
-            self.group_index = next_slot(self.group_index, len);
-            let next = &tables[self.group_index].layout;
+            group_index = next_slot(group_index, len);
+            let next = &tables[group_index].layout;
             out.push(next.pad_marker);
         }
-        let layout = &tables[self.group_index].layout;
+        let layout = &tables[group_index].layout;
         if pad && should_pad(rng, chance, padding_min, padding_max)? {
             push_packed_pad(rng, &mut out, layout)?;
         }
+        self.group_index = group_index;
         self.out = out;
         Ok(())
     }
