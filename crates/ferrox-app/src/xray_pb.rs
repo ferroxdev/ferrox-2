@@ -3571,9 +3571,7 @@ fn ip_or_domain(bytes: &[u8]) -> Result<String, String> {
                 domain = None;
             }
             (2, 2) => {
-                domain = Some(std::str::from_utf8(reader.bytes()?).map_err(|_| {
-                    "xray.common.net.IPOrDomain: the domain is not utf-8".to_owned()
-                })?);
+                domain = Some(reader.bytes()?);
                 ip = None;
             }
             _ => return Err(reader.refuse(field, wire)),
@@ -3592,8 +3590,15 @@ fn ip_or_domain(bytes: &[u8]) -> Result<String, String> {
                 "xray.common.net.IPOrDomain: an address of {len} bytes is neither IPv4 nor IPv6"
             )),
         },
-        (None, Some(domain)) if !domain.is_empty() => Ok(domain.to_owned()),
-        (None, Some(_)) => Err("xray.common.net.IPOrDomain: an empty domain".to_owned()),
+        (None, Some(domain)) => {
+            let domain = std::str::from_utf8(domain)
+                .map_err(|_| "xray.common.net.IPOrDomain: the domain is not utf-8".to_owned())?;
+            if domain.is_empty() {
+                Err("xray.common.net.IPOrDomain: an empty domain".to_owned())
+            } else {
+                Ok(domain.to_owned())
+            }
+        }
         (None, None) => Err("xray.common.net.IPOrDomain: no address".to_owned()),
         (Some(_), Some(_)) => Err("xray.common.net.IPOrDomain: both an ip and a domain".to_owned()),
     }
