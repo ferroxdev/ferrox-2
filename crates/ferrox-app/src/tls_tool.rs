@@ -368,7 +368,8 @@ fn parse_certificates(data: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> {
             rest = next;
             let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
                 .map_err(|error| format!("Unable to decode certificate: {error}"))?;
-            certificates.push((certificate.as_raw().to_vec(), common_name(&certificate)));
+            let common_name = common_name(&certificate);
+            certificates.push((pem.contents, common_name));
         }
     } else {
         let mut rest = data;
@@ -514,8 +515,7 @@ fn restore_ech(input: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     while at < keys.len() {
         let _private = read_sequence(&keys, &mut at)?;
         let config = read_sequence(&keys, &mut at)?;
-        push_length(&mut config_buffer, config.len());
-        config_buffer.extend_from_slice(config);
+        config_buffer.extend_from_slice(&length_prefixed(config));
     }
     if config_buffer.is_empty() {
         return Err("invalid length".to_owned());
@@ -634,6 +634,13 @@ fn split_host_port(target: &str) -> (String, u16) {
     if target.parse::<IpAddr>().is_ok() {
         return (target.to_owned(), 443);
     }
+    if !target.starts_with('[') && target.matches(':').count() == 1 {
+        if let Some((host, port)) = target.rsplit_once(':') {
+            if let Ok(port) = port.parse::<u16>() {
+                return (host.to_owned(), port);
+            }
+        }
+    }
     match target.rsplit_once(':') {
         Some((host, port)) => match port.parse::<u16>() {
             Ok(port) => (host.to_owned(), port),
@@ -749,14 +756,15 @@ fn dns_names(certificate: &x509_parser::certificate::X509Certificate<'_>) -> Vec
     let Ok(Some(extension)) = certificate.subject_alternative_name() else {
         return Vec::new();
     };
-    let names = &extension.value.general_names;
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        if let x509_parser::extensions::GeneralName::DNSName(name) = name {
-            out.push((*name).to_owned());
-        }
-    }
-    out
+    extension
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            x509_parser::extensions::GeneralName::DNSName(name) => Some((*name).to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 const SIGNATURE_NAMES: [(&[u64], &str); 7] = [
@@ -1691,5 +1699,240 @@ mod tls_cost {
         let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents).expect("parse");
         assert_eq!(dns_fast(&certificate, 4), dns_old(&certificate, 4));
         assert_eq!(super::dns_names(&certificate), old_dns_names(&certificate));
+    }
+}
+
+#[cfg(test)]
+mod tls_cost_more {
+    use super::*;
+    use base64::Engine as _;
+    use std::hint::black_box;
+
+    fn old_push_json_lines(out: &mut String, pem: &str) {
+        let lines: Vec<&str> = pem.trim().lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    \"");
+            for character in line.chars() {
+                match character {
+                    '"' | '\\' => {
+                        out.push('\\');
+                        out.push(character);
+                    }
+                    _ => out.push(character),
+                }
+            }
+            out.push('"');
+        }
+    }
+
+    fn old_certificate_json(cert_pem: &str, key_pem: &str) -> String {
+        let mut out = String::from("{\n  \"certificate\": [\n");
+        old_push_json_lines(&mut out, cert_pem);
+        out.push_str("\n  ],\n  \"key\": [\n");
+        old_push_json_lines(&mut out, key_pem);
+        out.push_str("\n  ]\n}\n");
+        out
+    }
+
+    #[inline(never)]
+    fn cert_json_fast(cert: &str, key: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::certificate_json(black_box(cert), black_box(key)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn cert_json_old(cert: &str, key: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_certificate_json(black_box(cert), black_box(key)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_certificate_json_costs_the_line_copy() {
+        let line = "A".repeat(64);
+        let cert = format!("-----BEGIN CERTIFICATE-----\n{line}\n-----END CERTIFICATE-----\n");
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{line}\n-----END PRIVATE KEY-----\n");
+        assert_eq!(
+            cert_json_fast(&cert, &key, 4),
+            cert_json_old(&cert, &key, 4)
+        );
+        assert_eq!(
+            super::certificate_json(&cert, &key),
+            old_certificate_json(&cert, &key)
+        );
+    }
+
+    fn old_align_rows(rows: &[(String, String)]) -> Vec<String> {
+        let width = rows
+            .iter()
+            .map(|(label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0);
+        rows.iter()
+            .map(|(label, value)| {
+                let pad = width + 2 - label.chars().count();
+                format!("{label}{}{value}", " ".repeat(pad))
+            })
+            .collect()
+    }
+
+    fn old_report_lines(report: &PingReport) -> Vec<String> {
+        let mut rows = vec![
+            ("TLS Version:".to_owned(), report.version.clone()),
+            (
+                "TLS Post-Quantum key exchange:".to_owned(),
+                format!(
+                    "{} ({})",
+                    report.group.to_ascii_uppercase().contains("MLKEM"),
+                    report.group
+                ),
+            ),
+            (
+                "Certificate chain's total length:".to_owned(),
+                format!("{} (certs count: {})", report.chain_len, report.count),
+            ),
+        ];
+        if let Some(signature) = &report.signature {
+            rows.push(("Cert's signature algorithm:".to_owned(), signature.clone()));
+        }
+        if let Some(public_key) = &report.public_key {
+            rows.push(("Cert's publicKey algorithm:".to_owned(), public_key.clone()));
+        }
+        if let Some(leaf_hash) = &report.leaf_hash {
+            rows.push(("Cert's leaf SHA256:".to_owned(), leaf_hash.clone()));
+        }
+        for (common_name, hash) in &report.authorities {
+            rows.push((format!("Cert's CA <{common_name}> SHA256:"), hash.clone()));
+        }
+        if !report.domains.is_empty() {
+            rows.push((
+                "Cert's allowed domains:".to_owned(),
+                format!("[{}]", report.domains.join(" ")),
+            ));
+        }
+        old_align_rows(&rows)
+    }
+
+    fn sample_report() -> PingReport {
+        PingReport {
+            version: "TLS 1.3".to_owned(),
+            group: "X25519MLKEM768".to_owned(),
+            chain_len: 1234,
+            count: 3,
+            signature: Some("ECDSA-SHA256".to_owned()),
+            public_key: Some("ECDSA".to_owned()),
+            leaf_hash: Some("aa".repeat(32)),
+            authorities: (0..4)
+                .map(|index| (format!("Root {index}"), "bb".repeat(32)))
+                .collect(),
+            domains: (0..8).map(|index| format!("d{index}.example")).collect(),
+        }
+    }
+
+    #[inline(never)]
+    fn report_fast(report: &PingReport, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::report_lines(black_box(report)).join("\n").len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn report_old(report: &PingReport, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_report_lines(black_box(report)).join("\n").len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_ping_rows_cost_the_format() {
+        let report = sample_report();
+        assert_eq!(report_fast(&report, 4), report_old(&report, 4));
+        assert_eq!(super::report_lines(&report), old_report_lines(&report));
+    }
+
+    fn old_parse_certificates(data: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> {
+        let mut certificates = Vec::new();
+        if data.windows(5).any(|window| window == b"BEGIN".as_slice()) {
+            let mut rest = data;
+            while let Ok((next, pem)) = x509_parser::pem::parse_x509_pem(rest) {
+                rest = next;
+                let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
+                    .map_err(|error| format!("Unable to decode certificate: {error}"))?;
+                certificates.push((
+                    certificate.as_raw().to_vec(),
+                    super::common_name(&certificate),
+                ));
+            }
+        } else {
+            let mut rest = data;
+            while !rest.is_empty() {
+                let (next, certificate) = x509_parser::parse_x509_certificate(rest)
+                    .map_err(|error| format!("Unable to parse certificates: {error}"))?;
+                certificates.push((
+                    rest[..rest.len() - next.len()].to_vec(),
+                    super::common_name(&certificate),
+                ));
+                rest = next;
+            }
+        }
+        Ok(certificates)
+    }
+
+    #[inline(never)]
+    fn parse_fast(data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let certificates = super::parse_certificates(black_box(data)).expect("parses");
+            total =
+                total.wrapping_add(certificates.iter().map(|(der, _)| der.len()).sum::<usize>());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_old(data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let certificates = old_parse_certificates(black_box(data)).expect("parses");
+            total =
+                total.wrapping_add(certificates.iter().map(|(der, _)| der.len()).sum::<usize>());
+        }
+        total
+    }
+
+    #[test]
+    fn the_pem_chain_costs_the_der_copy() {
+        let (leaf, _) = mint_certificate(
+            "Leaf CN",
+            "org",
+            &["leaf.example".to_owned()],
+            false,
+            time::Duration::hours(1),
+        )
+        .expect("leaf");
+        let (ca, _) =
+            mint_certificate("Inter CN", "org", &[], true, time::Duration::hours(1)).expect("ca");
+        let chain = format!("{leaf}{ca}");
+        assert_eq!(
+            parse_fast(chain.as_bytes(), 4),
+            parse_old(chain.as_bytes(), 4)
+        );
+        assert_eq!(
+            super::parse_certificates(chain.as_bytes()).expect("parses"),
+            old_parse_certificates(chain.as_bytes()).expect("parses")
+        );
     }
 }
