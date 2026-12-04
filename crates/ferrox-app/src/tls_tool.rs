@@ -8,6 +8,7 @@
 use crate::cli_util::fail;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
+use std::borrow::Cow;
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
@@ -346,7 +347,7 @@ fn hash_output(data: &[u8]) -> String {
         for _ in 0..width + 2 - hash_label_width(index, ca) {
             out.push(' ');
         }
-        out.push_str(&hex_digest(der));
+        out.push_str(&hex_digest(der.as_ref()));
     }
     out.push('\n');
     out
@@ -360,7 +361,7 @@ fn hash_label_width(index: usize, common_name: &str) -> usize {
     }
 }
 
-fn parse_certificates(data: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> {
+fn parse_certificates(data: &[u8]) -> Result<Vec<(Cow<'_, [u8]>, String)>, String> {
     let mut certificates = Vec::new();
     if data.windows(5).any(|window| window == b"BEGIN".as_slice()) {
         let mut rest = data;
@@ -369,7 +370,7 @@ fn parse_certificates(data: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> {
             let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
                 .map_err(|error| format!("Unable to decode certificate: {error}"))?;
             let common_name = common_name(&certificate);
-            certificates.push((pem.contents, common_name));
+            certificates.push((Cow::Owned(pem.contents), common_name));
         }
     } else {
         let mut rest = data;
@@ -377,7 +378,7 @@ fn parse_certificates(data: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> {
             let (next, certificate) = x509_parser::parse_x509_certificate(rest)
                 .map_err(|error| format!("Unable to parse certificates: {error}"))?;
             certificates.push((
-                rest[..rest.len() - next.len()].to_vec(),
+                Cow::Borrowed(&rest[..rest.len() - next.len()]),
                 common_name(&certificate),
             ));
             rest = next;
@@ -633,13 +634,6 @@ fn split_host_port(target: &str) -> (String, u16) {
     }
     if target.parse::<IpAddr>().is_ok() {
         return (target.to_owned(), 443);
-    }
-    if !target.starts_with('[') && target.matches(':').count() == 1 {
-        if let Some((host, port)) = target.rsplit_once(':') {
-            if let Ok(port) = port.parse::<u16>() {
-                return (host.to_owned(), port);
-            }
-        }
     }
     match target.rsplit_once(':') {
         Some((host, port)) => match port.parse::<u16>() {
@@ -1516,7 +1510,7 @@ mod tls_cost {
             .iter()
             .enumerate()
             .map(|(index, (der, ca))| {
-                let hash = super::hex_digest(der);
+                let hash = super::hex_digest(der.as_ref());
                 if index == 0 {
                     ("Leaf SHA256:".to_owned(), hash)
                 } else {
@@ -1914,7 +1908,7 @@ mod tls_cost_more {
     }
 
     #[test]
-    fn the_pem_chain_costs_the_der_copy() {
+    fn the_der_chain_costs_the_der_copy() {
         let (leaf, _) = mint_certificate(
             "Leaf CN",
             "org",
@@ -1925,14 +1919,82 @@ mod tls_cost_more {
         .expect("leaf");
         let (ca, _) =
             mint_certificate("Inter CN", "org", &[], true, time::Duration::hours(1)).expect("ca");
-        let chain = format!("{leaf}{ca}");
-        assert_eq!(
-            parse_fast(chain.as_bytes(), 4),
-            parse_old(chain.as_bytes(), 4)
-        );
-        assert_eq!(
-            super::parse_certificates(chain.as_bytes()).expect("parses"),
-            old_parse_certificates(chain.as_bytes()).expect("parses")
-        );
+        let mut chain = Vec::new();
+        for pem in [leaf, ca] {
+            let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).expect("pem");
+            chain.extend_from_slice(&pem.contents);
+        }
+        assert_eq!(parse_fast(&chain, 4), parse_old(&chain, 4));
+        let fast = super::parse_certificates(&chain).expect("parses");
+        let old = old_parse_certificates(&chain).expect("parses");
+        assert_eq!(fast.len(), old.len());
+        for ((fast_der, fast_ca), (old_der, old_ca)) in fast.iter().zip(&old) {
+            assert_eq!(fast_der.as_ref(), old_der.as_slice());
+            assert_eq!(fast_ca, old_ca);
+        }
+    }
+
+    fn old_hash_output(data: &[u8]) -> String {
+        let certificates = match old_parse_certificates(data) {
+            Ok(certificates) => certificates,
+            Err(error) => return format!("{error}\n"),
+        };
+        if certificates.is_empty() {
+            return "No certificates found\n".to_owned();
+        }
+        let rows: Vec<(String, String)> = certificates
+            .iter()
+            .enumerate()
+            .map(|(index, (der, ca))| {
+                let hash = super::hex_digest(der);
+                if index == 0 {
+                    ("Leaf SHA256:".to_owned(), hash)
+                } else {
+                    (format!("CA <{ca}> SHA256:"), hash)
+                }
+            })
+            .collect();
+        let mut out = old_align_rows(&rows).join("\n");
+        out.push('\n');
+        out
+    }
+
+    #[inline(never)]
+    fn hash_fast(data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::hash_output(black_box(data)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hash_old(data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_hash_output(black_box(data)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_der_chain_costs_the_copy_and_the_join() {
+        let (leaf, _) = mint_certificate(
+            "Leaf CN",
+            "org",
+            &["leaf.example".to_owned()],
+            false,
+            time::Duration::hours(1),
+        )
+        .expect("leaf");
+        let (ca, _) =
+            mint_certificate("Inter CN", "org", &[], true, time::Duration::hours(1)).expect("ca");
+        let mut chain = Vec::new();
+        for pem in [leaf, ca] {
+            let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).expect("pem");
+            chain.extend_from_slice(&pem.contents);
+        }
+        assert_eq!(hash_fast(&chain, 4), hash_old(&chain, 4));
+        assert_eq!(super::hash_output(&chain), old_hash_output(&chain));
     }
 }
