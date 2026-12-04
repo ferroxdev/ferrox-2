@@ -521,10 +521,10 @@ impl XPlus {
     /// `None` when the password is empty, which the references treat as no obfuscation rather than a key.
     #[must_use]
     pub fn new(password: &str) -> Option<Self> {
+        use sha2::Digest;
         if password.is_empty() {
             return None;
         }
-        use sha2::Digest;
         let mut prefix = sha2::Sha256::new();
         prefix.update(password.as_bytes());
         Some(Self { prefix })
