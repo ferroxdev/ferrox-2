@@ -9972,12 +9972,13 @@ mod tests {
     /// A second resolved peer must not get a fresh handshake budget: one dial has one deadline.
     #[test]
     fn a_second_peer_does_not_get_a_fresh_handshake_budget() {
-        let first = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let peers = vec![
-            first.local_addr().expect("addr"),
-            second.local_addr().expect("addr"),
-        ];
+        let sinks: Vec<std::net::UdpSocket> = (0..8)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").expect("binds"))
+            .collect();
+        let peers = sinks
+            .iter()
+            .map(|sink| sink.local_addr().expect("addr"))
+            .collect();
         let mut dial = test_dial(0);
         dial.quic_v2 = true;
         let started = Instant::now();
