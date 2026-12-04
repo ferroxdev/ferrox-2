@@ -1183,8 +1183,6 @@ mod tests {
 #[cfg(test)]
 mod tls_cost {
     use super::*;
-    use base64::Engine as _;
-    use sha2::{Digest as _, Sha256};
     use std::hint::black_box;
 
     const ECH_PRIVATE: [u8; 32] = [
@@ -1617,7 +1615,6 @@ mod tls_cost {
 #[cfg(test)]
 mod tls_cost_more {
     use super::*;
-    use base64::Engine as _;
     use std::hint::black_box;
 
     fn old_push_json_lines(out: &mut String, pem: &str) {

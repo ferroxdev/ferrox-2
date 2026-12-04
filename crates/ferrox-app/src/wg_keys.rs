@@ -44,10 +44,9 @@ fn decode_private(input: &str) -> Option<[u8; 32]> {
             .as_bytes()
             .iter()
             .any(|byte| matches!(byte, b'\r' | b'\n'))
+        && let Some(head) = input.as_bytes().get(..44)
     {
-        if let Some(head) = input.as_bytes().get(..44) {
-            return STD.decode(head).ok()?.as_slice().try_into().ok();
-        }
+        return STD.decode(head).ok()?.as_slice().try_into().ok();
     }
     let data: String = input
         .chars()
