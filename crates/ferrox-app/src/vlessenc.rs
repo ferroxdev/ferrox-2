@@ -49,7 +49,12 @@ fn vlessenc_lines(private: [u8; 32], seed: [u8; 64]) -> [String; 9] {
 }
 
 fn dot(seconds: &str, key: &str) -> String {
-    ["mlkem768x25519plus", "native", seconds, key].join(".")
+    let mut out = String::with_capacity(18 + 1 + 6 + 1 + seconds.len() + 1 + key.len());
+    out.push_str("mlkem768x25519plus.native.");
+    out.push_str(seconds);
+    out.push('.');
+    out.push_str(key);
+    out
 }
 
 #[cfg(test)]
@@ -144,5 +149,43 @@ mod tests {
         line.strip_prefix(prefix)
             .and_then(|rest| rest.strip_suffix('"'))
             .expect("a quoted key")
+    }
+}
+
+#[cfg(test)]
+mod dot_cost {
+    fn old_dot(seconds: &str, key: &str) -> String {
+        ["mlkem768x25519plus", "native", seconds, key].join(".")
+    }
+
+    #[inline(never)]
+    fn dot_fast(seconds: &str, key: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::dot(std::hint::black_box(seconds), std::hint::black_box(key)).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn dot_old(seconds: &str, key: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_dot(std::hint::black_box(seconds), std::hint::black_box(key)).len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_key_join_costs_the_separator() {
+        let key = "A".repeat(43);
+        assert_eq!(dot_fast("600s", &key, 4), dot_old("600s", &key, 4));
+        for (seconds, key) in [("600s", key.as_str()), ("0rtt", "B"), ("", "")] {
+            assert_eq!(super::dot(seconds, key), old_dot(seconds, key));
+        }
     }
 }

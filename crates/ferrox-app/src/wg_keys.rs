@@ -39,6 +39,16 @@ pub(crate) fn wg_command<I: Iterator<Item = String>>(args: &mut I, usage: fn() -
 /// Go's `StdEncoding` drops CR/LF, decodes the first 44 characters (32 bytes), and discards the
 /// error a trailing character raises, so a valid key followed by junk still decodes.
 fn decode_private(input: &str) -> Option<[u8; 32]> {
+    if input.is_ascii()
+        && !input
+            .as_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n'))
+    {
+        if let Some(head) = input.as_bytes().get(..44) {
+            return STD.decode(head).ok()?.as_slice().try_into().ok();
+        }
+    }
     let data: String = input
         .chars()
         .filter(|character| !matches!(character, '\r' | '\n'))
@@ -134,5 +144,65 @@ mod tests {
             .decode(lines[2].strip_prefix("Hash32: ").expect("hash"))
             .expect("base64");
         assert_eq!(hash.as_slice(), blake3::hash(&public).as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod decode_cost {
+    use base64::Engine as _;
+
+    fn decode_old(input: &str) -> Option<[u8; 32]> {
+        let data: String = input
+            .chars()
+            .filter(|character| !matches!(character, '\r' | '\n'))
+            .take(44)
+            .collect();
+        super::STD
+            .decode(data.as_str())
+            .ok()?
+            .as_slice()
+            .try_into()
+            .ok()
+    }
+
+    #[inline(never)]
+    fn decode_fast(input: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let key = super::decode_private(std::hint::black_box(input)).expect("key");
+            total = total.wrapping_add(key[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_slow(input: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let key = decode_old(std::hint::black_box(input)).expect("key");
+            total = total.wrapping_add(key[0] as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_private_key_costs_the_filtered_copy() {
+        let input = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert_eq!(decode_fast(input, 4), decode_slow(input, 4));
+        for value in [
+            input.to_owned(),
+            format!("{input}!!!"),
+            format!("{input}="),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=".to_owned(),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\nHh8=".to_owned(),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\r\nHh8=".to_owned(),
+            format!("\n{input}"),
+        ] {
+            assert_eq!(
+                super::decode_private(&value),
+                decode_old(&value),
+                "{value:?}"
+            );
+        }
     }
 }
