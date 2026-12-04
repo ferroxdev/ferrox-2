@@ -258,7 +258,7 @@ fn labels(host: &str) -> bool {
         return false;
     }
     labels += 1;
-    labels >= 2 && host.len() + labels < 255
+    labels >= 2 && host.len() <= 253
 }
 
 #[cfg(test)]
@@ -575,5 +575,18 @@ mod tests {
 
         let edge = format!("https://{}.com", "a".repeat(63));
         assert!(api_domain(&edge).is_some(), "a 63-byte label stays valid");
+
+        let longest = format!(
+            "https://{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(longest.trim_start_matches("https://").len(), 253);
+        assert!(
+            api_domain(&longest).is_some(),
+            "a 253-byte hostname is the longest the wire carries"
+        );
     }
 }
