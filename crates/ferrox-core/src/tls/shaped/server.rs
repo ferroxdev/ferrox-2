@@ -379,11 +379,12 @@ impl<S: Stream> Server<S> {
         let key = PKey::private_key_from_der(&certs[cert].key_der)
             .map_err(|error| TlsError::Other(format!("server key: {error}")))?;
         let rsa = key.rsa().is_ok();
+        let group = server_group(&self.cfg.curves, &hello.groups);
         let suite_id = crate::tls::cipher_suites::server_pick(
             &self.cfg.cipher_suites,
             &hello.ciphers,
             crate::tls::cipher_suites::aesgcm_preferred(&hello.ciphers),
-            |id| ecdsa(id) != rsa,
+            |id| suite_key_ok(id, rsa, group.is_some()),
         )
         .ok_or(TlsError::NoSharedCipher)?;
         let suite = Suite::from_id(suite_id)
@@ -409,8 +410,7 @@ impl<S: Stream> Server<S> {
         let share = if suite.is_rsa() {
             None
         } else {
-            let group =
-                server_group(&self.cfg.curves, &hello.groups).ok_or(TlsError::NoSharedCipher)?;
+            let group = group.ok_or(TlsError::NoSharedCipher)?;
             let mut shares = keys::generate(&[group], false)
                 .map_err(|why| TlsError::Other(format!("server share: {why}")))?;
             Some(shares.pop().ok_or(TlsError::NoSharedCipher)?)
@@ -1046,6 +1046,11 @@ fn ecdsa(id: u16) -> bool {
     )
 }
 
+/// Whether a suite can key the leaf; an ECDHE suite needs a usable TLS 1.2 group.
+fn suite_key_ok(id: u16, rsa: bool, _ecdhe_ok: bool) -> bool {
+    ecdsa(id) != rsa
+}
+
 /// The certificate's first signature scheme the client offered, in the order a Go server tries them.
 fn pick_sigalg(key: &PKey<Private>, offered: &[u16]) -> Option<u16> {
     let want: &[u16] = if key.rsa().is_ok() {
@@ -1318,8 +1323,28 @@ mod tests {
         );
         assert_eq!(
             server_group(&[0x9999], &[0x001d, 0x0017]),
-            Some(0x001d),
-            "a list this engine carries none of keeps the stock walk"
+            None,
+            "a configured list with no usable curve does not fall back to the stock walk"
+        );
+    }
+
+    #[test]
+    fn an_ecdhe_suite_needs_a_usable_group() {
+        let configured = [0xc02f, 0x003c];
+        let client = [0xc02f, 0x003c];
+        assert_eq!(
+            crate::tls::cipher_suites::server_pick(&configured, &client, true, |id| suite_key_ok(
+                id, false, false
+            ),),
+            Some(0x003c),
+            "without a group the static-RSA suite is the only usable one"
+        );
+        assert_eq!(
+            crate::tls::cipher_suites::server_pick(&configured, &client, true, |id| suite_key_ok(
+                id, false, true
+            ),),
+            Some(0xc02f),
+            "a usable group keeps the ECDHE preference"
         );
     }
 

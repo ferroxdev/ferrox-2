@@ -5205,11 +5205,6 @@ fn add_ip_rule(
         value = rest;
         reverse = !reverse;
     }
-    let resolved;
-    if let Some(name) = value.strip_prefix("env:") {
-        resolved = std::env::var(name).unwrap_or_default();
-        value = resolved.trim();
-    }
     if let Some(rest) = value.strip_prefix("geoip:") {
         if rest.eq_ignore_ascii_case("private") {
             return add_private(positive, negative, reverse);
