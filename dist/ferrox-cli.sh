@@ -43,13 +43,11 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN="${FERROX_BIN:-}"
 resolve_bin() {
   [ -n "$BIN" ] && return 0
-  local cand dir cargo_target
+  local cand dir cargo_target cargo_config config target_dir_configured=0
   local -a profiles
   for cand in "$SCRIPT_DIR/ferrox-app" "$SCRIPT_DIR/ferrox-app.exe"; do
     [ -x "$cand" ] && { BIN="$cand"; return 0; }
   done
-  cargo_target="$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -1)"
-  cargo_target="${cargo_target:-$ROOT/target}"
   if [ -n "${FERROX_PROFILE:-}" ]; then
     case "$FERROX_PROFILE" in
       release|debug) profiles=("$FERROX_PROFILE") ;;
@@ -59,6 +57,37 @@ resolve_bin() {
     profiles=(release)
   else
     profiles=(release debug)
+  fi
+  # A warm tree answers from the default target dir; a build.target-dir or CARGO_TARGET_DIR still goes through cargo.
+  cargo_target="${CARGO_TARGET_DIR:-$ROOT/target}"
+  case "$cargo_target" in
+    /*|[A-Za-z]:[\\/]*|[\\][\\]*) ;;
+    *) cargo_target="$ROOT/$cargo_target" ;;
+  esac
+  if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    cargo_config="$ROOT"
+    while [ -n "$cargo_config" ]; do
+      for config in "$cargo_config/.cargo/config.toml" "$cargo_config/.cargo/config"; do
+        if [ -f "$config" ] && grep -Eq '^[[:space:]]*target-dir[[:space:]]*=' "$config"; then
+          target_dir_configured=1
+        fi
+      done
+      [ "$target_dir_configured" = 0 ] || break
+      [ "$cargo_config" = / ] && break
+      cargo_config="$(dirname "$cargo_config")"
+    done
+    for config in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
+      if [ -f "$config" ] && grep -Eq '^[[:space:]]*target-dir[[:space:]]*=' "$config"; then
+        target_dir_configured=1
+      fi
+    done
+    if [ "$target_dir_configured" = 0 ]; then
+      for dir in "${profiles[@]}"; do
+        [ -x "$cargo_target/$dir/ferrox-app" ] && { BIN="$cargo_target/$dir/ferrox-app"; return 0; }
+      done
+    fi
+    cargo_target="$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -1)"
+    cargo_target="${cargo_target:-$ROOT/target}"
   fi
   for dir in "${profiles[@]}"; do
     [ -x "$cargo_target/$dir/ferrox-app" ] && { BIN="$cargo_target/$dir/ferrox-app"; return 0; }
@@ -77,7 +106,7 @@ if [ "$(id -u 2>/dev/null)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" !
     exit 1
   fi
   keep=()
-  for name in FERROX_CONF_DIR FERROX_STATE_DIR FERROX_BIN FERROX_PROFILE FERROX_RELEASE FOXY_CREDENTIALS FOXY_EMAIL XDG_CONFIG_HOME XDG_STATE_HOME; do
+  for name in FERROX_CONF_DIR FERROX_STATE_DIR FERROX_BIN FERROX_PROFILE FERROX_RELEASE CARGO_TARGET_DIR FOXY_CREDENTIALS FOXY_EMAIL XDG_CONFIG_HOME XDG_STATE_HOME; do
     [ -n "${!name:-}" ] && keep+=("$name=${!name}")
   done
   preserve=()

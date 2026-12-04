@@ -58,6 +58,88 @@ CASES = [
 ]
 
 
+def check_binary_resolution(root: pathlib.Path) -> int:
+    def binary(path: pathlib.Path, label: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\necho ferrox-app {label}\n")
+        path.chmod(0o755)
+
+    def resolves(
+        tree: pathlib.Path,
+        extra: dict[str, str],
+        want: str,
+        cargo_metadata: str | None = None,
+    ) -> int:
+        dist = tree / "dist"
+        dist.mkdir(parents=True)
+        shutil.copy2(CLI, dist / "ferrox-cli.sh")
+        fakebin = tree / "bin"
+        fakebin.mkdir()
+        marker = tree / "cargo-called"
+        cargo = fakebin / "cargo"
+        if cargo_metadata is None:
+            cargo.write_text('#!/bin/sh\n: > "$CARGO_MARKER"\nexit 1\n')
+        else:
+            cargo.write_text('#!/bin/sh\n: > "$CARGO_MARKER"\nprintf \'%s\\n\' "$CARGO_METADATA"\n')
+        cargo.chmod(0o755)
+        env = dict(os.environ)
+        for name in ("FERROX_BIN", "CARGO_TARGET_DIR", "FERROX_PROFILE", "FERROX_RELEASE"):
+            env.pop(name, None)
+        env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+        env["FERROX_CONF_DIR"] = str(tree / "conf")
+        env["FERROX_STATE_DIR"] = str(tree / "state")
+        env["CARGO_MARKER"] = str(marker)
+        env["CARGO_METADATA"] = cargo_metadata or ""
+        env.update(extra)
+        try:
+            run = subprocess.run(
+                [dist / "ferrox-cli.sh", "version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                "check-cli-args: binary resolution waited for cargo despite a warm target",
+                file=sys.stderr,
+            )
+            return 1
+        output = run.stdout + run.stderr
+        if run.returncode != 0 or want not in output:
+            print(f"check-cli-args: binary resolution did not pick {want!r}", file=sys.stderr)
+            print(output, file=sys.stderr)
+            return 1
+        if marker.exists() != (cargo_metadata is not None):
+            print("check-cli-args: binary resolution cargo invocation mismatch", file=sys.stderr)
+            return 1
+        return 0
+
+    warm = root / "binary-resolution-warm"
+    binary(warm / "target" / "debug" / "ferrox-app", "debug")
+    if resolves(warm, {}, "ferrox-app debug") != 0:
+        return 1
+
+    custom = root / "binary-resolution-custom"
+    binary(custom / "target" / "release" / "ferrox-app", "stale release")
+    binary(custom / "alt" / "debug" / "ferrox-app", "custom debug")
+    if resolves(custom, {"CARGO_TARGET_DIR": "alt"}, "ferrox-app custom debug") != 0:
+        return 1
+
+    configured = root / "binary-resolution-configured"
+    (configured / ".cargo").mkdir(parents=True)
+    (configured / ".cargo" / "config.toml").write_text('[build]\ntarget-dir = "alt"\n')
+    binary(configured / "target" / "release" / "ferrox-app", "stale release")
+    binary(configured / "alt" / "debug" / "ferrox-app", "configured debug")
+    metadata = f'{{"target_directory":"{configured / "alt"}"}}'
+    if resolves(configured, {}, "ferrox-app configured debug", metadata) != 0:
+        return 1
+
+    print("check-cli-args: binary resolution honored warm and configured targets")
+    return 0
+
+
 def main() -> int:
     root = pathlib.Path(tempfile.mkdtemp(prefix="ferrox-cli-args-"))
     atexit.register(shutil.rmtree, root, True)
@@ -130,6 +212,8 @@ def main() -> int:
             print(f"check-cli-args: {label} must be accepted", file=sys.stderr)
             print(run.stdout + run.stderr, file=sys.stderr)
             return 1
+    if check_binary_resolution(root) != 0:
+        return 1
     print(
         f"check-cli-args: {len(CASES)} refusal(s),"
         f" {len(accepted)} accepted, no hang"
