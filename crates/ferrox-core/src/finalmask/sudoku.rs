@@ -1174,6 +1174,25 @@ mod tests {
         assert_eq!(decoded, plain);
     }
 
+    /// A refused table entry leaves the cursor where it was, so a retry writes the next frame in
+    /// the layout the peer will read it with.
+    #[test]
+    fn a_failed_pure_encoding_does_not_advance_the_table() {
+        let table = |layout: Layout| Table {
+            encode: vec![vec![[0u8; 4]]; 256],
+            decode_value: Vec::new(),
+            decode_rank: Vec::new(),
+            decode_present: Vec::new(),
+            layout,
+        };
+        let first = table(Layout::ascii());
+        let mut second = table(Layout::ascii());
+        second.encode[0x42].clear();
+        let mut encoder = Encoder::new(Arc::from(vec![first, second]), 0, 0, WriterKind::Pure);
+        assert!(encoder.encode(&[0x41, 0x42]).is_err());
+        assert_eq!(encoder.table_index, 0, "the failed write did not advance");
+    }
+
     #[test]
     fn a_blocked_frame_resumes_without_advancing_the_tables_again() {
         struct Stalling {

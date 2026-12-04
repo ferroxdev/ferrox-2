@@ -71,12 +71,16 @@ pub(crate) fn socket_inode(network: Network, source: SocketAddr) -> Option<Strin
     };
     // A wildcard-bound UDP socket lists under the zero address, so its port alone names it; the reference keeps the last.
     let port = matches!(network, Network::Udp).then(|| format!(":{:04X}", source.port()));
+    let wildcard_len = matches!(network, Network::Udp).then(|| match source.ip() {
+        std::net::IpAddr::V4(_) => 8,
+        std::net::IpAddr::V6(_) => 32,
+    });
     let mut wildcard = None;
     for file in files {
         let Ok(table) = std::fs::read_to_string(file) else {
             continue;
         };
-        let (exact, file_wildcard) = inodes_in(&table, &address, port.as_deref());
+        let (exact, file_wildcard) = inodes_in(&table, &address, port.as_deref(), wildcard_len);
         if let Some(inode) = exact {
             return Some(inode);
         }
@@ -87,7 +91,12 @@ pub(crate) fn socket_inode(network: Network, source: SocketAddr) -> Option<Strin
 
 /// The two inodes one `/proc/net` table names for a source — the row that spells the address exactly and the last wildcard row on the same port — with the rows the kernel prints with an inode of `0` skipped, because a socket with no descriptor names no process and must not end the scan.
 #[cfg(target_os = "linux")]
-fn inodes_in(table: &str, address: &str, port: Option<&str>) -> (Option<String>, Option<String>) {
+fn inodes_in(
+    table: &str,
+    address: &str,
+    port: Option<&str>,
+    _wildcard_len: Option<usize>,
+) -> (Option<String>, Option<String>) {
     let mut wildcard = None;
     for line in table.lines().skip(1) {
         let mut fields = line.split_ascii_whitespace();
@@ -198,7 +207,7 @@ mod tests {
             row("2:", "00000000:1F90", "06", "0"),
             row("3:", "0100007F:1F90", "01", "1234"),
         ]);
-        let (exact, wildcard) = inodes_in(&mixed, "0100007F:1F90", Some(":1F90"));
+        let (exact, wildcard) = inodes_in(&mixed, "0100007F:1F90", Some(":1F90"), Some(8));
         assert_eq!(
             exact.as_deref(),
             Some("1234"),
@@ -216,9 +225,37 @@ mod tests {
             row("3:", "0100007F:1F90", "06", "0"),
         ]);
         assert_eq!(
-            inodes_in(&dead, "0100007F:1F90", Some(":1F90")),
+            inodes_in(&dead, "0100007F:1F90", Some(":1F90"), Some(8)),
             (None, None),
             "a table of ownerless rows names no process"
+        );
+    }
+
+    /// A wildcard row only answers the family that owns its address width: a UDP6 wildcard cannot
+    /// stand in for a UDP4 source that shares its port.
+    #[test]
+    fn a_wildcard_answers_only_its_own_family() {
+        const HEADER: &str =
+            "sl local_address rem_address st tx:rx tr:tm->when retrnsmt uid timeout inode";
+        let table = format!(
+            "{HEADER}\n0: {}:1F90 0100007F:0050 07 0:0 0:0 0 0 0 5678\n",
+            "0".repeat(32)
+        );
+        assert_eq!(
+            inodes_in(&table, "0100007F:1F90", Some(":1F90"), Some(8)),
+            (None, None),
+            "a UDP6 wildcard is not a UDP4 socket"
+        );
+        assert_eq!(
+            inodes_in(
+                &table,
+                &format!("{}:1F90", "0".repeat(32)),
+                Some(":1F90"),
+                Some(32)
+            )
+            .1,
+            Some("5678".to_owned()),
+            "the matching family still names it"
         );
     }
 

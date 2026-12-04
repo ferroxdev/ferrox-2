@@ -52,6 +52,58 @@ fn test_proves_a_config_whose_port_is_held() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// An explicit false is a false: `-test=false` serves and `-dump=false` does not print, so the
+/// held port is reached (and refused) rather than the process reporting a verdict it was told to skip.
+#[test]
+fn explicit_false_test_and_dump_do_not_run() {
+    let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let port = held.local_addr().expect("local address").port();
+    let text = format!(
+        r#"{{"inbounds":[{{"listen":"127.0.0.1","port":{port},"protocol":"vless",
+        "settings":{{"clients":[{{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}}],"decryption":"none"}}}}],
+        "outbounds":[{{"protocol":"freedom"}}]}}"#
+    );
+    let path = config_path("explicit-false", &text);
+    let named = path.to_string_lossy().into_owned();
+    for flag in ["-test=false", "-dump=false"] {
+        let output = run(&[flag, "-c", &named]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "`{flag}` did not serve the held port: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !stdout.contains("Configuration OK."),
+            "`{flag}` ran the verdict it was told to skip: {stdout}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `-test` is xray's verdict on the whole config: one servable inbound does not excuse another
+/// that was refused.
+#[test]
+fn test_refuses_a_config_with_one_refused_inbound() {
+    let text = r#"{"inbounds":[
+        {"listen":"127.0.0.1","port":18097,"protocol":"vless",
+        "settings":{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}],"decryption":"none"}},
+        {"listen":"127.0.0.1","port":18098,"protocol":"ferrox-test-unknown"}],
+        "outbounds":[{"protocol":"freedom"}]}"#;
+    let path = config_path("refused-inbound", text);
+    let named = path.to_string_lossy().into_owned();
+    let output = run(&["-test", "-c", &named]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(23),
+        "`-test` reported OK with a refused inbound: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Failed to start:"), "{stdout}");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A cert path the config names and the disk does not have is a config error: the handler was
 /// really built, not just the JSON parsed.
 #[test]

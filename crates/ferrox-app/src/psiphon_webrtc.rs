@@ -2283,6 +2283,29 @@ mod tests {
         );
     }
 
+    /// A marker is not sent just because a write tried: a failed queue leaves the padding owed.
+    #[test]
+    fn a_failed_unpadded_write_keeps_the_padding_marker() {
+        let (out, out_rx) = mpsc::sync_channel(1);
+        drop(out_rx);
+        let padding = Arc::new(AtomicBool::new(false));
+        let stream = WebRtcStream {
+            out,
+            input: Arc::new(Mutex::new(mpsc::sync_channel(1).1)),
+            terminal: Arc::new(Mutex::new(VecDeque::new())),
+            pending: Arc::new(Mutex::new((Vec::new(), 0))),
+            stop: Arc::new(AtomicBool::new(false)),
+            failure: Arc::new(Mutex::new(None)),
+            padding_sent: Arc::clone(&padding),
+            shaping: None,
+            media: false,
+            read_timeout: Arc::new(Mutex::new(None)),
+            write_timeout: Arc::new(Mutex::new(None)),
+        };
+        assert!(stream.write_parts(&[b"x"]).is_err());
+        assert!(!padding.load(Ordering::Acquire), "the marker was not sent");
+    }
+
     /// Input queued before a terminal failure is returned before the terminal datagram.
     #[test]
     fn terminal_data_waits_behind_queued_input() {
@@ -2319,6 +2342,22 @@ mod tests {
             shaping.frame_media(&payload, MEDIA_MAX_RTP_PAYLOAD).len(),
             MEDIA_MAX_RTP_PAYLOAD
         );
+    }
+
+    #[test]
+    fn a_media_sequence_crosses_the_16_bit_wire_rollover() {
+        let mut track = MediaTrack {
+            mid: Mid::from_array([b'0'; 16]),
+            pt: Some(Pt::from(96)),
+            sequence: u16::MAX.into(),
+            timestamp: 0,
+            timestamp_tick: 1,
+            frame_range: (1, 1),
+            remaining_frame: 1,
+            rng: MediaRng { state: 0 },
+        };
+        assert_eq!(*track.next_sequence(), u64::from(u16::MAX));
+        assert_eq!(*track.next_sequence(), 65_536u64);
     }
 
     #[test]
