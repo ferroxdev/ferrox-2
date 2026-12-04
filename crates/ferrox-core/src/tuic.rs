@@ -204,9 +204,33 @@ pub fn encode_auth(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) 
 pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
     let address = Address::of(host).ok_or(FrameError::EmptyName)?;
     out.reserve(2 + address.wire_len() + 2);
-    out.extend_from_slice(&[VERSION, CONNECT]);
-    address.encode_into(out)?;
-    out.extend_from_slice(&port.to_be_bytes());
+    match address {
+        Address::V4(octets) => {
+            let mut head = [0u8; 9];
+            head[0] = VERSION;
+            head[1] = CONNECT;
+            head[2] = 1;
+            head[3..7].copy_from_slice(&octets);
+            head[7..9].copy_from_slice(&port.to_be_bytes());
+            out.extend_from_slice(&head);
+        }
+        Address::V6(octets) => {
+            let mut head = [0u8; 21];
+            head[0] = VERSION;
+            head[1] = CONNECT;
+            head[2] = 2;
+            head[3..19].copy_from_slice(&octets);
+            head[19..21].copy_from_slice(&port.to_be_bytes());
+            out.extend_from_slice(&head);
+        }
+        Address::Name(bytes) => {
+            out.extend_from_slice(&[VERSION, CONNECT]);
+            out.push(0);
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+    }
     Ok(())
 }
 
@@ -257,21 +281,17 @@ pub fn encode_fragment(
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
     let payload_len = u16::try_from(payload.len()).map_err(|_| FrameError::TooManyFragments)?;
-    let mut head = [0u8; 11];
-    head[0] = VERSION;
-    head[1] = PACKET;
-    head[2..4].copy_from_slice(&association.to_be_bytes());
-    head[4..6].copy_from_slice(&packet.to_be_bytes());
-    head[6] = total;
-    head[7] = index;
-    head[8..10].copy_from_slice(&payload_len.to_be_bytes());
     out.clear();
+    out.extend_from_slice(&[VERSION, PACKET]);
+    out.extend_from_slice(&association.to_be_bytes());
+    out.extend_from_slice(&packet.to_be_bytes());
+    out.push(total);
+    out.push(index);
+    out.extend_from_slice(&payload_len.to_be_bytes());
     if index == 0 {
-        out.extend_from_slice(&head[..10]);
         out.extend_from_slice(address);
     } else {
-        head[10] = CONTINUATION;
-        out.extend_from_slice(&head);
+        out.push(CONTINUATION);
     }
     out.extend_from_slice(payload);
     Ok(())
@@ -526,79 +546,6 @@ mod tests {
         );
     }
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn fragment_header_old(
-        association: u16,
-        packet: u16,
-        total: u8,
-        index: u8,
-        address: &[u8],
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        rounds: usize,
-    ) -> usize {
-        let mut spent = 0usize;
-        for _ in 0..rounds {
-            let payload_len = u16::try_from(payload.len()).expect("a fragment payload");
-            out.clear();
-            out.extend_from_slice(&[VERSION, PACKET]);
-            out.extend_from_slice(&association.to_be_bytes());
-            out.extend_from_slice(&packet.to_be_bytes());
-            out.push(total);
-            out.push(index);
-            out.extend_from_slice(&payload_len.to_be_bytes());
-            if index == 0 {
-                out.extend_from_slice(address);
-            } else {
-                out.push(CONTINUATION);
-            }
-            out.extend_from_slice(payload);
-            spent = spent.wrapping_add(std::hint::black_box(out.len()));
-        }
-        spent
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn fragment_header_new(
-        association: u16,
-        packet: u16,
-        total: u8,
-        index: u8,
-        address: &[u8],
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        rounds: usize,
-    ) -> usize {
-        let mut spent = 0usize;
-        for _ in 0..rounds {
-            encode_fragment(association, packet, total, index, address, payload, out)
-                .expect("a fragment payload");
-            spent = spent.wrapping_add(std::hint::black_box(out.len()));
-        }
-        spent
-    }
-
-    #[test]
-    fn a_fragment_header_is_one_write() {
-        let address = address_port("dns.example", 53).expect("an address");
-        let payload = [7u8; 32];
-        let mut old = Vec::with_capacity(64);
-        let mut new = Vec::with_capacity(64);
-        for index in [0, 1] {
-            fragment_header_old(1, 2, 2, index, &address, &payload, &mut old, 1);
-            fragment_header_new(1, 2, 2, index, &address, &payload, &mut new, 1);
-            assert_eq!(
-                old, new,
-                "the fragment bytes are unchanged at index {index}"
-            );
-        }
-        let old_spent = fragment_header_old(1, 2, 2, 0, &address, &payload, &mut old, 4096);
-        let new_spent = fragment_header_new(1, 2, 2, 0, &address, &payload, &mut new, 4096);
-        assert_eq!(old_spent, new_spent);
-    }
-
-    #[inline(never)]
     fn auth_header_old(
         uuid: &[u8; 16],
         token: &[u8; TOKEN_LEN],
@@ -680,6 +627,47 @@ mod tests {
         assert_eq!(old, new);
         let old_spent = dissociate_header_old(7, &mut old, 4096);
         let new_spent = dissociate_header_new(7, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+    #[inline(never)]
+    fn connect_header_old(host: &str, port: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let address = Address::of(host).expect("an address");
+            out.reserve(2 + address.wire_len() + 2);
+            out.extend_from_slice(&[VERSION, CONNECT]);
+            address.encode_into(out).expect("an address");
+            out.extend_from_slice(&port.to_be_bytes());
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn connect_header_new(host: &str, port: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_connect(host, port, out).expect("an address");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_connect_header_is_one_write() {
+        for host in ["192.0.2.1", "2001:db8::1", "example.test"] {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            connect_header_old(host, 443, &mut old, 1);
+            connect_header_new(host, 443, &mut new, 1);
+            assert_eq!(old, new, "{host} keeps its connect bytes");
+        }
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        let old_spent = connect_header_old("192.0.2.1", 443, &mut old, 4096);
+        let new_spent = connect_header_new("192.0.2.1", 443, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
     }
 }

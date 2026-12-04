@@ -1812,14 +1812,18 @@ fn encode_address(destination: &Destination, out: &mut Vec<u8>) -> Result<(), ()
         }
         Destination::Address(address) => match address.ip() {
             std::net::IpAddr::V4(ip) => {
-                out.push(1);
-                out.extend_from_slice(&ip.octets());
-                out.extend_from_slice(&address.port().to_be_bytes());
+                let mut head = [0u8; 7];
+                head[0] = 1;
+                head[1..5].copy_from_slice(&ip.octets());
+                head[5..7].copy_from_slice(&address.port().to_be_bytes());
+                out.extend_from_slice(&head);
             }
             std::net::IpAddr::V6(ip) => {
-                out.push(4);
-                out.extend_from_slice(&ip.octets());
-                out.extend_from_slice(&address.port().to_be_bytes());
+                let mut head = [0u8; 19];
+                head[0] = 4;
+                head[1..17].copy_from_slice(&ip.octets());
+                head[17..19].copy_from_slice(&address.port().to_be_bytes());
+                out.extend_from_slice(&head);
             }
         },
     }
@@ -2853,6 +2857,69 @@ mod tests {
         }
         let old_spent = settings_bytes_old(2, Some("ferrox"), Some("abc"), 4096);
         let new_spent = settings_bytes_new(2, Some("ferrox"), Some("abc"), 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+    #[inline(never)]
+    fn encode_address_old(destination: &Destination, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            match destination {
+                Destination::Name(host, port) => {
+                    let host = host.as_bytes();
+                    if host.len() > 255 {
+                        panic!("a name fits");
+                    }
+                    out.push(3);
+                    out.push(host.len() as u8);
+                    out.extend_from_slice(host);
+                    out.extend_from_slice(&port.to_be_bytes());
+                }
+                Destination::Address(address) => match address.ip() {
+                    std::net::IpAddr::V4(ip) => {
+                        out.push(1);
+                        out.extend_from_slice(&ip.octets());
+                        out.extend_from_slice(&address.port().to_be_bytes());
+                    }
+                    std::net::IpAddr::V6(ip) => {
+                        out.push(4);
+                        out.extend_from_slice(&ip.octets());
+                        out.extend_from_slice(&address.port().to_be_bytes());
+                    }
+                },
+            }
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn encode_address_new(destination: &Destination, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_address(destination, out).expect("an address");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn an_address_header_is_one_write() {
+        let v4 = Destination::Address("192.0.2.1:443".parse().expect("an address"));
+        let v6 = Destination::Address("[2001:db8::1]:443".parse().expect("an address"));
+        let name = Destination::Name("example.test".to_owned(), 443);
+        for destination in [&v4, &v6, &name] {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            encode_address_old(destination, &mut old, 1);
+            encode_address_new(destination, &mut new, 1);
+            assert_eq!(old, new);
+        }
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        let old_spent = encode_address_old(&v4, &mut old, 4096);
+        let new_spent = encode_address_new(&v4, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
     }
 }

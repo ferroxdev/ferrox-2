@@ -185,10 +185,8 @@ pub fn encode_client_request(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let host_len = u16::try_from(request.host.len()).map_err(|_| RequestError::Invalid)?;
-    let mut head = [0u8; 3];
-    head[0] = u8::from(request.udp);
-    head[1..3].copy_from_slice(&host_len.to_be_bytes());
-    out.extend_from_slice(&head);
+    out.push(u8::from(request.udp));
+    out.extend_from_slice(&host_len.to_be_bytes());
     out.extend_from_slice(request.host.as_bytes());
     out.extend_from_slice(&request.port.to_be_bytes());
     out.extend_from_slice(payload);
@@ -1189,61 +1187,6 @@ mod tests {
         assert_eq!(old, new);
         let old_spent = server_hello_old(&hello, &mut old, 4096);
         let new_spent = server_hello_new(&hello, &mut new, 4096);
-        assert_eq!(old_spent, new_spent);
-    }
-
-    #[inline(never)]
-    fn client_request_old(
-        request: &ClientRequest<'_>,
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        rounds: usize,
-    ) -> usize {
-        let mut spent = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            let host_len = u16::try_from(request.host.len()).expect("host fits");
-            out.push(u8::from(request.udp));
-            out.extend_from_slice(&host_len.to_be_bytes());
-            out.extend_from_slice(request.host.as_bytes());
-            out.extend_from_slice(&request.port.to_be_bytes());
-            out.extend_from_slice(payload);
-            spent = spent.wrapping_add(std::hint::black_box(out.len()));
-        }
-        spent
-    }
-
-    #[inline(never)]
-    fn client_request_new(
-        request: &ClientRequest<'_>,
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        rounds: usize,
-    ) -> usize {
-        let mut spent = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            encode_client_request(request, payload, out).expect("host fits");
-            spent = spent.wrapping_add(std::hint::black_box(out.len()));
-        }
-        spent
-    }
-
-    #[test]
-    fn a_client_request_header_is_one_write() {
-        let request = ClientRequest {
-            udp: false,
-            host: "example.org",
-            port: 443,
-        };
-        let payload = [9u8; 64];
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        client_request_old(&request, &payload, &mut old, 1);
-        client_request_new(&request, &payload, &mut new, 1);
-        assert_eq!(old, new);
-        let old_spent = client_request_old(&request, &payload, &mut old, 4096);
-        let new_spent = client_request_new(&request, &payload, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
     }
 
