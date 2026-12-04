@@ -5084,7 +5084,6 @@ pub(crate) fn dial_pooled_with(
     #[cfg(test)]
     qstage(format!("{} t={} header {id} {opened}", dial.port, qms()));
     if !opened {
-        stop_stream(&pooled.conn, &pooled.sock, id);
         leave_session(&pooled.table, id);
         return;
     }
@@ -5241,7 +5240,6 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
     };
     let flow = crate::proxy::flow_sockopts();
     let source = crate::proxy::flow_source().ok()?;
-    let deadline = Instant::now() + budget;
     for peer in peers {
         let wildcard = if peer.is_ipv6() {
             "[::]:0"
@@ -5274,17 +5272,9 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
         .with_options(flow.clone())
         .with_source(source);
         let bound = resolved.map(|_| Instant::now());
-        // One bait bounds the opener to a single wait: a path that answers the v2 Initial ends it early, and one that ignores it costs the wait once, not once per retry. The bait spends the same deadline the handshake does.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
+        // One bait bounds the opener to a single wait: a path that answers the v2 Initial ends it early, and one that ignores it costs the wait once, not once per retry.
         if dial.quic_v2 {
-            send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT.min(left), 1);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
+            send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT, 1);
         }
         let Some((conn, _early)) = handshake_within(
             &sock,
@@ -5294,7 +5284,7 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
             roots,
             dial.ech_config_list.as_deref(),
             dial.default_cc,
-            left,
+            budget,
             Some(&QuicServer::of(dial)),
         ) else {
             continue;
