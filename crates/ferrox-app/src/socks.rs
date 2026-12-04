@@ -1110,9 +1110,9 @@ mod tests {
     fn a_write_that_finishes_after_the_deadline_still_counts() {
         let mut stream = LateWrite {
             buf: Vec::new(),
-            delay: Duration::from_millis(5),
+            delay: Duration::from_millis(60),
         };
-        let until = Instant::now() + Duration::from_millis(1);
+        let until = Instant::now() + Duration::from_millis(50);
         assert!(write_all_within(&mut stream, b"hello", until).is_some());
         assert_eq!(stream.buf, b"hello");
     }
