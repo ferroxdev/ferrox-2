@@ -9879,8 +9879,7 @@ mod tests {
         assert_eq!(wait.tv_usec, 37_000, "the 37ms arm moved with the socket");
     }
 
-    /// A rebind must hold the armed lock until the new socket is published: a timeout armed while
-    /// the move is between reading the arm and installing the socket must land on the new socket.
+    /// A rebind must hold the armed lock until the new socket is published: a timeout armed mid-move lands on the new socket.
     #[cfg(unix)]
     #[test]
     fn a_rebind_holds_the_arm_until_the_move_is_published() {
@@ -9918,8 +9917,7 @@ mod tests {
                 result
             })
         };
-        // The fixed code holds the arm here, so this wait times out; the old code lets the arm
-        // finish while the move is paused and then installs the older wait over it.
+        // The fixed code holds the arm here, so this wait times out; the old code finishes it during the pause.
         let _ = armed_rx.recv_timeout(Duration::from_secs(1));
         let (lock, cvar) = &*pause;
         *lock.lock().expect("pause") = false;
@@ -10225,8 +10223,7 @@ mod tests {
         );
     }
 
-    /// A stage that fails after creating its file must remove the partial file, and on Windows
-    /// the file handle must be dropped before the removal or the removal fails.
+    /// A stage that fails after creating its file must remove the partial file, with the handle dropped first on Windows.
     #[test]
     fn a_failed_stage_removes_the_partial_file() {
         let path = std::env::temp_dir().join(format!(
