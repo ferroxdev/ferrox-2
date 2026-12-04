@@ -1405,6 +1405,7 @@ fn preflight_tcp(
     address: &str,
     transparent: bool,
     v6_only: bool,
+    mptcp: bool,
 ) -> Result<Option<Reservation>, String> {
     #[cfg(any(unix, windows))]
     if let crate::conn::Target::Unix(path) = target {
@@ -1413,11 +1414,9 @@ fn preflight_tcp(
         return Ok(None);
     }
     let listener = if transparent {
-        crate::conn::Listener::bind_transparent(target, v6_only)
-    } else if v6_only {
-        crate::conn::Listener::bind_v6only(target)
+        crate::conn::Listener::bind_transparent(target, v6_only, mptcp)
     } else {
-        crate::conn::Listener::bind(target)
+        crate::conn::Listener::bind_with(target, v6_only, mptcp)
     }
     .map_err(|error| format!("cannot listen on {address}: {error}"))?;
     Ok(Some(Reservation::Tcp(listener)))
@@ -1489,6 +1488,7 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
                 address,
                 transparent_door,
                 crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+                crate::sockopt::inbound_mptcp(inbound.get("streamSettings")),
             )? {
                 held.push(reservation);
             }
@@ -1966,7 +1966,9 @@ fn bound_role_listen(role: &mut Role, bound: SocketAddr) {
                 *listen = Some(SocketAddr::new(configured.ip(), bound.port()));
             }
         }
-        Role::Proxied(inner) | Role::V6Only(inner) => bound_role_listen(inner, bound),
+        Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => {
+            bound_role_listen(inner, bound);
+        }
         _ => {}
     }
 }
@@ -1979,8 +1981,13 @@ fn inbound_role(inbound: &Json, role: Role) -> Role {
     } else {
         role
     };
-    if crate::sockopt::inbound_v6_only(settings) {
+    let role = if crate::sockopt::inbound_v6_only(settings) {
         Role::V6Only(Box::new(role))
+    } else {
+        role
+    };
+    if crate::sockopt::inbound_mptcp(settings) {
+        Role::Mptcp(Box::new(role))
     } else {
         role
     }
@@ -2538,7 +2545,7 @@ fn dial_from_stopping(
     timeout: std::time::Duration,
     stop: Option<&AtomicBool>,
 ) -> std::io::Result<(std::net::TcpStream, bool)> {
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    use socket2::{Domain, SockAddr};
     if timeout.is_zero() {
         return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
     }
@@ -2553,19 +2560,40 @@ fn dial_from_stopping(
     } else {
         Domain::IPV6
     };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    let mptcp = sockopts.is_some_and(crate::sockopt::SocketOptions::tcp_mptcp);
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let _routes = crate::tun_route::route_read();
-    if let Some(sockopts) = sockopts {
-        sockopts.apply_to(&socket, *target)?;
+    let started = std::time::Instant::now();
+    let dial_once = |mptcp: bool,
+                     budget: std::time::Duration|
+     -> std::io::Result<(std::net::TcpStream, bool)> {
+        let socket = crate::sockopt::tcp_socket(domain, mptcp)?;
+        if let Some(sockopts) = sockopts {
+            sockopts.apply_to(&socket, *target)?;
+        }
+        crate::sockopt::apply_underlay(sockopts, &socket, *target, true)?;
+        if let Some(source) = source {
+            socket.bind(&SockAddr::from(SocketAddr::new(source, 0)))?;
+        }
+        let armed = fast && crate::fastopen::arm(&socket).is_ok();
+        crate::conn::connect_bounded_stopping(&socket, &SockAddr::from(*target), budget, stop)?;
+        Ok((std::net::TcpStream::from(socket), armed))
+    };
+    match dial_once(mptcp, timeout) {
+        Err(error)
+            if mptcp
+                && cfg!(target_os = "linux")
+                && error.kind() != std::io::ErrorKind::Interrupted =>
+        {
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                Err(error)
+            } else {
+                dial_once(false, left)
+            }
+        }
+        result => result,
     }
-    crate::sockopt::apply_underlay(sockopts, &socket, *target, true)?;
-    if let Some(source) = source {
-        socket.bind(&SockAddr::from(SocketAddr::new(source, 0)))?;
-    }
-    let armed = fast && crate::fastopen::arm(&socket).is_ok();
-    crate::conn::connect_bounded_stopping(&socket, &SockAddr::from(*target), timeout, stop)?;
-    Ok((std::net::TcpStream::from(socket), armed))
 }
 
 /// Hand the target to the outbound a `dialerProxy` names over a loopback pipe, then return the
@@ -3408,6 +3436,8 @@ enum Role {
     Proxied(Box<Role>),
     /// The listener binds v6-only; the accepted stream serves the inner role unchanged.
     V6Only(Box<Role>),
+    /// The listener asks the kernel for MPTCP; the accepted stream serves the inner role unchanged.
+    Mptcp(Box<Role>),
 }
 
 impl Role {
@@ -3427,7 +3457,7 @@ impl Role {
             Role::Dokodemo { mask, .. } => mask.as_ref(),
             // A front with no tcp carrier has nowhere to arm a chain, so its inbound refuses one.
             Role::Socks { .. } | Role::Http { .. } | Role::Mixed { .. } => None,
-            Role::Proxied(inner) | Role::V6Only(inner) => inner.tcp_mask(),
+            Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => inner.tcp_mask(),
         }
     }
 
@@ -3449,7 +3479,7 @@ impl Role {
                 (!filters.is_empty()).then_some(filters)
             }),
             Role::Socks { .. } | Role::Http { .. } | Role::Mixed { .. } => None,
-            Role::Proxied(inner) | Role::V6Only(inner) => inner.tcp_filter(),
+            Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => inner.tcp_filter(),
         }
     }
 
@@ -3465,7 +3495,7 @@ impl Role {
                     None
                 }
             }
-            Role::Proxied(inner) | Role::V6Only(inner) => inner.transparent(),
+            Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => inner.transparent(),
             _ => None,
         }
     }
@@ -3474,7 +3504,16 @@ impl Role {
     fn v6_only(&self) -> bool {
         match self {
             Role::V6Only(_) => true,
-            Role::Proxied(inner) => inner.v6_only(),
+            Role::Proxied(inner) | Role::Mptcp(inner) => inner.v6_only(),
+            _ => false,
+        }
+    }
+
+    /// Whether this role's listener asks the kernel for MPTCP.
+    fn mptcp(&self) -> bool {
+        match self {
+            Role::Mptcp(_) => true,
+            Role::Proxied(inner) | Role::V6Only(inner) => inner.mptcp(),
             _ => false,
         }
     }
@@ -3482,7 +3521,7 @@ impl Role {
     /// The role an accepted stream serves once the listener's bind options are spent.
     fn without_listener_options(&self) -> &Role {
         match self {
-            Role::V6Only(inner) => inner.without_listener_options(),
+            Role::V6Only(inner) | Role::Mptcp(inner) => inner.without_listener_options(),
             role => role,
         }
     }
@@ -3500,7 +3539,7 @@ impl Role {
             | Role::VmessTls { carrier, .. }
             | Role::VmessReality { carrier, .. }
             | Role::Shadowsocks { carrier, .. } => carrier.tcp_stream(),
-            Role::Proxied(inner) | Role::V6Only(inner) => inner.tcp_stream(),
+            Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => inner.tcp_stream(),
             Role::Socks { .. } | Role::Http { .. } | Role::Mixed { .. } | Role::Dokodemo { .. } => {
                 false
             }
@@ -3524,14 +3563,14 @@ impl Role {
             | Role::Http { .. }
             | Role::Mixed { .. } => None,
             Role::Dokodemo { account, .. } => Some(account.as_ref()),
-            Role::Proxied(inner) | Role::V6Only(inner) => inner.account(),
+            Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => inner.account(),
         }
     }
 
     /// Whether this role's TLS handshake can run on a lane instead of the accept thread.
     fn serves_polled_tls(&self) -> bool {
         match self {
-            Role::V6Only(inner) => inner.serves_polled_tls(),
+            Role::V6Only(inner) | Role::Mptcp(inner) => inner.serves_polled_tls(),
             _ => matches!(self, Role::TrojanTls { .. }),
         }
     }
@@ -7719,10 +7758,10 @@ enum Udp443 {
 fn bind_listener(address: &str, role: &Role) -> std::io::Result<Listener> {
     let target = parse_target(address)?;
     let v6_only = role.v6_only();
+    let mptcp = role.mptcp();
     match role.transparent() {
-        Some(_) => Listener::bind_transparent(&target, v6_only),
-        None if v6_only => Listener::bind_v6only(&target),
-        None => Listener::bind(&target),
+        Some(_) => Listener::bind_transparent(&target, v6_only, mptcp),
+        None => Listener::bind_with(&target, v6_only, mptcp),
     }
 }
 
@@ -97229,7 +97268,9 @@ fn dispatch(stream: Connection, role: Role, account: Option<&InboundAccount>) {
                 },
             );
         }
-        Role::Proxied(inner) | Role::V6Only(inner) => dispatch(stream, *inner, None),
+        Role::Proxied(inner) | Role::V6Only(inner) | Role::Mptcp(inner) => {
+            dispatch(stream, *inner, None);
+        }
     }
 }
 
@@ -98198,6 +98239,24 @@ mod accept_proxy_protocol_tests {
             Duration::from_secs(2),
         );
         assert!(refused.is_err(), "the v6-only listener accepted a v4 peer");
+    }
+
+    #[test]
+    fn an_inbound_tcp_mptcp_setting_wraps_the_role_and_binds() {
+        let json = crate::json::parse(r#"{"streamSettings":{"sockopt":{"tcpMptcp":true}}}"#)
+            .expect("parses");
+        let role = Role::Vless {
+            users: one_user([7u8; 16]),
+            carrier: Carrier::Raw(ferrox_core::finalmask::Chain::default()),
+            freedom: true,
+            fallbacks: None,
+            decryption: None,
+        };
+        let role = inbound_role(&json, role);
+        assert!(role.mptcp());
+        assert!(!role.without_listener_options().mptcp());
+        let listener = bind_listener("127.0.0.1:0", &role).expect("binds an MPTCP listener");
+        assert!(listener.local_addr().expect("addr").port() != 0);
     }
 
     #[test]

@@ -3144,17 +3144,13 @@ impl Listener {
     /// socket left from a previous run is unlinked first, the same recovery the references do; a
     /// file that is not a socket is refused rather than removed.
     pub(crate) fn bind(target: &Target) -> io::Result<Listener> {
-        match target {
-            Target::Ip(addr) => std::net::TcpListener::bind(addr).map(Listener::Tcp),
-            #[cfg(any(unix, windows))]
-            Target::Unix(path) => bind_unix(path),
-        }
+        Listener::bind_with(target, false, false)
     }
 
-    /// Bind a listener that refuses the other family before it binds.
-    pub(crate) fn bind_v6only(target: &Target) -> io::Result<Listener> {
+    /// Bind a listener whose socket options are fixed before the bind.
+    pub(crate) fn bind_with(target: &Target, v6_only: bool, mptcp: bool) -> io::Result<Listener> {
         match target {
-            Target::Ip(addr) => crate::sockopt::bind_tcp(*addr, true).map(Listener::Tcp),
+            Target::Ip(addr) => crate::sockopt::bind_tcp(*addr, v6_only, mptcp).map(Listener::Tcp),
             #[cfg(any(unix, windows))]
             Target::Unix(path) => bind_unix(path),
         }
@@ -3162,8 +3158,12 @@ impl Listener {
 
     /// Bind the listener a transparent inbound accepts on: the socket may receive
     /// another host's traffic in either transparent mode.
-    pub(crate) fn bind_transparent(target: &Target, v6_only: bool) -> io::Result<Listener> {
-        use socket2::{Domain, Protocol, Socket, Type};
+    pub(crate) fn bind_transparent(
+        target: &Target,
+        v6_only: bool,
+        mptcp: bool,
+    ) -> io::Result<Listener> {
+        use socket2::Domain;
         let Target::Ip(address) = target else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3175,15 +3175,18 @@ impl Listener {
         } else {
             Domain::IPV6
         };
-        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        socket.set_reuse_address(true)?;
-        if v6_only {
-            socket.set_only_v6(true)?;
-        }
-        crate::transparent::set_transparent(&socket, address.is_ipv6())?;
-        socket.bind(&(*address).into())?;
-        socket.listen(1024)?;
-        Ok(Listener::Tcp(std::net::TcpListener::from(socket)))
+        let bind_once = |mptcp: bool| -> io::Result<Listener> {
+            let socket = crate::sockopt::tcp_socket(domain, mptcp)?;
+            socket.set_reuse_address(true)?;
+            if v6_only {
+                socket.set_only_v6(true)?;
+            }
+            crate::transparent::set_transparent(&socket, address.is_ipv6())?;
+            socket.bind(&(*address).into())?;
+            socket.listen(1024)?;
+            Ok(Listener::Tcp(std::net::TcpListener::from(socket)))
+        };
+        crate::sockopt::mptcp_fallback(mptcp && cfg!(target_os = "linux"), bind_once)
     }
 
     /// The socket address a TCP listener holds. A Unix listener has no port to report, so it

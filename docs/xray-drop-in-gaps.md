@@ -106,8 +106,16 @@ These are rows the matrix marks partial or that code shows are incomplete:
   to `maxConcurrentTry`, and the first TCP connect wins; a `dialerProxy` keeps
   its single hop. Checker:
   `proxy::tests::a_happy_eyeballs_race_reaches_the_reachable_family`.
-  `tcpMptcp`, `penetrate`, `receiveOriginalDestAddress` and
-  `trustedXForwardedFor` warn and fall back (`sockopt.rs:489`).
+  **`tcpMptcp`** opens the stream with `IPPROTO_MPTCP` on Linux and falls back
+  to TCP when the MPTCP socket or its bind/connect fails, as Go's
+  `SetMultipathTCP` does; it reaches both the dial (`dial_from_stopping`,
+  `connect_to`) and every TCP listener, including the masque h2/h2c pair.
+  Checker: `sockopt::tests::tcp_mptcp_is_the_protocol_the_kernel_answers`,
+  `sockopt::tests::an_mptcp_listener_binds_mptcp_or_falls_back_to_tcp`,
+  `sockopt::tests::an_mptcp_attempt_that_fails_retries_plain_tcp_once` and
+  `sockopt::tests::mptcp_is_typed_and_reads_the_inbound_setting`.
+  `penetrate`, `receiveOriginalDestAddress` and `trustedXForwardedFor` warn and
+  fall back (`sockopt.rs` `warn_unsupported`).
 - **inbound `v6only`.** xray reads this one only on the inbound path:
   `applyInboundSocketOptions` sets `IPV6_V6ONLY`, while
   `applyOutboundSocketOptions` never touches it. It ships before the bind on
