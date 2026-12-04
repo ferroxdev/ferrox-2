@@ -263,10 +263,16 @@ fn send_as(
     Err(Denied::Challenged(406))
 }
 
+/// Whether `text` ends with `suffix` under ASCII case folding, compared in place.
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    let start = text.len().saturating_sub(suffix.len());
+    text.len() >= suffix.len() && text.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// The Firefox Accounts hosts whose edge refuses the `MozillaVPN` agent class; Remote Settings and Guardian are not among them.
 fn is_fxa_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("accounts.firefox.com")
-        || host.to_ascii_lowercase().ends_with(".accounts.firefox.com")
+        || ends_with_ignore_ascii_case(host, ".accounts.firefox.com")
 }
 
 /// The page identities that may solve a challenge for a caller: the Firefox identity matching an `FxA` call, or the reference's two-page ladder for the `MozillaVPN` agent.
@@ -328,7 +334,7 @@ fn looks_like_challenge(page: &str) -> bool {
 fn trusted_origin(origin: &str, own: &str) -> bool {
     let host = origin.strip_prefix("https://").unwrap_or(origin);
     !host.contains(':')
-        && (host.eq_ignore_ascii_case(own) || host.to_ascii_lowercase().ends_with(".firefox.com"))
+        && (host.eq_ignore_ascii_case(own) || ends_with_ignore_ascii_case(host, ".firefox.com"))
 }
 
 /// The origin a challenged body names, absolute when it carries one and the caller's own host otherwise.
@@ -1254,5 +1260,58 @@ mod tests {
             ),
         );
         assert_eq!(jar.header("vpn.mozilla.org"), None);
+    }
+}
+
+#[cfg(test)]
+mod domain_suffix_cost {
+    fn old_suffix(text: &str, suffix: &str) -> bool {
+        text.to_ascii_lowercase().ends_with(suffix)
+    }
+
+    #[inline(never)]
+    fn suffix_fast(text: &str, suffix: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(super::ends_with_ignore_ascii_case(
+                std::hint::black_box(text),
+                std::hint::black_box(suffix),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn suffix_old(text: &str, suffix: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_suffix(
+                std::hint::black_box(text),
+                std::hint::black_box(suffix),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_domain_suffix_costs_the_lowercase() {
+        let host = "edge.cdn.vpn.example.accounts.firefox.com";
+        let suffix = ".accounts.firefox.com";
+        for text in [
+            host,
+            "accounts.firefox.com",
+            ".accounts.firefox.com",
+            "firefox.com",
+            "",
+            "é.firefox.com",
+            "x.FIREFOX.com",
+        ] {
+            assert_eq!(
+                super::ends_with_ignore_ascii_case(text, suffix),
+                old_suffix(text, suffix),
+                "{text:?}"
+            );
+        }
+        assert_eq!(suffix_fast(host, suffix, 4), suffix_old(host, suffix, 4));
     }
 }

@@ -598,11 +598,14 @@ fn body_framing(headers: &[(String, String)]) -> (Option<&str>, Option<&str>) {
     let mut transfer = None;
     let mut length = None;
     for (key, value) in headers {
-        if transfer.is_none() && key.eq_ignore_ascii_case("transfer-encoding") {
-            transfer = Some(value.as_str());
-        }
-        if length.is_none() && key.eq_ignore_ascii_case("content-length") {
-            length = Some(value.as_str());
+        match key.as_bytes().first().map(u8::to_ascii_lowercase) {
+            Some(b't') if transfer.is_none() && key.eq_ignore_ascii_case("transfer-encoding") => {
+                transfer = Some(value.as_str());
+            }
+            Some(b'c') if length.is_none() && key.eq_ignore_ascii_case("content-length") => {
+                length = Some(value.as_str());
+            }
+            _ => {}
         }
         if transfer.is_some() && length.is_some() {
             break;
@@ -4536,7 +4539,7 @@ mod h2_frame_cost {
         for _ in 0..rounds {
             let mut cursor = std::io::Cursor::new(std::hint::black_box(bytes));
             super::read_h2_frame(&mut cursor, frame, len).expect("the frame");
-            total = total.wrapping_add(frame.iter().map(|byte| usize::from(*byte)).sum());
+            total = total.wrapping_add(frame.len());
         }
         total
     }
@@ -4548,21 +4551,23 @@ mod h2_frame_cost {
             let mut cursor = std::io::Cursor::new(std::hint::black_box(bytes));
             let mut frame = vec![0u8; bytes.len()];
             cursor.read_exact(&mut frame).expect("the frame");
-            total = total.wrapping_add(frame.iter().map(|byte| usize::from(*byte)).sum());
+            total = total.wrapping_add(frame.len());
         }
         total
     }
 
     #[test]
     fn the_h2_frame_buffer_holds_its_capacity() {
-        let bytes = vec![7u8; 1024];
+        let bytes = vec![7u8; 16_384];
         let mut frame = Vec::new();
         super::read_h2_frame(&mut std::io::Cursor::new(&bytes), &mut frame, bytes.len())
             .expect("the frame");
+        assert_eq!(frame.as_slice(), bytes.as_slice());
         let base = frame.as_ptr();
         let capacity = frame.capacity();
         super::read_h2_frame(&mut std::io::Cursor::new(&bytes), &mut frame, bytes.len())
             .expect("the next frame");
+        assert_eq!(frame.as_slice(), bytes.as_slice());
         assert_eq!(frame.as_ptr(), base);
         assert_eq!(frame.capacity(), capacity);
         assert_eq!(

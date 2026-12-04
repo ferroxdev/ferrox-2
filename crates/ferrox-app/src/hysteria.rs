@@ -2281,16 +2281,11 @@ fn origin_frames_its_body(raw: &[u8]) -> bool {
             };
             let name = &line[..colon];
             let value = &line[colon + 1..];
-            match name.first().map(|byte| byte.to_ascii_lowercase()) {
-                Some(b'c') => name.eq_ignore_ascii_case(b"content-length"),
-                Some(b't') => {
-                    name.eq_ignore_ascii_case(b"transfer-encoding")
-                        && value
-                            .windows(7)
-                            .any(|window| window.eq_ignore_ascii_case(b"chunked"))
-                }
-                _ => false,
-            }
+            name.eq_ignore_ascii_case(b"content-length")
+                || (name.eq_ignore_ascii_case(b"transfer-encoding")
+                    && value
+                        .windows(7)
+                        .any(|window| window.eq_ignore_ascii_case(b"chunked")))
         });
     }
 }
@@ -5077,7 +5072,15 @@ mod markup_cost {
 
     #[test]
     fn the_markup_run_costs_the_byte_walk() {
-        let escaped = "<a href=\"x\">&</a>".repeat(8);
+        let mut escaped = "safe text ".repeat(256);
+        escaped.push('&');
+        escaped.push_str(&"middle text ".repeat(128));
+        escaped.push('<');
+        escaped.push_str(&"after text ".repeat(128));
+        escaped.push('>');
+        escaped.push_str(&"tail text ".repeat(128));
+        escaped.push('"');
+        escaped.push_str(&"done text ".repeat(128));
         assert_eq!(markup_fast(&escaped, 4), markup_old(&escaped, 4));
         assert_eq!(super::html_escape(&escaped), {
             let mut out = String::new();
@@ -5196,22 +5199,25 @@ mod hop_cost {
 
     #[test]
     fn the_hop_name_costs_its_first_byte() {
-        let names = [
-            "content-length",
-            "x-cover",
-            "date",
-            "server",
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "proxy-connection",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-        ];
-        for name in names {
+        let mut owned: Vec<String> = (0..512).map(|at| format!("x-cover-{at}")).collect();
+        owned.extend(
+            [
+                "content-length",
+                "connection",
+                "keep-alive",
+                "proxy-authenticate",
+                "proxy-authorization",
+                "proxy-connection",
+                "te",
+                "trailer",
+                "transfer-encoding",
+                "upgrade",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+        for &name in &names {
             assert_eq!(super::is_hop_by_hop(name), old_is_hop_by_hop(name));
         }
         assert_eq!(hop_fast(&names, 4), hop_old(&names, 4));
@@ -5346,71 +5352,5 @@ mod request_cost {
             )
         );
         assert_eq!(request_fast(&request, 4), request_old(&request, 4));
-    }
-}
-
-#[cfg(test)]
-mod frames_cost {
-    fn old_origin_frames_its_body(raw: &[u8]) -> bool {
-        let mut rest = raw;
-        loop {
-            let Some(end) = ferrox_core::foxy::head_end(rest) else {
-                return false;
-            };
-            let head = &rest[..end];
-            if super::informational_head(head) {
-                rest = &rest[end + 4..];
-                continue;
-            }
-            return head.split(|byte| *byte == b'\n').any(|line| {
-                let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
-                    return false;
-                };
-                let name = &line[..colon];
-                let value = &line[colon + 1..];
-                name.eq_ignore_ascii_case(b"content-length")
-                    || (name.eq_ignore_ascii_case(b"transfer-encoding")
-                        && value
-                            .windows(7)
-                            .any(|window| window.eq_ignore_ascii_case(b"chunked")))
-            });
-        }
-    }
-
-    fn raw(count: usize) -> Vec<u8> {
-        let mut raw = b"HTTP/1.1 200 OK\r\n".to_vec();
-        for at in 0..count {
-            raw.extend_from_slice(format!("X-Cover-{at}: value-{at}\r\n").as_bytes());
-        }
-        raw.extend_from_slice(b"Content-Length: 4\r\n\r\nbody");
-        raw
-    }
-
-    #[inline(never)]
-    fn frames_fast(raw: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total += usize::from(super::origin_frames_its_body(std::hint::black_box(raw)));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn frames_old(raw: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total += usize::from(old_origin_frames_its_body(std::hint::black_box(raw)));
-        }
-        total
-    }
-
-    #[test]
-    fn the_body_name_costs_its_first_byte() {
-        let raw = raw(512);
-        assert_eq!(
-            super::origin_frames_its_body(&raw),
-            old_origin_frames_its_body(&raw)
-        );
-        assert_eq!(frames_fast(&raw, 4), frames_old(&raw, 4));
     }
 }
