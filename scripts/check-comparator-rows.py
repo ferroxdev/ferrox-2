@@ -20,6 +20,8 @@ from pathlib import Path
 TOLERANCE = 0.10
 # A comparator deficit only counts below the 90% floor.
 THRESHOLD = 0.90
+VENDORS = ("intel", "amd", "apple")
+FERRORX_IMPLEMENTATIONS = ("ferrox", "ferrox-splice")
 
 
 def load(path):
@@ -31,8 +33,35 @@ def load(path):
         return None
 
 
+def cpu_vendor(cells, override):
+    """The measuring host's vendor class, from --cpu-class or the bundle manifest."""
+    if override != "any":
+        if override not in VENDORS:
+            raise SystemExit(
+                f"::error::--cpu-class must be any, intel, amd or apple, got {override!r}"
+            )
+        return override
+    manifest = Path(cells).parent / "manifest.txt"
+    try:
+        lines = manifest.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if not line.startswith("cpu:"):
+            continue
+        cpu = line.partition(":")[2].lower()
+        for vendor in VENDORS:
+            if vendor in cpu:
+                return vendor
+    return None
+
+
 def load_baseline(path):
-    """(scenario, comparator) -> (filed ratio, issue)."""
+    """(scenario, comparator, vendor) -> (filed ratio, issue).
+
+    A trailing vendor field confines a row to that CPU class; a row without one
+    applies to every class, which is what older entries mean.
+    """
     filed = {}
     try:
         lines = Path(path).read_text().splitlines()
@@ -43,21 +72,47 @@ def load_baseline(path):
         if not line or line.startswith("#"):
             continue
         parts = [part.strip() for part in line.split("|")]
-        if len(parts) != 4:
+        if len(parts) not in (4, 5):
             raise SystemExit(
-                f"::error::{path}:{number}: want scenario|comparator|ratio|issue, got {line!r}"
+                f"::error::{path}:{number}: want scenario|comparator|ratio|issue[|vendor], "
+                f"got {line!r}"
             )
-        scenario, comparator, ratio, issue = parts
+        scenario, comparator, ratio, issue = parts[:4]
+        if not scenario or not comparator:
+            raise SystemExit(
+                f"::error::{path}:{number}: a baseline needs both a scenario and a comparator"
+            )
+        vendor = parts[4] if len(parts) == 5 else None
+        vendor = vendor or None
+        if vendor is not None and vendor not in VENDORS:
+            raise SystemExit(
+                f"::error::{path}:{number}: vendor {vendor!r} is not intel, amd or apple"
+            )
         try:
             value = float(ratio)
         except ValueError as exc:
             raise SystemExit(f"::error::{path}:{number}: {line!r}: {exc}") from exc
-        if not math.isfinite(value):
+        if not math.isfinite(value) or not 0.0 < value < 1.0:
             raise SystemExit(
-                f"::error::{path}:{number}: {line!r}: ratio is not finite"
+                f"::error::{path}:{number}: a filed deficit is between 0 and 1, got {ratio!r}"
             )
-        filed[(scenario, comparator)] = (value, issue)
+        key = (scenario, comparator, vendor)
+        if key in filed:
+            raise SystemExit(
+                f"::error::{path}:{number}: duplicate baseline for {scenario} / "
+                f"{comparator} / {vendor or 'any'}"
+            )
+        filed[key] = (value, issue)
     return filed
+
+
+def filed_baseline(baseline, scenario, comparator, vendor):
+    """The row that governs this host: the vendor's own, else the classless one."""
+    if vendor is not None:
+        filed = baseline.get((scenario, comparator, vendor))
+        if filed is not None:
+            return filed
+    return baseline.get((scenario, comparator, None))
 
 
 def comparator_of(label):
@@ -67,32 +122,54 @@ def comparator_of(label):
     return label.split(" vs ", 1)[1].rstrip(")").strip()
 
 
+def carried_evidence(cell):
+    """A cell with rows, or a single-engine measurement that actually ran."""
+    return bool(cell.get("rows")) or (
+        cell.get("reference") is None
+        and any(engine.get("runs") for engine in cell.get("engines") or [])
+    )
+
+
 def deficits(cells_dir):
-    """Every peer row the harness called a deficit, plus the peers it actually paired."""
+    """Every gating throughput row under its comparator, plus the comparators observed."""
     found = []
     paired = set()
+    observed = set()
     for path in sorted(Path(cells_dir).glob("*/cell.json")):
         cell = load(path)
         if cell is None:
             raise SystemExit(f"::error::{path}: a cell the matrix renders cannot be checked")
         scenario = cell.get("scenario") or path.parent.name
         for row in cell.get("rows", []):
-            if not row.get("never_below"):
-                continue
             label = str(row.get("label", ""))
+            if not label.startswith("throughput"):
+                continue
+            comparator = comparator_of(label)
+            if comparator in FERRORX_IMPLEMENTATIONS or not comparator:
+                continue
+            peer = row.get("never_below") is True
+            if not peer and row.get("gates") is not True and not row.get("filed"):
+                continue
             own = row.get("own_mib_s")
             other = row.get("comparator_mib_s")
-            ratio = row.get("ratio")
-            comparator = comparator_of(label)
-            if comparator:
+            if peer:
+                ratio = row.get("ratio")
+                deficit = row.get("deficit") is True
+            else:
+                interval = row.get("interval") or {}
+                ratio = interval.get("mid")
+                high = interval.get("high")
+                deficit = isinstance(high, (int, float)) and high < THRESHOLD
+            observed.add((scenario, comparator))
+            if peer:
                 paired.add((scenario, comparator))
-            if row.get("gates") is False:
+            if row.get("gates") is False and not row.get("filed"):
                 continue
-            if not row.get("deficit"):
+            if not deficit:
                 continue
             if isinstance(ratio, (int, float)) and ratio >= THRESHOLD:
                 continue
-            if not comparator or not isinstance(ratio, (int, float)):
+            if not isinstance(ratio, (int, float)):
                 raise SystemExit(
                     f"::error::{scenario}: a deficit row names no comparator or ratio: {label!r}"
                 )
@@ -109,7 +186,7 @@ def deficits(cells_dir):
                     "text": f"{scenario} {label}: {ratio:.2f}x of {comparator}",
                 }
             )
-    return found, paired
+    return found, paired, observed
 
 
 def worse_than_filed(ratio, filed):
@@ -117,23 +194,30 @@ def worse_than_filed(ratio, filed):
     return ratio < filed - TOLERANCE
 
 
-def report(found, paired, baseline, stream=sys.stderr):
+def report(found, observed, baseline, vendor, stream=sys.stderr):
     """Errors for new or worse deficits; warnings for filed, fixed and unpaired ones."""
     new, known, fixed, unpaired = [], [], [], []
     for hole in found:
-        filed = baseline.get((hole["scenario"], hole["comparator"]))
+        filed = filed_baseline(
+            baseline, hole["scenario"], hole["comparator"], vendor
+        )
         if filed is None or worse_than_filed(hole["ratio"], filed[0]):
             new.append(hole)
         else:
             known.append((hole, filed[1]))
     seen = {(hole["scenario"], hole["comparator"]) for hole in found}
-    for key, (ratio, issue) in sorted(baseline.items()):
-        if key in seen:
+    for key, (ratio, issue) in sorted(
+        baseline.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "")
+    ):
+        scenario, comparator, row_vendor = key
+        if row_vendor is not None and row_vendor != vendor:
             continue
-        if key in paired:
-            fixed.append((key, ratio, issue))
+        if (scenario, comparator) in seen:
+            continue
+        if (scenario, comparator) in observed:
+            fixed.append(((scenario, comparator), ratio, issue))
         else:
-            unpaired.append((key, ratio, issue))
+            unpaired.append(((scenario, comparator), ratio, issue))
     for hole in new:
         print(f"::error::per-comparator deficit: {hole['text']}", file=stream)
     for hole, issue in known:
@@ -153,14 +237,23 @@ def report(found, paired, baseline, stream=sys.stderr):
     print(
         f"per-comparator rows checked: {len(found)} "
         f"(new {len(new)}, known {len(known)}, fixed {len(fixed)}, "
-        f"unpaired {len(unpaired)}; "
+        f"unpaired {len(unpaired)}; vendor {vendor or 'any'}, "
         f"floor {THRESHOLD:.2f}, tolerance {TOLERANCE:.2f})",
         file=stream,
     )
     return 1 if new else 0
 
 
-def write_fixture(cells, scenario, comparator, ratio, deficit=True, runner_bound=False, gates=True):
+def write_fixture(
+    cells,
+    scenario,
+    comparator,
+    ratio,
+    deficit=True,
+    runner_bound=False,
+    gates=True,
+    filed=False,
+):
     own = ratio * 1000.0
     doc = {
         "scenario": scenario,
@@ -174,6 +267,7 @@ def write_fixture(cells, scenario, comparator, ratio, deficit=True, runner_bound
                 "ratio": ratio,
                 "deficit": deficit,
                 "runner_bound": runner_bound,
+                **({"filed": True} if filed else {}),
             }
         ],
     }
@@ -182,9 +276,27 @@ def write_fixture(cells, scenario, comparator, ratio, deficit=True, runner_bound
     path.write_text(json.dumps(doc))
 
 
-def run_self(cells, baseline, allow_empty=False):
+def write_reference_fixture(cells, scenario, comparator, ratio, gates=True, filed=False):
+    doc = {
+        "scenario": scenario,
+        "rows": [
+            {
+                "label": f"throughput (ferrox vs {comparator})",
+                "gates": gates,
+                "interval": {"low": ratio - 0.01, "mid": ratio, "high": ratio + 0.01},
+                **({"filed": True} if filed else {}),
+            }
+        ],
+    }
+    path = Path(cells) / scenario / "cell.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc))
+
+
+def run_self(cells, baseline, allow_empty=False, cpu_class="any"):
     command = [sys.executable, __file__, "--cells", str(cells)]
     command += ["--baseline", str(baseline)] if baseline else ["--no-baseline"]
+    command += ["--cpu-class", cpu_class]
     if allow_empty:
         command.append("--allow-empty")
     return subprocess.run(command, text=True, capture_output=True)
@@ -225,6 +337,88 @@ def selftest():
         if proc.returncode != 0:
             return f"a filed deficit failed: {proc.stderr}"
 
+        already = Path(temp) / "already"
+        write_fixture(already, "vless-raw-down-8--srv-ferrox", "zeronet", 0.24, gates=False, filed=True)
+        proc = run_self(already, baseline)
+        if proc.returncode != 0:
+            return f"a deficit the bench already filed failed: {proc.stderr}"
+        if "no longer gaps" in proc.stderr:
+            return f"a filed row was called fixed: {proc.stderr}"
+        if "known per-comparator deficit" not in proc.stderr:
+            return f"a filed row was not recognised as known: {proc.stderr}"
+
+        reference = Path(temp) / "reference"
+        write_reference_fixture(
+            reference, "tuic-raw-up-1--srv-ferrox", "sing-box", 0.24
+        )
+        proc = run_self(reference, None)
+        if proc.returncode == 0:
+            return "an unfiled reference deficit passed"
+        baseline.write_text("tuic-raw-up-1--srv-ferrox|sing-box|0.20|204\n")
+        proc = run_self(reference, baseline)
+        if proc.returncode != 0:
+            return f"a filed reference deficit failed: {proc.stderr}"
+        if "known per-comparator deficit" not in proc.stderr:
+            return f"a filed reference row was not recognised as known: {proc.stderr}"
+        baseline.write_text("tuic-raw-up-1--srv-ferrox|sing-box|0.40|204\n")
+        proc = run_self(reference, baseline)
+        if proc.returncode == 0:
+            return "a reference deficit worse than its filed ratio passed"
+
+        write_reference_fixture(
+            reference, "tuic-raw-up-1--srv-ferrox", "sing-box", 0.24, gates=False, filed=True
+        )
+        baseline.write_text("tuic-raw-up-1--srv-ferrox|sing-box|0.20|204\n")
+        proc = run_self(reference, baseline)
+        if proc.returncode != 0:
+            return f"a reference deficit the bench filed failed: {proc.stderr}"
+        if "no longer gaps" in proc.stderr:
+            return f"a filed reference row was called fixed: {proc.stderr}"
+
+        fixed_reference = Path(temp) / "fixed-reference"
+        write_reference_fixture(
+            fixed_reference, "tuic-raw-up-1--srv-xray-core", "sing-box", 0.91
+        )
+        baseline.write_text("tuic-raw-up-1--srv-xray-core|sing-box|0.20|204\n")
+        proc = run_self(fixed_reference, baseline)
+        if proc.returncode != 0:
+            return f"a fixed reference row failed: {proc.stderr}"
+        if "no longer gaps" not in proc.stderr:
+            return f"a fixed reference row was not reported: {proc.stderr}"
+
+        baseline.write_text(
+            "vless-raw-down-8--srv-ferrox|zeronet|0.20|359|intel\n"
+        )
+        proc = run_self(cells, baseline, cpu_class="intel")
+        if proc.returncode != 0:
+            return f"a filed vendor deficit failed on its own vendor: {proc.stderr}"
+        proc = run_self(cells, baseline, cpu_class="amd")
+        if proc.returncode == 0:
+            return "a vendor row governed another vendor"
+
+        baseline.write_text(
+            "vless-raw-down-8--srv-ferrox|zeronet|0.20|359\n"
+            "vless-raw-down-8--srv-ferrox|zeronet|0.40|359|intel\n"
+        )
+        proc = run_self(cells, baseline, cpu_class="intel")
+        if proc.returncode == 0:
+            return "a vendor row did not override the classless row"
+        proc = run_self(cells, baseline, cpu_class="amd")
+        if proc.returncode != 0:
+            return f"the classless row stopped governing amd: {proc.stderr}"
+
+        baseline.write_text("vless-grpc-down-8--srv-ferrox|aether|0.50|359|intel\n")
+        proc = run_self(above, baseline, cpu_class="intel")
+        if proc.returncode != 0:
+            return f"a fixed vendor row failed: {proc.stderr}"
+        if "no longer gaps" not in proc.stderr:
+            return f"a fixed vendor row was not reported: {proc.stderr}"
+        proc = run_self(above, baseline, cpu_class="amd")
+        if proc.returncode != 0:
+            return f"another vendor's fixed row failed: {proc.stderr}"
+        if "no longer gaps" in proc.stderr:
+            return f"another vendor's row was reported fixed: {proc.stderr}"
+
         baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|0.40|359\n")
         proc = run_self(cells, baseline)
         if proc.returncode == 0:
@@ -259,7 +453,7 @@ def selftest():
 
         baseline.write_text("vless-raw-down-8--srv-ferrox|zeronet|nan|359\n")
         proc = run_self(cells, baseline)
-        if proc.returncode == 0 or "not finite" not in proc.stderr:
+        if proc.returncode == 0 or "between 0 and 1" not in proc.stderr:
             return f"a non-finite baseline ratio was accepted: {proc.stderr}"
 
         blank = Path(temp) / "blank"
@@ -270,6 +464,25 @@ def selftest():
         proc = run_self(blank, None)
         if proc.returncode == 0:
             return "a cells directory whose cells carry no rows passed without --allow-empty"
+
+        measurement = Path(temp) / "measurement"
+        (measurement / "warp-gool-down-8-shard2").mkdir(parents=True)
+        (measurement / "warp-gool-down-8-shard2" / "cell.json").write_text(
+            json.dumps(
+                {
+                    "scenario": "warp-gool-down-8-shard2",
+                    "reference": None,
+                    "engines": [{"name": "ferrox", "runs": [{"repeat": 1}]}],
+                    "rows": [],
+                    "gate_passed": True,
+                }
+            )
+        )
+        proc = run_self(measurement, None)
+        if proc.returncode != 0:
+            return f"a single-engine measurement failed the comparator check: {proc.stderr}"
+        if "no per-comparator row was paired" not in proc.stderr:
+            return f"a single-engine measurement was not reported as unpaired: {proc.stderr}"
 
         no_peer = Path(temp) / "no-peer"
         (no_peer / "vless-raw-down-8--srv-ferrox").mkdir(parents=True)
@@ -319,16 +532,21 @@ def main():
         action="store_true",
         help="accept a cells directory with no paired comparator row",
     )
+    parser.add_argument(
+        "--cpu-class",
+        default="any",
+        help="pin the vendor class, or derive it from the bundle manifest (default any)",
+    )
     args = parser.parse_args()
     if not Path(args.cells).is_dir():
         parser.error(f"{args.cells} is not a directory")
     baseline = {} if args.no_baseline else load_baseline(args.baseline)
-    found, paired = deficits(args.cells)
+    found, paired, observed = deficits(args.cells)
     if not paired and not args.allow_empty:
         carried = False
         for path in Path(args.cells).glob("*/cell.json"):
             cell = load(path)
-            if cell is not None and cell.get("rows"):
+            if cell is not None and carried_evidence(cell):
                 carried = True
                 break
         if not carried:
@@ -342,7 +560,7 @@ def main():
             "names no peer, so this run gates no comparator",
             file=sys.stderr,
         )
-    return report(found, paired, baseline)
+    return report(found, observed, baseline, cpu_vendor(args.cells, args.cpu_class))
 
 
 if __name__ == "__main__":

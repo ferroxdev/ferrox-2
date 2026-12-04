@@ -172,7 +172,9 @@ jobs:
           --tier "$TIER"
           --out target/benchmark-matrix
           --only "$CELL"
+          --exact
           --no-build
+          --cpu-class "${{ inputs.cpu_class }}"
           $FLAGS
       - uses: actions/upload-artifact@v4
         if: always()
@@ -240,11 +242,11 @@ jobs:
       - name: refuse a leg that fell off its record
         if: ${{ !cancelled() }}
         shell: bash
-        run: python3 scripts/check-matrix-legs.py --cells target/benchmark-matrix/cells --baseline scripts/leg-gaps.txt
+        run: python3 scripts/check-matrix-legs.py --cells target/benchmark-matrix/cells --baseline scripts/leg-gaps.txt --cpu-class "${{ inputs.cpu_class }}"
       - name: refuse a comparator row ferrox fell below
         if: ${{ !cancelled() }}
         shell: bash
-        run: python3 scripts/check-comparator-rows.py --cells target/benchmark-matrix/cells --baseline scripts/comparator-gaps.txt
+        run: python3 scripts/check-comparator-rows.py --cells target/benchmark-matrix/cells --baseline scripts/comparator-gaps.txt --cpu-class "${{ inputs.cpu_class }}"
       - name: refuse a bundle that measured nothing
         shell: bash
         env:

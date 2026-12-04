@@ -3,7 +3,10 @@
 # decided by the harness's own `deficit` flag: the whole 95% interval is below
 # 1.00x of that comparator. A new one, or one worse than its last filed ratio by
 # more than 0.10, still fails the matrix; fixing one warns until its line goes.
-# scenario|comparator|ratio|issue, where scenario is the cell id in cell.json.
+# scenario|comparator|ratio|issue[|vendor], where scenario is the cell id in
+# cell.json and vendor is intel, amd or apple. A row without a vendor governs
+# every host; a vendor row governs only that class and wins over the classless
+# one. The bench reads this same list, so a filed deficit does not fail the cell.
 # AnyTLS, after #244 removed the per-byte queue: run 44478024143, standard, ubuntu-latest.
 # TUIC, after #252 turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: run 44533300615, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204

@@ -44,6 +44,7 @@ SETUP_CHART = "setup-latency.png"
 THROUGHPUT_ENGINES = [
     "xray-core",
     "ferrox",
+    "ferrox-splice",
     "aether",
     "xray-core-rust",
     "sing-box",
@@ -55,6 +56,7 @@ MEDIAN_METRICS = (
     "throughput_mib_s",
     "cpu_millis_per_gib",
     "rss_mib",
+    "pss_mib",
     "threads_peak",
     "startup_seconds",
     "kernel_calls_per_gib",
@@ -342,6 +344,8 @@ def wanted_charts(results, cells):
     wanted = []
     if any_metric(bulk, "rss_mib"):
         wanted.append("memory-rss.png")
+    if any_metric(bulk, "pss_mib"):
+        wanted.append("memory-pss.png")
     if any_metric(bulk, "threads_peak"):
         wanted.append("threads.png")
     if any_metric(usable.values(), "startup_seconds"):
@@ -507,7 +511,7 @@ def check_bundle_readme(path, results):
 def selftest():
     """Every chart the renderer omits is also not demanded here."""
     global failures
-    charts = ("cpu-per-gib.png", "memory-rss.png", "threads.png",
+    charts = ("cpu-per-gib.png", "memory-rss.png", "memory-pss.png", "threads.png",
               "startup.png", "ceiling.png", "binary-size.png")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -529,6 +533,7 @@ def selftest():
                 "throughput_mib_s": 50,
                 "cpu_millis_per_gib": 10,
                 "rss_mib": 100,
+                "pss_mib": 80,
                 "threads_peak": 4,
                 "startup_seconds": 0.1,
             }]}],

@@ -675,6 +675,8 @@ pub struct Server {
     pub user_millis: Option<u64>,
     pub sys_millis: Option<u64>,
     pub peak_rss_kib: u64,
+    /// The process's proportional set high-water mark, where the host reports one.
+    pub peak_pss_kib: Option<u64>,
     pub threads_peak: Option<u64>,
 }
 
@@ -686,6 +688,8 @@ pub struct Outcome {
     pub wall: Duration,
     pub setup: Vec<Setup>,
     pub peak_rss_kib: u64,
+    /// The process's proportional set high-water mark, where the host reports one.
+    pub peak_pss_kib: Option<u64>,
     pub cpu_millis: u64,
     /// The same cpu the run reports, split by what the process ran; `None` where the sampler has no split.
     pub user_millis: Option<u64>,
@@ -740,6 +744,10 @@ impl Run {
         self.outcome.peak_rss_kib as f64 / KIB
     }
 
+    pub fn pss_mib(&self) -> Option<f64> {
+        self.outcome.peak_pss_kib.map(|kib| kib as f64 / KIB)
+    }
+
     /// The server's CPU over the same bytes this run moved, so the two sides of a
     /// cell are priced against one transfer.
     pub fn server_cpu_millis_per_gib(&self) -> Option<f64> {
@@ -755,6 +763,13 @@ impl Run {
         self.outcome
             .server
             .map(|server| server.peak_rss_kib as f64 / KIB)
+    }
+
+    pub fn server_peak_pss_mib(&self) -> Option<f64> {
+        self.outcome
+            .server
+            .and_then(|server| server.peak_pss_kib)
+            .map(|kib| kib as f64 / KIB)
     }
 
     /// The run's cpu split over the bytes it moved; `None` where the sampler has no split.
@@ -808,11 +823,12 @@ impl Run {
             let mut item = Json::object();
             item.insert("elapsed_ms", Json::Num(s.elapsed_ms as f64));
             item.insert("rss_kib", Json::Num(s.rss_kib as f64));
-            item.insert("cpu_millis", Json::Num(s.cpu_millis as f64));
             let millis = |value: Option<u64>| match value {
                 Some(v) => Json::Num(v as f64),
                 None => Json::Null,
             };
+            item.insert("pss_kib", millis(s.pss_kib));
+            item.insert("cpu_millis", Json::Num(s.cpu_millis as f64));
             item.insert("user_millis", millis(s.user_millis));
             item.insert("sys_millis", millis(s.sys_millis));
             item.insert("io", io_json(s.io));
@@ -844,8 +860,9 @@ impl Run {
         root.insert("wall_seconds", Json::Num(o.wall.as_secs_f64()));
         root.insert("throughput_mib_s", Json::Num(self.throughput_mib_s()));
         root.insert("peak_rss_kib", Json::Num(o.peak_rss_kib as f64));
-        root.insert("cpu_millis", Json::Num(o.cpu_millis as f64));
         let split = |value: Option<u64>| value.map_or(Json::Null, |v| Json::Num(v as f64));
+        root.insert("peak_pss_kib", split(o.peak_pss_kib));
+        root.insert("cpu_millis", Json::Num(o.cpu_millis as f64));
         root.insert("cpu_user_millis", split(o.user_millis));
         root.insert("cpu_sys_millis", split(o.sys_millis));
         root.insert("cpu_millis_per_gib", Json::Num(self.cpu_millis_per_gib()));
@@ -898,6 +915,7 @@ impl Run {
                 .map_or(Json::Null, Json::Num),
         );
         item.insert("peak_rss_kib", Json::Num(server.peak_rss_kib as f64));
+        item.insert("peak_pss_kib", split(server.peak_pss_kib));
         item.insert(
             "threads_peak",
             match server.threads_peak {
@@ -1316,6 +1334,7 @@ fn measure_once(
             wall: wall_elapsed,
             setup: moved.setup,
             peak_rss_kib: summary.peak_rss_kib,
+            peak_pss_kib: summary.peak_pss_kib,
             cpu_millis: summary.cpu_millis,
             user_millis: summary.user_millis,
             sys_millis: summary.sys_millis,
@@ -1509,12 +1528,14 @@ fn summarise_server(samples: &[ps::Sample]) -> Server {
         user_millis: split(|s| s.user_millis),
         sys_millis: split(|s| s.sys_millis),
         peak_rss_kib: samples.iter().map(|s| s.rss_kib).max().unwrap_or_default(),
+        peak_pss_kib: samples.iter().filter_map(|s| s.pss_kib).max(),
         threads_peak: samples.iter().filter_map(|s| s.threads).max(),
     }
 }
 
 struct Summary {
     peak_rss_kib: u64,
+    peak_pss_kib: Option<u64>,
     cpu_millis: u64,
     user_millis: Option<u64>,
     sys_millis: Option<u64>,
@@ -1540,6 +1561,7 @@ fn summarise(samples: &[(Phase, ps::Sample)], moved: &Moved, startup_cpu_millis:
             .map(|(_, s)| s.rss_kib)
             .max()
             .unwrap_or_default(),
+        peak_pss_kib: samples.iter().filter_map(|(_, s)| s.pss_kib).max(),
         cpu_millis: last
             .map_or_default(|s| s.cpu_millis)
             .saturating_sub(startup_cpu_millis),
@@ -3523,6 +3545,7 @@ mod tests {
         ps::Sample {
             elapsed_ms: 0,
             rss_kib: 1024,
+            pss_kib: None,
             cpu_millis,
             user_millis: Some(cpu_millis * 2 / 3),
             sys_millis: Some(cpu_millis - cpu_millis * 2 / 3),

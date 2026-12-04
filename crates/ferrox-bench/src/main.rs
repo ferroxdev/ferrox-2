@@ -83,6 +83,9 @@ struct Args {
     no_ceiling: bool,
     keep_going: bool,
     server_pid: Option<u32>,
+    comparator_baseline: Option<String>,
+    cpu_vendor: String,
+    allow_single_engine: bool,
 }
 
 const DEFAULT_REPEATS: usize = 3;
@@ -182,6 +185,9 @@ fn parse_args() -> Args {
     let mut no_ceiling = false;
     let mut keep_going = false;
     let mut server_pid = None;
+    let mut comparator_baseline = None;
+    let mut cpu_vendor = String::from("any");
+    let mut allow_single_engine = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--reference" => declared = flag_value(&mut args, "--reference"),
@@ -267,6 +273,11 @@ fn parse_args() -> Args {
             }
             "--no-harness-ceiling" => no_ceiling = true,
             "--keep-going" => keep_going = true,
+            "--comparator-baseline" => {
+                comparator_baseline = Some(flag_value(&mut args, "--comparator-baseline"));
+            }
+            "--cpu-vendor" => cpu_vendor = flag_value(&mut args, "--cpu-vendor"),
+            "--allow-single-engine" => allow_single_engine = true,
             "--server-pid" => {
                 server_pid = Some(
                     flag_value(&mut args, "--server-pid")
@@ -316,6 +327,9 @@ fn parse_args() -> Args {
         no_ceiling,
         keep_going,
         server_pid,
+        comparator_baseline,
+        cpu_vendor,
+        allow_single_engine,
     }
 }
 
@@ -777,6 +791,7 @@ fn config_section(link: Option<&str>) -> String {
 struct Gate5 {
     report: String,
     comparison: Option<compare_process::Comparison>,
+    baseline: Option<compare_process::ComparatorBaseline>,
     engines: usize,
 }
 
@@ -790,15 +805,17 @@ fn gate5_section(args: &Args) -> Result<Gate5, String> {
         return Ok(Gate5 {
             report: String::new(),
             comparison: None,
+            baseline: None,
             engines: 0,
         });
     }
-    if args.engines.len() < 2 {
+    if args.engines.len() < 2 && !args.allow_single_engine {
         return Err(
             "gate 5 needs at least two --engine arguments to have something to \
              compare against; one engine is a measurement, not a comparison. Gates \
              3 to 11 are a bare run's to measure; run `ferrox-bench` with no \
-             `--engine` for them."
+             `--engine` for them, or pass `--allow-single-engine` for a ferrox-only \
+             measurement."
                 .to_owned(),
         );
     }
@@ -850,24 +867,31 @@ fn gate5_section(args: &Args) -> Result<Gate5, String> {
         scenario: args.scenario.clone(),
         server_pid: args.server_pid,
     };
+    let baseline = args
+        .comparator_baseline
+        .as_deref()
+        .map(|path| compare_process::ComparatorBaseline::load(Path::new(path), &args.cpu_vendor))
+        .transpose()?;
     let comparison = compare_process::run(
         &engines,
         &workload,
         args.repeats,
         Path::new(&args.output_dir),
         !args.no_ceiling,
+        args.allow_single_engine,
     )
     .map_err(|e| e.to_string())?;
-    let report = comparison.report();
+    let report = comparison.report_with_baseline(baseline.as_ref());
     if let Some(path) = &args.json_report {
         let document = comparison
-            .comparison_json(&args.scenario)
+            .comparison_json_with_baseline(&args.scenario, baseline.as_ref())
             .map_err(|e| format!("--json-report: {e}"))?;
         std::fs::write(path, document).map_err(|e| format!("--json-report: {e}"))?;
     }
     Ok(Gate5 {
         report,
         comparison: Some(comparison),
+        baseline,
         engines: engines.len(),
     })
 }
@@ -1114,7 +1138,7 @@ fn main() {
 
 fn assert_gate5(gate5: &Gate5, shapes: usize, keep_going: bool, codec: bool) -> bool {
     if let Some(comparison) = &gate5.comparison {
-        let gate = comparison.gate();
+        let gate = comparison.gate_with_baseline(gate5.baseline.as_ref());
         // A lost repeat is not a measured regression: when rows are unproven because runs never landed, the panic names that, beside the rows, so the claim matches what ran.
         let mut report = gate.lines.join("\n");
         if !comparison.failures.is_empty() {

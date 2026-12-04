@@ -190,6 +190,29 @@ impl Gate {
         }
     }
 
+    /// A single-engine cell is a measurement, not a comparison: it has no second engine to pair against, so it is reported as measured rather than failed for a missing pair. It still has to land every repeat, because a missing repeat is missing data.
+    pub fn measurement_only(reference: &str, landed: usize, repeats: usize) -> Self {
+        if landed == repeats {
+            Self {
+                passed: true,
+                lines: vec![format!(
+                    "measurement only: `{reference}` landed all {repeats} repeat(s) with no \
+                     comparator in this cell, so the row is measured, not gated against a \
+                     second engine"
+                )],
+            }
+        } else {
+            Self {
+                passed: false,
+                lines: vec![format!(
+                    "measurement incomplete: `{reference}` landed {landed} of {repeats} \
+                     repeat(s) with no comparator in this cell; missing repeats are missing \
+                     data, not a pass"
+                )],
+            }
+        }
+    }
+
     pub fn no_gated_row(rows: usize) -> Self {
         Self {
             passed: false,
@@ -267,7 +290,13 @@ impl Against {
         interval.is_some_and(|i| self.below() && !self.runner_bound() && i.high < 1.0)
     }
 
-    fn line(&self, label: &str, interval: Option<Interval>, gates: bool) -> (bool, String) {
+    fn line(
+        &self,
+        label: &str,
+        interval: Option<Interval>,
+        gates: bool,
+        filed: bool,
+    ) -> (bool, String) {
         let Some(interval) = interval else {
             return (
                 false,
@@ -298,6 +327,9 @@ impl Against {
             let tail = if gates {
                 "The whole interval is under the ratio rule's 1.00x floor, so a comparator's \
                  median above this engine's is a defect to root-cause, not a variance to note"
+            } else if filed {
+                "This deficit is filed for this CPU vendor and is no worse than its recorded \
+                 ratio, so the verdict is published and does not decide the job"
             } else {
                 "This is an opt-in comparator, so the verdict is published and does not decide \
                  the job"
@@ -341,6 +373,7 @@ impl Against {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub label: String,
@@ -352,6 +385,8 @@ pub struct Row {
     pub unpriced: bool,
     /// Set on a row that prices the engine under test against another comparator engine.
     pub against: Option<Against>,
+    /// A filed comparator deficit for this CPU vendor, no worse than its record: published, not gated.
+    pub filed: bool,
 }
 
 impl Row {
@@ -368,6 +403,7 @@ impl Row {
             runner_blamed: false,
             unpriced: false,
             against: None,
+            filed: false,
         }
     }
 
@@ -384,6 +420,7 @@ impl Row {
             runner_blamed: false,
             unpriced: false,
             against: None,
+            filed: false,
         }
     }
 
@@ -427,6 +464,13 @@ impl Row {
         self.gates = false;
         self
     }
+
+    /// A deficit already filed for this vendor: published, and waived only while it is no worse.
+    pub fn filed(mut self) -> Self {
+        self.gates = false;
+        self.filed = true;
+        self
+    }
 }
 
 /// Why a reported row does not decide the job, and why an inconclusive one may not be the engines'
@@ -434,6 +478,10 @@ impl Row {
 fn report_note(row: &Row, verdict: &Verdict) -> String {
     let mut note = if row.gates {
         String::new()
+    } else if row.filed {
+        " — reported, not gated: this deficit is filed in scripts/comparator-gaps.txt \
+         for this CPU vendor and is no worse than its recorded ratio"
+            .to_owned()
     } else if row.unpriced {
         format!(
             " — reported, not gated: pricing a per-GiB rate takes {} ms of cpu, so that \
@@ -473,7 +521,7 @@ pub fn gate_rows(rows: &[Row]) -> Gate {
     }
     for row in rows {
         if let Some(against) = row.against {
-            let (ok, line) = against.line(&row.label, row.interval, row.gates);
+            let (ok, line) = against.line(&row.label, row.interval, row.gates, row.filed);
             if row.gates {
                 passed &= ok;
             }
