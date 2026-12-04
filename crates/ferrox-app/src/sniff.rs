@@ -1164,7 +1164,8 @@ mod lower_domain_cost {
     fn lower_fast(domain: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(super::lower_domain(std::hint::black_box(domain)).len());
+            let lower = std::hint::black_box(super::lower_domain(std::hint::black_box(domain)));
+            total = total.wrapping_add(lower.as_ref().len());
         }
         total
     }
@@ -1173,7 +1174,8 @@ mod lower_domain_cost {
     fn lower_old(domain: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(old_lower(std::hint::black_box(domain)).len());
+            let lower = std::hint::black_box(old_lower(std::hint::black_box(domain)));
+            total = total.wrapping_add(lower.len());
         }
         total
     }
@@ -1188,6 +1190,6 @@ mod lower_domain_cost {
                 "{text:?}"
             );
         }
-        assert_eq!(lower_fast(domain, 4), lower_old(domain, 4));
+        assert_eq!(lower_fast(domain, 4096), lower_old(domain, 4096));
     }
 }

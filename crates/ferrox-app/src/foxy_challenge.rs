@@ -142,6 +142,7 @@ impl Jar {
 
     /// Every `Set-Cookie` in a reply, as `name=value` pairs with their domains.
     pub(crate) fn absorb(&mut self, host: &str, reply: &Reply) {
+        let response_host = host.to_ascii_lowercase();
         for value in reply
             .headers
             .iter()
@@ -152,7 +153,6 @@ impl Jar {
             let Some((name, value)) = pair.next().unwrap_or_default().split_once('=') else {
                 continue;
             };
-            let response_host = host.to_ascii_lowercase();
             let mut named_domain = None;
             let mut max_age = None;
             let mut expires = None;
@@ -178,7 +178,7 @@ impl Jar {
             let domain = named_domain.unwrap_or_else(|| response_host.clone());
             // A Domain attribute may name the response host or one of its parents, but not a public suffix like `com`.
             if domain != response_host
-                && !(domain.contains('.') && response_host.ends_with(&format!(".{domain}")))
+                && !(domain.contains('.') && host_in_domain(&response_host, &domain))
             {
                 continue;
             }
@@ -1375,6 +1375,62 @@ mod host_domain_cost {
         assert_eq!(
             domain_fast(host, domain, 4096),
             domain_old(host, domain, 4096)
+        );
+    }
+}
+
+#[cfg(test)]
+mod cookie_domain_cost {
+    fn old_match(host: &str, domains: &[&str], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for domain in std::hint::black_box(domains) {
+                let response_host = host.to_ascii_lowercase();
+                let domain = domain.to_ascii_lowercase();
+                total = total.wrapping_add(usize::from(
+                    domain != response_host
+                        && !(domain.contains('.')
+                            && response_host.ends_with(&format!(".{domain}"))),
+                ));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn cookie_fast(host: &str, domains: &[&str], rounds: usize) -> usize {
+        let mut total = 0usize;
+        let response_host = host.to_ascii_lowercase();
+        for _ in 0..rounds {
+            for domain in std::hint::black_box(domains) {
+                let domain = domain.to_ascii_lowercase();
+                total = total.wrapping_add(usize::from(
+                    domain != response_host
+                        && !(domain.contains('.')
+                            && super::host_in_domain(&response_host, &domain)),
+                ));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn cookie_old(host: &str, domains: &[&str], rounds: usize) -> usize {
+        old_match(std::hint::black_box(host), domains, rounds)
+    }
+
+    #[test]
+    fn the_cookie_domains_cost_the_host_copy() {
+        let host = "edge.cdn.accounts.firefox.com";
+        let domains = [
+            "accounts.firefox.com",
+            "cdn.accounts.firefox.com",
+            "firefox.com",
+            "example.com",
+        ];
+        assert_eq!(
+            cookie_fast(host, &domains, 4096),
+            cookie_old(host, &domains, 4096)
         );
     }
 }

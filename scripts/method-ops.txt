@@ -512,8 +512,6 @@ carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  fer
 carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  ferrox_app::hysteria::markup_cost::markup_old
 carrier-hysteria  hysteria::request_cost::the_header_append_costs_the_format  ferrox_app::hysteria::request_cost::request_fast
 carrier-hysteria  hysteria::request_cost::the_header_append_costs_the_format  ferrox_app::hysteria::request_cost::request_old
-carrier-hysteria  hysteria::hop_cost::the_hop_name_costs_its_first_byte  ferrox_app::hysteria::hop_cost::hop_fast
-carrier-hysteria  hysteria::hop_cost::the_hop_name_costs_its_first_byte  ferrox_app::hysteria::hop_cost::hop_old
 engine-api  xray_pb::header_line_cost::the_header_line_costs_the_format  ferrox_app::xray_pb::header_line_cost::line_fast
 engine-api  xray_pb::header_line_cost::the_header_line_costs_the_format  ferrox_app::xray_pb::header_line_cost::line_old
 tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_collect  ferrox_core::tls::shaped::server::group_cost::group_fast
@@ -526,3 +524,5 @@ engine-sniffing-http-tls-quic-fakedns  sniff::lower_domain_cost::the_lowercase_d
 engine-sniffing-http-tls-quic-fakedns  sniff::lower_domain_cost::the_lowercase_domain_costs_the_copy  ferrox_app::sniff::lower_domain_cost::lower_old
 carrier-foxy  foxy_challenge::host_domain_cost::the_parent_domain_costs_the_format  ferrox_app::foxy_challenge::host_domain_cost::domain_fast
 carrier-foxy  foxy_challenge::host_domain_cost::the_parent_domain_costs_the_format  ferrox_app::foxy_challenge::host_domain_cost::domain_old
+carrier-foxy  foxy_challenge::cookie_domain_cost::the_cookie_domains_cost_the_host_copy  ferrox_app::foxy_challenge::cookie_domain_cost::cookie_fast
+carrier-foxy  foxy_challenge::cookie_domain_cost::the_cookie_domains_cost_the_host_copy  ferrox_app::foxy_challenge::cookie_domain_cost::cookie_old

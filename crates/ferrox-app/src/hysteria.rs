@@ -2239,28 +2239,23 @@ fn is_credential_header(name: &str) -> bool {
 }
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
-#[inline(always)]
 fn is_hop_by_hop(name: &str) -> bool {
-    match name
-        .as_bytes()
-        .first()
-        .map(|byte| byte.to_ascii_lowercase())
-    {
-        Some(b'c') => name.eq_ignore_ascii_case("connection"),
-        Some(b'k') => name.eq_ignore_ascii_case("keep-alive"),
-        Some(b'p') => {
-            name.eq_ignore_ascii_case("proxy-authenticate")
-                || name.eq_ignore_ascii_case("proxy-authorization")
-                || name.eq_ignore_ascii_case("proxy-connection")
+    for hop in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        if name.eq_ignore_ascii_case(hop) {
+            return true;
         }
-        Some(b't') => {
-            name.eq_ignore_ascii_case("te")
-                || name.eq_ignore_ascii_case("trailer")
-                || name.eq_ignore_ascii_case("transfer-encoding")
-        }
-        Some(b'u') => name.eq_ignore_ascii_case("upgrade"),
-        _ => false,
     }
+    false
 }
 
 /// Reads an origin's whole HTTP/1.1 reply to its close, then reduces it to status, headers, and body; the buffered bytes stop at the cover's cap so a runaway origin never exhausts memory.
@@ -5152,76 +5147,6 @@ mod fields_cost {
         let headers = headers(512);
         assert_eq!(super::response_fields(&headers), old_fields(&headers));
         assert_eq!(fields_fast(&headers, 4), fields_old(&headers, 4));
-    }
-}
-
-#[cfg(test)]
-mod hop_cost {
-    #[inline(always)]
-    fn old_is_hop_by_hop(name: &str) -> bool {
-        for hop in [
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "proxy-connection",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-        ] {
-            if name.eq_ignore_ascii_case(hop) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline(never)]
-    fn hop_fast(name: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total += usize::from(super::is_hop_by_hop(std::hint::black_box(name)));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn hop_old(name: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total += usize::from(old_is_hop_by_hop(std::hint::black_box(name)));
-        }
-        total
-    }
-
-    #[test]
-    fn the_hop_name_costs_its_first_byte() {
-        let mut owned: Vec<String> = (0..512).map(|at| format!("x-cover-{at}")).collect();
-        owned.extend(
-            [
-                "content-length",
-                "connection",
-                "keep-alive",
-                "proxy-authenticate",
-                "proxy-authorization",
-                "proxy-connection",
-                "te",
-                "trailer",
-                "transfer-encoding",
-                "upgrade",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        let names: Vec<&str> = owned.iter().map(String::as_str).collect();
-        for &name in &names {
-            assert_eq!(super::is_hop_by_hop(name), old_is_hop_by_hop(name));
-        }
-        assert_eq!(
-            hop_fast("x-cover-header", 4096),
-            hop_old("x-cover-header", 4096)
-        );
     }
 }
 
