@@ -92,7 +92,7 @@ jobs:
           PROFILE_SERVER: ${{ inputs.engine }}
         run: |
           PROFILE_DIR="$PWD/profile" timeout --kill-after=30s 900 ./scripts/run-benchmark-matrix.sh \
-            --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,aether \
+            --tier "$TIER" --only "$CELL" --engines xray-core \
             --repeats 3 --no-build --out profile/out || true
           ls -la profile profile/out/cells 2>/dev/null || true
           sampled=0
@@ -126,6 +126,7 @@ jobs:
               --sort symbol --percent-limit 0.5 > "$base.symbols.txt" 2>&1 || true
           done
           cp /tmp/relay-stat.log profile/relay-stat.log 2>/dev/null || true
+          cp /tmp/stack-stat.log profile/stack-stat.log 2>/dev/null || true
           du -sh profile || true
       - uses: actions/upload-artifact@v4
         if: always()

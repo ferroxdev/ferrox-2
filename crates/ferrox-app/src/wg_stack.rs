@@ -1529,6 +1529,49 @@ fn retire(
 
 /// Run the server stack until its inbound is dropped.
 #[allow(clippy::needless_pass_by_value)]
+static STACK_UP_BYTES: AtomicU64 = AtomicU64::new(0);
+static STACK_UP_CANTSEND: AtomicU64 = AtomicU64::new(0);
+static STACK_TX_BYTES: AtomicU64 = AtomicU64::new(0);
+static STACK_TX_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static STACK_STATS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn stack_stats_start() {
+    if STACK_STATS.set(()).is_err() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("ferrox-stack-stat".into())
+        .spawn(|| {
+            use std::io::Write;
+            let mut last = (0u64, 0u64, 0u64, 0u64);
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let now = (
+                    STACK_UP_BYTES.load(Ordering::Relaxed),
+                    STACK_UP_CANTSEND.load(Ordering::Relaxed),
+                    STACK_TX_BYTES.load(Ordering::Relaxed),
+                    STACK_TX_BLOCKED.load(Ordering::Relaxed),
+                );
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("/tmp/stack-stat.log")
+                    .and_then(|mut file| {
+                        writeln!(
+                            file,
+                            "up_bytes={} cansend_false={} tx_bytes={} tx_blocked={}",
+                            now.0 - last.0,
+                            now.1 - last.1,
+                            now.2 - last.2,
+                            now.3 - last.3,
+                        )
+                    });
+                last = now;
+            }
+        })
+        .ok();
+}
+
 pub(crate) fn server(
     config: DeviceConfig,
     to_tunnel: impl Into<ToTunnel>,
@@ -1540,6 +1583,7 @@ pub(crate) fn server(
 ) {
     let mut stack = ServerStack::new(&config, to_tunnel, out, headroom);
     stack.device.recycle = recycle;
+    stack_stats_start();
     loop {
         if stop
             .as_ref()
@@ -2282,9 +2326,13 @@ impl ServerStack {
                 break;
             };
             lower_syn_ack_mss(&mut packet, self.headroom, self.mtu);
+            let len = packet.len() as u64;
             match try_send_packet(&self.to_tunnel, packet, self.headroom, self.fragment) {
-                Flush::Sent => {}
+                Flush::Sent => {
+                    STACK_TX_BYTES.fetch_add(len, Ordering::Relaxed);
+                }
                 Flush::Blocked(packet) => {
+                    STACK_TX_BLOCKED.fetch_add(1, Ordering::Relaxed);
                     self.device.tx.push_front(packet);
                     break;
                 }
@@ -2479,7 +2527,10 @@ fn upload(socket: &mut TcpSocket, local: &mut impl Read) -> Result<Up, SendError
         }
         match local.read(data) {
             Ok(0) => (0, Up::Closed),
-            Ok(n) => (n, Up::Wrote(n)),
+            Ok(n) => {
+                STACK_UP_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                (n, Up::Wrote(n))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (0, Up::Idle),
             Err(_) => (0, Up::Failed),
         }
@@ -2578,6 +2629,9 @@ fn pump(flow: &mut Flow, sockets: &mut SocketSet<'_>, up_ready: bool) -> bool {
         }
     }
 
+    if up_ready && !socket.can_send() {
+        STACK_UP_CANTSEND.fetch_add(1, Ordering::Relaxed);
+    }
     let mut bursts = 0;
     while bursts < UP_BURST && !flow.up_eof && socket.can_send() {
         if flow.up_pending() {
