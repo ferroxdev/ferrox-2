@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(
             inodes_in(
                 &table,
-                &format!("{}:1F90", "0".repeat(32)),
+                "00000000000000000000000000000001:1F90",
                 Some(":1F90"),
                 Some(32)
             )
