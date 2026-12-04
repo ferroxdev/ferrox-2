@@ -58,6 +58,56 @@ CASES = [
 ]
 
 
+def check_binary_resolution(root: pathlib.Path) -> int:
+    tree = root / "binary-resolution"
+    dist = tree / "dist"
+    dist.mkdir(parents=True)
+    shutil.copy2(CLI, dist / "ferrox-cli.sh")
+    for profile in ("release", "debug"):
+        binary = tree / "target" / profile / "ferrox-app"
+        binary.parent.mkdir(parents=True)
+        binary.write_text(f"#!/bin/sh\necho ferrox-app {profile}\n")
+        binary.chmod(0o755)
+    fakebin = tree / "bin"
+    fakebin.mkdir()
+    marker = tree / "cargo-called"
+    cargo = fakebin / "cargo"
+    cargo.write_text('#!/bin/sh\n: > "$CARGO_MARKER"\nsleep 30\n')
+    cargo.chmod(0o755)
+
+    env = dict(os.environ)
+    env.pop("FERROX_BIN", None)
+    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+    env["FERROX_CONF_DIR"] = str(tree / "conf")
+    env["FERROX_STATE_DIR"] = str(tree / "state")
+    env["CARGO_MARKER"] = str(marker)
+    try:
+        run = subprocess.run(
+            [dist / "ferrox-cli.sh", "version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            "check-cli-args: binary resolution waited for cargo despite a warm target",
+            file=sys.stderr,
+        )
+        return 1
+    output = run.stdout + run.stderr
+    if run.returncode != 0 or "ferrox-app release" not in output:
+        print("check-cli-args: binary resolution did not pick the release binary", file=sys.stderr)
+        print(output, file=sys.stderr)
+        return 1
+    if marker.exists():
+        print("check-cli-args: binary resolution invoked cargo", file=sys.stderr)
+        return 1
+    print("check-cli-args: binary resolution skipped cargo")
+    return 0
+
+
 def main() -> int:
     root = pathlib.Path(tempfile.mkdtemp(prefix="ferrox-cli-args-"))
     atexit.register(shutil.rmtree, root, True)
@@ -130,6 +180,8 @@ def main() -> int:
             print(f"check-cli-args: {label} must be accepted", file=sys.stderr)
             print(run.stdout + run.stderr, file=sys.stderr)
             return 1
+    if check_binary_resolution(root) != 0:
+        return 1
     print(
         f"check-cli-args: {len(CASES)} refusal(s),"
         f" {len(accepted)} accepted, no hang"
