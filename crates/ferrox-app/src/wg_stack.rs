@@ -2442,15 +2442,19 @@ impl ServerStack {
             };
             let out = self.out.clone();
             let stopping = Arc::clone(&self.stopping);
-            let dialer = crate::proxy::device_dial(&out);
+            // A lane the rules pick by the client's own addresses or process keeps the relay, which resolves it with the client in hand.
+            let dialer = (!self.out.needs_the_client()).then(|| crate::proxy::device_dial(&out));
             let tx = self.dial_tx.clone();
             // The worker reports before it relays, so a direct lane installs its origin into the flow and the relay clears the pending bit before draining the loopback.
             self.workers.push(std::thread::spawn(move || {
                 let asked = Destination::Address(destination);
                 let target = Destination::Address(dial);
-                let direct = match dialer(&asked, &target, Arc::clone(&stopping)) {
-                    crate::tun::DialOutcome::Direct(stream) => Some(stream),
-                    _ => None,
+                let direct = match dialer {
+                    Some(dialer) => match dialer(&asked, &target, Arc::clone(&stopping)) {
+                        crate::tun::DialOutcome::Direct(stream) => Some(stream),
+                        _ => None,
+                    },
+                    None => None,
                 };
                 let Some(stream) = direct else {
                     let _ = tx.send((handle, None));

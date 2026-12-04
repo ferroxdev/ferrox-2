@@ -3726,6 +3726,12 @@ pub(crate) enum Outbound {
 }
 
 impl Outbound {
+    /// Whether the rules match on the connection's own addresses or process. A front that dials
+    /// before the first byte cannot supply them, so it must keep the relay for such a lane.
+    pub(crate) fn needs_the_client(&self) -> bool {
+        matches!(self, Self::Route(plan) if plan.source_known)
+    }
+
     /// The edge this outbound dials, borrowed straight from the configured parts — no address `String` is cloned and no `host:port` is re-serialised per flow to be taken apart again by the same read.
     fn edge(&self) -> Option<SocketAddr> {
         match self {
