@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 const CURVES: [u16; 3] = [0x001d, 0x0017, 0x0018];
 
 /// The group a listener picks: its configured order restricted to the TLS 1.2 curves this engine
-/// carries and to what the hello offered, or the stock order when the config names none it carries.
+/// carries and to what the hello offered, or the stock order when the config names no curves.
 fn server_group(curves: &[u16], offered: &[u16]) -> Option<u16> {
     let wants = |group: &u16| offered.is_empty() || offered.contains(group);
     let named: Vec<u16> = curves
@@ -27,7 +27,7 @@ fn server_group(curves: &[u16], offered: &[u16]) -> Option<u16> {
         .copied()
         .filter(|group| CURVES.contains(group))
         .collect();
-    if named.is_empty() {
+    if curves.is_empty() {
         CURVES.iter().find(|group| wants(group)).copied()
     } else {
         named.into_iter().find(|group| wants(group))
@@ -1047,8 +1047,8 @@ fn ecdsa(id: u16) -> bool {
 }
 
 /// Whether a suite can key the leaf; an ECDHE suite needs a usable TLS 1.2 group.
-fn suite_key_ok(id: u16, rsa: bool, _ecdhe_ok: bool) -> bool {
-    ecdsa(id) != rsa
+fn suite_key_ok(id: u16, rsa: bool, ecdhe_ok: bool) -> bool {
+    ecdsa(id) != rsa && (ecdhe_ok || Suite::from_id(id).is_some_and(Suite::is_rsa))
 }
 
 /// The certificate's first signature scheme the client offered, in the order a Go server tries them.
