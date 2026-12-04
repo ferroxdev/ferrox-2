@@ -240,7 +240,7 @@ impl Flow {
 
 impl Drop for Flow {
     fn drop(&mut self) {
-        let _ = &self.id;
+        self.close_inner();
     }
 }
 
@@ -294,7 +294,7 @@ impl UdpFlow {
 
 impl Drop for UdpFlow {
     fn drop(&mut self) {
-        let _ = &self.id;
+        self.close_inner();
     }
 }
 
@@ -830,7 +830,13 @@ pub(crate) struct Manager {
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        let _ = &self.carriers;
+        let carriers = match self.carriers.get_mut() {
+            Ok(carriers) => std::mem::take(carriers),
+            Err(poisoned) => std::mem::take(poisoned.into_inner()),
+        };
+        for carrier in carriers {
+            carrier.retire();
+        }
     }
 }
 

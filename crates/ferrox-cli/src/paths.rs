@@ -134,7 +134,10 @@ fn home() -> PathBuf {
 }
 
 fn absolute_root(dir: PathBuf) -> PathBuf {
-    dir
+    if dir.is_absolute() || dir.as_os_str().is_empty() {
+        return dir;
+    }
+    std::path::absolute(&dir).unwrap_or(dir)
 }
 
 fn conf_root() -> PathBuf {

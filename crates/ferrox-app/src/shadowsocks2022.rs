@@ -2437,7 +2437,7 @@ fn note_source(
     if !fresh_relay(relay_psk, header) {
         return false;
     }
-    if client_of.len() >= 4096 {
+    if !client_of.contains_key(&session) && client_of.len() >= 4096 {
         return false;
     }
     client_of.insert(session, src);

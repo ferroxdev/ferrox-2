@@ -809,9 +809,7 @@ fn round_trip(
     let status = status_code(&head[start..end])
         .ok_or_else(|| "the response has no status code".to_owned())?;
     let already = head.len() - end;
-    if let Some(content) = content_length(&head[start..end])
-        && content > 0
-    {
+    if let Some(content) = content_length(&head[start..end]) {
         let mut left = content.saturating_sub(already);
         let mut buf = [0u8; 4096];
         while left > 0 {
