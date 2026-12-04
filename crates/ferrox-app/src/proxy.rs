@@ -38961,7 +38961,18 @@ pub(crate) fn relay_upgraded(
     }
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
-    relay_handoff(client, target);
+    // EXPERIMENT: force the userspace copy for the server reply instead of the splice pump.
+    match (
+        client.try_clone(),
+        target.try_clone(),
+        target.try_clone(),
+        client.try_clone(),
+    ) {
+        (Ok(client_read), Ok(target_read), Ok(target_write), Ok(client_write)) => {
+            relay_owned(client_read, target_write, target_read, client_write, None);
+        }
+        _ => relay_handoff(client, target),
+    }
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
