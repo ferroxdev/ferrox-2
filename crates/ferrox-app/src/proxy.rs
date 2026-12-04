@@ -2580,7 +2580,11 @@ fn dial_from_stopping(
         Ok((std::net::TcpStream::from(socket), armed))
     };
     match dial_once(mptcp, timeout) {
-        Err(error) if mptcp && error.kind() != std::io::ErrorKind::Interrupted => {
+        Err(error)
+            if mptcp
+                && cfg!(target_os = "linux")
+                && error.kind() != std::io::ErrorKind::Interrupted =>
+        {
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() {
                 Err(error)

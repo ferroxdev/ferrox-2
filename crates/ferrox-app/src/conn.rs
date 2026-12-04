@@ -3186,7 +3186,7 @@ impl Listener {
             socket.listen(1024)?;
             Ok(Listener::Tcp(std::net::TcpListener::from(socket)))
         };
-        crate::sockopt::mptcp_fallback(mptcp, bind_once)
+        crate::sockopt::mptcp_fallback(mptcp && cfg!(target_os = "linux"), bind_once)
     }
 
     /// The socket address a TCP listener holds. A Unix listener has no port to report, so it

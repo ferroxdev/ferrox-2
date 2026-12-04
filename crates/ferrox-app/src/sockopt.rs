@@ -939,7 +939,7 @@ impl SocketOptions {
             Ok(TcpStream::from(socket))
         };
         match connect_once(self.mptcp, timeout) {
-            Err(error) if self.mptcp => {
+            Err(error) if self.mptcp && cfg!(target_os = "linux") => {
                 let left = timeout.saturating_sub(started.elapsed());
                 if left.is_zero() {
                     Err(error)
@@ -1249,7 +1249,7 @@ pub(crate) fn bind_tcp(addr: SocketAddr, v6_only: bool, mptcp: bool) -> io::Resu
         socket.listen(1024)?;
         Ok(TcpListener::from(socket))
     };
-    mptcp_fallback(mptcp, bind_once)
+    mptcp_fallback(mptcp && cfg!(target_os = "linux"), bind_once)
 }
 
 /// The same bind for a text address a config names, resolving it the way the reference does.
