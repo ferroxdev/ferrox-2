@@ -290,6 +290,7 @@ struct ListenerInner {
     feed_done: Mutex<bool>,
     feed_cv: Condvar,
     addr: SocketAddr,
+    sock: Arc<UdpSocket>,
 }
 
 impl std::fmt::Debug for Listener {
@@ -307,6 +308,9 @@ impl Listener {
     #[allow(clippy::too_many_lines)]
     pub fn with_socket(sock: UdpSocket, config: Config) -> io::Result<Self> {
         let local = sock.local_addr()?;
+        sock.set_nonblocking(false)?;
+        arm_timeouts(&sock)?;
+        let sock = Arc::new(sock);
         let inner = Arc::new(ListenerInner {
             sessions: Mutex::new(HashMap::new()),
             ready: Mutex::new(VecDeque::new()),
@@ -318,10 +322,9 @@ impl Listener {
             feed_done: Mutex::new(false),
             feed_cv: Condvar::new(),
             addr: local,
+            sock: Arc::clone(&sock),
         });
         let sock_r = sock;
-        sock_r.set_nonblocking(false)?;
-        arm_timeouts(&sock_r)?;
         let weak = Arc::downgrade(&inner);
         thread::spawn(move || {
             let mut buf = datagram_room();
@@ -367,9 +370,7 @@ impl Listener {
                         if terminates {
                             continue;
                         }
-                        let Ok(sock_w) = sock_r.try_clone() else {
-                            continue;
-                        };
+                        let sock_w = Arc::clone(&sock_r);
                         let writer: Writer = if inner.config.mask.is_empty() {
                             Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
                         } else {
@@ -914,14 +915,14 @@ mod tests {
     #[test]
     fn the_listener_arms_a_send_timeout_on_its_socket() {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
-        let probe = sock.try_clone().expect("clone");
-        assert!(
-            probe.write_timeout().expect("timeout").is_none(),
-            "the caller's socket starts without a send deadline"
-        );
         let listener = Listener::with_socket(sock, Config::default()).expect("listener");
         assert!(
-            probe.write_timeout().expect("timeout").is_some(),
+            listener
+                .inner
+                .sock
+                .write_timeout()
+                .expect("timeout")
+                .is_some(),
             "the feed must not block the shared scheduler on a send"
         );
         listener.close();
