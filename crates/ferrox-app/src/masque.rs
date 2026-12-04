@@ -2970,10 +2970,11 @@ fn send_datagram(conn: &mut QuicheConnection, stream: u64, packet: &[u8]) -> Emi
 fn pair_h2_ephemeral(
     address: &str,
     v6_only: bool,
+    mptcp: bool,
 ) -> std::io::Result<(UdpSocket, SocketAddr, Option<TcpListener>)> {
     let mut tries = 0;
     loop {
-        let listener = crate::sockopt::bind_tcp_address(address, v6_only)?;
+        let listener = crate::sockopt::bind_tcp_address(address, v6_only, mptcp)?;
         let local = listener.local_addr()?;
         match lane_udp_bind(&local.to_string(), v6_only) {
             Ok(sock) => return Ok((sock, local, Some(listener))),
@@ -3073,8 +3074,12 @@ pub(crate) fn serve_inbound(
         .sockopt
         .as_deref()
         .is_some_and(crate::sockopt::SocketOptions::v6_only);
+    let mptcp = spec
+        .sockopt
+        .as_deref()
+        .is_some_and(crate::sockopt::SocketOptions::tcp_mptcp);
     let paired = if tcp && address.ends_with(":0") {
-        pair_h2_ephemeral(address, v6_only).ok()
+        pair_h2_ephemeral(address, v6_only, mptcp).ok()
     } else {
         None
     };
@@ -3087,7 +3092,7 @@ pub(crate) fn serve_inbound(
             .local_addr()
             .map_err(|error| format!("masque `{address}` has no local address: {error}"))?;
         let h2_listener = if tcp {
-            match crate::sockopt::bind_tcp(local, v6_only) {
+            match crate::sockopt::bind_tcp(local, v6_only, mptcp) {
                 Ok(listener) => Some(listener),
                 Err(error) if crate::proxy::binding_is_fallible() => {
                     return Err(format!("cannot bind masque tcp `{local}`: {error}"));
@@ -3193,7 +3198,11 @@ fn serve_cleartext_inbound(
         .sockopt
         .as_deref()
         .is_some_and(crate::sockopt::SocketOptions::v6_only);
-    let listener = crate::sockopt::bind_tcp_address(address, v6_only)
+    let mptcp = spec
+        .sockopt
+        .as_deref()
+        .is_some_and(crate::sockopt::SocketOptions::tcp_mptcp);
+    let listener = crate::sockopt::bind_tcp_address(address, v6_only, mptcp)
         .map_err(|error| format!("cannot bind masque `{address}`: {error}"))?;
     let local = listener
         .local_addr()

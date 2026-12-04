@@ -136,6 +136,7 @@ pub(crate) struct SocketOptions {
     max_seg: Option<i32>,
     interface: Option<String>,
     v6_only: bool,
+    mptcp: bool,
     custom: Vec<CustomSockopt>,
     dialer_proxy: Option<Arc<str>>,
     route: RouteLink,
@@ -320,6 +321,15 @@ pub(crate) fn inbound_v6_only(settings: Option<&Json>) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether an inbound's `streamSettings.sockopt.tcpMptcp` asks for an MPTCP listener.
+pub(crate) fn inbound_mptcp(settings: Option<&Json>) -> bool {
+    settings
+        .and_then(|settings| settings.get("sockopt"))
+        .and_then(|sockopt| sockopt.get("tcpMptcp"))
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+}
+
 fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>, String> {
     let Some(node) = node else {
         return Ok(None);
@@ -393,6 +403,11 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
         Some(Json::Bool(flag)) => *flag,
         Some(_) => return Err("sockopt.v6only is not a boolean".to_owned()),
     };
+    let mptcp = match node.get("tcpMptcp") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(flag)) => *flag,
+        Some(_) => return Err("sockopt.tcpMptcp is not a boolean".to_owned()),
+    };
     let custom = custom(node.get("customSockopt"))?;
     let dialer_proxy = text(node, "dialerProxy")?.map(Arc::from);
     warn_unsupported(node, dialer);
@@ -411,6 +426,7 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
         max_seg,
         interface,
         v6_only,
+        mptcp,
         custom,
         dialer_proxy,
         route: RouteLink::default(),
@@ -489,9 +505,6 @@ fn happy_eyeballs(node: &Json) -> Result<Option<HappyEyeballs>, String> {
 fn warn_unsupported(node: &Json, dialer: &str) {
     if matches!(node.get("penetrate"), Some(Json::Bool(true))) {
         eprintln!("sockopt.penetrate is not wired; {dialer} dials directly");
-    }
-    if matches!(node.get("tcpMptcp"), Some(Json::Bool(true))) {
-        eprintln!("sockopt.tcpMptcp is not wired; {dialer} dials a plain TCP socket");
     }
     if matches!(
         node.get("receiveOriginalDestAddress"),
@@ -911,12 +924,31 @@ impl SocketOptions {
         self.v6_only
     }
 
+    /// Whether this socket asks the kernel for MPTCP, which xray's dialer and listener both do.
+    pub(crate) fn tcp_mptcp(&self) -> bool {
+        self.mptcp
+    }
+
     /// Dial a TCP edge with these options on the socket before it connects.
     pub(crate) fn connect_to(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        let socket = Socket::new(domain_of(addr), Type::STREAM, Some(Protocol::TCP))?;
-        self.apply_to(&socket, addr)?;
-        socket.connect_timeout(&SockAddr::from(addr), timeout)?;
-        Ok(TcpStream::from(socket))
+        let started = Instant::now();
+        let connect_once = |mptcp: bool, budget: Duration| -> io::Result<TcpStream> {
+            let socket = tcp_socket(domain_of(addr), mptcp)?;
+            self.apply_to(&socket, addr)?;
+            socket.connect_timeout(&SockAddr::from(addr), budget)?;
+            Ok(TcpStream::from(socket))
+        };
+        match connect_once(self.mptcp, timeout) {
+            Err(error) if self.mptcp => {
+                let left = timeout.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    Err(error)
+                } else {
+                    connect_once(false, left)
+                }
+            }
+            result => result,
+        }
     }
 
     /// Dial a TCP edge through `dialerProxy` when this config names one, or
@@ -1202,27 +1234,36 @@ pub(crate) fn bind_datagram_inbound(
     Ok(UdpSocket::from(socket))
 }
 
-/// A bound TCP listener, with `v6only` set before the bind that fixes its family.
-pub(crate) fn bind_tcp(addr: SocketAddr, v6_only: bool) -> io::Result<TcpListener> {
-    if !v6_only {
+/// A bound TCP listener, with `v6only` and MPTCP chosen before the bind that fixes its family.
+pub(crate) fn bind_tcp(addr: SocketAddr, v6_only: bool, mptcp: bool) -> io::Result<TcpListener> {
+    if !v6_only && !mptcp {
         return TcpListener::bind(addr);
     }
-    let socket = Socket::new(domain_of(addr), Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_only_v6(true)?;
-    socket.set_reuse_address(true)?;
-    socket.bind(&SockAddr::from(addr))?;
-    socket.listen(1024)?;
-    Ok(TcpListener::from(socket))
+    let bind_once = |mptcp: bool| -> io::Result<TcpListener> {
+        let socket = tcp_socket(domain_of(addr), mptcp)?;
+        if v6_only {
+            socket.set_only_v6(true)?;
+        }
+        socket.set_reuse_address(true)?;
+        socket.bind(&SockAddr::from(addr))?;
+        socket.listen(1024)?;
+        Ok(TcpListener::from(socket))
+    };
+    mptcp_fallback(mptcp, bind_once)
 }
 
 /// The same bind for a text address a config names, resolving it the way the reference does.
-pub(crate) fn bind_tcp_address(address: &str, v6_only: bool) -> io::Result<TcpListener> {
-    if !v6_only {
+pub(crate) fn bind_tcp_address(
+    address: &str,
+    v6_only: bool,
+    mptcp: bool,
+) -> io::Result<TcpListener> {
+    if !v6_only && !mptcp {
         return TcpListener::bind(address);
     }
     let mut refused = None;
     for addr in address.to_socket_addrs()? {
-        match bind_tcp(addr, true) {
+        match bind_tcp(addr, v6_only, mptcp) {
             Ok(listener) => return Ok(listener),
             Err(error) => refused = Some(error),
         }
@@ -1317,6 +1358,30 @@ pub(crate) fn bind_datagram_at_underlay(
     apply_underlay(options, &socket, peer, false)?;
     socket.bind(&SockAddr::from(addr))?;
     Ok(UdpSocket::from(socket))
+}
+
+/// The stream socket xray opens: an MPTCP socket when the config asks and the kernel answers,
+/// otherwise a plain TCP socket, as Go's `SetMultipathTCP` retries TCP when MPTCP fails.
+pub(crate) fn tcp_socket(domain: Domain, mptcp: bool) -> io::Result<Socket> {
+    #[cfg(target_os = "linux")]
+    if mptcp && let Ok(socket) = Socket::new(domain, Type::STREAM, Some(Protocol::from(262))) {
+        return Ok(socket);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mptcp;
+    Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+}
+
+/// Run `attempt` with MPTCP when asked, retrying plain TCP when the MPTCP attempt fails, the
+/// fallback Go's `SetMultipathTCP` performs on any error the MPTCP socket reports.
+pub(crate) fn mptcp_fallback<T>(
+    mptcp: bool,
+    attempt: impl Fn(bool) -> io::Result<T>,
+) -> io::Result<T> {
+    match attempt(mptcp) {
+        Err(_) if mptcp => attempt(false),
+        result => result,
+    }
 }
 
 fn domain_of(addr: SocketAddr) -> Domain {
@@ -1675,6 +1740,7 @@ mod tests {
         let listener = bind_tcp(
             SocketAddr::V6(SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
             true,
+            false,
         )
         .expect("binds a v6-only listener");
         let port = listener.local_addr().expect("addr").port();
@@ -1697,6 +1763,124 @@ mod tests {
             .only_v6()
             .expect("reads the option");
         assert!(only_v6);
+    }
+
+    #[test]
+    fn mptcp_is_typed_and_reads_the_inbound_setting() {
+        assert!(!parsed("{}").mptcp);
+        assert!(parsed(r#"{"tcpMptcp":true}"#).mptcp);
+        assert!(!parsed(r#"{"tcpMptcp":false}"#).mptcp);
+        assert!(refused(r#"{"tcpMptcp":"true"}"#).contains("tcpMptcp"));
+        let inbound = |text: &str| crate::json::parse(text).expect("parses");
+        assert!(inbound_mptcp(Some(&inbound(
+            r#"{"sockopt":{"tcpMptcp":true}}"#
+        ))));
+        assert!(!inbound_mptcp(Some(&inbound(
+            r#"{"sockopt":{"tcpMptcp":false}}"#
+        ))));
+        assert!(!inbound_mptcp(None));
+    }
+
+    /// The kernel's `SO_PROTOCOL`, which is `IPPROTO_MPTCP` (262) on a socket Go opened with
+    /// `SetMultipathTCP` and `IPPROTO_TCP` on its fallback.
+    #[cfg(target_os = "linux")]
+    fn protocol_of(fd: std::os::fd::RawFd) -> i32 {
+        let mut protocol: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` is live and `protocol`/`len` are valid writable locals for the call.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PROTOCOL,
+                std::ptr::addr_of_mut!(protocol).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(SO_PROTOCOL)");
+        protocol
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mptcp_socket() -> Option<Socket> {
+        Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::from(262))).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_mptcp_is_the_protocol_the_kernel_answers() {
+        use std::os::fd::AsRawFd;
+        let plain = tcp_socket(Domain::IPV4, false).expect("plain TCP socket");
+        assert_eq!(protocol_of(plain.as_raw_fd()), libc::IPPROTO_TCP);
+        let socket = tcp_socket(Domain::IPV4, true).expect("MPTCP or its TCP fallback");
+        let seen = protocol_of(socket.as_raw_fd());
+        if mptcp_socket().is_some() {
+            assert_eq!(seen, 262, "a kernel with MPTCP must dial MPTCP");
+        } else {
+            assert_eq!(
+                seen,
+                libc::IPPROTO_TCP,
+                "a kernel without MPTCP falls back to TCP"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_mptcp_listener_binds_mptcp_or_falls_back_to_tcp() {
+        use std::os::fd::AsRawFd;
+        let listener = bind_tcp(
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            false,
+            true,
+        )
+        .expect("binds an MPTCP listener or its TCP fallback");
+        let seen = protocol_of(listener.as_raw_fd());
+        let binds_mptcp = mptcp_socket()
+            .and_then(|socket| {
+                socket
+                    .bind(&SockAddr::from(SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))))
+                    .and_then(|()| socket.listen(1))
+                    .ok()
+            })
+            .is_some();
+        if binds_mptcp {
+            assert_eq!(seen, 262, "a kernel with MPTCP must listen on MPTCP");
+        } else {
+            assert_eq!(seen, libc::IPPROTO_TCP, "a kernel without MPTCP binds TCP");
+        }
+    }
+
+    #[test]
+    fn an_mptcp_attempt_that_fails_retries_plain_tcp_once() {
+        let tries = std::cell::Cell::new(Vec::new());
+        let got: io::Result<u8> = mptcp_fallback(true, |mptcp| {
+            let mut seen = tries.take();
+            seen.push(mptcp);
+            tries.set(seen);
+            if mptcp {
+                Err(io::Error::other("the MPTCP attempt failed"))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(got.expect("the plain attempt succeeds"), 7);
+        assert_eq!(tries.take(), vec![true, false]);
+    }
+
+    #[test]
+    fn a_plain_attempt_without_mptcp_is_not_retried() {
+        let tries = std::cell::Cell::new(0u8);
+        let got: io::Result<()> = mptcp_fallback(false, |mptcp| {
+            assert!(!mptcp);
+            tries.set(tries.get() + 1);
+            Err(io::Error::other("refused"))
+        });
+        assert!(got.is_err());
+        assert_eq!(tries.get(), 1);
     }
 
     #[test]
