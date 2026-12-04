@@ -1658,11 +1658,14 @@ mod tests {
             .expect("the option lands on an IPv6 socket");
         assert!(v6.only_v6().expect("reads"));
 
-        let v4 = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
-        assert!(
-            options.apply_v6_only(&v4).is_err(),
-            "the reference refuses the option on an IPv4 socket"
-        );
+        #[cfg(unix)]
+        {
+            let v4 = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+            assert!(
+                options.apply_v6_only(&v4).is_err(),
+                "the reference refuses the option on an IPv4 socket"
+            );
+        }
     }
 
     #[test]
