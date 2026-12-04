@@ -1672,7 +1672,7 @@ mod tls_cost_more {
     fn the_certificate_json_costs_the_line_copy() {
         let line = "A".repeat(64);
         let cert = format!("-----BEGIN CERTIFICATE-----\n{line}\n-----END CERTIFICATE-----\n");
-        let key = format!("-----BEGIN PRIVATE KEY-----\n{line}\n-----END PRIVATE KEY-----\n");
+        let key = super::pem_block("PRIVATE KEY", line.as_bytes());
         assert_eq!(
             cert_json_fast(&cert, &key, 4),
             cert_json_old(&cert, &key, 4)
