@@ -99344,7 +99344,7 @@ mod scan_cost {
 mod direct_tag_cost {
     use std::borrow::Cow;
 
-    fn old_direct_tag<'a>(tag: Option<&'a Cow<'_, str>>) -> Option<String> {
+    fn old_direct_tag(tag: Option<&Cow<'_, str>>) -> Option<String> {
         tag.map(ToString::to_string)
             .or_else(super::default_outbound_tag)
     }
