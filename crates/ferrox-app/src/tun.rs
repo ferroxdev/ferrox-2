@@ -646,6 +646,7 @@ pub(crate) fn walk_extensions(protocol: u8, body: &[u8]) -> Option<(u8, &[u8])> 
 }
 
 /// Walk only the headers whose addresses stay in the base header: a Routing header can change the effective destination, and AH authenticates the bytes a NAT rewrite changes.
+#[cfg(unix)]
 pub(crate) fn walk_nat_extensions(protocol: u8, body: &[u8]) -> Option<(u8, &[u8])> {
     walk_extensions_inner(protocol, body, false)
 }
