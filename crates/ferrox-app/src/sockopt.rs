@@ -1746,15 +1746,26 @@ mod tests {
 
     #[test]
     fn a_v6only_listener_refuses_a_v4_peer() {
-        use std::net::{SocketAddrV6, TcpStream};
+        use std::net::{SocketAddrV6, TcpListener as StdTcpListener, TcpStream};
 
-        let listener = bind_tcp(
-            SocketAddr::V6(SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        // Hold the IPv4 port so no other test can claim it between the v6-only
+        // bind and the refused connect. A bind that did not set v6only first
+        // would collide with this reservation and fail.
+        let reservation =
+            StdTcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("reserves a v4 port");
+        let port = reservation.local_addr().expect("addr").port();
+        let _listener = bind_tcp(
+            SocketAddr::V6(SocketAddrV6::new(
+                std::net::Ipv6Addr::UNSPECIFIED,
+                port,
+                0,
+                0,
+            )),
             true,
             false,
         )
-        .expect("binds a v6-only listener");
-        let port = listener.local_addr().expect("addr").port();
+        .expect("binds a v6-only listener on the reserved port");
+        drop(reservation);
         let refused = TcpStream::connect_timeout(
             &SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
             Duration::from_secs(2),
