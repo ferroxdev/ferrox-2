@@ -2581,8 +2581,9 @@ mod tests {
         let endpoint = Endpoint::parse("https://example.test", Vec::new().into()).expect("parses");
         assert!(endpoint.tls().resumption);
         assert!(endpoint.tls_h2().resumption);
-        assert!(!endpoint.without_resumption().tls().resumption);
-        assert!(!endpoint.without_resumption().tls_h2().resumption);
+        let endpoint = endpoint.without_resumption();
+        assert!(!endpoint.tls().resumption);
+        assert!(!endpoint.tls_h2().resumption);
     }
 }
 

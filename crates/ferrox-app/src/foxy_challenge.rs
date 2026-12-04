@@ -168,7 +168,7 @@ impl Jar {
                     expires = Some(value.trim());
                 }
             }
-            let expired = match max_age {
+            let remove = match max_age {
                 Some(seconds) => seconds <= 0,
                 None => expires
                     .and_then(crate::zerotrust::http_date)
@@ -183,7 +183,7 @@ impl Jar {
                 continue;
             }
             let name = name.trim().to_owned();
-            if expired {
+            if remove {
                 self.by_name.remove(&(name, domain));
                 continue;
             }

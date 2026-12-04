@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ferrox_core::foxy::connectip::{IPV4_HEADER, IPV6_HEADER, checksum_update, ipv6_head};
 
+#[cfg(test)]
 const FLAG_FIN: u8 = 0x01;
 const FLAG_SYN: u8 = 0x02;
 const FLAG_RST: u8 = 0x04;
