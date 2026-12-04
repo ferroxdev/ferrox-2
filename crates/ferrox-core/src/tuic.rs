@@ -192,10 +192,13 @@ pub fn parse_packet(data: &[u8]) -> Result<Packet<'_>, FrameError> {
 }
 
 pub fn encode_auth(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
+    let mut head = [0u8; AUTH_LEN];
+    head[0] = VERSION;
+    head[1] = AUTHENTICATE;
+    head[2..18].copy_from_slice(uuid);
+    head[18..].copy_from_slice(token);
     out.reserve(AUTH_LEN);
-    out.extend_from_slice(&[VERSION, AUTHENTICATE]);
-    out.extend_from_slice(uuid);
-    out.extend_from_slice(token);
+    out.extend_from_slice(&head);
 }
 
 pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
@@ -208,9 +211,12 @@ pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), Fr
 }
 
 pub fn encode_dissociate(association: u16, out: &mut Vec<u8>) {
+    let mut head = [0u8; 4];
+    head[0] = VERSION;
+    head[1] = DISSOCIATE;
+    head[2..4].copy_from_slice(&association.to_be_bytes());
     out.reserve(4);
-    out.extend_from_slice(&[VERSION, DISSOCIATE]);
-    out.extend_from_slice(&association.to_be_bytes());
+    out.extend_from_slice(&head);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,17 +257,21 @@ pub fn encode_fragment(
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
     let payload_len = u16::try_from(payload.len()).map_err(|_| FrameError::TooManyFragments)?;
+    let mut head = [0u8; 11];
+    head[0] = VERSION;
+    head[1] = PACKET;
+    head[2..4].copy_from_slice(&association.to_be_bytes());
+    head[4..6].copy_from_slice(&packet.to_be_bytes());
+    head[6] = total;
+    head[7] = index;
+    head[8..10].copy_from_slice(&payload_len.to_be_bytes());
     out.clear();
-    out.extend_from_slice(&[VERSION, PACKET]);
-    out.extend_from_slice(&association.to_be_bytes());
-    out.extend_from_slice(&packet.to_be_bytes());
-    out.push(total);
-    out.push(index);
-    out.extend_from_slice(&payload_len.to_be_bytes());
     if index == 0 {
+        out.extend_from_slice(&head[..10]);
         out.extend_from_slice(address);
     } else {
-        out.push(CONTINUATION);
+        head[10] = CONTINUATION;
+        out.extend_from_slice(&head);
     }
     out.extend_from_slice(payload);
     Ok(())
@@ -514,5 +524,162 @@ mod tests {
             [0xaa, 0xbb],
             "an oversized payload leaves the wire untouched"
         );
+    }
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fragment_header_old(
+        association: u16,
+        packet: u16,
+        total: u8,
+        index: u8,
+        address: &[u8],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            let payload_len = u16::try_from(payload.len()).expect("a fragment payload");
+            out.clear();
+            out.extend_from_slice(&[VERSION, PACKET]);
+            out.extend_from_slice(&association.to_be_bytes());
+            out.extend_from_slice(&packet.to_be_bytes());
+            out.push(total);
+            out.push(index);
+            out.extend_from_slice(&payload_len.to_be_bytes());
+            if index == 0 {
+                out.extend_from_slice(address);
+            } else {
+                out.push(CONTINUATION);
+            }
+            out.extend_from_slice(payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn fragment_header_new(
+        association: u16,
+        packet: u16,
+        total: u8,
+        index: u8,
+        address: &[u8],
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            encode_fragment(association, packet, total, index, address, payload, out)
+                .expect("a fragment payload");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_fragment_header_is_one_write() {
+        let address = address_port("dns.example", 53).expect("an address");
+        let payload = [7u8; 32];
+        let mut old = Vec::with_capacity(64);
+        let mut new = Vec::with_capacity(64);
+        for index in [0, 1] {
+            fragment_header_old(1, 2, 2, index, &address, &payload, &mut old, 1);
+            fragment_header_new(1, 2, 2, index, &address, &payload, &mut new, 1);
+            assert_eq!(
+                old, new,
+                "the fragment bytes are unchanged at index {index}"
+            );
+        }
+        let old_spent = fragment_header_old(1, 2, 2, 0, &address, &payload, &mut old, 4096);
+        let new_spent = fragment_header_new(1, 2, 2, 0, &address, &payload, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn auth_header_old(
+        uuid: &[u8; 16],
+        token: &[u8; TOKEN_LEN],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            out.reserve(AUTH_LEN);
+            out.extend_from_slice(&[VERSION, AUTHENTICATE]);
+            out.extend_from_slice(uuid);
+            out.extend_from_slice(token);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn auth_header_new(
+        uuid: &[u8; 16],
+        token: &[u8; TOKEN_LEN],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_auth(uuid, token, out);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn an_auth_header_is_one_write() {
+        let uuid = [0x5au8; 16];
+        let token = [0xa5u8; TOKEN_LEN];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        auth_header_old(&uuid, &token, &mut old, 1);
+        auth_header_new(&uuid, &token, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = auth_header_old(&uuid, &token, &mut old, 4096);
+        let new_spent = auth_header_new(&uuid, &token, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn dissociate_header_old(association: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            out.reserve(4);
+            out.extend_from_slice(&[VERSION, DISSOCIATE]);
+            out.extend_from_slice(&association.to_be_bytes());
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn dissociate_header_new(association: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_dissociate(association, out);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_dissociate_header_is_one_write() {
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        dissociate_header_old(7, &mut old, 1);
+        dissociate_header_new(7, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = dissociate_header_old(7, &mut old, 4096);
+        let new_spent = dissociate_header_new(7, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
     }
 }

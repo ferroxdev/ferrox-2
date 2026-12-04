@@ -109,10 +109,12 @@ fn take_u64(packet: &[u8], at: &mut usize) -> Result<u64, RequestError> {
 
 pub fn encode_client_hello(hello: &ClientHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
     let auth_len = u16::try_from(hello.auth.len()).map_err(|_| RequestError::Invalid)?;
-    out.push(PROTOCOL_VERSION);
-    out.extend_from_slice(&hello.send_bps.to_be_bytes());
-    out.extend_from_slice(&hello.recv_bps.to_be_bytes());
-    out.extend_from_slice(&auth_len.to_be_bytes());
+    let mut head = [0u8; 19];
+    head[0] = PROTOCOL_VERSION;
+    head[1..9].copy_from_slice(&hello.send_bps.to_be_bytes());
+    head[9..17].copy_from_slice(&hello.recv_bps.to_be_bytes());
+    head[17..19].copy_from_slice(&auth_len.to_be_bytes());
+    out.extend_from_slice(&head);
     out.extend_from_slice(hello.auth);
     Ok(())
 }
@@ -146,10 +148,12 @@ pub fn decode_client_hello(packet: &[u8]) -> Result<(ClientHello<'_>, usize), Re
 
 pub fn encode_server_hello(hello: &ServerHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
     let message_len = u16::try_from(hello.message.len()).map_err(|_| RequestError::Invalid)?;
-    out.push(u8::from(hello.ok));
-    out.extend_from_slice(&hello.send_bps.to_be_bytes());
-    out.extend_from_slice(&hello.recv_bps.to_be_bytes());
-    out.extend_from_slice(&message_len.to_be_bytes());
+    let mut head = [0u8; 19];
+    head[0] = u8::from(hello.ok);
+    head[1..9].copy_from_slice(&hello.send_bps.to_be_bytes());
+    head[9..17].copy_from_slice(&hello.recv_bps.to_be_bytes());
+    head[17..19].copy_from_slice(&message_len.to_be_bytes());
+    out.extend_from_slice(&head);
     out.extend_from_slice(hello.message);
     Ok(())
 }
@@ -181,8 +185,10 @@ pub fn encode_client_request(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let host_len = u16::try_from(request.host.len()).map_err(|_| RequestError::Invalid)?;
-    out.push(u8::from(request.udp));
-    out.extend_from_slice(&host_len.to_be_bytes());
+    let mut head = [0u8; 3];
+    head[0] = u8::from(request.udp);
+    head[1..3].copy_from_slice(&host_len.to_be_bytes());
+    out.extend_from_slice(&head);
     out.extend_from_slice(request.host.as_bytes());
     out.extend_from_slice(&request.port.to_be_bytes());
     out.extend_from_slice(payload);
@@ -211,9 +217,11 @@ pub fn encode_server_response(
     out: &mut Vec<u8>,
 ) -> Result<(), RequestError> {
     let message_len = u16::try_from(response.message.len()).map_err(|_| RequestError::Invalid)?;
-    out.push(u8::from(response.ok));
-    out.extend_from_slice(&response.udp_session_id.to_be_bytes());
-    out.extend_from_slice(&message_len.to_be_bytes());
+    let mut head = [0u8; 7];
+    head[0] = u8::from(response.ok);
+    head[1..5].copy_from_slice(&response.udp_session_id.to_be_bytes());
+    head[5..7].copy_from_slice(&message_len.to_be_bytes());
+    out.extend_from_slice(&head);
     out.extend_from_slice(response.message);
     Ok(())
 }
@@ -384,6 +392,8 @@ pub struct Defrag {
     slots: Vec<Option<(usize, usize)>>,
     arena: Vec<u8>,
     have: usize,
+    in_order: bool,
+    next_frag: u8,
     #[cfg(test)]
     copies: usize,
 }
@@ -416,6 +426,8 @@ impl Defrag {
             self.slots.resize(usize::from(message.frags), None);
             self.arena.clear();
             self.have = 0;
+            self.in_order = true;
+            self.next_frag = 0;
         }
         if self.host != message.host
             || self.port != message.port
@@ -427,6 +439,11 @@ impl Defrag {
         let slot = &mut self.slots[usize::from(message.frag)];
         if slot.is_some() {
             return Ok(None);
+        }
+        if message.frag == self.next_frag {
+            self.next_frag += 1;
+        } else {
+            self.in_order = false;
         }
         let Some(size) = self.arena.len().checked_add(message.payload.len()) else {
             self.reset();
@@ -448,15 +465,7 @@ impl Defrag {
         if self.have != self.slots.len() {
             return Ok(None);
         }
-        let mut next = 0usize;
-        let ordered = self.slots.iter().all(|slot| match *slot {
-            Some((at, len)) if at == next => {
-                next += len;
-                true
-            }
-            _ => false,
-        });
-        if ordered {
+        if self.in_order {
             out.clear();
             std::mem::swap(out, &mut self.arena);
         } else {
@@ -491,6 +500,8 @@ impl Defrag {
         self.slots.clear();
         self.arena.clear();
         self.have = 0;
+        self.in_order = false;
+        self.next_frag = 0;
     }
 }
 
@@ -499,7 +510,7 @@ impl Defrag {
 /// Every datagram on the wire becomes `salt (16 random bytes) || payload XORed against the keystream`, where the keystream is `SHA-256(password || salt)` tiled cyclically over the payload.
 #[derive(Clone)]
 pub struct XPlus {
-    key: Vec<u8>,
+    prefix: sha2::Sha256,
 }
 
 impl core::fmt::Debug for XPlus {
@@ -515,15 +526,15 @@ impl XPlus {
         if password.is_empty() {
             return None;
         }
-        Some(Self {
-            key: password.as_bytes().to_vec(),
-        })
+        use sha2::Digest;
+        let mut prefix = sha2::Sha256::new();
+        prefix.update(password.as_bytes());
+        Some(Self { prefix })
     }
 
     fn keystream(&self, salt: [u8; XPLUS_SALT]) -> [u8; XPLUS_KEY] {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        hash.update(&self.key);
+        use sha2::Digest;
+        let mut hash = self.prefix.clone();
         hash.update(salt);
         hash.finalize().into()
     }
@@ -1049,5 +1060,293 @@ mod tests {
             .expect("feeds")
             .expect("the pending fragment completes");
         assert_eq!(assembled.payload, b"ab");
+    }
+    #[inline(never)]
+    fn xplus_keystream_old(password: &str, salt: [u8; XPLUS_SALT]) -> [u8; XPLUS_KEY] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(password.as_bytes());
+        hash.update(salt);
+        hash.finalize().into()
+    }
+
+    #[inline(never)]
+    fn xplus_keystream_new(xplus: &XPlus, salt: [u8; XPLUS_SALT]) -> [u8; XPLUS_KEY] {
+        xplus.keystream(salt)
+    }
+
+    #[test]
+    fn the_xplus_prefix_is_hashed_once() {
+        let password = "p".repeat(1024);
+        let xplus = XPlus::new(&password).expect("a key");
+        let salts: Vec<[u8; XPLUS_SALT]> = (0..64u8)
+            .map(|i| core::array::from_fn(|j| i.wrapping_mul(7).wrapping_add(j as u8)))
+            .collect();
+        for salt in &salts {
+            assert_eq!(
+                xplus_keystream_old(&password, *salt),
+                xplus_keystream_new(&xplus, *salt)
+            );
+        }
+        let mut old = 0u8;
+        for _ in 0..128 {
+            for salt in &salts {
+                old ^= xplus_keystream_old(&password, *salt)[0];
+            }
+        }
+        let mut new = 0u8;
+        for _ in 0..128 {
+            for salt in &salts {
+                new ^= xplus_keystream_new(&xplus, *salt)[0];
+            }
+        }
+        assert_eq!(std::hint::black_box(old), std::hint::black_box(new));
+    }
+
+    #[inline(never)]
+    fn client_hello_old(hello: &ClientHello<'_>, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let auth_len = u16::try_from(hello.auth.len()).expect("auth fits");
+            out.push(PROTOCOL_VERSION);
+            out.extend_from_slice(&hello.send_bps.to_be_bytes());
+            out.extend_from_slice(&hello.recv_bps.to_be_bytes());
+            out.extend_from_slice(&auth_len.to_be_bytes());
+            out.extend_from_slice(hello.auth);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn client_hello_new(hello: &ClientHello<'_>, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_client_hello(hello, out).expect("auth fits");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_client_hello_header_is_one_write() {
+        let hello = ClientHello {
+            send_bps: 1,
+            recv_bps: 2,
+            auth: &[0x5a; 32],
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        client_hello_old(&hello, &mut old, 1);
+        client_hello_new(&hello, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = client_hello_old(&hello, &mut old, 4096);
+        let new_spent = client_hello_new(&hello, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn server_hello_old(hello: &ServerHello<'_>, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let message_len = u16::try_from(hello.message.len()).expect("message fits");
+            out.push(u8::from(hello.ok));
+            out.extend_from_slice(&hello.send_bps.to_be_bytes());
+            out.extend_from_slice(&hello.recv_bps.to_be_bytes());
+            out.extend_from_slice(&message_len.to_be_bytes());
+            out.extend_from_slice(hello.message);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn server_hello_new(hello: &ServerHello<'_>, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_server_hello(hello, out).expect("message fits");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_server_hello_header_is_one_write() {
+        let hello = ServerHello {
+            ok: true,
+            send_bps: 3,
+            recv_bps: 4,
+            message: &[0xa5; 32],
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        server_hello_old(&hello, &mut old, 1);
+        server_hello_new(&hello, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = server_hello_old(&hello, &mut old, 4096);
+        let new_spent = server_hello_new(&hello, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn client_request_old(
+        request: &ClientRequest<'_>,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let host_len = u16::try_from(request.host.len()).expect("host fits");
+            out.push(u8::from(request.udp));
+            out.extend_from_slice(&host_len.to_be_bytes());
+            out.extend_from_slice(request.host.as_bytes());
+            out.extend_from_slice(&request.port.to_be_bytes());
+            out.extend_from_slice(payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn client_request_new(
+        request: &ClientRequest<'_>,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_client_request(request, payload, out).expect("host fits");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_client_request_header_is_one_write() {
+        let request = ClientRequest {
+            udp: false,
+            host: "example.org",
+            port: 443,
+        };
+        let payload = [9u8; 64];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        client_request_old(&request, &payload, &mut old, 1);
+        client_request_new(&request, &payload, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = client_request_old(&request, &payload, &mut old, 4096);
+        let new_spent = client_request_new(&request, &payload, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn server_response_old(
+        response: &ServerResponse<'_>,
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let message_len = u16::try_from(response.message.len()).expect("message fits");
+            out.push(u8::from(response.ok));
+            out.extend_from_slice(&response.udp_session_id.to_be_bytes());
+            out.extend_from_slice(&message_len.to_be_bytes());
+            out.extend_from_slice(response.message);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn server_response_new(
+        response: &ServerResponse<'_>,
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_server_response(response, out).expect("message fits");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_server_response_header_is_one_write() {
+        let response = ServerResponse {
+            ok: true,
+            udp_session_id: 0x0102_0304,
+            message: &[0x5a; 32],
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        server_response_old(&response, &mut old, 1);
+        server_response_new(&response, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = server_response_old(&response, &mut old, 4096);
+        let new_spent = server_response_new(&response, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+    #[test]
+    fn fragments_out_of_order_still_assemble() {
+        let mut defrag = Defrag::new();
+        let mut out = Vec::new();
+        let base = UdpMessage {
+            session: 9,
+            host: "example.org",
+            port: 443,
+            packet: 7,
+            frag: 0,
+            frags: 3,
+            payload: b"a",
+        };
+        assert!(
+            defrag
+                .feed(
+                    &UdpMessage {
+                        frag: 1,
+                        payload: b"b",
+                        ..base
+                    },
+                    &mut out
+                )
+                .expect("feeds")
+                .is_none()
+        );
+        assert!(
+            defrag
+                .feed(
+                    &UdpMessage {
+                        frag: 0,
+                        payload: b"a",
+                        ..base
+                    },
+                    &mut out
+                )
+                .expect("feeds")
+                .is_none()
+        );
+        let whole = defrag
+            .feed(
+                &UdpMessage {
+                    frag: 2,
+                    payload: b"c",
+                    ..base
+                },
+                &mut out,
+            )
+            .expect("feeds")
+            .expect("the packet completes");
+        assert_eq!(whole.payload, b"abc");
     }
 }

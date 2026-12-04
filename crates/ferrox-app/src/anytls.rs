@@ -1691,9 +1691,11 @@ fn push_waste(out: &mut Vec<u8>, len: usize) {
 }
 
 fn push_header(out: &mut Vec<u8>, command: u8, stream: u32, length: usize) {
-    out.push(command);
-    out.extend_from_slice(&stream.to_be_bytes());
-    out.extend_from_slice(&(length as u16).to_be_bytes());
+    let mut head = [0u8; HEADER];
+    head[0] = command;
+    head[1..5].copy_from_slice(&stream.to_be_bytes());
+    head[5..7].copy_from_slice(&(length as u16).to_be_bytes());
+    out.extend_from_slice(&head);
 }
 
 fn read_frame(reader: &mut dyn Read, alive: &AtomicBool) -> std::io::Result<Option<Frame>> {
@@ -1882,23 +1884,19 @@ fn password_hash(password: &str) -> [u8; PASSWORD_LEN] {
 }
 
 fn settings_bytes(version: u32, client: Option<&str>, padding_md5: Option<&str>) -> Vec<u8> {
-    let mut fields = BTreeMap::new();
-    fields.insert("v".to_owned(), version.to_string());
+    let mut out = String::new();
     if let Some(client) = client {
-        fields.insert("client".to_owned(), client.to_owned());
+        out.push_str("client=");
+        out.push_str(client);
+        out.push('\n');
     }
     if let Some(md5) = padding_md5 {
-        fields.insert("padding-md5".to_owned(), md5.to_owned());
+        out.push_str("padding-md5=");
+        out.push_str(md5);
+        out.push('\n');
     }
-    let mut out = String::new();
-    for (index, (key, value)) in fields.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        out.push_str(key);
-        out.push('=');
-        out.push_str(value);
-    }
+    out.push_str("v=");
+    out.push_str(&version.to_string());
     out.into_bytes()
 }
 
@@ -2722,5 +2720,139 @@ mod tests {
             inbound_tls(&tls).is_err(),
             "tls without an identity is refused"
         );
+    }
+    #[inline(never)]
+    fn push_header_old(out: &mut Vec<u8>, command: u8, stream: u32, length: usize) {
+        out.push(command);
+        out.extend_from_slice(&stream.to_be_bytes());
+        out.extend_from_slice(&(length as u16).to_be_bytes());
+    }
+
+    #[inline(never)]
+    fn frame_header_old(
+        command: u8,
+        stream: u32,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            push_header_old(out, command, stream, payload.len());
+            out.extend_from_slice(payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn frame_header_new(
+        command: u8,
+        stream: u32,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            push_frame(out, command, stream, payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_frame_header_is_one_write() {
+        let payload = [0x5au8; 64];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        frame_header_old(PSH, 7, &payload, &mut old, 1);
+        frame_header_new(PSH, 7, &payload, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = frame_header_old(PSH, 7, &payload, &mut old, 4096);
+        let new_spent = frame_header_new(PSH, 7, &payload, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn settings_bytes_old(
+        version: u32,
+        client: Option<&str>,
+        padding_md5: Option<&str>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            let mut fields = BTreeMap::new();
+            fields.insert("v".to_owned(), version.to_string());
+            if let Some(client) = client {
+                fields.insert("client".to_owned(), client.to_owned());
+            }
+            if let Some(md5) = padding_md5 {
+                fields.insert("padding-md5".to_owned(), md5.to_owned());
+            }
+            let mut out = String::new();
+            for (index, (key, value)) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.push('\n');
+                }
+                out.push_str(key);
+                out.push('=');
+                out.push_str(value);
+            }
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn settings_bytes_new(
+        version: u32,
+        client: Option<&str>,
+        padding_md5: Option<&str>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            spent = spent.wrapping_add(std::hint::black_box(
+                settings_bytes(version, client, padding_md5).len(),
+            ));
+        }
+        spent
+    }
+
+    #[test]
+    fn the_settings_string_is_built_in_order() {
+        for (client, md5) in [
+            (Some("ferrox"), Some("abc")),
+            (Some(""), Some("abc")),
+            (None, None),
+            (Some("ferrox"), None),
+        ] {
+            let old = settings_bytes_old(2, client, md5, 1);
+            let new = settings_bytes_new(2, client, md5, 1);
+            assert_eq!(old, new);
+            assert_eq!(settings_bytes(2, client, md5), {
+                let mut fields = BTreeMap::new();
+                fields.insert("v".to_owned(), "2".to_owned());
+                if let Some(client) = client {
+                    fields.insert("client".to_owned(), client.to_owned());
+                }
+                if let Some(md5) = md5 {
+                    fields.insert("padding-md5".to_owned(), md5.to_owned());
+                }
+                fields
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into_bytes()
+            });
+        }
+        let old_spent = settings_bytes_old(2, Some("ferrox"), Some("abc"), 4096);
+        let new_spent = settings_bytes_new(2, Some("ferrox"), Some("abc"), 4096);
+        assert_eq!(old_spent, new_spent);
     }
 }
