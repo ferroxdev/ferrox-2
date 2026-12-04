@@ -1748,9 +1748,7 @@ mod tests {
     fn a_v6only_listener_refuses_a_v4_peer() {
         use std::net::{SocketAddrV6, TcpListener as StdTcpListener, TcpStream};
 
-        // Hold the IPv4 port so no other test can claim it between the v6-only
-        // bind and the refused connect. A bind that did not set v6only first
-        // would collide with this reservation and fail.
+        // Hold the IPv4 port so a bind without v6only first would collide.
         let reservation =
             StdTcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).expect("reserves a v4 port");
         let port = reservation.local_addr().expect("addr").port();
