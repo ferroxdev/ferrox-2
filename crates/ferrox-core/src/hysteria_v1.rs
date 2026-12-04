@@ -932,7 +932,7 @@ mod tests {
     fn an_oversized_field_is_refused_before_it_changes_the_wire() {
         let auth = vec![0u8; MAX_AUTH + 1];
         let mut out = vec![0xaa, 0xbb];
-        drop(encode_client_hello(
+        let _ = std::hint::black_box(encode_client_hello(
             &ClientHello {
                 send_bps: 1,
                 recv_bps: 1,
@@ -947,7 +947,7 @@ mod tests {
         );
 
         let mut out = vec![0xaa, 0xbb];
-        drop(encode_server_hello(
+        let _ = std::hint::black_box(encode_server_hello(
             &ServerHello {
                 ok: true,
                 send_bps: 1,
@@ -964,7 +964,7 @@ mod tests {
 
         let host = "a".repeat(MAX_ADDRESS + 1);
         let mut out = vec![0xaa, 0xbb];
-        drop(encode_client_request(
+        let _ = std::hint::black_box(encode_client_request(
             &ClientRequest {
                 udp: false,
                 host: &host,
@@ -980,7 +980,7 @@ mod tests {
         );
 
         let mut out = vec![0xaa, 0xbb];
-        drop(encode_server_response(
+        let _ = std::hint::black_box(encode_server_response(
             &ServerResponse {
                 ok: true,
                 udp_session_id: 1,
