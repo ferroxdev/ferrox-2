@@ -1202,6 +1202,26 @@ mod tests {
     }
 
     #[test]
+    fn a_cookie_with_a_past_expires_is_removed() {
+        let mut jar = Jar::default();
+        jar.absorb(
+            "vpn.mozilla.org",
+            &reply(&[("Set-Cookie", "edge=abc; Path=/")], ""),
+        );
+        jar.absorb(
+            "vpn.mozilla.org",
+            &reply(
+                &[(
+                    "Set-Cookie",
+                    "edge=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+                )],
+                "",
+            ),
+        );
+        assert_eq!(jar.header("vpn.mozilla.org"), None);
+    }
+
+    #[test]
     fn a_cookie_expiring_at_zero_is_removed() {
         let mut jar = Jar::default();
         jar.absorb(

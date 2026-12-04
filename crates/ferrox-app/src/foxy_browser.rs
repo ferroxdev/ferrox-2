@@ -268,6 +268,19 @@ mod tests {
     }
 
     #[test]
+    fn a_scheme_less_code_query_is_exact() {
+        assert_eq!(
+            parse_code("vpn.mozilla.org/oauth/success?response_code=abcDEF123"),
+            None
+        );
+        assert_eq!(
+            parse_code("vpn.mozilla.org/oauth/success?response_code=wrongCODE&code=abcDEF123")
+                .as_deref(),
+            Some("abcDEF123")
+        );
+    }
+
+    #[test]
     fn a_bare_or_fragment_code_keeps_its_value() {
         assert_eq!(parse_code("code=abcDEF123").as_deref(), Some("abcDEF123"));
         assert_eq!(parse_code("?code=abcDEF123").as_deref(), Some("abcDEF123"));
