@@ -239,7 +239,7 @@ pub(crate) fn build(
     if !spec.name().is_empty() {
         builder = builder.name(spec.name());
     }
-    // The builder carries the first IPv4 and nothing else, so an address it refuses is a line from `attach_addresses` rather than a failed open.
+    // The builder carries the first IPv4 and nothing else; `attach_addresses` fails the open when no configured address reached the device.
     let mut extra = Vec::new();
     let mut primary = false;
     for (address, prefix) in spec.addresses() {
@@ -300,7 +300,7 @@ pub(crate) fn build(
             )));
         }
     }
-    attach_addresses(&device, &extra);
+    attach_addresses(&device, &extra, primary)?;
     #[cfg(target_os = "linux")]
     let offload = device.tcp_gso();
     #[cfg(not(target_os = "linux"))]
@@ -339,8 +339,8 @@ pub(crate) fn build(
     Ok((device, false, false))
 }
 
-/// Attach the addresses the builder's single IPv4 slot cannot carry: the device is already up with its primary address, so a platform that refuses one says so in a line rather than taking the inbound down.
-fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
+/// Attach the addresses the builder's single IPv4 slot cannot carry: a refusal is a warning once any configured address is installed, and a startup error when none is.
+fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) -> io::Result<()> {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -349,17 +349,21 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
         target_os = "netbsd",
         target_os = "openbsd"
     ))]
-    {
+    let attached = {
+        let mut attached = 0;
         for (address, prefix) in extra {
-            let attached = match address {
+            let ok = match address {
                 IpAddr::V4(address) => device.add_address_v4(*address, *prefix).is_ok(),
                 IpAddr::V6(address) => device.add_address_v6(*address, *prefix).is_ok(),
             };
-            if !attached {
+            if ok {
+                attached += 1;
+            } else {
                 eprintln!("tun inbound: the device refused the address {address}/{prefix}");
             }
         }
-    }
+        attached
+    };
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
@@ -368,7 +372,7 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
         target_os = "netbsd",
         target_os = "openbsd"
     )))]
-    {
+    let attached = {
         let _ = device;
         if !extra.is_empty() {
             eprintln!(
@@ -376,6 +380,18 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)]) {
                 extra.len()
             );
         }
+        0
+    };
+    installed(primary, attached)
+}
+
+fn installed(primary: bool, attached: usize) -> io::Result<()> {
+    if primary || attached > 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "tun inbound: the device carries none of the configured addresses",
+        ))
     }
 }
 
@@ -938,6 +954,22 @@ mod tests {
     const DEAD: i32 = libc::EBADF;
     #[cfg(windows)]
     const DEAD: i32 = 10009;
+
+    #[test]
+    fn a_device_without_an_installed_address_fails_startup() {
+        assert!(
+            installed(false, 0).is_err(),
+            "no configured address reached the device"
+        );
+        assert!(
+            installed(true, 0).is_ok(),
+            "the builder installed the primary"
+        );
+        assert!(
+            installed(false, 1).is_ok(),
+            "one extra address was installed"
+        );
+    }
 
     #[test]
     #[cfg(any(unix, windows))]

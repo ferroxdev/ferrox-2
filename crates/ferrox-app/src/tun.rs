@@ -641,10 +641,23 @@ fn ip_head(packet: &[u8]) -> Option<(IpHead, &[u8])> {
 }
 
 /// Skip the IPv6 extension headers this handler can walk, handing back the transport protocol and its slice.
-fn walk_extensions(mut protocol: u8, mut body: &[u8]) -> Option<(u8, &[u8])> {
+pub(crate) fn walk_extensions(protocol: u8, body: &[u8]) -> Option<(u8, &[u8])> {
+    walk_extensions_inner(protocol, body, true)
+}
+
+/// Walk only the headers whose addresses stay in the base header: a Routing header can change the effective destination, and AH authenticates the bytes a NAT rewrite changes.
+#[cfg(unix)]
+pub(crate) fn walk_nat_extensions(protocol: u8, body: &[u8]) -> Option<(u8, &[u8])> {
+    walk_extensions_inner(protocol, body, false)
+}
+
+fn walk_extensions_inner(mut protocol: u8, mut body: &[u8], routing: bool) -> Option<(u8, &[u8])> {
     loop {
         match protocol {
             0 | 43 | 60 => {
+                if protocol == 43 && !routing {
+                    return None;
+                }
                 if body.len() < 8 {
                     return None;
                 }
@@ -656,6 +669,9 @@ fn walk_extensions(mut protocol: u8, mut body: &[u8]) -> Option<(u8, &[u8])> {
                 body = &body[size..];
             }
             51 => {
+                if !routing {
+                    return None;
+                }
                 if body.len() < 2 {
                     return None;
                 }
@@ -3608,7 +3624,7 @@ impl Handler {
                 return Ok(());
             }
             if let Some(mtu) = reported_mtu(ip.protocol, body) {
-                self.shrink_flow(key, mtu);
+                Self::shrink_flow(&flow, mtu);
             } else {
                 self.close_flow(key, flow.id, Some(FLAG_RST | FLAG_ACK));
             }
@@ -3617,11 +3633,9 @@ impl Handler {
     }
 
     /// Take a path-MTU report for the rest of a flow: only a smaller segment size is believed, and the floor keeps a forged report from stopping the flow.
-    fn shrink_flow(&mut self, key: FlowKey, mtu: u32) {
-        if let Some(flow) = self.flows.table().get(&key).cloned() {
-            let mss = path_mss(mtu, flow.remote.0.is_ipv6());
-            flow.mss.fetch_min(mss, Relaxed);
-        }
+    fn shrink_flow(flow: &Flow, mtu: u32) {
+        let mss = path_mss(mtu, flow.remote.0.is_ipv6());
+        flow.mss.fetch_min(mss, Relaxed);
     }
 
     /// Remove and retire the flow a key names, unless the entry has been replaced since the caller looked: a late error must not close the connection that took the tuple.
@@ -7485,5 +7499,85 @@ mod tests {
             .expect("the flow")
             .server_isn;
         assert_eq!(syn_ack.seq, expected, "the server sequence is its own");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_mtu_report_shrinks_the_flow_the_handler_looked_up() {
+        let (a, _peer) = unix_socketpair().unwrap();
+        let device = Device::from_handle(a, DEFAULT_MTU);
+        let mut handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let quoted = build_tcp_packet(
+            ([203, 0, 113, 7], 443),
+            ([10, 0, 0, 2], 5555),
+            5_000,
+            6_000,
+            FLAG_ACK,
+            4096,
+            b"",
+        );
+        let mut body = vec![3, 4, 0, 0, 0, 0, 0x04, 0xb0];
+        body.extend_from_slice(&quoted[..IPV4_HEADER + 8]);
+        let (key, _) = icmp_error_flow(ICMP_PROTO, &body).expect("the quote names a flow");
+        let flow = test_flow(5_000, 5_000);
+        flow.snd_nxt.store(5_001, Relaxed);
+        let mss = Arc::clone(&flow.mss);
+        handler.flows.table().insert(key, Arc::new(flow));
+        let len = IPV4_HEADER + body.len();
+        let mut packet = vec![0u8; len];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = ICMP_PROTO;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        packet[IPV4_HEADER..].copy_from_slice(&body);
+        let sum = ipv4_checksum(&packet[..IPV4_HEADER]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+        handler.dispatch(&packet).expect("the report dispatches");
+        assert_eq!(
+            mss.load(Relaxed),
+            path_mss(1_200, false),
+            "the looked-up flow takes the reported segment size"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_mtu_report_cannot_shrink_a_replacement_flow() {
+        let (device_end, _peer) = unix_socketpair().unwrap();
+        let device = Device::from_handle(device_end, DEFAULT_MTU);
+        let handler = Handler::new(device, Arc::new(|_, _, _, _| Ok(())), no_associate());
+        let key = FlowKey {
+            source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            source_port: 44444,
+            destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            destination_port: 80,
+        };
+        let first = Arc::new(test_flow(5_000, 2_000));
+        let first_mss = Arc::clone(&first.mss);
+        handler.flows.table().insert(key, Arc::clone(&first));
+        let captured = handler
+            .flows
+            .table()
+            .get(&key)
+            .cloned()
+            .expect("the first flow");
+        Handler::shrink_flow(&captured, 1_200);
+        let mut replacement = test_flow(6_000, 3_000);
+        replacement.id = 2;
+        let replacement_mss = Arc::clone(&replacement.mss);
+        handler.flows.table().insert(key, Arc::new(replacement));
+        Handler::shrink_flow(&captured, 600);
+        assert_eq!(
+            first_mss.load(Relaxed),
+            path_mss(600, false),
+            "the captured flow takes its own report"
+        );
+        assert_eq!(
+            replacement_mss.load(Relaxed),
+            1_460,
+            "the report was for the flow that left"
+        );
     }
 }

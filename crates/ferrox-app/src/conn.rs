@@ -2326,6 +2326,13 @@ pub(crate) fn read_proxy_header(
         return Err(bad_proxy("the PROXY v2 header names another version"));
     }
     let command = head[0] & 0x0f;
+    let family = head[1] >> 4;
+    let transport = head[1] & 0x0f;
+    if matches!(family, 1 | 2) && !matches!(transport, 1 | 2) {
+        return Err(bad_proxy(
+            "the PROXY v2 header is not a stream or datagram transport with its address",
+        ));
+    }
     let length = usize::from(u16::from_be_bytes([head[2], head[3]]));
     let mut body = vec![0u8; length];
     read_exact_within(stream, &mut body, deadline)?;
@@ -2334,11 +2341,6 @@ pub(crate) fn read_proxy_header(
     }
     if command != 1 {
         return Err(bad_proxy("the PROXY v2 header names an unknown command"));
-    }
-    let family = head[1] >> 4;
-    let transport = head[1] & 0x0f;
-    if matches!(family, 1 | 2) && transport > 2 {
-        return Err(bad_proxy("the PROXY v2 header names an unknown transport"));
     }
     match family {
         0 | 3 => Ok(None),
@@ -6210,8 +6212,35 @@ mod tests {
     #[test]
     fn a_full_unix_backlog_ends_the_dial_at_its_budget() {
         use socket2::{Domain, SockAddr, Socket, Type};
-        use std::sync::mpsc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
         use std::time::Instant;
+
+        struct Filler {
+            listener: Option<Socket>,
+            stop: Arc<AtomicBool>,
+            thread: Option<std::thread::JoinHandle<Vec<std::os::unix::net::UnixStream>>>,
+        }
+
+        impl Filler {
+            fn finish(mut self) -> Vec<std::os::unix::net::UnixStream> {
+                self.listener.take();
+                self.stop.store(true, Ordering::Relaxed);
+                self.thread
+                    .take()
+                    .map_or_default(|thread| thread.join().expect("the filler thread"))
+            }
+        }
+
+        impl Drop for Filler {
+            fn drop(&mut self) {
+                self.listener.take();
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
 
         let dir = std::env::temp_dir().join(format!("ferrox-unix-full-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
@@ -6224,17 +6253,26 @@ mod tests {
 
         // Queue connections until a blocking dial stops answering: the next dial then has no room.
         let filler_path = path.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let filler_stop = Arc::clone(&stop);
         let (progress, filled) = mpsc::channel();
-        std::thread::spawn(move || {
-            loop {
+        let drain = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !filler_stop.load(Ordering::Relaxed) {
                 match std::os::unix::net::UnixStream::connect(&filler_path) {
                     // A queued connection keeps its slot; dropping it would free the room the dial needs to find full.
-                    Ok(stream) => std::mem::forget(stream),
+                    Ok(stream) => held.push(stream),
                     Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
                 let _ = progress.send(());
             }
+            held
         });
+        let queued = Filler {
+            listener: Some(listener),
+            stop,
+            thread: Some(drain),
+        };
         let started = Instant::now();
         while filled.recv_timeout(Duration::from_millis(150)).is_ok() {
             assert!(
@@ -6263,6 +6301,8 @@ mod tests {
             "the budget's error, not another: {:?}",
             error.kind()
         );
+        let held = queued.finish();
+        drop(held);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6873,6 +6913,8 @@ mod tests {
 
 #[cfg(test)]
 mod userinfo_cost {
+    use super::{Connection, read_proxy_header};
+
     const fn old_hex(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -6936,5 +6978,57 @@ mod userinfo_cost {
         assert_eq!(userinfo_fast(&plain, 4), userinfo_old(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(userinfo_fast(&escaped, 4), userinfo_old(&escaped, 4));
+    }
+
+    fn proxy_v2(command: u8, family: u8, body: &[u8]) -> Vec<u8> {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+        head.push(command);
+        head.push(family);
+        head.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        head.extend_from_slice(body);
+        head
+    }
+
+    fn read_proxy(bytes: Vec<u8>) -> std::io::Result<Option<std::net::SocketAddr>> {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("address");
+        let peer = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).expect("connects");
+            stream.write_all(&bytes).expect("writes");
+            stream.flush().expect("flushes");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut connection = Connection::Tcp(stream);
+        let result = read_proxy_header(&mut connection, std::time::Duration::from_secs(1));
+        peer.join().expect("the peer");
+        result
+    }
+
+    #[test]
+    fn a_proxy_v2_header_with_an_unsupported_transport_is_refused() {
+        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
+        let error = read_proxy(proxy_v2(0x21, 0x10, &body))
+            .expect_err("an unspecified transport has no address to trust");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_proxy_v2_datagram_header_names_the_source() {
+        let body = [127, 0, 0, 1, 127, 0, 0, 2, 0x1f, 0x90, 0, 80];
+        assert_eq!(
+            read_proxy(proxy_v2(0x21, 0x12, &body)).expect("a datagram header"),
+            Some("127.0.0.1:8080".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn a_proxy_v2_local_header_ignores_the_address_block() {
+        assert_eq!(
+            read_proxy(proxy_v2(0x20, 0x12, &[])).expect("a local header"),
+            None
+        );
     }
 }

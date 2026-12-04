@@ -393,11 +393,8 @@ fn sniff_http(
     if !known.iter().any(|name| method.eq_ignore_ascii_case(name)) {
         return None;
     }
-    let mut attrs = attrs;
     let want_attrs = attrs.is_some();
-    if let Some(attrs) = attrs.as_deref_mut() {
-        attrs.clear();
-    }
+    let mut staged = Vec::new();
     let mut host = None;
     let mut complete = false;
     let mut at = end + 1;
@@ -414,16 +411,15 @@ fn sniff_http(
         if let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') {
             let name = line[..colon].trim_ascii();
             let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
-            if let (Some(attrs), Some(value)) = (attrs.as_deref_mut(), value)
-                && let Ok(name) = std::str::from_utf8(name)
-            {
-                set_attr(attrs, name, value);
-            }
-            if name.eq_ignore_ascii_case(b"host") {
-                host = Some(("http1", http_host(value?)?.to_ascii_lowercase()));
-                if attrs.is_none() {
-                    break;
+            if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
+                if want_attrs {
+                    set_attr(&mut staged, name, value);
                 }
+                if name.eq_ignore_ascii_case("host") {
+                    host = Some(("http1", http_host(value)?.to_ascii_lowercase()));
+                }
+            } else if name.eq_ignore_ascii_case(b"host") {
+                return None;
             }
         }
         at = line_end + 1;
@@ -432,6 +428,8 @@ fn sniff_http(
         return None;
     }
     if let Some(attrs) = attrs {
+        attrs.clear();
+        attrs.extend(staged);
         let mut parts = first.split(|byte| *byte == b' ');
         if let (Some(method), Some(path), Some(_), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -578,7 +576,7 @@ fn sniff_utp(bytes: &[u8]) -> bool {
     }
     let mut extension = bytes[1];
     let mut at = 20;
-    while at < bytes.len() {
+    while extension != 0 {
         let Some(next) = bytes.get(at).copied() else {
             return false;
         };
@@ -594,9 +592,6 @@ fn sniff_utp(bytes: &[u8]) -> bool {
         at += 2 + length;
         if bytes.len() < at {
             return false;
-        }
-        if next == 0 {
-            break;
         }
         extension = next;
     }
@@ -1102,6 +1097,50 @@ mod tests {
             client.read_timeout().expect("reads"),
             Some(five),
             "the probe puts the caller's timeout back"
+        );
+    }
+
+    #[test]
+    fn an_incomplete_http_head_publishes_no_attributes() {
+        let head = b"GET / HTTP/1.1\r\nHost: example.test\r\n";
+        let mut attrs = Vec::new();
+        assert!(sniff_http(head, Some(&mut attrs)).is_none());
+        assert!(attrs.is_empty(), "a partial head left {attrs:?}");
+        assert!(
+            sniff_http(head, None).is_some(),
+            "the host is still sniffed when attributes are not collected"
+        );
+    }
+
+    #[test]
+    fn duplicate_host_headers_take_the_last_line_in_both_modes() {
+        let head = b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n";
+        assert_eq!(sniff_http(head, None), Some(("http1", "b.test".to_owned())));
+        let mut attrs = Vec::new();
+        assert_eq!(
+            sniff_http(head, Some(&mut attrs)),
+            Some(("http1", "b.test".to_owned()))
+        );
+        assert!(attrs.contains(&("Host".to_owned(), "b.test".to_owned())));
+    }
+
+    #[test]
+    fn a_utp_header_that_announces_an_extension_needs_it() {
+        let mut packet = [0u8; 20];
+        packet[0] = 0x41;
+        packet[1] = 1;
+        assert!(!sniff_utp(&packet));
+        packet[1] = 0;
+        assert!(sniff_utp(&packet));
+        let mut payload = packet.to_vec();
+        payload.extend_from_slice(&[1, 2, 3]);
+        assert!(!sniff_utp(&payload), "a ST_SYN ends at its extensions");
+        let mut missing = packet.to_vec();
+        missing[1] = 1;
+        missing.push(0);
+        assert!(
+            !sniff_utp(&missing),
+            "the announced extension header is short"
         );
     }
 }

@@ -1007,7 +1007,7 @@ impl Endpoint {
             cipher_suites: std::sync::Arc::default(),
             curves: std::sync::Arc::clone(&self.curves),
             insecure: self.insecure,
-            resumption: true,
+            resumption: !self.no_resumption,
             fingerprint: None,
             ech_config_list: self.ech_config_list.clone(),
             fragment: self.fragment.clone(),
@@ -1027,9 +1027,6 @@ impl Endpoint {
         cfg.fingerprint = self
             .h2_fingerprint
             .or_else(|| ferrox_core::tls::shaped::Fingerprint::resolve("firefox_148"));
-        if self.no_resumption {
-            cfg.resumption = false;
-        }
         cfg
     }
 
@@ -1234,10 +1231,7 @@ impl H2Connection {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<Reply, String> {
-        use crate::h2::{
-            F_ACK, F_END, F_END_HEADERS, F_PADDED, F_PRIORITY, T_CONT, T_DATA, T_GOAWAY, T_HEADERS,
-            T_PING, T_RST, T_SETTINGS, T_WINDOW, block_encode, frame_head, read_head_bounded,
-        };
+        use crate::h2::{F_END, F_END_HEADERS, T_DATA, T_HEADERS, block_encode, frame_head};
         let authority = endpoint.host_header();
         let mut fields: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::with_capacity(headers.len() + 5);
         fields.push((Cow::Borrowed(":method"), Cow::Borrowed(method)));
@@ -1286,127 +1280,155 @@ impl H2Connection {
             .write_all(&out)
             .and_then(|()| self.tls.flush())
             .map_err(|why| format!("writing {} {path}: {why}", endpoint.host))?;
-        let mut block = Vec::new();
-        let mut reply = Reply {
-            status: 0,
-            headers: Vec::new(),
-            body: Vec::new(),
-        };
-        let mut ended = false;
-        while !ended {
-            let (len, kind, flags, id) = read_head_bounded(&mut self.tls)
-                .ok_or_else(|| format!("reading {} {path}: frame head", endpoint.host))?;
-            let mut frame = vec![0u8; len];
-            std::io::Read::read_exact(&mut self.tls, &mut frame)
-                .map_err(|why| format!("reading {} {path}: frame body: {why}", endpoint.host))?;
-            match kind {
-                T_SETTINGS if flags & F_ACK == 0 => {
-                    let head = frame_head(0, T_SETTINGS, F_ACK, 0);
-                    self.tls
-                        .write_all(&head)
-                        .and_then(|()| self.tls.flush())
-                        .map_err(|why| format!("acknowledging settings: {why}"))?;
-                }
-                T_PING if flags & F_ACK == 0 => {
-                    let head = frame_head(frame.len(), T_PING, F_ACK, 0);
-                    self.tls
-                        .write_all(&head)
-                        .and_then(|()| self.tls.write_all(&frame))
-                        .and_then(|()| self.tls.flush())
-                        .map_err(|why| format!("answering ping: {why}"))?;
-                }
-                T_HEADERS | T_CONT if id == stream => {
-                    let mut at = 0;
-                    if kind == T_HEADERS {
-                        if flags & F_PADDED != 0 {
-                            at += 1;
-                        }
-                        if flags & F_PRIORITY != 0 {
-                            at += 5;
-                        }
+        read_h2_reply(
+            &mut self.tls,
+            &mut self.decoder,
+            stream,
+            &endpoint.host,
+            path,
+        )
+    }
+}
+
+/// Read one stream's reply over a carrier that may split headers across frames or end the stream on a header frame.
+#[allow(clippy::too_many_lines)]
+fn read_h2_reply<R: std::io::Read + std::io::Write>(
+    tls: &mut R,
+    decoder: &mut crate::h2::Decoder,
+    stream: u32,
+    host: &str,
+    path: &str,
+) -> Result<Reply, String> {
+    use crate::h2::{
+        F_ACK, F_END, F_END_HEADERS, F_PADDED, F_PRIORITY, T_CONT, T_DATA, T_GOAWAY, T_HEADERS,
+        T_PING, T_RST, T_SETTINGS, T_WINDOW, frame_head, read_head_bounded,
+    };
+    let mut block = Vec::new();
+    let mut reply = Reply {
+        status: 0,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let mut ended = false;
+    let mut end_stream = false;
+    let mut headers_done = false;
+    while !ended {
+        let (len, kind, flags, id) = read_head_bounded(&mut *tls)
+            .ok_or_else(|| format!("reading {host} {path}: frame head"))?;
+        let mut frame = vec![0u8; len];
+        std::io::Read::read_exact(&mut *tls, &mut frame)
+            .map_err(|why| format!("reading {host} {path}: frame body: {why}"))?;
+        match kind {
+            T_SETTINGS if flags & F_ACK == 0 => {
+                let head = frame_head(0, T_SETTINGS, F_ACK, 0);
+                tls.write_all(&head)
+                    .and_then(|()| tls.flush())
+                    .map_err(|why| format!("acknowledging settings: {why}"))?;
+            }
+            T_PING if flags & F_ACK == 0 => {
+                let head = frame_head(frame.len(), T_PING, F_ACK, 0);
+                tls.write_all(&head)
+                    .and_then(|()| tls.write_all(&frame))
+                    .and_then(|()| tls.flush())
+                    .map_err(|why| format!("answering ping: {why}"))?;
+            }
+            T_HEADERS | T_CONT if id == stream => {
+                let mut at = 0;
+                if kind == T_HEADERS {
+                    if flags & F_PADDED != 0 {
+                        at += 1;
                     }
-                    let padding = if flags & F_PADDED != 0 {
-                        usize::from(frame.first().copied().unwrap_or(0))
-                    } else {
-                        0
-                    };
-                    let end = frame.len().saturating_sub(padding);
-                    block.extend_from_slice(frame.get(at..end).unwrap_or_default());
-                    if flags & F_END_HEADERS != 0 {
-                        let mut decode_failed = false;
-                        self.decoder
-                            .decode(&block, &mut |name, value| match name {
-                                b":status" => {
-                                    reply.status = std::str::from_utf8(value)
-                                        .ok()
-                                        .and_then(|text| text.parse().ok())
-                                        .unwrap_or(0);
-                                }
-                                _ if !name.starts_with(b":") => reply.headers.push((
-                                    String::from_utf8_lossy(name).into_owned(),
-                                    String::from_utf8_lossy(value).into_owned(),
-                                )),
-                                _ => {}
-                            })
-                            .or_else(|| {
-                                decode_failed = true;
-                                None
-                            });
-                        if decode_failed {
-                            return Err(format!("reading {} {path}: header block", endpoint.host));
-                        }
-                        block.clear();
-                    }
-                    ended = flags & F_END != 0;
-                }
-                T_DATA if id == stream => {
-                    let mut at = 0;
-                    let padding = if flags & F_PADDED != 0 {
-                        at = 1;
-                        usize::from(frame.first().copied().unwrap_or(0))
-                    } else {
-                        0
-                    };
-                    let end = frame.len().saturating_sub(padding);
-                    let add = end.saturating_sub(at);
-                    if reply.body.len().saturating_add(add) > MAX_BODY {
-                        return Err(format!(
-                            "reading {} {path}: body above {MAX_BODY} bytes",
-                            endpoint.host
-                        ));
-                    }
-                    reply
-                        .body
-                        .extend_from_slice(frame.get(at..end).unwrap_or_default());
-                    ended = flags & F_END != 0;
-                    if !ended && !frame.is_empty() {
-                        let increment = u32::try_from(frame.len()).unwrap_or(u32::MAX);
-                        let mut updates = Vec::with_capacity(36);
-                        for window in [stream, 0] {
-                            updates.extend_from_slice(&frame_head(4, T_WINDOW, 0, window));
-                            updates.extend_from_slice(&increment.to_be_bytes());
-                        }
-                        self.tls
-                            .write_all(&updates)
-                            .and_then(|()| self.tls.flush())
-                            .map_err(|why| format!("crediting stream {stream}: {why}"))?;
+                    if flags & F_PRIORITY != 0 {
+                        at += 5;
                     }
                 }
-                T_RST => return Err(format!("reading {} {path}: stream reset", endpoint.host)),
-                T_GOAWAY => {
+                let padding = if flags & F_PADDED != 0 {
+                    usize::from(frame.first().copied().unwrap_or(0))
+                } else {
+                    0
+                };
+                let end = frame.len().saturating_sub(padding);
+                block.extend_from_slice(frame.get(at..end).unwrap_or_default());
+                if flags & F_END != 0 {
+                    end_stream = true;
+                }
+                if flags & F_END_HEADERS != 0 {
+                    let mut decode_failed = false;
+                    decoder
+                        .decode(&block, &mut |name, value| match name {
+                            b":status" => {
+                                reply.status = std::str::from_utf8(value)
+                                    .ok()
+                                    .and_then(|text| text.parse().ok())
+                                    .unwrap_or(0);
+                            }
+                            _ if !name.starts_with(b":") => reply.headers.push((
+                                String::from_utf8_lossy(name).into_owned(),
+                                String::from_utf8_lossy(value).into_owned(),
+                            )),
+                            _ => {}
+                        })
+                        .or_else(|| {
+                            decode_failed = true;
+                            None
+                        });
+                    if decode_failed {
+                        return Err(format!("reading {host} {path}: header block"));
+                    }
+                    block.clear();
+                    headers_done = true;
+                    if end_stream {
+                        ended = true;
+                    }
+                }
+            }
+            T_DATA if id == stream => {
+                if !headers_done {
+                    return Err(format!("reading {host} {path}: data before headers"));
+                }
+                let mut at = 0;
+                let padding = if flags & F_PADDED != 0 {
+                    at = 1;
+                    usize::from(frame.first().copied().unwrap_or(0))
+                } else {
+                    0
+                };
+                let end = frame.len().saturating_sub(padding);
+                let add = end.saturating_sub(at);
+                if reply.body.len().saturating_add(add) > MAX_BODY {
                     return Err(format!(
-                        "reading {} {path}: connection closed",
-                        endpoint.host
+                        "reading {host} {path}: body above {MAX_BODY} bytes"
                     ));
                 }
-                _ => {}
+                reply
+                    .body
+                    .extend_from_slice(frame.get(at..end).unwrap_or_default());
+                if flags & F_END != 0 {
+                    ended = true;
+                }
+                if !ended && !frame.is_empty() {
+                    let increment = u32::try_from(frame.len()).unwrap_or(u32::MAX);
+                    let mut updates = Vec::with_capacity(36);
+                    for window in [stream, 0] {
+                        updates.extend_from_slice(&frame_head(4, T_WINDOW, 0, window));
+                        updates.extend_from_slice(&increment.to_be_bytes());
+                    }
+                    tls.write_all(&updates)
+                        .and_then(|()| tls.flush())
+                        .map_err(|why| format!("crediting stream {stream}: {why}"))?;
+                }
             }
+            T_RST => return Err(format!("reading {host} {path}: stream reset")),
+            T_GOAWAY => {
+                return Err(format!("reading {host} {path}: connection closed"));
+            }
+            _ => {}
         }
-        if reply.status == 0 {
-            return Err(format!("reading {} {path}: no status", endpoint.host));
-        }
-        Ok(reply)
     }
+    if reply.status == 0 {
+        return Err(format!("reading {host} {path}: no status"));
+    }
+    Ok(reply)
 }
 
 pub(crate) fn h2_ask(
@@ -1547,14 +1569,18 @@ pub(crate) fn ask_to_file(
                 endpoint.host
             ));
         }
-        if let Some(content_range) = reply.header("Content-Range") {
-            let expected = format!("bytes {existing}-");
-            if !content_range.starts_with(&expected) {
-                return Err(format!(
-                    "reading {} {url}: the server resumed at {content_range:?}, not {expected:?}",
-                    endpoint.host
-                ));
-            }
+        let Some(content_range) = reply.header("Content-Range") else {
+            return Err(format!(
+                "reading {} {url}: the partial body carries no Content-Range",
+                endpoint.host
+            ));
+        };
+        let expected = format!("bytes {existing}-");
+        if !content_range.starts_with(&expected) {
+            return Err(format!(
+                "reading {} {url}: the server resumed at {content_range:?}, not {expected:?}",
+                endpoint.host
+            ));
         }
     }
     let remaining = max_body
@@ -1915,6 +1941,70 @@ pub(crate) fn pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Frames {
+        input: Vec<u8>,
+        at: usize,
+        written: Vec<u8>,
+    }
+
+    impl Frames {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                input,
+                at: 0,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl std::io::Read for Frames {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(self.input.len() - self.at);
+            buf[..take].copy_from_slice(&self.input[self.at..self.at + take]);
+            self.at += take;
+            Ok(take)
+        }
+    }
+
+    impl std::io::Write for Frames {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_end_stream_header_waits_for_its_continuation() {
+        use crate::h2::{
+            Decoder, F_END, F_END_HEADERS, T_CONT, T_HEADERS, block_encode, frame_head,
+        };
+        let block = block_encode(&[(":status", "200")]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_HEADERS, F_END, 1));
+        wire.extend_from_slice(&frame_head(block.len(), T_CONT, F_END_HEADERS, 1));
+        wire.extend_from_slice(&block);
+        let mut frames = Frames::new(wire);
+        let reply = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
+            .expect("the continuation completes the head");
+        assert_eq!(reply.status, 200);
+    }
+
+    #[test]
+    fn data_before_headers_is_refused() {
+        use crate::h2::{Decoder, T_DATA, frame_head};
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(1, T_DATA, 0, 1));
+        wire.push(b'x');
+        let mut frames = Frames::new(wire);
+        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
+            .expect_err("data before headers has no status");
+        assert!(error.contains("data before headers"), "{error}");
+    }
 
     fn piped(bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -2485,11 +2575,21 @@ mod tests {
             "a token refusal is asked by nothing: is_final ends the clock before the gap"
         );
     }
+
+    #[test]
+    fn a_tls_endpoint_without_resumption_disables_it() {
+        let endpoint = Endpoint::parse("https://example.test", Vec::new().into()).expect("parses");
+        assert!(endpoint.tls().resumption);
+        assert!(endpoint.tls_h2().resumption);
+        let endpoint = endpoint.without_resumption();
+        assert!(!endpoint.tls().resumption);
+        assert!(!endpoint.tls_h2().resumption);
+    }
 }
 
 #[cfg(test)]
 mod activation {
-    use super::loopback::{ACTIVE, EDGE, TWO_FACTOR};
+    use super::loopback::{ACTIVATION_QUOTA, ACTIVE, EDGE, TWO_FACTOR};
 
     /// An account that never activated its entitlement is refused a pass: activate, mint again, one retry.
     #[test]
@@ -2510,6 +2610,23 @@ mod activation {
             "the pass arrives after one activation"
         );
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_activation_quota_denial_reaches_the_caller() {
+        let _turn = EDGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVATION_QUOTA.store(true, std::sync::atomic::Ordering::Relaxed);
+        TWO_FACTOR.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (address, roots) = super::loopback::edge();
+        let account = super::loopback::account(address, roots);
+        let result = account.sign_in("person@example.com", "hunter2");
+        ACTIVATION_QUOTA.store(false, std::sync::atomic::Ordering::Relaxed);
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let denied = result.expect_err("the activation was refused for quota");
+        assert_eq!(denied, super::Denied::Quota(37));
     }
 }
 
@@ -2810,15 +2927,21 @@ impl Account {
 
     fn activate(&self, access_token: &str) -> Result<(), Denied> {
         let bearer = format!("Bearer {access_token}");
-        foxy_challenge::send_with_challenge(
+        let reply = foxy_challenge::send_with_challenge(
             &self.guardian,
             &self.jar,
             "POST",
             "/api/v1/fpn/activate",
             &[("Authorization", &bearer), ("Content-Type", JSON_ACCEPT)],
             b"",
-        )
-        .map(|_| ())
+        )?;
+        if let Some(denied) = reply.denied() {
+            return Err(denied);
+        }
+        if !(200..300).contains(&reply.status) {
+            return Err(Denied::Other(reply.status));
+        }
+        Ok(())
     }
 
     /// Refreshes a stale token and mints a new pass, rotated in place so no tunnel is rebuilt to carry it.
@@ -2999,6 +3122,9 @@ mod loopback {
     /// Whether the plane treats the entitlement as activated, which the activate-and-mint-again path turns on.
     pub(crate) static ACTIVE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(true);
+    /// Whether activation is refused for quota, the one refusal the account path must surface.
+    pub(crate) static ACTIVATION_QUOTA: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     /// Whether the edge refuses the `MozillaVPN` agent on `FxA` calls, the UA-class denial the pinned Firefox identity clears.
     pub(crate) static REFUSE_VPN_AGENT: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -3207,6 +3333,14 @@ mod loopback {
         }
     }
 
+    fn activation_answer() -> Vec<u8> {
+        if ACTIVATION_QUOTA.load(std::sync::atomic::Ordering::Relaxed) {
+            return reply(429, &[("Retry-After", "37")], "");
+        }
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
+    }
+
     fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
         let _ = tx.send(seen.clone());
         if REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
@@ -3288,10 +3422,7 @@ mod loopback {
             ("POST", "/v1/oauth/token" | "/v1/token") => token_answer(seen),
             ("POST", "/v1/session/verify_code") => code_answer(seen, false),
             ("POST", "/v1/session/verify/totp") => code_answer(seen, true),
-            ("POST", "/api/v1/fpn/activate") => {
-                ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-                reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
-            }
+            ("POST", "/api/v1/fpn/activate") => activation_answer(),
             ("GET", "/api/v1/fpn/token") if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) => {
                 reply(401, &[], "")
             }
@@ -3307,6 +3438,7 @@ mod loopback {
                     other => panic!("a resumed grant mints with the token it carries: {other:?}"),
                 }
             }
+            ("GET", "/partial") => reply(206, &[], "partial"),
             _ => reply(404, &[], "{}"),
         }
     }
@@ -4194,6 +4326,36 @@ mod loopback {
             after.access_token, "access-2",
             "the path names the grant the writer saved"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_partial_answer_without_content_range_is_refused_before_the_file() {
+        let (address, roots) = edge();
+        let account = account(address, roots);
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-partial-{}-{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace(':', "_")
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"seed").expect("the seed");
+        let error = ask_to_file(
+            &account.guardian,
+            "GET",
+            "/partial",
+            &[],
+            &[],
+            &path,
+            true,
+            1_024,
+        )
+        .expect_err("a 206 without Content-Range cannot say where it resumes");
+        assert!(error.contains("Content-Range"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("the seed"), b"seed");
         let _ = std::fs::remove_file(&path);
     }
 }

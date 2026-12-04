@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ferrox_core::foxy::connectip::{IPV4_HEADER, IPV6_HEADER, checksum_update, ipv6_head};
 
+#[cfg(test)]
 const FLAG_FIN: u8 = 0x01;
 const FLAG_SYN: u8 = 0x02;
 const FLAG_RST: u8 = 0x04;
@@ -59,6 +60,11 @@ struct Mapping {
     last: Instant,
 }
 
+/// Only the client side reaches this NAT, so an RST or idle expiry is the teardown it can see; a client FIN keeps the owner through the response.
+struct Fallback {
+    last: Instant,
+}
+
 struct Nat {
     local: IpAddr,
     peer: IpAddr,
@@ -68,7 +74,7 @@ struct Nat {
     next: u16,
     created: u64,
     hybrid: bool,
-    fallback: HashMap<FlowKey, Instant>,
+    fallback: HashMap<FlowKey, Fallback>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,10 +129,14 @@ impl Nat {
             None
         };
         if let Some(fallback) = fallback
-            && let Some(last) = self.fallback.get_mut(&fallback)
+            && self.fallback.contains_key(&fallback)
         {
-            *last = now;
-            if view.flags & (FLAG_FIN | FLAG_RST) != 0 {
+            let reset = {
+                let state = self.fallback.get_mut(&fallback).expect("checked");
+                state.last = now;
+                view.flags & FLAG_RST != 0
+            };
+            if reset {
                 self.fallback.remove(&fallback);
             }
             return Outcome::UnhandledTcp;
@@ -201,15 +211,15 @@ impl Nat {
             let Some(oldest) = self
                 .fallback
                 .iter()
-                .filter(|(_, last)| now.saturating_duration_since(**last) > NAT_IDLE)
-                .min_by_key(|(_, last)| **last)
+                .filter(|(_, state)| now.saturating_duration_since(state.last) > NAT_IDLE)
+                .min_by_key(|(_, state)| state.last)
                 .map(|(key, _)| *key)
             else {
                 return false;
             };
             self.fallback.remove(&oldest);
         }
-        self.fallback.insert(key, now);
+        self.fallback.insert(key, Fallback { last: now });
         true
     }
 
@@ -236,6 +246,8 @@ impl Nat {
     }
 
     fn sweep(&mut self, now: Instant) {
+        self.fallback
+            .retain(|_, state| now.saturating_duration_since(state.last) <= NAT_IDLE);
         let stale: Vec<u16> = self
             .ports
             .iter()
@@ -334,12 +346,14 @@ fn tcp_view(packet: &[u8]) -> Option<TcpView> {
         }
         6 => {
             let (head, body) = ipv6_head(packet)?;
+            let (protocol, transport) = crate::tun::walk_nat_extensions(head.next_header, body)?;
+            let l4 = IPV6_HEADER + body.len() - transport.len();
             (
                 IpAddr::V6(Ipv6Addr::from(head.source)),
                 IpAddr::V6(Ipv6Addr::from(head.destination)),
-                IPV6_HEADER,
+                l4,
                 IPV6_HEADER + body.len(),
-                head.next_header,
+                protocol,
             )
         }
         _ => return None,
@@ -1238,7 +1252,12 @@ mod tests {
         let mut fin = ipv4_packet(local, remote, 1234, 443, FLAG_FIN | FLAG_ACK);
         assert!(nat.rewrite(&mut fin) == Outcome::UnhandledTcp);
         let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
-        assert!(nat.rewrite(&mut replacement) == Outcome::Handled);
+        assert!(nat.rewrite(&mut replacement) == Outcome::UnhandledTcp);
+        nat.ports.remove(&NAT_PORT_BASE);
+        let mut next_flow = ipv4_packet(local, remote, 5678, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut next_flow) == Outcome::Handled);
+        let mut delayed_ack = ipv4_packet(local, remote, 1234, 443, FLAG_ACK);
+        assert!(nat.rewrite(&mut delayed_ack) == Outcome::UnhandledTcp);
     }
 
     #[test]
@@ -1282,5 +1301,94 @@ mod tests {
             Some("fdfe:dcba:9876::0".parse().unwrap())
         );
         assert_eq!(nat_peer("fdfe:dcba:9876::1".parse().unwrap(), 128), None);
+    }
+
+    #[test]
+    fn a_client_half_close_keeps_the_fallback_through_a_slot_reuse() {
+        let local = Ipv4Addr::new(198, 18, 0, 1);
+        let peer = Ipv4Addr::new(198, 18, 0, 2);
+        let remote = Ipv4Addr::new(203, 0, 113, 7);
+        let mut nat = Nat::new(local.into(), peer.into(), 40_000, true);
+        let now = Instant::now();
+        for offset in 0..NAT_MAX {
+            let port = NAT_PORT_BASE + offset as u16;
+            nat.ports.insert(
+                port,
+                Mapping {
+                    key: FlowKey {
+                        source: local.into(),
+                        source_port: offset as u16,
+                        destination: remote.into(),
+                        destination_port: 443,
+                    },
+                    accepted: false,
+                    closed: false,
+                    generation: 0,
+                    last: now,
+                },
+            );
+        }
+        let mut syn = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut syn) == Outcome::UnhandledTcp);
+        let mut client_fin = ipv4_packet(local, remote, 1234, 443, FLAG_FIN | FLAG_ACK);
+        assert!(nat.rewrite(&mut client_fin) == Outcome::UnhandledTcp);
+        nat.ports.remove(&NAT_PORT_BASE);
+        let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
+        assert!(
+            nat.rewrite(&mut replacement) == Outcome::UnhandledTcp,
+            "the server still owns the flow after the client half-closes"
+        );
+        nat.ports.remove(&(NAT_PORT_BASE + 1));
+        let mut next_flow = ipv4_packet(local, remote, 5678, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut next_flow) == Outcome::Handled);
+        let mut delayed_ack = ipv4_packet(local, remote, 1234, 443, FLAG_ACK);
+        assert!(
+            nat.rewrite(&mut delayed_ack) == Outcome::UnhandledTcp,
+            "the half-closed flow still owns its fallback entry"
+        );
+        nat.fallback
+            .get_mut(&FlowKey::of(&tcp_view(&delayed_ack).expect("the view")))
+            .expect("the entry")
+            .last = Instant::now()
+            .checked_sub(NAT_IDLE + Duration::from_secs(1))
+            .expect("the clock");
+        nat.sweep(Instant::now());
+        assert!(nat.fallback.is_empty(), "an idle fallback is reclaimed");
+    }
+
+    #[test]
+    fn an_ipv6_extension_header_is_walked_before_the_tcp_header() {
+        let source = Ipv6Addr::LOCALHOST;
+        let destination = "2001:db8::1".parse().expect("address");
+        let base = ipv6_packet(source, destination, 1234, 443, FLAG_SYN);
+        let mut packet = base[..40].to_vec();
+        packet[6] = 60;
+        packet[4..6].copy_from_slice(&28u16.to_be_bytes());
+        packet.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        packet.extend_from_slice(&base[40..]);
+        packet.extend_from_slice(&[0u8; 4]);
+        let view = tcp_view(&packet).expect("the extension is walked");
+        assert_eq!(view.l4, 48, "the offset is not the packet's trailing bytes");
+        assert_eq!(view.source_port, 1234);
+        assert_eq!(view.destination_port, 443);
+    }
+
+    #[test]
+    fn a_routing_or_ah_header_is_left_to_the_userspace_stack() {
+        let source = Ipv6Addr::LOCALHOST;
+        let destination = "2001:db8::1".parse().expect("address");
+        let base = ipv6_packet(source, destination, 1234, 443, FLAG_SYN);
+        let mut routing = base[..40].to_vec();
+        routing[6] = 43;
+        routing[4..6].copy_from_slice(&28u16.to_be_bytes());
+        routing.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        routing.extend_from_slice(&base[40..]);
+        assert!(tcp_view(&routing).is_none());
+        let mut ah = base[..40].to_vec();
+        ah[6] = 51;
+        ah[4..6].copy_from_slice(&32u16.to_be_bytes());
+        ah.extend_from_slice(&[6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        ah.extend_from_slice(&base[40..]);
+        assert!(tcp_view(&ah).is_none());
     }
 }

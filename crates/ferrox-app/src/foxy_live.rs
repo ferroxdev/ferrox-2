@@ -314,7 +314,6 @@ fn canceled(
     account: &Account,
     carrier: Carrier,
     edge: &ferrox_core::foxy::Candidate,
-    pass: &Pass,
     was: u64,
     deadline: Instant,
 ) -> Result<(), String> {
@@ -322,10 +321,11 @@ fn canceled(
         return Ok(());
     }
     let until = (Instant::now() + PAYLOAD_WAIT).min(deadline);
+    let pass = account.current();
     let read = carried(
         carrier,
         edge,
-        pass,
+        &pass,
         Ask {
             method: "GET",
             path: PAYLOAD_LARGE.0,
@@ -390,10 +390,11 @@ fn brackets(
     );
     was = idle;
     let until = (Instant::now() + PAYLOAD_WAIT).min(deadline);
+    let pass = account.current();
     let head = carried(
         carrier,
         edge,
-        pass,
+        &pass,
         Ask {
             method: "HEAD",
             path: PAYLOAD_LARGE.0,
@@ -416,10 +417,11 @@ fn brackets(
             return Err(format!("{path}: the crawl spent its clock"));
         }
         let until = (Instant::now() + PAYLOAD_WAIT).min(deadline);
+        let pass = account.current();
         let bytes = carried(
             carrier,
             edge,
-            pass,
+            &pass,
             Ask {
                 method: "GET",
                 path,
@@ -444,7 +446,12 @@ fn brackets(
     }
     let (small_bytes, small_charge) = marks[0];
     let (large_bytes, large_charge) = marks[1];
-    let delta_bytes = large_bytes.saturating_sub(small_bytes);
+    if large_bytes <= small_bytes {
+        return Err(format!(
+            "{carrier:?}: the large payload {large_bytes} did not exceed the small {small_bytes}, so the slope is inconclusive"
+        ));
+    }
+    let delta_bytes = large_bytes - small_bytes;
     let delta_charge = large_charge.saturating_sub(small_charge);
     let (whole, fraction) = per_byte(delta_charge, delta_bytes);
     println!(
@@ -456,7 +463,7 @@ fn brackets(
         "{carrier:?} charged {whole}.{fraction:03} bytes per carried byte between {small_bytes} and {large_bytes}: {large_charge} for {large_bytes} after {small_charge} for {small_bytes}, {fixed} fixed per flow"
     );
     // Last, so a closing flow's fetch cannot be read as the large payload's: what a cancel costs is the window the edge was allowed to fill ahead of the caller.
-    canceled(account, carrier, edge, pass, was, deadline)?;
+    canceled(account, carrier, edge, was, deadline)?;
     Ok(())
 }
 
@@ -665,14 +672,14 @@ fn a_second_connect_stream_on_one_session_names_what_the_edge_does() {
     let second = ask_stream(&mut session, 3, &target, &dial.pass.token);
     println!("stream 1 answered {first:?}, stream 3 answered {second:?}");
     assert!(
-        first.is_some(),
-        "the first stream on a session the edge accepted carries a status"
+        first.is_some_and(|status| (200..300).contains(&status)),
+        "the first stream on a session the edge accepted carries a successful status"
     );
     assert!(
-        second.is_some(),
-        "the edge answers a second CONNECT on the same session, so one session can carry \
-         many flows: a pool that opens one session per edge is what the fixed cost per \
-         flow is paid for"
+        second.is_some_and(|status| (200..300).contains(&status)),
+        "the edge answers a second CONNECT on the same session with a successful status, so one \
+         session can carry many flows: a pool that opens one session per edge is what the fixed \
+         cost per flow is paid for"
     );
     println!("the edge answers a second CONNECT on the same session, so the session can be pooled");
 }

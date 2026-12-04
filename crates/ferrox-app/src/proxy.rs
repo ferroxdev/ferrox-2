@@ -9294,6 +9294,25 @@ impl RelayPoll for KcpIo {
     fn arm_relay_poll(&mut self) {}
 }
 
+impl<S: ferrox_core::tls::Stream> RelayPoll for ferrox_core::tls::ClientSession<S> {
+    /// The session's own cipher poll bounds its reads.
+    fn arm_relay_poll(&mut self) {}
+}
+
+impl<R: RelayPoll, W> RelayPoll for CarrierStream<R, W> {
+    fn arm_relay_poll(&mut self) {
+        self.reader.arm_relay_poll();
+    }
+
+    fn arm_head_poll(&mut self) {
+        self.reader.arm_head_poll();
+    }
+
+    fn arm_head_poll_for(&mut self, left: Duration) {
+        self.reader.arm_head_poll_for(left);
+    }
+}
+
 impl RelayPoll for crate::xdrive::Conn {
     /// The mailbox read takes the relay quantum itself.
     fn arm_relay_poll(&mut self) {}

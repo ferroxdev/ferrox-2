@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::conn::Connection;
+use crate::proxy::RelayPoll;
 use ferrox_core::socks;
 
 /// The credential a SOCKS5 server may ask for.
@@ -120,16 +121,21 @@ fn encode_request(cmd: u8, destination: &Destination<'_>, out: &mut [u8]) -> Opt
 /// One request on the wire without a heap buffer: a literal or a short name fits the
 /// inline room, and the RFC's longest name takes the block beside it. Both are written
 /// where they are read, so a dial allocates nothing for its request.
-fn write_request<W: Write>(stream: &mut W, cmd: u8, destination: &Destination<'_>) -> Option<()> {
+fn write_request<W: Write>(
+    stream: &mut W,
+    cmd: u8,
+    destination: &Destination<'_>,
+    until: Instant,
+) -> Option<()> {
     let total = REQUEST_HEAD + destination.target().wire_len();
     if total <= INLINE_REQUEST {
         let mut inline = [0u8; INLINE_REQUEST];
         encode_request(cmd, destination, &mut inline)?;
-        stream.write_all(&inline[..total]).ok()?;
+        write_all_within(stream, &inline[..total], until)?;
     } else {
         let mut long = [0u8; MAX_REQUEST];
         encode_request(cmd, destination, &mut long)?;
-        stream.write_all(&long[..total]).ok()?;
+        write_all_within(stream, &long[..total], until)?;
     }
     Some(())
 }
@@ -147,25 +153,58 @@ fn encode_user_pass(user: &[u8], pass: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(total)
 }
 
-fn write_user_pass<W: Write>(stream: &mut W, user: &[u8], pass: &[u8]) -> Option<()> {
+fn write_user_pass<W: Write>(
+    stream: &mut W,
+    user: &[u8],
+    pass: &[u8],
+    until: Instant,
+) -> Option<()> {
     let total = 3 + user.len() + pass.len();
     if total <= INLINE_AUTH {
         let mut inline = [0u8; INLINE_AUTH];
         encode_user_pass(user, pass, &mut inline)?;
-        stream.write_all(&inline[..total]).ok()?;
+        write_all_within(stream, &inline[..total], until)?;
     } else {
         let mut long = [0u8; MAX_AUTH];
         encode_user_pass(user, pass, &mut long)?;
-        stream.write_all(&long[..total]).ok()?;
+        write_all_within(stream, &long[..total], until)?;
+    }
+    Some(())
+}
+
+/// A handshake write that keeps its offset across a polled transport: a timeout is another round, not a lost greeting.
+fn write_all_within<W: Write>(stream: &mut W, mut buf: &[u8], until: Instant) -> Option<()> {
+    use std::io::ErrorKind;
+    while !buf.is_empty() {
+        if Instant::now() >= until {
+            return None;
+        }
+        match stream.write(buf) {
+            Ok(0) => return None,
+            Ok(n) => buf = &buf[n..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
     }
     Some(())
 }
 
 /// A handshake read over a session that polls its transport: a timeout is another round, not the end of the exchange.
-fn read_exact_within(stream: &mut impl Read, buf: &mut [u8], until: Instant) -> Option<()> {
+fn read_exact_within<R: Read + RelayPoll>(
+    stream: &mut R,
+    buf: &mut [u8],
+    until: Instant,
+) -> Option<()> {
     use std::io::ErrorKind;
     let mut at = 0;
     while at < buf.len() {
+        let left = until
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        stream.arm_head_poll_for(left);
         match stream.read(&mut buf[at..]) {
             Ok(0) => return None,
             Ok(n) => at += n,
@@ -195,7 +234,7 @@ fn read_exact_within(stream: &mut impl Read, buf: &mut [u8], until: Instant) -> 
 /// Consume the bound address a granted reply carries, without owning it: a TCP tunnel
 /// uses nothing the server bound, so the bytes are read to put the stream at the first
 /// tunnel octet and no `Vec` or `String` is built for a name that is then dropped.
-fn skip_bound<R: Read>(stream: &mut R, atyp: u8, until: Instant) -> Option<()> {
+fn skip_bound<R: Read + RelayPoll>(stream: &mut R, atyp: u8, until: Instant) -> Option<()> {
     match atyp {
         socks::ATYP_IPV4 => {
             let mut body = [0u8; 6];
@@ -222,7 +261,7 @@ pub(crate) struct Session<S> {
     until: Instant,
 }
 
-impl<S: Read + Write> Session<S> {
+impl<S: Read + Write + RelayPoll> Session<S> {
     /// Open the handshake on an already-connected socket: the greeting, the credential
     /// exchange when the server asks for one, and nothing else. The request comes after,
     /// because the reply to the greeting is what says whether a credential is needed.
@@ -232,9 +271,11 @@ impl<S: Read + Write> Session<S> {
     pub(crate) fn open(mut stream: S, credential: &Credential) -> Option<Self> {
         let until = Instant::now() + crate::budgets::handshake();
         let offered = credential.method()?;
-        stream
-            .write_all(&socks::greeting(offered == socks::METHOD_USER))
-            .ok()?;
+        write_all_within(
+            &mut stream,
+            &socks::greeting(offered == socks::METHOD_USER),
+            until,
+        )?;
         let mut method = [0u8; 2];
         read_exact_within(&mut stream, &mut method, until)?;
         if method[0] != socks::VERSION || method[1] != offered {
@@ -245,6 +286,7 @@ impl<S: Read + Write> Session<S> {
                 &mut stream,
                 credential.user.as_bytes(),
                 credential.pass.as_bytes(),
+                until,
             )?;
             let mut status = [0u8; 2];
             read_exact_within(&mut stream, &mut status, until)?;
@@ -262,7 +304,7 @@ impl<S: Read + Write> Session<S> {
     /// carries an address too, but the pinned writer stops at the status
     /// (`"server rejects request: "`).
     fn send(&mut self, cmd: u8, destination: &Destination<'_>) -> Option<u8> {
-        write_request(&mut self.stream, cmd, destination)?;
+        write_request(&mut self.stream, cmd, destination, self.until)?;
         let mut head = [0u8; 4];
         read_exact_within(&mut self.stream, &mut head, self.until)?;
         if head[0] != socks::VERSION || head[1] != 0 {
@@ -348,19 +390,16 @@ impl<S: Read + Write> Session<S> {
             Destination::Name(name, port) => (*port, [0, 0, 0, 1], Some(*name)),
         };
         let user = credential.user.as_bytes();
-        if user.len() > socks::NAME4_MAX || name.is_some_and(|name| name.len() > socks::NAME4_MAX) {
-            return None;
-        }
         if user.is_empty() && name.is_none() {
             let mut request = [0u8; 9];
             let total =
                 socks::request4_into(socks::CMD4_CONNECT, port, address, user, name, &mut request)?;
-            self.stream.write_all(&request[..total]).ok()?;
+            write_all_within(&mut self.stream, &request[..total], self.until)?;
         } else {
             let mut request = [0u8; 520];
             let total =
                 socks::request4_into(socks::CMD4_CONNECT, port, address, user, name, &mut request)?;
-            self.stream.write_all(&request[..total]).ok()?;
+            write_all_within(&mut self.stream, &request[..total], self.until)?;
         }
         let mut reply = [0u8; 8];
         read_exact_within(&mut self.stream, &mut reply, self.until)?;
@@ -382,7 +421,7 @@ pub(crate) struct Association<S> {
 }
 
 /// Open a UDP association with a SOCKS5 server.
-pub(crate) fn associate<S: Read + Write>(
+pub(crate) fn associate<S: Read + Write + RelayPoll>(
     stream: S,
     credential: &Credential,
 ) -> Option<Association<S>> {
@@ -395,7 +434,7 @@ pub(crate) fn associate<S: Read + Write>(
 }
 
 /// Open a TCP tunnel to one destination through a SOCKS5 server.
-pub(crate) fn connect<S: Read + Write>(
+pub(crate) fn connect<S: Read + Write + RelayPoll>(
     stream: S,
     credential: &Credential,
     destination: &Destination<'_>,
@@ -469,6 +508,10 @@ mod tests {
         }
     }
 
+    impl crate::proxy::RelayPoll for Script {
+        fn arm_relay_poll(&mut self) {}
+    }
+
     /// A socket pair whose server end answers a scripted SOCKS5 handshake. The octets
     /// the client writes land in the slot, so a test can wait for them.
     fn pair(handler: impl Fn(&mut Connection, &Written) + Send + 'static) -> (Connection, Written) {
@@ -514,6 +557,7 @@ mod tests {
     struct Polled {
         inner: Script,
         polls: usize,
+        arms: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl Read for Polled {
@@ -536,22 +580,41 @@ mod tests {
         }
     }
 
+    impl crate::proxy::RelayPoll for Polled {
+        fn arm_relay_poll(&mut self) {}
+
+        fn arm_head_poll_for(&mut self, left: Duration) {
+            self.arms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(left);
+        }
+    }
+
     /// A polled transport's timeout is another round: a handshake that reads once would fail here.
     #[test]
     fn a_handshake_read_waits_out_a_polled_transport() {
         let reply = vec![5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
-        let mut stream = Polled {
+        let arms = Arc::new(Mutex::new(Vec::new()));
+        let stream = Polled {
             inner: Script::new(reply),
             polls: 3,
+            arms: Arc::clone(&arms),
         };
         assert!(
             connect(
-                &mut stream,
+                stream,
                 &Credential::default(),
                 &Destination::V4([127, 0, 0, 1], 80),
                 Version::V5,
             )
             .is_some()
+        );
+        let arms = arms.lock().expect("the arm log");
+        assert!(!arms.is_empty(), "the read armed its deadline");
+        assert!(
+            arms.iter().all(|left| !left.is_zero()),
+            "every arm carried a positive budget: {arms:?}"
         );
     }
 
@@ -992,5 +1055,153 @@ mod tests {
             "the name dialled a loopback relay: {relay}"
         );
         assert_eq!(relay.port(), 8080);
+    }
+
+    /// A transport whose named write takes a prefix and the next returns `WouldBlock`, so the
+    /// handshake write path is the thing under test rather than the scripted reply.
+    struct Stalls {
+        inner: Script,
+        stall_on: usize,
+        writes: usize,
+        seen: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for Stalls {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for Stalls {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.writes == self.stall_on {
+                let take = buf.len().min(1);
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(&buf[..take]);
+                return Ok(take);
+            }
+            if self.writes == self.stall_on + 1 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    fn stalled(reply: Vec<u8>, stall_on: usize) -> (Stalls, Arc<Mutex<Vec<u8>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        (
+            Stalls {
+                inner: Script::new(reply),
+                stall_on,
+                writes: 0,
+                seen: Arc::clone(&seen),
+            },
+            seen,
+        )
+    }
+
+    impl crate::proxy::RelayPoll for Stalls {
+        fn arm_relay_poll(&mut self) {}
+    }
+
+    struct LateWrite {
+        buf: Vec<u8>,
+        delay: Duration,
+    }
+
+    impl Write for LateWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.delay);
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_finishes_after_the_deadline_still_counts() {
+        let mut stream = LateWrite {
+            buf: Vec::new(),
+            delay: Duration::from_millis(1_050),
+        };
+        let until = Instant::now() + Duration::from_secs(1);
+        assert!(write_all_within(&mut stream, b"hello", until).is_some());
+        assert_eq!(stream.buf, b"hello");
+    }
+
+    #[test]
+    fn a_stalled_greeting_write_is_retried() {
+        let (stream, seen) = stalled(vec![5, 0], 1);
+        assert!(Session::open(stream, &Credential::default()).is_some());
+        assert_eq!(
+            seen.lock().expect("the slot").as_slice(),
+            &[5, 1, 0],
+            "the greeting is written once, prefix included"
+        );
+    }
+
+    #[test]
+    fn a_stalled_credential_write_is_retried() {
+        let credential = Credential {
+            user: "u".to_owned(),
+            pass: "p".to_owned(),
+        };
+        let (stream, seen) = stalled(vec![5, 2, 1, 0], 2);
+        assert!(Session::open(stream, &credential).is_some());
+        assert_eq!(
+            seen.lock().expect("the slot").as_slice(),
+            &[5, 1, 2, 1, 1, b'u', 1, b'p'],
+            "the credential is written once, prefix included"
+        );
+    }
+
+    #[test]
+    fn a_stalled_request_write_is_retried() {
+        let (stream, seen) = stalled(vec![5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 0], 2);
+        let mut session = Session::open(stream, &Credential::default()).expect("a session");
+        assert!(
+            session
+                .connect(&Destination::V4([127, 0, 0, 1], 80))
+                .is_some()
+        );
+        assert_eq!(
+            seen.lock().expect("the slot").as_slice(),
+            &[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80],
+            "the request follows the greeting without repeating its prefix"
+        );
+    }
+
+    #[test]
+    fn a_socks4_field_with_an_embedded_nul_is_refused() {
+        let (client, _written) = pair(|server, _seen| {
+            server
+                .write_all(&[0, 90, 0, 0, 0, 0, 0, 0])
+                .expect("the granted reply");
+        });
+        let credential = Credential {
+            user: "u\0wrong.example".to_owned(),
+            pass: String::new(),
+        };
+        let mut session = Session::open4(client);
+        assert!(
+            session
+                .connect4(&Destination::Name(b"right.example", 80), &credential)
+                .is_none(),
+            "a NUL in the user would move the SOCKS4a destination"
+        );
     }
 }

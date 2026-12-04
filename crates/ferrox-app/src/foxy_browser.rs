@@ -93,18 +93,40 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn exact_code(query: &str) -> Option<&str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == "code").then_some(value)
+    })
+}
+
+fn code_in(part: &str) -> Option<&str> {
+    exact_code(part).or_else(|| {
+        part.split_once('?')
+            .map(|(_, query)| query)
+            .and_then(exact_code)
+    })
+}
+
 fn parse_code(input: &str) -> Option<String> {
     let text = input.trim();
-    let found = text.split_once("code=");
-    if found.is_none() && text.contains("://") {
-        return None;
-    }
-    let coded = found
-        .map_or(text, |(_, tail)| {
-            tail.split(['&', '#', ' ', '\n', '\r', '\t'])
-                .next()
-                .unwrap_or("")
-        })
+    let coded = if let Some((_, query)) = text.split_once('?') {
+        code_in(query).or_else(|| {
+            text.split_once('#')
+                .map(|(_, fragment)| fragment)
+                .and_then(code_in)
+        })?
+    } else if let Some((_, fragment)) = text.split_once('#') {
+        code_in(fragment)?
+    } else if let Some((key, value)) = text.split_once('=') {
+        (key == "code").then_some(value)?
+    } else {
+        text
+    };
+    let coded = coded
+        .split(['&', '#', ' ', '\n', '\r', '\t'])
+        .next()
+        .unwrap_or("")
         .trim_matches(['"', '\'']);
     let clean: String = percent_decode(coded)
         .chars()
@@ -250,6 +272,50 @@ mod tests {
         assert_eq!(parse_code("abcDEF123").as_deref(), Some("abcDEF123"));
         assert_eq!(parse_code("abc%2DDEF123").as_deref(), Some("abc-DEF123"));
         assert_eq!(parse_code("  "), None);
+    }
+
+    #[test]
+    fn a_code_query_is_the_exact_parameter() {
+        assert_eq!(
+            parse_code(
+                "https://vpn.mozilla.org/oauth/success?response_code=wrongCODE&code=abcDEF123&state=x"
+            )
+            .as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success?response_code=abcDEF123"),
+            None
+        );
+        assert_eq!(
+            parse_code("vpn.mozilla.org/oauth/success?response_code=abcDEF123"),
+            None
+        );
+        assert_eq!(
+            parse_code("vpn.mozilla.org/oauth/success?response_code=wrongCODE&code=abcDEF123")
+                .as_deref(),
+            Some("abcDEF123")
+        );
+    }
+
+    #[test]
+    fn a_bare_or_fragment_code_keeps_its_value() {
+        assert_eq!(parse_code("code=abcDEF123").as_deref(), Some("abcDEF123"));
+        assert_eq!(parse_code("?code=abcDEF123").as_deref(), Some("abcDEF123"));
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success?state=x#code=abcDEF123").as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success#/cb?code=abcDEF123").as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success?state=x#/cb?code=abcDEF123")
+                .as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(parse_code("state=x"), None);
     }
 
     #[test]
