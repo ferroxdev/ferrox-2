@@ -715,6 +715,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.shared.padding_updated.load(Ordering::Relaxed);
+        if let Some(owner) = self.owner.as_ref().and_then(Weak::upgrade) {
+            owner.adopt_padding(owner.padding());
+        }
         self.shared.shutdown("session closed");
     }
 }
