@@ -258,7 +258,7 @@ fn labels(host: &str) -> bool {
         return false;
     }
     labels += 1;
-    labels >= 2 && host.len() + labels + 1 <= 255
+    labels >= 2 && host.len() + labels < 255
 }
 
 #[cfg(test)]
