@@ -923,7 +923,7 @@ fn queue_stream(
     address: &[u8],
     payload: &[u8],
 ) {
-    if pending.len() >= MAX_PENDING {
+    if pending.len() >= MAX_PENDING || payload.len() > usize::from(u16::MAX) {
         return;
     }
     let mut data = Vec::with_capacity(12 + address.len() + payload.len());
@@ -3373,6 +3373,22 @@ mod tests {
         let packet = wire::parse_packet(&frame).expect("the frame parses");
         assert_eq!(packet.payload.len(), MAX_PACKET_PAYLOAD);
         assert_eq!(packet.destination.expect("a destination").1, 9);
+    }
+
+    #[test]
+    fn an_oversized_datagram_is_not_queued() {
+        let mut pending = Vec::new();
+        queue_stream(
+            &mut pending,
+            1,
+            2,
+            &[],
+            &vec![0u8; usize::from(u16::MAX) + 1],
+        );
+        assert!(
+            pending.is_empty(),
+            "a payload that cannot name its length is refused, not truncated"
+        );
     }
 
     #[test]

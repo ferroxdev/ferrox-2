@@ -289,6 +289,27 @@ impl QuicPool {
     }
 }
 
+/// Publish a freshly built lane unless another thread already published one this dial can ride: a
+/// concurrent lookup must not have its live lane replaced by the one we dialled after it passed.
+fn install_lane(fresh: PooledConn) -> PooledConn {
+    let key = fresh.key.as_ref().clone();
+    let Ok(mut pool) = pool().inner.lock() else {
+        return fresh;
+    };
+    let live = pool
+        .get(&key)
+        .filter(|live| flow_credit(live) && lane_is_live(live))
+        .cloned();
+    if let Some(live) = live {
+        if let Ok(mut conn) = fresh.conn.lock() {
+            let _ = conn.close(false, 0, b"superseded");
+        }
+        return live;
+    }
+    pool.insert(key, fresh.clone());
+    fresh
+}
+
 static QUIC_POOL: OnceLock<QuicPool> = OnceLock::new();
 
 fn pool() -> &'static QuicPool {
@@ -5005,35 +5026,43 @@ pub(crate) fn dial_pooled_with(
         qms(),
         pooled.is_some()
     ));
-    let Some(pooled) = pooled.or_else(|| {
-        let fresh = build_pooled(dial)?;
-        #[cfg(test)]
-        qstage(format!("{} t={} built", dial.port, qms()));
-        let Ok(mut pool) = pool().inner.lock() else {
-            return Some(fresh);
-        };
-        if let Some(live) = pool.get(fresh.key.as_ref()) {
-            if let Ok(mut conn) = fresh.conn.lock() {
-                let _ = conn.close(false, 0, b"superseded");
-            }
-            Some(live.clone())
-        } else {
-            pool.insert(fresh.key.as_ref().clone(), fresh.clone());
-            Some(fresh)
+    let mut pooled = match pooled {
+        Some(pooled) => pooled,
+        None => {
+            let Some(fresh) = build_pooled(dial) else {
+                #[cfg(test)]
+                qstage(format!("{} t={} build-none", dial.port, qms()));
+                return;
+            };
+            #[cfg(test)]
+            qstage(format!("{} t={} built", dial.port, qms()));
+            install_lane(fresh)
         }
-    }) else {
-        #[cfg(test)]
-        qstage(format!("{} t={} build-none", dial.port, qms()));
-        return;
     };
-    let _ = client.set_write_timeout(Some(SEND_WAIT));
-    let Some(id) = lend(&pooled, client.try_clone().ok(), true) else {
+    let mut opened = None;
+    for _ in 0..2 {
+        if let Some(id) = lend(&pooled, client.try_clone().ok(), true) {
+            opened = Some(id);
+            break;
+        }
+        pool().retire(pooled.key.as_ref(), &pooled);
+        let Some(fresh) = build_pooled(dial) else {
+            #[cfg(test)]
+            qstage(format!("{} t={} build-none", dial.port, qms()));
+            return;
+        };
+        #[cfg(test)]
+        qstage(format!("{} t={} rebuilt", dial.port, qms()));
+        pooled = install_lane(fresh);
+    }
+    let Some(id) = opened else {
         #[cfg(test)]
         qstage(format!("{} t={} open-none", dial.port, qms()));
         return;
     };
     #[cfg(test)]
     qstage(format!("{} t={} opened {id}", dial.port, qms()));
+    let _ = client.set_write_timeout(Some(SEND_WAIT));
     let Ok(flush_sock) = pooled.sock.try_clone() else {
         leave_session(&pooled.table, id);
         return;
@@ -5078,44 +5107,28 @@ pub(crate) fn pumped_stream_within(dial: &QuicDial, budget: Duration) -> Option<
 }
 
 fn lease_within(dial: &QuicDial, budget: Duration, drive: bool) -> Option<PooledStream> {
-    let pooled = pool().stream(dial).or_else(|| {
-        let fresh = build_pooled_within(dial, budget)?;
-        let Ok(mut pool) = pool().inner.lock() else {
-            return Some(fresh);
-        };
-        if let Some(live) = pool.get(fresh.key.as_ref()) {
-            return Some(live.clone());
-        }
-        pool.insert(fresh.key.as_ref().clone(), fresh.clone());
-        Some(fresh)
-    })?;
-    // The address is read before the id is taken: a lease that cannot say where it is has no id to give back yet.
-    let local = pooled.sock.local_addr().ok()?;
-    let Some(id) = lend(&pooled, None, drive) else {
-        // A lane that spent its lifetime grant between the pool's check and the id lock is replaced, not refused.
-        let fresh = build_pooled_within(dial, budget)?;
-        let local = fresh.sock.local_addr().ok()?;
-        let id = lend(&fresh, None, drive)?;
-        if let Ok(mut pool) = pool().inner.lock() {
-            pool.insert(fresh.key.as_ref().clone(), fresh.clone());
-        }
-        return Some(PooledStream {
-            conn: Arc::clone(&fresh.conn),
-            sock: Arc::clone(&fresh.sock),
-            local,
-            id,
-            activity: Arc::new(Activity::new()),
-            entry: Some(fresh),
-        });
+    let mut pooled = match pool().stream(dial) {
+        Some(pooled) => pooled,
+        None => install_lane(build_pooled_within(dial, budget)?),
     };
-    Some(PooledStream {
-        conn: Arc::clone(&pooled.conn),
-        sock: Arc::clone(&pooled.sock),
-        local,
-        id,
-        activity: Arc::new(Activity::new()),
-        entry: Some(pooled),
-    })
+    for _ in 0..2 {
+        // The address is read before the id is taken: a lease that cannot say where it is has no id to give back yet.
+        let local = pooled.sock.local_addr().ok()?;
+        if let Some(id) = lend(&pooled, None, drive) {
+            return Some(PooledStream {
+                conn: Arc::clone(&pooled.conn),
+                sock: Arc::clone(&pooled.sock),
+                local,
+                id,
+                activity: Arc::new(Activity::new()),
+                entry: Some(pooled),
+            });
+        }
+        // A lane that spent its grant between the pool's check and the id lock is handed back and replaced, not refused.
+        pool().retire(pooled.key.as_ref(), &pooled);
+        pooled = install_lane(build_pooled_within(dial, budget)?);
+    }
+    None
 }
 
 /// Whether the pool still holds a connection for this dial: an entry that has lent its whole grant is still held until a lease looks at it.
@@ -5261,9 +5274,13 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
         .with_options(flow.clone())
         .with_source(source);
         let bound = resolved.map(|_| Instant::now());
-        // One bait bounds the opener to a single wait: a path that answers the v2 Initial ends it early, and one that ignores it costs the wait once, not once per retry.
+        // One bait bounds the opener to a single wait: a path that answers the v2 Initial ends it early, and one that ignores it costs the wait once, not once per retry. The bait spends the same deadline the handshake does.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
         if dial.quic_v2 {
-            send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT, 1);
+            send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT.min(left), 1);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -9605,6 +9622,223 @@ mod tests {
             routed.allocs, 0,
             "the routing key copied the DCID out of the packet"
         );
+    }
+
+    fn test_dial(port: u16) -> QuicDial {
+        QuicDial {
+            id: [0u8; 16],
+            host: std::sync::Arc::from("localhost"),
+            address: std::sync::Arc::from("127.0.0.1"),
+            port,
+            upstream: None,
+            roots: None,
+            ech_config_list: None,
+            default_cc: None,
+            quic_v2: false,
+        }
+    }
+
+    fn test_key(dial: &QuicDial) -> Arc<PoolKey> {
+        Arc::new(PoolKey {
+            server: QuicServer::of(dial),
+            source: None,
+            options: None,
+        })
+    }
+
+    fn test_pooled(dial: &QuicDial, next_id: u64) -> PooledConn {
+        let (sock, peer, conn) = deaf_lane();
+        let local = sock.local_addr().expect("addr");
+        PooledConn {
+            conn: Arc::new(Mutex::new(conn)),
+            table: Arc::new(Mutex::new(PooledState {
+                sessions: HashMap::new(),
+                opening: HashSet::new(),
+                upload_done: HashSet::new(),
+                reply_done: HashSet::new(),
+                next_id,
+                pump: 0,
+                next_pump: 0,
+                parked: None,
+                net: Arc::default(),
+                local,
+            })),
+            sock: Arc::new(sock),
+            peer,
+            key: test_key(dial),
+        }
+    }
+
+    fn tcp_up() -> Arc<Connection> {
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let client = Connection::connect(addr).expect("connects");
+        let (server, _) = listener.accept().expect("accepts");
+        drop(client);
+        Arc::new(server)
+    }
+
+    /// Two lookups that both pass the pool's lifetime check must still leave one flow without an
+    /// id, because the cap is checked under the lock that advances `next_id`.
+    #[test]
+    fn a_lane_lends_no_more_than_its_lifetime_grant_under_concurrency() {
+        let dial = test_dial(1);
+        let pooled = test_pooled(&dial, 4 * (MAX_FLOWS_ON_LANE - 1));
+        let table = Arc::clone(&pooled.table);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let pooled = pooled.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let id = lend(&pooled, None, false);
+                barrier.wait();
+                id
+            }));
+        }
+        barrier.wait();
+        barrier.wait();
+        let ids: Vec<Option<u64>> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("joins"))
+            .collect();
+        assert_eq!(
+            ids.iter().filter(|id| id.is_some()).count(),
+            1,
+            "the cap admits one id, not two"
+        );
+        assert_eq!(
+            table.lock().expect("table").next_id,
+            4 * MAX_FLOWS_ON_LANE,
+            "the second lease did not advance past the cap"
+        );
+    }
+
+    /// A pump may only clear the state it was started for: an older generation that exits after a
+    /// newer lease has armed the lane must leave the newer pump's sessions alone.
+    #[test]
+    fn a_pump_clears_only_the_generation_it_owns() {
+        let up = tcp_up();
+        let table = Arc::new(Mutex::new(PooledState {
+            sessions: HashMap::from([(0, Arc::clone(&up))]),
+            opening: HashSet::new(),
+            upload_done: HashSet::new(),
+            reply_done: HashSet::new(),
+            next_id: 4,
+            pump: 2,
+            next_pump: 2,
+            parked: None,
+            net: Arc::default(),
+            local: "127.0.0.1:9".parse().expect("addr"),
+        }));
+        {
+            let _exit = PumpExit {
+                table: &table,
+                generation: 1,
+                armed: true,
+            };
+        }
+        {
+            let state = table.lock().expect("table");
+            assert_eq!(state.pump, 2, "the newer pump still owns the lane");
+            assert!(state.sessions.contains_key(&0), "its session was not ended");
+            assert!(state.parked.is_none(), "the newer pump was not parked");
+        }
+        {
+            let _exit = PumpExit {
+                table: &table,
+                generation: 2,
+                armed: true,
+            };
+        }
+        let state = table.lock().expect("table");
+        assert_eq!(state.pump, 0, "the owner handed the lane back");
+        assert!(state.sessions.is_empty(), "its own sessions were ended");
+        assert!(
+            state.parked.is_some(),
+            "the lane is parked for the next lease"
+        );
+    }
+
+    /// A rejected arm must not be recorded, or a later refresh with the same duration would skip
+    /// the syscall and report a wait the socket does not carry.
+    #[test]
+    fn a_refused_read_timeout_is_not_cached() {
+        let sock = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
+        assert!(
+            sock.set_read_timeout(Some(Duration::ZERO)).is_err(),
+            "std refuses a zero timeout"
+        );
+        assert!(
+            !sock.refresh_read_timeout(Duration::ZERO),
+            "the refused duration was not recorded"
+        );
+    }
+
+    /// The new socket must carry the wait the old one carried: a rebind that loses the arm leaves
+    /// a reader blocking past its budget.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebound_socket_carries_the_armed_wait() {
+        use std::os::fd::AsRawFd as _;
+        let lane = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
+        lane.set_read_timeout(Some(Duration::from_millis(37)))
+            .expect("arms");
+        let next = bind_datagram("127.0.0.1:0").expect("binds");
+        let probe = next.try_clone().expect("clones");
+        lane.rebind(next).expect("rebinds");
+        let mut wait = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        // SAFETY: the descriptor is the probe's, and the option writes one timeval into `wait`.
+        let result = unsafe {
+            libc::getsockopt(
+                probe.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw mut wait).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(result, 0, "the new socket answers its timeout");
+        assert_eq!(wait.tv_sec, 0);
+        assert_eq!(wait.tv_usec, 37_000, "the 37ms arm moved with the socket");
+    }
+
+    /// A freshly dialled lane must not replace one a concurrent lookup already published: the
+    /// lookup's lane is live and still has credit, so the late dial is closed instead.
+    #[test]
+    fn installing_a_lane_keeps_the_live_one_already_in_the_pool() {
+        let dial = test_dial(2);
+        let first = test_pooled(&dial, 0);
+        let second = test_pooled(&dial, 0);
+        let key = first.key.as_ref().clone();
+        pool()
+            .inner
+            .lock()
+            .expect("pool")
+            .insert(key.clone(), first.clone());
+        let installed = install_lane(second);
+        assert!(
+            Arc::ptr_eq(&installed.conn, &first.conn),
+            "the live lane was kept"
+        );
+        let spent = test_pooled(&dial, 4 * MAX_FLOWS_ON_LANE);
+        pool()
+            .inner
+            .lock()
+            .expect("pool")
+            .insert(key.clone(), spent);
+        let fresh = test_pooled(&dial, 0);
+        let installed = install_lane(fresh.clone());
+        assert!(
+            Arc::ptr_eq(&installed.conn, &fresh.conn),
+            "a spent lane is replaced by the fresh dial"
+        );
+        pool().inner.lock().expect("pool").remove(&key);
     }
 
     #[cfg(unix)]
