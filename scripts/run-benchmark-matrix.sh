@@ -10,12 +10,14 @@ repeats=""
 bench_bin="target/release/ferrox-bench"
 only=()
 exclude=()
+exact=0
 gaps=0
 probe_only=0
 build_only=0
 no_build=0
 selftest=0
 gool_shards=1
+cpu_class="any"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tier) tier="$2"; shift 2 ;;
@@ -24,8 +26,10 @@ while [[ $# -gt 0 ]]; do
     --repeats) repeats="$2"; shift 2 ;;
     --bench-bin) bench_bin="$2"; shift 2 ;;
     --only) only+=("$2"); shift 2 ;;
+    --exact) exact=1; shift ;;
     --exclude) exclude+=("$2"); shift 2 ;;
     --shards) gool_shards="$2"; shift 2 ;;
+    --cpu-class) cpu_class="$2"; shift 2 ;;
     --gaps) gaps=1; shift ;;
     --probe-only) probe_only=1; shift ;;
     --build-only) build_only=1; shift ;;
@@ -65,7 +69,11 @@ scenario_kept() {
   if ((${#only[@]})); then
     keep=0
     for pattern in "${only[@]}"; do
-      scenario_matches "$id" "$pattern" && { keep=1; break; }
+      if ((exact)); then
+        [[ "$id" == "$pattern" ]] && { keep=1; break; }
+      else
+        scenario_matches "$id" "$pattern" && { keep=1; break; }
+      fi
     done
     ((keep)) || return 1
   fi
@@ -135,7 +143,12 @@ selftest_gaps() {
   exclude=(vless-raw-down-1)
   scenario_kept vless-raw-down-16 || { echo "selftest: --exclude took the down-16 neighbour" >&2; failed=1; }
   scenario_kept vless-raw-down-1 && { echo "selftest: --exclude kept its own rung" >&2; failed=1; }
-  only=(); exclude=()
+  only=(warp-gool-down-8); exact=1
+  scenario_kept warp-gool-down-8 || { echo "selftest: --exact dropped the cell it named" >&2; failed=1; }
+  scenario_kept warp-gool-down-8-shard2 && { echo "selftest: --exact matched the sharded sibling" >&2; failed=1; }
+  only=(warp-gool-down-8-shard2)
+  scenario_kept warp-gool-down-8-shard2 || { echo "selftest: --exact dropped the sharded cell" >&2; failed=1; }
+  only=(); exclude=(); exact=0
   matrix_warp_needs_external_reference warp-masque-down-8 \
     || { echo "selftest: a WARP cell no longer needs an external reference" >&2; failed=1; }
   matrix_warp_needs_external_reference masque-down-8 \
@@ -150,6 +163,19 @@ selftest_gaps() {
     || { echo "selftest: TUIC lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
     || { echo "selftest: WARP lost its Aether reference" >&2; failed=1; }
+  [[ "$(matrix_scenario_shards warp-gool-down-8)" == 1 ]] \
+    || { echo "selftest: an unsharded row reports a shard count" >&2; failed=1; }
+  [[ "$(matrix_scenario_shards warp-gool-down-8-shard2)" == 2 ]] \
+    || { echo "selftest: a sharded row lost its shard count" >&2; failed=1; }
+  [[ "$(MATRIX_GOOL_SHARDS=2 scenarios standard \
+    | awk '$1 == "warp-gool-down-8" || $1 == "warp-gool-down-8-shard2" {print $1}' \
+    | paste -sd' ' -)" == "warp-gool-down-8 warp-gool-down-8-shard2" ]] \
+    || { echo "selftest: --shards did not emit both the baseline and sharded rows" >&2; failed=1; }
+  matrix_engine_skip_reason aether warp-gool-down-8-shard2 client \
+    | grep -q "one WARP session" \
+    || { echo "selftest: aether stayed in a sharded row" >&2; failed=1; }
+  matrix_engine_skip_reason aether warp-gool-down-8 client >/dev/null \
+    && { echo "selftest: aether was skipped on the unsharded baseline" >&2; failed=1; }
   [[ "$(matrix_reference_engine vless-vision-reality-android-down-8)" == xray-core ]] \
     || { echo "selftest: the Android cell stopped requiring xray-core" >&2; failed=1; }
   [[ "$(matrix_reference_first sing-box xray-core=a ferrox=b xray-core-rust=c sing-box=d)" \
@@ -456,6 +482,15 @@ runner_slug() {
   echo "$sys-$machine"
 }
 
+cpu_vendor() {
+  case "$(cpu_model)" in
+    *Intel*) echo intel ;;
+    *AMD*) echo amd ;;
+    *Apple*) echo apple ;;
+    *) echo any ;;
+  esac
+}
+
 cpu_model() {
   if [[ -f /proc/cpuinfo ]]; then
     grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown"
@@ -672,21 +707,22 @@ while read -r id traffic connections iterations payload duration_ms; do
     continue
   fi
   note "cell $id ($traffic $connections flows)"
+  shard_count="$(matrix_scenario_shards "$id")"
   if [[ "$id" == hysteria-v1-* ]] && ! engine_path sing-box >/dev/null; then
     skip_scenario_cells "$id" "Hysteria v1 needs sing-box as its reference"
     continue
   fi
-  if matrix_warp_needs_external_reference "$id" \
+  if matrix_warp_needs_external_reference "$id" && (( shard_count == 1 )) \
     && ! engine_path aether >/dev/null; then
     skip_scenario_cells "$id" "no external WARP reference on this host"
     continue
   fi
   gool_sharded=0
-  if [[ "$id" == warp-gool-* ]] && (( gool_shards > 1 )); then
+  if [[ "$id" == warp-gool-* ]] && (( shard_count > 1 )); then
     gool_sharded=1
   fi
   if (( gool_sharded )); then
-    srvport="$(matrix_udp_srvport_range "$gool_shards")"
+    srvport="$(matrix_udp_srvport_range "$shard_count")"
   elif [[ "$id" == shadowsocks-* || "$id" == shadowsocks2022-* ]]; then
     srvport="$(matrix_tcp_udp_srvport)"
   elif matrix_udp_carrier "$id"; then
@@ -717,7 +753,7 @@ while read -r id traffic connections iterations payload duration_ms; do
   innerport=""
   if matrix_nested_carrier "$id"; then
     if (( gool_sharded )); then
-      innerport="$(matrix_udp_srvport_range "$gool_shards")"
+      innerport="$(matrix_udp_srvport_range "$shard_count")"
     else
       innerport="$(matrix_udp_srvport)"
     fi || {
@@ -726,7 +762,7 @@ while read -r id traffic connections iterations payload duration_ms; do
       continue
     }
   fi
-  config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport")" || {
+  config="$(scenario_config "$id" "$srvport" "$coverport" "$innerport" "$shard_count")" || {
     cells_failed+=("$id (unknown scenario)")
     status=1
     continue
@@ -736,6 +772,10 @@ while read -r id traffic connections iterations payload duration_ms; do
     cell_engines=("sing-box=$(engine_path sing-box)" "ferrox=$(engine_path ferrox)")
   fi
   reference_engine="$(matrix_reference_engine "$id")"
+  needs_reference=1
+  if [[ "$id" == warp-* ]] && (( shard_count > 1 )); then
+    needs_reference=0
+  fi
   reference_first=()
   while IFS= read -r have; do
     reference_first+=("$have")
@@ -801,13 +841,13 @@ while read -r id traffic connections iterations payload duration_ms; do
       if [[ "$id" == warp-gool-* && "$label" != sing-box ]] \
         && matrix_wireguard_index "$label" >/dev/null 2>&1; then
         if [[ "$id" == warp-gool-classic-* ]]; then
-          gool_json="$(warp_classic_client_settings "$srvport" "$innerport" "$label")" || {
+          gool_json="$(warp_classic_client_settings "$srvport" "$innerport" "$label" "$shard_count")" || {
             cells_failed+=("$cell (could not mint the gool-classic client for $label)")
             status=1
             continue 2
           }
         else
-          gool_json="$(warp_gool_client_settings "$srvport" "$innerport" "$label")" || {
+          gool_json="$(warp_gool_client_settings "$srvport" "$innerport" "$label" "$shard_count")" || {
             cells_failed+=("$cell (could not mint the gool client for $label)")
             status=1
             continue 2
@@ -875,7 +915,7 @@ PY
           ;;
       esac
     done
-    if [[ "$reference_seen" == 0 || -n "$reference_skipped" ]]; then
+    if (( needs_reference )) && [[ "$reference_seen" == 0 || -n "$reference_skipped" ]]; then
       reason="${reference_skipped:-the $reference_engine reference is not built for this cell}"
       note "skipping $cell: no usable $reference_engine reference: $reason"
       echo "# $cell: skipped, no usable $reference_engine reference: $reason" >>"$out/commands.sh"
@@ -927,7 +967,14 @@ PY
       perf_pid=$!
       sleep 1
     fi
+    vendor="$cpu_class"
+    [[ "$vendor" == "any" ]] && vendor="$(cpu_vendor)"
+    single_engine_args=()
+    if (( needs_reference == 0 )); then
+      single_engine_args+=(--allow-single-engine)
+    fi
     bench_cmd=(env RUST_BACKTRACE=full "$bench_bin" "${engine_args[@]}"
+      "${single_engine_args[@]}"
       --traffic "$traffic" --connections "$connections"
       --iterations "$iterations" --payload-size "$payload"
       --duration-ms "${duration_ms:-0}"
@@ -938,6 +985,8 @@ PY
       "${client_args[@]}"
       --output-dir "$celldir/runs"
       --scenario "$cell"
+      --comparator-baseline scripts/comparator-gaps.txt
+      --cpu-vendor "$vendor"
       --json-report "$celldir/cell.json")
     # `panic = "abort"` turns a panic into a bare `exit 134`; the backtrace names the frame the fault left behind.
     if [[ -n "$profiling" ]]; then

@@ -131,6 +131,33 @@ scenario_matches() {
   [[ "$id" == "$pattern" || "$id" == "$pattern"-* ]]
 }
 
+# A sharded row carries its shard count in the id, so the baseline and the
+# sharded variant can be selected, measured and charted independently.
+matrix_scenario_shards() {
+  local id="$1"
+  if [[ "$id" =~ -shard([1-9][0-9]*)$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  else
+    printf '1\n'
+  fi
+}
+
+# With a matrix shard count, every WARP gool row gets a second, explicitly
+# sharded row beside the unsharded baseline. The baseline keeps the plain id, so
+# older result files and filed gaps still name a row that exists.
+matrix_scenario_variants() {
+  local line id fields shards="${MATRIX_GOOL_SHARDS:-1}"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    id="${line%% *}"
+    fields="${line#"$id"}"
+    printf '%s%s\n' "$id" "$fields"
+    if [[ "$id" == warp-gool-* ]] && [[ "$shards" =~ ^[1-9][0-9]*$ ]] && (( shards > 1 )); then
+      printf '%s-shard%s%s\n' "$id" "$shards" "$fields"
+    fi
+  done
+}
+
 # The scenario bases scripts/leg-gaps.txt files: the cells a bug-fix slice re-measures.
 filed_gap_bases() {
   python3 "$(dirname "${BASH_SOURCE[0]}")/check-matrix-legs.py" --bases
@@ -336,6 +363,11 @@ matrix_engine_skip_reason() {
     esac
     if [[ "$role" == server ]]; then
       printf '%s\n' "Aether is a client-only reference"
+      return 0
+    fi
+    if [[ "$role" == client && "$id" == warp-* ]] \
+      && (( $(matrix_scenario_shards "$id") > 1 )); then
+      printf '%s\n' "Aether's adapter opens one WARP session, so a sharded row has no shard-for-shard reference"
       return 0
     fi
   fi
@@ -691,15 +723,15 @@ matrix_wireguard_inner_engine_public_at() {
 }
 
 matrix_wireguard_inner_engine_v4_at() {
-  local index
+  local index count="${3:-${MATRIX_GOOL_SHARDS:-1}}"
   index="$(matrix_wireguard_index "$1")" || return 1
-  printf '10.1.0.%d/32\n' "$((20 + index * ${MATRIX_GOOL_SHARDS:-1} + ${2:-0}))"
+  printf '10.1.0.%d/32\n' "$((20 + index * count + ${2:-0}))"
 }
 
 matrix_wireguard_inner_engine_v6_at() {
-  local index
+  local index count="${3:-${MATRIX_GOOL_SHARDS:-1}}"
   index="$(matrix_wireguard_index "$1")" || return 1
-  printf 'fd01::%d/128\n' "$((20 + index * ${MATRIX_GOOL_SHARDS:-1} + ${2:-0}))"
+  printf 'fd01::%d/128\n' "$((20 + index * count + ${2:-0}))"
 }
 
 matrix_wireguard_inner_server_private() {
@@ -1041,12 +1073,12 @@ wireguard_inner_server() {
 # One inner inbound per shard. Every engine lands on shard 0, matching the unsharded
 # peer set; higher shards carry ferrox alone, the only engine that opens more than one.
 wireguard_inner_server_shard() {
-  local shard="$1" peers="" engines="ferrox" engine public v4 v6 peer
+  local shard="$1" shards="${2:-${MATRIX_GOOL_SHARDS:-1}}" peers="" engines="ferrox" engine public v4 v6 peer
   [[ "$shard" == 0 ]] && engines="$(matrix_wireguard_engines)"
   for engine in $engines; do
     public="$(matrix_wireguard_inner_engine_public_at "$engine" "$shard")" || return 1
-    v4="$(matrix_wireguard_inner_engine_v4_at "$engine" "$shard")" || return 1
-    v6="$(matrix_wireguard_inner_engine_v6_at "$engine" "$shard")" || return 1
+    v4="$(matrix_wireguard_inner_engine_v4_at "$engine" "$shard" "$shards")" || return 1
+    v6="$(matrix_wireguard_inner_engine_v6_at "$engine" "$shard" "$shards")" || return 1
     peer="{\"publicKey\": \"$public\", \"allowedIPs\": [\"$v4\", \"$v6\"]}"
     peers+="${peers:+,}$peer"
   done
@@ -1075,7 +1107,7 @@ nested_server_config_sharded() {
   local i outer inbounds="" outbounds="" rules="" inner
   outer="$(masque_server_settings)"
   for ((i = 0; i < shards; i++)); do
-    inner="$(wireguard_inner_server_shard "$i")" || return 1
+    inner="$(wireguard_inner_server_shard "$i" "$shards")" || return 1
     inbounds+="${inbounds:+,}{\"tag\": \"matrix-server-$i\", \"listen\": \"127.0.0.1\", \"port\": $((port + i)), $outer}, {\"tag\": \"matrix-inner-$i\", \"listen\": \"127.0.0.1\", \"port\": $((inner_port + i)), $inner}"
     outbounds+="${outbounds:+,}{\"tag\": \"inner-$i\", \"protocol\": \"freedom\", \"settings\": {\"redirect\": \"127.0.0.1:$((inner_port + i))\"}}"
     rules+="${rules:+,}{\"type\": \"field\", \"inboundTag\": [\"matrix-server-$i\"], \"outboundTag\": \"inner-$i\"}, {\"type\": \"field\", \"inboundTag\": [\"matrix-inner-$i\"], \"outboundTag\": \"direct\"}"
@@ -1095,7 +1127,7 @@ nested_classic_config_sharded() {
   local i outer inbounds="" outbounds="" rules="" inner
   for ((i = 0; i < shards; i++)); do
     outer="$(wireguard_classic_server_shard "$i")" || return 1
-    inner="$(wireguard_inner_server_shard "$i")" || return 1
+    inner="$(wireguard_inner_server_shard "$i" "$shards")" || return 1
     inbounds+="${inbounds:+,}{\"tag\": \"matrix-server-$i\", \"listen\": \"127.0.0.1\", \"port\": $((port + i)), $outer}, {\"tag\": \"matrix-inner-$i\", \"listen\": \"127.0.0.2\", \"port\": $((inner_port + i)), $inner}"
     outbounds+="${outbounds:+,}{\"tag\": \"inner-$i\", \"protocol\": \"freedom\", \"settings\": {\"redirect\": \"127.0.0.2:$((inner_port + i))\"}}"
     rules+="${rules:+,}{\"type\": \"field\", \"inboundTag\": [\"matrix-server-$i\"], \"outboundTag\": \"inner-$i\"}, {\"type\": \"field\", \"inboundTag\": [\"matrix-inner-$i\"], \"outboundTag\": \"direct\"}"
@@ -1109,7 +1141,7 @@ EOF
 
 warp_classic_client_settings() {
   local outer_port="$1" inner_port="$2" engine="${3:-ferrox}"
-  local shards="${MATRIX_GOOL_SHARDS:-1}" i id outers="" inners="" first_outer="" first_inner=""
+  local shards="${4:-${MATRIX_GOOL_SHARDS:-1}}" i id outers="" inners="" first_outer="" first_inner=""
   local outer_private outer_v4 outer_v6 inner_private inner_v4 inner_v6
   if (( shards > 1 )); then
     for ((i = 0; i < shards; i++)); do
@@ -1117,8 +1149,8 @@ warp_classic_client_settings() {
       outer_v4="$(matrix_wireguard_engine_v4 "$engine")" || return 1
       outer_v6="$(matrix_wireguard_engine_v6 "$engine")" || return 1
       inner_private="$(matrix_wireguard_inner_engine_private_at "$engine" "$i")" || return 1
-      inner_v4="$(matrix_wireguard_inner_engine_v4_at "$engine" "$i")" || return 1
-      inner_v6="$(matrix_wireguard_inner_engine_v6_at "$engine" "$i")" || return 1
+      inner_v4="$(matrix_wireguard_inner_engine_v4_at "$engine" "$i" "$shards")" || return 1
+      inner_v6="$(matrix_wireguard_inner_engine_v6_at "$engine" "$i" "$shards")" || return 1
       id="$(wireguard_identity "$outer_private" "$(matrix_wireguard_server_public)" "127.0.0.1:$((outer_port + i))" "${outer_v4%/32}" "${outer_v6%/128}")"
       outers+="${outers:+,}$id"
       [[ "$i" == 0 ]] && first_outer="$id"
@@ -1140,12 +1172,12 @@ warp_classic_client_settings() {
 
 warp_gool_client_settings() {
   local outer_port="$1" inner_port="$2" engine="${3:-ferrox}"
-  local shards="${MATRIX_GOOL_SHARDS:-1}" i ids="" first="" extra
+  local shards="${4:-${MATRIX_GOOL_SHARDS:-1}}" i ids="" first="" extra
   local inner_private inner_v4 inner_v6 id
   for ((i = 0; i < shards; i++)); do
     inner_private="$(matrix_wireguard_inner_engine_private_at "$engine" "$i")" || return 1
-    inner_v4="$(matrix_wireguard_inner_engine_v4_at "$engine" "$i")" || return 1
-    inner_v6="$(matrix_wireguard_inner_engine_v6_at "$engine" "$i")" || return 1
+    inner_v4="$(matrix_wireguard_inner_engine_v4_at "$engine" "$i" "$shards")" || return 1
+    inner_v6="$(matrix_wireguard_inner_engine_v6_at "$engine" "$i" "$shards")" || return 1
     id="$(wireguard_identity "$inner_private" "$(matrix_wireguard_inner_server_public)" "127.0.0.1:$((inner_port + i))" "${inner_v4%/32}" "${inner_v6%/128}")"
     ids+="${ids:+,}$id"
     [[ "$i" == 0 ]] && first="$id"
@@ -1309,7 +1341,7 @@ http_server() { echo "\"protocol\": \"http\", \"settings\": {}"; }
 http_client() { echo "\"tag\": \"proxy\", \"protocol\": \"http\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1}]}"; }
 
 scenario_config() {
-  local port="$2" cover="${3:-}" inner="${4:-}" cover_json=""
+  local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" cover_json=""
   if [[ -n "$cover" ]]; then cover_json="$(cover_inbound "$cover")"; fi
   case "$1" in
     anytls-tls-raw-*) server_config "$(anytls_server), $(tls_server_settings)" "$(anytls_client "$port"), $(tls_client_settings)" "$port" ;;
@@ -1378,12 +1410,12 @@ scenario_config() {
     masque-*) server_config "$(masque_server_settings)" "$(masque_client_settings "$port")" "$port" ;;
     warp-masque-*) server_config "$(masque_server_settings)" "$(warp_client_settings "$port")" "$port" ;;
     warp-gool-classic-*)
-      if (( ${MATRIX_GOOL_SHARDS:-1} > 1 )); then
-        nested_classic_config_sharded "${MATRIX_GOOL_SHARDS}" "$port" "$inner" "$(warp_classic_client_settings "$port" "$inner")"
+      if (( shards > 1 )); then
+        nested_classic_config_sharded "$shards" "$port" "$inner" "$(warp_classic_client_settings "$port" "$inner" ferrox "$shards")"
       else
-        nested_server_config "$port" "$inner" "$(wireguard_classic_server)" "$(wireguard_inner_server)" "$(warp_classic_client_settings "$port" "$inner")" "127.0.0.2"
+        nested_server_config "$port" "$inner" "$(wireguard_classic_server)" "$(wireguard_inner_server)" "$(warp_classic_client_settings "$port" "$inner" ferrox 1)" "127.0.0.2"
       fi ;;
-    warp-gool-*) nested_server_config_sharded "${MATRIX_GOOL_SHARDS:-1}" "$port" "$inner" "$(warp_gool_client_settings "$port" "$inner")" ;;
+    warp-gool-*) nested_server_config_sharded "$shards" "$port" "$inner" "$(warp_gool_client_settings "$port" "$inner" ferrox "$shards")" ;;
     warp-mim-*) nested_server_config "$port" "$inner" "$(masque_server_settings)" "$(masque_inner_server_settings)" "$(warp_mim_client_settings "$port" "$inner")" "127.0.0.2" ;;
     socks-raw-*) server_config "$(socks_server)" "$(socks_client "$port")" "$port" ;;
     http-raw-*) server_config "$(http_server)" "$(http_client "$port")" "$port" ;;
@@ -1668,5 +1700,5 @@ scenarios() {
       carrier_matrix
       ;;
   esac
-  } | awk '!seen[$1]++'
+  } | awk '!seen[$1]++' | matrix_scenario_variants
 }

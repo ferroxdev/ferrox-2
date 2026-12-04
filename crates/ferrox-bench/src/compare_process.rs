@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,6 +53,110 @@ pub struct Workload {
     pub scenario: String,
     /// The server running beside this cell, sampled on the same clock as the client.
     pub server_pid: Option<u32>,
+}
+
+/// The tolerance a measured comparator deficit may fall below its filed ratio before it is a new loss.
+pub const FILED_TOLERANCE: f64 = 0.10;
+
+#[derive(Debug, Clone)]
+struct FiledComparator {
+    ratio: f64,
+}
+
+/// The comparator deficits filed for this CPU vendor: a classless row governs every host, a
+/// vendor row only its own, and a vendor row wins over the classless one for the same pair.
+#[derive(Debug, Clone, Default)]
+pub struct ComparatorBaseline {
+    filed: HashMap<(String, String, Option<String>), FiledComparator>,
+    vendor: Option<String>,
+}
+
+impl ComparatorBaseline {
+    pub fn load(path: &Path, vendor: &str) -> Result<Self, String> {
+        let vendor = match vendor {
+            "" | "any" => None,
+            "intel" | "amd" | "apple" => Some(vendor.to_owned()),
+            other => {
+                return Err(format!(
+                    "CPU vendor `{other}` is not intel, amd, apple or any"
+                ));
+            }
+        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        let mut filed = HashMap::new();
+        for (index, raw) in text.lines().enumerate() {
+            let number = index + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            if !matches!(parts.len(), 4 | 5) {
+                return Err(format!(
+                    "{}:{number}: want scenario|comparator|ratio|issue[|vendor], got {line:?}",
+                    path.display()
+                ));
+            }
+            let scenario = parts[0].to_owned();
+            let comparator = parts[1].to_owned();
+            if scenario.is_empty() || comparator.is_empty() {
+                return Err(format!(
+                    "{}:{number}: a baseline needs both a scenario and a comparator",
+                    path.display()
+                ));
+            }
+            let ratio: f64 = parts[2].parse().map_err(|error| {
+                format!("{}:{number}: ratio {:?}: {error}", path.display(), parts[2])
+            })?;
+            if !ratio.is_finite() || !(0.0..1.0).contains(&ratio) {
+                return Err(format!(
+                    "{}:{number}: a filed deficit is between 0 and 1, got {:?}",
+                    path.display(),
+                    parts[2]
+                ));
+            }
+            let row_vendor = parts.get(4).copied().filter(|vendor| !vendor.is_empty());
+            if let Some(vendor) = row_vendor
+                && !matches!(vendor, "intel" | "amd" | "apple")
+            {
+                return Err(format!(
+                    "{}:{number}: vendor {vendor:?} is not intel, amd or apple",
+                    path.display()
+                ));
+            }
+            let key = (scenario, comparator, row_vendor.map(str::to_owned));
+            if filed.insert(key, FiledComparator { ratio }).is_some() {
+                return Err(format!(
+                    "{}:{number}: duplicate baseline for {} / {} / {}",
+                    path.display(),
+                    parts[0],
+                    parts[1],
+                    row_vendor.unwrap_or("any")
+                ));
+            }
+        }
+        Ok(Self { filed, vendor })
+    }
+
+    fn filed(&self, scenario: &str, comparator: &str) -> Option<&FiledComparator> {
+        if let Some(vendor) = &self.vendor
+            && let Some(filed) = self.filed.get(&(
+                scenario.to_owned(),
+                comparator.to_owned(),
+                Some(vendor.clone()),
+            ))
+        {
+            return Some(filed);
+        }
+        self.filed
+            .get(&(scenario.to_owned(), comparator.to_owned(), None))
+    }
+
+    fn waives(&self, scenario: &str, comparator: &str, ratio: f64) -> bool {
+        self.filed(scenario, comparator)
+            .is_some_and(|filed| ratio >= filed.ratio - FILED_TOLERANCE)
+    }
 }
 
 impl Workload {
@@ -339,6 +444,9 @@ fn row_json(row: &stats::Row) -> Json {
     );
     item.insert("gates", Json::Bool(row.gates));
     item.insert("unpriced", Json::Bool(row.unpriced));
+    if row.filed {
+        item.insert("filed", Json::Bool(true));
+    }
     if let Some(against) = row.against {
         item.insert("never_below", Json::Bool(true));
         item.insert("own_mib_s", Json::Num(against.own_mib_s));
@@ -354,6 +462,11 @@ fn row_json(row: &stats::Row) -> Json {
 /// The matrix runs these only when a cell names them, so their verdict is published without deciding the gated engine's job.
 fn opt_in_comparator(engine: &str) -> bool {
     matches!(engine, "clash-rs" | "corduit")
+}
+
+/// The relay implementations under test: both are published, but neither is a peer the other must beat.
+fn ferrox_implementation(engine: &str) -> bool {
+    matches!(engine, "ferrox" | "ferrox-splice")
 }
 
 impl Comparison {
@@ -465,13 +578,15 @@ impl Comparison {
             })
     }
 
+    #[cfg(test)]
     pub fn gate(&self) -> stats::Gate {
+        self.gate_with_baseline(None)
+    }
+
+    pub fn gate_with_baseline(&self, baseline: Option<&ComparatorBaseline>) -> stats::Gate {
         let Some(reference) = self.reference() else {
             return stats::Gate::no_comparison();
         };
-        if self.candidates().is_empty() {
-            return stats::Gate::no_comparison();
-        }
         // A cell whose reference landed no run has no baseline: no-reference and failed, because zero reference runs is missing data, not parity. The machine-wide escape below needs the reference to have run.
         if self.runs(reference).is_empty() {
             let failures: Vec<&str> = self
@@ -497,6 +612,16 @@ impl Comparison {
                 ),
             };
             return stats::Gate::no_reference(detail);
+        }
+        if self.by_engine.len() == 1 {
+            return stats::Gate::measurement_only(
+                reference,
+                self.runs(reference).len(),
+                self.repeats,
+            );
+        }
+        if self.candidates().is_empty() {
+            return stats::Gate::no_comparison();
         }
         if let Some((candidate, reason)) = self.gated.and_then(|candidate| {
             self.skipped
@@ -526,7 +651,7 @@ impl Comparison {
                 self.gated.unwrap_or("")
             ));
         }
-        stats::gate_rows(&self.rows())
+        stats::gate_rows(&self.rows_with_baseline(baseline))
     }
 
     /// Whether the machine, not one engine, is responsible for a shortfall: the runner ran out of its cell window. A workload fault on another engine is that engine's own failure, not evidence the machine starved the candidate.
@@ -536,8 +661,14 @@ impl Comparison {
             .any(|(engine, _)| engine == "cell" && engine != candidate)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_lines)]
     fn rows(&self) -> Vec<stats::Row> {
+        self.rows_with_baseline(None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn rows_with_baseline(&self, baseline: Option<&ComparatorBaseline>) -> Vec<stats::Row> {
         let Some(reference) = self.reference() else {
             return Vec::new();
         };
@@ -640,8 +771,25 @@ impl Comparison {
                         } else {
                             stats::Row::reported(label.clone(), direction, interval)
                         };
+                        let row = if gates
+                            && gates_row
+                            && label.starts_with("throughput")
+                            && row.interval.is_some_and(|interval| {
+                                interval.worse_than_reference(stats::TOLERANCE)
+                                    && baseline.is_some_and(|baseline| {
+                                        baseline.waives(
+                                            &self.workload.scenario,
+                                            reference,
+                                            interval.mid,
+                                        )
+                                    })
+                            }) {
+                            row.filed()
+                        } else {
+                            row
+                        };
                         if label.starts_with("throughput")
-                            && self.throughput_uncertain_because_of_the_runner(interval)
+                            && self.throughput_uncertain_because_of_the_runner(row.interval)
                         {
                             stats::Row::runner_blamed(row)
                         } else {
@@ -649,13 +797,13 @@ impl Comparison {
                         }
                     })
             })
-            .chain(self.comparator_rows())
+            .chain(self.comparator_rows(baseline))
             .collect()
     }
 
     /// One `never below` row per other comparator engine: the gated engine against a peer, not the
     /// reference, so a cell that loses to the field cannot pass on its reference ratio alone.
-    fn comparator_rows(&self) -> Vec<stats::Row> {
+    fn comparator_rows(&self, baseline: Option<&ComparatorBaseline>) -> Vec<stats::Row> {
         let Some(gated) = self.gated else {
             return Vec::new();
         };
@@ -669,6 +817,7 @@ impl Comparison {
         self.by_engine
             .iter()
             .filter(|entry| entry.engine != gated && Some(entry.engine) != self.reference())
+            .filter(|entry| !ferrox_implementation(entry.engine))
             .filter(|entry| !entry.runs.is_empty())
             .map(|entry| {
                 let row = stats::Row::never_below(
@@ -684,6 +833,16 @@ impl Comparison {
                 );
                 if opt_in_comparator(entry.engine) {
                     row.pinned()
+                } else if baseline.is_some_and(|baseline| {
+                    row.against
+                        .is_some_and(|against| against.deficit(row.interval))
+                        && baseline.waives(
+                            &self.workload.scenario,
+                            entry.engine,
+                            row.against.map_or(0.0, |against| against.ratio()),
+                        )
+                }) {
+                    row.filed()
                 } else {
                     row
                 }
@@ -691,7 +850,16 @@ impl Comparison {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn comparison_json(&self, scenario: &str) -> Result<String, String> {
+        self.comparison_json_with_baseline(scenario, None)
+    }
+
+    pub fn comparison_json_with_baseline(
+        &self,
+        scenario: &str,
+        baseline: Option<&ComparatorBaseline>,
+    ) -> Result<String, String> {
         let mut root = Json::object();
         root.insert("scenario", Json::Str(scenario.to_owned()));
         let mut workload = Json::object();
@@ -706,10 +874,14 @@ impl Comparison {
             "cpu_resolution_floor_millis",
             Json::Num(parity::cpu_resolution_floor_millis() as f64),
         );
+        let reference = if self.by_engine.len() == 1 {
+            None
+        } else {
+            self.reference()
+        };
         root.insert(
             "reference",
-            self.reference()
-                .map_or(Json::Null, |name| Json::Str(name.to_owned())),
+            reference.map_or(Json::Null, |name| Json::Str(name.to_owned())),
         );
         let mut engines = Vec::new();
         for entry in &self.by_engine {
@@ -730,8 +902,12 @@ impl Comparison {
             engines.push(engine);
         }
         root.insert("engines", Json::Arr(engines));
-        let gate = self.gate();
-        let rows: Vec<Json> = self.rows().iter().map(row_json).collect();
+        let gate = self.gate_with_baseline(baseline);
+        let rows: Vec<Json> = self
+            .rows_with_baseline(baseline)
+            .iter()
+            .map(row_json)
+            .collect();
         root.insert("rows", Json::Arr(rows));
         root.insert("gate_passed", Json::Bool(gate.passed));
         let mut failures = Vec::new();
@@ -771,7 +947,12 @@ impl Comparison {
         root.to_string()
     }
 
+    #[cfg(test)]
     pub fn report(&self) -> String {
+        self.report_with_baseline(None)
+    }
+
+    pub fn report_with_baseline(&self, baseline: Option<&ComparatorBaseline>) -> String {
         let mut s = self.preamble();
         s.push_str(&self.failure_note());
         s.push_str(&self.skipped_note());
@@ -779,7 +960,7 @@ impl Comparison {
         s.push_str(&self.headline_table());
         s.push_str(&self.per_repeat_table());
         s.push_str(&self.medians_table());
-        s.push_str(&self.gate_section());
+        s.push_str(&self.gate_section(baseline));
         s.push_str(&caveat());
         s
     }
@@ -1129,8 +1310,8 @@ impl Comparison {
         s
     }
 
-    fn gate_section(&self) -> String {
-        let gate = self.gate();
+    fn gate_section(&self, baseline: Option<&ComparatorBaseline>) -> String {
+        let gate = self.gate_with_baseline(baseline);
         let mut s = String::new();
         let _ = writeln!(s, "\n### Gate\n");
         let _ = writeln!(
@@ -1386,11 +1567,18 @@ pub fn run(
     repeats: usize,
     out_dir: &Path,
     measure_ceiling: bool,
+    single_engine: bool,
 ) -> Result<Comparison, Error> {
-    if engines.len() < 2 {
+    if engines.is_empty() {
+        return Err(Error::Invalid(
+            "a measurement needs at least one engine, got none".to_owned(),
+        ));
+    }
+    if engines.len() < 2 && !single_engine {
         return Err(Error::Invalid(format!(
             "a comparison needs at least two engines, got {}: with one there is \
-             nothing to compare against",
+             nothing to compare against; a ferrox-only cell is a measurement and \
+             needs --allow-single-engine",
             engines.len()
         )));
     }
@@ -1409,16 +1597,41 @@ pub fn run(
     // The measures of one cell share one wall clock, so the re-measuring of a storm is bounded by the cell and not by each measure: a job cut off at its CI timeout prints no verdict and uploads no bundle.
     let cell = parity::Cell::new(parity::CELL_WINDOW);
 
-    let mut by_engine: Vec<EngineRuns> = engines
-        .iter()
-        .map(|e| EngineRuns {
-            engine: e.name,
-            dialect: e.dialect,
-            runs: Vec::with_capacity(repeats),
-        })
-        .collect();
-    let mut failures = Vec::new();
     let (names, skipped) = participant_names(engines, workload);
+    if single_engine && names.len() != 1 {
+        return Err(Error::Invalid(format!(
+            "a single-engine measurement needs exactly one measured engine, got {}: {}",
+            names.len(),
+            names.join(", ")
+        )));
+    }
+    if single_engine && !engines.iter().any(|e| e.gated && names.contains(&e.name)) {
+        return Err(Error::Invalid(
+            "a single-engine measurement needs the gated engine in its measured engine list"
+                .to_owned(),
+        ));
+    }
+    let mut by_engine: Vec<EngineRuns> = if single_engine {
+        names
+            .iter()
+            .filter_map(|name| engines.iter().find(|e| e.name == *name))
+            .map(|e| EngineRuns {
+                engine: e.name,
+                dialect: e.dialect,
+                runs: Vec::with_capacity(repeats),
+            })
+            .collect()
+    } else {
+        engines
+            .iter()
+            .map(|e| EngineRuns {
+                engine: e.name,
+                dialect: e.dialect,
+                runs: Vec::with_capacity(repeats),
+            })
+            .collect()
+    };
+    let mut failures = Vec::new();
 
     'measures: for repeat in 1..=repeats {
         if measure_ceiling && workload.measures_ceiling() {
@@ -2125,6 +2338,7 @@ mod tests {
             1,
             Path::new("/tmp/x"),
             false,
+            false,
         )
         .expect_err("one engine is not a comparison");
         assert!(err.to_string().contains("at least two engines"));
@@ -2608,6 +2822,108 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("no reference") && line.contains("xray-core")),
             "the line names the missing reference: {:?}",
+            gate.lines
+        );
+    }
+
+    #[test]
+    fn a_single_engine_cell_is_a_measurement_not_a_failure() {
+        let comparison = Comparison {
+            workload: workload(),
+            repeats: 3,
+            by_engine: vec![synth_engine(
+                "ferrox",
+                [(200, 3000, 10240), (220, 3100, 10250), (240, 3200, 10260)],
+            )],
+            ceilings_mib_s: Vec::new(),
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let gate = comparison.gate();
+        assert!(
+            gate.passed,
+            "a ferrox-only measurement has no pair to fail: {:?}",
+            gate.lines
+        );
+        assert!(
+            gate.lines
+                .iter()
+                .any(|line| line.contains("measurement only") && line.contains("ferrox")),
+            "the line says the cell was measured, not gated: {:?}",
+            gate.lines
+        );
+        assert!(
+            comparison.rows().is_empty(),
+            "a measurement has no candidate/reference row"
+        );
+        let text = comparison
+            .comparison_json("warp-gool-down-8-shard2")
+            .expect("a measurement serialises");
+        let root = json::parse(&text).expect("the document parses as json");
+        assert_eq!(
+            root.get("reference"),
+            Some(&Json::Null),
+            "a ferrox-only measurement has no reference"
+        );
+    }
+
+    #[test]
+    fn a_single_engine_measurement_must_land_every_repeat() {
+        let mut runs = synth_engine(
+            "ferrox",
+            [(200, 3000, 10240), (220, 3100, 10250), (240, 3200, 10260)],
+        );
+        runs.runs.pop();
+        let comparison = Comparison {
+            workload: workload(),
+            repeats: 3,
+            by_engine: vec![runs],
+            ceilings_mib_s: Vec::new(),
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let gate = comparison.gate();
+        assert!(
+            !gate.passed,
+            "two of three repeats is missing data, not a pass: {:?}",
+            gate.lines
+        );
+        assert!(
+            gate.lines
+                .iter()
+                .any(|line| line.contains("measurement incomplete") && line.contains("2 of 3")),
+            "the line names the shortfall: {:?}",
+            gate.lines
+        );
+    }
+
+    #[test]
+    fn a_single_engine_that_landed_no_run_still_fails() {
+        let comparison = Comparison {
+            workload: workload(),
+            repeats: 3,
+            by_engine: vec![EngineRuns {
+                engine: "ferrox",
+                dialect: parity::Dialect::Xray,
+                runs: Vec::new(),
+            }],
+            ceilings_mib_s: Vec::new(),
+            gated: Some("ferrox"),
+            failures: vec![("ferrox".to_owned(), "workload: transient".to_owned())],
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let gate = comparison.gate();
+        assert!(
+            !gate.passed,
+            "a measurement that landed no run is missing data, not a pass: {:?}",
             gate.lines
         );
     }
@@ -3312,6 +3628,23 @@ mod tests {
 
     /// The opt-in comparators are measured and published, but a cell does not fail on them.
     #[test]
+    fn a_ferrox_implementation_is_not_a_comparator_peer() {
+        let mut comparison = three_engine_comparison("upload");
+        for entry in &mut comparison.by_engine {
+            if entry.engine == "zeronet" {
+                entry.engine = "ferrox-splice";
+            }
+        }
+        assert!(
+            comparison
+                .rows()
+                .iter()
+                .all(|row| !row.label.contains("ferrox vs ferrox-splice")),
+            "the two relay implementations are both measured, not pitted against each other"
+        );
+    }
+
+    #[test]
     fn an_opt_in_comparator_is_published_without_deciding_the_job() {
         let mut comparison = three_engine_comparison("upload");
         for entry in &mut comparison.by_engine {
@@ -3341,6 +3674,154 @@ mod tests {
             .expect("the row travels in the document");
         assert_eq!(row.get("gates").and_then(Json::as_bool), Some(false));
         assert_eq!(row.get("never_below").and_then(Json::as_bool), Some(true));
+    }
+
+    fn filed_baseline(name: &str, body: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-comparator-gaps-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::write(&path, body).expect("the test baseline is writable");
+        path
+    }
+
+    #[test]
+    fn a_filed_comparator_deficit_does_not_decide_the_cell_for_its_vendor() {
+        let mut comparison = three_engine_comparison("upload");
+        comparison.workload.scenario = "vless-raw-down-8--srv-ferrox".into();
+        let classless = filed_baseline(
+            "classless",
+            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n",
+        );
+        let baseline = ComparatorBaseline::load(&classless, "any").expect("the baseline parses");
+        let gate = comparison.gate_with_baseline(Some(&baseline));
+        assert!(gate.passed, "{:?}", gate.lines);
+        let row = comparison
+            .rows_with_baseline(Some(&baseline))
+            .into_iter()
+            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .expect("the peer row is built");
+        assert!(
+            !row.gates && row.filed,
+            "the filed row is reported, not gated: {row:?}"
+        );
+        let json = comparison
+            .comparison_json_with_baseline("vless-raw-down-8--srv-ferrox", Some(&baseline))
+            .expect("the document serialises");
+        assert!(
+            json.contains("\"filed\":true") || json.contains("\"gates\":false"),
+            "the filed row travels as a reported row: {json}"
+        );
+
+        let intel_path = filed_baseline(
+            "intel",
+            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359|intel\n",
+        );
+        let intel = ComparatorBaseline::load(&intel_path, "intel").expect("the vendor row parses");
+        assert!(comparison.gate_with_baseline(Some(&intel)).passed);
+        let amd = ComparatorBaseline::load(&classless, "amd").expect("the classless row parses");
+        assert!(comparison.gate_with_baseline(Some(&amd)).passed);
+        let _ = std::fs::remove_file(classless);
+        let _ = std::fs::remove_file(intel_path);
+    }
+
+    #[test]
+    fn a_filed_reference_deficit_does_not_decide_the_cell_for_its_vendor() {
+        let mut comparison = three_engine_comparison("upload");
+        comparison.by_engine = vec![
+            synth_engine(
+                "xray-core",
+                [
+                    (1200, 6000, 20480),
+                    (1210, 6200, 20500),
+                    (1220, 6400, 20600),
+                ],
+            ),
+            synth_engine(
+                "ferrox",
+                [(600, 3000, 10240), (610, 3100, 10250), (620, 3200, 10260)],
+            ),
+        ];
+        comparison.workload.scenario = "tuic-raw-up-1--srv-ferrox".into();
+        let path = filed_baseline(
+            "reference",
+            "tuic-raw-up-1--srv-ferrox|xray-core|0.50|204\n",
+        );
+        let baseline = ComparatorBaseline::load(&path, "any").expect("the baseline parses");
+        let gate = comparison.gate_with_baseline(Some(&baseline));
+        assert!(gate.passed, "{:?}", gate.lines);
+        let row = comparison
+            .rows_with_baseline(Some(&baseline))
+            .into_iter()
+            .find(|row| row.label == "throughput (ferrox vs xray-core)")
+            .expect("the reference row is built");
+        assert!(
+            !row.gates && row.filed,
+            "the filed reference row is reported, not gated: {row:?}"
+        );
+        let _ = std::fs::remove_file(path);
+
+        let path = filed_baseline(
+            "reference-worse",
+            "tuic-raw-up-1--srv-ferrox|xray-core|0.70|204\n",
+        );
+        let baseline = ComparatorBaseline::load(&path, "any").expect("the baseline parses");
+        let gate = comparison.gate_with_baseline(Some(&baseline));
+        assert!(
+            !gate.passed,
+            "0.50x is worse than the filed reference 0.70x by more than 0.10"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_filed_comparator_deficit_worse_than_its_record_still_fails() {
+        let mut comparison = three_engine_comparison("upload");
+        comparison.workload.scenario = "vless-raw-down-8--srv-ferrox".into();
+        let path = filed_baseline("worse", "vless-raw-down-8--srv-ferrox|zeronet|0.70|359\n");
+        let baseline = ComparatorBaseline::load(&path, "any").expect("the baseline parses");
+        let gate = comparison.gate_with_baseline(Some(&baseline));
+        assert!(
+            !gate.passed,
+            "0.50x is worse than the filed 0.70x by more than 0.10"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_vendor_row_wins_over_the_classless_one_and_a_duplicate_is_rejected() {
+        let path = filed_baseline(
+            "precedence",
+            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n             vless-raw-down-8--srv-ferrox|zeronet|0.80|359|intel\n",
+        );
+        let intel = ComparatorBaseline::load(&path, "intel").expect("the baseline parses");
+        assert_eq!(
+            intel
+                .filed("vless-raw-down-8--srv-ferrox", "zeronet")
+                .map(|filed| filed.ratio),
+            Some(0.80)
+        );
+        let amd = ComparatorBaseline::load(&path, "amd").expect("the baseline parses");
+        assert_eq!(
+            amd.filed("vless-raw-down-8--srv-ferrox", "zeronet")
+                .map(|filed| filed.ratio),
+            Some(0.50)
+        );
+        let _ = std::fs::remove_file(path);
+
+        let duplicate = filed_baseline(
+            "duplicate",
+            "vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n             vless-raw-down-8--srv-ferrox|zeronet|0.50|359\n",
+        );
+        assert!(ComparatorBaseline::load(&duplicate, "any").is_err());
+        let _ = std::fs::remove_file(duplicate);
+
+        let not_a_deficit = filed_baseline(
+            "not-a-deficit",
+            "vless-raw-down-8--srv-ferrox|zeronet|1.00|359\n",
+        );
+        assert!(ComparatorBaseline::load(&not_a_deficit, "any").is_err());
+        let _ = std::fs::remove_file(not_a_deficit);
     }
 
     #[test]
@@ -3384,6 +3865,7 @@ mod tests {
             &workload(),
             0,
             Path::new("/tmp/x"),
+            false,
             false,
         )
         .expect_err("too few repeats cannot be read");

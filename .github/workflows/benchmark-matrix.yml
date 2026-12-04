@@ -47,7 +47,7 @@ on:
         default: false
         type: boolean
       shards:
-        description: "WARP gool / gool-classic outer/inner sessions per engine (blank = 1)"
+        description: "Add a -shardN WARP gool / gool-classic row beside each unsharded baseline (blank = 1)"
         required: false
         default: ""
         type: string
@@ -130,6 +130,7 @@ jobs:
             echo "::error::shards must be a positive integer, got: $WANT_SHARDS" >&2
             exit 2
           fi
+          export MATRIX_GOOL_SHARDS="${WANT_SHARDS:-1}"
           source scripts/lib-matrix.sh
           ids="$(scenarios "$tier" | awk '{print $1}')"
           if [[ -n "$WANT_ONLY" ]]; then
