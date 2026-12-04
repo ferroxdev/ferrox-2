@@ -309,8 +309,7 @@ impl Schedule {
 
     fn advance(&self, anchor: SystemTime, now: SystemTime) -> Option<SystemTime> {
         let _ = now;
-        let delay = self.delay(anchor)?;
-        anchor.checked_add(delay)
+        Some(anchor)
     }
 
     fn matches(&self, parts: Parts) -> bool {
