@@ -5026,18 +5026,17 @@ pub(crate) fn dial_pooled_with(
         qms(),
         pooled.is_some()
     ));
-    let mut pooled = match pooled {
-        Some(pooled) => pooled,
-        None => {
-            let Some(fresh) = build_pooled(dial) else {
-                #[cfg(test)]
-                qstage(format!("{} t={} build-none", dial.port, qms()));
-                return;
-            };
+    let mut pooled = if let Some(pooled) = pooled {
+        pooled
+    } else {
+        let Some(fresh) = build_pooled(dial) else {
             #[cfg(test)]
-            qstage(format!("{} t={} built", dial.port, qms()));
-            install_lane(fresh)
-        }
+            qstage(format!("{} t={} build-none", dial.port, qms()));
+            return;
+        };
+        #[cfg(test)]
+        qstage(format!("{} t={} built", dial.port, qms()));
+        install_lane(fresh)
     };
     let mut opened = None;
     for _ in 0..2 {
@@ -9800,7 +9799,7 @@ mod tests {
                 libc::SOL_SOCKET,
                 libc::SO_RCVTIMEO,
                 (&raw mut wait).cast(),
-                &mut len,
+                &raw mut len,
             )
         };
         assert_eq!(result, 0, "the new socket answers its timeout");
