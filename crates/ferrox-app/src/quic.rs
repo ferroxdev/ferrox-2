@@ -2610,12 +2610,13 @@ impl UdpMask {
     }
 }
 
-/// One datagram socket: a relay or an obfuscation below changes no handshake, frame or stream above, so the hops live here.
+#[cfg(test)]
+type RebindPause = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
 #[cfg(test)]
 thread_local! {
-    static REBIND_PAUSE: std::cell::RefCell<
-        Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
-    > = const { std::cell::RefCell::new(None) };
+    static REBIND_PAUSE: std::cell::RefCell<Option<RebindPause>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -2634,6 +2635,7 @@ fn pause_rebind_after_arm() {
     });
 }
 
+/// One datagram socket: a relay or an obfuscation below changes no handshake, frame or stream above, so the hops live here.
 pub(crate) struct Datagram {
     sock: UdpSocket,
     relay: Option<Relay>,
