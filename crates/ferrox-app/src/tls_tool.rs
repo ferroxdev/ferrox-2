@@ -378,7 +378,13 @@ fn common_name(certificate: &x509_parser::certificate::X509Certificate<'_>) -> S
 }
 
 fn hex_digest(der: &[u8]) -> String {
-    ferrox_core::hex::encode(&Sha256::digest(der))
+    let digest = Sha256::digest(der);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+        out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 fn align_rows(rows: &[(String, String)]) -> Vec<String> {
@@ -616,11 +622,10 @@ fn split_host_port(target: &str) -> (String, u16) {
         return (target.to_owned(), 443);
     }
     match target.rsplit_once(':') {
-        Some((host, port)) => match port.parse::<u16>() {
-            Ok(port) => (host.to_owned(), port),
-            Err(_) => (target.to_owned(), 443),
-        },
-        None => (target.to_owned(), 443),
+        Some((host, port)) if port.parse::<u16>().is_ok() => {
+            (host.to_owned(), port.parse().unwrap_or(443))
+        }
+        _ => (target.to_owned(), 443),
     }
 }
 
