@@ -9876,13 +9876,13 @@ mod tests {
             let _ = second_tx.send(());
             let _ = done_rx.recv_timeout(Duration::from_secs(10));
         });
-        ready_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the first handshake");
         let mut dial = test_dial(port);
         dial.host = std::sync::Arc::from("quic.test");
         dial.roots = Some(std::sync::Arc::from(identity.certs[0].cert_chain.clone()));
         let first = pooled_stream_within(&dial, Duration::from_secs(10)).expect("the first lease");
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first handshake");
         assert!(saturate_sessions(&dial), "the lane holds every stream");
         let second =
             pooled_stream_within(&dial, Duration::from_secs(10)).expect("a fresh lane leases");
