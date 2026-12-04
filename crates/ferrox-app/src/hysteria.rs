@@ -3196,12 +3196,18 @@ pub(crate) fn prepare(
     cc: hysteria::Congestion,
     obfs_password: &str,
     quic: Option<&hysteria::QuicParams>,
+    v6_only: bool,
 ) -> Option<Prepared> {
     let bound = address
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next())?;
-    let sock = crate::quic::bind_datagram(address).ok()?;
+    let sock = if v6_only {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    }
+    .ok()?;
     let local = sock.local_addr().unwrap_or(bound);
     let template = server_config(identity, cc, quic)?;
     let sock = match hysteria::Salamander::new(obfs_password) {
@@ -3228,8 +3234,9 @@ pub(crate) fn serve_loop(
     udp_idle: Duration,
     quic: Option<&hysteria::QuicParams>,
     realm: Option<&ferrox_core::realm::Config>,
+    v6_only: bool,
 ) {
-    let Some(prepared) = prepare(address, identity, cc, obfs_password, quic) else {
+    let Some(prepared) = prepare(address, identity, cc, obfs_password, quic, v6_only) else {
         return;
     };
     serve_prepared(prepared, auths, masq, serve, udp_idle, quic, realm, None);
@@ -3817,6 +3824,24 @@ mod tests {
         assert!(
             params.stateless_reset_token.is_none(),
             "a disabled reset advertises nothing"
+        );
+    }
+
+    #[test]
+    fn a_v6only_prepare_binds_the_quic_socket_v6_only() {
+        let prepared = prepare(
+            "[::]:0",
+            &minted_identity(),
+            hysteria::Congestion::Bbr,
+            "",
+            None,
+            true,
+        )
+        .expect("prepares");
+        assert!(
+            socket2::SockRef::from(prepared.sock.socket())
+                .only_v6()
+                .expect("reads the option")
         );
     }
 

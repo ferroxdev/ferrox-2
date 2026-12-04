@@ -2093,10 +2093,18 @@ pub(crate) fn bind_datagram_plain(address: &str) -> std::io::Result<UdpSocket> {
 
 /// An inbound lane that refuses the other family, with `v6only` set before the bind.
 pub(crate) fn bind_datagram_v6_only(address: &str) -> std::io::Result<UdpSocket> {
-    let flow = crate::proxy::flow_sockopts();
+    bind_datagram_v6_only_gro(address, true)
+}
+
+/// A v6-only inbound lane that reads one datagram per `recv_from`, so GRO stays off.
+pub(crate) fn bind_datagram_plain_v6_only(address: &str) -> std::io::Result<UdpSocket> {
+    bind_datagram_v6_only_gro(address, false)
+}
+
+fn bind_datagram_v6_only_gro(address: &str, gro: bool) -> std::io::Result<UdpSocket> {
     Ok(armed_lane(
-        crate::sockopt::bind_datagram_inbound_address(flow.as_deref(), address)?,
-        true,
+        crate::sockopt::bind_datagram_inbound_v6_only(address)?,
+        gro,
     ))
 }
 
@@ -3970,6 +3978,11 @@ impl Datagram {
             return sock.local_addr();
         }
         self.sock.local_addr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn socket(&self) -> &UdpSocket {
+        &self.sock
     }
 
     pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
@@ -6379,6 +6392,16 @@ pub(crate) fn issue_spare_scids_len(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_v6only_lane_sets_the_option_before_the_bind() {
+        let sock = bind_datagram_plain_v6_only("[::]:0").expect("binds a v6-only plain lane");
+        assert!(
+            socket2::SockRef::from(&sock)
+                .only_v6()
+                .expect("reads the option")
+        );
+    }
 
     /// The masked reader hands back only plaintext: a header stage decodes to a subslice inside the
     /// caller's buffer, so the bytes must move to offset zero whichever room the read landed in.

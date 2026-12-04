@@ -49,7 +49,7 @@ pub(crate) use other::original_destination;
 pub(crate) use other::set_transparent;
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn bind_udp(_address: SocketAddr) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_udp(_address: SocketAddr, _v6_only: bool) -> io::Result<std::net::UdpSocket> {
     unsupported("a transparent UDP listener")
 }
 
@@ -169,7 +169,7 @@ mod linux {
         storage_address(&storage).ok_or_else(|| io::Error::other("unknown address family"))
     }
 
-    pub(crate) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    pub(crate) fn bind_udp(address: SocketAddr, v6_only: bool) -> io::Result<UdpSocket> {
         use socket2::{Domain, Protocol, Socket, Type};
         let v6 = address.is_ipv6();
         let socket = Socket::new(
@@ -178,6 +178,9 @@ mod linux {
             Some(Protocol::UDP),
         )?;
         set_transparent(&socket, v6)?;
+        if v6_only {
+            socket.set_only_v6(true)?;
+        }
         socket.set_reuse_address(true)?;
         let _ = enable(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT);
         if v6 {

@@ -1723,6 +1723,14 @@ fn serve_tcp_or_udp(
     }
 }
 
+fn bind_lane(address: &str, v6_only: bool) -> std::io::Result<UdpSocket> {
+    if v6_only {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    }
+}
+
 /// Serve the v1 binary handshake and both flow shapes.
 pub(crate) fn serve_loop(
     address: &str,
@@ -1730,11 +1738,12 @@ pub(crate) fn serve_loop(
     identity: &ferrox_core::tls::TlsServerConfig,
     serve: &Serve,
     config: &ferrox_core::hysteria::Config,
+    v6_only: bool,
 ) {
     let Some(bound) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
         return;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let Ok(sock) = bind_lane(address, v6_only) else {
         return;
     };
     let local = sock.local_addr().unwrap_or(bound);
@@ -2268,6 +2277,7 @@ mod tests {
                     udp_idle: 60,
                     ..ferrox_core::hysteria::Config::default()
                 },
+                false,
             );
         });
 
@@ -2310,6 +2320,16 @@ mod tests {
         assert!(
             canary.recv_from(&mut buf).is_err(),
             "unknown session reached its destination"
+        );
+    }
+
+    #[test]
+    fn a_v6only_lane_binds_the_quic_socket_v6_only() {
+        let sock = bind_lane("[::]:0", true).expect("binds a v6-only lane");
+        assert!(
+            socket2::SockRef::from(&sock)
+                .only_v6()
+                .expect("reads the option")
         );
     }
 

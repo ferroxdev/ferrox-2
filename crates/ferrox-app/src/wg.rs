@@ -1320,6 +1320,12 @@ pub(crate) fn serve_inbound(
         .get("settings")
         .ok_or("wireguard inbound has no settings")?;
     let config = DeviceConfig::from_json(settings)?;
+    let sockopt = crate::sockopt::parse_inbound(
+        inbound
+            .get("streamSettings")
+            .and_then(|stream| stream.get("sockopt")),
+    )
+    .map_err(|error| format!("wireguard `{address}`: {error}"))?;
     if config.is_client == Some(true) {
         return Err("a wireguard inbound must not set `isClient: true`".to_owned());
     }
@@ -1339,7 +1345,7 @@ pub(crate) fn serve_inbound(
             Some(addr),
         )
     } else {
-        let socket = UdpSocket::bind(address)
+        let socket = crate::sockopt::bind_datagram_inbound_address(sockopt.as_ref(), address)
             .map_err(|error| format!("cannot bind wireguard `{address}`: {error}"))?;
         let port = socket
             .local_addr()
@@ -3706,6 +3712,52 @@ mod tests {
                 &mut sends,
             );
         }
+    }
+
+    #[test]
+    fn a_wireguard_inbound_reads_v6only_before_it_binds() {
+        let client_public = ferrox_core::wireguard::device::public_key(&[0x11; 32]);
+        let hex = ferrox_core::foxy::account::hex_encode;
+        let settings = format!(
+            r#"{{"secretKey":"{}","endpoint":["10.0.0.1"],"users":[{{"account":{{"publicKey":"{}","allowedIPs":["10.0.0.2/32"]}}}}]}}"#,
+            hex(&[0x22; 32]),
+            hex(&client_public)
+        );
+        let inbound = crate::json::parse(&format!(
+            r#"{{"settings":{settings},"streamSettings":{{"sockopt":{{"v6only":true}}}}}}"#
+        ))
+        .expect("inbound");
+        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let port = serve_inbound(&inbound, &out, "[::]:0", None, false).expect("serve");
+        #[cfg(unix)]
+        assert!(
+            UdpSocket::bind(("0.0.0.0", port)).is_ok(),
+            "a v6-only inbound leaves the v4 port free"
+        );
+        #[cfg(not(unix))]
+        let _ = port;
+    }
+
+    #[test]
+    fn a_wireguard_inbound_refuses_an_unreadable_sockopt() {
+        let client_public = ferrox_core::wireguard::device::public_key(&[0x11; 32]);
+        let hex = ferrox_core::foxy::account::hex_encode;
+        let settings = format!(
+            r#"{{"secretKey":"{}","endpoint":["10.0.0.1"],"users":[{{"account":{{"publicKey":"{}","allowedIPs":["10.0.0.2/32"]}}}}]}}"#,
+            hex(&[0x22; 32]),
+            hex(&client_public)
+        );
+        let inbound = crate::json::parse(&format!(
+            r#"{{"settings":{settings},"streamSettings":{{"sockopt":{{"v6only":"yes"}}}}}}"#
+        ))
+        .expect("inbound");
+        let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
+        let error = serve_inbound(&inbound, &out, "127.0.0.1:0", None, false)
+            .expect_err("an unreadable sockopt is refused");
+        assert!(
+            error.contains("v6only"),
+            "the error names the field: {error}"
+        );
     }
 
     #[test]

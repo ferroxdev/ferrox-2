@@ -1220,6 +1220,17 @@ pub(crate) fn bind_datagram_inbound_address(
     }))
 }
 
+/// A bound datagram listener that refuses the other family, for a lane whose only inbound option is `v6only`.
+pub(crate) fn bind_datagram_inbound_v6_only(address: &str) -> io::Result<UdpSocket> {
+    bind_datagram_inbound_address(
+        Some(&SocketOptions {
+            v6_only: true,
+            ..SocketOptions::default()
+        }),
+        address,
+    )
+}
+
 /// A bound datagram listener, with `v6only` set before the bind that fixes its family.
 pub(crate) fn bind_datagram_inbound(
     options: Option<&SocketOptions>,
