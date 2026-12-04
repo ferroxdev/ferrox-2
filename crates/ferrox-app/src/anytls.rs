@@ -1805,25 +1805,21 @@ fn encode_address(destination: &Destination, out: &mut Vec<u8>) -> Result<(), ()
             if host.len() > 255 {
                 return Err(());
             }
-            out.push(3);
-            out.push(host.len() as u8);
+            let mut head = [3, host.len() as u8];
+            out.extend_from_slice(&head);
             out.extend_from_slice(host);
             out.extend_from_slice(&port.to_be_bytes());
         }
         Destination::Address(address) => match address.ip() {
             std::net::IpAddr::V4(ip) => {
-                let mut head = [0u8; 7];
-                head[0] = 1;
-                head[1..5].copy_from_slice(&ip.octets());
-                head[5..7].copy_from_slice(&address.port().to_be_bytes());
-                out.extend_from_slice(&head);
+                out.push(1);
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&address.port().to_be_bytes());
             }
             std::net::IpAddr::V6(ip) => {
-                let mut head = [0u8; 19];
-                head[0] = 4;
-                head[1..17].copy_from_slice(&ip.octets());
-                head[17..19].copy_from_slice(&address.port().to_be_bytes());
-                out.extend_from_slice(&head);
+                out.push(4);
+                out.extend_from_slice(&ip.octets());
+                out.extend_from_slice(&address.port().to_be_bytes());
             }
         },
     }
@@ -2918,8 +2914,8 @@ mod tests {
         }
         let mut old = Vec::new();
         let mut new = Vec::new();
-        let old_spent = encode_address_old(&v4, &mut old, 4096);
-        let new_spent = encode_address_new(&v4, &mut new, 4096);
+        let old_spent = encode_address_old(&name, &mut old, 4096);
+        let new_spent = encode_address_new(&name, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
     }
 }
