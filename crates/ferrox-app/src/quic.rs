@@ -9604,6 +9604,14 @@ mod tests {
         Arc::new(server)
     }
 
+    fn tcp_pair() -> (Connection, Connection) {
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let client = Connection::connect(addr).expect("connects");
+        let (server, _) = listener.accept().expect("accepts");
+        (client, server)
+    }
+
     fn saturate_sessions(dial: &QuicDial) -> bool {
         let Some(lane) = peek(dial) else {
             return false;
@@ -9669,6 +9677,34 @@ mod tests {
     }
 
     #[test]
+    fn a_pump_clears_only_the_generation_it_owns() {
+        let up = tcp_up();
+        let table = Arc::new(Mutex::new(PooledState {
+            sessions: HashMap::from([(0, Arc::clone(&up))]),
+            opening: HashSet::new(),
+            upload_done: HashSet::new(),
+            reply_done: HashSet::new(),
+            next_id: 4,
+            pump: 2,
+            next_pump: 2,
+            parked: None,
+            net: Arc::default(),
+            local: "127.0.0.1:9".parse().expect("addr"),
+        }));
+        {
+            let _exit = PumpExit {
+                table: &table,
+                armed: true,
+            };
+        }
+        let state = table.lock().expect("table");
+        assert!(
+            state.sessions.contains_key(&0),
+            "a pump that no longer owns the lane ended its sessions"
+        );
+    }
+
+    #[test]
     fn a_full_lane_is_replaced_by_a_fresh_dial() {
         let identity = minted_identity();
         let server = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
@@ -9704,6 +9740,48 @@ mod tests {
             "the full lane was replaced by a fresh dial"
         );
         drop(second);
+        drop(first);
+        let _ = done_tx.send(());
+        edge.join().expect("the edge joins");
+    }
+
+    #[test]
+    fn an_open_on_a_full_lane_gets_a_fresh_dial() {
+        let identity = minted_identity();
+        let server = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
+        let port = server.local_addr().expect("addr").port();
+        let server_identity = identity.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let edge = std::thread::spawn(move || {
+            let local = server.local_addr().expect("addr");
+            let mut config = serve_config(&server_identity).expect("serves");
+            let _first = server_accept(&server, local, &mut config);
+            let _ = ready_tx.send(());
+            let _second = server_accept(&server, local, &mut config);
+            let _ = second_tx.send(());
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let mut dial = test_dial(port);
+        dial.host = std::sync::Arc::from("quic.test");
+        dial.roots = Some(std::sync::Arc::from(identity.certs[0].cert_chain.clone()));
+        let first = pooled_stream_within(&dial, Duration::from_secs(10)).expect("the first lease");
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first handshake");
+        assert!(saturate_sessions(&dial), "the lane holds every stream");
+        let (client, _server) = tcp_pair();
+        client.shutdown(Shutdown::Write).expect("half-closes");
+        dial_pooled_with(&client, &dial, b"opening", false);
+        second_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second handshake");
+        let lane = peek(&dial).expect("the fresh lane is pooled");
+        assert!(
+            !Arc::ptr_eq(&lane.conn, &first.conn),
+            "the opening rode a fresh dial"
+        );
         drop(first);
         let _ = done_tx.send(());
         edge.join().expect("the edge joins");
