@@ -1476,6 +1476,17 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
         "dokodemo-door" => dokodemo_transparent_mode(inbound).is_some(),
         _ => false,
     };
+    let door = matches!(protocol, "dokodemo-door" | "tproxy" | "redirect");
+    let sockopt = if door {
+        crate::sockopt::parse_inbound(
+            inbound
+                .get("streamSettings")
+                .and_then(|stream| stream.get("sockopt")),
+        )?
+    } else {
+        None
+    };
+    let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
     let mut held = Vec::new();
     for address in addresses {
         if address.is_empty() {
@@ -1504,18 +1515,23 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
             let crate::conn::Target::Ip(bound) = target else {
                 return Err(format!("{address} names no IP for a transparent udp door"));
             };
-            let socket = match crate::transparent::bind_udp(bound) {
+            let socket = match crate::transparent::bind_udp(bound, v6_only) {
                 Ok(socket) => socket,
                 Err(_) if protocol != "tproxy" && (!follow || rewrite.configured().is_some()) => {
-                    UdpSocket::bind(address)
+                    crate::sockopt::bind_datagram_inbound_address(sockopt.as_ref(), address)
                         .map_err(|error| format!("cannot bind {address}: {error}"))?
                 }
                 Err(error) => return Err(format!("cannot bind {address}: {error}")),
             };
             held.push(Reservation::Udp(socket));
         } else if udp {
-            let socket = UdpSocket::bind(address)
-                .map_err(|error| format!("cannot bind {address}: {error}"))?;
+            let socket = if door {
+                crate::sockopt::bind_datagram_inbound_address(sockopt.as_ref(), address)
+                    .map_err(|error| format!("cannot bind {address}: {error}"))?
+            } else {
+                UdpSocket::bind(address)
+                    .map_err(|error| format!("cannot bind {address}: {error}"))?
+            };
             held.push(Reservation::Udp(socket));
         }
     }
@@ -2058,7 +2074,9 @@ fn serve_vless_inbound_wake(
             let serve: crate::hysteria::Serve = Arc::new(move |flow| {
                 serve_vless_hysteria(flow.with_meter(meter.clone()), &users, freedom);
             });
-            serve_hysteria_thread(&owned, &config, &identity, &masq, &serve, stop).then(String::new)
+            let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
+            serve_hysteria_thread(&owned, &config, &identity, &masq, &serve, stop, v6_only)
+                .then(String::new)
         }
         "tls" => serve_vless_tls_inbound(address, inbound, &users, &carrier, freedom, path, stop),
         "reality" => {
@@ -2122,6 +2140,7 @@ fn serve_hysteria_thread(
     masq: &ferrox_core::hysteria::Masquerade,
     serve: &crate::hysteria::Serve,
     stop: Option<&Arc<Stop>>,
+    v6_only: bool,
 ) -> bool {
     let Some(prepared) = crate::hysteria::prepare(
         address,
@@ -2129,6 +2148,7 @@ fn serve_hysteria_thread(
         config.cc,
         &config.obfs_password,
         config.quic.as_ref(),
+        v6_only,
     ) else {
         return false;
     };
@@ -14545,6 +14565,7 @@ fn serve_vless_tls_inbound(
             service,
             stop,
             &format!("xhttp h3 in {path}"),
+            crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
         )
         .then(String::new);
     }
@@ -18844,6 +18865,7 @@ fn serve_hysteria_inbound(address: &str, inbound: &Json, freedom: bool, path: &s
             return false;
         }
     };
+    let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
     thread::spawn(move || {
         crate::hysteria::serve_loop(
             &owned,
@@ -18856,6 +18878,7 @@ fn serve_hysteria_inbound(address: &str, inbound: &Json, freedom: bool, path: &s
             udp_idle,
             quic.as_ref(),
             realm.as_ref(),
+            v6_only,
         );
     });
     true
@@ -18897,11 +18920,12 @@ fn serve_hysteria_v1_inbound(address: &str, inbound: &Json, freedom: bool, path:
         }
     };
     let owned = address.to_owned();
+    let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
     let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
         serve_hysteria_v1_flow(flow, &host, port, freedom);
     });
     thread::spawn(move || {
-        crate::hysteria_v1::serve_loop(&owned, &auths, &identity, &serve, &config);
+        crate::hysteria_v1::serve_loop(&owned, &auths, &identity, &serve, &config, v6_only);
     });
     true
 }
@@ -20595,6 +20619,7 @@ fn serve_trojan_inbound_wake(
                     service,
                     stop,
                     &format!("xhttp h3 trojan on {address}"),
+                    crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
                 );
             }
             if let Some(bound) = spawn_role_wake(
@@ -20683,7 +20708,13 @@ fn serve_trojan_transport_inbound(
         serve_trojan_hysteria(flow.with_meter(meter.clone()), &key, freedom);
     });
     Some(serve_hysteria_thread(
-        &owned, &config, &identity, &masq, &serve, stop,
+        &owned,
+        &config,
+        &identity,
+        &masq,
+        &serve,
+        stop,
+        crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
     ))
 }
 
@@ -21016,6 +21047,7 @@ fn serve_vmess_inbound_users(
                     service,
                     stop.as_ref(),
                     &format!("xhttp h3 vmess on {address}"),
+                    crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
                 );
             }
             if let Some(bound) = spawn_role_wake(
@@ -21093,6 +21125,7 @@ fn serve_vmess_hysteria_inbound(
         config.cc,
         &config.obfs_password,
         config.quic.as_ref(),
+        crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
     ) else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
@@ -21621,6 +21654,21 @@ fn serve_dokodemo(
         return (armed, workers, wake);
     }
     if dokodemo_has(&networks, "udp") {
+        let sockopt = match crate::sockopt::parse_inbound(
+            inbound
+                .get("streamSettings")
+                .and_then(|stream| stream.get("sockopt")),
+        ) {
+            Ok(sockopt) => sockopt,
+            Err(reason) => {
+                bind_failed();
+                eprintln!("{protocol} udp sockopt in {label}: {reason}");
+                return (armed, workers, wake.clone());
+            }
+        };
+        let v6_only = sockopt
+            .as_ref()
+            .is_some_and(crate::sockopt::SocketOptions::v6_only);
         // The door's own socket is bound before the inbound is armed: a port nobody holds answers a datagram with a refusal.
         let mut listen = None;
         let socket = if transparent.is_some() {
@@ -21630,9 +21678,9 @@ fn serve_dokodemo(
                 return (armed, workers, wake.clone());
             };
             listen = Some(bound);
-            crate::transparent::bind_udp(bound)
+            crate::transparent::bind_udp(bound, v6_only)
         } else {
-            UdpSocket::bind(address)
+            crate::sockopt::bind_datagram_inbound_address(sockopt.as_ref(), address)
         };
         let (socket, transparent_udp) = match socket {
             Ok(socket) => (
@@ -21646,7 +21694,9 @@ fn serve_dokodemo(
                 eprintln!(
                     "{protocol} udp: a transparent listener is unavailable in {label}; the rewrite target carries the flow"
                 );
-                let Ok(socket) = UdpSocket::bind(address) else {
+                let Ok(socket) =
+                    crate::sockopt::bind_datagram_inbound_address(sockopt.as_ref(), address)
+                else {
                     bind_failed();
                     eprintln!("{protocol} udp: cannot bind {address} in {label}");
                     return (armed, workers, wake.clone());
@@ -22185,7 +22235,15 @@ fn serve_ss_hysteria_front(
     let serve: crate::hysteria::Serve = Arc::new(move |flow| {
         serve_ss_hysteria(flow.with_meter(meter.clone()), &accounts, freedom);
     });
-    serve_hysteria_thread(&owned, &config, &identity, &masq, &serve, stop)
+    serve_hysteria_thread(
+        &owned,
+        &config,
+        &identity,
+        &masq,
+        &serve,
+        stop,
+        crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+    )
 }
 
 fn serve_ss_xhttp_h3(
@@ -22195,6 +22253,7 @@ fn serve_ss_xhttp_h3(
     accounts: &crate::shadowsocks::SsAccounts,
     freedom: bool,
     stop: Option<&Arc<Stop>>,
+    v6_only: bool,
 ) -> bool {
     let service = Arc::new(ss_xhttp_service(settings, accounts.clone(), freedom));
     serve_xhttp_h3(
@@ -22204,6 +22263,7 @@ fn serve_ss_xhttp_h3(
         service,
         stop,
         &format!("xhttp h3 on {address}"),
+        v6_only,
     )
 }
 
@@ -22216,9 +22276,10 @@ fn serve_xhttp_h3(
     service: Arc<dyn crate::xhttp_h3::H3Service>,
     stop: Option<&Arc<Stop>>,
     context: &str,
+    v6_only: bool,
 ) -> bool {
     let stop = stop.map(Arc::clone);
-    match crate::xhttp_h3::serve_inbound(address, server, settings, service, stop) {
+    match crate::xhttp_h3::serve_inbound(address, server, settings, service, stop, v6_only) {
         Ok(_) => true,
         Err(error) => {
             eprintln!("{context}: {error}");
@@ -22248,7 +22309,13 @@ fn serve_ss_tls_front(
         && crate::xhttp_h3::is_h3(&server.alpn)
     {
         return Some(usize::from(serve_ss_xhttp_h3(
-            address, &server, settings, &accounts, freedom, stop,
+            address,
+            &server,
+            settings,
+            &accounts,
+            freedom,
+            stop,
+            crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
         )));
     }
     let Some(bound) = spawn_role_wake(
@@ -80850,9 +80917,15 @@ mod tests {
         let settings = xhttp_settings_mode("/h3-vless", crate::xhttp::XhttpMode::StreamOne);
         let users = one_vless_user(&id);
         let service = crate::xhttp_h2::h3_vless_service(&settings, &users, true, None);
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = tls_vless_out(port, id, Carrier::Xhttp { settings }, client);
         carrier_echo(out, port);
     }
@@ -80959,9 +81032,15 @@ mod tests {
                 socks5_h3_echo(reader, writer, decryption);
             }),
         );
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = Outbound::Socks(SocksOut {
             address: "127.0.0.1".to_owned(),
             port,
@@ -81045,9 +81124,15 @@ mod tests {
                 http_connect_h3_echo(reader, writer, decryption);
             }),
         );
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = Outbound::Http(HttpOut {
             address: "127.0.0.1".to_owned(),
             port,
@@ -81076,9 +81161,15 @@ mod tests {
                     serve_trojan_xhttp_accepted(reader, writer, &keys, true);
                 }),
             ));
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = tls_trojan_out(port, key, Carrier::Xhttp { settings }, client);
         carrier_echo(out, port);
     }
@@ -81103,9 +81194,15 @@ mod tests {
                     );
                 }),
             ));
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = tls_vmess_out(port, id, Carrier::Xhttp { settings }, client);
         carrier_echo(out, port);
     }
@@ -81122,9 +81219,15 @@ mod tests {
             identities: Vec::new(),
         };
         let service = Arc::new(ss_xhttp_service(&settings, accounts, true));
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = tls_ss_out(
             port,
             "h3-ss-pass",
@@ -81150,9 +81253,15 @@ mod tests {
             identities: Vec::new(),
         };
         let service = Arc::new(ss_xhttp_service(&settings, accounts, true));
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let out = tls_ss_out(port, &password, METHOD, Carrier::Xhttp { settings }, client);
         carrier_echo(out, port);
     }
@@ -81176,9 +81285,15 @@ mod tests {
             .expect("decryption")
             .expect("engine");
         let service = crate::xhttp_h2::h3_vless_service(&settings, &users, true, Some(decryption));
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let mut out = tls_vless_out(port, id, Carrier::Xhttp { settings }, client_config);
         if let Outbound::Vless(vless) = &mut out {
             vless.encryption = Some(client);
@@ -81193,9 +81308,15 @@ mod tests {
         let settings = xhttp_settings_mode("/h3-mux", crate::xhttp::XhttpMode::StreamOne);
         let users = one_vless_user(&id);
         let service = crate::xhttp_h2::h3_vless_service(&settings, &users, true, None);
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let mut out = tls_vless_out(port, id, Carrier::Xhttp { settings }, client_config);
         if let Outbound::Vless(vless) = &mut out {
             vless.mux = Mux::on();
@@ -81222,9 +81343,15 @@ mod tests {
             .expect("decryption")
             .expect("engine");
         let service = crate::xhttp_h2::h3_vless_service(&settings, &users, true, Some(decryption));
-        let port =
-            crate::xhttp_h3::serve_inbound("127.0.0.1:0", &identity, &settings, service, None)
-                .expect("binds h3");
+        let port = crate::xhttp_h3::serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            service,
+            None,
+            false,
+        )
+        .expect("binds h3");
         let mut out = tls_vless_out(port, id, Carrier::Xhttp { settings }, client_config);
         if let Outbound::Vless(vless) = &mut out {
             vless.encryption = Some(client);
@@ -81410,6 +81537,7 @@ mod tests {
             ferrox_core::hysteria::Congestion::Bbr,
             obfs,
             None,
+            false,
         )
         .expect("prepares");
         let port = prepared.local_addr().port();
@@ -83488,6 +83616,7 @@ mod tests {
             ferrox_core::hysteria::Congestion::Bbr,
             "",
             None,
+            false,
         )
         .expect("prepares");
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -83657,6 +83786,7 @@ mod tests {
                     udp_idle: 60,
                     ..ferrox_core::hysteria::Config::default()
                 },
+                false,
             );
         });
         port
@@ -85067,6 +85197,69 @@ mod tests {
         client.send(b"who-is").expect("sends");
         let (n, _) = client.recv_from(&mut back).expect("the door answers");
         assert_eq!(&back[..n], b"who-is", "the answer comes back to the client");
+    }
+
+    #[test]
+    fn a_v6only_dokodemo_udp_door_serves_v6_and_refuses_v4() {
+        let echo = UdpSocket::bind("[::1]:0").expect("binds a v6 echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            loop {
+                match echo.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        let _ = echo.send_to(&buf[..n], src);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        let probe = UdpSocket::bind("[::]:0").expect("binds a v6 probe");
+        let door = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let text = format!(
+            r#"{{"inbounds":[{{"protocol":"dokodemo-door","listen":"::","port":{door},"settings":{{"network":"udp","address":"::1","port":{echo_port}}},"streamSettings":{{"sockopt":{{"v6only":true}}}}}}]}}"#
+        );
+        let root = crate::json::parse(&text).expect("parses");
+        let _ = serve_inbounds(
+            "test",
+            &root,
+            Some(&freedom()),
+            None,
+            false,
+            &crate::reverse::Portals::default(),
+            None,
+            None,
+        );
+
+        let v6 = UdpSocket::bind("[::1]:0").expect("binds a v6 client");
+        v6.connect(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, door)))
+            .expect("connects");
+        v6.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        v6.send(b"v6").expect("sends");
+        let mut back = [0u8; 32];
+        let (n, _) = v6.recv_from(&mut back).expect("the v6 client is answered");
+        assert_eq!(&back[..n], b"v6");
+
+        #[cfg(unix)]
+        {
+            let v4 = UdpSocket::bind("127.0.0.1:0").expect("binds a v4 client");
+            v4.connect(SocketAddr::from(([127, 0, 0, 1], door)))
+                .expect("connects");
+            v4.set_read_timeout(Some(Duration::from_millis(300)))
+                .expect("timeout");
+            let _ = v4.send(b"v4");
+            assert!(
+                v4.recv_from(&mut back).is_err(),
+                "a v6-only door must not answer a v4 datagram"
+            );
+        }
     }
 
     /// A filter-only chain is still a chain the door must arm: the blocked source is

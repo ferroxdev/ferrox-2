@@ -125,9 +125,15 @@ These are rows the matrix marks partial or that code shows are incomplete:
   reference ignores it. Checker:
   `sockopt::tests::v6only_is_set_on_an_ipv6_socket_and_refused_on_an_ipv4_one`,
   `sockopt::tests::a_v6only_listener_refuses_a_v4_peer` and
-  `sockopt::tests::v6only_applies_before_a_datagram_bind`. The hysteria,
-  wireguard and xhttp-h3 (QUIC) inbounds and dokodemo's UDP socket still read no
-  inbound sockopt.
+  `sockopt::tests::v6only_applies_before_a_datagram_bind`. The hysteria (v1 and
+  v2), wireguard and xhttp-h3 (QUIC) inbounds and dokodemo's UDP socket now read
+  the inbound `v6only` before they bind: the QUIC lanes bind v6-only, and the
+  wireguard and dokodemo UDP sockets bind through the parsed inbound sockopt.
+  Checker: `hysteria::tests::a_v6only_prepare_binds_the_quic_socket_v6_only`,
+  `hysteria_v1::tests::a_v6only_lane_binds_the_quic_socket_v6_only`,
+  `quic::tests::a_plain_v6only_lane_sets_the_option_before_the_bind`,
+  `wg::tests::a_wireguard_inbound_reads_v6only_before_it_binds` and
+  `proxy::tests::a_v6only_dokodemo_udp_door_serves_v6_and_refuses_v4`.
 - **REALITY post-quantum binding.** `mldsa65` is generated and checked in both
   roles, but the external oracle row is not wired (`README.md:352`, row 171
   "partial"). The gap is a missing independent checker, not a missing handshake.

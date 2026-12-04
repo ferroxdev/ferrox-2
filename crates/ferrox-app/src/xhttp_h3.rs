@@ -1139,10 +1139,15 @@ pub(crate) fn serve_inbound(
     settings: &XhttpSettings,
     service: Arc<dyn H3Service>,
     stop: Option<Arc<crate::proxy::Stop>>,
+    v6_only: bool,
 ) -> Result<u16, String> {
     let config = quic::serve_config(identity).ok_or("unreadable xhttp h3 identity")?;
-    let sock = quic::bind_datagram_plain(address)
-        .map_err(|error| format!("cannot bind xhttp h3 `{address}`: {error}"))?;
+    let sock = if v6_only {
+        quic::bind_datagram_plain_v6_only(address)
+    } else {
+        quic::bind_datagram_plain(address)
+    }
+    .map_err(|error| format!("cannot bind xhttp h3 `{address}`: {error}"))?;
     let port = sock
         .local_addr()
         .map_err(|error| format!("xhttp h3 `{address}` has no local address: {error}"))?
@@ -3168,8 +3173,15 @@ mod tests {
     fn a_cancel_push_is_a_frame_error_not_a_reset() {
         let (identity, roots) = minted_identity("localhost");
         let settings = settings();
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let client = client(port, roots);
         let mut reader = H3Reader::new(raw_stream(&client));
         frames::quic_varint(&mut reader.buf, frames::H3_CANCEL_PUSH);
@@ -3189,8 +3201,15 @@ mod tests {
     fn a_stream_up_upload_reaches_the_downlink_over_h3() {
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::StreamUp);
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let (mut reader, writer) = dial(port, &settings, roots);
         assert!(writer.send(b"hello"));
         writer.finish();
@@ -3204,8 +3223,15 @@ mod tests {
     fn a_session_replayed_on_another_connection_is_refused() {
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::StreamUp);
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let session = settings.session_id();
         let down = block_from_text(
             &crate::xhttp::downlink_head("localhost", &settings, &session),
@@ -3266,8 +3292,15 @@ mod tests {
     fn a_read_targets_the_framing_buffer() {
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::StreamUp);
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let (mut reader, writer) = dial(port, &settings, roots);
         let payload: Vec<u8> = (0..96 * 1024).map(|byte| (byte % 251) as u8).collect();
         assert!(writer.send(&payload));
@@ -3372,8 +3405,15 @@ mod tests {
     fn a_bulk_upload_crosses_h3_in_one_data_frame() {
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::StreamUp);
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let (mut reader, writer) = dial(port, &settings, roots);
         let payload: Vec<u8> = (0..96 * 1024).map(|byte| (byte % 251) as u8).collect();
         assert!(writer.send(&payload));
@@ -3387,8 +3427,15 @@ mod tests {
     fn a_data_frame_window_is_the_readers_own_buffer() {
         let (identity, roots) = minted_identity("localhost");
         let settings = settings();
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let tls = ferrox_core::tls::TlsConfig {
             server_name: "localhost".to_owned(),
             roots: roots.into(),
@@ -3422,8 +3469,15 @@ mod tests {
     fn an_h3_packet_up_post_gets_a_2xx_and_carries_the_body() {
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::PacketUp);
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let (mut reader, writer) = dial(port, &settings, roots);
         assert!(writer.send(b"hello"));
         writer.finish();
@@ -3459,8 +3513,15 @@ mod tests {
         }
         let (identity, roots) = minted_identity("localhost");
         let settings = dual_settings(XhttpMode::StreamUp);
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         // The upload stays open, so the echoing server has nothing to answer yet.
         let (mut reader, _writer) = dial(port, &settings, roots);
         let mut room = [0u8; 4096];
@@ -3497,8 +3558,15 @@ mod tests {
     fn a_data_frame_before_headers_is_refused() {
         let (identity, roots) = minted_identity("localhost");
         let settings = settings();
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let client = client(port, roots);
         let wire = raw_stream(&client);
         send_data(&wire, b"too early");
@@ -3612,8 +3680,15 @@ mod tests {
     fn a_request_head_without_a_method_is_refused() {
         let (identity, roots) = minted_identity("localhost");
         let settings = settings();
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let client = client(port, roots);
         let wire = raw_stream(&client);
         let mut block = Vec::new();
@@ -3634,6 +3709,7 @@ mod tests {
             &settings,
             Arc::new(Recorder(Arc::clone(&seen))),
             None,
+            false,
         )
         .expect("the h3 listener binds");
         let client = client(port, roots);
@@ -3681,8 +3757,15 @@ mod tests {
     fn a_stream_one_session_crosses_h3_both_ways() {
         let (identity, roots) = minted_identity("localhost");
         let settings = settings();
-        let port = serve_inbound("127.0.0.1:0", &identity, &settings, Arc::new(Echo), None)
-            .expect("the h3 listener binds");
+        let port = serve_inbound(
+            "127.0.0.1:0",
+            &identity,
+            &settings,
+            Arc::new(Echo),
+            None,
+            false,
+        )
+        .expect("the h3 listener binds");
         let tls = ferrox_core::tls::TlsConfig {
             server_name: "localhost".to_owned(),
             roots: roots.into(),
