@@ -3741,6 +3741,12 @@ pub(crate) enum Outbound {
 }
 
 impl Outbound {
+    /// Whether the rules match on the connection's own addresses or process. A front that dials
+    /// before the first byte cannot supply them, so it must keep the relay for such a lane.
+    pub(crate) fn needs_the_client(&self) -> bool {
+        matches!(self, Self::Route(plan) if plan.source_known)
+    }
+
     /// The edge this outbound dials, borrowed straight from the configured parts — no address `String` is cloned and no `host:port` is re-serialised per flow to be taken apart again by the same read.
     fn edge(&self) -> Option<SocketAddr> {
         match self {
@@ -32477,6 +32483,33 @@ fn serve_lane(
     }
 }
 
+/// The stream a plain `freedom` lane dials for this request: no PROXY protocol, no mask, and no
+/// block rule, so the front can drive the origin itself. Every other shape keeps the relay, which
+/// owns the rewrite the front must not skip.
+fn direct_freedom_stream(
+    lane: &Outbound,
+    tag: Option<&std::borrow::Cow<'_, str>>,
+    target: &Destination,
+) -> Option<Connection> {
+    let Outbound::Freedom(freedom) = lane else {
+        return None;
+    };
+    if freedom.proxy_protocol != 0 || freedom.fragment.is_some() {
+        return None;
+    }
+    let target = freedom_socket(freedom, target)?;
+    if freedom.blocks(crate::router::Network::Tcp, target.ip(), target.port()) {
+        return None;
+    }
+    let owned = tag.map(ToString::to_string).or_else(default_outbound_tag);
+    let _outbound = OutboundTag::enter(owned.as_deref());
+    let _source = SendThroughGuard::enter(SEND_THROUGH.with(std::cell::Cell::take));
+    let _sockopts = DialSockoptsGuard::enter(DIAL_SOCKOPTS.with(|cell| cell.borrow_mut().take()));
+    let _target = TargetStrategyGuard::enter(TARGET_STRATEGY.with(std::cell::Cell::take));
+    crate::tun_route::bind_dial(target.ip());
+    dial_or_report(&target)
+}
+
 /// The device front's direct dial: a lane whose destination is its whole request hands the handler
 /// the connected stream, so the flow owes no loopback pair and no relay thread. Every other lane
 /// reports `Fallback` with the outbound it resolved, and keeps the front's own `serve_connect`.
@@ -32519,6 +32552,9 @@ pub(crate) fn device_dial(out: &Outbound) -> crate::tun::Dial {
                         Some(tunnel) => crate::tun::DialOutcome::Direct(tunnel),
                         None => crate::tun::DialOutcome::Refused,
                     };
+                }
+                if let Some(stream) = direct_freedom_stream(&lane, tag.as_ref(), target) {
+                    return crate::tun::DialOutcome::Direct(stream);
                 }
                 let (lane, tag, depth) = match front_group_lane(&lane) {
                     Some((member, leaf)) => (member, Some(leaf), 1),

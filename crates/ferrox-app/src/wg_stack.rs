@@ -460,6 +460,7 @@ struct Flow {
     down_shutdown: bool,
     established: bool,
     done: bool,
+    pending: bool,
     lease: Option<FlowLease>,
     cancelled: Option<Arc<AtomicBool>>,
 }
@@ -481,6 +482,7 @@ impl Flow {
             down_shutdown: false,
             established: false,
             done: false,
+            pending: false,
             lease: None,
             cancelled: None,
         }
@@ -2071,6 +2073,8 @@ struct ServerStack {
     dns_hijack: Option<IpAddr>,
     workers: Vec<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
+    dial_tx: std::sync::mpsc::Sender<(SocketHandle, Option<Connection>)>,
+    dial_rx: std::sync::mpsc::Receiver<(SocketHandle, Option<Connection>)>,
 }
 
 impl ServerStack {
@@ -2116,6 +2120,7 @@ impl ServerStack {
         add_addresses(&mut iface, &config.addresses);
         add_default_routes(&mut iface, &config.addresses);
         iface.set_any_ip(true);
+        let (dial_tx, dial_rx) = std::sync::mpsc::channel();
         Self {
             device,
             headroom,
@@ -2136,6 +2141,8 @@ impl ServerStack {
             dns_hijack: None,
             workers: Vec::new(),
             stopping: Arc::new(AtomicBool::new(false)),
+            dial_tx,
+            dial_rx,
         }
     }
 
@@ -2271,6 +2278,27 @@ impl ServerStack {
         let now = self.now();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.handoff();
+        let mut dialed = Vec::new();
+        while let Ok(result) = self.dial_rx.try_recv() {
+            dialed.push(result);
+        }
+        for (handle, direct) in dialed {
+            let Some(flow) = self.flows.iter_mut().find(|flow| flow.handle == handle) else {
+                continue;
+            };
+            if flow.done {
+                continue;
+            }
+            if let Some(stream) = direct {
+                if stream.set_nonblocking(true).is_ok() {
+                    let stale = std::mem::replace(&mut flow.local, stream);
+                    let _ = stale.shutdown(Shutdown::Both);
+                } else {
+                    flow.done = true;
+                }
+            }
+            flow.pending = false;
+        }
         let ready = self.readiness.sync(&self.flows);
         let mut moved = false;
         for (flow, &up_ready) in self.flows.iter_mut().zip(ready) {
@@ -2414,23 +2442,37 @@ impl ServerStack {
             };
             let out = self.out.clone();
             let stopping = Arc::clone(&self.stopping);
-            // Keep the handoff dial's handle, so dropping the stack cancels and joins an upstream connect instead of reporting removal while it is pending.
+            // A lane the rules pick by the client's own addresses or process keeps the relay, which resolves it with the client in hand.
+            let dialer = (!self.out.needs_the_client()).then(|| crate::proxy::device_dial(&out));
+            let tx = self.dial_tx.clone();
+            // The worker reports before it relays, so a direct lane installs its origin into the flow and the relay clears the pending bit before draining the loopback.
             self.workers.push(std::thread::spawn(move || {
-                let _ = crate::proxy::with_dial_cancel(stopping, || {
-                    serve_device_flow(
-                        proxy.with_peer(peer),
-                        None,
-                        &out,
-                        &Destination::Address(destination),
-                        &Destination::Address(dial),
-                    )
-                });
+                let asked = Destination::Address(destination);
+                let target = Destination::Address(dial);
+                let direct = match dialer {
+                    Some(dialer) => match dialer(&asked, &target, Arc::clone(&stopping)) {
+                        crate::tun::DialOutcome::Direct(stream) => Some(stream),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let Some(stream) = direct else {
+                    let _ = tx.send((handle, None));
+                    // Keep the handoff dial's handle, so dropping the stack cancels and joins an upstream connect instead of reporting removal while it is pending.
+                    let _ = crate::proxy::with_dial_cancel(stopping, || {
+                        serve_device_flow(proxy.with_peer(peer), None, &out, &asked, &target)
+                    });
+                    return;
+                };
+                let _ = tx.send((handle, Some(stream)));
             }));
             if tun.set_nonblocking(true).is_err() {
                 self.sockets.remove(handle);
                 continue;
             }
-            self.flows.push(Flow::new(handle, tun, 0));
+            let mut flow = Flow::new(handle, tun, 0);
+            flow.pending = true;
+            self.flows.push(flow);
         }
     }
 
@@ -2511,6 +2553,9 @@ fn download(
 /// write is nonblocking, so a slow local peer parks only its own buffers.
 #[allow(clippy::too_many_lines)]
 fn pump(flow: &mut Flow, sockets: &mut SocketSet<'_>, up_ready: bool) -> bool {
+    if flow.pending {
+        return false;
+    }
     let mut moved = false;
     let socket = sockets.get_mut::<TcpSocket>(flow.handle);
     if matches!(socket.state(), State::Established | State::CloseWait) {
