@@ -5230,7 +5230,7 @@ mod request_cost {
         peer: Option<&str>,
         withhold_credentials: bool,
     ) -> Vec<u8> {
-        use std::fmt::Write as _;
+        use std::io::Write as _;
         let host = if rewrite_host || request.authority.is_empty() {
             authority
         } else {
