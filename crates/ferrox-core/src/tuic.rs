@@ -463,4 +463,49 @@ mod tests {
         }
         assert_eq!(sent, payload.len());
     }
+
+    #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
+    fn an_invalid_name_is_refused_before_it_changes_the_wire() {
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(Address::Name(&[]).encode_into(&mut out));
+        assert_eq!(out, [0xaa, 0xbb], "an empty name leaves the wire untouched");
+
+        let long = [b'a'; MAX_ADDRESS + 1];
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(Address::Name(&long).encode_into(&mut out));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized name leaves the wire untouched"
+        );
+    }
+
+    #[test]
+    fn a_fragment_plan_never_names_more_than_a_u16_payload() {
+        let plan = fragment_plan(70_000, 0, 70_000).expect("a plan");
+        assert!(u16::try_from(plan.first).is_ok());
+        assert!(u16::try_from(plan.continuation).is_ok());
+    }
+
+    #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
+    fn an_oversized_fragment_is_refused_before_it_changes_the_wire() {
+        let payload = vec![0u8; usize::from(u16::MAX) + 1];
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_fragment(1, 2, 2, 0, &[], &payload, &mut out));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized payload leaves the wire untouched"
+        );
+    }
 }

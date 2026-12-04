@@ -552,4 +552,25 @@ mod tests {
             "512 codings of one pair, folded after each"
         );
     }
+
+    #[test]
+    fn a_hostname_past_the_dns_limits_is_refused() {
+        let label = "a".repeat(64);
+        assert_eq!(api_domain(&format!("https://{label}.com")), None);
+
+        let four = format!(
+            "https://{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        assert_eq!(api_domain(&four), None);
+
+        let long = format!("https://{}.{}", "a".repeat(127), "b".repeat(126));
+        assert_eq!(api_domain(&long), None);
+
+        let edge = format!("https://{}.com", "a".repeat(63));
+        assert!(api_domain(&edge).is_some(), "a 63-byte label stays valid");
+    }
 }

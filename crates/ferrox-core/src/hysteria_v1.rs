@@ -927,4 +927,113 @@ mod tests {
         let plain = xplus.deobfuscate_in_place(&mut wire).expect("unmasks");
         assert_eq!(&wire[..plain], b"HelloWorld");
     }
+
+    #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
+    fn an_oversized_field_is_refused_before_it_changes_the_wire() {
+        let auth = vec![0u8; MAX_AUTH + 1];
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_client_hello(
+            &ClientHello {
+                send_bps: 1,
+                recv_bps: 1,
+                auth: &auth,
+            },
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized credential leaves the wire untouched"
+        );
+
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_server_hello(
+            &ServerHello {
+                ok: true,
+                send_bps: 1,
+                recv_bps: 1,
+                message: &auth,
+            },
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized server message leaves the wire untouched"
+        );
+
+        let host = "a".repeat(MAX_ADDRESS + 1);
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_client_request(
+            &ClientRequest {
+                udp: false,
+                host: &host,
+                port: 443,
+            },
+            b"",
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized request host leaves the wire untouched"
+        );
+
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_server_response(
+            &ServerResponse {
+                ok: true,
+                udp_session_id: 1,
+                message: &auth,
+            },
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized response leaves the wire untouched"
+        );
+    }
+
+    #[test]
+    fn a_whole_datagram_keeps_a_pending_fragment() {
+        let mut defrag = Defrag::new();
+        let mut out = Vec::new();
+        let first = UdpMessage {
+            session: 9,
+            host: "example.org",
+            port: 443,
+            packet: 7,
+            frag: 0,
+            frags: 2,
+            payload: b"a",
+        };
+        assert!(defrag.feed(&first, &mut out).expect("feeds").is_none());
+        let whole = UdpMessage {
+            frag: 0,
+            frags: 1,
+            payload: b"whole",
+            ..first
+        };
+        let passthrough = defrag
+            .feed(&whole, &mut out)
+            .expect("feeds")
+            .expect("whole");
+        assert_eq!(passthrough.payload, b"whole");
+        let second = UdpMessage {
+            frag: 1,
+            payload: b"b",
+            ..first
+        };
+        let assembled = defrag
+            .feed(&second, &mut out)
+            .expect("feeds")
+            .expect("the pending fragment completes");
+        assert_eq!(assembled.payload, b"ab");
+    }
 }
