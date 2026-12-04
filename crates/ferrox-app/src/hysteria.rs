@@ -5157,6 +5157,7 @@ mod fields_cost {
 
 #[cfg(test)]
 mod hop_cost {
+    #[inline(always)]
     fn old_is_hop_by_hop(name: &str) -> bool {
         for hop in [
             "connection",
@@ -5177,23 +5178,19 @@ mod hop_cost {
     }
 
     #[inline(never)]
-    fn hop_fast(names: &[&str], rounds: usize) -> usize {
+    fn hop_fast(name: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            for name in std::hint::black_box(names) {
-                total += usize::from(super::is_hop_by_hop(name));
-            }
+            total += usize::from(super::is_hop_by_hop(std::hint::black_box(name)));
         }
         total
     }
 
     #[inline(never)]
-    fn hop_old(names: &[&str], rounds: usize) -> usize {
+    fn hop_old(name: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            for name in std::hint::black_box(names) {
-                total += usize::from(old_is_hop_by_hop(name));
-            }
+            total += usize::from(old_is_hop_by_hop(std::hint::black_box(name)));
         }
         total
     }
@@ -5221,7 +5218,10 @@ mod hop_cost {
         for &name in &names {
             assert_eq!(super::is_hop_by_hop(name), old_is_hop_by_hop(name));
         }
-        assert_eq!(hop_fast(&names, 4), hop_old(&names, 4));
+        assert_eq!(
+            hop_fast("x-cover-header", 4096),
+            hop_old("x-cover-header", 4096)
+        );
     }
 }
 

@@ -593,28 +593,6 @@ pub(crate) fn connection_closes(headers: &[(String, String)]) -> bool {
         })
 }
 
-/// The first transfer-encoding and content-length values, read in one pass.
-#[inline(always)]
-fn body_framing(headers: &[(String, String)]) -> (Option<&str>, Option<&str>) {
-    let mut transfer = None;
-    let mut length = None;
-    for (key, value) in headers {
-        match key.as_bytes().first().map(u8::to_ascii_lowercase) {
-            Some(b't') if transfer.is_none() && key.eq_ignore_ascii_case("transfer-encoding") => {
-                transfer = Some(value.as_str());
-            }
-            Some(b'c') if length.is_none() && key.eq_ignore_ascii_case("content-length") => {
-                length = Some(value.as_str());
-            }
-            _ => {}
-        }
-        if transfer.is_some() && length.is_some() {
-            break;
-        }
-    }
-    (transfer, length)
-}
-
 /// Read the declared body shape in bounded pieces.
 pub(crate) fn read_body<S: BufRead>(
     io: &mut S,
@@ -623,8 +601,13 @@ pub(crate) fn read_body<S: BufRead>(
     max_body: usize,
 ) -> Result<Vec<u8>, Failure> {
     let chunk = chunk.max(1);
-    let (transfer, length) = body_framing(headers);
-    if transfer.is_some_and(|value| {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    if header("transfer-encoding").is_some_and(|value| {
         value
             .split(',')
             .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
@@ -676,7 +659,8 @@ pub(crate) fn read_body<S: BufRead>(
             io.read_exact(&mut tail).map_err(|_| Failure::Stream)?;
         }
     }
-    let Some(len) = length.and_then(|value| value.trim().parse::<usize>().ok()) else {
+    let Some(len) = header("content-length").and_then(|value| value.trim().parse::<usize>().ok())
+    else {
         // No length and no chunked framing: the body ends when the peer closes, whether or not the head names `Connection: close`.
         let mut body = Vec::new();
         read_to_eof(io, &mut body, chunk, max_body)?;
@@ -699,8 +683,13 @@ pub(crate) fn read_body_to<S: BufRead, W: Write + ?Sized>(
     sink: &mut W,
 ) -> Result<(), Failure> {
     let chunk = chunk.max(1);
-    let (transfer, length) = body_framing(headers);
-    if transfer.is_some_and(|value| {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    if header("transfer-encoding").is_some_and(|value| {
         value
             .split(',')
             .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
@@ -748,7 +737,8 @@ pub(crate) fn read_body_to<S: BufRead, W: Write + ?Sized>(
             io.read_exact(&mut tail).map_err(|_| Failure::Stream)?;
         }
     }
-    let Some(len) = length.and_then(|value| value.trim().parse::<usize>().ok()) else {
+    let Some(len) = header("content-length").and_then(|value| value.trim().parse::<usize>().ok())
+    else {
         // A body without a declared length and without chunked framing ends at close, whether or not the head names `Connection: close`.
         return read_to_eof(io, sink, chunk, max_body);
     };
@@ -4468,54 +4458,5 @@ mod reply_fields {
             body: br#"{"access_token" : "granted"}"#.to_vec(),
         };
         assert_eq!(reply.field("access_token").as_deref(), Some("granted"));
-    }
-}
-
-#[cfg(test)]
-mod body_framing_cost {
-    fn old_framing(headers: &[(String, String)]) -> (Option<&str>, Option<&str>) {
-        let header = |name: &str| {
-            headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        };
-        (header("transfer-encoding"), header("content-length"))
-    }
-
-    fn headers(count: usize) -> Vec<(String, String)> {
-        let mut headers = (0..count)
-            .map(|at| (format!("X-Cover-{at}"), format!("value-{at}")))
-            .collect::<Vec<_>>();
-        headers.push(("Transfer-Encoding".to_owned(), "chunked".to_owned()));
-        headers.push(("Content-Length".to_owned(), "4".to_owned()));
-        headers
-    }
-
-    #[inline(never)]
-    fn framing_fast(headers: &[(String, String)], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let (transfer, length) = super::body_framing(std::hint::black_box(headers));
-            total += transfer.map_or(0, str::len) + length.map_or(0, str::len);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn framing_old(headers: &[(String, String)], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let (transfer, length) = old_framing(std::hint::black_box(headers));
-            total += transfer.map_or(0, str::len) + length.map_or(0, str::len);
-        }
-        total
-    }
-
-    #[test]
-    fn the_body_framing_costs_one_walk() {
-        let headers = headers(512);
-        assert_eq!(super::body_framing(&headers), old_framing(&headers));
-        assert_eq!(framing_fast(&headers, 4), framing_old(&headers, 4));
     }
 }

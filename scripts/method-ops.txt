@@ -520,9 +520,9 @@ tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_col
 tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_collect  ferrox_core::tls::shaped::server::group_cost::group_old
 wireguard  proxy::direct_tag_cost::the_existing_tag_costs_the_borrow  ferrox_app::proxy::direct_tag_cost::tag_fast
 wireguard  proxy::direct_tag_cost::the_existing_tag_costs_the_borrow  ferrox_app::proxy::direct_tag_cost::tag_old
-carrier-foxy  foxy_account::body_framing_cost::the_body_framing_costs_one_walk  ferrox_app::foxy_account::body_framing_cost::framing_fast
-carrier-foxy  foxy_account::body_framing_cost::the_body_framing_costs_one_walk  ferrox_app::foxy_account::body_framing_cost::framing_old
 carrier-foxy  foxy_challenge::domain_suffix_cost::the_domain_suffix_costs_the_lowercase  ferrox_app::foxy_challenge::domain_suffix_cost::suffix_fast
 carrier-foxy  foxy_challenge::domain_suffix_cost::the_domain_suffix_costs_the_lowercase  ferrox_app::foxy_challenge::domain_suffix_cost::suffix_old
 engine-sniffing-http-tls-quic-fakedns  sniff::lower_domain_cost::the_lowercase_domain_costs_the_copy  ferrox_app::sniff::lower_domain_cost::lower_fast
 engine-sniffing-http-tls-quic-fakedns  sniff::lower_domain_cost::the_lowercase_domain_costs_the_copy  ferrox_app::sniff::lower_domain_cost::lower_old
+carrier-foxy  foxy_challenge::host_domain_cost::the_parent_domain_costs_the_format  ferrox_app::foxy_challenge::host_domain_cost::domain_fast
+carrier-foxy  foxy_challenge::host_domain_cost::the_parent_domain_costs_the_format  ferrox_app::foxy_challenge::host_domain_cost::domain_old

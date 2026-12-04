@@ -125,7 +125,7 @@ impl Jar {
             let matches = if *host_only {
                 host == domain.as_str()
             } else {
-                host == domain.as_str() || host.ends_with(&format!(".{domain}"))
+                host_in_domain(&host, domain.as_str())
             };
             if !matches {
                 continue;
@@ -267,6 +267,14 @@ fn send_as(
 fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
     let start = text.len().saturating_sub(suffix.len());
     text.len() >= suffix.len() && text.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Whether `host` is `domain` or a subdomain of it, compared without building the `.domain` suffix.
+fn host_in_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+            && host.ends_with(domain))
 }
 
 /// The Firefox Accounts hosts whose edge refuses the `MozillaVPN` agent class; Remote Settings and Guardian are not among them.
@@ -1313,5 +1321,60 @@ mod domain_suffix_cost {
             );
         }
         assert_eq!(suffix_fast(host, suffix, 4), suffix_old(host, suffix, 4));
+    }
+}
+
+#[cfg(test)]
+mod host_domain_cost {
+    fn old_in_domain(host: &str, domain: &str) -> bool {
+        host == domain || host.ends_with(&format!(".{domain}"))
+    }
+
+    #[inline(never)]
+    fn domain_fast(host: &str, domain: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(super::host_in_domain(
+                std::hint::black_box(host),
+                std::hint::black_box(domain),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn domain_old(host: &str, domain: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_in_domain(
+                std::hint::black_box(host),
+                std::hint::black_box(domain),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_parent_domain_costs_the_format() {
+        let host = "edge.cdn.vpn.example.accounts.firefox.com";
+        let domain = "accounts.firefox.com";
+        for (host, domain) in [
+            (host, domain),
+            ("accounts.firefox.com", domain),
+            ("accounts.firefox.com", "firefox.com"),
+            ("notfirefox.com", "firefox.com"),
+            ("a.b", ""),
+            ("", ""),
+        ] {
+            assert_eq!(
+                super::host_in_domain(host, domain),
+                old_in_domain(host, domain),
+                "{host:?} {domain:?}"
+            );
+        }
+        assert_eq!(
+            domain_fast(host, domain, 4096),
+            domain_old(host, domain, 4096)
+        );
     }
 }

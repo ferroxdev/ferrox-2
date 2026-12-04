@@ -1155,6 +1155,7 @@ mod tests {
 
 #[cfg(test)]
 mod lower_domain_cost {
+    #[inline(always)]
     fn old_lower(domain: &str) -> String {
         domain.to_ascii_lowercase()
     }
