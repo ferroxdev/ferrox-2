@@ -7772,6 +7772,34 @@ mod tests {
     }
 
     #[test]
+    fn a_packet_for_an_ended_session_is_refused() {
+        let session = get_or_create_session("packet-ended");
+        close_session(&session);
+        assert!(
+            !session.push_packet(0, vec![0], 30),
+            "an ended session takes no packet"
+        );
+    }
+
+    #[test]
+    fn a_repeated_packet_sequence_keeps_the_first_payload() {
+        let session = get_or_create_session("packet-duplicate");
+        assert!(session.push_packet(0, vec![1, 2], 30), "the first fits");
+        assert!(
+            session.push_packet(0, vec![3, 4], 30),
+            "a duplicate is acknowledged without replacing the first"
+        );
+        let state = session.state.lock().expect("session lock");
+        assert_eq!(
+            state.packets.get(&0).map(Vec::as_slice),
+            Some(&[1, 2][..]),
+            "the first accepted payload is preserved"
+        );
+        drop(state);
+        close_session(&session);
+    }
+
+    #[test]
     fn a_full_packet_heap_refuses_one_more() {
         let session = get_or_create_session("heap-full-test");
         for seq in 0..30u64 {

@@ -2154,6 +2154,13 @@ mod tests {
     }
 
     #[test]
+    fn a_group_nested_past_the_parser_cap_is_refused() {
+        let pattern = format!("{}a{}", "(".repeat(65), ")".repeat(65));
+        let error = super::Node::parse(pattern.as_bytes()).expect_err("depth cap");
+        assert!(error.contains("deep"), "{error}");
+    }
+
+    #[test]
     /// A nested repeat that emits nothing is refused by the work budget.
     fn a_nested_empty_repeat_is_refused() {
         let pattern = super::Node::parse(b"(((^){4096}){4096}){4096}").expect("pattern");

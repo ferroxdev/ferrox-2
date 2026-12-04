@@ -3285,6 +3285,18 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_stream_retransmission_keeps_its_new_tail() {
+        let mut engine = test_engine();
+        engine.feed_stream(8, b"ij", false).expect("feeds");
+        engine.feed_stream(8, b"ijkl", false).expect("feeds");
+        engine.feed_stream(0, b"abcdefgh", false).expect("feeds");
+        assert_eq!(
+            engine.received, b"abcdefghijkl",
+            "a longer retransmission at a buffered offset kept its new bytes"
+        );
+    }
+
+    #[test]
     fn a_server_cid_is_accepted_once() {
         let mut engine = test_engine();
         engine.accept_server_cid(b"server");
@@ -3588,6 +3600,35 @@ mod tests {
             sender
                 .send(&vec![0u8; MAX_PACKET_SIZE - OBFUSCATION_OVERHEAD + 1])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_stream_of_discarded_datagrams_returns_control() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).expect("receiver");
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("sender");
+        let to = receiver.local_addr().expect("receiver address");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("receiver timeout");
+        for _ in 0..256 {
+            sender.send_to(b"x", to).expect("queues a discard");
+        }
+        let mut udp = ObfuscatedUdp {
+            io: PacketIo::Socket(receiver),
+            key: [0u8; 32],
+            nonce: [0u8; 12],
+            nonce_transform: None,
+            decoy: None,
+            limit: MAX_PACKET_SIZE,
+        };
+        let mut buffer = [0u8; MAX_PACKET_SIZE];
+        let started = Instant::now();
+        let error = udp.recv(&mut buffer).expect_err("only discards");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the receive waited out the socket timeout"
         );
     }
 

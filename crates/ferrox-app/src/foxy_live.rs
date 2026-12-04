@@ -167,6 +167,31 @@ fn dial(
     (dial, quic_dial)
 }
 
+#[test]
+fn the_quic_probe_trusts_the_system_roots() {
+    let edge = ferrox_core::foxy::Candidate {
+        host: std::sync::Arc::from("edge.example"),
+        port: 443,
+        country: "US".to_owned(),
+        city: String::new(),
+    };
+    let pass = Pass {
+        token: std::sync::Arc::from(""),
+        expires_at: None,
+        quota_remaining: None,
+        quota_reset: None,
+        quota_limit: None,
+    };
+    let (foxy, quic) = dial(&edge, Carrier::H3, &pass);
+    let roots = crate::quic::system_roots();
+    assert!(!foxy.roots.is_empty() || roots.is_empty());
+    assert_eq!(
+        quic.roots.as_deref(),
+        Some(roots.as_ref()),
+        "the h3 probe carries the roots the lane loaded"
+    );
+}
+
 /// One carrier, one edge: CONNECT, a request through it, the exit country — refused edge vs unreachable network.
 fn try_carrier(
     carrier: Carrier,

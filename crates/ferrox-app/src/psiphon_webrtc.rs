@@ -2318,6 +2318,30 @@ mod tests {
         assert!(!padding.load(Ordering::Acquire), "the marker was not sent");
     }
 
+    #[test]
+    fn an_oversized_media_write_is_refused_before_it_is_queued() {
+        let (out, out_rx) = mpsc::sync_channel(1);
+        drop(out_rx);
+        let stream = WebRtcStream {
+            out,
+            input: Arc::new(Mutex::new(mpsc::sync_channel(1).1)),
+            terminal: Arc::new(Mutex::new(VecDeque::new())),
+            pending: Arc::new(Mutex::new((Vec::new(), 0))),
+            stop: Arc::new(AtomicBool::new(false)),
+            failure: Arc::new(Mutex::new(None)),
+            padding_sent: Arc::new(AtomicBool::new(false)),
+            shaping: None,
+            media: true,
+            read_timeout: Arc::new(Mutex::new(None)),
+            write_timeout: Arc::new(Mutex::new(Some(Duration::from_secs(1)))),
+        };
+        let payload = vec![0u8; MEDIA_MAX_RTP_PAYLOAD];
+        let error = stream
+            .write_parts(&[payload.as_slice()])
+            .expect_err("a media packet must fit the track");
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
     /// Input queued before a terminal failure is returned before the terminal datagram.
     #[test]
     fn terminal_data_waits_behind_queued_input() {
