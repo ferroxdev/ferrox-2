@@ -771,12 +771,12 @@ fn serve_inbounds_counted(
         }) {
             eprintln!("inbound add refused: a previous listener on this address is still closing");
             FALLIBLE_BIND.with(|fallible| fallible.set(false));
-            return 0;
+            return (0, 0);
         }
     }
     if let Err(error) = tun_fd_single_owner(root) {
         eprintln!("tun inbound: {error}");
-        return 0;
+        return (0, 0);
     }
     let routed =
         |inbound: &Json, source_known: bool| routed_out(outbound, route, inbound, source_known);
