@@ -230,14 +230,16 @@ fn parse_port(digits: &str) -> Option<u16> {
 #[must_use]
 fn labels(host: &str) -> bool {
     let mut labels = 0usize;
+    let mut label_len = 0usize;
     let mut at_start = true;
     let mut last = 0u8;
     for &byte in host.as_bytes() {
         if byte == b'.' {
-            if at_start || !last.is_ascii_alphanumeric() {
+            if at_start || !last.is_ascii_alphanumeric() || label_len > 63 {
                 return false;
             }
             labels += 1;
+            label_len = 0;
             at_start = true;
             last = 0;
             continue;
@@ -250,12 +252,13 @@ fn labels(host: &str) -> bool {
         }
         at_start = false;
         last = byte;
+        label_len += 1;
     }
-    if at_start || !last.is_ascii_alphanumeric() {
+    if at_start || !last.is_ascii_alphanumeric() || label_len > 63 {
         return false;
     }
     labels += 1;
-    labels >= 2
+    labels >= 2 && host.len() + labels + 1 <= 255
 }
 
 #[cfg(test)]
@@ -551,5 +554,26 @@ mod tests {
             fold, 0xe88e_0600,
             "512 codings of one pair, folded after each"
         );
+    }
+
+    #[test]
+    fn a_hostname_past_the_dns_limits_is_refused() {
+        let label = "a".repeat(64);
+        assert_eq!(api_domain(&format!("https://{label}.com")), None);
+
+        let four = format!(
+            "https://{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        assert_eq!(api_domain(&four), None);
+
+        let long = format!("https://{}.{}", "a".repeat(127), "b".repeat(126));
+        assert_eq!(api_domain(&long), None);
+
+        let edge = format!("https://{}.com", "a".repeat(63));
+        assert!(api_domain(&edge).is_some(), "a 63-byte label stays valid");
     }
 }

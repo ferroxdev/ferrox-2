@@ -644,19 +644,34 @@ fn stage_trust_file(bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
 }
 
 fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
+    let text = path.to_str()?.to_owned();
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .ok()?;
+    let mut cleanup = StageCleanup { path, armed: true };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     std::io::Write::write_all(&mut file, bundle).ok()?;
-    let text = path.to_str()?.to_owned();
+    cleanup.armed = false;
     Some((path.to_path_buf(), text))
+}
+
+struct StageCleanup<'a> {
+    path: &'a std::path::Path,
+    armed: bool,
+}
+
+impl Drop for StageCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
 }
 
 /// The transport shape every lane in this file shares, in one place: the initial credit, the ceiling its autotuner may grow to, and the datagram both ends are bounded to.
@@ -3857,9 +3872,11 @@ impl Datagram {
     /// flag keeps a lane that never roams on the direct path.
     pub(crate) fn rebind(&self, sock: UdpSocket) -> std::io::Result<()> {
         set_gro(&sock, self.gro && self.gso && self.whole_datagrams());
-        if let Ok(armed) = self.armed.lock()
-            && let Some(Some(timeout)) = *armed
-        {
+        let armed = self
+            .armed
+            .lock()
+            .map_err(|_| std::io::Error::other("datagram armed lock poisoned"))?;
+        if let Some(Some(timeout)) = *armed {
             sock.set_read_timeout(Some(timeout))?;
         }
         let mut rebound = self
@@ -3868,6 +3885,7 @@ impl Datagram {
             .map_err(|_| std::io::Error::other("datagram rebound lock poisoned"))?;
         *rebound = Some(Arc::new(sock));
         self.moved.store(true, Ordering::Release);
+        drop(armed);
         Ok(())
     }
 
@@ -4012,13 +4030,14 @@ impl Datagram {
         let guard = self.armed.lock();
         let result = if let Some(hop) = self.hop.as_ref() {
             hop.set_read_timeout(timeout)
+        } else if let Some(sock) = self.rebound() {
+            sock.set_read_timeout(timeout)
         } else {
-            if let Some(sock) = self.rebound() {
-                let _ = sock.set_read_timeout(timeout);
-            }
             self.sock.set_read_timeout(timeout)
         };
-        if let Ok(mut armed) = guard {
+        if result.is_ok()
+            && let Ok(mut armed) = guard
+        {
             *armed = Some(timeout);
         }
         result
@@ -4547,6 +4566,7 @@ fn pump(
     peer: SocketAddr,
     net: &AtomicU64,
     local: &mut SocketAddr,
+    generation: u64,
 ) {
     let mut ready: Vec<(u64, Arc<Connection>)> = Vec::new();
     // One lock per 32 KiB rather than per 8: the drain is the connection's busiest shared path, and every pass pays the mutex twice.
@@ -4558,7 +4578,11 @@ fn pump(
     let mut batch = Batch::new();
     // A client that stops reading parks only its own stream: the bytes already taken from quiche wait here, and the next turn retries them instead of spending the pump's read clock.
     let mut pending: Vec<PendingWrite> = Vec::new();
-    let mut exit = PumpExit { table, armed: true };
+    let mut exit = PumpExit {
+        table,
+        generation,
+        armed: true,
+    };
     loop {
         flush_downlink(&mut pending, &mut pool, table, shared, sock, None);
         let before = *local;
@@ -4730,7 +4754,9 @@ fn lane_is_live(entry: &PooledConn) -> bool {
 /// Take a stream on the lane, and put a pump behind a parked one that this lease can use in the same table lock: a thread leaving an empty lane and a lease landing on it cannot both win the flag, so no flow waits on a thread that already ended.
 fn lend(pooled: &PooledConn, up: Option<Connection>, drive: bool) -> Option<u64> {
     let mut table = pooled.table.lock().ok()?;
-    if table.sessions.len() + table.opening.len() >= MAX_STREAMS as usize {
+    if table.sessions.len() + table.opening.len() >= MAX_STREAMS as usize
+        || table.next_id / 4 >= MAX_FLOWS_ON_LANE
+    {
         return None;
     }
     // A lease that hands its stream to a client and one that reads the stream itself both need the lane's datagrams taken; the second kind gets the driver because no client thread will read for it, and `hand_off` skips an id still opening.
@@ -4742,17 +4768,14 @@ fn lend(pooled: &PooledConn, up: Option<Connection>, drive: bool) -> Option<u64>
         };
         table.next_pump += 1;
         table.pump = table.next_pump;
-        let owner = PumpOwner {
-            table: Arc::clone(&pooled.table),
-            generation: table.pump,
-        };
+        let generation = table.pump;
         let (shared, leases) = (Arc::clone(&pooled.conn), Arc::clone(&pooled.table));
         let net = Arc::clone(&table.net);
         let peer = pooled.peer;
         std::thread::spawn(move || {
-            // The owner moves with the thread: every exit from `pump` hands the lane back, so no return can leave it unowned.
-            let _owner = owner;
-            pump(&shared, &leases, &pump_sock, peer, &net, &mut local);
+            pump(
+                &shared, &leases, &pump_sock, peer, &net, &mut local, generation,
+            );
         });
     }
     let id = table.next_id;
@@ -4773,23 +4796,6 @@ fn park_if_idle(table: &Arc<Mutex<PooledState>>) -> bool {
         state.parked = Some(Instant::now());
         true
     })
-}
-
-/// A pump's ownership of its lane: cleared when the thread leaves, whichever exit it took, so a close or a socket error cannot leave the flag clear with no thread behind it.
-struct PumpOwner {
-    table: Arc<Mutex<PooledState>>,
-    generation: u64,
-}
-
-impl Drop for PumpOwner {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.table.lock()
-            && state.pump == self.generation
-        {
-            state.pump = 0;
-            state.parked = Some(Instant::now());
-        }
-    }
 }
 
 /// Hand the stream id back: the lane stays, and the pump parks itself once nothing else rides it, so the next flow rides the same handshake instead of paying for a new one.
@@ -4839,18 +4845,24 @@ fn fail_session(table: &Arc<Mutex<PooledState>>, id: u64) {
 /// Every flow a pump was serving when it left: the lane is no longer driven, so the client halves end here.
 struct PumpExit<'a> {
     table: &'a Arc<Mutex<PooledState>>,
+    generation: u64,
     /// Cleared when idle parking hands the lane to a replacement pump, whose sessions are not ours to end.
     armed: bool,
 }
 
 impl Drop for PumpExit<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
         let Ok(mut state) = self.table.lock() else {
             return;
         };
+        if state.pump != self.generation {
+            return;
+        }
+        state.pump = 0;
+        state.parked = Some(Instant::now());
+        if !self.armed {
+            return;
+        }
         state.opening.clear();
         state.upload_done.clear();
         state.reply_done.clear();
@@ -5043,6 +5055,7 @@ pub(crate) fn dial_pooled_with(
     #[cfg(test)]
     qstage(format!("{} t={} header {id} {opened}", dial.port, qms()));
     if !opened {
+        stop_stream(&pooled.conn, &pooled.sock, id);
         leave_session(&pooled.table, id);
         return;
     }
@@ -5078,7 +5091,23 @@ fn lease_within(dial: &QuicDial, budget: Duration, drive: bool) -> Option<Pooled
     })?;
     // The address is read before the id is taken: a lease that cannot say where it is has no id to give back yet.
     let local = pooled.sock.local_addr().ok()?;
-    let id = lend(&pooled, None, drive)?;
+    let Some(id) = lend(&pooled, None, drive) else {
+        // A lane that spent its lifetime grant between the pool's check and the id lock is replaced, not refused.
+        let fresh = build_pooled_within(dial, budget)?;
+        let local = fresh.sock.local_addr().ok()?;
+        let id = lend(&fresh, None, drive)?;
+        if let Ok(mut pool) = pool().inner.lock() {
+            pool.insert(fresh.key.as_ref().clone(), fresh.clone());
+        }
+        return Some(PooledStream {
+            conn: Arc::clone(&fresh.conn),
+            sock: Arc::clone(&fresh.sock),
+            local,
+            id,
+            activity: Arc::new(Activity::new()),
+            entry: Some(fresh),
+        });
+    };
     Some(PooledStream {
         conn: Arc::clone(&pooled.conn),
         sock: Arc::clone(&pooled.sock),
@@ -5199,6 +5228,7 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
     };
     let flow = crate::proxy::flow_sockopts();
     let source = crate::proxy::flow_source().ok()?;
+    let deadline = Instant::now() + budget;
     for peer in peers {
         let wildcard = if peer.is_ipv6() {
             "[::]:0"
@@ -5235,6 +5265,10 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
         if dial.quic_v2 {
             send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT, 1);
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
         let Some((conn, _early)) = handshake_within(
             &sock,
             peer,
@@ -5243,7 +5277,7 @@ fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> 
             roots,
             dial.ech_config_list.as_deref(),
             dial.default_cc,
-            budget,
+            left,
             Some(&QuicServer::of(dial)),
         ) else {
             continue;
@@ -9570,6 +9604,22 @@ mod tests {
         assert_eq!(
             routed.allocs, 0,
             "the routing key copied the DCID out of the packet"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_a_non_utf8_name_leaves_no_partial_file() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut name = format!("ferrox-quic-test-{}-raw-", std::process::id()).into_bytes();
+        name.push(0xff);
+        name.extend_from_slice(b".pem");
+        let path = std::env::temp_dir().join(std::ffi::OsString::from_vec(name));
+        let _ = std::fs::remove_file(&path);
+        assert!(stage_at(&path, b"bundle").is_none());
+        assert!(
+            !path.exists(),
+            "a refused name did not leave its file behind"
         );
     }
 }
