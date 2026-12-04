@@ -503,3 +503,26 @@ tls-tool  vlessenc::dot_cost::the_key_join_costs_the_separator  ferrox_app::vles
 tls-tool  vlessenc::dot_cost::the_key_join_costs_the_separator  ferrox_app::vlessenc::dot_cost::dot_old
 tls-tool  hysteria::href_cost::the_safe_run_costs_the_byte_walk  ferrox_app::hysteria::href_cost::href_fast
 tls-tool  hysteria::href_cost::the_safe_run_costs_the_byte_walk  ferrox_app::hysteria::href_cost::href_old
+
+# math-40: one walk where the cover read the list again, first-byte name checks,
+# borrowed tags, and reused HTTP/2 and framing buffers.
+carrier-hysteria  hysteria::fields_cost::the_connection_token_scan_costs_one_walk  ferrox_app::hysteria::fields_cost::fields_fast
+carrier-hysteria  hysteria::fields_cost::the_connection_token_scan_costs_one_walk  ferrox_app::hysteria::fields_cost::fields_old
+carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  ferrox_app::hysteria::markup_cost::markup_fast
+carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  ferrox_app::hysteria::markup_cost::markup_old
+carrier-hysteria  hysteria::request_cost::the_header_append_costs_the_format  ferrox_app::hysteria::request_cost::request_fast
+carrier-hysteria  hysteria::request_cost::the_header_append_costs_the_format  ferrox_app::hysteria::request_cost::request_old
+engine-api  xray_pb::header_line_cost::the_header_line_costs_the_format  ferrox_app::xray_pb::header_line_cost::line_fast
+engine-api  xray_pb::header_line_cost::the_header_line_costs_the_format  ferrox_app::xray_pb::header_line_cost::line_old
+tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_collect  ferrox_core::tls::shaped::server::group_cost::group_fast
+tls-cipher-suites  tls::shaped::server::group_cost::the_group_list_costs_the_collect  ferrox_core::tls::shaped::server::group_cost::group_old
+wireguard  proxy::direct_tag_cost::the_existing_tag_costs_the_borrow  ferrox_app::proxy::direct_tag_cost::tag_fast
+wireguard  proxy::direct_tag_cost::the_existing_tag_costs_the_borrow  ferrox_app::proxy::direct_tag_cost::tag_old
+carrier-foxy  foxy_challenge::domain_suffix_cost::the_domain_suffix_costs_the_lowercase  ferrox_app::foxy_challenge::domain_suffix_cost::suffix_fast
+carrier-foxy  foxy_challenge::domain_suffix_cost::the_domain_suffix_costs_the_lowercase  ferrox_app::foxy_challenge::domain_suffix_cost::suffix_old
+carrier-foxy  foxy_challenge::host_domain_cost::the_parent_domain_costs_the_format  ferrox_app::foxy_challenge::host_domain_cost::domain_fast
+carrier-foxy  foxy_challenge::host_domain_cost::the_parent_domain_costs_the_format  ferrox_app::foxy_challenge::host_domain_cost::domain_old
+carrier-foxy  foxy_challenge::cookie_domain_cost::the_cookie_domains_cost_the_host_copy  ferrox_app::foxy_challenge::cookie_domain_cost::cookie_fast
+carrier-foxy  foxy_challenge::cookie_domain_cost::the_cookie_domains_cost_the_host_copy  ferrox_app::foxy_challenge::cookie_domain_cost::cookie_old
+carrier-foxy  foxy_challenge::cookie_header_capacity_cost::the_cookie_header_costs_the_growth  ferrox_app::foxy_challenge::cookie_header_capacity_cost::header_fast
+carrier-foxy  foxy_challenge::cookie_header_capacity_cost::the_cookie_header_costs_the_growth  ferrox_app::foxy_challenge::cookie_header_capacity_cost::header_old

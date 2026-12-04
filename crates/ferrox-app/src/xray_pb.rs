@@ -1825,6 +1825,16 @@ fn tcp_http_status(bytes: &[u8]) -> Result<Json, String> {
     Ok(object(pairs))
 }
 
+/// One HTTP camouflage header in the JSON dialect's `name: value` spelling, appended into a
+/// string sized once rather than formatted.
+fn http_header_line(name: &str, value: &str) -> String {
+    let mut line = String::with_capacity(name.len() + value.len() + 2);
+    line.push_str(name);
+    line.push_str(": ");
+    line.push_str(value);
+    line
+}
+
 fn tcp_http_request_config(bytes: &[u8]) -> Result<Json, String> {
     let mut reader = Reader::new(bytes, "xray.transport.internet.headers.http.RequestConfig");
     let mut request = Vec::new();
@@ -1858,7 +1868,7 @@ fn tcp_http_request_config(bytes: &[u8]) -> Result<Json, String> {
                     let Some(value) = value.as_str() else {
                         continue;
                     };
-                    headers.push(format!("{name}: {value}"));
+                    headers.push(http_header_line(&name, value));
                 }
             }
             _ => return Err(reader.refuse(field, wire)),
@@ -12569,5 +12579,47 @@ mod hex_cost {
     fn the_hex_old_costs_the_table() {
         let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
         assert_eq!(hex_old(&bytes, 4), 64);
+    }
+}
+
+#[cfg(test)]
+mod header_line_cost {
+    #[inline(never)]
+    fn line_fast(name: &str, value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::http_header_line(std::hint::black_box(name), std::hint::black_box(value))
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn line_old(name: &str, value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                format!(
+                    "{}: {}",
+                    std::hint::black_box(name),
+                    std::hint::black_box(value)
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_header_line_costs_the_format() {
+        let name = "X-Camouflage-Request-Header";
+        let value = "a value with spaces and punctuation: 123";
+        assert_eq!(
+            super::http_header_line(name, value),
+            format!("{name}: {value}")
+        );
+        assert_eq!(line_fast(name, value, 4), line_old(name, value, 4));
     }
 }

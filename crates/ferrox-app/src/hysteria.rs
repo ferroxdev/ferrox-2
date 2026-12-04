@@ -1969,14 +1969,23 @@ fn html_escape(text: &str) -> String {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
+    let mut start = 0;
+    for (at, &byte) in text.as_bytes().iter().enumerate() {
+        let escaped = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if start < at {
+            out.push_str(&text[start..at]);
         }
+        out.push_str(escaped);
+        start = at + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
     }
     out
 }
@@ -2030,6 +2039,27 @@ fn hex_val(byte: u8) -> Option<u8> {
     ferrox_core::hex::digit(byte)
 }
 
+/// The origin fields an HTTP/3 answer may carry: the fixed hop-by-hop set plus every name the
+/// origin's own `Connection` field lists, with the connection tokens read once instead of once per
+/// field.
+fn response_fields(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+    let connection: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(',').map(str::trim))
+        .collect();
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !is_hop_by_hop(name)
+                && !connection
+                    .iter()
+                    .any(|token| name.eq_ignore_ascii_case(token))
+        })
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
 /// Forwards a browser request to a masquerade origin over a hand-written HTTP/1.1 exchange and re-emits the reply as HTTP/3, dropping the origin's hop-by-hop headers. One connection per request, closed on the origin's `connection: close`; any failure to reach or parse the origin answers the bad-gateway line.
 fn serve_proxy(
     url: &str,
@@ -2042,18 +2072,7 @@ fn serve_proxy(
 ) {
     match fetch_origin(url, request, rewrite_host, x_forwarded, insecure, peer) {
         Some(origin) => {
-            let fields: Vec<(&str, &str)> = origin
-                .headers
-                .iter()
-                .filter(|(name, _)| {
-                    !is_hop_by_hop(name)
-                        && !origin.headers.iter().any(|(header, value)| {
-                            header.eq_ignore_ascii_case("connection")
-                                && connection_names(value, name)
-                        })
-                })
-                .map(|(name, value)| (name.as_str(), value.as_str()))
-                .collect();
+            let fields = response_fields(&origin.headers);
             hysteria::encode_h3_response(origin.status, &fields, &origin.body, out);
         }
         None => hysteria::encode_h3_response(
@@ -2182,15 +2201,22 @@ fn origin_request(
         request.method.as_str()
     };
     let mut head = Vec::with_capacity(256 + request.body.len());
-    let _ = write!(&mut head, "{method} {target} HTTP/1.1\r\n");
-    let _ = write!(&mut head, "Host: {host}\r\n");
+    head.extend_from_slice(method.as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(target.as_bytes());
+    head.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    head.extend_from_slice(host.as_bytes());
+    head.extend_from_slice(b"\r\n");
     let mut has_content_length = false;
     for (name, value) in &request.headers {
         if is_hop_by_hop(name) || (withhold_credentials && is_credential_header(name)) {
             continue;
         }
         has_content_length |= name.eq_ignore_ascii_case("content-length");
-        let _ = write!(&mut head, "{name}: {value}\r\n");
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
     }
     if !has_content_length && !request.body.is_empty() {
         let _ = write!(&mut head, "Content-Length: {}\r\n", request.body.len());
@@ -2210,13 +2236,6 @@ fn origin_request(
 /// Browser credentials a plaintext origin must not receive, since the cover hop is not encrypted.
 fn is_credential_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("cookie")
-}
-
-/// A name the origin's own `Connection` field lists as hop-by-hop, beside the fixed set.
-fn connection_names(value: &str, name: &str) -> bool {
-    value
-        .split(',')
-        .any(|token| name.eq_ignore_ascii_case(token.trim()))
 }
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
@@ -5038,5 +5057,251 @@ mod href_cost {
         ] {
             assert_eq!(super::href_escape(text), old_href_escape(text), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod markup_cost {
+    #[inline(never)]
+    fn markup_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::html_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn markup_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_markup_run_costs_the_byte_walk() {
+        let mut escaped = "safe text ".repeat(256);
+        escaped.push('&');
+        escaped.push_str(&"middle text ".repeat(128));
+        escaped.push('<');
+        escaped.push_str(&"after text ".repeat(128));
+        escaped.push('>');
+        escaped.push_str(&"tail text ".repeat(128));
+        escaped.push('"');
+        escaped.push_str(&"done text ".repeat(128));
+        assert_eq!(markup_fast(&escaped, 4), markup_old(&escaped, 4));
+        assert_eq!(super::html_escape(&escaped), {
+            let mut out = String::new();
+            for ch in escaped.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    other => out.push(other),
+                }
+            }
+            out
+        });
+    }
+}
+
+#[cfg(test)]
+mod fields_cost {
+    fn old_fields(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+        headers
+            .iter()
+            .filter(|(name, _)| {
+                !super::is_hop_by_hop(name)
+                    && !headers.iter().any(|(header, value)| {
+                        header.eq_ignore_ascii_case("connection")
+                            && value
+                                .split(',')
+                                .any(|token| name.eq_ignore_ascii_case(token.trim()))
+                    })
+            })
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    fn headers(count: usize) -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("Connection".to_owned(), "X-Private, Keep-Alive".to_owned()),
+            ("Keep-Alive".to_owned(), "timeout=5".to_owned()),
+            ("X-Private".to_owned(), "secret".to_owned()),
+        ];
+        for at in 0..count {
+            headers.push((format!("X-Cover-{at}"), format!("value-{at}")));
+        }
+        headers
+    }
+
+    #[inline(never)]
+    fn fields_fast(headers: &[(String, String)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::response_fields(std::hint::black_box(headers)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fields_old(headers: &[(String, String)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_fields(std::hint::black_box(headers)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_connection_token_scan_costs_one_walk() {
+        let headers = headers(512);
+        assert_eq!(super::response_fields(&headers), old_fields(&headers));
+        assert_eq!(fields_fast(&headers, 4), fields_old(&headers, 4));
+    }
+}
+
+#[cfg(test)]
+mod request_cost {
+    use super::hysteria;
+
+    fn old_origin_request(
+        request: &hysteria::H3Request,
+        authority: &str,
+        rewrite_host: bool,
+        x_forwarded: bool,
+        peer: Option<&str>,
+        withhold_credentials: bool,
+    ) -> Vec<u8> {
+        use std::io::Write as _;
+        let host = if rewrite_host || request.authority.is_empty() {
+            authority
+        } else {
+            &request.authority
+        };
+        let target = if request.path.is_empty() {
+            "/"
+        } else {
+            request.path.as_str()
+        };
+        let method = if request.method.is_empty() {
+            "GET"
+        } else {
+            request.method.as_str()
+        };
+        let mut head = Vec::with_capacity(256 + request.body.len());
+        let _ = write!(&mut head, "{method} {target} HTTP/1.1\r\n");
+        let _ = write!(&mut head, "Host: {host}\r\n");
+        let mut has_content_length = false;
+        for (name, value) in &request.headers {
+            if super::is_hop_by_hop(name)
+                || (withhold_credentials && super::is_credential_header(name))
+            {
+                continue;
+            }
+            has_content_length |= name.eq_ignore_ascii_case("content-length");
+            let _ = write!(&mut head, "{name}: {value}\r\n");
+        }
+        if !has_content_length && !request.body.is_empty() {
+            let _ = write!(&mut head, "Content-Length: {}\r\n", request.body.len());
+        }
+        if x_forwarded {
+            if let Some(for_ip) = peer {
+                let _ = write!(&mut head, "X-Forwarded-For: {for_ip}\r\n");
+            }
+            let _ = write!(&mut head, "X-Forwarded-Proto: https\r\n");
+        }
+        let _ = write!(&mut head, "Connection: close\r\n");
+        head.extend_from_slice(b"\r\n");
+        head.extend_from_slice(&request.body);
+        head
+    }
+
+    fn request(count: usize) -> hysteria::H3Request {
+        hysteria::H3Request {
+            method: "GET".to_owned(),
+            path: "/cover".to_owned(),
+            authority: "origin.example".to_owned(),
+            headers: (0..count)
+                .map(|at| (format!("X-Cover-{at}"), format!("value-{at}")))
+                .collect(),
+            body: b"body".to_vec(),
+        }
+    }
+
+    #[inline(never)]
+    fn request_fast(request: &hysteria::H3Request, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::origin_request(
+                    std::hint::black_box(request),
+                    "origin.example",
+                    true,
+                    true,
+                    Some("127.0.0.1"),
+                    true,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn request_old(request: &hysteria::H3Request, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_origin_request(
+                    std::hint::black_box(request),
+                    "origin.example",
+                    true,
+                    true,
+                    Some("127.0.0.1"),
+                    true,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_header_append_costs_the_format() {
+        let request = request(128);
+        assert_eq!(
+            super::origin_request(
+                &request,
+                "origin.example",
+                true,
+                true,
+                Some("127.0.0.1"),
+                true
+            ),
+            old_origin_request(
+                &request,
+                "origin.example",
+                true,
+                true,
+                Some("127.0.0.1"),
+                true
+            )
+        );
+        assert_eq!(request_fast(&request, 4), request_old(&request, 4));
     }
 }
