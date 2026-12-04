@@ -16,6 +16,7 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const USER_AGENT: &str = "MozillaVPN/2.35.0 (sys:linux; iap:true)";
 pub(crate) const JSON_ACCEPT: &str = "application/json";
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_HEADER_BLOCK: usize = 262_144;
 const TOKEN_FILE_CAP: usize = 64 * 1024;
 /// The one-shot reply body cap; the relay streams its body instead.
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
@@ -1208,7 +1209,11 @@ impl H2Connection {
         settings.extend_from_slice(&S_PUSH.to_be_bytes());
         settings.extend_from_slice(&0u32.to_be_bytes());
         settings.extend_from_slice(&S_HEADER_LIST.to_be_bytes());
-        settings.extend_from_slice(&262_144u32.to_be_bytes());
+        settings.extend_from_slice(
+            &u32::try_from(MAX_HEADER_BLOCK)
+                .expect("the header block cap fits a settings field")
+                .to_be_bytes(),
+        );
         out.extend_from_slice(&frame_head(settings.len(), T_SETTINGS, 0, 0));
         out.extend_from_slice(&settings);
         tls.write_all(&out)
@@ -1348,7 +1353,13 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     0
                 };
                 let end = frame.len().saturating_sub(padding);
-                block.extend_from_slice(frame.get(at..end).unwrap_or_default());
+                let part = frame.get(at..end).unwrap_or_default();
+                if block.len().saturating_add(part.len()) > MAX_HEADER_BLOCK {
+                    return Err(format!(
+                        "reading {host} {path}: header block above {MAX_HEADER_BLOCK}"
+                    ));
+                }
+                block.extend_from_slice(part);
                 if flags & F_END != 0 {
                     end_stream = true;
                 }
@@ -1780,6 +1791,9 @@ fn login_on(
         if errno(&reply).is_some() {
             return Err(Denied::Other(reply.status));
         }
+        if !(200..300).contains(&reply.status) {
+            return Err(Denied::Other(reply.status));
+        }
         let session = reply.field("sessionToken").ok_or(Denied::Token)?;
         return Ok(Login {
             session,
@@ -1992,6 +2006,22 @@ mod tests {
         let reply = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
             .expect("the continuation completes the head");
         assert_eq!(reply.status, 200);
+    }
+
+    #[test]
+    fn a_header_block_above_the_advertised_limit_is_refused() {
+        use crate::h2::{Decoder, F_END_HEADERS, T_CONT, frame_head};
+        let chunk = vec![b'a'; 131_073];
+        let mut wire = Vec::new();
+        for at in 0..2 {
+            let flags = if at == 1 { F_END_HEADERS } else { 0 };
+            wire.extend_from_slice(&frame_head(chunk.len(), T_CONT, flags, 1));
+            wire.extend_from_slice(&chunk);
+        }
+        let mut frames = Frames::new(wire);
+        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
+            .expect_err("the cumulative block is too large");
+        assert!(error.contains("header block above 262144"), "{error}");
     }
 
     #[test]
@@ -3128,6 +3158,26 @@ mod loopback {
     /// Whether the edge refuses the `MozillaVPN` agent on `FxA` calls, the UA-class denial the pinned Firefox identity clears.
     pub(crate) static REFUSE_VPN_AGENT: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    /// Whether the origin the account tries first answers the login route as missing.
+    pub(crate) static MISSING_LOGIN_ROUTE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Arms the missing-login refusal and clears it even when a test panics.
+    pub(crate) struct MissingLoginRoute;
+
+    impl MissingLoginRoute {
+        pub(crate) fn arm() -> Self {
+            MISSING_LOGIN_ROUTE.store(true, std::sync::atomic::Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for MissingLoginRoute {
+        fn drop(&mut self) {
+            MISSING_LOGIN_ROUTE.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Whether the edge refuses the Firefox identity everywhere, the revert the old `MozillaVPN` path still has to clear.
     pub(crate) static REFUSE_FIREFOX_AGENT: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -3341,17 +3391,23 @@ mod loopback {
         reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
     }
 
+    fn missing_login_route(seen: &Seen) -> bool {
+        MISSING_LOGIN_ROUTE.load(std::sync::atomic::Ordering::Relaxed)
+            && seen.host == HOSTS[1]
+            && seen.path == "/v1/account/login"
+    }
+
     fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
         let _ = tx.send(seen.clone());
-        if REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
-            && seen.agent == firefox_agent()
-        {
-            return reply(406, &[], "");
+        if missing_login_route(seen) {
+            return reply(404, &[], "{}");
         }
-        if REFUSE_VPN_AGENT.load(std::sync::atomic::Ordering::Relaxed)
-            && seen.agent == USER_AGENT
-            && seen.path.starts_with("/v1/")
-        {
+        let refused_agent = (REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
+            && seen.agent == firefox_agent())
+            || (REFUSE_VPN_AGENT.load(std::sync::atomic::Ordering::Relaxed)
+                && seen.agent == USER_AGENT
+                && seen.path.starts_with("/v1/"));
+        if refused_agent {
             return reply(406, &[], "");
         }
         let cleared = seen
@@ -4403,6 +4459,27 @@ mod two_factor {
         assert!(!account.needs_code(), "the code clears the wait");
         assert!(account.current().token.starts_with("eyJ"), "and mints");
         assert_eq!(SESSION.len(), 64, "a session token is 32 bytes of hex");
+    }
+}
+
+#[cfg(test)]
+mod login_fallback {
+    use super::loopback::{ACTIVE, EDGE, MissingLoginRoute, TWO_FACTOR, account, edge};
+
+    #[test]
+    fn a_missing_login_route_falls_back_to_the_next_origin() {
+        let _turn = EDGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        TWO_FACTOR.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _missing = MissingLoginRoute::arm();
+        let (address, roots) = edge();
+        let account = account(address, roots);
+        account
+            .sign_in("person@example.com", "hunter2")
+            .expect("the origin after the missing route signs in");
+        assert!(account.current().token.starts_with("eyJ"), "and mints");
     }
 }
 

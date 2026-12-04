@@ -38,6 +38,7 @@ use crate::psiphon_webrtc::WebRtcStream;
 const READ_WAIT: Duration = Duration::from_millis(2);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_PACKET_SIZE: usize = 1452;
+const MAX_RECV_DISCARDS: usize = 64;
 const OBFUSCATION_OVERHEAD: usize = 13;
 const PADDING_LIMIT: usize = 1280;
 const MAX_SEND_QUEUE: usize = 512 * 1024;
@@ -1174,7 +1175,19 @@ impl ObfuscatedUdp {
         }
     }
 
+    fn discard(discarded: &mut usize) -> io::Result<()> {
+        *discarded += 1;
+        if *discarded >= MAX_RECV_DISCARDS {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "psiphon quic receive discarded too many datagrams",
+            ));
+        }
+        Ok(())
+    }
+
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut discarded = 0usize;
         loop {
             let count = self.io.recv(buf)?;
             if let Some(left) = self.decoy.as_mut()
@@ -1182,13 +1195,14 @@ impl ObfuscatedUdp {
                 && bounded_random(2) == 1
             {
                 *left -= 1;
-                let length = 1 + bounded_random(PADDING_LIMIT);
+                let length = decoy_length(self.limit, bounded_random(PADDING_LIMIT));
                 let mut decoy = [0u8; PADDING_LIMIT];
                 getrandom::fill(&mut decoy[..length])
                     .map_err(|_| io::Error::other("psiphon quic decoy"))?;
                 let _ = self.io.send(&decoy[..length]);
             }
             if count < OBFUSCATION_OVERHEAD {
+                Self::discard(&mut discarded)?;
                 continue;
             }
             let mut nonce = [0u8; 12];
@@ -1200,11 +1214,13 @@ impl ObfuscatedUdp {
             let padding = usize::from(buf[12]);
             let start = OBFUSCATION_OVERHEAD + padding;
             if start > count {
+                Self::discard(&mut discarded)?;
                 continue;
             }
             let length = count - start;
             buf.copy_within(start..count, 0);
             if length == 0 || buf[0] & 0x40 == 0 {
+                Self::discard(&mut discarded)?;
                 continue;
             }
             return Ok(length);
@@ -1220,6 +1236,10 @@ fn bounded_random(bound: usize) -> usize {
     crate::psiphon_ssh::dial_fill(&mut bytes);
     let value = u64::from(u32::from_le_bytes(bytes));
     ((value * bound as u64) >> 32) as usize
+}
+
+fn decoy_length(limit: usize, draw: usize) -> usize {
+    (1 + draw).min(PADDING_LIMIT).min(limit)
 }
 
 fn looks_like_quic_initial(packet: &[u8]) -> bool {
@@ -2607,12 +2627,10 @@ impl Engine {
         } else if offset < self.recv_next {
             let skip = usize::try_from(self.recv_next - offset).unwrap_or(usize::MAX);
             if skip < data.len() {
-                self.recv_map
-                    .entry(self.recv_next)
-                    .or_insert_with(|| data[skip..].to_vec());
+                Self::buffer_stream(&mut self.recv_map, self.recv_next, &data[skip..]);
             }
         } else {
-            self.recv_map.entry(offset).or_insert_with(|| data.to_vec());
+            Self::buffer_stream(&mut self.recv_map, offset, data);
         }
         loop {
             let next = self.recv_next;
@@ -2636,6 +2654,19 @@ impl Engine {
             self.recv_eof = true;
         }
         Ok(())
+    }
+
+    fn buffer_stream(map: &mut BTreeMap<u64, Vec<u8>>, offset: u64, data: &[u8]) {
+        match map.get_mut(&offset) {
+            Some(have) if data.len() > have.len() && data.starts_with(have) => {
+                let from = have.len();
+                have.extend_from_slice(&data[from..]);
+            }
+            Some(_) => {}
+            None => {
+                map.insert(offset, data.to_vec());
+            }
+        }
     }
 
     fn release(&mut self, count: u64) {
@@ -3151,9 +3182,9 @@ fn long_header_len(initial: bool, dcid_len: usize, scid_len: usize, pn_len: usiz
 mod tests {
     use super::{
         Engine, HANDSHAKE, INITIAL, INITIAL_CWND, INPROXY_PACKET_ADJUSTMENT, MAX_PACKET_SIZE,
-        MAX_PAYLOAD, MIN_DATAGRAM, OBFUSCATION_OVERHEAD, ONE_RTT, ObfuscatedUdp,
+        MAX_PAYLOAD, MIN_DATAGRAM, OBFUSCATION_OVERHEAD, ONE_RTT, ObfuscatedUdp, PADDING_LIMIT,
         PASSTHROUGH_RANDOM, PENDING_ORDER_SEED, PMTU_BACKOFF, PMTU_MIN_STEP, PMTU_STEP, PacketIo,
-        QuicNoise, SentPacket, Udp, discardable, get_varint, get_varint_byte, lock,
+        QuicNoise, SentPacket, Udp, decoy_length, discardable, get_varint, get_varint_byte, lock,
         mint_obfuscated_sessions, noise_expand, quic_server_name, randomize_cipher_suites,
         randomize_kx_groups, sessions, transport_params,
     };
@@ -3281,6 +3312,18 @@ mod tests {
             engine.crypto_recv[INITIAL].get(&4).map(Vec::as_slice),
             Some(&b"long"[..]),
             "a retransmission at the same offset must not drop buffered bytes"
+        );
+    }
+
+    #[test]
+    fn a_longer_stream_retransmission_keeps_its_new_tail() {
+        let mut engine = test_engine();
+        engine.feed_stream(8, b"ij", false).expect("feeds");
+        engine.feed_stream(8, b"ijkl", false).expect("feeds");
+        engine.feed_stream(0, b"abcdefgh", false).expect("feeds");
+        assert_eq!(
+            engine.received, b"abcdefghijkl",
+            "a longer retransmission at a buffered offset kept its new bytes"
         );
     }
 
@@ -3589,6 +3632,47 @@ mod tests {
                 .send(&vec![0u8; MAX_PACKET_SIZE - OBFUSCATION_OVERHEAD + 1])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_stream_of_discarded_datagrams_returns_control() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).expect("receiver");
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("sender");
+        let to = receiver.local_addr().expect("receiver address");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("receiver timeout");
+        for _ in 0..256 {
+            sender.send_to(b"x", to).expect("queues a discard");
+        }
+        let mut udp = ObfuscatedUdp {
+            io: PacketIo::Socket(receiver),
+            key: [0u8; 32],
+            nonce: [0u8; 12],
+            nonce_transform: None,
+            decoy: None,
+            limit: MAX_PACKET_SIZE,
+        };
+        let mut buffer = [0u8; MAX_PACKET_SIZE];
+        let started = Instant::now();
+        let error = udp.recv(&mut buffer).expect_err("only discards");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the receive waited out the socket timeout"
+        );
+    }
+
+    #[test]
+    fn a_decoy_never_exceeds_its_packet_limit() {
+        assert_eq!(decoy_length(1170, PADDING_LIMIT - 1), 1170);
+        assert_eq!(
+            decoy_length(MAX_PACKET_SIZE, PADDING_LIMIT - 1),
+            PADDING_LIMIT
+        );
+        for draw in 0..PADDING_LIMIT {
+            assert!(decoy_length(1170, draw) <= 1170);
+        }
     }
 
     #[test]

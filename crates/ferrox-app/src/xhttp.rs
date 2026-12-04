@@ -2517,6 +2517,12 @@ impl Session {
     }
     fn push_packet(&self, seq: u64, payload: Vec<u8>, cap: usize) -> bool {
         let mut st = self.state.lock().expect("session lock");
+        if st.ended {
+            return false;
+        }
+        if seq < st.next_seq || st.packets.contains_key(&seq) {
+            return true;
+        }
         if st.packets.len() >= cap {
             return false;
         }
@@ -7769,6 +7775,34 @@ mod tests {
             "a request that asked to close left the next one unanswered"
         );
         assert!(served.is_none(), "the closed request owned no session");
+    }
+
+    #[test]
+    fn a_packet_for_an_ended_session_is_refused() {
+        let session = get_or_create_session("packet-ended");
+        close_session(&session);
+        assert!(
+            !session.push_packet(0, vec![0], 30),
+            "an ended session takes no packet"
+        );
+    }
+
+    #[test]
+    fn a_repeated_packet_sequence_keeps_the_first_payload() {
+        let session = get_or_create_session("packet-duplicate");
+        assert!(session.push_packet(0, vec![1, 2], 30), "the first fits");
+        assert!(
+            session.push_packet(0, vec![3, 4], 30),
+            "a duplicate is acknowledged without replacing the first"
+        );
+        let state = session.state.lock().expect("session lock");
+        assert_eq!(
+            state.packets.get(&0).map(Vec::as_slice),
+            Some(&[1, 2][..]),
+            "the first accepted payload is preserved"
+        );
+        drop(state);
+        close_session(&session);
     }
 
     #[test]
