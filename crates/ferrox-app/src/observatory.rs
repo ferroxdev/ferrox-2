@@ -934,6 +934,7 @@ fn random_below(limit: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn a_failed_legacy_probe_keeps_the_reference_delay() {
