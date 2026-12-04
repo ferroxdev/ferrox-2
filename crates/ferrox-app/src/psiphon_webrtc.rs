@@ -2006,7 +2006,7 @@ impl Conduit {
         let mut failed = 0;
         let mut route_index = 0;
         let mut front_index = 0;
-        let mut why = String::new();
+        let mut why;
         loop {
             let route = &self.routes[route_index];
             if route.fronts.is_empty() {

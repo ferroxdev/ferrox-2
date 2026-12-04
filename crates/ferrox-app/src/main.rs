@@ -830,8 +830,8 @@ fn main() {
 /// A boolean flag's explicit value: the bare flag is true, and xray accepts `false` and `0`.
 fn inline_bool(flag: &str, value: Option<&str>) -> bool {
     match value {
-        None | Some("true") | Some("1") => true,
-        Some("false") | Some("0") => false,
+        None | Some("true" | "1") => true,
+        Some("false" | "0") => false,
         Some(_) => {
             eprintln!("{flag} takes true or false");
             usage()
