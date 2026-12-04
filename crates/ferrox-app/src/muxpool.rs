@@ -227,10 +227,20 @@ impl Flow {
             .frame(self.id, mux::Status::End, 0, None, None, &[]);
     }
 
-    pub(crate) fn close(self) {
+    fn close_inner(&self) {
         // End is on the wire before the id returns to the table; the writer lock orders every frame.
         self.end_upload();
         self.carrier.release(self.id);
+    }
+
+    pub(crate) fn close(self) {
+        self.close_inner();
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        self.close_inner();
     }
 }
 
@@ -264,7 +274,7 @@ impl UdpFlow {
         )
     }
 
-    pub(crate) fn close(self) {
+    fn close_inner(&self) {
         // Same order as `Flow::close`: the End write returns before the id is released.
         let _gate = self
             .gate
@@ -275,6 +285,16 @@ impl UdpFlow {
                 .frame(self.id, mux::Status::End, 0, None, None, &[]);
         }
         self.carrier.release(self.id);
+    }
+
+    pub(crate) fn close(self) {
+        self.close_inner();
+    }
+}
+
+impl Drop for UdpFlow {
+    fn drop(&mut self) {
+        self.close_inner();
     }
 }
 
@@ -808,6 +828,18 @@ pub(crate) struct Manager {
     monitor: std::sync::atomic::AtomicBool,
 }
 
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let carriers = match self.carriers.get_mut() {
+            Ok(carriers) => std::mem::take(carriers),
+            Err(poisoned) => std::mem::take(poisoned.into_inner()),
+        };
+        for carrier in carriers {
+            carrier.retire();
+        }
+    }
+}
+
 impl std::fmt::Debug for Manager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Manager")
@@ -1277,6 +1309,73 @@ mod tests {
         assert_eq!(manager.carrier_count(), 0, "the idle carrier retired");
         let _fresh = manager.dial(&target()).expect("a fresh carrier");
         assert_eq!(manager.carrier_count(), 1, "the next flow dials anew");
+    }
+
+    #[test]
+    fn dropping_the_manager_closes_its_carriers() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&closed);
+        let manager = Manager::with_timing(4, LIFETIME, IDLE, move || {
+            let (mine, peer) = UnixStream::pair().ok()?;
+            let read = mine.try_clone().ok()?;
+            std::thread::spawn(move || {
+                let mut peer = peer;
+                let _ = std::io::copy(&mut peer, &mut std::io::sink());
+            });
+            let flag = Arc::clone(&flag);
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(mine),
+                close: Arc::new(move || flag.store(true, std::sync::atomic::Ordering::Relaxed)),
+            })
+        });
+        let _flow = manager.dial(&target()).expect("a flow");
+        drop(manager);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            closed.load(std::sync::atomic::Ordering::Relaxed),
+            "a dropped manager closes its carriers"
+        );
+    }
+
+    #[test]
+    fn dropping_a_flow_releases_its_session() {
+        let idle = Duration::from_millis(50);
+        let (manager, _peers) = pooled_with_idle(4, LIFETIME, idle);
+        drop(manager.dial(&target()).expect("a flow"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.carrier_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            manager.carrier_count(),
+            0,
+            "a dropped flow must not pin its carrier"
+        );
+    }
+
+    #[test]
+    fn dropping_a_datagram_flow_releases_its_session() {
+        let idle = Duration::from_millis(50);
+        let (manager, _peers) = pooled_with_idle(4, LIFETIME, idle);
+        let deliver: Deliver = Arc::new(|_, _| {});
+        drop(
+            manager
+                .udp(&datagram(), None, b"first", &deliver)
+                .expect("a session"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.carrier_count() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            manager.carrier_count(),
+            0,
+            "a dropped datagram flow must not pin its carrier"
+        );
     }
 
     #[test]

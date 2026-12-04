@@ -2437,8 +2437,8 @@ fn note_source(
     if !fresh_relay(relay_psk, header) {
         return false;
     }
-    if client_of.len() >= 4096 {
-        client_of.clear();
+    if !client_of.contains_key(&session) && client_of.len() >= 4096 {
+        return false;
     }
     client_of.insert(session, src);
     true
@@ -3995,6 +3995,49 @@ mod tests {
             client_of.get(&session),
             Some(&second),
             "a replayed header cannot move the return address back"
+        );
+    }
+
+    #[test]
+    fn a_full_relay_map_keeps_active_routes_and_refuses_new_ones() {
+        let relay_psk = vec![0x7bu8; 32];
+        let mut client_of = std::collections::HashMap::new();
+        for session in 0..4096u64 {
+            let src: SocketAddr = format!("127.0.0.1:{}", 40_000 + session)
+                .parse()
+                .expect("addr");
+            assert!(note_source(
+                &mut client_of,
+                &relay_psk,
+                &session.to_be_bytes(),
+                session,
+                src
+            ));
+        }
+        let active = 1234u64;
+        let moved: SocketAddr = "127.0.0.1:9999".parse().expect("addr");
+        assert!(note_source(
+            &mut client_of,
+            &relay_psk,
+            &u64::MAX.to_be_bytes(),
+            active,
+            moved
+        ));
+        assert_eq!(client_of.get(&active), Some(&moved));
+        assert_eq!(client_of.len(), 4096, "a refresh does not grow the map");
+        let denied: SocketAddr = "127.0.0.1:9998".parse().expect("addr");
+        assert!(!note_source(
+            &mut client_of,
+            &relay_psk,
+            &(u64::MAX - 1).to_be_bytes(),
+            9999,
+            denied
+        ));
+        assert_eq!(client_of.len(), 4096, "a new session is refused at the cap");
+        assert_eq!(
+            client_of.get(&active),
+            Some(&moved),
+            "refusing the newcomer keeps the active route"
         );
     }
 

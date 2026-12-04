@@ -806,22 +806,28 @@ fn round_trip(
     if !read_body || method != "GET" {
         return Ok(());
     }
-    let content = content_length(&head[start..end]);
-    let mut left = content.saturating_sub(head.len() - end);
-    let mut buf = [0u8; 4096];
-    while left > 0 {
-        let want = left.min(buf.len());
-        let read = io
-            .read(&mut buf[..want])
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            return Err("the peer closed inside the body".to_owned());
+    let status = status_code(&head[start..end])
+        .ok_or_else(|| "the response has no status code".to_owned())?;
+    let already = head.len() - end;
+    if let Some(content) = content_length(&head[start..end]) {
+        let mut left = content.saturating_sub(already);
+        let mut buf = [0u8; 4096];
+        while left > 0 {
+            let want = left.min(buf.len());
+            let read = io
+                .read(&mut buf[..want])
+                .map_err(|error| error.to_string())?;
+            if read == 0 {
+                return Err("the peer closed inside the body".to_owned());
+            }
+            left -= read;
         }
-        left -= read;
+        return Ok(());
     }
-    if content == 0 {
-        drain(io)?;
+    if status == 204 || status == 304 {
+        return Ok(());
     }
+    drain(io)?;
     Ok(())
 }
 
@@ -883,19 +889,17 @@ fn status_code(head: &[u8]) -> Option<u16> {
     })
 }
 
-fn content_length(head: &[u8]) -> usize {
-    let Ok(text) = std::str::from_utf8(head) else {
-        return 0;
-    };
+fn content_length(head: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(head).ok()?;
     for line in text.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         if name.eq_ignore_ascii_case("content-length") {
-            return value.trim().parse().unwrap_or(0);
+            return value.trim().parse().ok();
         }
     }
-    0
+    None
 }
 
 fn drain(io: &mut impl Read) -> Result<(), String> {
@@ -1380,6 +1384,43 @@ mod tests {
         });
         assert_eq!(counts.allocs, 0);
         assert_eq!(ring.stats().all, 10);
+    }
+
+    #[test]
+    fn a_complete_empty_body_does_not_wait_for_the_peer_to_close() {
+        struct HeadThenStall {
+            head: std::io::Cursor<Vec<u8>>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl Read for HeadThenStall {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.head.read(buf)?;
+                if read == 0 {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the peer did not close",
+                    ));
+                }
+                Ok(read)
+            }
+        }
+        impl Write for HeadThenStall {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut io = HeadThenStall {
+            head: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()),
+            reads: Arc::clone(&reads),
+        };
+        let url = HttpUrl::parse("http://example.com/generate_204").expect("parses");
+        round_trip(&mut io, &url, "GET", true).expect("the response is complete");
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "no read follows the body");
     }
 
     #[test]
