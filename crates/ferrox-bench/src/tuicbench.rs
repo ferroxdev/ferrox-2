@@ -503,7 +503,7 @@ pub(crate) fn report() -> String {
     let address = ferrox_core::tuic::address_port("example.com", 443).expect("an address");
     let payload = [7u8; 1200];
     let mut frame = Vec::new();
-    ferrox_core::tuic::encode_fragment(1, 2, 1, 0, &address, &payload, &mut frame);
+    let _ = ferrox_core::tuic::encode_fragment(1, 2, 1, 0, &address, &payload, &mut frame);
     let start = Instant::now();
     for _ in 0..PACKETS {
         let _ = black_box(ferrox_core::tuic::parse_packet(black_box(&frame)));

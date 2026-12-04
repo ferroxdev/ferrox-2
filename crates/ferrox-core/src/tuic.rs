@@ -474,12 +474,12 @@ mod tests {
     #[test]
     fn an_invalid_name_is_refused_before_it_changes_the_wire() {
         let mut out = vec![0xaa, 0xbb];
-        drop(Address::Name(&[]).encode_into(&mut out));
+        let _ = std::hint::black_box(Address::Name(&[]).encode_into(&mut out));
         assert_eq!(out, [0xaa, 0xbb], "an empty name leaves the wire untouched");
 
         let long = [b'a'; MAX_ADDRESS + 1];
         let mut out = vec![0xaa, 0xbb];
-        drop(Address::Name(&long).encode_into(&mut out));
+        let _ = std::hint::black_box(Address::Name(&long).encode_into(&mut out));
         assert_eq!(
             out,
             [0xaa, 0xbb],
@@ -498,7 +498,7 @@ mod tests {
     fn an_oversized_fragment_is_refused_before_it_changes_the_wire() {
         let payload = vec![0u8; usize::from(u16::MAX) + 1];
         let mut out = vec![0xaa, 0xbb];
-        drop(encode_fragment(1, 2, 2, 0, &[], &payload, &mut out));
+        let _ = std::hint::black_box(encode_fragment(1, 2, 2, 0, &[], &payload, &mut out));
         assert_eq!(
             out,
             [0xaa, 0xbb],
