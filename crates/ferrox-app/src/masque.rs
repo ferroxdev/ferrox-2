@@ -2969,12 +2969,13 @@ fn send_datagram(conn: &mut QuicheConnection, stream: u64, packet: &[u8]) -> Emi
 /// retrying a UDP collision. A failed pair falls back to UDP-first so h3 still serves.
 fn pair_h2_ephemeral(
     address: &str,
+    v6_only: bool,
 ) -> std::io::Result<(UdpSocket, SocketAddr, Option<TcpListener>)> {
     let mut tries = 0;
     loop {
-        let listener = TcpListener::bind(address)?;
+        let listener = crate::sockopt::bind_tcp_address(address, v6_only)?;
         let local = listener.local_addr()?;
-        match lane_udp_bind(&local.to_string()) {
+        match lane_udp_bind(&local.to_string(), v6_only) {
             Ok(sock) => return Ok((sock, local, Some(listener))),
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && tries < 8 => {
                 tries += 1;
@@ -2993,7 +2994,7 @@ thread_local! {
 
 /// The inbound lane's UDP bind, one seam for the tests: a thread that wants the pair's port
 /// budget driven without owning the kernel claims the first binds through one counter.
-fn lane_udp_bind(address: &str) -> std::io::Result<UdpSocket> {
+fn lane_udp_bind(address: &str, v6_only: bool) -> std::io::Result<UdpSocket> {
     #[cfg(test)]
     if HELD_H2_UDP_BINDS.with(std::cell::Cell::get) > 0 {
         HELD_H2_UDP_BINDS.with(|held| held.set(held.get() - 1));
@@ -3002,7 +3003,11 @@ fn lane_udp_bind(address: &str) -> std::io::Result<UdpSocket> {
             "the lane the test holds",
         ));
     }
-    quic::bind_datagram(address)
+    if v6_only {
+        quic::bind_datagram_v6_only(address)
+    } else {
+        quic::bind_datagram(address)
+    }
 }
 
 /// Counts the listeners that must release their socket before the inbound reports closed.
@@ -3064,21 +3069,25 @@ pub(crate) fn serve_inbound(
         .alpn
         .iter()
         .any(|alpn| alpn == b"h2" || alpn == b"http/1.1");
+    let v6_only = spec
+        .sockopt
+        .as_deref()
+        .is_some_and(crate::sockopt::SocketOptions::v6_only);
     let paired = if tcp && address.ends_with(":0") {
-        pair_h2_ephemeral(address).ok()
+        pair_h2_ephemeral(address, v6_only).ok()
     } else {
         None
     };
     let (sock, local, h2_listener) = if let Some(paired) = paired {
         paired
     } else {
-        let sock = lane_udp_bind(address)
+        let sock = lane_udp_bind(address, v6_only)
             .map_err(|error| format!("cannot bind masque `{address}`: {error}"))?;
         let local = sock
             .local_addr()
             .map_err(|error| format!("masque `{address}` has no local address: {error}"))?;
         let h2_listener = if tcp {
-            match TcpListener::bind(local) {
+            match crate::sockopt::bind_tcp(local, v6_only) {
                 Ok(listener) => Some(listener),
                 Err(error) if crate::proxy::binding_is_fallible() => {
                     return Err(format!("cannot bind masque tcp `{local}`: {error}"));
@@ -3180,7 +3189,11 @@ fn serve_cleartext_inbound(
     address: &str,
     stop: Option<&Arc<crate::proxy::Stop>>,
 ) -> Result<u16, String> {
-    let listener = TcpListener::bind(address)
+    let v6_only = spec
+        .sockopt
+        .as_deref()
+        .is_some_and(crate::sockopt::SocketOptions::v6_only);
+    let listener = crate::sockopt::bind_tcp_address(address, v6_only)
         .map_err(|error| format!("cannot bind masque `{address}`: {error}"))?;
     let local = listener
         .local_addr()

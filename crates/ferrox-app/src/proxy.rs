@@ -1389,6 +1389,7 @@ fn preflight_tcp(
     target: &crate::conn::Target,
     address: &str,
     transparent: bool,
+    v6_only: bool,
 ) -> Result<Option<Reservation>, String> {
     #[cfg(any(unix, windows))]
     if let crate::conn::Target::Unix(path) = target {
@@ -1397,7 +1398,9 @@ fn preflight_tcp(
         return Ok(None);
     }
     let listener = if transparent {
-        crate::conn::Listener::bind_transparent(target)
+        crate::conn::Listener::bind_transparent(target, v6_only)
+    } else if v6_only {
+        crate::conn::Listener::bind_v6only(target)
     } else {
         crate::conn::Listener::bind(target)
     }
@@ -1466,7 +1469,12 @@ fn preflight_inbound(inbound: &Json, protocol: &str, addresses: &[String]) -> Re
         }
         if tcp {
             let target = parse_target(address).map_err(|error| format!("{address}: {error}"))?;
-            if let Some(reservation) = preflight_tcp(&target, address, transparent_door)? {
+            if let Some(reservation) = preflight_tcp(
+                &target,
+                address,
+                transparent_door,
+                crate::sockopt::inbound_v6_only(inbound.get("streamSettings")),
+            )? {
                 held.push(reservation);
             }
         }
@@ -1943,15 +1951,21 @@ fn bound_role_listen(role: &mut Role, bound: SocketAddr) {
                 *listen = Some(SocketAddr::new(configured.ip(), bound.port()));
             }
         }
-        Role::Proxied(inner) => bound_role_listen(inner, bound),
+        Role::Proxied(inner) | Role::V6Only(inner) => bound_role_listen(inner, bound),
         _ => {}
     }
 }
 
-/// The role a listener serves, wrapped when its config says the first bytes are a PROXY header.
+/// The role a listener serves, wrapped when its config asks for a PROXY header or a v6-only bind.
 fn inbound_role(inbound: &Json, role: Role) -> Role {
-    if crate::config::accept_proxy_protocol(inbound.get("streamSettings")) {
+    let settings = inbound.get("streamSettings");
+    let role = if crate::config::accept_proxy_protocol(settings) {
         Role::Proxied(Box::new(role))
+    } else {
+        role
+    };
+    if crate::sockopt::inbound_v6_only(settings) {
+        Role::V6Only(Box::new(role))
     } else {
         role
     }
@@ -3377,6 +3391,8 @@ enum Role {
     },
     /// The role's first bytes are a PROXY protocol header, read before the carrier handshake.
     Proxied(Box<Role>),
+    /// The listener binds v6-only; the accepted stream serves the inner role unchanged.
+    V6Only(Box<Role>),
 }
 
 impl Role {
@@ -3396,7 +3412,7 @@ impl Role {
             Role::Dokodemo { mask, .. } => mask.as_ref(),
             // A front with no tcp carrier has nowhere to arm a chain, so its inbound refuses one.
             Role::Socks { .. } | Role::Http { .. } | Role::Mixed { .. } => None,
-            Role::Proxied(inner) => inner.tcp_mask(),
+            Role::Proxied(inner) | Role::V6Only(inner) => inner.tcp_mask(),
         }
     }
 
@@ -3418,7 +3434,7 @@ impl Role {
                 (!filters.is_empty()).then_some(filters)
             }),
             Role::Socks { .. } | Role::Http { .. } | Role::Mixed { .. } => None,
-            Role::Proxied(inner) => inner.tcp_filter(),
+            Role::Proxied(inner) | Role::V6Only(inner) => inner.tcp_filter(),
         }
     }
 
@@ -3434,8 +3450,25 @@ impl Role {
                     None
                 }
             }
-            Role::Proxied(inner) => inner.transparent(),
+            Role::Proxied(inner) | Role::V6Only(inner) => inner.transparent(),
             _ => None,
+        }
+    }
+
+    /// Whether this role's listener binds v6-only.
+    fn v6_only(&self) -> bool {
+        match self {
+            Role::V6Only(_) => true,
+            Role::Proxied(inner) => inner.v6_only(),
+            _ => false,
+        }
+    }
+
+    /// The role an accepted stream serves once the listener's bind options are spent.
+    fn without_listener_options(&self) -> &Role {
+        match self {
+            Role::V6Only(inner) => inner.without_listener_options(),
+            role => role,
         }
     }
 
@@ -3452,7 +3485,7 @@ impl Role {
             | Role::VmessTls { carrier, .. }
             | Role::VmessReality { carrier, .. }
             | Role::Shadowsocks { carrier, .. } => carrier.tcp_stream(),
-            Role::Proxied(inner) => inner.tcp_stream(),
+            Role::Proxied(inner) | Role::V6Only(inner) => inner.tcp_stream(),
             Role::Socks { .. } | Role::Http { .. } | Role::Mixed { .. } | Role::Dokodemo { .. } => {
                 false
             }
@@ -3476,13 +3509,16 @@ impl Role {
             | Role::Http { .. }
             | Role::Mixed { .. } => None,
             Role::Dokodemo { account, .. } => Some(account.as_ref()),
-            Role::Proxied(inner) => inner.account(),
+            Role::Proxied(inner) | Role::V6Only(inner) => inner.account(),
         }
     }
 
     /// Whether this role's TLS handshake can run on a lane instead of the accept thread.
     fn serves_polled_tls(&self) -> bool {
-        matches!(self, Role::TrojanTls { .. })
+        match self {
+            Role::V6Only(inner) => inner.serves_polled_tls(),
+            _ => matches!(self, Role::TrojanTls { .. }),
+        }
     }
 
     /// Accepts the TLS session and hands it to the lanes, so the caller returns before the
@@ -7660,8 +7696,10 @@ enum Udp443 {
 
 fn bind_listener(address: &str, role: &Role) -> std::io::Result<Listener> {
     let target = parse_target(address)?;
+    let v6_only = role.v6_only();
     match role.transparent() {
-        Some(_) => Listener::bind_transparent(&target),
+        Some(_) => Listener::bind_transparent(&target, v6_only),
+        None if v6_only => Listener::bind_v6only(&target),
         None => Listener::bind(&target),
     }
 }
@@ -7673,6 +7711,7 @@ fn accept_listener(
     tag: Option<&str>,
     stop: Option<std::sync::Arc<Stop>>,
 ) {
+    let role = role.without_listener_options();
     let sniffing = crate::sniff::for_listener(listener.local_addr().ok(), address);
     for stream in listener.incoming() {
         if stop.as_ref().is_some_and(|stop| stop.stopped()) {
@@ -14069,7 +14108,12 @@ fn serve_vless_quic_inbound(
         eprintln!("unreadable quic tls identity in {path}: serves nothing");
         return false;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let bound = if crate::sockopt::inbound_v6_only(inbound.get("streamSettings")) {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    };
+    let Ok(sock) = bound else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
     };
@@ -20028,7 +20072,7 @@ fn serve_kcp_bound(
         eprintln!("unreadable streamSettings.sockopt on {address}: refused, not served");
         return false;
     };
-    let Ok(sock) = crate::sockopt::bind_datagram_at(sockopt.as_ref(), server) else {
+    let Ok(sock) = crate::sockopt::bind_datagram_inbound(sockopt.as_ref(), server) else {
         return false;
     };
     let Ok(listener) = ferrox_core::kcp::Listener::with_socket(sock, config) else {
@@ -20578,7 +20622,12 @@ fn serve_trojan_quic_inbound(
         eprintln!("unreadable trojan quic tls identity: serves nothing");
         return false;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let bound = if crate::sockopt::inbound_v6_only(inbound.get("streamSettings")) {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    };
+    let Ok(sock) = bound else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
     };
@@ -21010,7 +21059,12 @@ fn serve_vmess_quic_inbound(
         eprintln!("unreadable quic tls identity in {path}: serves nothing");
         return false;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let bound = if crate::sockopt::inbound_v6_only(inbound.get("streamSettings")) {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    };
+    let Ok(sock) = bound else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
     };
@@ -97104,7 +97158,7 @@ fn dispatch(stream: Connection, role: Role, account: Option<&InboundAccount>) {
                 },
             );
         }
-        Role::Proxied(inner) => dispatch(stream, *inner, None),
+        Role::Proxied(inner) | Role::V6Only(inner) => dispatch(stream, *inner, None),
     }
 }
 
@@ -98051,6 +98105,28 @@ mod accept_proxy_protocol_tests {
             &crate::reverse::Portals::default(),
             None
         ));
+    }
+
+    #[test]
+    fn an_inbound_v6only_setting_wraps_the_role_and_binds_before_accept() {
+        let json = crate::json::parse(r#"{"streamSettings":{"sockopt":{"v6only":true}}}"#)
+            .expect("parses");
+        let role = Role::Vless {
+            users: one_user([7u8; 16]),
+            carrier: Carrier::Raw(ferrox_core::finalmask::Chain::default()),
+            freedom: true,
+            fallbacks: None,
+            decryption: None,
+        };
+        let role = inbound_role(&json, role);
+        assert!(role.v6_only());
+        let listener = bind_listener("[::]:0", &role).expect("binds v6-only");
+        let port = listener.local_addr().expect("addr").port();
+        let refused = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        );
+        assert!(refused.is_err(), "the v6-only listener accepted a v4 peer");
     }
 
     #[test]

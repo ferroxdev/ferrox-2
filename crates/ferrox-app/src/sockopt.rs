@@ -135,6 +135,7 @@ pub(crate) struct SocketOptions {
     user_timeout: Option<i32>,
     max_seg: Option<i32>,
     interface: Option<String>,
+    v6_only: bool,
     custom: Vec<CustomSockopt>,
     dialer_proxy: Option<Arc<str>>,
     route: RouteLink,
@@ -310,6 +311,15 @@ pub(crate) fn inbound_tproxy(settings: Option<&Json>) -> Result<Tproxy, String> 
     Ok(parse_with(node, "the inbound")?.map_or_default(|options| options.tproxy))
 }
 
+/// Whether an inbound's `streamSettings.sockopt.v6only` asks for a v6-only listener.
+pub(crate) fn inbound_v6_only(settings: Option<&Json>) -> bool {
+    settings
+        .and_then(|settings| settings.get("sockopt"))
+        .and_then(|sockopt| sockopt.get("v6only"))
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+}
+
 fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>, String> {
     let Some(node) = node else {
         return Ok(None);
@@ -378,6 +388,11 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
     let user_timeout = int(node, "tcpUserTimeout")?.filter(|value| *value > 0);
     let max_seg = int(node, "tcpMaxSeg")?.filter(|value| *value > 0);
     let interface = text(node, "interface")?;
+    let v6_only = match node.get("v6only") {
+        None | Some(Json::Null) => false,
+        Some(Json::Bool(flag)) => *flag,
+        Some(_) => return Err("sockopt.v6only is not a boolean".to_owned()),
+    };
     let custom = custom(node.get("customSockopt"))?;
     let dialer_proxy = text(node, "dialerProxy")?.map(Arc::from);
     warn_unsupported(node, dialer);
@@ -395,6 +410,7 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
         user_timeout,
         max_seg,
         interface,
+        v6_only,
         custom,
         dialer_proxy,
         route: RouteLink::default(),
@@ -487,9 +503,6 @@ fn warn_unsupported(node: &Json, dialer: &str) {
     }
     if matches!(node.get("acceptProxyProtocol"), Some(Json::Bool(true))) {
         eprintln!("sockopt.acceptProxyProtocol is not wired; {dialer} reads no PROXY header");
-    }
-    if matches!(node.get("v6only"), Some(Json::Bool(true))) {
-        eprintln!("sockopt.v6only is not wired; {dialer} keeps the platform default");
     }
     if node
         .get("trustedXForwardedFor")
@@ -885,6 +898,19 @@ impl SocketOptions {
         self.apply(&socket2::SockRef::from(listener), target, true, true)
     }
 
+    /// The inbound-only option xray sets before a listener binds; a dial never carries it.
+    pub(crate) fn apply_v6_only(&self, socket: &Socket) -> io::Result<()> {
+        if self.v6_only {
+            socket.set_only_v6(true)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this inbound listener must bind v6-only.
+    pub(crate) fn v6_only(&self) -> bool {
+        self.v6_only
+    }
+
     /// Dial a TCP edge with these options on the socket before it connects.
     pub(crate) fn connect_to(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         let socket = Socket::new(domain_of(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -1140,6 +1166,73 @@ pub(crate) fn bind_datagram_at(
     }
     socket.bind(&SockAddr::from(addr))?;
     Ok(UdpSocket::from(socket))
+}
+
+/// A bound datagram listener named by text, with `v6only` set before the bind.
+pub(crate) fn bind_datagram_inbound_address(
+    options: Option<&SocketOptions>,
+    address: &str,
+) -> io::Result<UdpSocket> {
+    let mut refused = None;
+    for addr in address.to_socket_addrs()? {
+        match bind_datagram_inbound(options, addr) {
+            Ok(sock) => return Ok(sock),
+            Err(error) => refused = Some(error),
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{address} resolves to nothing"),
+        )
+    }))
+}
+
+/// A bound datagram listener, with `v6only` set before the bind that fixes its family.
+pub(crate) fn bind_datagram_inbound(
+    options: Option<&SocketOptions>,
+    addr: SocketAddr,
+) -> io::Result<UdpSocket> {
+    let socket = Socket::new(domain_of(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(options) = options {
+        options.apply_to_datagram(&socket, addr)?;
+        options.apply_v6_only(&socket)?;
+    }
+    socket.bind(&SockAddr::from(addr))?;
+    Ok(UdpSocket::from(socket))
+}
+
+/// A bound TCP listener, with `v6only` set before the bind that fixes its family.
+pub(crate) fn bind_tcp(addr: SocketAddr, v6_only: bool) -> io::Result<TcpListener> {
+    if !v6_only {
+        return TcpListener::bind(addr);
+    }
+    let socket = Socket::new(domain_of(addr), Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(true)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&SockAddr::from(addr))?;
+    socket.listen(1024)?;
+    Ok(TcpListener::from(socket))
+}
+
+/// The same bind for a text address a config names, resolving it the way the reference does.
+pub(crate) fn bind_tcp_address(address: &str, v6_only: bool) -> io::Result<TcpListener> {
+    if !v6_only {
+        return TcpListener::bind(address);
+    }
+    let mut refused = None;
+    for addr in address.to_socket_addrs()? {
+        match bind_tcp(addr, true) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => refused = Some(error),
+        }
+    }
+    Err(refused.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{address} resolves to nothing"),
+        )
+    }))
 }
 
 /// Bind a dial socket to the underlay the TUN capture selected, without a host route. A socket
@@ -1538,6 +1631,72 @@ mod tests {
         let error = connect(Some(&options), "127.0.0.1", 1, Duration::from_secs(1))
             .expect_err("no outbound handler is installed");
         assert!(error.contains("dialerProxy"), "{error}");
+    }
+
+    #[test]
+    fn v6only_is_typed_and_reads_the_inbound_setting() {
+        assert!(!parsed("{}").v6_only);
+        assert!(parsed(r#"{"v6only":true}"#).v6_only);
+        assert!(!parsed(r#"{"v6only":false}"#).v6_only);
+        assert!(refused(r#"{"v6only":"true"}"#).contains("v6only"));
+        let inbound = |text: &str| crate::json::parse(text).expect("parses");
+        assert!(inbound_v6_only(Some(&inbound(
+            r#"{"sockopt":{"v6only":true}}"#
+        ))));
+        assert!(!inbound_v6_only(Some(&inbound(
+            r#"{"sockopt":{"v6only":false}}"#
+        ))));
+        assert!(!inbound_v6_only(None));
+    }
+
+    #[test]
+    fn v6only_is_set_on_an_ipv6_socket_and_refused_on_an_ipv4_one() {
+        let options = parsed(r#"{"v6only":true}"#);
+        let v6 = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+        options
+            .apply_v6_only(&v6)
+            .expect("the option lands on an IPv6 socket");
+        assert!(v6.only_v6().expect("reads"));
+
+        #[cfg(unix)]
+        {
+            let v4 = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+            assert!(
+                options.apply_v6_only(&v4).is_err(),
+                "the reference refuses the option on an IPv4 socket"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v6only_listener_refuses_a_v4_peer() {
+        use std::net::{SocketAddrV6, TcpStream};
+
+        let listener = bind_tcp(
+            SocketAddr::V6(SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+            true,
+        )
+        .expect("binds a v6-only listener");
+        let port = listener.local_addr().expect("addr").port();
+        let refused = TcpStream::connect_timeout(
+            &SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(2),
+        );
+        assert!(refused.is_err(), "a v6-only listener accepted a v4 peer");
+    }
+
+    #[test]
+    fn v6only_applies_before_a_datagram_bind() {
+        let options = parsed(r#"{"v6only":true}"#);
+        let socket = bind_datagram_inbound(
+            Some(&options),
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        )
+        .expect("binds a v6-only datagram socket");
+        let only_v6 = socket2::SockRef::from(&socket)
+            .only_v6()
+            .expect("reads the option");
+        assert!(only_v6);
     }
 
     #[test]
