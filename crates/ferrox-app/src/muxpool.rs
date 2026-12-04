@@ -1281,9 +1281,9 @@ mod tests {
     #[test]
     fn a_lifetime_retires_the_carrier_once_its_sessions_are_opened() {
         let (manager, _peers) = pooled(128, 3);
-        for _ in 0..3 {
-            manager.dial(&target()).expect("a flow");
-        }
+        let _flows: Vec<_> = (0..3)
+            .map(|_| manager.dial(&target()).expect("a flow"))
+            .collect();
         assert_eq!(manager.carrier_count(), 1);
         manager.dial(&target()).expect("a flow past the lifetime");
         assert_eq!(
