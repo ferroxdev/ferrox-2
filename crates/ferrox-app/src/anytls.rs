@@ -2188,6 +2188,7 @@ mod tests {
         assert_eq!(retained.raw, updated.raw);
     }
 
+    #[test]
     fn a_padding_record_matches_the_reference_arithmetic() {
         let written = Arc::new(Mutex::new(Vec::new()));
         let padding = Padding::new(b"stop=8\n1=100-100").expect("parses");
