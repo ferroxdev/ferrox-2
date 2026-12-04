@@ -1334,14 +1334,14 @@ mod tests {
         let client = [0xc02f, 0x003c];
         assert_eq!(
             crate::tls::cipher_suites::server_pick(&configured, &client, true, |id| suite_key_ok(
-                id, false, false
+                id, true, false
             ),),
             Some(0x003c),
             "without a group the static-RSA suite is the only usable one"
         );
         assert_eq!(
             crate::tls::cipher_suites::server_pick(&configured, &client, true, |id| suite_key_ok(
-                id, false, true
+                id, true, true
             ),),
             Some(0xc02f),
             "a usable group keeps the ECDHE preference"
