@@ -239,7 +239,7 @@ pub(crate) fn build(
     if !spec.name().is_empty() {
         builder = builder.name(spec.name());
     }
-    // The builder carries the first IPv4 and nothing else, so an address it refuses is a line from `attach_addresses` rather than a failed open.
+    // The builder carries the first IPv4 and nothing else; `attach_addresses` fails the open when no configured address reached the device.
     let mut extra = Vec::new();
     let mut primary = false;
     for (address, prefix) in spec.addresses() {
@@ -339,7 +339,7 @@ pub(crate) fn build(
     Ok((device, false, false))
 }
 
-/// Attach the addresses the builder's single IPv4 slot cannot carry: the device is already up with its primary address, so a platform that refuses one says so in a line rather than taking the inbound down.
+/// Attach the addresses the builder's single IPv4 slot cannot carry: a refusal is a warning once any configured address is installed, and a startup error when none is.
 fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) -> io::Result<()> {
     #[cfg(any(
         target_os = "linux",

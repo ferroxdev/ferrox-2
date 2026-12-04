@@ -1057,12 +1057,13 @@ mod tests {
         assert_eq!(relay.port(), 8080);
     }
 
-    /// A transport whose one named write returns `WouldBlock`, so the handshake write path is
-    /// the thing under test rather than the scripted reply.
+    /// A transport whose named write takes a prefix and the next returns `WouldBlock`, so the
+    /// handshake write path is the thing under test rather than the scripted reply.
     struct Stalls {
         inner: Script,
         stall_on: usize,
         writes: usize,
+        seen: Arc<Mutex<Vec<u8>>>,
     }
 
     impl Read for Stalls {
@@ -1075,14 +1076,39 @@ mod tests {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             self.writes += 1;
             if self.writes == self.stall_on {
+                let take = buf.len().min(1);
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(&buf[..take]);
+                return Ok(take);
+            }
+            if self.writes == self.stall_on + 1 {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
-            self.inner.write(buf)
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             self.inner.flush()
         }
+    }
+
+    fn stalled(reply: Vec<u8>, stall_on: usize) -> (Stalls, Arc<Mutex<Vec<u8>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        (
+            Stalls {
+                inner: Script::new(reply),
+                stall_on,
+                writes: 0,
+                seen: Arc::clone(&seen),
+            },
+            seen,
+        )
     }
 
     impl crate::proxy::RelayPoll for Stalls {
@@ -1110,21 +1136,22 @@ mod tests {
     fn a_write_that_finishes_after_the_deadline_still_counts() {
         let mut stream = LateWrite {
             buf: Vec::new(),
-            delay: Duration::from_millis(60),
+            delay: Duration::from_millis(1_050),
         };
-        let until = Instant::now() + Duration::from_millis(50);
+        let until = Instant::now() + Duration::from_secs(1);
         assert!(write_all_within(&mut stream, b"hello", until).is_some());
         assert_eq!(stream.buf, b"hello");
     }
 
     #[test]
     fn a_stalled_greeting_write_is_retried() {
-        let stream = Stalls {
-            inner: Script::new(vec![5, 0]),
-            stall_on: 1,
-            writes: 0,
-        };
+        let (stream, seen) = stalled(vec![5, 0], 1);
         assert!(Session::open(stream, &Credential::default()).is_some());
+        assert_eq!(
+            seen.lock().expect("the slot").as_slice(),
+            &[5, 1, 0],
+            "the greeting is written once, prefix included"
+        );
     }
 
     #[test]
@@ -1133,26 +1160,28 @@ mod tests {
             user: "u".to_owned(),
             pass: "p".to_owned(),
         };
-        let stream = Stalls {
-            inner: Script::new(vec![5, 2, 1, 0]),
-            stall_on: 2,
-            writes: 0,
-        };
+        let (stream, seen) = stalled(vec![5, 2, 1, 0], 2);
         assert!(Session::open(stream, &credential).is_some());
+        assert_eq!(
+            seen.lock().expect("the slot").as_slice(),
+            &[5, 1, 2, 1, 1, b'u', 1, b'p'],
+            "the credential is written once, prefix included"
+        );
     }
 
     #[test]
     fn a_stalled_request_write_is_retried() {
-        let stream = Stalls {
-            inner: Script::new(vec![5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 0]),
-            stall_on: 2,
-            writes: 0,
-        };
+        let (stream, seen) = stalled(vec![5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 0], 2);
         let mut session = Session::open(stream, &Credential::default()).expect("a session");
         assert!(
             session
                 .connect(&Destination::V4([127, 0, 0, 1], 80))
                 .is_some()
+        );
+        assert_eq!(
+            seen.lock().expect("the slot").as_slice(),
+            &[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80],
+            "the request follows the greeting without repeating its prefix"
         );
     }
 

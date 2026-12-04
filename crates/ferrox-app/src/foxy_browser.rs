@@ -100,19 +100,26 @@ fn exact_code(query: &str) -> Option<&str> {
     })
 }
 
-fn parse_code(input: &str) -> Option<String> {
-    let text = input.trim();
-    let coded = if text.contains("://") {
-        text.split_once('?')
+fn code_in(part: &str) -> Option<&str> {
+    exact_code(part).or_else(|| {
+        part.split_once('?')
             .map(|(_, query)| query)
             .and_then(exact_code)
-            .or_else(|| {
-                text.split_once('#')
-                    .map(|(_, fragment)| fragment)
-                    .and_then(exact_code)
-            })?
-    } else if let Some((_, tail)) = text.split_once("code=") {
-        tail
+    })
+}
+
+fn parse_code(input: &str) -> Option<String> {
+    let text = input.trim();
+    let coded = if let Some((_, query)) = text.split_once('?') {
+        code_in(query).or_else(|| {
+            text.split_once('#')
+                .map(|(_, fragment)| fragment)
+                .and_then(code_in)
+        })?
+    } else if let Some((_, fragment)) = text.split_once('#') {
+        code_in(fragment)?
+    } else if let Some((key, value)) = text.split_once('=') {
+        (key == "code").then_some(value)?
     } else {
         text
     };
@@ -280,6 +287,15 @@ mod tests {
             parse_code("https://vpn.mozilla.org/oauth/success?response_code=abcDEF123"),
             None
         );
+        assert_eq!(
+            parse_code("vpn.mozilla.org/oauth/success?response_code=abcDEF123"),
+            None
+        );
+        assert_eq!(
+            parse_code("vpn.mozilla.org/oauth/success?response_code=wrongCODE&code=abcDEF123")
+                .as_deref(),
+            Some("abcDEF123")
+        );
     }
 
     #[test]
@@ -290,6 +306,16 @@ mod tests {
             parse_code("https://vpn.mozilla.org/oauth/success?state=x#code=abcDEF123").as_deref(),
             Some("abcDEF123")
         );
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success#/cb?code=abcDEF123").as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(
+            parse_code("https://vpn.mozilla.org/oauth/success?state=x#/cb?code=abcDEF123")
+                .as_deref(),
+            Some("abcDEF123")
+        );
+        assert_eq!(parse_code("state=x"), None);
     }
 
     #[test]

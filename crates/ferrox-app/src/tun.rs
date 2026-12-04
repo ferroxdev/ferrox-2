@@ -641,10 +641,22 @@ fn ip_head(packet: &[u8]) -> Option<(IpHead, &[u8])> {
 }
 
 /// Skip the IPv6 extension headers this handler can walk, handing back the transport protocol and its slice.
-pub(crate) fn walk_extensions(mut protocol: u8, mut body: &[u8]) -> Option<(u8, &[u8])> {
+pub(crate) fn walk_extensions(protocol: u8, body: &[u8]) -> Option<(u8, &[u8])> {
+    walk_extensions_inner(protocol, body, true)
+}
+
+/// Walk only the headers whose addresses stay in the base header: a Routing header can change the effective destination, and AH authenticates the bytes a NAT rewrite changes.
+pub(crate) fn walk_nat_extensions(protocol: u8, body: &[u8]) -> Option<(u8, &[u8])> {
+    walk_extensions_inner(protocol, body, false)
+}
+
+fn walk_extensions_inner(mut protocol: u8, mut body: &[u8], routing: bool) -> Option<(u8, &[u8])> {
     loop {
         match protocol {
             0 | 43 | 60 => {
+                if protocol == 43 && !routing {
+                    return None;
+                }
                 if body.len() < 8 {
                     return None;
                 }
@@ -656,6 +668,9 @@ pub(crate) fn walk_extensions(mut protocol: u8, mut body: &[u8]) -> Option<(u8, 
                 body = &body[size..];
             }
             51 => {
+                if !routing {
+                    return None;
+                }
                 if body.len() < 2 {
                     return None;
                 }
@@ -7539,13 +7554,25 @@ mod tests {
             destination_port: 80,
         };
         let first = Arc::new(test_flow(5_000, 2_000));
+        let first_mss = Arc::clone(&first.mss);
         handler.flows.table().insert(key, Arc::clone(&first));
-        Handler::shrink_flow(&first, 1_200);
+        let captured = handler
+            .flows
+            .table()
+            .get(&key)
+            .cloned()
+            .expect("the first flow");
+        Handler::shrink_flow(&captured, 1_200);
         let mut replacement = test_flow(6_000, 3_000);
         replacement.id = 2;
         let replacement_mss = Arc::clone(&replacement.mss);
         handler.flows.table().insert(key, Arc::new(replacement));
-        Handler::shrink_flow(&first, 600);
+        Handler::shrink_flow(&captured, 600);
+        assert_eq!(
+            first_mss.load(Relaxed),
+            path_mss(600, false),
+            "the captured flow takes its own report"
+        );
         assert_eq!(
             replacement_mss.load(Relaxed),
             1_460,

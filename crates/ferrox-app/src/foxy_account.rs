@@ -1383,6 +1383,9 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                 }
             }
             T_DATA if id == stream => {
+                if !headers_done {
+                    return Err(format!("reading {host} {path}: data before headers"));
+                }
                 let mut at = 0;
                 let padding = if flags & F_PADDED != 0 {
                     at = 1;
@@ -1401,9 +1404,6 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     .body
                     .extend_from_slice(frame.get(at..end).unwrap_or_default());
                 if flags & F_END != 0 {
-                    if !headers_done {
-                        return Err(format!("reading {host} {path}: data before headers"));
-                    }
                     ended = true;
                 }
                 if !ended && !frame.is_empty() {
@@ -1996,9 +1996,9 @@ mod tests {
 
     #[test]
     fn data_before_headers_is_refused() {
-        use crate::h2::{Decoder, F_END, T_DATA, frame_head};
+        use crate::h2::{Decoder, T_DATA, frame_head};
         let mut wire = Vec::new();
-        wire.extend_from_slice(&frame_head(1, T_DATA, F_END, 1));
+        wire.extend_from_slice(&frame_head(1, T_DATA, 0, 1));
         wire.push(b'x');
         let mut frames = Frames::new(wire);
         let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
@@ -2580,7 +2580,9 @@ mod tests {
     fn a_tls_endpoint_without_resumption_disables_it() {
         let endpoint = Endpoint::parse("https://example.test", Vec::new().into()).expect("parses");
         assert!(endpoint.tls().resumption);
+        assert!(endpoint.tls_h2().resumption);
         assert!(!endpoint.without_resumption().tls().resumption);
+        assert!(!endpoint.without_resumption().tls_h2().resumption);
     }
 }
 

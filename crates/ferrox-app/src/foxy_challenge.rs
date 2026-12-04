@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, Write as _};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::Digest as _;
 
@@ -89,6 +90,12 @@ fn validated_user_agent(value: &str) -> Result<Option<String>, String> {
 }
 const HTML_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// Rounds of post-back before the edge is taken at its word.
 const MAX_ROUNDS: usize = 3;
 const POW_BASE_CAP: usize = 4096;
@@ -147,7 +154,8 @@ impl Jar {
             };
             let response_host = host.to_ascii_lowercase();
             let mut named_domain = None;
-            let mut expired = false;
+            let mut max_age = None;
+            let mut expires = None;
             for attribute in pair {
                 let Some((key, value)) = attribute.trim().split_once('=') else {
                     continue;
@@ -155,12 +163,17 @@ impl Jar {
                 if key.trim().eq_ignore_ascii_case("domain") {
                     named_domain = Some(value.trim_start_matches('.').to_ascii_lowercase());
                 } else if key.trim().eq_ignore_ascii_case("max-age") {
-                    expired = value
-                        .trim()
-                        .parse::<i64>()
-                        .is_ok_and(|seconds| seconds <= 0);
+                    max_age = value.trim().parse::<i64>().ok();
+                } else if key.trim().eq_ignore_ascii_case("expires") {
+                    expires = Some(value.trim());
                 }
             }
+            let expired = match max_age {
+                Some(seconds) => seconds <= 0,
+                None => expires
+                    .and_then(crate::zerotrust::http_date)
+                    .is_some_and(|at| at <= unix_now()),
+            };
             let host_only = named_domain.is_none();
             let domain = named_domain.unwrap_or_else(|| response_host.clone());
             // A Domain attribute may name the response host or one of its parents, but not a public suffix like `com`.
@@ -1224,6 +1237,21 @@ mod tests {
         jar.absorb(
             "vpn.mozilla.org",
             &reply(&[("Set-Cookie", "edge=; Max-Age=0; Path=/")], ""),
+        );
+        assert_eq!(jar.header("vpn.mozilla.org"), None);
+        jar.absorb(
+            "vpn.mozilla.org",
+            &reply(&[("Set-Cookie", "edge=abc; Path=/")], ""),
+        );
+        jar.absorb(
+            "vpn.mozilla.org",
+            &reply(
+                &[(
+                    "Set-Cookie",
+                    "edge=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/",
+                )],
+                "",
+            ),
         );
         assert_eq!(jar.header("vpn.mozilla.org"), None);
     }

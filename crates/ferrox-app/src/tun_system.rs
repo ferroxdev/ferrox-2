@@ -59,10 +59,9 @@ struct Mapping {
     last: Instant,
 }
 
+/// Only the client side reaches this NAT, so an RST or idle expiry is the teardown it can see; a client FIN keeps the owner through the response.
 struct Fallback {
     last: Instant,
-    client_fin: bool,
-    remote_fin: bool,
 }
 
 struct Nat {
@@ -131,23 +130,12 @@ impl Nat {
         if let Some(fallback) = fallback
             && self.fallback.contains_key(&fallback)
         {
-            let remove = {
+            let reset = {
                 let state = self.fallback.get_mut(&fallback).expect("checked");
                 state.last = now;
-                if view.flags & FLAG_RST != 0 {
-                    true
-                } else if view.flags & FLAG_FIN != 0 {
-                    if view.source == local {
-                        state.client_fin = true;
-                    } else {
-                        state.remote_fin = true;
-                    }
-                    state.client_fin && state.remote_fin
-                } else {
-                    false
-                }
+                view.flags & FLAG_RST != 0
             };
-            if remove {
+            if reset {
                 self.fallback.remove(&fallback);
             }
             return Outcome::UnhandledTcp;
@@ -230,14 +218,7 @@ impl Nat {
             };
             self.fallback.remove(&oldest);
         }
-        self.fallback.insert(
-            key,
-            Fallback {
-                last: now,
-                client_fin: view.flags & FLAG_FIN != 0,
-                remote_fin: false,
-            },
-        );
+        self.fallback.insert(key, Fallback { last: now });
         true
     }
 
@@ -264,6 +245,8 @@ impl Nat {
     }
 
     fn sweep(&mut self, now: Instant) {
+        self.fallback
+            .retain(|_, state| now.saturating_duration_since(state.last) <= NAT_IDLE);
         let stale: Vec<u16> = self
             .ports
             .iter()
@@ -362,7 +345,7 @@ fn tcp_view(packet: &[u8]) -> Option<TcpView> {
         }
         6 => {
             let (head, body) = ipv6_head(packet)?;
-            let (protocol, transport) = crate::tun::walk_extensions(head.next_header, body)?;
+            let (protocol, transport) = crate::tun::walk_nat_extensions(head.next_header, body)?;
             let l4 = IPV6_HEADER + body.len() - transport.len();
             (
                 IpAddr::V6(Ipv6Addr::from(head.source)),
@@ -1269,11 +1252,11 @@ mod tests {
         assert!(nat.rewrite(&mut fin) == Outcome::UnhandledTcp);
         let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
         assert!(nat.rewrite(&mut replacement) == Outcome::UnhandledTcp);
-        let mut server_fin = ipv4_packet(remote, local, 443, 1234, FLAG_FIN | FLAG_ACK);
-        assert!(nat.rewrite(&mut server_fin) == Outcome::UnhandledTcp);
         nat.ports.remove(&NAT_PORT_BASE);
-        let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
-        assert!(nat.rewrite(&mut replacement) == Outcome::Handled);
+        let mut next_flow = ipv4_packet(local, remote, 5678, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut next_flow) == Outcome::Handled);
+        let mut delayed_ack = ipv4_packet(local, remote, 1234, 443, FLAG_ACK);
+        assert!(nat.rewrite(&mut delayed_ack) == Outcome::UnhandledTcp);
     }
 
     #[test]
@@ -1320,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_half_close_keeps_the_fallback_until_the_server_closes() {
+    fn a_client_half_close_keeps_the_fallback_through_a_slot_reuse() {
         let local = Ipv4Addr::new(198, 18, 0, 1);
         let peer = Ipv4Addr::new(198, 18, 0, 2);
         let remote = Ipv4Addr::new(203, 0, 113, 7);
@@ -1354,11 +1337,22 @@ mod tests {
             nat.rewrite(&mut replacement) == Outcome::UnhandledTcp,
             "the server still owns the flow after the client half-closes"
         );
-        let mut server_fin = ipv4_packet(remote, local, 443, 1234, FLAG_FIN | FLAG_ACK);
-        assert!(nat.rewrite(&mut server_fin) == Outcome::UnhandledTcp);
         nat.ports.remove(&(NAT_PORT_BASE + 1));
-        let mut replacement = ipv4_packet(local, remote, 1234, 443, FLAG_SYN);
-        assert!(nat.rewrite(&mut replacement) == Outcome::Handled);
+        let mut next_flow = ipv4_packet(local, remote, 5678, 443, FLAG_SYN);
+        assert!(nat.rewrite(&mut next_flow) == Outcome::Handled);
+        let mut delayed_ack = ipv4_packet(local, remote, 1234, 443, FLAG_ACK);
+        assert!(
+            nat.rewrite(&mut delayed_ack) == Outcome::UnhandledTcp,
+            "the half-closed flow still owns its fallback entry"
+        );
+        nat.fallback
+            .get_mut(&FlowKey::of(&tcp_view(&delayed_ack).expect("the view")))
+            .expect("the entry")
+            .last = Instant::now()
+            .checked_sub(NAT_IDLE + Duration::from_secs(1))
+            .expect("the clock");
+        nat.sweep(Instant::now());
+        assert!(nat.fallback.is_empty(), "an idle fallback is reclaimed");
     }
 
     #[test]
@@ -1376,5 +1370,24 @@ mod tests {
         assert_eq!(view.l4, 48, "the offset is not the packet's trailing bytes");
         assert_eq!(view.source_port, 1234);
         assert_eq!(view.destination_port, 443);
+    }
+
+    #[test]
+    fn a_routing_or_ah_header_is_left_to_the_userspace_stack() {
+        let source = Ipv6Addr::LOCALHOST;
+        let destination = "2001:db8::1".parse().expect("address");
+        let base = ipv6_packet(source, destination, 1234, 443, FLAG_SYN);
+        let mut routing = base[..40].to_vec();
+        routing[6] = 43;
+        routing[4..6].copy_from_slice(&28u16.to_be_bytes());
+        routing.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        routing.extend_from_slice(&base[40..]);
+        assert!(tcp_view(&routing).is_none());
+        let mut ah = base[..40].to_vec();
+        ah[6] = 51;
+        ah[4..6].copy_from_slice(&32u16.to_be_bytes());
+        ah.extend_from_slice(&[6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        ah.extend_from_slice(&base[40..]);
+        assert!(tcp_view(&ah).is_none());
     }
 }

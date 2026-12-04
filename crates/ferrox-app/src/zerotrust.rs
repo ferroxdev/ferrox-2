@@ -641,7 +641,7 @@ fn default_cookie_path(path: &str) -> String {
     }
 }
 
-fn http_date(value: &str) -> Option<u64> {
+pub(crate) fn http_date(value: &str) -> Option<u64> {
     let parts: Vec<&str> = value.split_whitespace().collect();
     let (year, month, day, clock) = match parts.as_slice() {
         [_weekday, day, month, year, clock, "GMT"] => (
