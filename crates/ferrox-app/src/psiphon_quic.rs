@@ -1195,7 +1195,7 @@ impl ObfuscatedUdp {
                 && bounded_random(2) == 1
             {
                 *left -= 1;
-                let length = 1 + bounded_random(PADDING_LIMIT);
+                let length = decoy_length(self.limit, bounded_random(PADDING_LIMIT));
                 let mut decoy = [0u8; PADDING_LIMIT];
                 getrandom::fill(&mut decoy[..length])
                     .map_err(|_| io::Error::other("psiphon quic decoy"))?;
@@ -1236,6 +1236,10 @@ fn bounded_random(bound: usize) -> usize {
     crate::psiphon_ssh::dial_fill(&mut bytes);
     let value = u64::from(u32::from_le_bytes(bytes));
     ((value * bound as u64) >> 32) as usize
+}
+
+fn decoy_length(limit: usize, draw: usize) -> usize {
+    (1 + draw).min(PADDING_LIMIT).min(limit)
 }
 
 fn looks_like_quic_initial(packet: &[u8]) -> bool {
@@ -3178,9 +3182,9 @@ fn long_header_len(initial: bool, dcid_len: usize, scid_len: usize, pn_len: usiz
 mod tests {
     use super::{
         Engine, HANDSHAKE, INITIAL, INITIAL_CWND, INPROXY_PACKET_ADJUSTMENT, MAX_PACKET_SIZE,
-        MAX_PAYLOAD, MIN_DATAGRAM, OBFUSCATION_OVERHEAD, ONE_RTT, ObfuscatedUdp,
+        MAX_PAYLOAD, MIN_DATAGRAM, OBFUSCATION_OVERHEAD, ONE_RTT, ObfuscatedUdp, PADDING_LIMIT,
         PASSTHROUGH_RANDOM, PENDING_ORDER_SEED, PMTU_BACKOFF, PMTU_MIN_STEP, PMTU_STEP, PacketIo,
-        QuicNoise, SentPacket, Udp, discardable, get_varint, get_varint_byte, lock,
+        QuicNoise, SentPacket, Udp, decoy_length, discardable, get_varint, get_varint_byte, lock,
         mint_obfuscated_sessions, noise_expand, quic_server_name, randomize_cipher_suites,
         randomize_kx_groups, sessions, transport_params,
     };
@@ -3657,6 +3661,18 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "the receive waited out the socket timeout"
         );
+    }
+
+    #[test]
+    fn a_decoy_never_exceeds_its_packet_limit() {
+        assert_eq!(decoy_length(1170, PADDING_LIMIT - 1), 1170);
+        assert_eq!(
+            decoy_length(MAX_PACKET_SIZE, PADDING_LIMIT - 1),
+            PADDING_LIMIT
+        );
+        for draw in 0..PADDING_LIMIT {
+            assert!(decoy_length(1170, draw) <= 1170);
+        }
     }
 
     #[test]

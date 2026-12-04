@@ -438,25 +438,29 @@ mod tests {
 
     #[test]
     fn an_xray_config_keeps_a_websocket_link_on_ws() {
-        let link = VlessLink::parse(
-            "vless://11111111-2222-4333-8444-555555555555@198.51.100.7:443\
-             ?security=tls&encryption=none&type=websocket&sni=example.com#x",
-        )
-        .expect("the synthetic link parses");
-        let doc = doc_text(&link, EngineFamily::XrayCore);
-        assert!(doc.contains("\"network\":\"ws\""), "{doc}");
+        for kind in ["ws", "websocket"] {
+            let link = VlessLink::parse(&format!(
+                "vless://11111111-2222-4333-8444-555555555555@198.51.100.7:443\
+                 ?security=tls&encryption=none&type={kind}&sni=example.com#x"
+            ))
+            .expect("the synthetic link parses");
+            let doc = doc_text(&link, EngineFamily::XrayCore);
+            assert!(doc.contains("\"network\":\"ws\""), "{kind}: {doc}");
+        }
     }
 
     #[test]
     fn a_singbox_config_keeps_a_websocket_link_on_ws() {
-        let link = VlessLink::parse(
-            "vless://11111111-2222-4333-8444-555555555555@198.51.100.7:443\
-             ?security=tls&encryption=none&type=websocket&sni=example.com#x",
-        )
-        .expect("the synthetic link parses");
-        let doc = doc_text(&link, EngineFamily::SingBox);
-        assert!(doc.contains("\"type\":\"ws\""), "{doc}");
-        assert!(doc.contains("\"transport\""), "{doc}");
+        for kind in ["ws", "websocket"] {
+            let link = VlessLink::parse(&format!(
+                "vless://11111111-2222-4333-8444-555555555555@198.51.100.7:443\
+                 ?security=tls&encryption=none&type={kind}&sni=example.com#x"
+            ))
+            .expect("the synthetic link parses");
+            let doc = doc_text(&link, EngineFamily::SingBox);
+            assert!(doc.contains("\"type\":\"ws\""), "{kind}: {doc}");
+            assert!(doc.contains("\"transport\""), "{kind}: {doc}");
+        }
     }
 
     #[test]
