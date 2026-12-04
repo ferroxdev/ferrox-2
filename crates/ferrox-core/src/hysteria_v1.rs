@@ -255,15 +255,18 @@ pub fn encode_udp(message: &UdpMessage<'_>, out: &mut Vec<u8>) -> Result<(), Req
 /// already validated its whole message once — the relay's [`fragments_udp`], whose every fragment
 /// shares the whole's host and slices its payload — must not pay the same check per fragment.
 pub fn encode_udp_unchecked(message: &UdpMessage<'_>, out: &mut Vec<u8>) {
-    let head = u64::from(message.session) << 16 | u64::from(message.host.len() as u16);
-    out.extend_from_slice(&head.to_be_bytes()[2..]);
+    let mut front = [0u8; 6];
+    front[..4].copy_from_slice(&message.session.to_be_bytes());
+    front[4..].copy_from_slice(&(message.host.len() as u16).to_be_bytes());
+    out.extend_from_slice(&front);
     out.extend_from_slice(message.host.as_bytes());
-    let tail = u64::from(message.port) << 48
-        | u64::from(message.packet) << 32
-        | u64::from(message.frag) << 24
-        | u64::from(message.frags) << 16
-        | u64::from(message.payload.len() as u16);
-    out.extend_from_slice(&tail.to_be_bytes());
+    let mut tail = [0u8; 8];
+    tail[..2].copy_from_slice(&message.port.to_be_bytes());
+    tail[2..4].copy_from_slice(&message.packet.to_be_bytes());
+    tail[4] = message.frag;
+    tail[5] = message.frags;
+    tail[6..].copy_from_slice(&(message.payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&tail);
     out.extend_from_slice(message.payload);
 }
 
@@ -1291,5 +1294,132 @@ mod tests {
             .expect("feeds")
             .expect("the packet completes");
         assert_eq!(whole.payload, b"abc");
+    }
+    #[inline(never)]
+    fn udp_header_old(message: &UdpMessage<'_>, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let head = u64::from(message.session) << 16 | u64::from(message.host.len() as u16);
+            out.extend_from_slice(&head.to_be_bytes()[2..]);
+            out.extend_from_slice(message.host.as_bytes());
+            let tail = u64::from(message.port) << 48
+                | u64::from(message.packet) << 32
+                | u64::from(message.frag) << 24
+                | u64::from(message.frags) << 16
+                | u64::from(message.payload.len() as u16);
+            out.extend_from_slice(&tail.to_be_bytes());
+            out.extend_from_slice(message.payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn udp_header_new(message: &UdpMessage<'_>, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_udp_unchecked(message, out);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn the_udp_header_is_written_as_fields() {
+        let payload = [0x5au8; 3000];
+        let message = UdpMessage {
+            session: 7,
+            host: "edge.example",
+            port: 443,
+            packet: 42,
+            frag: 0,
+            frags: 1,
+            payload: &payload,
+        };
+        let mut old = Vec::with_capacity(1200);
+        let mut new = Vec::with_capacity(1200);
+        udp_header_old(&message, &mut old, 1);
+        udp_header_new(&message, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = udp_header_old(&message, &mut old, 512);
+        let new_spent = udp_header_new(&message, &mut new, 512);
+        assert_eq!(old_spent, new_spent);
+    }
+    #[inline(never)]
+    fn ordered_scan_old(slots: &[Option<(usize, usize)>], rounds: usize) -> bool {
+        let mut ordered = false;
+        for _ in 0..rounds {
+            let mut next = 0usize;
+            ordered = slots.iter().all(|slot| match *slot {
+                Some((at, len)) if at == next => {
+                    next += len;
+                    true
+                }
+                _ => false,
+            });
+        }
+        std::hint::black_box(ordered)
+    }
+
+    #[inline(never)]
+    fn ordered_scan_new(defrag: &Defrag, rounds: usize) -> bool {
+        let mut ordered = false;
+        for _ in 0..rounds {
+            ordered = std::hint::black_box(defrag.in_order);
+        }
+        ordered
+    }
+
+    #[test]
+    fn the_ordered_walk_is_a_flag() {
+        let mut defrag = Defrag::new();
+        let mut out = Vec::new();
+        let base = UdpMessage {
+            session: 9,
+            host: "example.org",
+            port: 443,
+            packet: 7,
+            frag: 0,
+            frags: 3,
+            payload: b"a",
+        };
+        assert!(defrag.feed(&base, &mut out).expect("feeds").is_none());
+        assert!(
+            defrag
+                .feed(
+                    &UdpMessage {
+                        frag: 1,
+                        payload: b"b",
+                        ..base
+                    },
+                    &mut out
+                )
+                .expect("feeds")
+                .is_none()
+        );
+        assert!(
+            defrag
+                .feed(
+                    &UdpMessage {
+                        frag: 2,
+                        payload: b"c",
+                        ..base
+                    },
+                    &mut out
+                )
+                .expect("feeds")
+                .is_some()
+        );
+        let slots = [Some((0, 1)), Some((1, 1)), Some((2, 1))];
+        assert_eq!(
+            ordered_scan_old(&slots, 1),
+            ordered_scan_new(&defrag, 1),
+            "the in-order packet leaves the flag set"
+        );
+        let old_spent = ordered_scan_old(&slots, 4096);
+        let new_spent = ordered_scan_new(&defrag, 4096);
+        assert_eq!(old_spent, new_spent);
     }
 }
