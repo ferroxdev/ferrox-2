@@ -180,26 +180,81 @@ fn certificate_json(cert_pem: &str, key_pem: &str) -> String {
 }
 
 fn push_json_lines(out: &mut String, pem: &str) {
-    let lines: Vec<&str> = pem.trim().lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 {
+    let mut first = true;
+    for line in pem.trim().lines() {
+        if !first {
             out.push_str(",\n");
         }
+        first = false;
         out.push_str("    \"");
-        for byte in line.chars() {
-            match byte {
-                '"' | '\\' => {
-                    out.push('\\');
-                    out.push(byte);
+        if line.bytes().any(|byte| matches!(byte, b'"' | b'\\')) {
+            for character in line.chars() {
+                match character {
+                    '"' | '\\' => {
+                        out.push('\\');
+                        out.push(character);
+                    }
+                    _ => out.push(character),
                 }
-                _ => out.push(byte),
             }
+        } else {
+            out.push_str(line);
         }
         out.push('"');
     }
 }
 
 fn parse_go_duration(text: &str) -> Option<time::Duration> {
+    if let Some(duration) = parse_integer_duration(text) {
+        return Some(duration);
+    }
+    parse_go_duration_float(text)
+}
+
+fn parse_integer_duration(text: &str) -> Option<time::Duration> {
+    let (negative, mut rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if rest == "0" {
+        return Some(time::Duration::ZERO);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total: i128 = 0;
+    while !rest.is_empty() {
+        let number_end = rest
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if number_end == 0 {
+            return None;
+        }
+        let number: i128 = rest[..number_end].parse().ok()?;
+        rest = &rest[number_end..];
+        let unit_end = rest
+            .find(|character: char| character.is_ascii_digit() || character == '.')
+            .unwrap_or(rest.len());
+        let nanos_per_unit: i128 = match &rest[..unit_end] {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            _ => return None,
+        };
+        rest = &rest[unit_end..];
+        total = total.checked_add(number.checked_mul(nanos_per_unit)?)?;
+        if total > 1_i128 << 53 {
+            return None;
+        }
+    }
+    let total = if negative { -total } else { total };
+    i64::try_from(total).ok().map(time::Duration::nanoseconds)
+}
+
+fn parse_go_duration_float(text: &str) -> Option<time::Duration> {
     let (negative, mut rest) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -270,21 +325,39 @@ fn hash_output(data: &[u8]) -> String {
     if certificates.is_empty() {
         return "No certificates found\n".to_owned();
     }
-    let rows: Vec<(String, String)> = certificates
+    let width = certificates
         .iter()
         .enumerate()
-        .map(|(index, (der, ca))| {
-            let hash = hex_digest(der);
-            if index == 0 {
-                ("Leaf SHA256:".to_owned(), hash)
-            } else {
-                (format!("CA <{ca}> SHA256:"), hash)
-            }
-        })
-        .collect();
-    let mut out = align_rows(&rows).join("\n");
+        .map(|(index, (_, ca))| hash_label_width(index, ca))
+        .max()
+        .unwrap_or(0);
+    let mut out = String::with_capacity(certificates.len() * (width + 66));
+    for (index, (der, ca)) in certificates.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if index == 0 {
+            out.push_str("Leaf SHA256:");
+        } else {
+            out.push_str("CA <");
+            out.push_str(ca);
+            out.push_str("> SHA256:");
+        }
+        for _ in 0..width + 2 - hash_label_width(index, ca) {
+            out.push(' ');
+        }
+        out.push_str(&hex_digest(der));
+    }
     out.push('\n');
     out
+}
+
+fn hash_label_width(index: usize, common_name: &str) -> usize {
+    if index == 0 {
+        "Leaf SHA256:".len()
+    } else {
+        4 + common_name.chars().count() + 9
+    }
 }
 
 fn parse_certificates(data: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> {
@@ -323,13 +396,7 @@ fn common_name(certificate: &x509_parser::certificate::X509Certificate<'_>) -> S
 }
 
 fn hex_digest(der: &[u8]) -> String {
-    let digest = Sha256::digest(der);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
-    }
-    out
+    ferrox_core::hex::encode(&Sha256::digest(der))
 }
 
 fn align_rows(rows: &[(String, String)]) -> Vec<String> {
@@ -341,7 +408,13 @@ fn align_rows(rows: &[(String, String)]) -> Vec<String> {
     rows.iter()
         .map(|(label, value)| {
             let pad = width + 2 - label.chars().count();
-            format!("{label}{}{value}", " ".repeat(pad))
+            let mut line = String::with_capacity(label.len() + pad + value.len());
+            line.push_str(label);
+            for _ in 0..pad {
+                line.push(' ');
+            }
+            line.push_str(value);
+            line
         })
         .collect()
 }
@@ -410,22 +483,25 @@ fn ech_from_private(private: &[u8; 32], server_name: &str) -> (Vec<u8>, Vec<u8>)
 
 fn ech_config(public_key: &[u8], server_name: &str) -> Vec<u8> {
     let name = server_name.as_bytes();
-    let mut contents = Vec::new();
+    let mut contents =
+        Vec::with_capacity(7 + public_key.len() + ECH_CIPHERS.len() * 4 + name.len());
     contents.push(0);
     contents.extend_from_slice(&ECH_KEM_X25519.to_be_bytes());
-    contents.extend_from_slice(&length_prefixed(public_key));
-    let mut ciphers = Vec::with_capacity(ECH_CIPHERS.len() * 4);
+    push_length(&mut contents, public_key.len());
+    contents.extend_from_slice(public_key);
+    push_length(&mut contents, ECH_CIPHERS.len() * 4);
     for (kdf, aead) in ECH_CIPHERS {
-        ciphers.extend_from_slice(&kdf.to_be_bytes());
-        ciphers.extend_from_slice(&aead.to_be_bytes());
+        contents.extend_from_slice(&kdf.to_be_bytes());
+        contents.extend_from_slice(&aead.to_be_bytes());
     }
-    contents.extend_from_slice(&length_prefixed(&ciphers));
     contents.push(0);
     contents.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
     contents.extend_from_slice(name);
-    contents.extend_from_slice(&length_prefixed(&[]));
-    let mut config = ECH_VERSION.to_be_bytes().to_vec();
-    config.extend_from_slice(&length_prefixed(&contents));
+    push_length(&mut contents, 0);
+    let mut config = Vec::with_capacity(4 + contents.len());
+    config.extend_from_slice(&ECH_VERSION.to_be_bytes());
+    push_length(&mut config, contents.len());
+    config.extend_from_slice(&contents);
     config
 }
 
@@ -438,7 +514,8 @@ fn restore_ech(input: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     while at < keys.len() {
         let _private = read_sequence(&keys, &mut at)?;
         let config = read_sequence(&keys, &mut at)?;
-        config_buffer.extend_from_slice(&length_prefixed(config));
+        push_length(&mut config_buffer, config.len());
+        config_buffer.extend_from_slice(config);
     }
     if config_buffer.is_empty() {
         return Err("invalid length".to_owned());
@@ -459,18 +536,26 @@ fn read_sequence<'a>(data: &'a [u8], at: &mut usize) -> Result<&'a [u8], String>
     Ok(sequence)
 }
 
+fn push_length(out: &mut Vec<u8>, length: usize) {
+    out.extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_be_bytes());
+}
+
 fn length_prefixed(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + data.len());
-    out.extend_from_slice(&u16::try_from(data.len()).unwrap_or(u16::MAX).to_be_bytes());
+    push_length(&mut out, data.len());
     out.extend_from_slice(data);
     out
 }
 
 fn pem_block(label: &str, data: &[u8]) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(data);
-    let mut out = format!("-----BEGIN {label}-----\n");
+    let mut out = String::with_capacity(32 + 2 * label.len() + encoded.len() + encoded.len() / 64);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
     for line in encoded.as_bytes().chunks(64) {
-        out.push_str(&String::from_utf8_lossy(line));
+        // SAFETY: STANDARD base64 emits only ASCII.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(line) });
         out.push('\n');
     }
     out.push_str("-----END ");
@@ -550,10 +635,11 @@ fn split_host_port(target: &str) -> (String, u16) {
         return (target.to_owned(), 443);
     }
     match target.rsplit_once(':') {
-        Some((host, port)) if port.parse::<u16>().is_ok() => {
-            (host.to_owned(), port.parse().unwrap_or(443))
-        }
-        _ => (target.to_owned(), 443),
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) => (host.to_owned(), port),
+            Err(_) => (target.to_owned(), 443),
+        },
+        None => (target.to_owned(), 443),
     }
 }
 
@@ -663,15 +749,14 @@ fn dns_names(certificate: &x509_parser::certificate::X509Certificate<'_>) -> Vec
     let Ok(Some(extension)) = certificate.subject_alternative_name() else {
         return Vec::new();
     };
-    extension
-        .value
-        .general_names
-        .iter()
-        .filter_map(|name| match name {
-            x509_parser::extensions::GeneralName::DNSName(name) => Some((*name).to_owned()),
-            _ => None,
-        })
-        .collect()
+    let names = &extension.value.general_names;
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if let x509_parser::extensions::GeneralName::DNSName(name) = name {
+            out.push((*name).to_owned());
+        }
+    }
+    out
 }
 
 const SIGNATURE_NAMES: [(&[u64], &str); 7] = [
@@ -1105,5 +1190,506 @@ mod tests {
         );
         assert!(matches!(insecure_only, Err(HandshakeError::Handshake(_))));
         server.join().expect("server");
+    }
+}
+
+#[cfg(test)]
+mod tls_cost {
+    use super::*;
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    use std::hint::black_box;
+
+    const ECH_PRIVATE: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32,
+    ];
+
+    fn old_hex_digest(der: &[u8]) -> String {
+        let digest = Sha256::digest(der);
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+            out.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn digest_fast(der: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::hex_digest(black_box(der)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn digest_old(der: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_hex_digest(black_box(der)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_certificate_digest_costs_one_table_walk() {
+        let der = vec![0xa5u8; 1024];
+        assert_eq!(digest_fast(&der, 4), digest_old(&der, 4));
+        assert_eq!(super::hex_digest(&der), old_hex_digest(&der));
+    }
+
+    fn old_push_json_lines(out: &mut String, pem: &str) {
+        let lines: Vec<&str> = pem.trim().lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    \"");
+            for character in line.chars() {
+                match character {
+                    '"' | '\\' => {
+                        out.push('\\');
+                        out.push(character);
+                    }
+                    _ => out.push(character),
+                }
+            }
+            out.push('"');
+        }
+    }
+
+    #[inline(never)]
+    fn json_fast(pem: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            super::push_json_lines(&mut out, black_box(pem));
+            total = total.wrapping_add(black_box(out).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn json_old(pem: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            old_push_json_lines(&mut out, black_box(pem));
+            total = total.wrapping_add(black_box(out).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_pem_json_lines_cost_the_copy() {
+        let line = "A".repeat(64);
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{line}\n-----END CERTIFICATE-----\n");
+        assert_eq!(json_fast(&pem, 4), json_old(&pem, 4));
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::push_json_lines(&mut fast, &pem);
+        old_push_json_lines(&mut old, &pem);
+        assert_eq!(fast, old);
+        let escaped = "a\"b\\c";
+        super::push_json_lines(&mut fast, escaped);
+        old_push_json_lines(&mut old, escaped);
+        assert_eq!(fast, old);
+    }
+
+    fn old_align_rows(rows: &[(String, String)]) -> Vec<String> {
+        let width = rows
+            .iter()
+            .map(|(label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0);
+        rows.iter()
+            .map(|(label, value)| {
+                let pad = width + 2 - label.chars().count();
+                format!("{label}{}{value}", " ".repeat(pad))
+            })
+            .collect()
+    }
+
+    #[inline(never)]
+    fn align_fast(rows: &[(String, String)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::align_rows(black_box(rows)).join("\n").len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn align_old(rows: &[(String, String)], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_align_rows(black_box(rows)).join("\n").len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_aligned_rows_cost_the_format() {
+        let rows: Vec<(String, String)> = (0..8)
+            .map(|index| (format!("Label {index}:"), "value".repeat(index + 1)))
+            .collect();
+        assert_eq!(align_fast(&rows, 4), align_old(&rows, 4));
+        assert_eq!(super::align_rows(&rows), old_align_rows(&rows));
+    }
+
+    fn old_pem_block(label: &str, data: &[u8]) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            out.push_str(&String::from_utf8_lossy(line));
+            out.push('\n');
+        }
+        out.push_str("-----END ");
+        out.push_str(label);
+        out.push_str("-----\n");
+        out
+    }
+
+    #[inline(never)]
+    fn pem_fast(label: &str, data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::pem_block(black_box(label), black_box(data)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn pem_old(label: &str, data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_pem_block(black_box(label), black_box(data)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_pem_block_costs_the_line_copy() {
+        let data = vec![0x5au8; 1024];
+        assert_eq!(
+            pem_fast("ECH KEYS", &data, 4),
+            pem_old("ECH KEYS", &data, 4)
+        );
+        assert_eq!(
+            super::pem_block("ECH KEYS", &data),
+            old_pem_block("ECH KEYS", &data)
+        );
+    }
+
+    fn old_length_prefixed(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + data.len());
+        out.extend_from_slice(&u16::try_from(data.len()).unwrap_or(u16::MAX).to_be_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn old_ech_config(public_key: &[u8], server_name: &str) -> Vec<u8> {
+        let name = server_name.as_bytes();
+        let mut contents = Vec::new();
+        contents.push(0);
+        contents.extend_from_slice(&ECH_KEM_X25519.to_be_bytes());
+        contents.extend_from_slice(&old_length_prefixed(public_key));
+        let mut ciphers = Vec::with_capacity(ECH_CIPHERS.len() * 4);
+        for (kdf, aead) in ECH_CIPHERS {
+            ciphers.extend_from_slice(&kdf.to_be_bytes());
+            ciphers.extend_from_slice(&aead.to_be_bytes());
+        }
+        contents.extend_from_slice(&old_length_prefixed(&ciphers));
+        contents.push(0);
+        contents.push(u8::try_from(name.len()).unwrap_or(u8::MAX));
+        contents.extend_from_slice(name);
+        contents.extend_from_slice(&old_length_prefixed(&[]));
+        let mut config = ECH_VERSION.to_be_bytes().to_vec();
+        config.extend_from_slice(&old_length_prefixed(&contents));
+        config
+    }
+
+    #[inline(never)]
+    fn ech_fast(public_key: &[u8], name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::ech_config(black_box(public_key), black_box(name)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn ech_old(public_key: &[u8], name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(old_ech_config(black_box(public_key), black_box(name)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_ech_config_costs_the_length_copies() {
+        let key = [0x33u8; 32];
+        assert_eq!(
+            ech_fast(&key, "example.com", 4),
+            ech_old(&key, "example.com", 4)
+        );
+        assert_eq!(
+            super::ech_config(&key, "example.com"),
+            old_ech_config(&key, "example.com")
+        );
+    }
+
+    fn old_restore_ech(input: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let keys = base64::engine::general_purpose::STANDARD
+            .decode(input)
+            .map_err(|error| error.to_string())?;
+        let mut config_buffer = Vec::new();
+        let mut at = 0;
+        while at < keys.len() {
+            let _private = super::read_sequence(&keys, &mut at)?;
+            let config = super::read_sequence(&keys, &mut at)?;
+            config_buffer.extend_from_slice(&old_length_prefixed(config));
+        }
+        if config_buffer.is_empty() {
+            return Err("invalid length".to_owned());
+        }
+        Ok((config_buffer, keys))
+    }
+
+    #[inline(never)]
+    fn restore_fast(input: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (config, keys) = super::restore_ech(black_box(input)).expect("restores");
+            total = total.wrapping_add(config.len() + keys.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn restore_old(input: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (config, keys) = old_restore_ech(black_box(input)).expect("restores");
+            total = total.wrapping_add(config.len() + keys.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_restored_ech_costs_the_length_copies() {
+        let (_, key_buffer) = ech_from_private(&ECH_PRIVATE, "example.com");
+        let mut repeated = Vec::new();
+        for _ in 0..16 {
+            repeated.extend_from_slice(&key_buffer);
+        }
+        let input = base64::engine::general_purpose::STANDARD.encode(&repeated);
+        assert_eq!(restore_fast(&input, 4), restore_old(&input, 4));
+        assert_eq!(
+            super::restore_ech(&input).expect("restores"),
+            old_restore_ech(&input).expect("restores")
+        );
+    }
+
+    fn old_hash_output(data: &[u8]) -> String {
+        let certificates = match super::parse_certificates(data) {
+            Ok(certificates) => certificates,
+            Err(error) => return format!("{error}\n"),
+        };
+        if certificates.is_empty() {
+            return "No certificates found\n".to_owned();
+        }
+        let rows: Vec<(String, String)> = certificates
+            .iter()
+            .enumerate()
+            .map(|(index, (der, ca))| {
+                let hash = super::hex_digest(der);
+                if index == 0 {
+                    ("Leaf SHA256:".to_owned(), hash)
+                } else {
+                    (format!("CA <{ca}> SHA256:"), hash)
+                }
+            })
+            .collect();
+        let mut out = old_align_rows(&rows).join("\n");
+        out.push('\n');
+        out
+    }
+
+    #[inline(never)]
+    fn hash_fast(data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::hash_output(black_box(data)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hash_old(data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_hash_output(black_box(data)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_hash_report_costs_the_join() {
+        let (leaf, _) = mint_certificate(
+            "Leaf CN",
+            "org",
+            &["leaf.example".to_owned()],
+            false,
+            time::Duration::hours(1),
+        )
+        .expect("leaf");
+        let (ca, _) =
+            mint_certificate("Inter CN", "org", &[], true, time::Duration::hours(1)).expect("ca");
+        let chain = format!("{leaf}{ca}");
+        assert_eq!(
+            hash_fast(chain.as_bytes(), 4),
+            hash_old(chain.as_bytes(), 4)
+        );
+        assert_eq!(
+            super::hash_output(chain.as_bytes()),
+            old_hash_output(chain.as_bytes())
+        );
+    }
+
+    fn old_split_host_port(target: &str) -> (String, u16) {
+        if let Ok(address) = target.parse::<std::net::SocketAddr>() {
+            return (address.ip().to_string(), address.port());
+        }
+        if target.parse::<IpAddr>().is_ok() {
+            return (target.to_owned(), 443);
+        }
+        match target.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => {
+                (host.to_owned(), port.parse().unwrap_or(443))
+            }
+            _ => (target.to_owned(), 443),
+        }
+    }
+
+    #[inline(never)]
+    fn split_fast(target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (host, port) = super::split_host_port(black_box(target));
+            total = total.wrapping_add(host.len() + usize::from(port));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn split_old(target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (host, port) = old_split_host_port(black_box(target));
+            total = total.wrapping_add(host.len() + usize::from(port));
+        }
+        total
+    }
+
+    #[test]
+    fn the_host_port_costs_one_parse() {
+        let target = "example.com:8443";
+        assert_eq!(split_fast(target, 4), split_old(target, 4));
+        assert_eq!(super::split_host_port(target), old_split_host_port(target));
+    }
+
+    #[inline(never)]
+    fn duration_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::parse_go_duration(black_box(text))
+                    .expect("duration")
+                    .whole_nanoseconds() as usize,
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn duration_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::parse_go_duration_float(black_box(text))
+                    .expect("duration")
+                    .whole_nanoseconds() as usize,
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_integer_duration_costs_one_parse() {
+        assert_eq!(duration_fast("2160h", 4), duration_old("2160h", 4));
+        for text in ["2160h", "90m", "1h30m", "-1h", "0", "1.5h", "10"] {
+            assert_eq!(
+                super::parse_go_duration(text),
+                super::parse_go_duration_float(text),
+                "{text}"
+            );
+        }
+    }
+
+    fn old_dns_names(certificate: &x509_parser::certificate::X509Certificate<'_>) -> Vec<String> {
+        let Ok(Some(extension)) = certificate.subject_alternative_name() else {
+            return Vec::new();
+        };
+        extension
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                x509_parser::extensions::GeneralName::DNSName(name) => Some((*name).to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[inline(never)]
+    fn dns_fast(
+        certificate: &x509_parser::certificate::X509Certificate<'_>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::dns_names(black_box(certificate)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn dns_old(
+        certificate: &x509_parser::certificate::X509Certificate<'_>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_dns_names(black_box(certificate)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_dns_names_cost_one_allocation() {
+        let domains: Vec<String> = (0..64).map(|index| format!("d{index}.example")).collect();
+        let (pem, _) =
+            mint_certificate("Leaf CN", "org", &domains, false, time::Duration::hours(1))
+                .expect("leaf");
+        let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).expect("pem");
+        let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents).expect("parse");
+        assert_eq!(dns_fast(&certificate, 4), dns_old(&certificate, 4));
+        assert_eq!(super::dns_names(&certificate), old_dns_names(&certificate));
     }
 }

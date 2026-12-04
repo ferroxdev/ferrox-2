@@ -3205,6 +3205,9 @@ mod tests {
             mask.count = 0;
             mask.hello_done = false;
             mask.hello_skip = 0;
+            mask.gathered = None;
+            mask.piece_resume = None;
+            mask.piece_after = None;
             total += std::hint::black_box(
                 mask.write(raw, std::hint::black_box(whole))
                     .expect("the sink always takes the whole"),
