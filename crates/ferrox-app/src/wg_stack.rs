@@ -44,8 +44,8 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// window update, which is the reference's order of magnitude.
 const TCP_RECV_BUFFER: usize = 1024 * 1024;
 /// The send side of one flow: a stream moves this queue per round trip, and a
-/// tunnel's round trip is milliseconds, so the queue bounds a fast link.
-const TCP_SEND_BUFFER: usize = 1024 * 1024;
+/// tunnel's round trip is milliseconds, so 4 MiB covers a fast link.
+const TCP_SEND_BUFFER: usize = 4 * 1024 * 1024;
 /// One turn drains at most this many local reads into a flow, so a download
 /// does not wait a whole tick for each buffer when the peer is far ahead.
 const UP_BURST: usize = 64;
