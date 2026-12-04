@@ -666,12 +666,13 @@ fn stage_trust_file(bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
 
 fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
     let text = path.to_str()?.to_owned();
+    let mut cleanup = StageCleanup { path, armed: false };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .ok()?;
-    let mut cleanup = StageCleanup { path, armed: true };
+    cleanup.armed = true;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
