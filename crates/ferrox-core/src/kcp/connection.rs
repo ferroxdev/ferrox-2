@@ -1652,7 +1652,7 @@ mod tests {
     fn a_partial_write_reports_its_queued_prefix_when_close_wakes_it() {
         let conn = echoing_connection();
         let segment = conn.mss as usize;
-        let capacity = Config::default().sending_in_flight_size() as usize * segment;
+        let capacity = (Config::default().sending_buffer_size() as usize + 1) * segment;
         let data = vec![0u8; capacity + segment];
         let data_len = data.len();
         let c = Arc::clone(&conn);
