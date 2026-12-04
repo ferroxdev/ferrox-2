@@ -84729,6 +84729,14 @@ mod tests {
         assert_eq!(FreedomDomain::UseIp4.pick(&[v6]), None);
     }
 
+    /// A `use` strategy falls back to the family the resolver did return; only `force` fails.
+    #[test]
+    fn a_use_strategy_falls_back_but_a_force_strategy_does_not() {
+        let v4: std::net::IpAddr = "192.0.2.1".parse().expect("v4");
+        assert_eq!(FreedomDomain::UseIp6.pick(&[v4]), Some(v4));
+        assert_eq!(FreedomDomain::ForceIp6.pick(&[v4]), None);
+    }
+
     /// An empty redirect host keeps the requested name and changes only its port; a zero
     /// port is the reference's "leave the port alone".
     #[test]

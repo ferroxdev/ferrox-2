@@ -3849,6 +3849,69 @@ mod tests {
     }
 
     #[test]
+    fn a_full_destination_table_keeps_the_routes_it_already_had() {
+        let mut by_dest = std::collections::HashMap::new();
+        let mut order = std::collections::VecDeque::new();
+        let dest = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let src = |port| SocketAddr::from(([127, 0, 0, 2], port));
+        remember_destination(&mut by_dest, &mut order, dest(1), src(1), 2);
+        remember_destination(&mut by_dest, &mut order, dest(2), src(2), 2);
+        remember_destination(&mut by_dest, &mut order, dest(3), src(3), 2);
+        assert_eq!(by_dest.len(), 2);
+        assert!(by_dest.contains_key(&dest(2)));
+        assert!(by_dest.contains_key(&dest(3)));
+        assert!(!by_dest.contains_key(&dest(1)));
+    }
+
+    #[test]
+    fn an_idle_source_expires_before_its_ready_packets_are_read() {
+        let now = Instant::now();
+        let mut sources = std::collections::HashMap::new();
+        let src = SocketAddr::from(([127, 0, 0, 1], 1));
+        sources.insert(
+            src,
+            UdpSource {
+                user: 0,
+                v4: UdpSocket::bind("127.0.0.1:0").expect("bind"),
+                v6: None,
+                hop: None,
+                last: now - Duration::from_secs(10),
+                idle: Duration::from_secs(5),
+            },
+        );
+        expire_sources(&mut sources, now);
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn an_existing_source_can_change_accounts_when_the_table_is_full() {
+        let now = Instant::now();
+        let mut sources = std::collections::HashMap::new();
+        let source = |port| {
+            (
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                UdpSource {
+                    user: 0,
+                    v4: UdpSocket::bind("127.0.0.1:0").expect("bind"),
+                    v6: None,
+                    hop: None,
+                    last: now,
+                    idle: Duration::from_secs(30),
+                },
+            )
+        };
+        let existing = source(1).0;
+        sources.extend([source(1), source(2)]);
+        assert!(make_room_for_source(&mut sources, existing, now, 2));
+        assert!(!make_room_for_source(
+            &mut sources,
+            SocketAddr::from(([127, 0, 0, 1], 3)),
+            now,
+            2
+        ));
+    }
+
+    #[test]
     fn a_replayed_udp_datagram_is_refused() {
         let method = Method::Aes256Gcm;
         let master = MasterKey::new("a-replayed-datagram-password", 32);

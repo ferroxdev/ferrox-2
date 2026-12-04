@@ -902,4 +902,21 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         listener.close();
     }
+
+    #[cfg_attr(miri, ignore = "binds a loopback UDP socket")]
+    #[test]
+    fn the_listener_arms_a_send_timeout_on_its_socket() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let probe = sock.try_clone().expect("clone");
+        assert!(
+            probe.write_timeout().expect("timeout").is_none(),
+            "the caller's socket starts without a send deadline"
+        );
+        let listener = Listener::with_socket(sock, Config::default()).expect("listener");
+        assert!(
+            probe.write_timeout().expect("timeout").is_some(),
+            "the feed must not block the shared scheduler on a send"
+        );
+        listener.close();
+    }
 }

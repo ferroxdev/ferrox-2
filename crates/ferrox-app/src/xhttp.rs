@@ -6240,6 +6240,44 @@ mod tests {
         drop(release);
     }
 
+    #[test]
+    fn a_push_that_raced_closure_is_refused_under_the_queue_lock() {
+        struct NoPost;
+        impl PacketPost for NoPost {
+            fn post(&mut self, _seq: u64, _piece: &[u8]) -> bool {
+                false
+            }
+        }
+        let up = Arc::new(Packer {
+            transport: Mutex::new(Box::new(NoPost)),
+            queue: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            settings: packet_settings(XhttpMode::PacketUp),
+            seq: AtomicU64::new(0),
+            last: Mutex::new(None),
+        });
+        let queue = up.queue.lock().expect("queue");
+        let producer = Arc::clone(&up);
+        let (started, start) = std::sync::mpsc::channel();
+        let (done, finish) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = started.send(());
+            let _ = done.send(producer.push(b"x"));
+        });
+        start.recv().expect("the producer started");
+        thread::sleep(Duration::from_millis(50));
+        up.closed.store(true, Ordering::SeqCst);
+        drop(queue);
+        let push = finish.recv_timeout(Duration::from_secs(2)).expect("push");
+        assert!(
+            matches!(push, crate::proxy::Push::Lost),
+            "closure under the queue lock must refuse the push"
+        );
+        handle.join().expect("the producer finished");
+    }
+
     /// Any tail the relay hands over rides the post it queued behind, and the posts put the upload back byte for byte.
     #[test]
     fn a_packet_up_upload_posts_every_byte_in_order() {

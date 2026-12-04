@@ -4090,6 +4090,22 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_payload_cap_clamps_the_packet_and_probe_size() {
+        let mut engine = test_engine();
+        engine.packet_limit = MAX_PACKET_SIZE;
+        engine.max_datagram = 1300;
+        engine.probe_target = Some(MAX_PACKET_SIZE);
+        let mut params = Vec::new();
+        super::put_parameter(&mut params, 0x03, &super::varint_bytes(1200));
+        super::put_parameter(&mut params, 0x06, &super::varint_bytes(1));
+        super::put_parameter(&mut params, 0x08, &super::varint_bytes(1));
+        engine.apply_peer_params(&params).expect("params");
+        assert_eq!(engine.packet_limit, 1200);
+        assert!(engine.max_datagram <= 1200);
+        assert!(engine.probe_target.is_none_or(|target| target <= 1200));
+    }
+
+    #[test]
     fn remembered_limits_stay_at_the_handshake_grant() {
         let mut engine = test_engine();
         engine.session_name = "remembered-limits".to_owned();
