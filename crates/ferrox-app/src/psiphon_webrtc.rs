@@ -87,7 +87,7 @@ impl TrafficShapingParameters {
 struct MediaTrack {
     mid: Mid,
     pt: Option<Pt>,
-    sequence: u16,
+    sequence: u64,
     timestamp: u32,
     timestamp_tick: u32,
     frame_range: (u64, u64),
@@ -99,7 +99,7 @@ impl MediaTrack {
     fn next_sequence(&mut self) -> SeqNo {
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
-        SeqNo::from(u64::from(sequence))
+        SeqNo::from(sequence)
     }
 
     fn advance_frame(&mut self, sent: usize) {
@@ -190,7 +190,7 @@ impl WebRtc {
                 Some(MediaTrack {
                     mid,
                     pt: None,
-                    sequence: properties.sequence,
+                    sequence: u64::from(properties.sequence),
                     timestamp: properties.timestamp,
                     timestamp_tick: properties.timestamp_tick,
                     frame_range: properties.frame_range,
@@ -308,9 +308,7 @@ impl WebRtc {
                 .ok_or_else(|| "psiphon webrtc: data channel is closed".to_owned())?
                 .write(true, data)
                 .map_err(|error| format!("psiphon webrtc write: {error}"))?;
-            let mut events = Vec::new();
-            let next = self.pump_into(&mut events)?;
-            self.events.extend(events);
+            let next = self.pump_keeping_events()?;
             if accepted {
                 return Ok(());
             }
@@ -424,9 +422,7 @@ impl WebRtc {
                     _ => {}
                 }
             } else {
-                let mut events = Vec::new();
-                let next = self.pump_into(&mut events)?;
-                self.events.extend(events);
+                let next = self.pump_keeping_events()?;
                 if self.events.is_empty() {
                     if Instant::now() >= deadline {
                         return Ok(None);
@@ -503,10 +499,15 @@ impl WebRtc {
 
     /// Drain engine output, sending every transmitted datagram.
     fn pump(&mut self) -> Result<Instant, String> {
+        self.pump_keeping_events()
+    }
+
+    /// Pump without discarding events the engine already produced when a later output step fails.
+    fn pump_keeping_events(&mut self) -> Result<Instant, String> {
         let mut events = Vec::new();
-        let next = self.pump_into(&mut events)?;
-        self.events.extend(events);
-        Ok(next)
+        let result = self.pump_into(&mut events);
+        self.events.extend(events.drain(..));
+        result
     }
 
     /// Drain engine output, sending datagrams and collecting events.
@@ -1407,6 +1408,7 @@ impl WebRtcStream {
             return Ok(total);
         }
         let first = !self.padding_sent.swap(true, Ordering::AcqRel);
+        let mut padding_committed = !first;
         let mut message = Vec::with_capacity(STREAM_MESSAGE + 2);
         let mut header_len = 0;
         let mut queued = 0;
@@ -1420,7 +1422,13 @@ impl WebRtcStream {
                 if message.len() - header_len >= STREAM_MESSAGE {
                     let have = message.len() - header_len;
                     if let Err(error) = self.send_until(std::mem::take(&mut message), deadline) {
+                        if first && !padding_committed {
+                            self.padding_sent.store(false, Ordering::Release);
+                        }
                         return if queued > 0 { Ok(queued) } else { Err(error) };
+                    }
+                    if first {
+                        padding_committed = true;
                     }
                     queued += have;
                     message.reserve(STREAM_MESSAGE + 2);
@@ -1435,6 +1443,9 @@ impl WebRtcStream {
         if message.len() > header_len {
             let have = message.len() - header_len;
             if let Err(error) = self.send_until(message, deadline) {
+                if first && !padding_committed {
+                    self.padding_sent.store(false, Ordering::Release);
+                }
                 return if queued > 0 { Ok(queued) } else { Err(error) };
             }
             queued += have;
@@ -1989,17 +2000,18 @@ impl Conduit {
             self.no_match_failover
         };
         let front_total: usize = self.routes.iter().map(|route| route.fronts.len()).sum();
+        if front_total == 0 {
+            return Err("psiphon conduit: no fronts to dial".to_owned());
+        }
         let mut failed = 0;
         let mut route_index = 0;
         let mut front_index = 0;
-        let mut why = String::new();
+        let mut why;
         loop {
             let route = &self.routes[route_index];
             if route.fronts.is_empty() {
                 route_index = (route_index + 1) % self.routes.len();
-                if route_index == 0 && front_index == 0 {
-                    return Err(why);
-                }
+                front_index = 0;
                 continue;
             }
             let front = &route.fronts[front_index % route.fronts.len()];
@@ -2283,6 +2295,29 @@ mod tests {
         );
     }
 
+    /// A marker is not sent just because a write tried: a failed queue leaves the padding owed.
+    #[test]
+    fn a_failed_unpadded_write_keeps_the_padding_marker() {
+        let (out, out_rx) = mpsc::sync_channel(1);
+        drop(out_rx);
+        let padding = Arc::new(AtomicBool::new(false));
+        let stream = WebRtcStream {
+            out,
+            input: Arc::new(Mutex::new(mpsc::sync_channel(1).1)),
+            terminal: Arc::new(Mutex::new(VecDeque::new())),
+            pending: Arc::new(Mutex::new((Vec::new(), 0))),
+            stop: Arc::new(AtomicBool::new(false)),
+            failure: Arc::new(Mutex::new(None)),
+            padding_sent: Arc::clone(&padding),
+            shaping: None,
+            media: false,
+            read_timeout: Arc::new(Mutex::new(None)),
+            write_timeout: Arc::new(Mutex::new(None)),
+        };
+        assert!(stream.write_parts(&[b"x"]).is_err());
+        assert!(!padding.load(Ordering::Acquire), "the marker was not sent");
+    }
+
     /// Input queued before a terminal failure is returned before the terminal datagram.
     #[test]
     fn terminal_data_waits_behind_queued_input() {
@@ -2319,6 +2354,22 @@ mod tests {
             shaping.frame_media(&payload, MEDIA_MAX_RTP_PAYLOAD).len(),
             MEDIA_MAX_RTP_PAYLOAD
         );
+    }
+
+    #[test]
+    fn a_media_sequence_crosses_the_16_bit_wire_rollover() {
+        let mut track = MediaTrack {
+            mid: Mid::from_array([b'0'; 16]),
+            pt: Some(Pt::from(96)),
+            sequence: u16::MAX.into(),
+            timestamp: 0,
+            timestamp_tick: 1,
+            frame_range: (1, 1),
+            remaining_frame: 1,
+            rng: MediaRng { state: 0 },
+        };
+        assert_eq!(*track.next_sequence(), u64::from(u16::MAX));
+        assert_eq!(*track.next_sequence(), 65_536u64);
     }
 
     #[test]

@@ -414,6 +414,11 @@ impl std::fmt::Debug for Carrier {
     }
 }
 
+/// The configured lifetime in a carrier's own id space: ids start at one, so the highest is one below the space.
+fn lifetime_in_ids(requested: usize) -> usize {
+    requested.clamp(1, mux::ID_SPACE - 1)
+}
+
 impl Carrier {
     fn new(uplink: Uplink, cap: usize, lifetime: usize, idle: Duration) -> Arc<Self> {
         let carrier = Arc::new(Carrier {
@@ -430,7 +435,7 @@ impl Carrier {
                 last_active: Instant::now(),
             }),
             cap: cap.max(1),
-            lifetime: lifetime.max(1),
+            lifetime: lifetime_in_ids(lifetime),
             idle,
             dead: std::sync::atomic::AtomicBool::new(false),
             close: uplink.close,
@@ -927,6 +932,7 @@ impl Manager {
                 continue;
             }
             let Ok(id) = table.ids.take() else {
+                table.full = true;
                 continue;
             };
             if table.ids.opened() as usize >= carrier.lifetime {
@@ -1231,6 +1237,13 @@ mod tests {
         flows.push(manager.dial(&target()).expect("a flow past the cap"));
         assert_eq!(manager.carrier_count(), 2, "the cap dials a fresh carrier");
         assert!(peers.lock().is_ok_and(|peers| peers.len() == 2));
+    }
+
+    #[test]
+    fn a_lifetime_cannot_outrun_the_id_space() {
+        assert_eq!(lifetime_in_ids(mux::ID_SPACE), mux::ID_SPACE - 1);
+        assert_eq!(lifetime_in_ids(mux::ID_SPACE + 1), mux::ID_SPACE - 1);
+        assert_eq!(lifetime_in_ids(3), 3);
     }
 
     #[test]
