@@ -19,6 +19,7 @@ const MAX_REPLY: usize = 4096;
 const CACHE_LIMIT: usize = 4096;
 const REPEAT_MAX: usize = 4096;
 const REPLACEMENT_MAX: usize = 65_536;
+const MAX_GROUP_DEPTH: usize = 64;
 const EXPANSION_MAX: usize = 65_536;
 
 #[derive(Clone, Debug)]
@@ -144,7 +145,11 @@ impl ProtocolTransforms {
 impl Node {
     /// Parse a replacement generator from its byte pattern.
     fn parse(pattern: &[u8]) -> Result<Self, String> {
-        let mut parser = Parser { pattern, at: 0 };
+        let mut parser = Parser {
+            pattern,
+            at: 0,
+            depth: 0,
+        };
         let node = parser.alternate()?;
         if parser.at != pattern.len() {
             return Err("unexpected ')'".to_owned());
@@ -156,6 +161,7 @@ impl Node {
 struct Parser<'a> {
     pattern: &'a [u8],
     at: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -267,7 +273,12 @@ impl Parser<'_> {
         let byte = self.next().ok_or_else(|| "unexpected end".to_owned())?;
         match byte {
             b'(' => {
+                if self.depth >= MAX_GROUP_DEPTH {
+                    return Err("replacement group nested too deep".to_owned());
+                }
+                self.depth += 1;
                 let node = self.alternate()?;
+                self.depth -= 1;
                 if self.next() != Some(b')') {
                     return Err("unterminated group".to_owned());
                 }

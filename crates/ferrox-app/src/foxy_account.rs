@@ -16,6 +16,7 @@ const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const USER_AGENT: &str = "MozillaVPN/2.35.0 (sys:linux; iap:true)";
 pub(crate) const JSON_ACCEPT: &str = "application/json";
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_HEADER_BLOCK: usize = 262_144;
 const TOKEN_FILE_CAP: usize = 64 * 1024;
 /// The one-shot reply body cap; the relay streams its body instead.
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
@@ -1208,7 +1209,11 @@ impl H2Connection {
         settings.extend_from_slice(&S_PUSH.to_be_bytes());
         settings.extend_from_slice(&0u32.to_be_bytes());
         settings.extend_from_slice(&S_HEADER_LIST.to_be_bytes());
-        settings.extend_from_slice(&262_144u32.to_be_bytes());
+        settings.extend_from_slice(
+            &u32::try_from(MAX_HEADER_BLOCK)
+                .expect("the header block cap fits a settings field")
+                .to_be_bytes(),
+        );
         out.extend_from_slice(&frame_head(settings.len(), T_SETTINGS, 0, 0));
         out.extend_from_slice(&settings);
         tls.write_all(&out)
@@ -1348,7 +1353,13 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
                     0
                 };
                 let end = frame.len().saturating_sub(padding);
-                block.extend_from_slice(frame.get(at..end).unwrap_or_default());
+                let part = frame.get(at..end).unwrap_or_default();
+                if block.len().saturating_add(part.len()) > MAX_HEADER_BLOCK {
+                    return Err(format!(
+                        "reading {host} {path}: header block above {MAX_HEADER_BLOCK}"
+                    ));
+                }
+                block.extend_from_slice(part);
                 if flags & F_END != 0 {
                     end_stream = true;
                 }
@@ -1778,6 +1789,9 @@ fn login_on(
             return Err(denied);
         }
         if errno(&reply).is_some() {
+            return Err(Denied::Other(reply.status));
+        }
+        if !(200..300).contains(&reply.status) {
             return Err(Denied::Other(reply.status));
         }
         let session = reply.field("sessionToken").ok_or(Denied::Token)?;
@@ -3377,23 +3391,23 @@ mod loopback {
         reply(200, &[], r#"{"subscribed":true,"maxBytes":5368709120}"#)
     }
 
-    fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
-        let _ = tx.send(seen.clone());
-        if MISSING_LOGIN_ROUTE.load(std::sync::atomic::Ordering::Relaxed)
+    fn missing_login_route(seen: &Seen) -> bool {
+        MISSING_LOGIN_ROUTE.load(std::sync::atomic::Ordering::Relaxed)
             && seen.host == HOSTS[1]
             && seen.path == "/v1/account/login"
-        {
+    }
+
+    fn answer(seen: &Seen, tx: &mpsc::Sender<Seen>) -> Vec<u8> {
+        let _ = tx.send(seen.clone());
+        if missing_login_route(seen) {
             return reply(404, &[], "{}");
         }
-        if REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
-            && seen.agent == firefox_agent()
-        {
-            return reply(406, &[], "");
-        }
-        if REFUSE_VPN_AGENT.load(std::sync::atomic::Ordering::Relaxed)
-            && seen.agent == USER_AGENT
-            && seen.path.starts_with("/v1/")
-        {
+        let refused_agent = (REFUSE_FIREFOX_AGENT.load(std::sync::atomic::Ordering::Relaxed)
+            && seen.agent == firefox_agent())
+            || (REFUSE_VPN_AGENT.load(std::sync::atomic::Ordering::Relaxed)
+                && seen.agent == USER_AGENT
+                && seen.path.starts_with("/v1/"));
+        if refused_agent {
             return reply(406, &[], "");
         }
         let cleared = seen

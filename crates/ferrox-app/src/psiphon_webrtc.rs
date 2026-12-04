@@ -1382,6 +1382,14 @@ impl WebRtcStream {
         if total == 0 {
             return Ok(0);
         }
+        if self.media && total > MEDIA_MAX_RTP_PAYLOAD - 1 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "psiphon webrtc media write too large: {total} + 1 header > {MEDIA_MAX_RTP_PAYLOAD}"
+                ),
+            ));
+        }
         let deadline = (*lock(&self.write_timeout)).map(|timeout| Instant::now() + timeout);
         if self.media {
             let mut packet = Vec::with_capacity(total);

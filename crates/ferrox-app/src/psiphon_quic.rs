@@ -38,6 +38,7 @@ use crate::psiphon_webrtc::WebRtcStream;
 const READ_WAIT: Duration = Duration::from_millis(2);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_PACKET_SIZE: usize = 1452;
+const MAX_RECV_DISCARDS: usize = 64;
 const OBFUSCATION_OVERHEAD: usize = 13;
 const PADDING_LIMIT: usize = 1280;
 const MAX_SEND_QUEUE: usize = 512 * 1024;
@@ -1174,7 +1175,19 @@ impl ObfuscatedUdp {
         }
     }
 
+    fn discard(discarded: &mut usize) -> io::Result<()> {
+        *discarded += 1;
+        if *discarded >= MAX_RECV_DISCARDS {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "psiphon quic receive discarded too many datagrams",
+            ));
+        }
+        Ok(())
+    }
+
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut discarded = 0usize;
         loop {
             let count = self.io.recv(buf)?;
             if let Some(left) = self.decoy.as_mut()
@@ -1189,6 +1202,7 @@ impl ObfuscatedUdp {
                 let _ = self.io.send(&decoy[..length]);
             }
             if count < OBFUSCATION_OVERHEAD {
+                Self::discard(&mut discarded)?;
                 continue;
             }
             let mut nonce = [0u8; 12];
@@ -1200,11 +1214,13 @@ impl ObfuscatedUdp {
             let padding = usize::from(buf[12]);
             let start = OBFUSCATION_OVERHEAD + padding;
             if start > count {
+                Self::discard(&mut discarded)?;
                 continue;
             }
             let length = count - start;
             buf.copy_within(start..count, 0);
             if length == 0 || buf[0] & 0x40 == 0 {
+                Self::discard(&mut discarded)?;
                 continue;
             }
             return Ok(length);
@@ -2607,12 +2623,10 @@ impl Engine {
         } else if offset < self.recv_next {
             let skip = usize::try_from(self.recv_next - offset).unwrap_or(usize::MAX);
             if skip < data.len() {
-                self.recv_map
-                    .entry(self.recv_next)
-                    .or_insert_with(|| data[skip..].to_vec());
+                Self::buffer_stream(&mut self.recv_map, self.recv_next, &data[skip..]);
             }
         } else {
-            self.recv_map.entry(offset).or_insert_with(|| data.to_vec());
+            Self::buffer_stream(&mut self.recv_map, offset, data);
         }
         loop {
             let next = self.recv_next;
@@ -2636,6 +2650,19 @@ impl Engine {
             self.recv_eof = true;
         }
         Ok(())
+    }
+
+    fn buffer_stream(map: &mut BTreeMap<u64, Vec<u8>>, offset: u64, data: &[u8]) {
+        match map.get_mut(&offset) {
+            Some(have) if data.len() > have.len() && data.starts_with(have) => {
+                let from = have.len();
+                have.extend_from_slice(&data[from..]);
+            }
+            Some(_) => {}
+            None => {
+                map.insert(offset, data.to_vec());
+            }
+        }
     }
 
     fn release(&mut self, count: u64) {

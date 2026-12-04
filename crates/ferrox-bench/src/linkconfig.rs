@@ -255,7 +255,7 @@ fn singbox_outbound(link: &VlessLink) -> Json {
         }
         _ => {}
     }
-    if link.param("type") == "ws" {
+    if link.transport_kind() == ferrox_core::transport::TransportKind::Ws {
         let mut transport = Json::object();
         transport.insert("type", Json::Str("ws".into()));
         transport.insert("path", Json::Str(link.param("path").into()));

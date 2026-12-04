@@ -2517,6 +2517,12 @@ impl Session {
     }
     fn push_packet(&self, seq: u64, payload: Vec<u8>, cap: usize) -> bool {
         let mut st = self.state.lock().expect("session lock");
+        if st.ended {
+            return false;
+        }
+        if seq < st.next_seq || st.packets.contains_key(&seq) {
+            return true;
+        }
         if st.packets.len() >= cap {
             return false;
         }
