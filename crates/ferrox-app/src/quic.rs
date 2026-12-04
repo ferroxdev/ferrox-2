@@ -664,6 +664,11 @@ fn stage_trust_file(bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
     stage_at(&std::env::temp_dir().join(name), bundle)
 }
 
+#[cfg(test)]
+thread_local! {
+    static STAGE_FAIL_AFTER_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
     let text = path.to_str()?.to_owned();
     let mut cleanup = StageCleanup { path, armed: false };
@@ -673,6 +678,11 @@ fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf
         .open(path)
         .ok()?;
     cleanup.armed = true;
+    #[cfg(test)]
+    if STAGE_FAIL_AFTER_OPEN.with(std::cell::Cell::get) {
+        STAGE_FAIL_AFTER_OPEN.with(|fail| fail.set(false));
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2601,6 +2611,29 @@ impl UdpMask {
 }
 
 /// One datagram socket: a relay or an obfuscation below changes no handshake, frame or stream above, so the hops live here.
+#[cfg(test)]
+thread_local! {
+    static REBIND_PAUSE: std::cell::RefCell<
+        Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn pause_rebind_after_arm() {
+    REBIND_PAUSE.with(|slot| {
+        let pause = slot.borrow().as_ref().cloned();
+        if let Some(pause) = pause {
+            let (lock, cvar) = &*pause;
+            let mut paused = lock.lock().expect("rebind pause");
+            *paused = true;
+            cvar.notify_all();
+            while *paused {
+                paused = cvar.wait(paused).expect("rebind pause");
+            }
+        }
+    });
+}
+
 pub(crate) struct Datagram {
     sock: UdpSocket,
     relay: Option<Relay>,
@@ -3901,6 +3934,8 @@ impl Datagram {
         if let Some(Some(timeout)) = *armed {
             sock.set_read_timeout(Some(timeout))?;
         }
+        #[cfg(test)]
+        pause_rebind_after_arm();
         let mut rebound = self
             .rebound
             .lock()
@@ -5228,11 +5263,21 @@ fn build_pooled(dial: &QuicDial) -> Option<PooledConn> {
 }
 
 fn build_pooled_within(dial: &QuicDial, budget: Duration) -> Option<PooledConn> {
-    let roots = dial.roots.as_deref().unwrap_or(&[]);
     let built = crate::foxy::debug_on().then(Instant::now);
     // One attempt per resolved address: the first answer is not always the reachable one.
     let peers = crate::proxy::resolve_edge_addrs(&dial.address, dial.port)?;
     let resolved = built.map(|_| Instant::now());
+    build_pooled_peers_within(dial, budget, peers, built, resolved)
+}
+
+fn build_pooled_peers_within(
+    dial: &QuicDial,
+    budget: Duration,
+    peers: Vec<SocketAddr>,
+    built: Option<Instant>,
+    resolved: Option<Instant>,
+) -> Option<PooledConn> {
+    let roots = dial.roots.as_deref().unwrap_or(&[]);
     // One hop per connection, not per address. An HTTP hop is TCP-only: refusing beats bypassing the proxy.
     let relay = match dial.upstream.as_ref() {
         Some(proxy) if proxy.http() => return None,
@@ -9832,6 +9877,76 @@ mod tests {
         assert_eq!(wait.tv_usec, 37_000, "the 37ms arm moved with the socket");
     }
 
+    /// A rebind must hold the armed lock until the new socket is published: a timeout armed while
+    /// the move is between reading the arm and installing the socket must land on the new socket.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebind_holds_the_arm_until_the_move_is_published() {
+        use std::os::fd::AsRawFd as _;
+        let lane = Arc::new(Datagram::plain(
+            bind_datagram("127.0.0.1:0").expect("binds"),
+        ));
+        lane.set_read_timeout(Some(Duration::from_millis(37)))
+            .expect("arms");
+        let next = bind_datagram("127.0.0.1:0").expect("binds");
+        let probe = next.try_clone().expect("clones");
+        let pause = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let rebind = {
+            let lane = Arc::clone(&lane);
+            let pause = Arc::clone(&pause);
+            std::thread::spawn(move || {
+                REBIND_PAUSE.with(|slot| *slot.borrow_mut() = Some(pause));
+                let result = lane.rebind(next);
+                REBIND_PAUSE.with(|slot| *slot.borrow_mut() = None);
+                result
+            })
+        };
+        let (lock, cvar) = &*pause;
+        let mut paused = lock.lock().expect("pause");
+        while !*paused {
+            paused = cvar.wait(paused).expect("pause");
+        }
+        drop(paused);
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+        let arm = {
+            let lane = Arc::clone(&lane);
+            std::thread::spawn(move || {
+                let result = lane.set_read_timeout(Some(Duration::from_millis(99)));
+                let _ = armed_tx.send(());
+                result
+            })
+        };
+        // The fixed code holds the arm here, so this wait times out; the old code lets the arm
+        // finish while the move is paused and then installs the older wait over it.
+        let _ = armed_rx.recv_timeout(Duration::from_secs(1));
+        let (lock, cvar) = &*pause;
+        *lock.lock().expect("pause") = false;
+        cvar.notify_all();
+        rebind.join().expect("rebind joins").expect("rebinds");
+        arm.join().expect("arm joins").expect("arms");
+        let mut wait = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        // SAFETY: the descriptor is the probe's, and the option writes one timeval into `wait`.
+        let result = unsafe {
+            libc::getsockopt(
+                probe.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw mut wait).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(result, 0, "the new socket answers its timeout");
+        assert_eq!(wait.tv_sec, 0);
+        assert_eq!(
+            wait.tv_usec, 99_000,
+            "the arm made during the move landed on the old socket"
+        );
+    }
+
     /// A v2 bait and the handshake after it spend one dial budget: a path that ignores the bait
     /// must not add its own 600ms wait on top of the caller's budget.
     #[test]
@@ -9849,6 +9964,33 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(300),
             "the bait waited past the shared budget: {elapsed:?}"
+        );
+    }
+
+    /// A second resolved peer must not get a fresh handshake budget: one dial has one deadline.
+    #[test]
+    fn a_second_peer_does_not_get_a_fresh_handshake_budget() {
+        let first = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let second = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let peers = vec![
+            first.local_addr().expect("addr"),
+            second.local_addr().expect("addr"),
+        ];
+        let mut dial = test_dial(0);
+        dial.quic_v2 = true;
+        let started = Instant::now();
+        assert!(
+            build_pooled_peers_within(&dial, Duration::from_millis(50), peers, None, None)
+                .is_none()
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(45),
+            "the dial did not wait out its budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "a second peer got a fresh handshake budget: {elapsed:?}"
         );
     }
 
@@ -9927,7 +10069,15 @@ mod tests {
             Arc::ptr_eq(&installed.conn, &first.conn),
             "the live lane was kept"
         );
+        pool().inner.lock().expect("pool").remove(&key);
+    }
+
+    /// A lane that has spent its lifetime grant cannot be ridden, so the fresh dial replaces it.
+    #[test]
+    fn installing_a_lane_replaces_a_spent_one() {
+        let dial = test_dial(3);
         let spent = test_pooled(&dial, 4 * MAX_FLOWS_ON_LANE);
+        let key = spent.key.as_ref().clone();
         pool()
             .inner
             .lock()
@@ -9938,6 +10088,32 @@ mod tests {
         assert!(
             Arc::ptr_eq(&installed.conn, &fresh.conn),
             "a spent lane is replaced by the fresh dial"
+        );
+        pool().inner.lock().expect("pool").remove(&key);
+    }
+
+    /// A lane the edge has already closed cannot be ridden, so the fresh dial replaces it.
+    #[test]
+    fn installing_a_lane_replaces_a_closed_one() {
+        let dial = test_dial(4);
+        let closed = test_pooled(&dial, 0);
+        closed
+            .conn
+            .lock()
+            .expect("conn")
+            .close(false, 0, b"gone")
+            .expect("closes");
+        let key = closed.key.as_ref().clone();
+        pool()
+            .inner
+            .lock()
+            .expect("pool")
+            .insert(key.clone(), closed);
+        let fresh = test_pooled(&dial, 0);
+        let installed = install_lane(fresh.clone());
+        assert!(
+            Arc::ptr_eq(&installed.conn, &fresh.conn),
+            "a closed lane is replaced by the fresh dial"
         );
         pool().inner.lock().expect("pool").remove(&key);
     }
@@ -10043,6 +10219,23 @@ mod tests {
         assert!(
             !path.exists(),
             "a refused name did not leave its file behind"
+        );
+    }
+
+    /// A stage that fails after creating its file must remove the partial file, and on Windows
+    /// the file handle must be dropped before the removal or the removal fails.
+    #[test]
+    fn a_failed_stage_removes_the_partial_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-quic-test-{}-stage-fail.pem",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        STAGE_FAIL_AFTER_OPEN.with(|fail| fail.set(true));
+        assert!(stage_at(&path, b"bundle").is_none());
+        assert!(
+            !path.exists(),
+            "a failed stage left its partial file behind"
         );
     }
 }
