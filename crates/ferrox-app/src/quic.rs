@@ -9549,4 +9549,20 @@ mod tests {
             "the routing key copied the DCID out of the packet"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_a_non_utf8_name_leaves_no_partial_file() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut name = format!("ferrox-quic-test-{}-raw-", std::process::id()).into_bytes();
+        name.push(0xff);
+        name.extend_from_slice(b".pem");
+        let path = std::env::temp_dir().join(std::ffi::OsString::from_vec(name));
+        let _ = std::fs::remove_file(&path);
+        assert!(stage_at(&path, b"bundle").is_none());
+        assert!(
+            !path.exists(),
+            "a refused name did not leave its file behind"
+        );
+    }
 }
