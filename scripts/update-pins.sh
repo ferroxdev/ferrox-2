@@ -5,7 +5,57 @@ cd "$(dirname "$0")/.."
 
 pins_file="upstream/pins.toml"
 open_pr=0
-[[ "${1:-}" == "--pr" ]] && open_pr=1
+selftest=0
+case "${1:-}" in
+  --pr) open_pr=1 ;;
+  --selftest) selftest=1 ;;
+esac
+
+remote_tip() {
+  case "$1" in
+    -* | ext::*) return 1 ;;
+  esac
+  git ls-remote -- "$1" "refs/heads/$2" 2>/dev/null | cut -f1 || true
+}
+
+selftest() {
+  local root src tip marker bad
+  root="$(mktemp -d)"
+  src="$root/src"
+  git init --quiet "$src"
+  git -C "$src" config user.email selftest@ferrox.invalid
+  git -C "$src" config user.name selftest
+  echo one >"$src/file.txt"
+  git -C "$src" add file.txt
+  git -C "$src" commit --quiet -m one
+  git -C "$src" branch -M main
+  tip="$(git -C "$src" rev-parse HEAD)"
+  if [[ "$(remote_tip "$src" main)" != "$tip" ]]; then
+    rm -rf "$root"
+    echo "::error::self-test: a local repo did not resolve"
+    return 1
+  fi
+  marker="$root/injected"
+  bad="--upload-pack=sh -c 'touch $marker'"
+  if [[ -n "$(remote_tip "$bad" main)" ]] || [[ -e "$marker" ]]; then
+    rm -rf "$root"
+    echo "::error::self-test: a repo that reads as a git option was executed"
+    return 1
+  fi
+  bad="ext::sh -c 'touch $marker'"
+  if [[ -n "$(remote_tip "$bad" main)" ]] || [[ -e "$marker" ]]; then
+    rm -rf "$root"
+    echo "::error::self-test: the ext transport was executed"
+    return 1
+  fi
+  rm -rf "$root"
+  echo "ok: self-test — update-pins never lets a repo string become a git option or transport command"
+}
+
+if [[ "$selftest" -eq 1 ]]; then
+  selftest
+  exit $?
+fi
 
 if [[ ! -f "$pins_file" ]]; then
   echo "::error::$pins_file not found"
@@ -37,7 +87,7 @@ for entry in "${entries[@]}"; do
     continue
   fi
 
-  tip="$(git ls-remote "$repo" "refs/heads/$branch" 2>/dev/null | cut -f1 || true)"
+  tip="$(remote_tip "$repo" "$branch")"
   if [[ -z "$tip" ]]; then
     echo "::warning::$name: could not read refs/heads/$branch from $repo; leaving it alone"
     continue

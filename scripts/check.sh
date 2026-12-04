@@ -86,6 +86,10 @@ if [[ $fast == 0 ]]; then
   ./scripts/claim-target.sh --selftest
   ./scripts/count-ops.sh --selftest
 
+  step "upstream pin selftests"
+  ./scripts/fetch-upstream.sh --selftest
+  ./scripts/update-pins.sh --selftest
+
   step "psiphon config map"
   python3 scripts/check-psiphon-parity.py --selftest
   python3 scripts/check-psiphon-parity.py

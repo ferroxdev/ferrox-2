@@ -12526,6 +12526,25 @@ mod tests {
     }
 
     #[test]
+    fn an_ip_or_domain_validates_only_the_member_that_wins() {
+        let replaced_domain = message(&[bytes_field(2, &[0xff]), bytes_field(1, &[127, 0, 0, 1])]);
+        assert_eq!(
+            ip_or_domain(&replaced_domain).expect("the ip replaced the bad domain"),
+            "127.0.0.1"
+        );
+        let replaced_ip = message(&[bytes_field(1, &[1, 2, 3]), bytes_field(2, b"example.test")]);
+        assert_eq!(
+            ip_or_domain(&replaced_ip).expect("the domain replaced the bad address"),
+            "example.test"
+        );
+        let bad_last = message(&[bytes_field(1, &[127, 0, 0, 1]), bytes_field(2, &[0xff])]);
+        assert!(
+            ip_or_domain(&bad_last).is_err(),
+            "the winning member is not utf-8"
+        );
+    }
+
+    #[test]
     fn a_varint_tenth_byte_cannot_carry_payload_bits() {
         let mut overflowing = vec![0xff; 9];
         overflowing.push(0x7f);
