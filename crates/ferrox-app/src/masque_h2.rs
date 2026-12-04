@@ -1698,7 +1698,7 @@ impl Session {
             self.reply(wire, id, 503, false);
             return;
         };
-        let (sender, outgoing) = mpsc::sync_channel::<Vec<u8>>(masque::QUEUE);
+        let (sender, outgoing) = mpsc::sync_channel::<Vec<u8>>(masque::H2_INBOX);
         let queue = masque::TunnelQueue::new(sender, None);
         let Some(granted) = masque::register(&self.shared, &addrs, &queue) else {
             masque::release(&self.shared, &addrs);
