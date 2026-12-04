@@ -12502,6 +12502,32 @@ mod tests {
         let mut reader = Reader::new(&largest, "test");
         assert_eq!(reader.varint().expect("u64 max"), u64::MAX);
     }
+
+    #[test]
+    fn a_fragment_range_with_only_a_maximum_is_rejected() {
+        let lengths = message(&[varint_field(10, 4)]);
+        assert!(
+            fragment_stage(&lengths).is_err(),
+            "a maximum with no matching minimum cannot be paired"
+        );
+        let delays = message(&[varint_field(12, 9)]);
+        assert!(fragment_stage(&delays).is_err());
+        let matched = message(&[varint_field(9, 1), varint_field(10, 4)]);
+        assert!(fragment_stage(&matched).is_ok());
+    }
+
+    #[test]
+    fn an_overwide_port_range_is_refused_before_it_is_expanded() {
+        let range = message(&[varint_field(1, 1), varint_field(2, u64::from(u16::MAX))]);
+        let list = message(&[bytes_field(1, &range)]);
+        let (result, counts) = ferrox_core::alloc_count::measure(|| port_list(&list));
+        assert!(result.is_err(), "a 65535-port fan-out is refused");
+        assert!(
+            counts.bytes < 1024,
+            "the refusal must not build the range first: {} bytes allocated",
+            counts.bytes
+        );
+    }
 }
 
 #[cfg(test)]
@@ -12553,31 +12579,5 @@ mod hex_cost {
     fn the_hex_old_costs_the_table() {
         let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
         assert_eq!(hex_old(&bytes, 4), 64);
-    }
-
-    #[test]
-    fn a_fragment_range_with_only_a_maximum_is_rejected() {
-        let lengths = message(&[varint_field(10, 4)]);
-        assert!(
-            fragment_stage(&lengths).is_err(),
-            "a maximum with no matching minimum cannot be paired"
-        );
-        let delays = message(&[varint_field(12, 9)]);
-        assert!(fragment_stage(&delays).is_err());
-        let matched = message(&[varint_field(9, 1), varint_field(10, 4)]);
-        assert!(fragment_stage(&matched).is_ok());
-    }
-
-    #[test]
-    fn an_overwide_port_range_is_refused_before_it_is_expanded() {
-        let range = message(&[varint_field(1, 1), varint_field(2, u64::from(u16::MAX))]);
-        let list = message(&[bytes_field(1, &range)]);
-        let (result, counts) = ferrox_core::alloc_count::measure(|| port_list(&list));
-        assert!(result.is_err(), "a 65535-port fan-out is refused");
-        assert!(
-            counts.bytes < 1024,
-            "the refusal must not build the range first: {} bytes allocated",
-            counts.bytes
-        );
     }
 }
