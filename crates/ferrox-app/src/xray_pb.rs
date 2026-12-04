@@ -2804,10 +2804,10 @@ fn fragment_stage(bytes: &[u8]) -> Result<(&'static str, Json), String> {
     if !packets.is_empty() {
         pairs.push(("packets", Json::Str(packets)));
     }
-    if !lengths_min.is_empty() {
+    if !lengths_min.is_empty() || !lengths_max.is_empty() {
         pairs.push(("lengths", Json::Arr(range_pairs(lengths_min, lengths_max)?)));
     }
-    if !delays_min.is_empty() {
+    if !delays_min.is_empty() || !delays_max.is_empty() {
         pairs.push(("delays", Json::Arr(range_pairs(delays_min, delays_max)?)));
     }
     if split_min != 0 || split_max != 0 {
@@ -3508,6 +3508,15 @@ fn port_list(bytes: &[u8]) -> Result<Vec<u16>, String> {
                 if from > to {
                     return Err(format!(
                         "xray.common.net.PortList: the range {from}-{to} counts down"
+                    ));
+                }
+                let width = u32::from(to) - u32::from(from) + 1;
+                let room = MAX_PORT_RANGE
+                    .saturating_sub(u32::try_from(ports.len()).unwrap_or(MAX_PORT_RANGE));
+                if width > room {
+                    return Err(format!(
+                        "xray.common.net.PortList: {} ports is a wider fan-out than {MAX_PORT_RANGE} binds",
+                        u64::from(width) + u64::try_from(ports.len()).unwrap_or(0)
                     ));
                 }
                 ports.extend(from..=to);
@@ -12527,6 +12536,32 @@ mod tests {
         largest.push(0x01);
         let mut reader = Reader::new(&largest, "test");
         assert_eq!(reader.varint().expect("u64 max"), u64::MAX);
+    }
+
+    #[test]
+    fn a_fragment_range_with_only_a_maximum_is_rejected() {
+        let lengths = message(&[varint_field(10, 4)]);
+        assert!(
+            fragment_stage(&lengths).is_err(),
+            "a maximum with no matching minimum cannot be paired"
+        );
+        let delays = message(&[varint_field(12, 9)]);
+        assert!(fragment_stage(&delays).is_err());
+        let matched = message(&[varint_field(9, 1), varint_field(10, 4)]);
+        assert!(fragment_stage(&matched).is_ok());
+    }
+
+    #[test]
+    fn an_overwide_port_range_is_refused_before_it_is_expanded() {
+        let range = message(&[varint_field(1, 1), varint_field(2, u64::from(u16::MAX))]);
+        let list = message(&[bytes_field(1, &range)]);
+        let (result, counts) = ferrox_core::alloc_count::measure(|| port_list(&list));
+        assert!(result.is_err(), "a 65535-port fan-out is refused");
+        assert!(
+            counts.bytes < 1024,
+            "the refusal must not build the range first: {} bytes allocated",
+            counts.bytes
+        );
     }
 }
 

@@ -893,7 +893,7 @@ fn send_message(
         } else {
             plan.continuation
         });
-        wire::encode_fragment(
+        if wire::encode_fragment(
             association,
             packet,
             plan.total,
@@ -901,7 +901,11 @@ fn send_message(
             address,
             &left[..take],
             frame,
-        );
+        )
+        .is_err()
+        {
+            break;
+        }
         if conn.dgram_send(&frame[..]).is_err() {
             quic::flush_egress(conn, sock);
             if conn.dgram_send(&frame[..]).is_err() {
@@ -919,11 +923,13 @@ fn queue_stream(
     address: &[u8],
     payload: &[u8],
 ) {
-    if pending.len() >= MAX_PENDING {
+    if pending.len() >= MAX_PENDING || payload.len() > usize::from(u16::MAX) {
         return;
     }
     let mut data = Vec::with_capacity(12 + address.len() + payload.len());
-    wire::encode_fragment(association, packet, 1, 0, address, payload, &mut data);
+    if wire::encode_fragment(association, packet, 1, 0, address, payload, &mut data).is_err() {
+        return;
+    }
     pending.push(Pending {
         id: None,
         data: data.into(),
@@ -3198,7 +3204,7 @@ mod tests {
             b"third".as_slice(),
         ] {
             let mut frame = Vec::new();
-            wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
+            let _ = wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
             run.extend_from_slice(&frame);
         }
         let shared = run.clone();
@@ -3234,7 +3240,7 @@ mod tests {
         let mut run = Vec::new();
         for payload in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
             let mut frame = Vec::new();
-            wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
+            let _ = wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
             run.extend_from_slice(&frame);
             frames.push(frame);
         }
@@ -3269,7 +3275,7 @@ mod tests {
         let mut run = Vec::new();
         for payload in [b"first".as_slice(), b"second".as_slice()] {
             let mut frame = Vec::new();
-            wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
+            let _ = wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
             run.extend_from_slice(&frame);
         }
         let (mut inner, _done) = empty_inner();
@@ -3295,7 +3301,7 @@ mod tests {
         let mut run = Vec::new();
         for payload in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
             let mut frame = Vec::new();
-            wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
+            let _ = wire::encode_fragment(1, 2, 1, 0, &address, payload, &mut frame);
             run.extend_from_slice(&frame);
         }
         let mut out = Vec::new();
@@ -3324,7 +3330,7 @@ mod tests {
     fn a_uni_run_keeps_only_the_partial_tail() {
         let address = wire::address_port("127.0.0.1", 9).expect("an address");
         let mut frame = Vec::new();
-        wire::encode_fragment(1, 2, 1, 0, &address, b"whole", &mut frame);
+        let _ = wire::encode_fragment(1, 2, 1, 0, &address, b"whole", &mut frame);
         let mut run = frame.clone();
         run.extend_from_slice(&frame[..7]);
         let mut out = Vec::new();
@@ -3357,7 +3363,7 @@ mod tests {
         let address = wire::address_port(&name, 9).expect("an address");
         let payload = vec![7u8; MAX_PACKET_PAYLOAD];
         let mut frame = Vec::new();
-        wire::encode_fragment(1, 2, 1, 0, &address, &payload, &mut frame);
+        let _ = wire::encode_fragment(1, 2, 1, 0, &address, &payload, &mut frame);
         assert!(
             frame.len() <= MAX_UNI_COMMAND,
             "{} > {}",
@@ -3367,6 +3373,22 @@ mod tests {
         let packet = wire::parse_packet(&frame).expect("the frame parses");
         assert_eq!(packet.payload.len(), MAX_PACKET_PAYLOAD);
         assert_eq!(packet.destination.expect("a destination").1, 9);
+    }
+
+    #[test]
+    fn an_oversized_datagram_is_not_queued() {
+        let mut pending = Vec::new();
+        queue_stream(
+            &mut pending,
+            1,
+            2,
+            &[],
+            &vec![0u8; usize::from(u16::MAX) + 1],
+        );
+        assert!(
+            pending.is_empty(),
+            "a payload that cannot name its length is refused, not truncated"
+        );
     }
 
     #[test]
@@ -3786,7 +3808,7 @@ mod tests {
         assert!(idle(&sink), "an idle stamp this old is stale");
         let address = wire::address_port("127.0.0.1", 9).expect("an address");
         let mut frame = Vec::new();
-        wire::encode_fragment(1, 2, 1, 0, &address, b"hello", &mut frame);
+        let _ = wire::encode_fragment(1, 2, 1, 0, &address, b"hello", &mut frame);
         let packet = wire::parse_packet(&frame).expect("a packet");
         let mut head = Vec::new();
         client_reply(&packet, &mut HashMap::new(), &sink, &mut head);

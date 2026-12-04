@@ -61,7 +61,7 @@ impl<'a> Address<'a> {
         }
     }
 
-    pub fn encode_into(self, out: &mut Vec<u8>) {
+    pub fn encode_into(self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         match self {
             Self::V4(octets) => {
                 out.push(1);
@@ -72,11 +72,16 @@ impl<'a> Address<'a> {
                 out.extend_from_slice(&octets);
             }
             Self::Name(bytes) => {
+                if bytes.is_empty() {
+                    return Err(FrameError::EmptyName);
+                }
+                let len = u8::try_from(bytes.len()).map_err(|_| FrameError::NameTooLong)?;
                 out.push(0);
-                out.push(bytes.len() as u8);
+                out.push(len);
                 out.extend_from_slice(bytes);
             }
         }
+        Ok(())
     }
 
     pub fn take(data: &'a [u8], at: &mut usize) -> Result<Self, FrameError> {
@@ -197,7 +202,7 @@ pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), Fr
     let address = Address::of(host).ok_or(FrameError::EmptyName)?;
     out.reserve(2 + address.wire_len() + 2);
     out.extend_from_slice(&[VERSION, CONNECT]);
-    address.encode_into(out);
+    address.encode_into(out)?;
     out.extend_from_slice(&port.to_be_bytes());
     Ok(())
 }
@@ -221,8 +226,8 @@ pub fn fragment_plan(max: usize, address_len: usize, payload_len: usize) -> Opti
     if max <= first_overhead || max <= 11 {
         return None;
     }
-    let first = max - first_overhead;
-    let continuation = max - 11;
+    let first = (max - first_overhead).min(usize::from(u16::MAX));
+    let continuation = (max - 11).min(usize::from(u16::MAX));
     let total = if payload_len <= first {
         1
     } else {
@@ -244,27 +249,29 @@ pub fn encode_fragment(
     address: &[u8],
     payload: &[u8],
     out: &mut Vec<u8>,
-) {
+) -> Result<(), FrameError> {
+    let payload_len = u16::try_from(payload.len()).map_err(|_| FrameError::TooManyFragments)?;
     out.clear();
     out.extend_from_slice(&[VERSION, PACKET]);
     out.extend_from_slice(&association.to_be_bytes());
     out.extend_from_slice(&packet.to_be_bytes());
     out.push(total);
     out.push(index);
-    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(&payload_len.to_be_bytes());
     if index == 0 {
         out.extend_from_slice(address);
     } else {
         out.push(CONTINUATION);
     }
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 #[must_use]
 pub fn address_port(host: &str, port: u16) -> Option<Vec<u8>> {
     let address = Address::of(host)?;
     let mut out = Vec::with_capacity(address.wire_len() + 2);
-    address.encode_into(&mut out);
+    address.encode_into(&mut out).ok()?;
     out.extend_from_slice(&port.to_be_bytes());
     Some(out)
 }
@@ -328,17 +335,17 @@ mod tests {
     #[test]
     fn the_three_address_families_match_the_wire() {
         let mut out = Vec::new();
-        Address::V4([192, 0, 2, 1]).encode_into(&mut out);
+        let _ = Address::V4([192, 0, 2, 1]).encode_into(&mut out);
         assert_eq!(out, [1, 192, 0, 2, 1]);
 
         out.clear();
-        Address::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        let _ = Address::V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
             .encode_into(&mut out);
         assert_eq!(out[0], 2);
         assert_eq!(out.len(), 17);
 
         out.clear();
-        Address::Name(b"dns.example").encode_into(&mut out);
+        let _ = Address::Name(b"dns.example").encode_into(&mut out);
         assert_eq!(&out[..2], &[0, 11]);
         assert_eq!(&out[2..], b"dns.example");
     }
@@ -348,7 +355,7 @@ mod tests {
         for host in ["192.0.2.53", "2001:db8::1", "dns.example", "localhost"] {
             let address = Address::of(host).expect("an address");
             let mut out = Vec::new();
-            address.encode_into(&mut out);
+            let _ = address.encode_into(&mut out);
             let mut at = 0;
             assert_eq!(Address::take(&out, &mut at), Ok(address));
             assert_eq!(at, out.len());
@@ -377,7 +384,7 @@ mod tests {
         let plan = fragment_plan(28, address.len(), 32).expect("a plan");
         assert!(plan.total > 1);
         let mut frame = Vec::new();
-        encode_fragment(7, 9, plan.total, 0, &address, &[1, 2, 3], &mut frame);
+        let _ = encode_fragment(7, 9, plan.total, 0, &address, &[1, 2, 3], &mut frame);
         let packet = parse_packet(&frame).expect("a packet");
         assert_eq!((packet.association, packet.packet), (7, 9));
         assert_eq!(
@@ -386,7 +393,7 @@ mod tests {
         );
         assert_eq!(packet.payload, [1, 2, 3]);
 
-        encode_fragment(7, 9, plan.total, 1, &address, &[4], &mut frame);
+        let _ = encode_fragment(7, 9, plan.total, 1, &address, &[4], &mut frame);
         let packet = parse_packet(&frame).expect("a continuation");
         assert_eq!(packet.destination, None);
         frame[10] = 0;
@@ -401,7 +408,7 @@ mod tests {
             let address = address_port(host, 443).expect("an address");
             for index in [0, 1] {
                 let mut frame = Vec::new();
-                encode_fragment(1, 2, 2, index, &address, &[7u8; 32], &mut frame);
+                let _ = encode_fragment(1, 2, 2, index, &address, &[7u8; 32], &mut frame);
                 for end in 0..frame.len() {
                     assert_eq!(
                         parse_packet_prefix(&frame[..end]),
@@ -417,9 +424,9 @@ mod tests {
     fn a_prefix_stops_at_the_first_frame_boundary() {
         let address = address_port("192.0.2.1", 53).expect("an address");
         let mut first = Vec::new();
-        encode_fragment(1, 2, 1, 0, &address, b"first", &mut first);
+        let _ = encode_fragment(1, 2, 1, 0, &address, b"first", &mut first);
         let mut second = Vec::new();
-        encode_fragment(1, 2, 1, 0, &address, b"second", &mut second);
+        let _ = encode_fragment(1, 2, 1, 0, &address, b"second", &mut second);
         let first_len = first.len();
         let second_len = second.len();
         first.extend_from_slice(&second);
@@ -436,7 +443,7 @@ mod tests {
     fn a_packet_with_trailing_bytes_is_refused() {
         let address = address_port("192.0.2.1", 53).expect("an address");
         let mut frame = Vec::new();
-        encode_fragment(1, 2, 1, 0, &address, b"x", &mut frame);
+        let _ = encode_fragment(1, 2, 1, 0, &address, b"x", &mut frame);
         frame.push(0);
         assert_eq!(parse_packet(&frame), Err(FrameError::Trailing));
     }
@@ -456,11 +463,56 @@ mod tests {
             } else {
                 plan.continuation
             });
-            encode_fragment(1, 2, plan.total, index, &address, &left[..take], &mut frame);
+            let _ = encode_fragment(1, 2, plan.total, index, &address, &left[..take], &mut frame);
             assert!(frame.len() <= 28);
             sent += parse_packet(&frame).expect("a fragment").payload.len();
             left = &left[take..];
         }
         assert_eq!(sent, payload.len());
+    }
+
+    #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
+    fn an_invalid_name_is_refused_before_it_changes_the_wire() {
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(Address::Name(&[]).encode_into(&mut out));
+        assert_eq!(out, [0xaa, 0xbb], "an empty name leaves the wire untouched");
+
+        let long = [b'a'; MAX_ADDRESS + 1];
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(Address::Name(&long).encode_into(&mut out));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized name leaves the wire untouched"
+        );
+    }
+
+    #[test]
+    fn a_fragment_plan_never_names_more_than_a_u16_payload() {
+        let plan = fragment_plan(70_000, 0, 70_000).expect("a plan");
+        assert!(u16::try_from(plan.first).is_ok());
+        assert!(u16::try_from(plan.continuation).is_ok());
+    }
+
+    #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
+    fn an_oversized_fragment_is_refused_before_it_changes_the_wire() {
+        let payload = vec![0u8; usize::from(u16::MAX) + 1];
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_fragment(1, 2, 2, 0, &[], &payload, &mut out));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized payload leaves the wire untouched"
+        );
     }
 }

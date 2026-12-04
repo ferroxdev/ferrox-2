@@ -18940,7 +18940,7 @@ fn serve_hysteria_v1_flow(mut flow: crate::hysteria::Flow, host: &str, port: u16
         .and_then(|mut it| it.next())
     else {
         let mut reply = Vec::with_capacity(8);
-        ferrox_core::hysteria_v1::encode_server_response(
+        let _ = ferrox_core::hysteria_v1::encode_server_response(
             &ferrox_core::hysteria_v1::ServerResponse {
                 ok: false,
                 udp_session_id: 0,
@@ -18954,7 +18954,7 @@ fn serve_hysteria_v1_flow(mut flow: crate::hysteria::Flow, host: &str, port: u16
     };
     let Some(uplink) = dial_or_report(&target) else {
         let mut reply = Vec::with_capacity(8);
-        ferrox_core::hysteria_v1::encode_server_response(
+        let _ = ferrox_core::hysteria_v1::encode_server_response(
             &ferrox_core::hysteria_v1::ServerResponse {
                 ok: false,
                 udp_session_id: 0,
@@ -18967,7 +18967,7 @@ fn serve_hysteria_v1_flow(mut flow: crate::hysteria::Flow, host: &str, port: u16
         return;
     };
     let mut reply = Vec::with_capacity(8);
-    ferrox_core::hysteria_v1::encode_server_response(
+    let _ = ferrox_core::hysteria_v1::encode_server_response(
         &ferrox_core::hysteria_v1::ServerResponse {
             ok: true,
             udp_session_id: 0,

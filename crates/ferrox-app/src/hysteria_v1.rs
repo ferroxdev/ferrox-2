@@ -161,7 +161,8 @@ fn connect(dial: &Dial) -> Option<Session> {
             auth: dial.config.auth.as_bytes(),
         },
         &mut hello,
-    );
+    )
+    .ok()?;
     if !send_all(&session, 0, &hello) {
         return None;
     }
@@ -205,7 +206,8 @@ fn open_flow(session: &Session, stream: u64, host: &str, port: u16) -> Option<Fl
         },
         &[],
         &mut request,
-    );
+    )
+    .ok()?;
     let (drive, wake) = match session.driver.as_ref() {
         Some(driver) if driver.running() => (false, Some(driver.register(stream))),
         _ => (true, None),
@@ -476,7 +478,8 @@ fn open_udp_flow(session: &Session, host: &str, port: u16) -> Option<(Flow, u32)
         },
         &[],
         &mut request,
-    );
+    )
+    .ok()?;
     if !send_all(session, FIRST_FLOW_STREAM, &request) {
         return None;
     }
@@ -912,8 +915,10 @@ fn answer_hello(
             message: if ok { b"" } else { b"auth error" },
         },
         &mut reply,
-    );
-    conn.stream_send(0, &reply, true).is_ok() && ok
+    )
+    .is_ok()
+        && conn.stream_send(0, &reply, true).is_ok()
+        && ok
 }
 
 fn read_request(flow: &mut Flow, deadline: Instant) -> Option<(bool, String, u16)> {
@@ -1089,14 +1094,18 @@ fn udp_reader(
 
 fn serve_udp_stream(mut flow: Flow, next_udp: u32, lane: &Arc<Mutex<UdpLane>>) {
     let mut response = Vec::with_capacity(8);
-    wire::encode_server_response(
+    if wire::encode_server_response(
         &wire::ServerResponse {
             ok: true,
             udp_session_id: next_udp,
             message: b"",
         },
         &mut response,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     if let Ok(mut lane) = lane.lock() {
         lane.sessions.insert(next_udp);
     } else {
@@ -1905,7 +1914,7 @@ mod tests {
     fn a_hello_chunk_is_kept_to_the_cap_and_a_late_one_is_dropped() {
         assert_eq!(HEAD_CAP, u16::MAX as usize + 19, "the documented cap");
         let mut header = Vec::new();
-        wire::encode_client_hello(
+        let _ = wire::encode_client_hello(
             &wire::ClientHello {
                 send_bps: 1,
                 recv_bps: 1,
@@ -1915,7 +1924,7 @@ mod tests {
         );
         let auth = vec![7u8; HEAD_CAP - header.len()];
         let mut encoded = Vec::new();
-        wire::encode_client_hello(
+        let _ = wire::encode_client_hello(
             &wire::ClientHello {
                 send_bps: 1,
                 recv_bps: 1,
@@ -1943,7 +1952,7 @@ mod tests {
     fn a_v1_session_carries_a_tcp_echo() {
         // Loopback coverage lives with the proxy's dispatch test; this only pins the module's own request framing.
         let mut request = Vec::new();
-        wire::encode_client_request(
+        let _ = wire::encode_client_request(
             &wire::ClientRequest {
                 udp: false,
                 host: "localhost",

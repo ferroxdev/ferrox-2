@@ -107,12 +107,14 @@ fn take_u64(packet: &[u8], at: &mut usize) -> Result<u64, RequestError> {
     ]))
 }
 
-pub fn encode_client_hello(hello: &ClientHello<'_>, out: &mut Vec<u8>) {
+pub fn encode_client_hello(hello: &ClientHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
+    let auth_len = u16::try_from(hello.auth.len()).map_err(|_| RequestError::Invalid)?;
     out.push(PROTOCOL_VERSION);
     out.extend_from_slice(&hello.send_bps.to_be_bytes());
     out.extend_from_slice(&hello.recv_bps.to_be_bytes());
-    out.extend_from_slice(&(hello.auth.len() as u16).to_be_bytes());
+    out.extend_from_slice(&auth_len.to_be_bytes());
     out.extend_from_slice(hello.auth);
+    Ok(())
 }
 
 /// Read the version byte, the rates and the credential; `used` is the bytes consumed, so a caller can hand the rest of the stream to the flow that follows.
@@ -142,12 +144,14 @@ pub fn decode_client_hello(packet: &[u8]) -> Result<(ClientHello<'_>, usize), Re
     ))
 }
 
-pub fn encode_server_hello(hello: &ServerHello<'_>, out: &mut Vec<u8>) {
+pub fn encode_server_hello(hello: &ServerHello<'_>, out: &mut Vec<u8>) -> Result<(), RequestError> {
+    let message_len = u16::try_from(hello.message.len()).map_err(|_| RequestError::Invalid)?;
     out.push(u8::from(hello.ok));
     out.extend_from_slice(&hello.send_bps.to_be_bytes());
     out.extend_from_slice(&hello.recv_bps.to_be_bytes());
-    out.extend_from_slice(&(hello.message.len() as u16).to_be_bytes());
+    out.extend_from_slice(&message_len.to_be_bytes());
     out.extend_from_slice(hello.message);
+    Ok(())
 }
 
 pub fn decode_server_hello(packet: &[u8]) -> Result<(ServerHello<'_>, usize), RequestError> {
@@ -171,12 +175,18 @@ pub fn decode_server_hello(packet: &[u8]) -> Result<(ServerHello<'_>, usize), Re
     ))
 }
 
-pub fn encode_client_request(request: &ClientRequest<'_>, payload: &[u8], out: &mut Vec<u8>) {
+pub fn encode_client_request(
+    request: &ClientRequest<'_>,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), RequestError> {
+    let host_len = u16::try_from(request.host.len()).map_err(|_| RequestError::Invalid)?;
     out.push(u8::from(request.udp));
-    out.extend_from_slice(&(request.host.len() as u16).to_be_bytes());
+    out.extend_from_slice(&host_len.to_be_bytes());
     out.extend_from_slice(request.host.as_bytes());
     out.extend_from_slice(&request.port.to_be_bytes());
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 /// Read a request and report how many bytes it took; the stream payload follows it untouched.
@@ -196,11 +206,16 @@ pub fn decode_client_request(packet: &[u8]) -> Result<(ClientRequest<'_>, usize)
     Ok((ClientRequest { udp, host, port }, at))
 }
 
-pub fn encode_server_response(response: &ServerResponse<'_>, out: &mut Vec<u8>) {
+pub fn encode_server_response(
+    response: &ServerResponse<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), RequestError> {
+    let message_len = u16::try_from(response.message.len()).map_err(|_| RequestError::Invalid)?;
     out.push(u8::from(response.ok));
     out.extend_from_slice(&response.udp_session_id.to_be_bytes());
-    out.extend_from_slice(&(response.message.len() as u16).to_be_bytes());
+    out.extend_from_slice(&message_len.to_be_bytes());
     out.extend_from_slice(response.message);
+    Ok(())
 }
 
 pub fn decode_server_response(packet: &[u8]) -> Result<(ServerResponse<'_>, usize), RequestError> {
@@ -389,7 +404,6 @@ impl Defrag {
             return Err(RequestError::Invalid);
         }
         if message.frags == 1 {
-            self.reset();
             return Ok(Some(*message));
         }
         if self.slots.is_empty() || self.packet != message.packet || self.session != message.session
@@ -572,7 +586,7 @@ mod tests {
     #[test]
     fn a_client_hello_is_the_exact_bytes_the_reference_emits() {
         let mut out = Vec::new();
-        encode_client_hello(
+        let _ = encode_client_hello(
             &ClientHello {
                 send_bps: 0x0102_0304_0506_0708,
                 recv_bps: 0x1112_1314_1516_1718,
@@ -597,7 +611,7 @@ mod tests {
     #[test]
     fn a_server_hello_and_response_are_the_exact_bytes_the_reference_emits() {
         let mut hello = Vec::new();
-        encode_server_hello(
+        let _ = encode_server_hello(
             &ServerHello {
                 ok: true,
                 send_bps: 7,
@@ -611,7 +625,7 @@ mod tests {
             [1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0]
         );
         let mut response = Vec::new();
-        encode_server_response(
+        let _ = encode_server_response(
             &ServerResponse {
                 ok: true,
                 udp_session_id: 0x0102_0304,
@@ -625,7 +639,7 @@ mod tests {
     #[test]
     fn a_client_request_is_the_exact_bytes_the_reference_emits() {
         let mut tcp = Vec::new();
-        encode_client_request(
+        let _ = encode_client_request(
             &ClientRequest {
                 udp: false,
                 host: "example.org",
@@ -646,7 +660,7 @@ mod tests {
         assert_eq!(request.host, "example.org");
         assert_eq!(request.port, 443);
         let mut udp = Vec::new();
-        encode_client_request(
+        let _ = encode_client_request(
             &ClientRequest {
                 udp: true,
                 host: "",
@@ -926,5 +940,114 @@ mod tests {
         let mut wire = out;
         let plain = xplus.deobfuscate_in_place(&mut wire).expect("unmasks");
         assert_eq!(&wire[..plain], b"HelloWorld");
+    }
+
+    #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
+    fn an_oversized_field_is_refused_before_it_changes_the_wire() {
+        let auth = vec![0u8; MAX_AUTH + 1];
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_client_hello(
+            &ClientHello {
+                send_bps: 1,
+                recv_bps: 1,
+                auth: &auth,
+            },
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized credential leaves the wire untouched"
+        );
+
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_server_hello(
+            &ServerHello {
+                ok: true,
+                send_bps: 1,
+                recv_bps: 1,
+                message: &auth,
+            },
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized server message leaves the wire untouched"
+        );
+
+        let host = "a".repeat(MAX_ADDRESS + 1);
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_client_request(
+            &ClientRequest {
+                udp: false,
+                host: &host,
+                port: 443,
+            },
+            b"",
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized request host leaves the wire untouched"
+        );
+
+        let mut out = vec![0xaa, 0xbb];
+        let _ = std::hint::black_box(encode_server_response(
+            &ServerResponse {
+                ok: true,
+                udp_session_id: 1,
+                message: &auth,
+            },
+            &mut out,
+        ));
+        assert_eq!(
+            out,
+            [0xaa, 0xbb],
+            "an oversized response leaves the wire untouched"
+        );
+    }
+
+    #[test]
+    fn a_whole_datagram_keeps_a_pending_fragment() {
+        let mut defrag = Defrag::new();
+        let mut out = Vec::new();
+        let first = UdpMessage {
+            session: 9,
+            host: "example.org",
+            port: 443,
+            packet: 7,
+            frag: 0,
+            frags: 2,
+            payload: b"a",
+        };
+        assert!(defrag.feed(&first, &mut out).expect("feeds").is_none());
+        let whole = UdpMessage {
+            frag: 0,
+            frags: 1,
+            payload: b"whole",
+            ..first
+        };
+        let passthrough = defrag
+            .feed(&whole, &mut out)
+            .expect("feeds")
+            .expect("whole");
+        assert_eq!(passthrough.payload, b"whole");
+        let second = UdpMessage {
+            frag: 1,
+            payload: b"b",
+            ..first
+        };
+        let assembled = defrag
+            .feed(&second, &mut out)
+            .expect("feeds")
+            .expect("the pending fragment completes");
+        assert_eq!(assembled.payload, b"ab");
     }
 }
