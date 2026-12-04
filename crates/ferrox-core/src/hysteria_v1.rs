@@ -943,6 +943,11 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::let_unit_value,
+        clippy::unit_arg,
+        clippy::ignored_unit_patterns
+    )]
     fn an_oversized_field_is_refused_before_it_changes_the_wire() {
         let auth = vec![0u8; MAX_AUTH + 1];
         let mut out = vec![0xaa, 0xbb];
