@@ -89,6 +89,7 @@ printf '%s %s %s %s\n' '<doc>' '<key>' '<value>' '<checker>' >> scripts/method-c
 | REALITY / TLS | [reality-tls](docs/function/reality-tls.md) | per handshake | per handshake | `UNBLESSED` | `vless-tls-raw-*` arm (CI) |
 | KCP | [kcp](docs/function/kcp.md) | 1 sendto per segment | in place, pooled | `UNBLESSED` | not measured |
 | Hex (shared encoders/decoders) | [hex](docs/function/hex.md) | 0 (in memory) | 0 (table slice) | `UNBLESSED` | not measured |
+| TLS tool (cert/hash/ping/ech) | [tls-tool](docs/function/tls-tool.md) | not measured | not measured | `UNBLESSED` | not measured |
 | dokodemo-door inbound | [front-dokodemo](docs/function/front-dokodemo.md) | 1 send + 1 recv per datagram; 1 recvmsg + 1 sendto per transparent datagram | 1 (the relay's own) + 1 reply socket per transparent `(client, original)` | `UNBLESSED` | not measured |
 | redirect + tproxy inbounds | [front-redirect](docs/function/front-redirect.md) | the door's transparent ladders; not measured | the door's lane; a reply socket per transparent `(client, original)`; not measured | `UNBLESSED` | not measured |
 | health observatory + `leastPing`/`leastLoad` | [engine-observatory](docs/function/engine-observatory.md) | 1 dial per probe | 0 per sample put | `UNBLESSED` | not measured |

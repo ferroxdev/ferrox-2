@@ -222,7 +222,10 @@ append_pem 562
 # carries four new probe modules and the xhttp/xdrive/warp call-site edits, and
 # thin-LTO moves this row by 20 Ir. Same bytes, same draws, same writes. ops.yml
 # run 46943027194.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557874 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 50557894 by math-39's finalmask probe reset: dns.rs is untouched,
+# and the shared ferrox-core test binary's thin-LTO frame moves 20 Ir. ops.yml
+# run 47312765457.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557894 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the
@@ -401,7 +404,10 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # fast path join the same ferrox-core test binary, so thin LTO places the probe
 # one Ir a turn (256 total) further on; finalmask.rs is untouched and the probe
 # still answers 256 * hello length.
-ferrox_core::finalmask::tests::merged_hello_probe 382748 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
+# Re-blessed 381464 by math-39: the duplicate gathered write is gone and each
+# round resets the probe state, so the same 256 turns retire 1284 fewer
+# instructions. ops.yml run 47312765457.
+ferrox_core::finalmask::tests::merged_hello_probe 381464 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
 # through `spare_capacity_mut` and one `copy_nonoverlapping` per field so no

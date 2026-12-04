@@ -1985,14 +1985,21 @@ fn html_escape(text: &str) -> String {
 fn href_escape(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
-    for &byte in text.as_bytes() {
+    let mut start = 0;
+    for (at, &byte) in text.as_bytes().iter().enumerate() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[usize::from(byte >> 4)] as char);
-            out.push(HEX[usize::from(byte & 0x0f)] as char);
+            continue;
         }
+        if start < at {
+            out.push_str(&text[start..at]);
+        }
+        out.push('%');
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+        start = at + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
     }
     out
 }
@@ -4953,5 +4960,58 @@ mod escape_cost {
         assert_eq!(escape_fast(&plain, 4), escape_old(&plain, 4));
         let escaped = "<a href=\"x\">&</a>".repeat(8);
         assert_eq!(escape_fast(&escaped, 4), escape_old(&escaped, 4));
+    }
+}
+
+#[cfg(test)]
+mod href_cost {
+    fn old_href_escape(text: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(text.len());
+        for &byte in text.as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0f)] as char);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn href_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::href_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn href_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_href_escape(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_safe_run_costs_the_byte_walk() {
+        let name = "a-very-long-safe-file-name_1234567890.txt";
+        assert_eq!(href_fast(name, 4), href_old(name, 4));
+        for text in [
+            name,
+            "",
+            "a b",
+            "a#b?c",
+            "é/中",
+            "a%2Fb",
+            "-----BEGIN CERTIFICATE-----",
+        ] {
+            assert_eq!(super::href_escape(text), old_href_escape(text), "{text:?}");
+        }
     }
 }
