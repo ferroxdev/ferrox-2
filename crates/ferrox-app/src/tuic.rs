@@ -3370,6 +3370,22 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_datagram_is_not_queued() {
+        let mut pending = Vec::new();
+        queue_stream(
+            &mut pending,
+            1,
+            2,
+            &[],
+            &vec![0u8; usize::from(u16::MAX) + 1],
+        );
+        assert!(
+            pending.is_empty(),
+            "a payload that cannot name its length is refused, not truncated"
+        );
+    }
+
+    #[test]
     fn the_first_packets_mode_survives_a_later_numeric_packet() {
         let (mut inner, _done) = empty_inner();
         assert!(

@@ -9550,6 +9550,99 @@ mod tests {
         );
     }
 
+    fn test_dial(port: u16) -> QuicDial {
+        QuicDial {
+            id: [0u8; 16],
+            host: std::sync::Arc::from("localhost"),
+            address: std::sync::Arc::from("127.0.0.1"),
+            port,
+            upstream: None,
+            roots: None,
+            ech_config_list: None,
+            default_cc: None,
+            quic_v2: false,
+        }
+    }
+
+    fn test_key(dial: &QuicDial) -> Arc<PoolKey> {
+        Arc::new(PoolKey {
+            server: QuicServer::of(dial),
+            source: None,
+            options: None,
+        })
+    }
+
+    fn test_pooled(dial: &QuicDial, next_id: u64) -> PooledConn {
+        let (sock, peer, conn) = deaf_lane();
+        let local = sock.local_addr().expect("addr");
+        PooledConn {
+            conn: Arc::new(Mutex::new(conn)),
+            table: Arc::new(Mutex::new(PooledState {
+                sessions: HashMap::new(),
+                opening: HashSet::new(),
+                upload_done: HashSet::new(),
+                reply_done: HashSet::new(),
+                next_id,
+                pump: 0,
+                next_pump: 0,
+                parked: None,
+                net: Arc::default(),
+                local,
+            })),
+            sock: Arc::new(sock),
+            peer,
+            key: test_key(dial),
+        }
+    }
+
+    #[test]
+    fn a_lane_lends_no_more_than_its_lifetime_grant_under_concurrency() {
+        let dial = test_dial(1);
+        let pooled = test_pooled(&dial, 4 * (MAX_FLOWS_ON_LANE - 1));
+        let table = Arc::clone(&pooled.table);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let pooled = pooled.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let id = lend(&pooled, None, false);
+                barrier.wait();
+                id
+            }));
+        }
+        barrier.wait();
+        barrier.wait();
+        let ids: Vec<Option<u64>> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("joins"))
+            .collect();
+        assert_eq!(
+            ids.iter().filter(|id| id.is_some()).count(),
+            1,
+            "the cap admits one id, not two"
+        );
+        assert_eq!(
+            table.lock().expect("table").next_id,
+            4 * MAX_FLOWS_ON_LANE,
+            "the second lease did not advance past the cap"
+        );
+    }
+
+    #[test]
+    fn a_refused_read_timeout_is_not_cached() {
+        let sock = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
+        assert!(
+            sock.set_read_timeout(Some(Duration::ZERO)).is_err(),
+            "std refuses a zero timeout"
+        );
+        assert!(
+            !sock.refresh_read_timeout(Duration::ZERO),
+            "the refused duration was not recorded"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn staging_a_non_utf8_name_leaves_no_partial_file() {
