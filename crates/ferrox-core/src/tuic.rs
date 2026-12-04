@@ -281,17 +281,13 @@ pub fn encode_fragment(
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
     let payload_len = u16::try_from(payload.len()).map_err(|_| FrameError::TooManyFragments)?;
-    let mut ids = [0u8; 4];
-    ids[..2].copy_from_slice(&association.to_be_bytes());
-    ids[2..].copy_from_slice(&packet.to_be_bytes());
-    let mut tail = [0u8; 4];
-    tail[0] = total;
-    tail[1] = index;
-    tail[2..].copy_from_slice(&payload_len.to_be_bytes());
     out.clear();
     out.extend_from_slice(&[VERSION, PACKET]);
-    out.extend_from_slice(&ids);
-    out.extend_from_slice(&tail);
+    out.extend_from_slice(&association.to_be_bytes());
+    out.extend_from_slice(&packet.to_be_bytes());
+    out.push(total);
+    out.push(index);
+    out.extend_from_slice(&payload_len.to_be_bytes());
     if index == 0 {
         out.extend_from_slice(address);
     } else {
@@ -672,78 +668,6 @@ mod tests {
         let mut new = Vec::new();
         let old_spent = connect_header_old("192.0.2.1", 443, &mut old, 4096);
         let new_spent = connect_header_new("192.0.2.1", 443, &mut new, 4096);
-        assert_eq!(old_spent, new_spent);
-    }
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn fragment_header_old(
-        association: u16,
-        packet: u16,
-        total: u8,
-        index: u8,
-        address: &[u8],
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        rounds: usize,
-    ) -> usize {
-        let mut spent = 0usize;
-        for _ in 0..rounds {
-            let payload_len = u16::try_from(payload.len()).expect("a fragment payload");
-            out.clear();
-            out.extend_from_slice(&[VERSION, PACKET]);
-            out.extend_from_slice(&association.to_be_bytes());
-            out.extend_from_slice(&packet.to_be_bytes());
-            out.push(total);
-            out.push(index);
-            out.extend_from_slice(&payload_len.to_be_bytes());
-            if index == 0 {
-                out.extend_from_slice(address);
-            } else {
-                out.push(CONTINUATION);
-            }
-            out.extend_from_slice(payload);
-            spent = spent.wrapping_add(std::hint::black_box(out.len()));
-        }
-        spent
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn fragment_header_new(
-        association: u16,
-        packet: u16,
-        total: u8,
-        index: u8,
-        address: &[u8],
-        payload: &[u8],
-        out: &mut Vec<u8>,
-        rounds: usize,
-    ) -> usize {
-        let mut spent = 0usize;
-        for _ in 0..rounds {
-            encode_fragment(association, packet, total, index, address, payload, out)
-                .expect("a fragment payload");
-            spent = spent.wrapping_add(std::hint::black_box(out.len()));
-        }
-        spent
-    }
-
-    #[test]
-    fn a_fragment_header_is_one_write() {
-        let address = address_port("dns.example", 53).expect("an address");
-        let payload = [7u8; 32];
-        let mut old = Vec::with_capacity(64);
-        let mut new = Vec::with_capacity(64);
-        for index in [0, 1] {
-            fragment_header_old(1, 2, 2, index, &address, &payload, &mut old, 1);
-            fragment_header_new(1, 2, 2, index, &address, &payload, &mut new, 1);
-            assert_eq!(
-                old, new,
-                "the fragment bytes are unchanged at index {index}"
-            );
-        }
-        let old_spent = fragment_header_old(1, 2, 2, 0, &address, &payload, &mut old, 4096);
-        let new_spent = fragment_header_new(1, 2, 2, 0, &address, &payload, &mut new, 4096);
         assert_eq!(old_spent, new_spent);
     }
 }

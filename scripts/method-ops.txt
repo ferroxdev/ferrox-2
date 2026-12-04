@@ -545,9 +545,5 @@ anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls
 anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_new
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_old
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_new
-tuic  tuic::tests::a_fragment_header_is_one_write  ferrox_core::tuic::tests::fragment_header_old
-tuic  tuic::tests::a_fragment_header_is_one_write  ferrox_core::tuic::tests::fragment_header_new
-carrier-hysteria  hysteria_v1::tests::the_udp_header_is_written_as_fields  ferrox_core::hysteria_v1::tests::udp_header_old
-carrier-hysteria  hysteria_v1::tests::the_udp_header_is_written_as_fields  ferrox_core::hysteria_v1::tests::udp_header_new
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_old
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_new
