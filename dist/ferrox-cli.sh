@@ -58,15 +58,19 @@ resolve_bin() {
   else
     profiles=(release debug)
   fi
-  # A warm tree answers from $ROOT/target; ask cargo for a custom build.target-dir only when no local binary is there.
-  for dir in "${profiles[@]}"; do
-    for cargo_target in "${CARGO_TARGET_DIR:-}" "$ROOT/target"; do
-      [ -n "$cargo_target" ] || continue
+  # A warm tree answers from cargo's target dir; ask cargo only when that dir is not known or empty.
+  cargo_target="${CARGO_TARGET_DIR:-$ROOT/target}"
+  case "$cargo_target" in
+    /*) ;;
+    *) cargo_target="$ROOT/$cargo_target" ;;
+  esac
+  if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    for dir in "${profiles[@]}"; do
       [ -x "$cargo_target/$dir/ferrox-app" ] && { BIN="$cargo_target/$dir/ferrox-app"; return 0; }
     done
-  done
-  cargo_target="$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -1)"
-  cargo_target="${cargo_target:-$ROOT/target}"
+    cargo_target="$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -1)"
+    cargo_target="${cargo_target:-$ROOT/target}"
+  fi
   for dir in "${profiles[@]}"; do
     [ -x "$cargo_target/$dir/ferrox-app" ] && { BIN="$cargo_target/$dir/ferrox-app"; return 0; }
   done

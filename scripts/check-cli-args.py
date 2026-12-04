@@ -59,51 +59,64 @@ CASES = [
 
 
 def check_binary_resolution(root: pathlib.Path) -> int:
-    tree = root / "binary-resolution"
-    dist = tree / "dist"
-    dist.mkdir(parents=True)
-    shutil.copy2(CLI, dist / "ferrox-cli.sh")
-    for profile in ("release", "debug"):
-        binary = tree / "target" / profile / "ferrox-app"
-        binary.parent.mkdir(parents=True)
-        binary.write_text(f"#!/bin/sh\necho ferrox-app {profile}\n")
-        binary.chmod(0o755)
-    fakebin = tree / "bin"
-    fakebin.mkdir()
-    marker = tree / "cargo-called"
-    cargo = fakebin / "cargo"
-    cargo.write_text('#!/bin/sh\n: > "$CARGO_MARKER"\nsleep 30\n')
-    cargo.chmod(0o755)
+    def binary(path: pathlib.Path, label: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\necho ferrox-app {label}\n")
+        path.chmod(0o755)
 
-    env = dict(os.environ)
-    env.pop("FERROX_BIN", None)
-    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-    env["FERROX_CONF_DIR"] = str(tree / "conf")
-    env["FERROX_STATE_DIR"] = str(tree / "state")
-    env["CARGO_MARKER"] = str(marker)
-    try:
-        run = subprocess.run(
-            [dist / "ferrox-cli.sh", "version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            stdin=subprocess.DEVNULL,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        print(
-            "check-cli-args: binary resolution waited for cargo despite a warm target",
-            file=sys.stderr,
-        )
+    def resolves(tree: pathlib.Path, extra: dict[str, str], want: str) -> int:
+        dist = tree / "dist"
+        dist.mkdir(parents=True)
+        shutil.copy2(CLI, dist / "ferrox-cli.sh")
+        fakebin = tree / "bin"
+        fakebin.mkdir()
+        marker = tree / "cargo-called"
+        cargo = fakebin / "cargo"
+        cargo.write_text('#!/bin/sh\n: > "$CARGO_MARKER"\nexit 1\n')
+        cargo.chmod(0o755)
+        env = dict(os.environ)
+        env.pop("FERROX_BIN", None)
+        env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+        env["FERROX_CONF_DIR"] = str(tree / "conf")
+        env["FERROX_STATE_DIR"] = str(tree / "state")
+        env["CARGO_MARKER"] = str(marker)
+        env.update(extra)
+        try:
+            run = subprocess.run(
+                [dist / "ferrox-cli.sh", "version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                "check-cli-args: binary resolution waited for cargo despite a warm target",
+                file=sys.stderr,
+            )
+            return 1
+        output = run.stdout + run.stderr
+        if run.returncode != 0 or want not in output:
+            print(f"check-cli-args: binary resolution did not pick {want!r}", file=sys.stderr)
+            print(output, file=sys.stderr)
+            return 1
+        if marker.exists():
+            print("check-cli-args: binary resolution invoked cargo", file=sys.stderr)
+            return 1
+        return 0
+
+    warm = root / "binary-resolution-warm"
+    binary(warm / "target" / "debug" / "ferrox-app", "debug")
+    if resolves(warm, {}, "ferrox-app debug") != 0:
         return 1
-    output = run.stdout + run.stderr
-    if run.returncode != 0 or "ferrox-app release" not in output:
-        print("check-cli-args: binary resolution did not pick the release binary", file=sys.stderr)
-        print(output, file=sys.stderr)
+
+    custom = root / "binary-resolution-custom"
+    binary(custom / "target" / "release" / "ferrox-app", "stale release")
+    binary(custom / "alt" / "debug" / "ferrox-app", "custom debug")
+    if resolves(custom, {"CARGO_TARGET_DIR": "alt"}, "ferrox-app custom debug") != 0:
         return 1
-    if marker.exists():
-        print("check-cli-args: binary resolution invoked cargo", file=sys.stderr)
-        return 1
+
     print("check-cli-args: binary resolution skipped cargo")
     return 0
 
