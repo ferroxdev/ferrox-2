@@ -122,6 +122,10 @@ pub(crate) const DEFAULT_MTU: usize = 1280;
 /// The smallest inner MTU the stack segments a peer's MSS for, and the nested lane's own floor.
 const MIN_MTU: usize = 576;
 pub(crate) const QUEUE: usize = 512;
+/// The h2 inbox never drops a reliable segment: it holds more than the transmit
+/// buffers a closed window can strand, while a hard ceiling still paces a peer
+/// that stops reading.
+pub(crate) const H2_INBOX: usize = 8192;
 /// Datagrams a worker queues from the demultiplexer before the demultiplexer drops new ones, so a peer sending faster than its worker drains cannot grow process memory.
 const H3_INGRESS_DEPTH: usize = 256;
 /// Datagrams a client may hold before its stack attaches, and their total bytes.

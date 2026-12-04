@@ -63,6 +63,44 @@ root=""
 manifest_tmp=""
 trap 'rm -rf "$tmp"; rm -f "$manifest_tmp"; [[ -z "$root" ]] || rm -rf "$root"' EXIT
 
+valid_name() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]
+}
+
+valid_repo() {
+  [[ -n "$1" && "$1" != -* && "$1" != *$'\n'* ]] || return 1
+  case "$1" in ext::*) return 1 ;; esac
+}
+
+valid_rev() {
+  [[ "$1" =~ ^[0-9a-f]{40}$ ]]
+}
+
+preflight() {
+  local name repo rev primary fallback
+  while IFS=$'\t' read -r name repo rev primary fallback; do
+    [[ -n "$name" ]] || continue
+    valid_name "$name" || {
+      echo "::error::$name is not a safe upstream source name"
+      return 1
+    }
+    valid_repo "$repo" || {
+      echo "::error::$name has a repo that is not a safe URL or path"
+      return 1
+    }
+    valid_rev "$rev" || {
+      echo "::error::$name is pinned to $rev, not a full commit id"
+      return 1
+    }
+    if [[ -n "$fallback" ]]; then
+      valid_repo "$fallback" || {
+        echo "::error::$name has a fallback repo that is not a safe URL or path"
+        return 1
+      }
+    fi
+  done <<<"$plan"
+}
+
 fetch_one() {
   local name="$1" repo="$2" rev="$3" fallback="$4"
   local log="$tmp/$name.log" verdict="$tmp/$name.verdict"
@@ -204,6 +242,7 @@ run_all() {
     echo "::error::no [sources.*] entries parsed from $pins_file"
     return 1
   fi
+  preflight || return 1
 
   manifest_tmp="$manifest.part"
   {
@@ -475,12 +514,54 @@ EOF
   [[ ! -f upstream/alpha/notes.md ]] ||
     notes="$notes --replace kept the tree it was told to replace;"
 
+  # A pin may not turn a source name into a path, a rev into a git option, or a
+  # repo into a transport that runs a command.
+  local marker="$root/injected"
+  cat >upstream/pins.toml <<EOF
+[sources.alpha]
+repo = "$src"
+rev  = "--upload-pack=sh -c 'touch $marker'"
+EOF
+  local injection_status=0
+  run_all || injection_status=1
+  [[ "$injection_status" == 1 ]] ||
+    notes="$notes a rev that reads as a git option was accepted;"
+  [[ ! -e "$marker" ]] || notes="$notes a rev that reads as a git option ran;"
+
+  mkdir -p "$root/victim"
+  echo keep >"$root/victim/SENTINEL"
+  cat >upstream/pins.toml <<EOF
+[sources.../victim]
+repo = "$src"
+rev  = "$rev"
+EOF
+  local traversal_status=0
+  replace=1
+  run_all || traversal_status=1
+  replace=0
+  [[ "$traversal_status" == 1 ]] ||
+    notes="$notes a path-traversing source name was accepted;"
+  [[ -f "$root/victim/SENTINEL" ]] ||
+    notes="$notes a path-traversing source name deleted the victim;"
+
+  rm -f "$marker"
+  cat >upstream/pins.toml <<EOF
+[sources.alpha]
+repo = "ext::sh -c 'touch $marker'"
+rev  = "$rev"
+EOF
+  local transport_status=0
+  run_all || transport_status=1
+  [[ "$transport_status" == 1 ]] ||
+    notes="$notes a repo using the ext transport was accepted;"
+  [[ ! -e "$marker" ]] || notes="$notes a repo using the ext transport ran;"
+
   rm -rf "$root"
   if [[ -n "$notes" ]]; then
     echo "::error::self-test: $notes"
     return 1
   fi
-  echo "ok: self-test — one checkout per repo and rev, aliases link, a pin at another rev clones, notes refuse a move, --replace moves a handoff's tree"
+  echo "ok: self-test — one checkout per repo and rev, aliases link, a pin at another rev clones, notes refuse a move, --replace moves a handoff's tree, unsafe pins are refused"
 }
 
 if [[ "$selftest" -eq 1 ]]; then
