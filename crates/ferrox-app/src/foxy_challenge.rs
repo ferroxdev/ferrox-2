@@ -120,7 +120,12 @@ impl Jar {
     #[must_use]
     pub(crate) fn header(&self, host: &str) -> Option<String> {
         let host = host.to_ascii_lowercase();
-        let mut out = String::new();
+        let capacity = self
+            .by_name
+            .iter()
+            .map(|((name, _), (value, _))| name.len() + value.len() + 2)
+            .sum();
+        let mut out = String::with_capacity(capacity);
         for ((name, domain), (value, host_only)) in &self.by_name {
             let matches = if *host_only {
                 host == domain.as_str()
@@ -1432,5 +1437,64 @@ mod cookie_domain_cost {
             cookie_fast(host, &domains, 4096),
             cookie_old(host, &domains, 4096)
         );
+    }
+}
+
+#[cfg(test)]
+mod cookie_header_capacity_cost {
+    const COOKIES: [(&str, &str); 8] = [
+        ("session", "0123456789abcdef0123456789abcdef"),
+        ("refresh", "fedcba9876543210fedcba9876543210"),
+        ("scope", "accounts.firefox.com"),
+        ("device", "desktop-workstation"),
+        ("region", "us-east-1"),
+        ("theme", "dark"),
+        ("lang", "en-US"),
+        ("trace", "a1b2c3d4e5f6"),
+    ];
+
+    #[inline(never)]
+    fn header_fast(rounds: usize) -> usize {
+        let capacity = COOKIES
+            .iter()
+            .map(|(name, value)| name.len() + value.len() + 2)
+            .sum();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(capacity);
+            for (name, value) in std::hint::black_box(COOKIES) {
+                if !out.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(name);
+                out.push('=');
+                out.push_str(value);
+            }
+            total = total.wrapping_add(std::hint::black_box(out).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn header_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            for (name, value) in std::hint::black_box(COOKIES) {
+                if !out.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(name);
+                out.push('=');
+                out.push_str(value);
+            }
+            total = total.wrapping_add(std::hint::black_box(out).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_cookie_header_costs_the_growth() {
+        assert_eq!(header_fast(4096), header_old(4096));
     }
 }

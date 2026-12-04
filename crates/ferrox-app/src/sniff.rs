@@ -222,8 +222,8 @@ impl Sniffing {
     ) -> Sniffed {
         let mut override_destination = !domain.is_empty() && self.permits(protocol);
         if override_destination && let Some(domains) = &self.domains_excluded {
-            let lower = lower_domain(&domain);
-            override_destination = !domains.matches(lower.as_ref(), lower.as_ref());
+            let lower = domain.to_ascii_lowercase();
+            override_destination = !domains.matches(&lower, &lower);
         }
         if override_destination
             && let (Destination::Address(address), Some(ips)) = (asked, &self.ips_excluded)
@@ -370,14 +370,6 @@ pub(crate) fn parse(value: Option<&Json>) -> Result<Option<Arc<Sniffing>>, Strin
         metadata_only,
         route_only,
     })))
-}
-
-fn lower_domain(domain: &str) -> std::borrow::Cow<'_, str> {
-    if domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        std::borrow::Cow::Owned(domain.to_ascii_lowercase())
-    } else {
-        std::borrow::Cow::Borrowed(domain)
-    }
 }
 
 /// The domain a request head names, and — when a rule reads them — the attributes the reference's
@@ -1150,46 +1142,5 @@ mod tests {
             !sniff_utp(&missing),
             "the announced extension header is short"
         );
-    }
-}
-
-#[cfg(test)]
-mod lower_domain_cost {
-    #[inline(always)]
-    fn old_lower(domain: &str) -> String {
-        domain.to_ascii_lowercase()
-    }
-
-    #[inline(never)]
-    fn lower_fast(domain: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let lower = std::hint::black_box(super::lower_domain(std::hint::black_box(domain)));
-            total = total.wrapping_add(lower.as_ref().len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn lower_old(domain: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let lower = std::hint::black_box(old_lower(std::hint::black_box(domain)));
-            total = total.wrapping_add(lower.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_lowercase_domain_costs_the_copy() {
-        let domain = "edge.cdn.vpn.example.accounts.firefox.com";
-        for text in [domain, "MiXeD.Example", "", "é.example"] {
-            assert_eq!(
-                super::lower_domain(text).as_ref(),
-                old_lower(text).as_str(),
-                "{text:?}"
-            );
-        }
-        assert_eq!(lower_fast(domain, 4096), lower_old(domain, 4096));
     }
 }
