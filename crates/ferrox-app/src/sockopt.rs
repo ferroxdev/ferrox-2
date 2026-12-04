@@ -1794,7 +1794,7 @@ mod tests {
                 libc::SOL_SOCKET,
                 libc::SO_PROTOCOL,
                 std::ptr::addr_of_mut!(protocol).cast(),
-                &mut len,
+                std::ptr::addr_of_mut!(len),
             )
         };
         assert_eq!(rc, 0, "getsockopt(SO_PROTOCOL)");
