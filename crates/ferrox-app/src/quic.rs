@@ -2091,6 +2091,15 @@ pub(crate) fn bind_datagram_plain(address: &str) -> std::io::Result<UdpSocket> {
     bind_datagram_gro(address, false)
 }
 
+/// An inbound lane that refuses the other family, with `v6only` set before the bind.
+pub(crate) fn bind_datagram_v6_only(address: &str) -> std::io::Result<UdpSocket> {
+    let flow = crate::proxy::flow_sockopts();
+    Ok(armed_lane(
+        crate::sockopt::bind_datagram_inbound_address(flow.as_deref(), address)?,
+        true,
+    ))
+}
+
 /// What a network change did to a lane: a moved source, a route that still picks
 /// the same source, a lane whose own schedule owns its descriptors, or a failed
 /// move that leaves the caller to dial afresh.

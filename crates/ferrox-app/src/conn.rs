@@ -3149,9 +3149,18 @@ impl Listener {
         }
     }
 
+    /// Bind a listener that refuses the other family before it binds.
+    pub(crate) fn bind_v6only(target: &Target) -> io::Result<Listener> {
+        match target {
+            Target::Ip(addr) => crate::sockopt::bind_tcp(*addr, true).map(Listener::Tcp),
+            #[cfg(any(unix, windows))]
+            Target::Unix(path) => bind_unix(path),
+        }
+    }
+
     /// Bind the listener a transparent inbound accepts on: the socket may receive
     /// another host's traffic in either transparent mode.
-    pub(crate) fn bind_transparent(target: &Target) -> io::Result<Listener> {
+    pub(crate) fn bind_transparent(target: &Target, v6_only: bool) -> io::Result<Listener> {
         use socket2::{Domain, Protocol, Socket, Type};
         let Target::Ip(address) = target else {
             return Err(io::Error::new(
@@ -3166,6 +3175,9 @@ impl Listener {
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_reuse_address(true)?;
+        if v6_only {
+            socket.set_only_v6(true)?;
+        }
         crate::transparent::set_transparent(&socket, address.is_ipv6())?;
         socket.bind(&(*address).into())?;
         socket.listen(1024)?;
