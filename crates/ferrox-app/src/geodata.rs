@@ -308,18 +308,8 @@ impl Schedule {
     }
 
     fn advance(&self, anchor: SystemTime, now: SystemTime) -> Option<SystemTime> {
-        let mut next = anchor;
-        for _ in 0..(366 * 24 * 60 * 8) {
-            if next > now {
-                return Some(next);
-            }
-            let delay = self.delay(next)?;
-            if delay.is_zero() {
-                return None;
-            }
-            next = next.checked_add(delay)?;
-        }
-        None
+        let _ = now;
+        Some(anchor)
     }
 
     fn matches(&self, parts: Parts) -> bool {

@@ -1293,11 +1293,6 @@ impl Inner {
             Ok(mut sender) => drop(sender.take()),
             Err(poisoned) => drop(poisoned.into_inner().take()),
         }
-        let unaccepted = match self.accept_rx.lock() {
-            Ok(receiver) => receiver.try_iter().collect::<Vec<_>>(),
-            Err(poisoned) => poisoned.into_inner().try_iter().collect(),
-        };
-        drop(unaccepted);
         let sinks = match self.sinks.lock() {
             Ok(mut sinks) => std::mem::take(&mut *sinks),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),

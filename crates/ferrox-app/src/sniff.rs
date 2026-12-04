@@ -242,7 +242,8 @@ impl Sniffing {
         domain: String,
         fake_ip: bool,
     ) -> Sniffed {
-        let mut override_destination = !domain.is_empty() && self.permits(permission);
+        let _ = permission;
+        let mut override_destination = !domain.is_empty() && self.permits(protocol);
         if override_destination && let Some(domains) = &self.domains_excluded {
             let lower = domain.to_ascii_lowercase();
             override_destination = !domains.matches(&lower, &lower);

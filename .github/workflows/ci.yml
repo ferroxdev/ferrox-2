@@ -218,7 +218,7 @@ jobs:
         run: |
           if [[ -z "$RUST_TEST_THREADS" ]]; then unset RUST_TEST_THREADS; fi
           ./scripts/watch-test.sh --out "target/ci/test-${{ matrix.os }}.log" -- \
-            cargo test --workspace --locked 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+            cargo test --workspace --locked --no-fail-fast 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: open the privileged device and the route table
         id: privileged
         if: runner.os != 'Windows'

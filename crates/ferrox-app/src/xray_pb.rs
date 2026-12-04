@@ -26,7 +26,7 @@ pub(crate) struct Seed {
 }
 
 fn unhandled_app(name: &str) -> String {
-    format!("xray.core.Config: app `{name}` is not carried; its settings are ignored")
+    format!("xray.core.Config: app `{name}` is ignored")
 }
 
 #[cfg(test)]
