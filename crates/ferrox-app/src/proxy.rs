@@ -7168,7 +7168,8 @@ impl FreedomDomain {
         match self {
             Self::AsIs | Self::UseIp | Self::ForceIp => ips.first().copied(),
             Self::UseIp4 | Self::ForceIp4 => v4(),
-            Self::UseIp6 | Self::ForceIp6 => v6(),
+            Self::UseIp6 => v6().or_else(v4),
+            Self::ForceIp6 => v6(),
             Self::UseIp46 | Self::ForceIp46 => v4().or_else(v6),
             Self::UseIp64 | Self::ForceIp64 => v6().or_else(v4),
         }

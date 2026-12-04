@@ -856,7 +856,14 @@ impl SocketOptions {
             }
             DomainStrategy::UseIp => all,
             DomainStrategy::UseIp4 | DomainStrategy::ForceIp4 => v4,
-            DomainStrategy::UseIp6 | DomainStrategy::ForceIp6 => v6,
+            DomainStrategy::UseIp6 => {
+                if v6.is_empty() {
+                    v4
+                } else {
+                    v6
+                }
+            }
+            DomainStrategy::ForceIp6 => v6,
             DomainStrategy::UseIp46 | DomainStrategy::ForceIp46 => {
                 if v4.is_empty() {
                     v6

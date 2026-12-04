@@ -578,6 +578,11 @@ impl Connection {
         {
             self.close();
         }
+        if self.state() == State::PeerClosed
+            && current.wrapping_sub(self.last_incoming_time.load(Ordering::SeqCst)) >= 30000
+        {
+            self.set_state(State::Terminating);
+        }
         if self.state() == State::ReadyToClose && self.sending.lock().unwrap().is_empty() {
             self.set_state(State::Terminating);
         }
@@ -741,7 +746,11 @@ impl Connection {
         let mut pushed = false;
         while offset < b.len() {
             if self.state() != State::Active {
-                return Err(ConnError::Closed);
+                return if offset > 0 {
+                    Ok(offset)
+                } else {
+                    Err(ConnError::Closed)
+                };
             }
             let snap = self.data_output.generation();
             let n = (b.len() - offset).min(self.mss as usize);
@@ -771,10 +780,12 @@ impl Connection {
 
     pub fn set_read_deadline(&self, t: Instant) {
         *self.rd.lock().unwrap() = Some(t);
+        self.data_input.signal();
     }
 
     pub fn set_write_deadline(&self, t: Instant) {
         *self.wd.lock().unwrap() = Some(t);
+        self.data_output.signal();
     }
 
     #[cfg(test)]

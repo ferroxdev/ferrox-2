@@ -799,7 +799,7 @@ impl Packer {
         let Ok(mut queue) = self.queue.lock() else {
             return crate::proxy::Push::Lost;
         };
-        if self.failed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.failed.load(Ordering::SeqCst) {
             return crate::proxy::Push::Lost;
         }
         let room = max.saturating_sub(queue.len());
