@@ -14108,7 +14108,12 @@ fn serve_vless_quic_inbound(
         eprintln!("unreadable quic tls identity in {path}: serves nothing");
         return false;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let bound = if crate::sockopt::inbound_v6_only(inbound.get("streamSettings")) {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    };
+    let Ok(sock) = bound else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
     };
@@ -20617,7 +20622,12 @@ fn serve_trojan_quic_inbound(
         eprintln!("unreadable trojan quic tls identity: serves nothing");
         return false;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let bound = if crate::sockopt::inbound_v6_only(inbound.get("streamSettings")) {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    };
+    let Ok(sock) = bound else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
     };
@@ -21049,7 +21059,12 @@ fn serve_vmess_quic_inbound(
         eprintln!("unreadable quic tls identity in {path}: serves nothing");
         return false;
     };
-    let Ok(sock) = crate::quic::bind_datagram(address) else {
+    let bound = if crate::sockopt::inbound_v6_only(inbound.get("streamSettings")) {
+        crate::quic::bind_datagram_v6_only(address)
+    } else {
+        crate::quic::bind_datagram(address)
+    };
+    let Ok(sock) = bound else {
         eprintln!("cannot listen on {address}: serves nothing");
         return false;
     };

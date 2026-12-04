@@ -112,8 +112,9 @@ These are rows the matrix marks partial or that code shows are incomplete:
   `applyInboundSocketOptions` sets `IPV6_V6ONLY`, while
   `applyOutboundSocketOptions` never touches it. It ships before the bind on
   every TCP listener (the plain, dokodemo and transparent doors),
-  `bind_datagram_inbound` for KCP, and the masque h3/h2/h2c listeners; an
-  outbound `v6only` is ignored exactly as the reference ignores it. Checker:
+  `bind_datagram_inbound` for KCP, the VLESS/VMess/Trojan QUIC carriers, and the
+  masque h3/h2/h2c listeners; an outbound `v6only` is ignored exactly as the
+  reference ignores it. Checker:
   `sockopt::tests::v6only_is_set_on_an_ipv6_socket_and_refused_on_an_ipv4_one`,
   `sockopt::tests::a_v6only_listener_refuses_a_v4_peer` and
   `sockopt::tests::v6only_applies_before_a_datagram_bind`. The hysteria,
