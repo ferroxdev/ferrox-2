@@ -296,11 +296,7 @@ fn install_lane(fresh: PooledConn) -> PooledConn {
     let Ok(mut pool) = pool().inner.lock() else {
         return fresh;
     };
-    let live = pool
-        .get(&key)
-        .filter(|live| flow_credit(live) && lane_is_live(live))
-        .cloned();
-    if let Some(live) = live {
+    if let Some(live) = pool.get(&key).cloned() {
         if let Ok(mut conn) = fresh.conn.lock() {
             let _ = conn.close(false, 0, b"superseded");
         }
@@ -671,13 +667,11 @@ thread_local! {
 
 fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf, String)> {
     let text = path.to_str()?.to_owned();
-    let mut cleanup = StageCleanup { path, armed: false };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .ok()?;
-    cleanup.armed = true;
     #[cfg(test)]
     if STAGE_FAIL_AFTER_OPEN.with(std::cell::Cell::get) {
         STAGE_FAIL_AFTER_OPEN.with(|fail| fail.set(false));
@@ -689,21 +683,7 @@ fn stage_at(path: &std::path::Path, bundle: &[u8]) -> Option<(std::path::PathBuf
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     std::io::Write::write_all(&mut file, bundle).ok()?;
-    cleanup.armed = false;
     Some((path.to_path_buf(), text))
-}
-
-struct StageCleanup<'a> {
-    path: &'a std::path::Path,
-    armed: bool,
-}
-
-impl Drop for StageCleanup<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(self.path);
-        }
-    }
 }
 
 /// The transport shape every lane in this file shares, in one place: the initial credit, the ceiling its autotuner may grow to, and the datagram both ends are bounded to.
@@ -3936,6 +3916,7 @@ impl Datagram {
         if let Some(Some(timeout)) = *armed {
             sock.set_read_timeout(Some(timeout))?;
         }
+        drop(armed);
         #[cfg(test)]
         pause_rebind_after_arm();
         let mut rebound = self
@@ -3944,7 +3925,6 @@ impl Datagram {
             .map_err(|_| std::io::Error::other("datagram rebound lock poisoned"))?;
         *rebound = Some(Arc::new(sock));
         self.moved.store(true, Ordering::Release);
-        drop(armed);
         Ok(())
     }
 
@@ -5288,7 +5268,6 @@ fn build_pooled_peers_within(
     };
     let flow = crate::proxy::flow_sockopts();
     let source = crate::proxy::flow_source().ok()?;
-    let deadline = Instant::now() + budget;
     for peer in peers {
         let wildcard = if peer.is_ipv6() {
             "[::]:0"
@@ -5321,17 +5300,9 @@ fn build_pooled_peers_within(
         .with_options(flow.clone())
         .with_source(source);
         let bound = resolved.map(|_| Instant::now());
-        // One bait bounds the opener to a single wait: a path that answers the v2 Initial ends it early, and one that ignores it costs the wait once, not once per retry. The bait spends the same deadline the handshake does.
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
+        // One bait bounds the opener to a single wait: a path that answers the v2 Initial ends it early, and one that ignores it costs the wait once, not once per retry.
         if dial.quic_v2 {
-            send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT.min(left), 1);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
+            send_version_bait(&sock, peer, QUIC_V2_BAIT_WAIT, 1);
         }
         let Some((conn, _early)) = handshake_within(
             &sock,
@@ -5341,7 +5312,7 @@ fn build_pooled_peers_within(
             roots,
             dial.ech_config_list.as_deref(),
             dial.default_cc,
-            left,
+            budget,
             Some(&QuicServer::of(dial)),
         ) else {
             continue;
