@@ -9677,6 +9677,14 @@ mod tests {
         Arc::new(server)
     }
 
+    fn tcp_pair() -> (Connection, Connection) {
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let client = Connection::connect(addr).expect("connects");
+        let (server, _) = listener.accept().expect("accepts");
+        (client, server)
+    }
+
     fn saturate_sessions(dial: &QuicDial) -> bool {
         let Some(lane) = peek(dial) else {
             return false;
@@ -9894,6 +9902,50 @@ mod tests {
             "the full lane was replaced by a fresh dial"
         );
         drop(second);
+        drop(first);
+        let _ = done_tx.send(());
+        edge.join().expect("the edge joins");
+    }
+
+    /// The opening path makes the same judgement as a bare lease: a lane whose table is full is
+    /// handed back and a fresh dial carries the stream rather than the flow being dropped.
+    #[test]
+    fn an_open_on_a_full_lane_gets_a_fresh_dial() {
+        let identity = minted_identity();
+        let server = Datagram::plain(bind_datagram("127.0.0.1:0").expect("binds"));
+        let port = server.local_addr().expect("addr").port();
+        let server_identity = identity.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let edge = std::thread::spawn(move || {
+            let local = server.local_addr().expect("addr");
+            let mut config = serve_config(&server_identity).expect("serves");
+            let _first = server_accept(&server, local, &mut config);
+            let _ = ready_tx.send(());
+            let _second = server_accept(&server, local, &mut config);
+            let _ = second_tx.send(());
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let mut dial = test_dial(port);
+        dial.host = std::sync::Arc::from("quic.test");
+        dial.roots = Some(std::sync::Arc::from(identity.certs[0].cert_chain.clone()));
+        let first = pooled_stream_within(&dial, Duration::from_secs(10)).expect("the first lease");
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first handshake");
+        assert!(saturate_sessions(&dial), "the lane holds every stream");
+        let (client, _server) = tcp_pair();
+        client.shutdown(Shutdown::Write).expect("half-closes");
+        dial_pooled_with(&client, &dial, b"opening", false);
+        second_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second handshake");
+        let lane = peek(&dial).expect("the fresh lane is pooled");
+        assert!(
+            !Arc::ptr_eq(&lane.conn, &first.conn),
+            "the opening rode a fresh dial"
+        );
         drop(first);
         let _ = done_tx.send(());
         edge.join().expect("the edge joins");
