@@ -373,6 +373,7 @@ struct Shared {
     settings_received: AtomicBool,
     peer_version: AtomicU32,
     padding: Mutex<Arc<Padding>>,
+    padding_updated: AtomicBool,
     pending: Mutex<Option<Pending>>,
     packet_count: AtomicU32,
     send_padding: AtomicBool,
@@ -400,6 +401,7 @@ impl Shared {
             settings_received: AtomicBool::new(false),
             peer_version: AtomicU32::new(0),
             padding: Mutex::new(Arc::new(padding)),
+            padding_updated: AtomicBool::new(false),
             pending: Mutex::new(None),
             packet_count: AtomicU32::new(0),
             send_padding: AtomicBool::new(!server),
@@ -712,6 +714,17 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.shared.padding_updated.load(Ordering::Relaxed)
+            && let Some(owner) = self.owner.as_ref().and_then(Weak::upgrade)
+        {
+            let padding = self
+                .shared
+                .padding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            owner.adopt_padding((*padding).clone());
+        }
         self.shared.shutdown("session closed");
     }
 }
@@ -1050,7 +1063,7 @@ pub(crate) struct AnyTlsOut {
     password: [u8; PASSWORD_LEN],
     client: String,
     tls: Arc<TlsConfig>,
-    padding: Padding,
+    padding: Mutex<Padding>,
     pool: Mutex<Vec<Arc<Session>>>,
 }
 
@@ -1097,18 +1110,30 @@ impl AnyTlsOut {
         self.connect()
     }
 
+    fn padding(&self) -> Padding {
+        self.padding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn adopt_padding(&self, padding: Padding) {
+        *self.padding.lock().unwrap_or_else(PoisonError::into_inner) = padding;
+    }
+
     fn connect(self: &Arc<Self>) -> Option<Arc<Session>> {
         let server = proxy::resolve_outbound(&self.address, self.port)?;
         let session = proxy::anytls_dial_session(&server, &self.tls)?;
         let (mut reader, mut writer) = proxy::tls_client_halves(session)?;
-        let padding_len = self.padding.handshake_padding().min(u16::MAX as usize);
+        let padding = self.padding();
+        let padding_len = padding.handshake_padding().min(u16::MAX as usize);
         let mut prologue = Vec::with_capacity(PASSWORD_LEN + 2 + padding_len);
         prologue.extend_from_slice(&self.password);
         prologue.extend_from_slice(&(padding_len as u16).to_be_bytes());
         prologue.resize(prologue.len() + padding_len, 0);
         write_all_retry(&mut *writer, &prologue).ok()?;
-        let shared = Arc::new(Shared::new(writer, self.padding.clone(), false));
-        let settings = settings_bytes(VERSION, Some(&self.client), Some(&self.padding.md5));
+        let shared = Arc::new(Shared::new(writer, padding.clone(), false));
+        let settings = settings_bytes(VERSION, Some(&self.client), Some(&padding.md5));
         if settings.len() > MAX_FRAME {
             return None;
         }
@@ -1182,7 +1207,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<AnyTlsOut>, String> {
         password: password_hash(password),
         client,
         tls,
-        padding,
+        padding: Mutex::new(padding),
         pool: Mutex::new(Vec::new()),
     }))
 }
@@ -1626,6 +1651,7 @@ fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
                         .padding
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = Arc::new(padding);
+                    shared.padding_updated.store(true, Ordering::Relaxed);
                 }
             }
             ALERT => {
@@ -2132,6 +2158,34 @@ mod tests {
             shared.pending_len() > 0,
             "the first stream does not drain the second packet"
         );
+    }
+
+    #[test]
+    fn a_closed_session_keeps_the_servers_padding_update() {
+        let original = Padding::new(b"stop=0\n").expect("parses");
+        let updated = Padding::new(b"stop=1\n1=2-2\n").expect("parses");
+        let out = Arc::new(AnyTlsOut {
+            address: "127.0.0.1".to_owned(),
+            port: 443,
+            password: [0u8; PASSWORD_LEN],
+            client: String::new(),
+            tls: Arc::new(TlsConfig::default()),
+            padding: Mutex::new(original),
+            pool: Mutex::new(Vec::new()),
+        });
+        let shared = Arc::new(Shared::new(
+            Box::new(Bounded(Arc::new(Mutex::new(Vec::new())))),
+            updated.clone(),
+            false,
+        ));
+        shared.padding_updated.store(true, Ordering::Relaxed);
+        drop(Session {
+            shared,
+            owner: Some(Arc::downgrade(&out)),
+        });
+        let retained = out.padding();
+        assert_eq!(retained.md5, updated.md5);
+        assert_eq!(retained.raw, updated.raw);
     }
 
     #[test]

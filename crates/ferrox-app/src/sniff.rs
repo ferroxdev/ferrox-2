@@ -106,10 +106,21 @@ impl Sniffing {
             Destination::Name(_, _) => None,
         };
         if let Some(domain) = fake {
-            return (
-                Some(self.result(asked, "fakedns", domain, true)),
-                Vec::new(),
-            );
+            let mapped = self.result_for(asked, "fakedns", "fakedns", domain.clone(), true);
+            if self.metadata_only {
+                return (Some(mapped), Vec::new());
+            }
+            return PROBE.with(|probe| {
+                let mut buffer = probe.borrow_mut();
+                if buffer.len() < SNIFF_LIMIT {
+                    buffer.resize(SNIFF_LIMIT, 0);
+                }
+                let (detected, attrs) = self.probe_tcp(asked, client, want_attrs, &mut buffer);
+                let found = detected.map_or(mapped, |found| {
+                    self.result_for(asked, found.protocol, "fakedns", domain, true)
+                });
+                (Some(found), attrs)
+            });
         }
         if self.metadata_only {
             return (None, Vec::new());
@@ -220,7 +231,18 @@ impl Sniffing {
         domain: String,
         fake_ip: bool,
     ) -> Sniffed {
-        let mut override_destination = !domain.is_empty() && self.permits(protocol);
+        self.result_for(asked, protocol, protocol, domain, fake_ip)
+    }
+
+    fn result_for(
+        &self,
+        asked: &Destination,
+        protocol: &'static str,
+        permission: &'static str,
+        domain: String,
+        fake_ip: bool,
+    ) -> Sniffed {
+        let mut override_destination = !domain.is_empty() && self.permits(permission);
         if override_destination && let Some(domains) = &self.domains_excluded {
             let lower = domain.to_ascii_lowercase();
             override_destination = !domains.matches(&lower, &lower);
@@ -887,6 +909,24 @@ mod tests {
             (counts.allocs, counts.bytes),
             (base.allocs, base.bytes),
             "the sniff's cost does not follow the datagram's size, so the packet is not copied"
+        );
+    }
+
+    #[test]
+    fn a_fake_dns_hit_reports_the_payload_protocol_and_overrides_on_fakedns() {
+        let value = crate::json::parse(
+            r#"{"enabled":true,"destOverride":["fakedns+others"],"metadataOnly":false,"routeOnly":false}"#,
+        )
+        .unwrap();
+        let sniffing = parse(Some(&value)).unwrap().unwrap();
+        let asked = Destination::Address("127.0.0.1:443".parse().unwrap());
+        let found = sniffing.result_for(&asked, "http", "fakedns", "mapped.test".to_owned(), true);
+        assert_eq!(found.protocol, "http");
+        assert_eq!(found.domain, "mapped.test");
+        assert!(found.fake_ip);
+        assert!(
+            found.override_destination,
+            "the mapped IP may override on the fakedns permission"
         );
     }
 

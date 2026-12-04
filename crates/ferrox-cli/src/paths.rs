@@ -133,9 +133,16 @@ fn home() -> PathBuf {
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
+fn absolute_root(dir: PathBuf) -> PathBuf {
+    if dir.is_absolute() || dir.as_os_str().is_empty() {
+        return dir;
+    }
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
 fn conf_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("FERROX_CONF_DIR") {
-        return PathBuf::from(dir);
+        return absolute_root(PathBuf::from(dir));
     }
     if cfg!(windows)
         && let Some(base) = std::env::var_os("APPDATA")
@@ -150,7 +157,7 @@ fn conf_root() -> PathBuf {
 
 fn state_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("FERROX_STATE_DIR") {
-        return PathBuf::from(dir);
+        return absolute_root(PathBuf::from(dir));
     }
     if cfg!(windows)
         && let Some(base) = std::env::var_os("LOCALAPPDATA")
@@ -344,6 +351,16 @@ mod tests {
             assert_eq!(resolved, expected);
         }
         assert!(!resolved.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn a_relative_root_is_resolved_against_the_working_directory() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let root = absolute_root(PathBuf::from("ferrox-relative"));
+        assert!(root.is_absolute());
+        assert_eq!(root, cwd.join("ferrox-relative"));
+        let absolute = std::env::temp_dir().join("ferrox-absolute");
+        assert_eq!(absolute_root(absolute.clone()), absolute);
     }
 
     #[test]

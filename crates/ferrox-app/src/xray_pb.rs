@@ -25,6 +25,22 @@ pub(crate) struct Seed {
     pub(crate) stats: bool,
 }
 
+fn unhandled_app(name: &str) -> String {
+    format!("xray.core.Config: app `{name}` is not carried; its settings are ignored")
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::unhandled_app;
+
+    #[test]
+    fn an_unhandled_app_names_itself_and_the_consequence() {
+        let warning = unhandled_app("xray.app.unknown.Config");
+        assert!(warning.contains("xray.app.unknown.Config"), "{warning}");
+        assert!(warning.contains("not carried"), "{warning}");
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn to_json_seeded(bytes: &[u8]) -> Result<(Json, Seed), String> {
     let mut reader = Reader::new(bytes, "xray.core.Config");
@@ -102,7 +118,7 @@ pub(crate) fn to_json_seeded(bytes: &[u8]) -> Result<(Json, Seed), String> {
                         }
                         burst_observatory = Some(burst_observatory_settings(value)?);
                     }
-                    _ => {}
+                    other => eprintln!("{}", unhandled_app(other)),
                 }
             }
             // Extensions wire xray's own object graph; nothing below reads them.

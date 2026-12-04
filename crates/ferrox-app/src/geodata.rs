@@ -307,6 +307,21 @@ impl Schedule {
         None
     }
 
+    fn advance(&self, anchor: SystemTime, now: SystemTime) -> Option<SystemTime> {
+        let mut next = anchor;
+        for _ in 0..(366 * 24 * 60 * 8) {
+            if next > now {
+                return Some(next);
+            }
+            let delay = self.delay(next)?;
+            if delay.is_zero() {
+                return None;
+            }
+            next = next.checked_add(delay)?;
+        }
+        None
+    }
+
     fn matches(&self, parts: Parts) -> bool {
         if self.months & (1 << parts.month) == 0
             || self.hours & (1 << parts.hour) == 0
@@ -647,11 +662,12 @@ pub(crate) fn start(
         .spawn(move || {
             let mut anchor = SystemTime::now();
             loop {
-                let Some(delay) = schedule.delay(anchor) else {
+                let now = SystemTime::now();
+                let Some(next) = schedule.advance(anchor, now) else {
                     return;
                 };
-                anchor += delay;
-                std::thread::sleep(anchor.duration_since(SystemTime::now()).unwrap_or_default());
+                anchor = next;
+                std::thread::sleep(anchor.duration_since(now).unwrap_or_default());
                 if let Err(reason) = run(
                     &assets,
                     route.as_deref(),
@@ -2365,6 +2381,20 @@ mod tests {
     fn an_every_descriptor_carries_its_delay() {
         let schedule = parse_standard("@every 90m").expect("parses");
         assert_eq!(schedule.every, Some(Duration::from_mins(90)));
+    }
+
+    #[test]
+    fn a_late_refresh_skips_the_ticks_it_missed() {
+        let schedule = parse_standard("@every 1s").expect("parses");
+        let now = SystemTime::now();
+        let next = schedule
+            .advance(now - Duration::from_secs(5), now)
+            .expect("a next tick");
+        assert!(next > now, "the missed ticks do not replay");
+        assert!(
+            next <= now + Duration::from_secs(1),
+            "the next tick is the first one after now"
+        );
     }
 
     #[test]

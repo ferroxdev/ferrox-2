@@ -1293,6 +1293,11 @@ impl Inner {
             Ok(mut sender) => drop(sender.take()),
             Err(poisoned) => drop(poisoned.into_inner().take()),
         }
+        let unaccepted = match self.accept_rx.lock() {
+            Ok(receiver) => receiver.try_iter().collect::<Vec<_>>(),
+            Err(poisoned) => poisoned.into_inner().try_iter().collect(),
+        };
+        drop(unaccepted);
         let sinks = match self.sinks.lock() {
             Ok(mut sinks) => std::mem::take(&mut *sinks),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
@@ -2310,6 +2315,20 @@ mod tests {
                 .lock()
                 .is_ok_and(|sinks| !sinks.contains_key(&extra)),
             "a refused stream releases its sink instead of queueing forever"
+        );
+    }
+
+    #[test]
+    fn teardown_drops_streams_nobody_accepted() {
+        let session = idle_session(Protocol::Smux, None);
+        let weak = Arc::downgrade(&session);
+        let stream = session.attach(2).expect("stream");
+        session.offer(stream);
+        session.teardown();
+        drop(session);
+        assert!(
+            weak.upgrade().is_none(),
+            "a queued stream must not keep the session alive"
         );
     }
 
