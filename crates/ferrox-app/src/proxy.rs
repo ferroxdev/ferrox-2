@@ -87660,7 +87660,7 @@ mod tests {
             "record re-frames the hello instead of cutting its segments"
         );
         assert_eq!(
-            armed(r#""tlsFragment":true""#)
+            armed(r#""tlsFragment":true"#)
                 .expect("a bare tlsFragment arms")
                 .raw(),
             RawCut::FirstByte
