@@ -1566,6 +1566,28 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn a_truncated_dns_reply_is_refused() {
+        let reply = [0x12, 0x34, 0x82, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        let error = super::parse_reply([0x12, 0x34], &reply, 1, None, super::QuestionMatch::None)
+            .expect_err("a truncated reply is refused");
+        assert!(error.to_string().contains("truncated"), "{error}");
+    }
+
+    #[test]
+    fn a_transform_cannot_expand_past_the_replacement_bound() {
+        let transform = super::Transform {
+            find: regex::bytes::Regex::new("a").expect("regex"),
+            replacement: super::Node::Literal(b"$0$0".to_vec()),
+        };
+        let error = super::run_transforms(
+            &[transform],
+            std::borrow::Cow::Owned(vec![b'a'; super::REPLACEMENT_MAX]),
+        )
+        .expect_err("an expanding transform is refused");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    #[test]
     fn a_literal_address_needs_no_query() {
         let addresses =
             resolve_with(&Config::from_servers(&[]), "192.0.2.7", 443).expect("literal");
