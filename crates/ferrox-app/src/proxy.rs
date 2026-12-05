@@ -73430,6 +73430,25 @@ mod tests {
         assert_eq!(payload, b"ping", "the mux frame's datagram echoes");
     }
 
+    fn recv_or_resend(
+        source: &UdpSocket,
+        datagram: &[u8],
+        relay: SocketAddr,
+        back: &mut [u8],
+    ) -> usize {
+        let mut attempts = 0;
+        loop {
+            match source.recv_from(back) {
+                Ok((n, _)) => return n,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && attempts < 3 => {
+                    attempts += 1;
+                    source.send_to(datagram, relay).expect("resends");
+                }
+                Err(error) => panic!("echoes: {error}"),
+            }
+        }
+    }
+
     /// A repeated destination reuses its mux flow: both datagrams reach the echo from one server-side socket, on one session.
     #[test]
     fn an_ss_mux_datagram_finds_its_flow_without_scanning() {
@@ -73508,19 +73527,7 @@ mod tests {
             datagram.extend_from_slice(word);
             source.send_to(&datagram, relay_addr).expect("sends");
             let mut back = vec![0u8; UDP_BUF];
-            let mut attempts = 0;
-            let (n, _) = loop {
-                match source.recv_from(&mut back) {
-                    Ok(reply) => break reply,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock && attempts < 3 =>
-                    {
-                        attempts += 1;
-                        source.send_to(&datagram, relay_addr).expect("resends");
-                    }
-                    Err(error) => panic!("echoes: {error}"),
-                }
-            };
+            let n = recv_or_resend(&source, &datagram, relay_addr, &mut back);
             let (from, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(from.port(), port);
             assert_eq!(payload, word);
