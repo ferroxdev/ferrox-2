@@ -1665,6 +1665,11 @@ impl<S: Stream> TlsProvider for Session<S> {
         if self.ktls.is_some() || !self.wants_ktls() {
             return Ok(());
         }
+        if self.plain_at < self.plain_end || !self.inbuf.is_empty() {
+            return Err(std::io::Error::other(
+                "ktls: buffered data must be delivered before offload",
+            ));
+        }
         if !self.done || self.version != Some(Version::Tls13) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -2533,8 +2538,17 @@ fn verify_signature(
 ) -> Result<(), TlsError> {
     let key = subject_public_key(leaf)?;
     let algorithm: &'static dyn ring::signature::VerificationAlgorithm = match scheme {
-        0x0403 if key.algorithm == OID_EC => &ring::signature::ECDSA_P256_SHA256_ASN1,
-        0x0503 if key.algorithm == OID_EC => &ring::signature::ECDSA_P384_SHA384_ASN1,
+        0x0403 | 0x0503 if key.algorithm == OID_EC => match (key.key.len(), scheme) {
+            (65, 0x0403) => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            (65, 0x0503) => &ring::signature::ECDSA_P256_SHA384_ASN1,
+            (97, 0x0403) => &ring::signature::ECDSA_P384_SHA256_ASN1,
+            (97, 0x0503) => &ring::signature::ECDSA_P384_SHA384_ASN1,
+            _ => {
+                return Err(TlsError::BadCertificate(
+                    "an ECDSA leaf has no verifier for its curve and hash".to_owned(),
+                ));
+            }
+        },
         0x0807 if key.algorithm == OID_ED25519 => &ring::signature::ED25519,
         0x0201 if key.algorithm == OID_RSA => {
             &ring::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY
