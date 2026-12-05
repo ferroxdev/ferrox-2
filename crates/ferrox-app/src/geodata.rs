@@ -1185,9 +1185,7 @@ fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), 
             current = resolve_location(&current, location)?;
             continue;
         }
-        if !(200..300).contains(&response.status) {
-            return Err(format!("unexpected status code: {}", response.status));
-        }
+        check_body_status(response.status)?;
         write_body(&response, writer)?;
         return Ok(());
     }
@@ -1214,13 +1212,21 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
             current = resolve_remote_location(&current, location)?;
             continue;
         }
-        if !(200..300).contains(&response.status) {
-            return Err(format!("unexpected status code: {}", response.status));
-        }
+        check_body_status(response.status)?;
         let mut body = Vec::new();
         write_body(&response, &mut body)?;
         return Ok(body);
     }
+}
+
+fn check_body_status(status: u16) -> Result<(), String> {
+    if status == 206 {
+        return Err(format!("unexpected partial content: {status}"));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("unexpected status code: {status}"));
+    }
+    Ok(())
 }
 
 /// Publish a cache only after its bytes have been validated, and never leave a half-written file:
@@ -1599,9 +1605,10 @@ fn read_response(reader: &mut impl Read) -> Result<Response, String> {
         if headers.len() >= MAX_HEADERS {
             return Err(format!("geodata response headers exceed {MAX_HEADERS}"));
         }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!("invalid HTTP header line: {line}"));
+        };
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
     let header = |name: &str| {
         headers
@@ -1851,6 +1858,15 @@ mod tests {
         let mut cursor = std::io::Cursor::new(wire.into_bytes());
         let error = read_response(&mut cursor).expect_err("a header run is refused");
         assert!(error.contains("128"), "{error}");
+    }
+
+    #[test]
+    fn a_geodata_response_with_a_malformed_header_is_refused() {
+        let mut cursor = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nnot a header\r\nContent-Length: 3\r\n\r\nabc".to_vec(),
+        );
+        let error = read_response(&mut cursor).expect_err("a malformed header is refused");
+        assert!(error.contains("header line"), "{error}");
     }
 
     /// A small well-formed response still reads: the caps only bite the runs above them.
@@ -2320,6 +2336,27 @@ mod tests {
         let body = fetch_remote(&format!("http://127.0.0.1:{port}/rules")).expect("fetches");
         server.join().expect("server");
         assert_eq!(body, b"ok");
+    }
+
+    #[test]
+    fn a_partial_remote_response_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut request = Vec::new();
+            stream
+                .read_to_end(&mut request)
+                .expect("the request arrives whole");
+            stream
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok")
+                .expect("replies");
+        });
+        let error = fetch_remote(&format!("http://127.0.0.1:{port}/rules"))
+            .expect_err("partial content is refused");
+        server.join().expect("server");
+        assert!(error.contains("partial"), "{error}");
     }
 
     #[test]
