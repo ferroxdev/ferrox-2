@@ -302,7 +302,7 @@ mod tests {
         let _guard = crate::stats::test_lock();
         let root = crate::json::parse(r#"{"policy":{"levels":{"0":null}}}"#).expect("parses");
         let config = parse(&root).expect("a null level is skipped");
-        assert!(config.levels.get(&0).is_none());
+        assert!(!config.levels.contains_key(&0));
     }
 
     #[test]
