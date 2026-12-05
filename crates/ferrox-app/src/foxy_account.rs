@@ -960,7 +960,12 @@ impl Endpoint {
     /// Where a request goes: the origin's own prefix, then the path.
     #[must_use]
     pub(crate) fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+        let base = self.base.trim_end_matches('/');
+        if base.is_empty() && path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{base}{path}")
+        }
     }
 
     /// The same origin under another Firefox Accounts host: a pinned loopback keeps its address, a real host resolves the new name.
@@ -2478,12 +2483,16 @@ mod tests {
             8443
         );
         for url in ["https://host", "https://host/"] {
+            let endpoint = Endpoint::parse(url, Vec::new().into()).expect("parses");
             assert_eq!(
-                Endpoint::parse(url, Vec::new().into())
-                    .expect("parses")
-                    .url(""),
+                endpoint.url(""),
                 "/",
                 "a root URL keeps the origin-form target the server expects"
+            );
+            assert_eq!(
+                endpoint.url("/account/login"),
+                "/account/login",
+                "a root URL does not double its slash before an API path"
             );
         }
     }
