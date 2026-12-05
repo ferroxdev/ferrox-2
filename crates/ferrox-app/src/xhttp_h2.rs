@@ -1032,6 +1032,24 @@ pub(crate) struct H2StreamReader {
     idle_since: Option<std::time::Instant>,
 }
 
+impl Drop for H2StreamReader {
+    fn drop(&mut self) {
+        let wire = std::mem::take(&mut self.cur_wire);
+        if wire == 0 {
+            return;
+        }
+        self.conn.release_recv(wire as usize);
+        let closed = self.stream.state.lock().map_or(true, |st| {
+            st.dead || st.read_ended() || st.abandoned || st.stopped
+        });
+        if closed {
+            self.conn.replenish_connection(wire as usize);
+        } else {
+            self.conn.credit_read(self.id, wire);
+        }
+    }
+}
+
 impl H2StreamReader {
     /// The request is abandoned with its body still open: an `RST_STREAM` frees the table entry and
     /// the queued chunks, where dropping the handles would leave both for the connection's life.
@@ -8384,6 +8402,27 @@ mod tests {
             slices.load(Ordering::SeqCst),
             1,
             "the reader returns the frame's credit once"
+        );
+    }
+
+    /// A dropped reader still owes the peer the credit for the frame it was holding.
+    #[test]
+    fn a_dropped_reader_returns_the_rest_of_its_frame_credit() {
+        let (conn, _written, slices) = bare_conn();
+        let (mut reader, _writer, _out) = conn.open(1, false).expect("stream opens");
+        assert!(queue_data(&conn, 0, 1, vec![0x5Au8; 16_384]));
+        let mut one = [0u8; 1];
+        assert_eq!(reader.read(&mut one).expect("reads one byte"), 1);
+        assert_eq!(
+            slices.load(Ordering::SeqCst),
+            0,
+            "a partial frame has not been credited"
+        );
+        drop(reader);
+        assert_eq!(
+            slices.load(Ordering::SeqCst),
+            1,
+            "dropping the reader returns the frame's remaining credit"
         );
     }
 

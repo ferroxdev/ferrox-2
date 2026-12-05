@@ -468,9 +468,10 @@ impl Connection {
     }
 
     /// Takes the caller's datagram buffer by `drain`, so the socket thread parses into one vector and hands it over with its capacity intact: a datagram allocates nothing for its segment list.
-    pub fn input(&self, segments: &mut Vec<Segment>) {
+    pub fn input(&self, segments: &mut Vec<Segment>) -> bool {
         let current = self.elapsed();
         self.last_incoming_time.store(current, Ordering::SeqCst);
+        let mut accepted = false;
         let mut woke = false;
         let mut ack_due = false;
         let mut receiving = None;
@@ -481,6 +482,7 @@ impl Connection {
             if matches!(&seg, Segment::CmdOnly(c) if c.kind().is_none()) {
                 continue;
             }
+            accepted = true;
             if seg.option().is_close() {
                 drop(receiving.take());
                 self.on_peer_closed();
@@ -555,6 +557,7 @@ impl Connection {
             self.flush_pending.store(true, Ordering::SeqCst);
             Self::wake_update();
         }
+        accepted
     }
 }
 

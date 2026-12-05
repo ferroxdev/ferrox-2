@@ -248,7 +248,7 @@ impl VeepnOut {
                     Err(ferrox_core::foxy::Failure::Rejected(status))
                         if ferrox_core::foxy::pass_is_rejected(status) =>
                     {
-                        self.forget(&region);
+                        self.forget(&region, &servers);
                         return Err(Refusal::from(format!(
                             "{region} refuses its pairs ({status}): asked again"
                         )));
@@ -436,8 +436,15 @@ impl VeepnOut {
     }
 
     /// A refused pair retires the region's cache, so the flow after this one pays a fetch instead of the same refusal.
-    fn forget(&self, region: &str) {
+    fn forget(&self, region: &str, refusing: &Arc<Servers>) {
         if let Ok(mut plane) = self.plane.lock() {
+            if !plane
+                .lists
+                .get(region)
+                .is_some_and(|(list, _)| Arc::ptr_eq(list, refusing))
+            {
+                return;
+            }
             plane.lists.remove(region);
             plane.access = None;
             plane.generation = plane.generation.wrapping_add(1);
@@ -752,6 +759,34 @@ mod tests {
     fn fallback_seed_moves_with_the_launch() {
         assert_ne!(fallback_seed(1, 100, 2, 7), fallback_seed(2, 100, 2, 7));
         assert_ne!(fallback_seed(1, 100, 2, 7), fallback_seed(1, 100, 2, 8));
+    }
+
+    /// A flow still dialing the retired list must not evict the replacement another flow installed.
+    #[test]
+    fn a_late_refusal_does_not_evict_a_replacement_list() {
+        let out = lane(&["https://antpeak.com"]).expect("lane");
+        let retired = Arc::new(Servers::default());
+        let replacement = Arc::new(Servers::default());
+        {
+            let mut plane = out.plane.lock().expect("locks");
+            plane
+                .lists
+                .insert("DE".to_owned(), (Arc::clone(&retired), u64::MAX));
+            plane
+                .lists
+                .insert("DE".to_owned(), (Arc::clone(&replacement), u64::MAX));
+            plane.access = Some(("token".to_owned(), u64::MAX));
+            plane.generation = 7;
+        }
+        out.forget("DE", &retired);
+        let plane = out.plane.lock().expect("locks");
+        let (list, _) = plane.lists.get("DE").expect("the replacement survives");
+        assert!(Arc::ptr_eq(list, &replacement));
+        assert!(plane.access.is_some(), "the replacement's token survives");
+        assert_eq!(
+            plane.generation, 7,
+            "the refusal did not bump a newer generation"
+        );
     }
 
     fn lane(domains: &[&str]) -> Result<VeepnOut, String> {

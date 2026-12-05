@@ -476,7 +476,10 @@ impl Listener {
                             inner.sessions.lock().unwrap().remove(&key);
                             continue;
                         }
-                        session.input(&mut segs);
+                        if !session.input(&mut segs) {
+                            inner.sessions.lock().unwrap().remove(&key);
+                            continue;
+                        }
                         if session.state() == super::connection::State::Terminated {
                             continue;
                         }
@@ -655,6 +658,34 @@ mod tests {
         for conn in dials {
             conn.terminate();
         }
+    }
+
+    #[cfg_attr(miri, ignore = "binds a loopback UDP socket and waits")]
+    #[test]
+    fn an_unknown_first_command_queues_no_session() {
+        let listener = Listener::bind(([127, 0, 0, 1], 0).into(), Config::default()).expect("bind");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("binds the sender");
+        let mut command = crate::kcp::segment::CmdOnlySegment::new();
+        command.conv = 1;
+        command.cmd = 250;
+        let mut wire = Vec::new();
+        command.serialize(&mut wire);
+        sender
+            .send_to(&wire, listener.local_addr())
+            .expect("sends an unknown command");
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        while listener.inner.ready.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            listener.inner.ready.lock().unwrap().is_empty(),
+            "an unknown command queued a session"
+        );
+        assert!(
+            listener.inner.sessions.lock().unwrap().is_empty(),
+            "and kept its session"
+        );
+        listener.close();
     }
 
     #[cfg_attr(miri, ignore = "binds a loopback UDP socket")]

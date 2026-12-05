@@ -183,6 +183,7 @@ impl SendingWorker {
                 cwnd,
                 conv,
                 first_unack,
+                Some(self.remote_next_number),
                 option,
                 &mut |segment| {
                     let _ = ctx.emit_slice(segment);
@@ -407,7 +408,7 @@ mod tests {
         }
         worker
             .window
-            .flush(0, 300, 16, 0, 0, SegmentOption::NONE, &mut |_| {});
+            .flush(0, 300, 16, 0, 0, None, SegmentOption::NONE, &mut |_| {});
         let mut ack = AckSegment::new(16);
         ack.conv = 1;
         ack.receiving_next = 0;
@@ -420,7 +421,7 @@ mod tests {
         let mut emitted = 0;
         worker
             .window
-            .flush(250, 300, 16, 0, 0, SegmentOption::NONE, &mut |_| {
+            .flush(250, 300, 16, 0, 0, None, SegmentOption::NONE, &mut |_| {
                 emitted += 1;
             });
         assert_eq!(emitted, 1, "the fast ack used a raw, not wrapping, max");

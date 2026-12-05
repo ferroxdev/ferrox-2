@@ -21,6 +21,24 @@ use std::time::{Duration, Instant};
 
 use ferrox_core::realm::{self, Config, Family, Metadata, PacketType};
 
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_LINE: usize = 64 * 1024;
+const MAX_SSE_EVENT: usize = 64 * 1024;
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, line: &mut String, limit: usize) -> Option<bool> {
+    line.clear();
+    let read = reader
+        .by_ref()
+        .take((limit as u64).saturating_add(1))
+        .read_line(line)
+        .ok()?;
+    if read > limit || (read != 0 && !line.ends_with('\n')) {
+        return None;
+    }
+    Some(read != 0)
+}
+
 fn napping(duration: Duration, stopped: impl Fn() -> bool) {
     let deadline = Instant::now() + duration;
     while !stopped() {
@@ -128,11 +146,18 @@ impl Client {
             return None;
         }
         let _scope = RequestScope(watch);
+        let timeout = if path.ends_with("/connect") {
+            CONNECT_TIMEOUT
+        } else {
+            EXCHANGE_TIMEOUT
+        };
         let mut stream = match watch {
             Some(watch) => self
-                .open_with_timeout(Some(Duration::from_secs(5)), |handle| watch.watch(handle))
+                .open_with_timeout(Some(timeout), |handle| watch.watch(handle))
                 .map(|(stream, _)| stream)?,
-            None => self.open()?,
+            None => self
+                .open_with_timeout(Some(timeout), |_| true)
+                .map(|(stream, _)| stream)?,
         };
         let host_header = self.host_header();
         let mut request = Vec::with_capacity(256 + body.map_or(0, str::len));
@@ -152,14 +177,6 @@ impl Client {
         stream.write_all(&request).ok()?;
         stream.flush().ok()?;
         read_http_body(&mut stream, self.is_https())
-    }
-
-    /// The transport to the rendezvous, plain TCP or the client TLS the relay already speaks. The
-    /// server name is the authority host and the roots are the platform anchors, verified unless the
-    /// rendezvous itself names `http` — the scheme already chose which one travels.
-    fn open(&self) -> Option<DynStream> {
-        self.open_with_timeout(Some(Duration::from_secs(5)), |_| true)
-            .map(|(stream, _)| stream)
     }
 
     fn open_with_timeout(
@@ -476,7 +493,7 @@ impl EventStream {
                 return None;
             }
             let mut line = String::new();
-            if self.reader.read_line(&mut line).ok()? == 0 {
+            if !read_line_bounded(&mut self.reader, &mut line, MAX_HTTP_LINE)? {
                 return None;
             }
             let line = line.trim_end_matches(['\r', '\n']);
@@ -498,8 +515,17 @@ impl EventStream {
             if let Some((field, value)) = line.split_once(':') {
                 let value = value.trim_start();
                 match field.trim() {
-                    "event" => self.event = value.to_owned(),
+                    "event" => {
+                        if value.len() > MAX_SSE_EVENT {
+                            return None;
+                        }
+                        self.event = value.to_owned();
+                    }
                     "data" => {
+                        let extra = value.len() + usize::from(!self.data.is_empty());
+                        if self.data.len().saturating_add(extra) > MAX_SSE_EVENT {
+                            return None;
+                        }
                         if !self.data.is_empty() {
                             self.data.push('\n');
                         }
@@ -557,13 +583,13 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
         deadline: Some(Instant::now() + Duration::from_secs(5)),
     });
     let mut head = String::new();
-    reader.read_line(&mut head).ok()?;
+    read_line_bounded(&mut reader, &mut head, MAX_HTTP_LINE)?;
     let status = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
     let mut content_length = 0usize;
     let mut chunked = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
+        if !read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)? {
             return None;
         }
         if line == "\r\n" || line == "\n" {
@@ -593,11 +619,11 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
                 return None;
             }
             let mut line = String::new();
-            reader.read_line(&mut line).ok()?;
+            read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)?;
             let size_text = line.trim().split(';').next()?.trim();
             let size = usize::from_str_radix(size_text, 16).ok()?;
             if size == 0 {
-                reader.read_line(&mut line).ok()?;
+                read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)?;
                 break;
             }
             if size > MAX_BODY - out.len() {
@@ -1599,6 +1625,36 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
+    /// The body cap cannot bound a header line the reader buffers before it sees the body.
+    #[test]
+    fn an_unbounded_http_header_line_is_refused() {
+        let mut response = Vec::new();
+        response.extend_from_slice(b"HTTP/1.1 200 OK\r\nX: ");
+        response.extend_from_slice(&vec![b'a'; 128 * 1024]);
+        response.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(response);
+        assert!(read_http_body(&mut cursor, false).is_none());
+    }
+
+    /// A long-lived SSE stream stays useful only while each decoded event is bounded.
+    #[test]
+    fn an_unbounded_sse_event_is_refused() {
+        let huge = "a".repeat(128 * 1024);
+        let body = format!("data:{huge}\n");
+        let mut stream = EventStream {
+            reader: std::io::BufReader::new(Box::new(std::io::Cursor::new(body.into_bytes()))),
+            event: String::new(),
+            data: String::new(),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert!(stream.next_punch().is_none());
+        assert!(
+            stream.data.len() < 128 * 1024,
+            "the event buffer grew to {} bytes",
+            stream.data.len()
+        );
+    }
+
     /// A malformed peer is dropped before the walk, so it can never become a punch destination;
     /// the valid peers the same response names still reach the candidate list.
     #[test]
@@ -1745,6 +1801,31 @@ mod tests {
         assert!(same_host("2001:db8::1", "2001:db8::1"));
         assert!(!same_host("192.0.2.1", "192.0.2.2"));
         assert!(!same_host("192.0.2.1", "example.test"));
+    }
+
+    /// The rendezvous may wait ten seconds for fresh addresses, so `/connect` cannot share the
+    /// ordinary exchange's five-second read deadline.
+    #[test]
+    fn a_connect_exchange_waits_past_the_ordinary_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            std::thread::sleep(std::time::Duration::from_millis(5_500));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let client = Client {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            token: String::new(),
+        };
+        let reply = client.exchange("POST", "/v1/id/connect", "", None);
+        server.join().expect("joins");
+        assert!(
+            reply.is_some(),
+            "the connect exchange kept its longer deadline"
+        );
     }
 
     #[test]

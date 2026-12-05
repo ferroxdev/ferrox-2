@@ -100,12 +100,15 @@ impl DeviceConfig {
         if peers.is_empty() {
             return Err("wireguard: no `peers`".to_owned());
         }
-        let mtu = settings
-            .get("mtu")
-            .and_then(Json::as_u32)
-            .map_or(DEFAULT_MTU, |mtu| {
-                if mtu == 0 { DEFAULT_MTU } else { mtu as usize }
-            });
+        let mtu = match settings.get("mtu").and_then(Json::as_u32) {
+            None | Some(0) => DEFAULT_MTU,
+            Some(mtu) if mtu > u32::from(u16::MAX) => {
+                return Err(
+                    "wireguard: `mtu` is past the packet path's 65535-byte ceiling".to_owned(),
+                );
+            }
+            Some(mtu) => mtu as usize,
+        };
         let reserved = reserved_from_json(settings.get("reserved"))?;
         let dns = strings(settings.get("remoteDNS").or_else(|| settings.get("DNS")))
             .unwrap_or_default()
@@ -460,6 +463,21 @@ mod tests {
         );
         assert!(config.peers[0].routes("192.0.2.1".parse().unwrap()));
         assert!(config.peers[0].routes("2001:db8::1".parse().unwrap()));
+    }
+
+    /// An MTU the packet path cannot name must be refused, not truncated into a bogus ceiling.
+    #[test]
+    fn an_mtu_past_the_packet_path_is_refused() {
+        let base = r#""secretKey":"0000000000000000000000000000000000000000000000000000000000000001",
+                "peers":[{"publicKey":"0000000000000000000000000000000000000000000000000000000000000002"}]"#;
+        for mtu in [65_536u32, u32::MAX] {
+            let error = DeviceConfig::from_json(&json(&format!("{{{base},\"mtu\":{mtu}}}")))
+                .expect_err("an mtu past the packet path is refused");
+            assert!(error.contains("mtu"), "{error}");
+        }
+        let config = DeviceConfig::from_json(&json(&format!("{{{base},\"mtu\":65535}}")))
+            .expect("the largest mtu");
+        assert_eq!(config.mtu, 65_535);
     }
 
     #[test]

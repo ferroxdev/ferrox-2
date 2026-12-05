@@ -44,6 +44,10 @@ pub const COOKIE_REFRESH: u64 = 120_000;
 /// stalled handshake cannot grow the process without a bound.
 const QUEUE_BYTES: usize = 256 * 1024;
 
+/// The most packets queued for one peer while a handshake runs, so empty
+/// payloads cannot grow the queue without the byte bound moving.
+const QUEUE_PACKETS: usize = 1024;
+
 /// TAI64N's first second; the record adds Unix seconds to it.
 const TAI64N_EPOCH: u64 = 0x4000_0000_0000_000a;
 
@@ -313,7 +317,7 @@ impl Tunnel {
         if len > QUEUE_BYTES {
             return;
         }
-        while self.queued_bytes + len > QUEUE_BYTES {
+        while self.queue.len() >= QUEUE_PACKETS || self.queued_bytes + len > QUEUE_BYTES {
             let Some((old, old_headroom)) = self.queue.pop_front() else {
                 break;
             };
@@ -1172,6 +1176,21 @@ mod tests {
         assert!(alice.handshake.is_none());
         assert!(alice.queue.is_empty());
         assert_eq!(alice.queued_bytes, 0);
+    }
+
+    /// Empty payloads cost no bytes, so a byte-only bound lets a stalled handshake keep growing the queue.
+    #[test]
+    fn empty_payloads_cannot_grow_the_queue_without_a_bound() {
+        let (mut alice, _bob) = pair();
+        let mut out = Vec::new();
+        for _ in 0..4_096 {
+            alice.send(NOW, b"", &mut out);
+        }
+        assert!(
+            alice.queue.len() < 4_096,
+            "the queue kept {} empty payloads",
+            alice.queue.len()
+        );
     }
 
     #[test]
