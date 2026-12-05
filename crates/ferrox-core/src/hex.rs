@@ -601,7 +601,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     fn encode_narrow(bytes: &[u8], rounds: usize) -> usize {
-        let mut out = Vec::with_capacity(bytes.len() * 2);
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
         let mut total = 0usize;
         for _ in 0..rounds {
             out.clear();

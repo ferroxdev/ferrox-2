@@ -343,7 +343,7 @@ pub(crate) fn parse(value: Option<&Json>) -> Result<Option<Arc<Sniffing>>, Strin
                     continue;
                 };
                 for item in list {
-                    let Some(protocol) = protocol_named(item) else {
+                    let Some(protocol) = protocol_named(&item) else {
                         return Err(format!(
                             "sniffing destOverride `{}` is not http, tls, quic, bittorrent, fakedns or fakedns+others",
                             item.to_ascii_lowercase()
