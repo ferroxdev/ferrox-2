@@ -31176,6 +31176,37 @@ fn serve_trojan_ws(stream: Connection, key: &[[u8; 56]], path: &str, freedom: bo
     crate::proxy::relay_sink_ws(reader, &writer, &uplink);
 }
 
+/// A deep send queue lets the kernel keep a slow-reading peer's window full without a pump wake per refill.
+#[cfg(target_os = "linux")]
+fn deep_send_queue(conn: &Connection) {
+    use std::os::fd::AsRawFd;
+
+    let want: libc::c_int = 4 * 1024 * 1024;
+    let fd = conn.as_raw_fd();
+    // SAFETY: `want` outlives the call and `conn` owns the descriptor.
+    unsafe {
+        let set = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUFFORCE,
+            std::ptr::addr_of!(want).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if set != 0 {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::addr_of!(want).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deep_send_queue(_conn: &Connection) {}
+
 fn serve_trojan_httpupgrade(
     stream: Connection,
     key: &[[u8; 56]],
@@ -31240,6 +31271,7 @@ fn serve_trojan_httpupgrade(
         return;
     };
     reader.set_poll(Some(RELAY_POLL));
+    deep_send_queue(&write);
     crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
 }
 
