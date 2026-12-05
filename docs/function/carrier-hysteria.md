@@ -238,7 +238,7 @@ What is **not** removed, and is named rather than claimed: the pool is one proce
 What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`](../ci-scope.md).
 
 <!-- scope:begin -->
-- paths: crates/ferrox-core/src/hysteria.rs, crates/ferrox-app/src/hysteria.rs, crates/ferrox-core/src/hysteria_v1.rs, crates/ferrox-app/src/hysteria_v1.rs
+- paths: crates/ferrox-core/src/hysteria.rs, crates/ferrox-app/src/hysteria.rs, crates/ferrox-core/src/hysteria_v1.rs, crates/ferrox-app/src/hysteria_v1.rs, crates/ferrox-app/src/hysteria_realm.rs
 - symbols: hysteria, hysteria_v1
 - scenarios: vless-hysteria, hysteria-v1
 - oracle: xray-rust-hysteria=rejects_wrong_auth
