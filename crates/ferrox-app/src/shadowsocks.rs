@@ -973,13 +973,14 @@ impl<W: Write> SsMuxWriter<W> {
 
     fn seal_at(&mut self, head: usize, take: usize) -> std::io::Result<(usize, usize)> {
         match &mut self.send {
-            Uplink::Aead(cipher) => match seal_chunk(cipher, &mut self.buf, head, take) {
-                Some(range) => Ok(range),
-                None => {
+            Uplink::Aead(cipher) => {
+                if let Some(range) = seal_chunk(cipher, &mut self.buf, head, take) {
+                    Ok(range)
+                } else {
                     self.failed = Some(std::io::ErrorKind::InvalidData);
                     Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
                 }
-            },
+            }
             Uplink::Stream(rc4) => {
                 let payload = &mut self.buf[head + SEAL_HEAD..head + SEAL_HEAD + take];
                 rc4.crypt(payload);
