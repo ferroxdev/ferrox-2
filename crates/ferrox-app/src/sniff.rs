@@ -435,6 +435,7 @@ fn sniff_http(
     }
     let mut host = None;
     let mut complete = false;
+    let mut seen = 0u64;
     let mut at = end + 1;
     while at < bytes.len() {
         let Some(line_end) = ferrox_core::foxy::octet_in(bytes, at, b'\n') else {
@@ -451,7 +452,7 @@ fn sniff_http(
             let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
             if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
                 if let Some(attrs) = attrs.as_deref_mut() {
-                    set_attr(attrs, name, value);
+                    set_attr(attrs, &mut seen, name, value);
                 }
                 if name.eq_ignore_ascii_case("host") {
                     let Some(host_value) = http_host(value) else {
@@ -491,7 +492,28 @@ fn sniff_http(
 }
 
 /// Sets a header the way the reference's sniffer map does: a later line for the same name wins.
-fn set_attr(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
+fn set_attr(attrs: &mut Vec<(String, String)>, seen: &mut u64, name: &str, value: &str) {
+    let bit = 1u64
+        << ((name.len().wrapping_mul(31)
+            ^ usize::from(name.as_bytes().first().copied().unwrap_or(0)))
+            & 63);
+    let fresh = *seen & bit == 0;
+    *seen |= bit;
+    if fresh {
+        attrs.push((name.to_owned(), value.to_owned()));
+        return;
+    }
+    match attrs
+        .iter_mut()
+        .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
+    {
+        Some(entry) => value.clone_into(&mut entry.1),
+        None => attrs.push((name.to_owned(), value.to_owned())),
+    }
+}
+
+#[cfg(test)]
+fn set_attr_linear(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
     match attrs
         .iter_mut()
         .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
@@ -766,17 +788,22 @@ fn sniff_quic(mut bytes: &mut [u8]) -> Option<String> {
 
 fn hkdf_label(secret: &[u8], prefix: &str, suffix: &str, length: usize) -> Option<Vec<u8>> {
     let label = prefix.len() + suffix.len();
-    let mut info = Vec::with_capacity(2 + 1 + 6 + label + 1);
-    info.extend_from_slice(&u16::try_from(length).ok()?.to_be_bytes());
-    info.push(u8::try_from(6 + label).ok()?);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(prefix.as_bytes());
-    info.extend_from_slice(suffix.as_bytes());
-    info.push(0);
+    let info_len = 2 + 1 + 6 + label + 1;
+    if info_len > 64 {
+        return None;
+    }
+    let mut info = [0u8; 64];
+    info[..2].copy_from_slice(&u16::try_from(length).ok()?.to_be_bytes());
+    info[2] = u8::try_from(6 + label).ok()?;
+    info[3..9].copy_from_slice(b"tls13 ");
+    info[9..9 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    let start = 9 + prefix.len();
+    info[start..start + suffix.len()].copy_from_slice(suffix.as_bytes());
+    info[info_len - 1] = 0;
     let mut out = vec![0u8; length];
     Hkdf::<Sha256>::from_prk(secret)
         .ok()?
-        .expand(&info, &mut out)
+        .expand(&info[..info_len], &mut out)
         .ok()?;
     Some(out)
 }
@@ -1270,7 +1297,7 @@ mod tests {
                 let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
                 if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
                     if want_attrs {
-                        set_attr(&mut staged, name, value);
+                        set_attr_linear(&mut staged, name, value);
                     }
                     if name.eq_ignore_ascii_case("host") {
                         host = Some(("http1", http_host(value)?.to_ascii_lowercase()));
@@ -1342,6 +1369,21 @@ mod tests {
         );
         assert_eq!(fast, staged);
         assert_eq!(http_attrs_fast(&head, 4), http_attrs_staged(&head, 4));
+        let repeated =
+            b"GET / HTTP/1.1\r\nX-Same: first\r\nX-Same: last\r\nHost: edge.test\r\n\r\n";
+        let mut filtered = Vec::new();
+        let mut scanned = Vec::new();
+        assert_eq!(
+            sniff_http(repeated, Some(&mut filtered)),
+            sniff_http_staged(repeated, Some(&mut scanned))
+        );
+        assert_eq!(filtered, scanned);
+        assert!(
+            filtered
+                .iter()
+                .any(|(name, value)| name == "X-Same" && value == "last"),
+            "a later line still wins"
+        );
     }
 
     #[inline(never)]

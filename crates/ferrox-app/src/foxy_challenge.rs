@@ -871,22 +871,21 @@ fn fetch_pat(
         .ok_or(Challenge::Absent)
 }
 
-/// The two characters making `SHA-256(base + pair)` hit the target: one hash and no allocation per pair.
+/// The two characters making `SHA-256(base + pair)` hit the target: the base is compressed once,
+/// and every pair runs from that state instead of re-reading the whole base.
 fn solve_pow(base: &str, target: &str) -> Option<[u8; 2]> {
     if base.len() > POW_BASE_CAP {
         return None;
     }
     let want = ferrox_core::foxy::account::hex_to_bytes(target);
     let want: [u8; 32] = want.as_slice().try_into().ok()?;
-    let mut input = Vec::with_capacity(base.len() + 2);
-    input.extend_from_slice(base.as_bytes());
-    input.extend_from_slice(&[0, 0]);
+    let mut prefix = sha2::Sha256::new();
+    prefix.update(base.as_bytes());
     for high in ALPHABET {
         for low in ALPHABET {
-            let at = base.len();
-            input[at] = *high;
-            input[at + 1] = *low;
-            if sha2::Sha256::digest(&input)[..] == want {
+            let mut hasher = prefix.clone();
+            hasher.update([*high, *low]);
+            if hasher.finalize()[..] == want {
                 return Some([*high, *low]);
             }
         }
@@ -896,21 +895,34 @@ fn solve_pow(base: &str, target: &str) -> Option<[u8; 2]> {
 
 pub(crate) fn encode(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => {
-                out.push('%');
-                out.push(char::from(HEX[usize::from(byte >> 4)]));
-                out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-            }
+    let bytes = text.as_bytes();
+    let extra: usize = bytes
+        .iter()
+        .map(|byte| if safe(*byte) { 1 } else { 3 })
+        .sum();
+    let mut out = Vec::with_capacity(extra);
+    for &byte in bytes {
+        if safe(byte) {
+            out.push(byte);
+        } else if byte == b' ' {
+            out.extend_from_slice(b"%20");
+        } else {
+            out.extend_from_slice(&[
+                b'%',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 0x0f)],
+            ]);
         }
     }
-    out
+    // SAFETY: every byte written is ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+const fn safe(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+    )
 }
 
 #[cfg(test)]
@@ -1571,6 +1583,69 @@ mod header_host_cost {
 }
 
 #[cfg(test)]
+mod proof_of_work_cost {
+    use super::{POW_BASE_CAP, solve_pow};
+    use sha2::Digest as _;
+
+    fn solve_pow_old(base: &str, target: &str) -> Option<[u8; 2]> {
+        if base.len() > POW_BASE_CAP {
+            return None;
+        }
+        let want = ferrox_core::foxy::account::hex_to_bytes(target);
+        let want: [u8; 32] = want.as_slice().try_into().ok()?;
+        let mut input = Vec::with_capacity(base.len() + 2);
+        input.extend_from_slice(base.as_bytes());
+        input.extend_from_slice(&[0, 0]);
+        for high in super::ALPHABET {
+            for low in super::ALPHABET {
+                let at = base.len();
+                input[at] = *high;
+                input[at + 1] = *low;
+                if sha2::Sha256::digest(&input)[..] == want {
+                    return Some([*high, *low]);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn pow_fast(base: &str, target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                solve_pow(std::hint::black_box(base), std::hint::black_box(target))
+                    .map_or(0, |pair| usize::from(pair[0]) ^ usize::from(pair[1])),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn pow_old(base: &str, target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                solve_pow_old(std::hint::black_box(base), std::hint::black_box(target))
+                    .map_or(0, |pair| usize::from(pair[0]) ^ usize::from(pair[1])),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_proof_of_work_compresses_the_base_once() {
+        let base = "a".repeat(1024);
+        let target = ferrox_core::foxy::account::hex_encode(&sha2::Sha256::digest(
+            format!("{base}99").as_bytes(),
+        ));
+        assert_eq!(solve_pow(&base, &target), solve_pow_old(&base, &target));
+        assert_eq!(&solve_pow(&base, &target).expect("solved"), b"99");
+        assert_eq!(pow_fast(&base, &target, 2), pow_old(&base, &target, 2));
+    }
+}
+
+#[cfg(test)]
 mod percent_cost {
     const TEXT: &str = "user@example.com token/with spaces+ü";
 
@@ -1600,11 +1675,16 @@ mod percent_cost {
         out
     }
 
+    fn sample(text: &str) -> usize {
+        let bytes = std::hint::black_box(text.as_bytes());
+        bytes[0] as usize ^ bytes[bytes.len() - 1] as usize ^ bytes.len()
+    }
+
     #[inline(never)]
     fn encode_fast(rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(super::encode(std::hint::black_box(TEXT)).len());
+            total = total.wrapping_add(sample(&super::encode(std::hint::black_box(TEXT))));
         }
         total
     }
@@ -1613,7 +1693,7 @@ mod percent_cost {
     fn encode_slow(rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(encode_old(std::hint::black_box(TEXT)).len());
+            total = total.wrapping_add(sample(&encode_old(std::hint::black_box(TEXT))));
         }
         total
     }

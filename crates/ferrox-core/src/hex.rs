@@ -510,11 +510,18 @@ mod tests {
     }
 
     #[inline(never)]
+    fn sample(bytes: &[u8]) -> usize {
+        let bytes = std::hint::black_box(bytes);
+        bytes[0] as usize ^ bytes[bytes.len() - 1] as usize ^ bytes.len()
+    }
+
+    #[inline(never)]
     fn decode_vec(text: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total
-                .wrapping_add(decode(std::hint::black_box(text)).map_or(0, |bytes| bytes.len()));
+            if let Some(bytes) = decode(std::hint::black_box(text)) {
+                total = total.wrapping_add(sample(&bytes));
+            }
         }
         total
     }
@@ -524,15 +531,19 @@ mod tests {
         let mut total = 0usize;
         for _ in 0..rounds {
             let mut out = Vec::with_capacity(text.len() / 2);
+            let mut bad = false;
             for pair in std::hint::black_box(text).as_chunks::<2>().0 {
                 let hi = VALUES[usize::from(pair[0])];
                 let lo = VALUES[usize::from(pair[1])];
                 if (hi | lo) == 0xFF {
-                    continue;
+                    bad = true;
+                    break;
                 }
                 out.push((hi << 4) | lo);
             }
-            total = total.wrapping_add(out.len());
+            if !bad {
+                total = total.wrapping_add(sample(&out));
+            }
         }
         total
     }
@@ -542,7 +553,7 @@ mod tests {
         let mut total = 0usize;
         for _ in 0..rounds {
             if let Some(bytes) = decode_into::<128>(std::hint::black_box(text)) {
-                total = total.wrapping_add(bytes.len());
+                total = total.wrapping_add(sample(&bytes));
             }
         }
         total
@@ -557,15 +568,19 @@ mod tests {
                 continue;
             }
             let mut out = [0u8; 128];
+            let mut bad = false;
             for (slot, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
                 let hi = VALUES[usize::from(pair[0])];
                 let lo = VALUES[usize::from(pair[1])];
                 if (hi | lo) == 0xFF {
-                    continue;
+                    bad = true;
+                    break;
                 }
                 *slot = (hi << 4) | lo;
             }
-            total = total.wrapping_add(out.len());
+            if !bad {
+                total = total.wrapping_add(sample(&out));
+            }
         }
         total
     }
@@ -593,7 +608,7 @@ mod tests {
         for _ in 0..rounds {
             out.clear();
             encode_into(std::hint::black_box(bytes), &mut out);
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(sample(&out));
         }
         total
     }
@@ -615,7 +630,7 @@ mod tests {
                 encode_tail(bytes, at, dst);
                 out.set_len(bytes.len() * 2);
             }
-            total = total.wrapping_add(out.len());
+            total = total.wrapping_add(sample(&out));
         }
         total
     }

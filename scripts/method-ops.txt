@@ -591,3 +591,5 @@ carrier-foxy  foxy_challenge::absorb_host_cost::a_reply_with_no_cookie_does_not_
 carrier-foxy  foxy_challenge::absorb_host_cost::a_reply_with_no_cookie_does_not_lower_the_host  ferrox_app::foxy_challenge::absorb_host_cost::absorb_old
 engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_dest_override_costs_no_lowercase  ferrox_app::sniff::tests::protocol_fast_probe
 engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_dest_override_costs_no_lowercase  ferrox_app::sniff::tests::protocol_old_probe
+carrier-foxy  foxy_challenge::proof_of_work_cost::the_proof_of_work_compresses_the_base_once  ferrox_app::foxy_challenge::proof_of_work_cost::pow_fast
+carrier-foxy  foxy_challenge::proof_of_work_cost::the_proof_of_work_compresses_the_base_once  ferrox_app::foxy_challenge::proof_of_work_cost::pow_old
