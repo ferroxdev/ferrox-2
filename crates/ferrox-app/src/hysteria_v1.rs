@@ -2330,6 +2330,12 @@ mod tests {
             canary.recv_from(&mut buf).is_err(),
             "unknown session reached its destination"
         );
+        std::thread::sleep(Duration::from_millis(100));
+        crate::hysteria::drive_once(&session, Duration::from_millis(100));
+        assert!(
+            !session.shared.lock().expect("locks").is_closed(),
+            "a late datagram closed the carrier"
+        );
     }
 
     #[test]

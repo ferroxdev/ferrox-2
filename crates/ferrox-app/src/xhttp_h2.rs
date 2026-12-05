@@ -8387,6 +8387,27 @@ mod tests {
         );
     }
 
+    /// A dropped reader still owes the peer the credit for the frame it was holding.
+    #[test]
+    fn a_dropped_reader_returns_the_rest_of_its_frame_credit() {
+        let (conn, _written, slices) = bare_conn();
+        let (mut reader, _writer, _out) = conn.open(1, false).expect("stream opens");
+        assert!(queue_data(&conn, 0, 1, vec![0x5Au8; 16_384]));
+        let mut one = [0u8; 1];
+        assert_eq!(reader.read(&mut one).expect("reads one byte"), 1);
+        assert_eq!(
+            slices.load(Ordering::SeqCst),
+            0,
+            "a partial frame has not been credited"
+        );
+        drop(reader);
+        assert_eq!(
+            slices.load(Ordering::SeqCst),
+            1,
+            "dropping the reader returns the frame's remaining credit"
+        );
+    }
+
     /// A body read fills from every queued DATA frame before it parks: an 8 KiB peer frame no longer
     /// forces one cipher chunk and one target write per H2 frame.
     #[test]

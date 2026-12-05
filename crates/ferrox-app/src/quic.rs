@@ -7419,6 +7419,26 @@ mod tests {
             &want[..],
             "reserved, fragment, family, address, port, payload"
         );
+
+        let lane_addr = lane.local_addr().expect("addr");
+        lane.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("times out");
+        let peer: SocketAddr = "[2001:db8::1]:443".parse().expect("v6 peer");
+        let payload = [0x5au8; 64];
+        let mut wire = [0u8; RELAY_HEADER + 64];
+        let framed = relay_frame(&payload, peer, &mut wire).expect("fits the relay header");
+        hop.send_to(framed, lane_addr).expect("sends to the lane");
+        let mut inbound = [0u8; 64];
+        let (n, from) = lane
+            .recv_from(&mut inbound)
+            .expect("reads the relayed reply");
+        assert_eq!(
+            n,
+            payload.len(),
+            "the whole payload survived the relay header"
+        );
+        assert_eq!(from, peer);
+        assert_eq!(&inbound[..n], &payload[..]);
     }
 
     #[test]

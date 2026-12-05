@@ -482,6 +482,19 @@ mod tests {
         &segment[DATA_HEADER..]
     }
 
+    /// A gap consumes the count without moving the boundary; the segment at that boundary is not owed.
+    #[test]
+    fn a_segment_at_the_peer_boundary_is_not_sent() {
+        let mut w = SendingWindow::new();
+        w.push(0, b"a");
+        w.push(2, b"b");
+        let mut sent = Vec::new();
+        w.flush(0, 100, 2, 0, 0, SegmentOption::NONE, &mut |segment| {
+            sent.push(seg_number(segment));
+        });
+        assert_eq!(sent, vec![0], "segment 2 is at the exclusive boundary");
+    }
+
     #[test]
     fn fast_ack_cuts_the_timeout_of_earlier_segments() {
         let mut w = SendingWindow::new();

@@ -1174,6 +1174,21 @@ mod tests {
         assert_eq!(alice.queued_bytes, 0);
     }
 
+    /// Empty payloads cost no bytes, so a byte-only bound lets a stalled handshake keep growing the queue.
+    #[test]
+    fn empty_payloads_cannot_grow_the_queue_without_a_bound() {
+        let (mut alice, _bob) = pair();
+        let mut out = Vec::new();
+        for _ in 0..4_096 {
+            alice.send(NOW, b"", &mut out);
+        }
+        assert!(
+            alice.queue.len() < 4_096,
+            "the queue kept {} empty payloads",
+            alice.queue.len()
+        );
+    }
+
     #[test]
     fn a_cookie_reply_is_stored_and_the_next_initiation_carries_mac2() {
         let (mut alice, _bob) = pair();

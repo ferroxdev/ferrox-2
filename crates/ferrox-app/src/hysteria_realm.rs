@@ -1599,6 +1599,36 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
+    /// The body cap cannot bound a header line the reader buffers before it sees the body.
+    #[test]
+    fn an_unbounded_http_header_line_is_refused() {
+        let mut response = Vec::new();
+        response.extend_from_slice(b"HTTP/1.1 200 OK\r\nX: ");
+        response.extend_from_slice(&vec![b'a'; 128 * 1024]);
+        response.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let mut cursor = std::io::Cursor::new(response);
+        assert!(read_http_body(&mut cursor, false).is_none());
+    }
+
+    /// A long-lived SSE stream stays useful only while each decoded event is bounded.
+    #[test]
+    fn an_unbounded_sse_event_is_refused() {
+        let huge = "a".repeat(128 * 1024);
+        let body = format!("data:{huge}\n");
+        let mut stream = EventStream {
+            reader: std::io::BufReader::new(Box::new(std::io::Cursor::new(body.into_bytes()))),
+            event: String::new(),
+            data: String::new(),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert!(stream.next_punch().is_none());
+        assert!(
+            stream.data.len() < 128 * 1024,
+            "the event buffer grew to {} bytes",
+            stream.data.len()
+        );
+    }
+
     /// A malformed peer is dropped before the walk, so it can never become a punch destination;
     /// the valid peers the same response names still reach the candidate list.
     #[test]
@@ -1745,6 +1775,31 @@ mod tests {
         assert!(same_host("2001:db8::1", "2001:db8::1"));
         assert!(!same_host("192.0.2.1", "192.0.2.2"));
         assert!(!same_host("192.0.2.1", "example.test"));
+    }
+
+    /// The rendezvous may wait ten seconds for fresh addresses, so `/connect` cannot share the
+    /// ordinary exchange's five-second read deadline.
+    #[test]
+    fn a_connect_exchange_waits_past_the_ordinary_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            std::thread::sleep(std::time::Duration::from_millis(5_500));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let client = Client {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            token: String::new(),
+        };
+        let reply = client.exchange("POST", "/v1/id/connect", "", None);
+        server.join().expect("joins");
+        assert!(
+            reply.is_some(),
+            "the connect exchange kept its longer deadline"
+        );
     }
 
     #[test]
