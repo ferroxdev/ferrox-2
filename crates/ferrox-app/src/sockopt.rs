@@ -1664,12 +1664,18 @@ mod platform {
     }
 
     pub(super) fn apply(
-        _options: &SocketOptions,
+        options: &SocketOptions,
         _socket: &Socket,
         _addr: SocketAddr,
         _tcp: bool,
         _listen: bool,
     ) -> io::Result<()> {
+        if options.interface.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "interface names are not supported on windows",
+            ));
+        }
         Ok(())
     }
 
@@ -1716,6 +1722,28 @@ mod tests {
     fn refused(text: &str) -> String {
         let json = crate::json::parse(text).expect("parses");
         parse(Some(&json)).expect_err("refuses")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_interface_is_refused_not_ignored() {
+        let mut options = SocketOptions::default();
+        options.interface = Some("Ethernet".to_owned());
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("a socket");
+        let error = platform::apply(
+            &options,
+            &socket,
+            "192.0.2.1:443".parse().expect("address"),
+            true,
+            false,
+        )
+        .expect_err("an interface name is refused");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
     /// A DNS transport with a `dialerProxy` dials through that outbound, so a missing handler is

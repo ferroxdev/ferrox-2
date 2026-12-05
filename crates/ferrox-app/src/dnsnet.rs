@@ -553,7 +553,17 @@ fn exchange(
                 }
             }
             T_RST => return Err("dns doh stream reset".to_owned()),
-            T_GOAWAY => break,
+            T_GOAWAY => {
+                let last = payload
+                    .get(..4)
+                    .map(|bytes| {
+                        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7fff_ffff
+                    })
+                    .unwrap_or(0);
+                if last < 1 {
+                    return Err("dns doh goaway excludes the query stream".to_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -602,7 +612,8 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 mod tests {
     use super::{exchange, read_frame};
     use crate::h2::{
-        F_END, F_END_HEADERS, F_PADDED, T_DATA, T_HEADERS, T_SETTINGS, block_encode, frame_head,
+        F_END, F_END_HEADERS, F_PADDED, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS, block_encode,
+        frame_head,
     };
     use std::io::{Cursor, Read, Write};
 
@@ -817,5 +828,54 @@ mod tests {
             (3, expected_zeroed),
             "each frame body is zeroed once: {counts:?}"
         );
+    }
+
+    #[test]
+    fn a_goaway_that_excludes_the_query_stream_is_refused() {
+        let status = block_encode(&[(":status", "200")]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(4, T_GOAWAY, 0, 0));
+        wire.extend_from_slice(&0u32.to_be_bytes());
+        let answer = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert!(
+            answer.expect_err("goaway refuses").contains("goaway"),
+            "the query stream is named"
+        );
+    }
+
+    #[test]
+    fn a_goaway_that_keeps_the_query_stream_still_reads_the_answer() {
+        let status = block_encode(&[(":status", "200")]);
+        let body = b"answer";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(4, T_GOAWAY, 0, 0));
+        wire.extend_from_slice(&1u32.to_be_bytes());
+        wire.extend_from_slice(&frame_head(body.len(), T_DATA, F_END, 1));
+        wire.extend_from_slice(body);
+        let answer = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .expect("the query stream survives goaway");
+        assert_eq!(answer.as_slice(), &body[..]);
     }
 }
