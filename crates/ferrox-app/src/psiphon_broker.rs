@@ -687,13 +687,7 @@ impl Client {
                 response.kind
             ));
         }
-        match take_field(response.value, 1) {
-            None => Ok(Vec::new()),
-            Some(Value::Bytes(bytes)) => Ok(bytes),
-            Some(_) => {
-                Err("psiphon broker: relayed packet response field 1 is not bytes".to_owned())
-            }
-        }
+        relay_reply_packet(response.value)
     }
 
     /// Wrap a record in a session round trip, establishing the session with
@@ -1046,6 +1040,15 @@ fn validate_offer_version(offer: &Offer, use_media_streams: bool) -> Result<(), 
             offer.protocol_version
         ));
     }
+    if offer.connection_id.len() != 32 {
+        return Err("psiphon broker: matched offer has no 32-byte connection ID".to_owned());
+    }
+    if offer.answer_sdp.is_empty() {
+        return Err("psiphon broker: matched offer has no answer SDP".to_owned());
+    }
+    if offer.relay_packet_to_server.is_empty() {
+        return Err("psiphon broker: matched offer has no relay packet".to_owned());
+    }
     Ok(())
 }
 
@@ -1259,6 +1262,17 @@ fn take_field(value: Value, key: u64) -> Option<Value> {
         })
 }
 
+fn relay_reply_packet(value: Value) -> Result<Vec<u8>, String> {
+    if !matches!(&value, Value::Map(_)) {
+        return Err("psiphon broker: relayed packet response is not a map".to_owned());
+    }
+    match take_field(value, 1) {
+        None => Ok(Vec::new()),
+        Some(Value::Bytes(bytes)) => Ok(bytes),
+        Some(_) => Err("psiphon broker: relayed packet response field 1 is not bytes".to_owned()),
+    }
+}
+
 fn decode_record(payload: &[u8]) -> Result<Record, String> {
     if payload.len() < 3 || payload[0] != RECORD_VERSION {
         return Err("psiphon broker: bad record preamble".to_owned());
@@ -1320,7 +1334,11 @@ fn get_uvarint(bytes: &[u8]) -> Option<(u64, &[u8])> {
         if shift >= 64 {
             return None;
         }
-        value |= u64::from(byte & 0x7f) << shift;
+        let payload = byte & 0x7f;
+        if shift == 63 && payload > 1 {
+            return None;
+        }
+        value |= u64::from(payload) << shift;
         if byte & 0x80 == 0 {
             return Some((value, &bytes[index + 1..]));
         }
@@ -1503,10 +1521,13 @@ fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
 
 /// Decode an SSH global request body into the packet the broker must relay.
 pub(crate) fn relay_request_packet(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let (value, _) =
+    let (value, consumed) =
         decode(payload).ok_or_else(|| "psiphon broker: relay request is not CBOR".to_owned())?;
+    if consumed != payload.len() {
+        return Err("psiphon broker: relay request has trailing CBOR".to_owned());
+    }
     let Value::Map(entries) = value else {
-        return Ok(Vec::new());
+        return Err("psiphon broker: relay request is not a map".to_owned());
     };
     for (key, value) in entries {
         if key == Value::UInt(1) {
@@ -2303,6 +2324,15 @@ mod tests {
         assert!(
             relay_request_packet(&trailing).is_err(),
             "a second CBOR item is not part of the request"
+        );
+    }
+
+    #[test]
+    fn a_relay_reply_needs_a_map_before_its_packet_field() {
+        assert!(relay_reply_packet(Value::Array(Vec::new())).is_err());
+        assert_eq!(
+            relay_reply_packet(Value::Map(Vec::new())).expect("empty reply"),
+            Vec::<u8>::new()
         );
     }
 

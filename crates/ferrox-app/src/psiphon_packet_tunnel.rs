@@ -62,6 +62,7 @@ struct View {
     ip_checksum: Option<std::ops::Range<usize>>,
     transport_checksum: std::ops::Range<usize>,
     checksum_optional: bool,
+    udp: bool,
     source_port: u16,
     destination_port: u16,
 }
@@ -109,6 +110,7 @@ fn parse(packet: &[u8]) -> Option<View> {
                 ip_checksum: Some(10..12),
                 transport_checksum,
                 checksum_optional,
+                udp: protocol == UDP,
                 source_port: port(packet, 20),
                 destination_port: port(packet, 22),
             })
@@ -144,6 +146,7 @@ fn parse(packet: &[u8]) -> Option<View> {
                 ip_checksum: None,
                 transport_checksum,
                 checksum_optional,
+                udp: protocol == UDP,
                 source_port: port(packet, 40),
                 destination_port: port(packet, 42),
             })
@@ -238,7 +241,10 @@ fn rewrite(packet: &mut [u8], view: &View, source: Option<&[u8]>, destination: O
     }
     let field = view.transport_checksum.clone();
     if !view.checksum_optional || packet[field.clone()] != [0, 0] {
-        checksum_adjust(&mut packet[field], accumulator);
+        checksum_adjust(&mut packet[field.clone()], accumulator);
+        if view.udp && packet[field.clone()] == [0, 0] {
+            packet[field].copy_from_slice(&[0xff, 0xff]);
+        }
     }
 }
 
