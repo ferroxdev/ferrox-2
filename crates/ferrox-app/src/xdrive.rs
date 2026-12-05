@@ -3709,7 +3709,7 @@ fn contains_ascii_case(haystack: &str, needle: &str) -> bool {
     if !first.is_ascii_alphabetic() {
         let mut from = 0;
         while let Some(at) = ferrox_core::foxy::octet_in(hay, from, first) {
-            if hay[at..].eq_ignore_ascii_case(pin) {
+            if hay.len() - at >= pin.len() && hay[at..at + pin.len()].eq_ignore_ascii_case(pin) {
                 return true;
             }
             from = at + 1;
@@ -3726,7 +3726,7 @@ fn contains_ascii_case(haystack: &str, needle: &str) -> bool {
             (None, Some(upper)) => upper,
             (Some(lower), Some(upper)) => lower.min(upper),
         };
-        if hay[at..].eq_ignore_ascii_case(pin) {
+        if hay.len() - at >= pin.len() && hay[at..at + pin.len()].eq_ignore_ascii_case(pin) {
             return true;
         }
         let from = at + 1;

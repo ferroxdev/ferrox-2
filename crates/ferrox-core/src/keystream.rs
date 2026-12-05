@@ -28,7 +28,7 @@ pub(crate) fn encrypt(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
     debug_assert!(dst.len() >= src.len());
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        x86::encrypt(dst, src, key)
+        x86::encrypt(dst, src, key);
     };
     #[cfg(not(target_arch = "x86_64"))]
     encrypt_scalar(dst, src, key);
@@ -57,7 +57,7 @@ fn encrypt_scalar(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
 pub(crate) fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        x86::apply(bytes, key)
+        x86::apply(bytes, key);
     };
     #[cfg(not(target_arch = "x86_64"))]
     apply_scalar(bytes, key);
