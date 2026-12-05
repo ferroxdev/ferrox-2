@@ -1684,12 +1684,12 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 spacing: 5px;
                                 horizontal-stretch: 1;
-                                FieldLabel { text: "TUN BYPASS (CIDR, COMMA SEPARATED)" }
+                                FieldLabel { text: "TUN BYPASS (CIDR, COMMA SEPARATED)"; }
                                 LineEdit { height: 38px; vertical-stretch: 0; text <=> root.tun-exclude; placeholder-text: "192.168.0.0/16, 10.0.0.0/8"; }
                             }
                             VerticalLayout {
                                 spacing: 5px;
-                                FieldLabel { text: "TUN MTU (0 = AUTO)" }
+                                FieldLabel { text: "TUN MTU (0 = AUTO)"; }
                                 SpinBox { width: 140px; value <=> root.tun-mtu; minimum: 0; maximum: 9000; }
                             }
                         }
