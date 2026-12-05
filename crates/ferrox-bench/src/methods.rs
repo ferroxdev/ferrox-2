@@ -57,7 +57,7 @@ pub fn table() -> String {
     );
     let _ = writeln!(
         s,
-        "| 9 | `WireGuard` / MASQUE (H2+H3), `Hysteria2`, Aether (`ZeroNet` WARP paths) | planned: after `XHTTP` | loopback tunnel benchmark per protocol vs pinned comparators |"
+        "| 9 | `WireGuard` / MASQUE CONNECT-UDP (H1/H2c) / Aether (`ZeroNet` WARP paths), `Hysteria2` | implemented: Ferrox WireGuard, WARP MASQUE CONNECT-UDP over H1/H2c, and the Aether WARP server rows; planned: Hysteria2 | loopback tunnel benchmark per protocol vs pinned comparators |"
     );
     let _ = writeln!(
         s,

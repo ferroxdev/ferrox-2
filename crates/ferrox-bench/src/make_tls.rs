@@ -1,5 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rcgen::SigningKey as _;
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, DnsName, ServerName};
+
 const HOST: &str = "carrier.test";
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -49,9 +53,43 @@ fn write_pair(dir: &std::path::Path, ensure: bool) -> Result<(), String> {
 }
 
 fn ready(dir: &std::path::Path) -> bool {
-    [dir.join("cert.pem"), dir.join("key.pem")]
-        .iter()
-        .all(|path| path.metadata().is_ok_and(|meta| meta.len() > 0))
+    let Ok(cert) = std::fs::read(dir.join("cert.pem")) else {
+        return false;
+    };
+    let Ok(key) = std::fs::read(dir.join("key.pem")) else {
+        return false;
+    };
+    pair_matches(&cert, &key)
+}
+
+fn pair_matches(cert_pem: &[u8], key_pem: &[u8]) -> bool {
+    let Ok(cert_der) = CertificateDer::from_pem_slice(cert_pem) else {
+        return false;
+    };
+    let Ok(key_text) = std::str::from_utf8(key_pem) else {
+        return false;
+    };
+    let Ok(key) = rcgen::KeyPair::from_pem(key_text) else {
+        return false;
+    };
+    let Ok(cert) = webpki::EndEntityCert::try_from(&cert_der) else {
+        return false;
+    };
+    let Ok(name) = DnsName::try_from(HOST) else {
+        return false;
+    };
+    if cert
+        .verify_is_valid_for_subject_name(&ServerName::DnsName(name))
+        .is_err()
+    {
+        return false;
+    }
+    let message = b"ferrox-make-tls-pair";
+    let Ok(signature) = key.sign(message) else {
+        return false;
+    };
+    cert.verify_signature(webpki::ring::ECDSA_P256_SHA256, message, &signature)
+        .is_ok()
 }
 
 fn lock_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
@@ -74,17 +112,56 @@ fn publish(
     cert_tmp: &std::path::Path,
     key_tmp: &std::path::Path,
 ) -> Result<(), String> {
-    // `cert.pem` is the readiness marker; remove it before the key, so a new key never pairs with the old certificate.
-    for path in [cert, key] {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+    let cert_backup = backup_path(cert);
+    let key_backup = backup_path(key);
+    let mut moved: Vec<(&std::path::Path, std::path::PathBuf)> = Vec::new();
+    let result = (|| {
+        for (path, backup) in [(key, &key_backup), (cert, &cert_backup)] {
+            match std::fs::rename(path, backup) {
+                Ok(()) => moved.push((path, backup.clone())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        std::fs::rename(key_tmp, key).map_err(|e| format!("{}: {e}", key.display()))?;
+        std::fs::rename(cert_tmp, cert).map_err(|e| format!("{}: {e}", cert.display()))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            for (_, backup) in moved {
+                let _ = std::fs::remove_file(backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(key);
+            let _ = std::fs::remove_file(cert);
+            let mut restore = None;
+            for (path, backup) in moved {
+                if let Err(e) = std::fs::rename(backup, path) {
+                    restore = Some(format!("{}: {e}", path.display()));
+                }
+            }
+            match restore {
+                Some(restore) => Err(format!(
+                    "{error}; restoring the previous pair failed: {restore}"
+                )),
+                None => Err(error),
+            }
         }
     }
-    std::fs::rename(key_tmp, key).map_err(|e| format!("{}: {e}", key.display()))?;
-    std::fs::rename(cert_tmp, cert).map_err(|e| format!("{}: {e}", cert.display()))?;
-    Ok(())
+}
+
+fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map_or_else(|| "pair".into(), |name| name.to_string_lossy());
+    path.with_file_name(format!(
+        ".{name}.{}.{}.old",
+        std::process::id(),
+        TEMP.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn write_temp(

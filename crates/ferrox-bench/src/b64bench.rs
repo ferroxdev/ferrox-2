@@ -167,8 +167,8 @@ pub(crate) fn gate_b64() -> Vec<Row> {
             len,
             iters,
             PARITY,
-            &mut || b64::encode(std::hint::black_box(&raw)).len(),
-            &mut || encode_reference(std::hint::black_box(&raw)).len(),
+            &mut || std::hint::black_box(b64::encode(std::hint::black_box(&raw))).len(),
+            &mut || std::hint::black_box(encode_reference(std::hint::black_box(&raw))).len(),
         ));
         let text = coded.as_bytes();
         rows.push(timed_row_at(
@@ -177,13 +177,11 @@ pub(crate) fn gate_b64() -> Vec<Row> {
             iters,
             PARITY,
             &mut || {
-                b64::decode(std::hint::black_box(text))
-                    .expect("decodes")
+                std::hint::black_box(b64::decode(std::hint::black_box(text)).expect("decodes"))
                     .len()
             },
             &mut || {
-                decode_reference(std::hint::black_box(text))
-                    .expect("decodes")
+                std::hint::black_box(decode_reference(std::hint::black_box(text)).expect("decodes"))
                     .len()
             },
         ));

@@ -540,7 +540,7 @@ fn gate_deterministic(key: &[u8; 32], nonce: &[u8; 12]) -> usize {
         &alloc_failures[..alloc_failures.len().min(10)]
     );
 
-    lengths.len()
+    lengths.iter().filter(|&&len| len > 0).count()
 }
 
 fn gate_vision_allocs(key: &[u8; 32], nonce: &[u8; 12], alloc_failures: &mut Vec<String>) {
@@ -1020,6 +1020,7 @@ fn main() {
     } else {
         Vec::new()
     };
+    println!("gate 3 timing: {} lengths", rows.len());
 
     let mut report = build_report(&declared, shapes, measured_lengths, &rows);
 
