@@ -119,7 +119,6 @@ pub(crate) struct Jar {
 impl Jar {
     #[must_use]
     pub(crate) fn header(&self, host: &str) -> Option<String> {
-        let host = host.to_ascii_lowercase();
         let capacity = self
             .by_name
             .iter()
@@ -128,9 +127,9 @@ impl Jar {
         let mut out = String::with_capacity(capacity);
         for ((name, domain), (value, host_only)) in &self.by_name {
             let matches = if *host_only {
-                host == domain.as_str()
+                host.eq_ignore_ascii_case(domain)
             } else {
-                host_in_domain(&host, domain.as_str())
+                host_in_domain(host, domain)
             };
             if !matches {
                 continue;
@@ -147,7 +146,7 @@ impl Jar {
 
     /// Every `Set-Cookie` in a reply, as `name=value` pairs with their domains.
     pub(crate) fn absorb(&mut self, host: &str, reply: &Reply) {
-        let response_host = host.to_ascii_lowercase();
+        let mut response_host = None;
         for value in reply
             .headers
             .iter()
@@ -180,10 +179,12 @@ impl Jar {
                     .is_some_and(|at| at <= unix_now()),
             };
             let host_only = named_domain.is_none();
+            let response_host = response_host.get_or_insert_with(|| host.to_ascii_lowercase());
             let domain = named_domain.unwrap_or_else(|| response_host.clone());
             // A Domain attribute may name the response host or one of its parents, but not a public suffix like `com`.
-            if domain != response_host
-                && !(domain.contains('.') && host_in_domain(&response_host, &domain))
+            if domain.as_str() != response_host.as_str()
+                && !(domain.contains('.')
+                    && host_in_domain(response_host.as_str(), domain.as_str()))
             {
                 continue;
             }
@@ -276,10 +277,10 @@ fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
 
 /// Whether `host` is `domain` or a subdomain of it, compared without building the `.domain` suffix.
 fn host_in_domain(host: &str, domain: &str) -> bool {
-    host == domain
+    host.eq_ignore_ascii_case(domain)
         || (host.len() > domain.len()
             && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
-            && host.ends_with(domain))
+            && ends_with_ignore_ascii_case(host, domain))
 }
 
 /// The Firefox Accounts hosts whose edge refuses the `MozillaVPN` agent class; Remote Settings and Guardian are not among them.
@@ -870,22 +871,21 @@ fn fetch_pat(
         .ok_or(Challenge::Absent)
 }
 
-/// The two characters making `SHA-256(base + pair)` hit the target: one hash and no allocation per pair.
+/// The two characters making `SHA-256(base + pair)` hit the target: the base is compressed once,
+/// and every pair runs from that state instead of re-reading the whole base.
 fn solve_pow(base: &str, target: &str) -> Option<[u8; 2]> {
     if base.len() > POW_BASE_CAP {
         return None;
     }
     let want = ferrox_core::foxy::account::hex_to_bytes(target);
     let want: [u8; 32] = want.as_slice().try_into().ok()?;
-    let mut input = Vec::with_capacity(base.len() + 2);
-    input.extend_from_slice(base.as_bytes());
-    input.extend_from_slice(&[0, 0]);
+    let mut prefix = sha2::Sha256::new();
+    prefix.update(base.as_bytes());
     for high in ALPHABET {
         for low in ALPHABET {
-            let at = base.len();
-            input[at] = *high;
-            input[at + 1] = *low;
-            if sha2::Sha256::digest(&input)[..] == want {
+            let mut hasher = prefix.clone();
+            hasher.update([*high, *low]);
+            if hasher.finalize()[..] == want {
                 return Some([*high, *low]);
             }
         }
@@ -894,29 +894,35 @@ fn solve_pow(base: &str, target: &str) -> Option<[u8; 2]> {
 }
 
 pub(crate) fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => {
-                out.push('%');
-                out.push(
-                    char::from_digit(u32::from(byte >> 4), 16)
-                        .unwrap_or('0')
-                        .to_ascii_uppercase(),
-                );
-                out.push(
-                    char::from_digit(u32::from(byte & 0x0f), 16)
-                        .unwrap_or('0')
-                        .to_ascii_uppercase(),
-                );
-            }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = text.as_bytes();
+    let extra: usize = bytes
+        .iter()
+        .map(|byte| if safe(*byte) { 1 } else { 3 })
+        .sum();
+    let mut out = Vec::with_capacity(extra);
+    for &byte in bytes {
+        if safe(byte) {
+            out.push(byte);
+        } else if byte == b' ' {
+            out.extend_from_slice(b"%20");
+        } else {
+            out.extend_from_slice(&[
+                b'%',
+                HEX[usize::from(byte >> 4)],
+                HEX[usize::from(byte & 0x0f)],
+            ]);
         }
     }
-    out
+    // SAFETY: every byte written is ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+const fn safe(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+    )
 }
 
 #[cfg(test)]
@@ -1496,5 +1502,304 @@ mod cookie_header_capacity_cost {
     #[test]
     fn the_cookie_header_costs_the_growth() {
         assert_eq!(header_fast(4096), header_old(4096));
+    }
+}
+
+#[cfg(test)]
+mod header_host_cost {
+    use super::{Jar, host_in_domain};
+
+    fn old_header(jar: &Jar, host: &str) -> Option<String> {
+        let host = host.to_ascii_lowercase();
+        let capacity = jar
+            .by_name
+            .iter()
+            .map(|((name, _), (value, _))| name.len() + value.len() + 2)
+            .sum();
+        let mut out = String::with_capacity(capacity);
+        for ((name, domain), (value, host_only)) in &jar.by_name {
+            let matches = if *host_only {
+                host == domain.as_str()
+            } else {
+                host_in_domain(&host, domain.as_str())
+            };
+            if !matches {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(name);
+            out.push('=');
+            out.push_str(value);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn jar() -> Jar {
+        let mut jar = Jar::default();
+        let reply = crate::foxy_account::Reply {
+            status: 200,
+            headers: vec![(
+                "Set-Cookie".to_owned(),
+                "session=abc; Domain=.accounts.firefox.com; Path=/".to_owned(),
+            )],
+            body: Vec::new(),
+        };
+        jar.absorb("edge.cdn.accounts.firefox.com", &reply);
+        jar
+    }
+
+    #[inline(never)]
+    fn header_fast(jar: &Jar, host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                jar.header(std::hint::black_box(host))
+                    .map_or(0, |header| header.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn header_old(jar: &Jar, host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_header(jar, std::hint::black_box(host)).map_or(0, |header| header.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_cookie_header_does_not_lower_the_host() {
+        let jar = jar();
+        let host = "EDGE.CDN.ACCOUNTS.FIREFOX.COM";
+        assert_eq!(jar.header(host), old_header(&jar, host));
+        assert_eq!(header_fast(&jar, host, 8), header_old(&jar, host, 8));
+    }
+}
+
+#[cfg(test)]
+mod proof_of_work_cost {
+    use super::{POW_BASE_CAP, solve_pow};
+    use sha2::Digest as _;
+
+    fn solve_pow_old(base: &str, target: &str) -> Option<[u8; 2]> {
+        if base.len() > POW_BASE_CAP {
+            return None;
+        }
+        let want = ferrox_core::foxy::account::hex_to_bytes(target);
+        let want: [u8; 32] = want.as_slice().try_into().ok()?;
+        let mut input = Vec::with_capacity(base.len() + 2);
+        input.extend_from_slice(base.as_bytes());
+        input.extend_from_slice(&[0, 0]);
+        for high in super::ALPHABET {
+            for low in super::ALPHABET {
+                let at = base.len();
+                input[at] = *high;
+                input[at + 1] = *low;
+                if sha2::Sha256::digest(&input)[..] == want {
+                    return Some([*high, *low]);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn pow_fast(base: &str, target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                solve_pow(std::hint::black_box(base), std::hint::black_box(target))
+                    .map_or(0, |pair| usize::from(pair[0]) ^ usize::from(pair[1])),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn pow_old(base: &str, target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                solve_pow_old(std::hint::black_box(base), std::hint::black_box(target))
+                    .map_or(0, |pair| usize::from(pair[0]) ^ usize::from(pair[1])),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_proof_of_work_compresses_the_base_once() {
+        let base = "a".repeat(1024);
+        let target = ferrox_core::foxy::account::hex_encode(&sha2::Sha256::digest(
+            format!("{base}99").as_bytes(),
+        ));
+        assert_eq!(solve_pow(&base, &target), solve_pow_old(&base, &target));
+        assert_eq!(&solve_pow(&base, &target).expect("solved"), b"99");
+        assert_eq!(pow_fast(&base, &target, 2), pow_old(&base, &target, 2));
+    }
+}
+
+#[cfg(test)]
+mod percent_cost {
+    const TEXT: &str = "https://日本語.example/検索?q=東京&p=大阪";
+
+    fn encode_old(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(byte as char);
+                }
+                b' ' => out.push_str("%20"),
+                _ => {
+                    out.push('%');
+                    out.push(
+                        char::from_digit(u32::from(byte >> 4), 16)
+                            .unwrap_or('0')
+                            .to_ascii_uppercase(),
+                    );
+                    out.push(
+                        char::from_digit(u32::from(byte & 0x0f), 16)
+                            .unwrap_or('0')
+                            .to_ascii_uppercase(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn sample(text: &str) -> usize {
+        let bytes = std::hint::black_box(text.as_bytes());
+        bytes[0] as usize ^ bytes[bytes.len() - 1] as usize ^ bytes.len()
+    }
+
+    #[inline(never)]
+    fn encode_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(sample(&super::encode(std::hint::black_box(TEXT))));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn encode_slow(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(sample(&encode_old(std::hint::black_box(TEXT))));
+        }
+        total
+    }
+
+    #[test]
+    fn the_query_value_costs_the_hex_table() {
+        assert_eq!(super::encode(TEXT), encode_old(TEXT));
+        assert_eq!(encode_fast(8), encode_slow(8));
+    }
+}
+
+#[cfg(test)]
+mod absorb_host_cost {
+    use super::Jar;
+
+    fn old_absorb(jar: &mut Jar, host: &str, reply: &crate::foxy_account::Reply) {
+        let response_host = host.to_ascii_lowercase();
+        for value in reply
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, value)| value.as_str())
+        {
+            let mut pair = value.split(';');
+            let Some((name, value)) = pair.next().unwrap_or_default().split_once('=') else {
+                continue;
+            };
+            let mut named_domain = None;
+            let mut max_age = None;
+            let mut expires = None;
+            for attribute in pair {
+                let Some((key, value)) = attribute.trim().split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("domain") {
+                    named_domain = Some(value.trim_start_matches('.').to_ascii_lowercase());
+                } else if key.trim().eq_ignore_ascii_case("max-age") {
+                    max_age = value.trim().parse::<i64>().ok();
+                } else if key.trim().eq_ignore_ascii_case("expires") {
+                    expires = Some(value.trim());
+                }
+            }
+            let remove = match max_age {
+                Some(seconds) => seconds <= 0,
+                None => expires
+                    .and_then(crate::zerotrust::http_date)
+                    .is_some_and(|at| at <= super::unix_now()),
+            };
+            let host_only = named_domain.is_none();
+            let domain = named_domain.unwrap_or_else(|| response_host.clone());
+            if domain != response_host
+                && !(domain.contains('.') && super::host_in_domain(&response_host, &domain))
+            {
+                continue;
+            }
+            let name = name.trim().to_owned();
+            if remove {
+                jar.by_name.remove(&(name, domain));
+                continue;
+            }
+            let value = value.split('"').next().unwrap_or_default();
+            jar.by_name
+                .insert((name, domain), (value.to_owned(), host_only));
+        }
+    }
+
+    fn plain_reply() -> crate::foxy_account::Reply {
+        crate::foxy_account::Reply {
+            status: 200,
+            headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+            body: Vec::new(),
+        }
+    }
+
+    #[inline(never)]
+    fn absorb_fast(reply: &crate::foxy_account::Reply, rounds: usize) -> usize {
+        let mut jar = Jar::default();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            jar.absorb(
+                std::hint::black_box("edge.test"),
+                std::hint::black_box(reply),
+            );
+            total = total.wrapping_add(jar.by_name.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn absorb_old(reply: &crate::foxy_account::Reply, rounds: usize) -> usize {
+        let mut jar = Jar::default();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            old_absorb(
+                &mut jar,
+                std::hint::black_box("edge.test"),
+                std::hint::black_box(reply),
+            );
+            total = total.wrapping_add(jar.by_name.len());
+        }
+        total
+    }
+
+    #[test]
+    fn a_reply_with_no_cookie_does_not_lower_the_host() {
+        let reply = plain_reply();
+        assert_eq!(absorb_fast(&reply, 8), absorb_old(&reply, 8));
     }
 }

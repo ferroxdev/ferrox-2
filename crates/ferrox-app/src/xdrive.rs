@@ -4511,7 +4511,18 @@ fn quoted(value: &str) -> String {
     if !value.bytes().any(|byte| matches!(byte, b'\\' | b'\'')) {
         return value.to_owned();
     }
-    value.replace('\\', r"\\").replace('\'', r"\'")
+    let escapes = value
+        .bytes()
+        .filter(|byte| matches!(byte, b'\\' | b'\''))
+        .count();
+    let mut out = String::with_capacity(value.len() + escapes);
+    for character in value.chars() {
+        if matches!(character, '\\' | '\'') {
+            out.push('\\');
+        }
+        out.push(character);
+    }
+    out
 }
 
 /// One step of a dotted answer path.
@@ -9573,6 +9584,40 @@ mod quoted_cost {
             total = total.wrapping_add(old_quoted(std::hint::black_box(value)).len());
         }
         total
+    }
+
+    fn escaped() -> String {
+        let mut value = String::new();
+        for index in 0..64 {
+            value.push(if index % 2 == 0 { '\'' } else { '\\' });
+            value.push('a');
+        }
+        value
+    }
+
+    #[inline(never)]
+    fn escaped_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::quoted(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escaped_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_quoted(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_escaped_query_value_costs_one_pass() {
+        let value = escaped();
+        assert_eq!(super::quoted(&value), old_quoted(&value));
+        assert_eq!(escaped_fast(&value, 64), escaped_old(&value, 64));
     }
 
     #[test]

@@ -244,3 +244,4 @@ What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`]
 - oracle: xray-rust-hysteria=rejects_wrong_auth
 - go: ./transport/internet/hysteria/...
 <!-- scope:end -->
+- The HTTP body reuses its header line: `read_http_body` clears one `String` per header instead of allocating a fresh line, so a 24-header reply drops from 1 989 582 to 1 639 902 Ir (1.21x), gated by `http_body_cost::the_http_body_reuses_its_header_line`. A chunked body appends its octets into one reused `Vec` and validates UTF-8 once, where the old body allocated a line, a chunk and its `str` copy per piece; `http_body_cost::the_chunked_body_reuses_its_buffers` gates that path, priced by the CI `ops.yml` artefact at 938 955 Ir against 1 590 645 for the per-piece body (1.69x).

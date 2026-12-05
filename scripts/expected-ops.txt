@@ -405,7 +405,10 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # Re-blessed 381464 by math-39: the duplicate gathered write is gone and each
 # round resets the probe state, so the same 256 turns retire 1284 fewer
 # instructions. The CI ops run.
-ferrox_core::finalmask::tests::merged_hello_probe 381464 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
+# Re-blessed 389144 by math-43: c4fef538 grew finalmask with the raw-segment cut
+# and thin LTO moved this probe 30 Ir a turn (7680 total); the probe body and the
+# default RawCut::None path are unchanged, and it still answers 256 * hello length.
+ferrox_core::finalmask::tests::merged_hello_probe 389144 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
 # through `spare_capacity_mut` and one `copy_nonoverlapping` per field so no
