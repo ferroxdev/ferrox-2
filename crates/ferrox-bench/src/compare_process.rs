@@ -269,11 +269,20 @@ pub struct Comparison {
     pub machine: String,
 }
 
-/// Whether every run moves bytes and spans enough cpu for a per-GiB ratio to resolve the
-/// tolerance. An engine with no runs vacates the check, so missing data keeps its gate.
-fn prices_per_gib(runs: &[Run]) -> bool {
-    runs.iter()
-        .all(|run| run.bytes_moved() > 0 && stats::cpu_span_is_pricable(run.outcome.cpu_millis))
+/// Whether every matched repeat moves bytes and spans enough cpu for a per-GiB ratio to resolve
+/// the tolerance. Repeats one engine did not run cannot pair, so they neither price nor unpriced
+/// the row; an engine with no matched repeat vacates the check, so missing data keeps its gate.
+fn prices_per_gib(candidate: &[Run], reference: &[Run]) -> bool {
+    let by_repeat: HashMap<usize, &Run> = reference.iter().map(|run| (run.repeat, run)).collect();
+    candidate
+        .iter()
+        .filter_map(|run| by_repeat.get(&run.repeat).map(|base| (run, *base)))
+        .all(|(run, base)| {
+            run.bytes_moved() > 0
+                && base.bytes_moved() > 0
+                && stats::cpu_span_is_pricable(run.outcome.cpu_millis)
+                && stats::cpu_span_is_pricable(base.outcome.cpu_millis)
+        })
 }
 
 /// Add the startup memory high-water mark and the median front-setup time to
@@ -680,8 +689,7 @@ impl Comparison {
             .into_iter()
             .flat_map(|candidate| {
                 let gates = Some(candidate) == self.gated;
-                let priced =
-                    prices_per_gib(self.runs(candidate)) && prices_per_gib(self.runs(reference));
+                let priced = prices_per_gib(self.runs(candidate), self.runs(reference));
                 let latency = self.latency_cells(candidate).len() == self.runs(candidate).len()
                     && self.latency_cells(reference).len() == self.runs(reference).len()
                     && !self.runs(candidate).is_empty();
@@ -746,7 +754,7 @@ impl Comparison {
                         true,
                     ),
                 ];
-                if latency {
+                if latency || self.workload.traffic == "tcp-latency" {
                     specs.push((
                         format!("round trip ({candidate} vs {reference}, lower is better)"),
                         Direction::Lower,
