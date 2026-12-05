@@ -2137,6 +2137,7 @@ mod tests {
                         Value::UInt(5),
                         Value::Map(vec![(Value::UInt(2), Value::Text("answer".to_owned()))]),
                     ),
+                    (Value::UInt(6), Value::Bytes(vec![8; 8])),
                 ]),
             )?;
             let round_trip = record(
@@ -2188,6 +2189,7 @@ mod tests {
             .unwrap();
         assert_eq!(offer.answer_sdp, "answer");
         assert_eq!(offer.connection_id, vec![4; 32]);
+        assert_eq!(offer.relay_packet_to_server, vec![8; 8]);
         assert_eq!(offer.protocol_version, 2);
     }
 
