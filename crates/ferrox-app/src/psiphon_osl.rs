@@ -129,7 +129,7 @@ impl SlokStore {
     }
 }
 
-fn create_temp(temporary: &Path) -> Result<std::fs::File, String> {
+fn create_temp(temporary: &std::path::Path) -> Result<std::fs::File, String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
