@@ -29,6 +29,10 @@ fn a_traffic_leg_runs_the_identity_gates_and_no_codec_timing() {
         stdout.contains("gate 2 passed"),
         "the integer gates still run: {stdout}"
     );
+    assert!(
+        stdout.contains("gate 3 timing: 0 lengths"),
+        "the timing work is skipped, not only its later pass line: {stdout}"
+    );
     for skipped in ["gate 3 passed", "gate 6 passed", "gate 9 passed"] {
         assert!(
             !stdout.contains(skipped),

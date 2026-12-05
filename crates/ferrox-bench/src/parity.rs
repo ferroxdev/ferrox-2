@@ -1475,7 +1475,7 @@ impl ServerSampler {
         let first = quiesced(started + SETTLE, || sample_at(host, pid, 0))?;
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let thread = spawn_sampler(pid, Arc::clone(&stop), tx);
+        let thread = spawn_sampler(pid, started, Arc::clone(&stop), tx);
         Ok(Self {
             pid,
             first,
@@ -1620,7 +1620,7 @@ fn start_traffic(
 ) -> TrafficPhase {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<(Phase, ps::Sample)>();
-    let sampler_thread = spawn_sampler(pid, Arc::clone(&stop), tx);
+    let sampler_thread = spawn_sampler(pid, Instant::now(), Arc::clone(&stop), tx);
     (
         spawn_flows(request, engine, tcp_targets, udp_targets, desync),
         sampler_thread,
@@ -1765,18 +1765,18 @@ fn sample_at(host: Host, pid: u32, elapsed_ms: u128) -> Result<ps::Sample, Error
 
 fn spawn_sampler(
     pid: u32,
+    started: Instant,
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<(Phase, ps::Sample)>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let host = Host::current();
-        let start = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(SAMPLE_INTERVAL);
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            match ps::sample(host, pid, start.elapsed().as_millis()) {
+            match ps::sample(host, pid, started.elapsed().as_millis()) {
                 Ok(sample) => {
                     if tx.send((Phase::Traffic, sample)).is_err() {
                         break;
@@ -3130,6 +3130,11 @@ pub fn inject_inbound(
 ) -> Result<String, Error> {
     let mut root = json::parse(config)
         .map_err(|e| Error::Invalid(format!("config is not valid json: {e}")))?;
+    if !matches!(root, Json::Obj(_)) {
+        return Err(Error::Invalid(
+            "engine config root must be a json object".into(),
+        ));
+    }
     let inbound = dialect.socks_inbound(listen, port, udp);
 
     let mut list = match root.get("inbounds") {
@@ -3484,14 +3489,8 @@ mod tests {
 
     #[test]
     fn a_non_object_engine_config_is_refused() {
-        let error = inject_inbound(
-            "[]",
-            Ipv4Addr::LOCALHOST,
-            1080,
-            Dialect::Xray,
-            false,
-        )
-        .expect_err("a non-object root cannot accept an inbound");
+        let error = inject_inbound("[]", Ipv4Addr::LOCALHOST, 1080, Dialect::Xray, false)
+            .expect_err("a non-object root cannot accept an inbound");
         assert!(
             error.to_string().contains("object"),
             "the refusal names the required shape: {error}"
@@ -3617,7 +3616,12 @@ mod tests {
     #[test]
     fn the_sampler_breaks_when_the_sampled_pid_is_gone() {
         let (tx, rx) = mpsc::channel::<(Phase, ps::Sample)>();
-        let sampler = spawn_sampler(u32::MAX, Arc::new(AtomicBool::new(false)), tx);
+        let sampler = spawn_sampler(
+            u32::MAX,
+            Instant::now(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        );
         assert!(matches!(
             rx.recv_timeout(SAMPLE_INTERVAL * 20),
             Err(mpsc::RecvTimeoutError::Disconnected)
