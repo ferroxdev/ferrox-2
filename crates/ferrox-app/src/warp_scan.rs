@@ -327,7 +327,7 @@ pub(crate) fn hunt<F>(
     verify: F,
 ) -> Vec<(SocketAddr, Duration)>
 where
-    F: Fn(SocketAddr) -> Option<Duration> + Sync,
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
     hunt_with_early(candidates, Vec::new(), mode, excluded, verify)
 }
@@ -338,7 +338,7 @@ pub(crate) fn masque_hunt<F>(
     verify: F,
 ) -> Vec<(SocketAddr, Duration)>
 where
-    F: Fn(SocketAddr) -> Option<Duration> + Sync,
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
     let candidates = masque_candidates(mode);
     let fallback = candidates
@@ -357,7 +357,7 @@ fn hunt_with_early<F>(
     verify: F,
 ) -> Vec<(SocketAddr, Duration)>
 where
-    F: Fn(SocketAddr) -> Option<Duration> + Sync,
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
     let strategy = mode.strategy();
     let candidates: Vec<SocketAddr> = candidates
@@ -416,7 +416,7 @@ where
                     let Some(edge) = edge else {
                         break;
                     };
-                    let result = verify(edge);
+                    let result = verify(edge, deadline);
                     if sender.send((edge, result)).is_err() {
                         break;
                     }
@@ -833,7 +833,7 @@ mod tests {
             vec![first, second],
             ScanMode::Turbo,
             &HashSet::new(),
-            |edge| {
+            |edge, _| {
                 if edge == first {
                     started.store(true, Ordering::SeqCst);
                     let wait = Instant::now();
@@ -868,9 +868,12 @@ mod tests {
     fn the_first_answering_edge_wins_a_turbo_hunt() {
         let fast: SocketAddr = "192.0.2.1:2408".parse().expect("an edge");
         let slow: SocketAddr = "192.0.2.2:2408".parse().expect("an edge");
-        let found = hunt(vec![fast, slow], ScanMode::Turbo, &HashSet::new(), |edge| {
-            (edge == fast).then_some(Duration::from_millis(4))
-        });
+        let found = hunt(
+            vec![fast, slow],
+            ScanMode::Turbo,
+            &HashSet::new(),
+            |edge, _| (edge == fast).then_some(Duration::from_millis(4)),
+        );
         assert_eq!(found, vec![(fast, Duration::from_millis(4))]);
     }
 
@@ -879,7 +882,7 @@ mod tests {
         let edge: SocketAddr = "192.0.2.1:2408".parse().expect("an edge");
         let mut excluded = HashSet::new();
         excluded.insert(edge);
-        let found = hunt(vec![edge], ScanMode::Turbo, &excluded, |_| {
+        let found = hunt(vec![edge], ScanMode::Turbo, &excluded, |_, _| {
             Some(Duration::from_millis(1))
         });
         assert_eq!(found, Vec::new());

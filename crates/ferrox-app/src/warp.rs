@@ -2097,7 +2097,8 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
     if want_wireguard && wireguard.is_none() && matches!(spec.mode, Mode::WireGuard | Mode::Auto) {
         let edge = identity.wireguard.endpoint;
         let answered = check_wireguard(identity, spec, edge)
-            && (spec.mode != Mode::WireGuard || http_check_wireguard(identity, spec, edge));
+            && (spec.mode != Mode::WireGuard
+                || http_check_wireguard(identity, spec, edge, Instant::now() + HTTP_PROBE_TIMEOUT));
         if answered {
             wireguard = Some(edge);
             println!("[+] selected API WireGuard endpoint {edge}");
@@ -2328,7 +2329,11 @@ fn scan_wireguard_edges(
         .filter(|edge| !avoid.contains(&edge.ip()))
         .collect();
     let noise = spec.noize.wireguard();
-    warp_scan::hunt(candidates, mode, excluded, |edge| {
+    warp_scan::hunt(candidates, mode, excluded, |edge, deadline| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
         let local = identity
             .wireguard
             .addresses
@@ -2343,10 +2348,10 @@ fn scan_wireguard_edges(
             identity.wireguard.reserved,
             local,
             edge,
-            timeout,
+            timeout.min(left),
             noise,
         )?;
-        if ironclad && !http_check_wireguard(identity, spec, edge) {
+        if ironclad && !http_check_wireguard(identity, spec, edge, deadline) {
             eprintln!("[-] edge {edge} opened a tunnel but carried no HTTP answer");
             return None;
         }
@@ -2365,15 +2370,15 @@ fn scan_masque(
     excluded: &HashSet<SocketAddr>,
 ) -> Option<SocketAddr> {
     let ironclad = mode == ScanMode::Ironclad;
-    warp_scan::masque_hunt(mode, excluded, |edge| {
+    warp_scan::masque_hunt(mode, excluded, |edge, deadline| {
         let mut edge_spec = spec.clone();
         set_masque_edge(&mut edge_spec, edge);
         let out = build_masque(identity, &edge_spec).ok()?;
         let started = Instant::now();
-        if !out.probe(PROBE_HOST, PROBE_PORT) {
+        if !out.probe_until(PROBE_HOST, PROBE_PORT, deadline) {
             return None;
         }
-        if ironclad && !http_check_masque(identity, spec, edge) {
+        if ironclad && !http_check_masque(identity, spec, edge, deadline) {
             eprintln!("[-] gateway {edge} opened a tunnel but carried no HTTP answer");
             return None;
         }
@@ -2413,7 +2418,8 @@ fn wireguard_answers(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) -> 
 
 fn check_wireguard(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) -> bool {
     wireguard_answers(identity, spec, edge)
-        && (spec.scan != Some(ScanMode::Ironclad) || http_check_wireguard(identity, spec, edge))
+        && (spec.scan != Some(ScanMode::Ironclad)
+            || http_check_wireguard(identity, spec, edge, Instant::now() + HTTP_PROBE_TIMEOUT))
 }
 
 fn check_masque(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) -> bool {
@@ -2422,10 +2428,16 @@ fn check_masque(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) -> bool 
     let answered =
         build_masque(identity, &edge_spec).is_ok_and(|out| out.probe(PROBE_HOST, PROBE_PORT));
     answered
-        && (spec.scan != Some(ScanMode::Ironclad) || http_check_masque_at(identity, &edge_spec))
+        && (spec.scan != Some(ScanMode::Ironclad)
+            || http_check_masque_at(identity, &edge_spec, Instant::now() + HTTP_PROBE_TIMEOUT))
 }
 
-fn http_check_wireguard(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) -> bool {
+fn http_check_wireguard(
+    identity: &Identity,
+    spec: &WarpSpec,
+    edge: SocketAddr,
+    deadline: Instant,
+) -> bool {
     let mut identity = identity.clone();
     identity.wireguard.endpoint = edge;
     let Ok(out) = build_wireguard(&identity, spec) else {
@@ -2434,16 +2446,22 @@ fn http_check_wireguard(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) 
     http_check(
         |client, asked| out.serve_tcp(client, asked, b""),
         spec.ironclad_port,
+        deadline,
     )
 }
 
-fn http_check_masque(identity: &Identity, spec: &WarpSpec, edge: SocketAddr) -> bool {
+fn http_check_masque(
+    identity: &Identity,
+    spec: &WarpSpec,
+    edge: SocketAddr,
+    deadline: Instant,
+) -> bool {
     let mut edge_spec = spec.clone();
     set_masque_edge(&mut edge_spec, edge);
-    http_check_masque_at(identity, &edge_spec)
+    http_check_masque_at(identity, &edge_spec, deadline)
 }
 
-fn http_check_masque_at(identity: &Identity, edge_spec: &WarpSpec) -> bool {
+fn http_check_masque_at(identity: &Identity, edge_spec: &WarpSpec, deadline: Instant) -> bool {
     let Ok(out) = build_masque(identity, edge_spec) else {
         return false;
     };
@@ -2452,27 +2470,37 @@ fn http_check_masque_at(identity: &Identity, edge_spec: &WarpSpec) -> bool {
             out.serve_tcp(client, asked, b"", None);
         },
         edge_spec.ironclad_port,
+        deadline,
     )
 }
 
 fn http_check(
     serve: impl FnOnce(crate::conn::Connection, &crate::proxy::Destination),
     port: u16,
+    deadline: Instant,
 ) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return false;
+    }
     let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) else {
         return false;
     };
     let Ok(address) = listener.local_addr() else {
         return false;
     };
-    let Ok(mut client) = TcpStream::connect(address) else {
+    let Ok(mut client) = TcpStream::connect_timeout(&address, left.min(HTTP_PROBE_TIMEOUT)) else {
         return false;
     };
     let Ok((tunnel, _)) = listener.accept() else {
         return false;
     };
-    let _ = client.set_read_timeout(Some(HTTP_PROBE_TIMEOUT));
-    let _ = client.set_write_timeout(Some(HTTP_PROBE_TIMEOUT));
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    let _ = client.set_read_timeout(Some(left.min(HTTP_PROBE_TIMEOUT)));
+    let _ = client.set_write_timeout(Some(left.min(HTTP_PROBE_TIMEOUT)));
     serve(
         crate::conn::Connection::from(tunnel),
         &crate::proxy::Destination::Name(HTTP_PROBE_HOST.to_owned(), port),
@@ -6647,6 +6675,63 @@ mod tests {
         ))
     }
 
+    /// A loopback hop that witnesses the outer lane carrying the inner handshake.
+    struct WitnessedLane {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WitnessedLane {
+        fn new(upstream: u16, carried: Arc<AtomicBool>) -> std::io::Result<Self> {
+            use std::net::UdpSocket;
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            let port = socket.local_addr()?.port();
+            socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, upstream));
+                let mut client = None;
+                let mut buf = [0u8; 2048];
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match socket.recv_from(&mut buf) {
+                        Ok((read, from)) if from == upstream => {
+                            if let Some(client) = client {
+                                let _ = socket.send_to(&buf[..read], client);
+                            }
+                        }
+                        Ok((read, from)) => {
+                            client = Some(from);
+                            carried.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = socket.send_to(&buf[..read], upstream);
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(Self {
+                port,
+                stop,
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for WitnessedLane {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     /// One MASQUE edge with a `WireGuard` peer behind it, driven until the inner handshake carries
     /// nine bytes back. The runner owns the deadline so a Windows loopback reset can be retried
     /// with a fresh lane instead of hanging the test on a single shot.
@@ -6654,6 +6739,7 @@ mod tests {
         client_private: [u8; 32],
         allowed_public: [u8; 32],
         timeout: Duration,
+        observe: Option<Arc<AtomicBool>>,
     ) -> std::io::Result<()> {
         use ferrox_core::foxy::account::hex_encode;
         use ferrox_core::wireguard::device::public_key;
@@ -6699,11 +6785,17 @@ mod tests {
         )
         .expect("the wireguard server serves");
 
+        let witnessed = observe
+            .map(|carried| WitnessedLane::new(wireguard_port, carried))
+            .transpose()?;
+        let redirect_port = witnessed
+            .as_ref()
+            .map_or(wireguard_port, |witnessed| witnessed.port);
         let masque_inbound = crate::json::parse(
             r#"{"settings":{"users":[{"email":"u@example.com","pass":"p"}],"address":["10.14.0.1/24"]},"streamSettings":{"network":"masque","security":"none"}}"#,
         )
         .expect("a masque inbound");
-        let redirect = format!("127.0.0.1:{wireguard_port}");
+        let redirect = format!("127.0.0.1:{redirect_port}");
         let masque_port = crate::masque::serve_inbound(
             &masque_inbound,
             &freedom_outbound(Some(&redirect)),
@@ -6897,6 +6989,7 @@ mod tests {
                 client_private,
                 allowed,
                 Duration::from_secs(20),
+                None,
             ) {
                 Ok(()) => return,
                 Err(error) => last = Some(error),
@@ -6911,12 +7004,18 @@ mod tests {
     fn a_broken_inner_handshake_never_completes_over_masque() {
         use ferrox_core::wireguard::device::public_key;
 
+        let carried = Arc::new(AtomicBool::new(false));
         let error = wireguard_rides_inside_masque_attempt(
             [0x33; 32],
             public_key(&[0x11; 32]),
             Duration::from_secs(5),
+            Some(Arc::clone(&carried)),
         )
         .expect_err("an unregistered inner peer completed the MASQUE tunnel");
+        assert!(
+            carried.load(std::sync::atomic::Ordering::SeqCst),
+            "the outer lane carried the inner handshake before the peer timed out: {error}"
+        );
         assert!(
             matches!(
                 error.kind(),
@@ -7279,6 +7378,7 @@ mod tests {
                     .expect("the partial answer is written");
             },
             IRONCLAD_PORT,
+            Instant::now() + HTTP_PROBE_TIMEOUT,
         );
         assert!(!answered, "a status line cut by EOF is not an answer");
     }

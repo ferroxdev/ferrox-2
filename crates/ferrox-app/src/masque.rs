@@ -760,6 +760,25 @@ impl MasqueOut {
         self.resolve_name(&inner, host, port).is_some()
     }
 
+    /// A probe that refuses to start unless its worst-case setup still fits.
+    pub(crate) fn probe_until(&self, host: &str, port: u16, deadline: Instant) -> bool {
+        let setup = ESTABLISH_TIMEOUT
+            .saturating_add(HEAD_TIMEOUT)
+            .saturating_add(WARP_ASSIGN_WAIT)
+            .saturating_add(Duration::from_secs(2));
+        if deadline.saturating_duration_since(Instant::now()) < setup {
+            return false;
+        }
+        let Ok(inner) = self.ensure() else {
+            return false;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        self.resolve_name_until(&inner, host, port, left).is_some()
+    }
+
     pub(crate) fn serve_udp(
         &self,
         relay: &UdpSocket,
@@ -923,6 +942,24 @@ impl MasqueOut {
             &self.spec.remote_dns,
             host,
             port,
+        )
+    }
+
+    fn resolve_name_until(
+        &self,
+        inner: &Inner,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Option<SocketAddr> {
+        wg_stack::resolve_over_tunnel_within(
+            &inner.config,
+            &inner.to_tunnel,
+            &inner.routes,
+            &self.spec.remote_dns,
+            host,
+            port,
+            timeout,
         )
     }
 }
