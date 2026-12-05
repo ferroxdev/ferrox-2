@@ -591,3 +591,17 @@ carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_bu
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_old
 carrier-xdrive  xdrive::quoted_cost::the_escaped_query_value_costs_one_pass  ferrox_app::xdrive::quoted_cost::escaped_fast
 carrier-xdrive  xdrive::quoted_cost::the_escaped_query_value_costs_one_pass  ferrox_app::xdrive::quoted_cost::escaped_old
+carrier-xdrive  xdrive::status_cost::the_reply_status_costs_the_three_digits  ferrox_app::xdrive::status_cost::status_fast
+carrier-xdrive  xdrive::status_cost::the_reply_status_costs_the_three_digits  ferrox_app::xdrive::status_cost::status_old
+carrier-xdrive  xdrive::chunk_cost::the_chunk_length_costs_the_hex_digits  ferrox_app::xdrive::chunk_cost::chunk_fast
+carrier-xdrive  xdrive::chunk_cost::the_chunk_length_costs_the_hex_digits  ferrox_app::xdrive::chunk_cost::chunk_old
+carrier-xdrive  xdrive::contains_case_cost::the_header_word_costs_one_first_octet_walk  ferrox_app::xdrive::contains_case_cost::contains_fast
+carrier-xdrive  xdrive::contains_case_cost::the_header_word_costs_one_first_octet_walk  ferrox_app::xdrive::contains_case_cost::contains_old
+carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup  ferrox_app::xdrive::s3_escape_cost::escape_fast
+carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup  ferrox_app::xdrive::s3_escape_cost::escape_old
+engine-router  router_script::lua::mask_ip_cost::the_lua_ip_mask_costs_the_stack_words  ferrox_app::router_script::lua::mask_ip_cost::mask_ip_fast
+engine-router  router_script::lua::mask_ip_cost::the_lua_ip_mask_costs_the_stack_words  ferrox_app::router_script::lua::mask_ip_cost::mask_ip_old
+carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::encrypt_fast
+carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::encrypt_old
+carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::unshift_fast
+carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::unshift_old
