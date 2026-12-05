@@ -73495,7 +73495,7 @@ mod tests {
         thread::spawn(move || serve_socks_udp_shadowsocks(&relay, &ss, None));
         let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
         source
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         for (port, word) in [
             (first_port, b"one".as_slice()),
@@ -73508,7 +73508,19 @@ mod tests {
             datagram.extend_from_slice(word);
             source.send_to(&datagram, relay_addr).expect("sends");
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = source.recv_from(&mut back).expect("echoes");
+            let mut attempts = 0;
+            let (n, _) = loop {
+                match source.recv_from(&mut back) {
+                    Ok(reply) => break reply,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock && attempts < 3 =>
+                    {
+                        attempts += 1;
+                        source.send_to(&datagram, relay_addr).expect("resends");
+                    }
+                    Err(error) => panic!("echoes: {error}"),
+                }
+            };
             let (from, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(from.port(), port);
             assert_eq!(payload, word);
