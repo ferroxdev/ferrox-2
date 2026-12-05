@@ -152,6 +152,7 @@ fn dial(
         roots: crate::quic::system_roots(),
         pins: ferrox_core::foxy::pin::Pins::default(),
         pass: pass.clone(),
+        fragment: None,
     };
     let quic_dial = crate::quic::QuicDial {
         id: [0u8; 16],
@@ -688,6 +689,7 @@ fn a_second_connect_stream_on_one_session_names_what_the_edge_does() {
         roots: crate::quic::system_roots(),
         pins: ferrox_core::foxy::pin::Pins::default(),
         pass: pass.clone(),
+        fragment: None,
     };
 
     // Both CONNECTs ask the same target, so only the stream the edge answers on differs.

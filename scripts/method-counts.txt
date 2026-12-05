@@ -1075,6 +1075,9 @@ carrier-foxy ladder-walk-allocations-per-flow 0 ferrox-app-proxy::tests::a_flow_
 carrier-foxy edge-name-copies-per-flow 0 ferrox-core-foxy::tests::an_edge_name_is_shared_rather_than_copied
 carrier-foxy edge-strike-lookup-allocations 0 ferrox-core-foxy::tests::an_edge_strike_lookup_allocates_nothing
 carrier-foxy carrier-alpn-allocations-per-dial 0 ferrox-app-foxy::tests::a_carriers_alpn_list_is_shared_rather_than_built_per_dial
+carrier-foxy hello-cut-segments-first-byte 2 ferrox-core-finalmask::tests::a_first_byte_cut_splits_the_hello_into_two_raw_segments
+carrier-foxy hello-cut-segments-sni 3 ferrox-core-finalmask::tests::an_sni_cut_hands_the_name_over_one_octet_at_a_time
+carrier-foxy hello-cut-bytes-staged 0 ferrox-core-finalmask::tests::a_raw_cut_hands_the_socket_the_callers_octets
 
 # --- the DNS outbound -------------------------------------------------------
 dns-outbound ops-retired-instructions 52835258 scripts/count-ops.sh
