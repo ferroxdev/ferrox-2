@@ -998,6 +998,62 @@ mod tests {
     }
 
     #[test]
+    fn a_config_marker_preserves_a_trailing_space_in_the_path() {
+        let root = std::env::temp_dir().join(format!("ferrox-config-space-{}", std::process::id()));
+        let mut paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));
+        paths.cfg = root.join("custom.json ");
+        remember_user_config(&paths).unwrap();
+        assert_eq!(user_config(&paths), Some(paths.cfg.clone()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_open_port_without_a_running_engine_is_not_ready() {
+        let root = std::env::temp_dir().join(format!("ferrox-no-engine-{}", std::process::id()));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &paths.cfg,
+            format!(
+                r#"{{"inbounds":[{{"protocol":"socks","listen":"127.0.0.1","port":{port}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let ports = Ports {
+            socks: port,
+            http: 0,
+            mixed: 0,
+        };
+        assert!(!wait_fronts("socks", ports, &paths));
+        drop(listener);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_shared_config_dir_is_refused_not_repermissioned() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("ferrox-shared-conf-{}", std::process::id()));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::set_permissions(&paths.conf_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(lock(&paths).is_err());
+        assert_eq!(
+            std::fs::metadata(&paths.conf_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o770
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_user_config_marker_round_trips_and_can_be_forgotten() {
         let root = std::env::temp_dir().join(format!("ferrox-config-{}", std::process::id()));
         let mut paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));

@@ -1525,6 +1525,29 @@ mod tests {
     }
 
     #[test]
+    fn an_exhausted_upward_scan_does_not_keep_the_occupied_port() {
+        assert_ne!(free_port(65535, &[65535]), 65535);
+    }
+
+    #[test]
+    fn an_unreadable_device_id_is_reported_and_left_in_place() {
+        let dir = scratch("udid");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        let file = paths.conf_dir.join("veepn.udid");
+        std::fs::write(
+            &file,
+            vec![b'x'; crate::paths::MAX_PRIVATE_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(stable_udid(&options(), &paths).is_err());
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().len(),
+            crate::paths::MAX_PRIVATE_BYTES + 1
+        );
+    }
+
+    #[test]
     fn plan_ports_scans_when_asked() {
         let dir = scratch("scan");
         let paths = Paths::with_dirs(dir.clone(), dir.join("state"), Some("work"));
