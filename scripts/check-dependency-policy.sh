@@ -13,6 +13,12 @@ if [[ -z "$allow_list" ]]; then
   note "deny.toml's [licenses].allow is empty or unreadable, so this check would pass on nothing"
 fi
 
+banned_names="$(sed -n '/^\[bans\]/,/^\[/p' deny.toml \
+  | sed -n 's/.*{ name = "\([^"]*\)".*/\1/p')"
+if [[ -z "$banned_names" ]]; then
+  note "deny.toml's [bans].deny is empty or unreadable, so no package ban is checked"
+fi
+
 metadata=""
 if metadata="$(cargo metadata --offline --format-version 1 --all-features 2>/dev/null)"; then
   :
@@ -26,10 +32,15 @@ fi
 policy_check="$(mktemp "${TMPDIR:-/tmp}/ferrox-licences.XXXXXX")"
 trap 'rm -f "$policy_check"' EXIT
 cat >"$policy_check" <<'PY'
-import json, re, sys
+import json, os, re, sys
 
 selftest = sys.argv[1:2] == ["--selftest"]
 allow = {line.strip().lower() for line in sys.argv[2 if selftest else 1].splitlines() if line.strip()}
+banned = {
+    line.strip().lower()
+    for line in os.environ.get("FERROX_BANNED", "").splitlines()
+    if line.strip()
+}
 
 class Parser:
     def __init__(self, tokens):
@@ -120,9 +131,12 @@ graph = json.load(sys.stdin)
 expressions = sorted({p["license"] for p in graph["packages"] if p.get("license")})
 failed = False
 for package in graph["packages"]:
+    name = package.get("name", "?")
+    if name.lower() in banned:
+        print(f"::error::{name} is banned by deny.toml [bans].deny")
+        failed = True
     if package.get("license"):
         continue
-    name = package.get("name", "?")
     if package.get("license_file"):
         print(f"::error::{name} names only a license_file, so its licence cannot be validated")
     else:
@@ -141,9 +155,9 @@ for expression in expressions:
 
 sys.exit(1 if failed else 0)
 PY
-python3 "$policy_check" --selftest "$allow_list" || status=1
+FERROX_BANNED="$banned_names" python3 "$policy_check" --selftest "$allow_list" || status=1
 if [[ "${1:-}" != "--selftest" && -n "$metadata" ]]; then
-  if ! printf '%s' "$metadata" | python3 "$policy_check" "$allow_list"; then
+  if ! printf '%s' "$metadata" | FERROX_BANNED="$banned_names" python3 "$policy_check" "$allow_list"; then
     status=1
   fi
 fi
@@ -182,12 +196,13 @@ if [[ -n "$bad_registry" ]]; then
   status=1
 fi
 
-for banned in sing-box v2ray-rust; do
+while IFS= read -r banned; do
+  [[ -n "$banned" ]] || continue
   hits="$(grep -rnE "^[[:space:]]*['\"]?(${banned})['\"]?[[:space:]]*=|\[[^]]*dependencies\.['\"]?${banned}['\"]?\]|package[[:space:]]*=[[:space:]]*['\"]${banned}['\"]" --include='Cargo.toml' crates Cargo.toml 2>/dev/null || true)"
   if [[ -n "$hits" ]]; then
-    note "\`${banned}\` is a comparator, read at its pin under upstream/ and never a dependency"
+    note "\`${banned}\` is a banned package name in deny.toml [bans].deny"
     printf '%s\n' "$hits"
   fi
-done
+done <<<"$banned_names"
 
 exit "$status"

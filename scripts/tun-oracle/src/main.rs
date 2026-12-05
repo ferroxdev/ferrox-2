@@ -322,8 +322,14 @@ fn main() {
             .expect("listen on the script endpoint");
         handles.push(sockets.add(socket));
     }
-    let mut udp_handles = Vec::new();
+    let mut udp_handles: Vec<(IpEndpoint, SocketHandle)> = Vec::new();
     for flow in &dgram_flows {
+        if udp_handles
+            .iter()
+            .any(|(destination, _)| *destination == flow.destination)
+        {
+            continue;
+        }
         let mut socket = UdpSocket::new(
             UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 8], vec![0u8; 65_507]),
             UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 8], vec![0u8; 512]),
@@ -331,7 +337,7 @@ fn main() {
         socket
             .bind(flow.destination)
             .expect("bind on the script endpoint");
-        udp_handles.push(sockets.add(socket));
+        udp_handles.push((flow.destination, sockets.add(socket)));
     }
 
     let client = Ipv4Address::new(10, 0, 0, 2);
@@ -360,7 +366,7 @@ fn main() {
             bytes: syn,
         });
         poll(&mut iface, &mut device, &mut sockets, now, 8);
-        let peer_ack = observed_syn_ack_seq(&device.tx) + 1;
+        let peer_ack = observed_syn_ack_seq(&device.tx).wrapping_add(1);
         device.tx.clear();
 
         let ack = build_tcp_packet(
@@ -368,7 +374,7 @@ fn main() {
             dst,
             flow.source_port,
             flow.destination.port,
-            flow.syn_seq + 1,
+            flow.syn_seq.wrapping_add(1),
             peer_ack,
             false,
             true,
@@ -388,7 +394,7 @@ fn main() {
             "the handshake established"
         );
 
-        let mut seq = flow.syn_seq + 1;
+        let mut seq = flow.syn_seq.wrapping_add(1);
         let mut payload = Vec::new();
         let mut buf = [0u8; 4096];
         for chunk in &flow.chunks {
@@ -412,7 +418,7 @@ fn main() {
             });
             poll(&mut iface, &mut device, &mut sockets, now, 4);
             drain_tcp(&mut sockets, *handle, &mut payload, &mut buf);
-            seq += chunk.len() as u32;
+            seq = seq.wrapping_add(chunk.len() as u32);
         }
         let fin = build_tcp_packet(
             client,
@@ -438,9 +444,14 @@ fn main() {
         tcp_dials.push((target, payload));
     }
 
-    for (flow, handle) in dgram_flows.iter().zip(udp_handles.iter()) {
+    for flow in &dgram_flows {
         let IpAddress::Ipv4(dst) = flow.destination.addr;
         let target = format!("{}", flow.destination);
+        let handle = udp_handles
+            .iter()
+            .find(|(destination, _)| *destination == flow.destination)
+            .expect("a socket per destination")
+            .1;
         for body in &flow.datagrams {
             let pkt = build_udp_packet(client, dst, flow.source_port, flow.destination.port, body);
             now += smoltcp::time::Duration::from_millis(1);
@@ -450,7 +461,7 @@ fn main() {
             });
             poll(&mut iface, &mut device, &mut sockets, now, 4);
             // Drain in arrival order: the stack hands each datagram up on its own, so a flow of two bodies is two dials, never the concatenation a TCP stream would form.
-            let socket = sockets.get_mut::<UdpSocket>(*handle);
+            let socket = sockets.get_mut::<UdpSocket>(handle);
             while let Ok((payload, _meta)) = socket.recv() {
                 udp_dials.push((target.clone(), payload.to_vec()));
             }

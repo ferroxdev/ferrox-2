@@ -53,6 +53,8 @@ def _wireguard_key(value, what):
         except ValueError:
             pass
         else:
+            if len(raw) != 32:
+                raise ValueError(f"the WireGuard {what} is not 32 bytes")
             return base64.b64encode(raw).decode()
     text = value.strip()
     try:
@@ -237,7 +239,7 @@ def _early_data(path):
     return urlunsplit(parsed._replace(query=urlencode(kept))), early
 
 
-def _transport(stream):
+def _transport(stream, server=False):
     network = stream.get("network", "tcp")
     if network in ("tcp", ""):
         return None
@@ -246,7 +248,7 @@ def _transport(stream):
         transport = {"type": "ws"}
         if "path" in settings:
             path, early = _early_data(settings["path"])
-            transport["path"] = path
+            transport["path"] = (urlsplit(path).path or "/") if server else path
             if early is not None:
                 transport["max_early_data"] = early
                 transport["early_data_header_name"] = "Sec-WebSocket-Protocol"
@@ -518,7 +520,7 @@ def _server_inbound(inbound):
         tls = _server_tls(stream)
         if tls is not None:
             converted["tls"] = tls
-        transport = _transport(stream)
+        transport = _transport(stream, server=True)
         if transport is not None:
             converted["transport"] = transport
         return converted
@@ -580,12 +582,12 @@ def main():
     parser.add_argument("--server", action="store_true")
     args = parser.parse_args()
     try:
-        document = json.loads(args.input.read_text())
+        document = json.loads(args.input.read_text(encoding="utf-8"))
         converted = convert_server(document) if args.server else convert(document)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
         print(f"xray-to-singbox: {error}", file=sys.stderr)
         return 2
-    args.output.write_text(json.dumps(converted, indent=2) + "\n")
+    args.output.write_text(json.dumps(converted, indent=2) + "\n", encoding="utf-8")
     return 0
 
 

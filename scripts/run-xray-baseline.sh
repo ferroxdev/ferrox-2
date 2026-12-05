@@ -53,10 +53,19 @@ summary="$PWD/$summary"
 # Go keys a package's build and its cached verdict on the paths of its sources, so an
 # mktemp'd tree rebuilds the pin from nothing on every run. One fixed path, emptied
 # first: the verdict this rev already gave becomes the answer the next run reads.
-dir="${TMPDIR:-/tmp}/ferrox-xray-baseline-src"
+# One run owns the shared tree; a second waits on the lock instead of deleting the
+# first run's checkout. Without flock, a unique per-run tree is the safe fallback.
+if command -v flock >/dev/null 2>&1; then
+  dir="${TMPDIR:-/tmp}/ferrox-xray-baseline-src"
+  exec 9>"$dir.lock"
+  flock 9
+  trap 'rm -rf "$dir"' EXIT
+else
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/ferrox-xray-baseline-src.XXXXXX")"
+  trap 'rm -rf "$dir"' EXIT
+fi
 rm -rf "$dir"
 mkdir -p "$dir"
-trap 'rm -rf "$dir"' EXIT
 # One commit, the pinned one: go test reads the tree, never its history, and a
 # full clone of xray-core costs a minute the pin cannot pay back.
 if ! git init --quiet "$dir" >/dev/null 2>&1 \

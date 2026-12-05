@@ -616,8 +616,10 @@ matrix_wireguard_index() {
 }
 
 matrix_wireguard_engine_dir() {
-  local dir
-  dir="$(matrix_wireguard_dir)/$1"
+  local dir root
+  root="$(matrix_wireguard_dir)" || return 1
+  [[ -n "$root" ]] || return 1
+  dir="$root/$1"
   mkdir -p "$dir" || return 1
   if [[ ! -s "$dir/client.txt" ]]; then
     "${ferrox_bin:?no ferrox binary to mint the WireGuard keypairs}" x25519 >"$dir/client.txt" || return 1
@@ -649,8 +651,10 @@ matrix_wireguard_engine_v6() {
 # timestamp belongs to a key. Shard 0 reuses the engine's single outer identity so the
 # singular `identity` a single-shard reader (aether) sees is the same peer.
 matrix_wireguard_engine_dir_at() {
-  local engine="$1" shard="${2:-0}" dir file="client.txt"
-  dir="$(matrix_wireguard_dir)/$engine"
+  local engine="$1" shard="${2:-0}" dir root file="client.txt"
+  root="$(matrix_wireguard_dir)" || return 1
+  [[ -n "$root" ]] || return 1
+  dir="$root/$engine"
   mkdir -p "$dir" || return 1
   [[ "$shard" != 0 ]] && file="client-$shard.txt"
   if [[ ! -s "$dir/$file" ]]; then
@@ -668,8 +672,10 @@ matrix_wireguard_engine_public_at() {
 }
 
 matrix_wireguard_inner_engine_dir() {
-  local dir
-  dir="$(matrix_wireguard_dir)/$1"
+  local dir root
+  root="$(matrix_wireguard_dir)" || return 1
+  [[ -n "$root" ]] || return 1
+  dir="$root/$1"
   mkdir -p "$dir" || return 1
   if [[ ! -s "$dir/inner-client.txt" ]]; then
     "${ferrox_bin:?no ferrox binary to mint the WireGuard keypairs}" x25519 >"$dir/inner-client.txt" || return 1
@@ -704,8 +710,10 @@ matrix_wireguard_inner_engine_v6() {
 # live in a separate block from the `2..5` the unsharded lanes use, so a sharded cell
 # and an unsharded one never disagree about which address a key owns.
 matrix_wireguard_inner_engine_dir_at() {
-  local engine="$1" shard="${2:-0}" dir file="inner-client.txt"
-  dir="$(matrix_wireguard_dir)/$engine"
+  local engine="$1" shard="${2:-0}" dir root file="inner-client.txt"
+  root="$(matrix_wireguard_dir)" || return 1
+  [[ -n "$root" ]] || return 1
+  dir="$root/$engine"
   mkdir -p "$dir" || return 1
   [[ "$shard" != 0 ]] && file="inner-client-$shard.txt"
   if [[ ! -s "$dir/$file" ]]; then

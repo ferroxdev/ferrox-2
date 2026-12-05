@@ -74,6 +74,9 @@ free_kib() {
   printf '%s\n' "${k:-0}"
 }
 free_gib() { echo $(( $(free_kib "$1") / 1048576 )); }
+floor_met() {
+  [[ $ensure_free -gt 0 ]] && (( $(free_kib "$top") >= ensure_free * 1048576 ))
+}
 
 # A free-space floor is a request to act, not a dry run: reclaim the oldest
 # sessions and the idlest clones until the volume has room again.
@@ -128,7 +131,13 @@ reclaim_locked() {
   fi
   stage="$(dirname "$victim")/.$(basename "$victim").gc.$$"
   if mv "$victim" "$stage" 2>/dev/null; then
-    reclaim "$stage" "$victim"
+    if ! reclaim "$stage" "$victim"; then
+      if [[ ! -e "$victim" ]]; then
+        mv "$stage" "$victim" 2>/dev/null || true
+      else
+        printf 'keep %s (deletion failed; staged at %s)\n' "$victim" "$stage"
+      fi
+    fi
   fi
   ferrox_target_unreserve
 }
@@ -148,26 +157,42 @@ prune_sessions() {
     return 0
   fi
   while IFS= read -r session; do
+    if floor_met; then
+      return 0
+    fi
     if [[ -n "$session" ]]; then
       reclaim_locked "$target" "$session"
+      if floor_met; then
+        return 0
+      fi
     fi
   done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -mmin "+$age" 2>/dev/null)
 }
 
 prune_all_sessions() {
   local age="$1" dir path
-  ferrox_target_idle "$shared" || return 0
-  for dir in "$shared"/*/incremental; do
-    if [[ -d "$dir" ]]; then
-      prune_sessions "$dir" "$age" "$shared"
-    fi
-  done
+  if ferrox_target_idle "$shared"; then
+    for dir in "$shared"/*/incremental; do
+      if floor_met; then
+        return 0
+      fi
+      if [[ -d "$dir" ]]; then
+        prune_sessions "$dir" "$age" "$shared"
+      fi
+    done
+  fi
   while IFS= read -r path; do
+    if floor_met; then
+      return 0
+    fi
     if [[ ! -d "$path" ]]; then
       continue
     fi
     ferrox_target_idle "$path/target" || continue
     for dir in "$path"/target/*/incremental; do
+      if floor_met; then
+        return 0
+      fi
       if [[ -d "$dir" ]]; then
         prune_sessions "$dir" "$age" "$path/target"
       fi
@@ -229,6 +254,9 @@ reclaim_temp_forges() {
     return 0
   fi
   while IFS= read -r dir; do
+    if floor_met; then
+      return 0
+    fi
     if [[ -z "$dir" ]]; then
       continue
     fi
@@ -239,6 +267,9 @@ reclaim_temp_forges() {
     [[ -e "$dir/.git" ]] || continue
     ferrox_target_idle "$dir/target" || continue
     reclaim_locked "$dir/target" "$dir"
+    if floor_met; then
+      return 0
+    fi
   done < <(
     if [[ -n "$age" ]]; then
       find "$tmp" -maxdepth 3 -type d -name 'ferrox-*target*' -mmin "+$age" 2>/dev/null

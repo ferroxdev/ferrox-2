@@ -13,22 +13,12 @@ The engine configs under `configs/` are never opened here.
 
 import argparse
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
 
 from live_speedtest_redact import redact_target
-
-try:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-except ImportError:
-    sys.exit(
-        "matplotlib is required for charts only: "
-        "pip install -r scripts/requirements-benchmark.txt"
-    )
 
 PALETTE = {
     "ferrox": "#F58518",
@@ -110,7 +100,7 @@ def summarize(records):
 def core_median(ok_records, field):
     """Median of one numeric field over ok attempts, or None."""
     values = [r[field] for r in ok_records
-              if isinstance(r.get(field), (int, float))]
+              if isinstance(r.get(field), (int, float)) and math.isfinite(r[field])]
     return median(values) if values else None
 
 
@@ -156,6 +146,10 @@ def write_summary(out_dir, meta, configs):
                     status += f", failed x{len(data['errors'])}"
                 if data["skipped"]:
                     status += f", skipped x{len(data['skipped'])}"
+            elif data["errors"] and data["skipped"]:
+                status = (f"FAILED: {data['errors'][0]} "
+                          f"(failed x{len(data['errors'])}, "
+                          f"skipped x{len(data['skipped'])})")
             elif data["skipped"]:
                 status = f"skipped: {data['skipped'][0]}"
             else:
@@ -168,6 +162,7 @@ def write_summary(out_dir, meta, configs):
             throughput = [
                 record["throughput_mib_s"] for record in ok
                 if isinstance(record.get("throughput_mib_s"), (int, float))
+                and math.isfinite(record["throughput_mib_s"])
             ]
             entry["cores"][core] = {
                 "n": len(ok),
@@ -184,13 +179,24 @@ def write_summary(out_dir, meta, configs):
         machine["configs"].append(entry)
     (out_dir / "summary.md").write_text("\n".join(lines))
     with open(out_dir / "summary.json", "w") as handle:
-        json.dump(machine, handle, indent=2, sort_keys=True)
+        json.dump(machine, handle, indent=2, sort_keys=True, allow_nan=False)
         handle.write("\n")
     return machine
 
 
 def draw_throughput(out_dir, machine):
     """Grouped bars of median MiB/s per core per config."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print(
+            "matplotlib is required for charts only; skipping throughput.png",
+            file=sys.stderr,
+        )
+        return None
     labels = [c["label"] for c in machine["configs"]]
     cores = [c for c in CORE_ORDER
              if any(c in entry["cores"] and entry["cores"][c]["n"]

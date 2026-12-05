@@ -72,21 +72,21 @@ wait_port() {
 
 command_for() {
     case "$1" in
-        ferrox-raw-plain) printf '%s --iface1 tun11 --iface2 tun22' "$FERROX_RAW" ;;
-        ferrox-raw-gso) printf '%s --iface1 tun11 --iface2 tun22 --gso' "$FERROX_RAW" ;;
-        ferrox-raw-mq) printf '%s --iface1 tun11 --iface2 tun22 --queues %s' "$FERROX_RAW" "$QUEUES" ;;
-        ferrox-raw-gso-mq) printf '%s --iface1 tun11 --iface2 tun22 --gso --queues %s' "$FERROX_RAW" "$QUEUES" ;;
+        ferrox-raw-plain) CMD=("$FERROX_RAW" --iface1 tun11 --iface2 tun22) ;;
+        ferrox-raw-gso) CMD=("$FERROX_RAW" --iface1 tun11 --iface2 tun22 --gso) ;;
+        ferrox-raw-mq) CMD=("$FERROX_RAW" --iface1 tun11 --iface2 tun22 --queues "$QUEUES") ;;
+        ferrox-raw-gso-mq) CMD=("$FERROX_RAW" --iface1 tun11 --iface2 tun22 --gso --queues "$QUEUES") ;;
         tun-rs-sync-normal)
             [ -n "$TUN_RS_DIR" ] || return 1
-            printf '%s --iface1 tun11 --ip1 10.0.1.1 --iface2 tun22 --ip2 10.0.2.1' "$TUN_RS_DIR/target/release/tun-rs-sync-normal"
+            CMD=("$TUN_RS_DIR/target/release/tun-rs-sync-normal" --iface1 tun11 --ip1 10.0.1.1 --iface2 tun22 --ip2 10.0.2.1)
             ;;
         tun-rs-sync-gso)
             [ -n "$TUN_RS_DIR" ] || return 1
-            printf '%s --iface1 tun11 --ip1 10.0.1.1 --iface2 tun22 --ip2 10.0.2.1' "$TUN_RS_DIR/target/release/tun-rs-sync-gso"
+            CMD=("$TUN_RS_DIR/target/release/tun-rs-sync-gso" --iface1 tun11 --ip1 10.0.1.1 --iface2 tun22 --ip2 10.0.2.1)
             ;;
         tun-rs-sync-gso-concurrent)
             [ -n "$TUN_RS_DIR" ] || return 1
-            printf '%s --iface1 tun11 --ip1 10.0.1.1 --iface2 tun22 --ip2 10.0.2.1' "$TUN_RS_DIR/target/release/tun-rs-sync-gso-concurrent"
+            CMD=("$TUN_RS_DIR/target/release/tun-rs-sync-gso-concurrent" --iface1 tun11 --ip1 10.0.1.1 --iface2 tun22 --ip2 10.0.2.1)
             ;;
         *) return 1 ;;
     esac
@@ -94,12 +94,11 @@ command_for() {
 
 start_variant() {
     variant=$1
-    command=$(command_for "$variant") || {
+    command_for "$variant" || {
         echo "  $variant: no command (TUN_RS_DIR unset or unknown variant)" >&2
         return 2
     }
-    # shellcheck disable=SC2086
-    $command > "$OUT_DIR/$variant.log" 2>&1 &
+    "${CMD[@]}" > "$OUT_DIR/$variant.log" 2>&1 &
     FORWARDER_PID=$!
     wait_dev tun11 || { echo "  $variant: tun11 did not appear" >&2; cat "$OUT_DIR/$variant.log" >&2; return 1; }
     wait_dev tun22 || { echo "  $variant: tun22 did not appear" >&2; cat "$OUT_DIR/$variant.log" >&2; return 1; }

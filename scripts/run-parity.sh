@@ -121,10 +121,9 @@ engine_args=()
 config_shapes=()
 skipped=()
 
-engine_list="${ENGINES:-xray-core,sing-box}"
-engine_list="${engine_list//,/ }"
+IFS=',' read -r -a engine_entries <<<"${ENGINES:-xray-core,sing-box}"
 
-for entry in $engine_list; do
+for entry in "${engine_entries[@]}"; do
   label="${entry%%=*}"
   source="${entry#*=}"
   [[ "$label" != "$entry" ]] || label="$source"
@@ -197,7 +196,7 @@ ${RUN_TIMEOUT_CAP}s cap would be reported as a truncated transfer"
 fi
 
 per_repeat_bytes=$(( connections * iterations * payload_size ))
-if (( per_repeat_bytes / 1024 / 1024 > RUN_TIMEOUT_CAP * FLOOR_MIB_S )); then
+if (( per_repeat_bytes > RUN_TIMEOUT_CAP * FLOOR_MIB_S * 1024 * 1024 )); then
   fail "gate 5: $connections flows x $iterations x $payload_size B is \
 $(( per_repeat_bytes / 1024 / 1024 / 1024 )) GiB for one repeat of one engine, which \
 cannot finish inside the harness's ${RUN_TIMEOUT_CAP}s cap even at ${FLOOR_MIB_S} \

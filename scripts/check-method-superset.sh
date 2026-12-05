@@ -17,6 +17,7 @@
 # from a retired comparator and is not existence-checked.
 set -euo pipefail
 
+script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 root="${FERROX_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$root"
 
@@ -378,7 +379,7 @@ printf '<!-- matrix:begin -->\n| row | layer | state | references | note |\n| --
 
 expect() {
   local want="$1" label="$2" out
-  out="$(FERROX_ROOT="$selftest" CHECK_SUPERSET_UPSTREAM=1 "$0" 2>&1)" && {
+  out="$(FERROX_ROOT="$selftest" CHECK_SUPERSET_UPSTREAM=1 "$script" 2>&1)" && {
     echo "::error::self-test: the $label mutation still passes, so the gate cannot fail"
     exit 1
   }
@@ -391,7 +392,7 @@ expect() {
 sed -i.bak 's#upstream/xray-rust/fuzz##' "$matrix"
 expect 'upstream/xray-rust/fuzz` is a method directory' "uncited catalogue"
 sed -i.bak 's#crates/ferrox-core/src/vless.rs#crates/ferrox-core/src/missing.rs#' "$matrix"
-out="$(FERROX_ROOT="$selftest" CHECK_SUPERSET_UPSTREAM=0 "$0" 2>&1)" && {
+out="$(FERROX_ROOT="$selftest" CHECK_SUPERSET_UPSTREAM=0 "$script" 2>&1)" && {
   echo "::error::self-test: a missing local reference still passes with upstream checks off"
   exit 1
 }

@@ -113,7 +113,7 @@ watch() {
   while kill -0 "$pid" 2>/dev/null; do
     size=$(wc -c <"$out.part" 2>/dev/null || echo 0)
     if ((size > sent)); then
-      tail -c +"$((sent + 1))" "$out.part"
+      tail -c +"$((sent + 1))" "$out.part" | head -c "$((size - sent))"
       sent=$size
       last_change=$SECONDS
     fi

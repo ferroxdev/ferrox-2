@@ -23,7 +23,11 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLI = ROOT / "dist" / "ferrox-cli.sh"
-APP = os.environ.get("FERROX_APP", "")
+APP = (
+    str(pathlib.Path(os.environ["FERROX_APP"]).resolve())
+    if os.environ.get("FERROX_APP")
+    else ""
+)
 ID = "11111111-2222-3333-4444-555555555555"
 PKEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
@@ -72,6 +76,11 @@ def outbound(case: dict, root: pathlib.Path) -> dict:
             raise AssertionError(f"{case['name']}: the CLI accepted a bad link")
         if snapshot.exists():
             raise AssertionError(f"{case['name']}: a refused link still wrote a config")
+        output = f"{run.stdout}\n{run.stderr}"
+        if case["want_error"] not in output:
+            raise AssertionError(
+                f"{case['name']}: refusal did not name {case['want_error']!r}:\n{output}"
+            )
         return {}
     if not snapshot.exists():
         raise AssertionError(
@@ -80,7 +89,10 @@ def outbound(case: dict, root: pathlib.Path) -> dict:
     document = json.loads(snapshot.read_text(encoding="utf-8"))
     if APP:
         check = subprocess.run(
-            [APP, "-test", "-c", str(snapshot)], capture_output=True, text=True
+            [APP, "-test", "-c", str(snapshot)],
+            capture_output=True,
+            text=True,
+            timeout=90,
         )
         if check.returncode != 0:
             raise AssertionError(
@@ -343,6 +355,7 @@ CASES = [
         "name": "vmess refuses undecodable payload",
         "args": ["--vmess", "vmess://not-base64-json"],
         "fails": True,
+        "want_error": "could not decode the vmess:// payload",
     },
     {
         "name": "vmess link needs an id",
@@ -351,11 +364,13 @@ CASES = [
             vmess_link({"v": "2", "add": "example.com", "port": "443"}),
         ],
         "fails": True,
+        "want_error": "a vmess link needs `id`",
     },
     {
         "name": "vless refuses a non-link",
         "args": ["--vless", "example.com:443"],
         "fails": True,
+        "want_error": "wants a vless:// share link",
     },
 ]
 

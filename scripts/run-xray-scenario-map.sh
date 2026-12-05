@@ -238,7 +238,16 @@ workspace="$PWD"
 
 # Go keys a package's build on its sources' paths, so a mktemp tree rebuilds the pin from
 # nothing on every run. One fixed path, emptied first.
-dir="${TMPDIR:-/tmp}/ferrox-xray-scenario-map-src"
+# One run owns the shared tree; a second waits on the lock instead of deleting the
+# first run's checkout. Without flock, a unique per-run tree is the safe fallback.
+if command -v flock >/dev/null 2>&1; then
+  dir="${TMPDIR:-/tmp}/ferrox-xray-scenario-map-src"
+  exec 9>"$dir.lock"
+  flock 9
+else
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/ferrox-xray-scenario-map-src.XXXXXX")"
+  trap 'rm -rf "$dir"' EXIT
+fi
 rm -rf "$dir"
 mkdir -p "$dir"
 if ! git init --quiet "$dir" >/dev/null 2>&1 \
