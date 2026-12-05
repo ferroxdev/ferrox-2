@@ -958,6 +958,8 @@ PY
     fi
     perf_pid=""
     client_perf_pid=""
+    srv_strace_pid=""
+    cli_strace_pid=""
     profiling=""
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
@@ -965,6 +967,12 @@ PY
       perf record -F 997 -g --call-graph fp -p "$server_pid" \
         -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
       perf_pid=$!
+      if [[ "${PROFILE_STRACE:-0}" == "1" ]] && command -v strace >/dev/null; then
+        strace -f -c -p "$server_pid" \
+          -e trace=splice,vmsplice,tee,sendfile,read,readv,write,writev,sendto,recvfrom,sendmsg,recvmsg,ppoll,poll,epoll_wait,epoll_pwait,io_uring_enter \
+          -o "$PROFILE_DIR/$cell.srv.strace.txt" &
+        srv_strace_pid=$!
+      fi
       sleep 1
     fi
     vendor="$cpu_class"
@@ -1003,6 +1011,12 @@ PY
         perf record -F 997 -g --call-graph fp -p "$client_pid" \
           -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
         client_perf_pid=$!
+        if [[ "${PROFILE_STRACE:-0}" == "1" ]] && command -v strace >/dev/null; then
+          strace -f -c -p "$client_pid" \
+            -e trace=splice,vmsplice,tee,sendfile,read,readv,write,writev,sendto,recvfrom,sendmsg,recvmsg,ppoll,poll,epoll_wait,epoll_pwait,io_uring_enter \
+            -o "$PROFILE_DIR/$cell.cli.strace.txt" &
+          cli_strace_pid=$!
+        fi
       fi
       if wait "$bench_pid"; then code=0; else code=$?; fi
     else
@@ -1029,6 +1043,14 @@ PY
     if [[ -n "$client_perf_pid" ]]; then
       kill -INT "$client_perf_pid" 2>/dev/null || true
       wait "$client_perf_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$srv_strace_pid" ]]; then
+      kill -INT "$srv_strace_pid" 2>/dev/null || true
+      wait "$srv_strace_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$cli_strace_pid" ]]; then
+      kill -INT "$cli_strace_pid" 2>/dev/null || true
+      wait "$cli_strace_pid" 2>/dev/null || true
     fi
     matrix_stop_server
     {
