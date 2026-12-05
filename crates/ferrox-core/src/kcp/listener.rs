@@ -290,6 +290,7 @@ struct ListenerInner {
     feed_done: Mutex<bool>,
     feed_cv: Condvar,
     addr: SocketAddr,
+    #[cfg(test)]
     sock: Arc<UdpSocket>,
 }
 
@@ -322,6 +323,7 @@ impl Listener {
             feed_done: Mutex::new(false),
             feed_cv: Condvar::new(),
             addr: local,
+            #[cfg(test)]
             sock: Arc::clone(&sock),
         });
         let sock_r = sock;
