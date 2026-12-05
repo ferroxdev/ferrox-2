@@ -51527,6 +51527,21 @@ mod tests {
     }
 
     #[test]
+    fn the_tun_spec_clamps_a_named_mtu_to_the_reference_range() {
+        let mtu = |config: &str| {
+            let parsed = crate::json::parse(config).expect("config");
+            tun_spec(&parsed).expect("spec").mtu()
+        };
+        assert_eq!(mtu("{}"), 1500);
+        assert_eq!(mtu(r#"{"mtu":0}"#), 1500);
+        assert_eq!(mtu(r#"{"mtu":575}"#), 576);
+        assert_eq!(mtu(r#"{"mtu":576}"#), 576);
+        assert_eq!(mtu(r#"{"mtu":9000}"#), 9000);
+        assert_eq!(mtu(r#"{"mtu":9001}"#), 9000);
+        assert_eq!(mtu(r#"{"mtu":65535}"#), 9000);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn the_tun_spec_accepts_the_reference_spellings() {
         let spec = |config: &str| {

@@ -1,5 +1,6 @@
 slint::include_modules!();
 
+use ferrox_client::config::normalize_tun_mtu;
 use ferrox_client::model::now_ms;
 use ferrox_client::{
     Client, Command, ConnectionState, DnsSettings, Event, FoxyAccount, LaneKind, LaneSettings,
@@ -616,6 +617,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.system_proxy = form.system_proxy;
         settings.tun = form.tun;
         settings.tun_exclude = split_list(form.tun_exclude.as_str());
+        settings.tun_mtu = normalize_tun_mtu(u16::try_from(form.tun_mtu).unwrap_or(0));
         settings.local_socks_port = u16::try_from(form.socks_port).unwrap_or(10808);
         settings.local_http_port = u16::try_from(form.http_port).unwrap_or(10809);
         settings.engine_socks_port = u16::try_from(form.engine_port).unwrap_or(0);
@@ -1116,6 +1118,7 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_system_proxy(settings.system_proxy);
     ui.set_tun(settings.tun);
     ui.set_tun_exclude(settings.tun_exclude.join(", ").into());
+    ui.set_tun_mtu(i32::from(settings.tun_mtu));
     ui.set_socks_port(i32::from(settings.local_socks_port));
     ui.set_http_port(i32::from(settings.local_http_port));
     ui.set_engine_port(i32::from(settings.engine_socks_port));
