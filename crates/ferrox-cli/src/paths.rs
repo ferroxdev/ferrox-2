@@ -341,9 +341,7 @@ pub fn read_trim_checked(path: &Path) -> std::io::Result<String> {
 
 /// Remove only the writer's final newline, keeping significant trailing spaces.
 pub fn read_line_checked(path: &Path) -> std::io::Result<String> {
-    Ok(read_text(path)?
-        .trim_end_matches(|ch| ch == '\r' || ch == '\n')
-        .to_owned())
+    Ok(read_text(path)?.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 pub fn read_trim(path: &Path) -> Option<String> {

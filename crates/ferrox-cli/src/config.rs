@@ -1155,12 +1155,7 @@ fn free_port(start: u16, taken: &[u16]) -> Option<u16> {
             return Some(port);
         }
     }
-    for port in 1..start {
-        if !taken.contains(&port) && TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return Some(port);
-        }
-    }
-    None
+    (1..start).find(|port| !taken.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok())
 }
 
 pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Result<Ports, String> {

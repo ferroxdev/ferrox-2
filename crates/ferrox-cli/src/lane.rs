@@ -309,7 +309,7 @@ pub fn kill(paths: &Paths, pid: u32) -> Result<(), String> {
 #[cfg(unix)]
 fn config_dir_is_private(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0)
+    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode().trailing_zeros() >= 6)
 }
 
 #[cfg(not(unix))]
