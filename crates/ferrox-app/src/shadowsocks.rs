@@ -934,9 +934,12 @@ pub(crate) struct SsMuxWriter<W> {
     writer: W,
     buf: Vec<u8>,
     pending: [(usize, usize); CHUNKS_PER_BATCH],
+    pending_plain: [usize; CHUNKS_PER_BATCH],
     pending_chunks: usize,
     pending_at: usize,
     pending_off: usize,
+    owed: usize,
+    skipped: usize,
     failed: Option<std::io::ErrorKind>,
 }
 
@@ -947,18 +950,25 @@ impl<W: Write> SsMuxWriter<W> {
             writer,
             buf: crate::proxy::unfilled(BATCH),
             pending: [(0, 0); CHUNKS_PER_BATCH],
+            pending_plain: [0; CHUNKS_PER_BATCH],
             pending_chunks: 0,
             pending_at: 0,
             pending_off: 0,
+            owed: 0,
+            skipped: 0,
             failed: None,
         }
     }
 
-    fn set_pending(&mut self, ranges: &[(usize, usize)]) {
+    fn set_pending(&mut self, ranges: &[(usize, usize)], plains: &[usize]) {
+        debug_assert_eq!(self.owed, 0);
+        debug_assert_eq!(self.skipped, 0);
         self.pending[..ranges.len()].copy_from_slice(ranges);
+        self.pending_plain[..plains.len()].copy_from_slice(plains);
         self.pending_chunks = ranges.len();
         self.pending_at = 0;
         self.pending_off = 0;
+        self.owed = plains.iter().sum();
     }
 
     fn seal_at(&mut self, head: usize, take: usize) -> std::io::Result<(usize, usize)> {
@@ -996,8 +1006,12 @@ impl<W: Write> SsMuxWriter<W> {
                 }
             }
             if pieces == 0 {
-                self.pending_at = self.pending_chunks;
-                return Ok(());
+                let plain = self.pending_plain[self.pending_at];
+                self.owed -= plain;
+                self.skipped += plain;
+                self.pending_at += 1;
+                self.pending_off = 0;
+                continue;
             }
             let wrote = match self.writer.write_vectored(&made[..pieces]) {
                 Ok(0) => {
@@ -1022,6 +1036,9 @@ impl<W: Write> SsMuxWriter<W> {
                     left = 0;
                 } else {
                     left -= remaining;
+                    let plain = self.pending_plain[self.pending_at];
+                    self.owed -= plain;
+                    self.skipped += plain;
                     self.pending_at += 1;
                     self.pending_off = 0;
                 }
@@ -1039,28 +1056,51 @@ impl<W: Write> Write for SsMuxWriter<W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.flush_pending()?;
-        let mut accepted = 0usize;
-        while accepted < buf.len() {
-            let take = (buf.len() - accepted).min(MAX_CHUNK);
-            self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[accepted..accepted + take]);
+        let mut consumed = 0usize;
+        if self.owed > 0
+            && let Err(error) = self.flush_pending()
+        {
+            consumed += self.skipped;
+            self.skipped = 0;
+            return if consumed > 0 {
+                Ok(consumed)
+            } else {
+                Err(error)
+            };
+        }
+        let take = self.skipped.min(buf.len() - consumed);
+        self.skipped -= take;
+        consumed += take;
+        if consumed == buf.len() {
+            return Ok(consumed);
+        }
+        while consumed < buf.len() {
+            let take = (buf.len() - consumed).min(MAX_CHUNK);
+            self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[consumed..consumed + take]);
             let range = match self.seal_at(0, take) {
                 Ok(range) => range,
                 Err(error) => {
-                    return if accepted > 0 {
-                        Ok(accepted)
+                    return if consumed > 0 {
+                        Ok(consumed)
                     } else {
                         Err(error)
                     };
                 }
             };
-            self.set_pending(&[range]);
-            accepted += take;
-            if self.flush_pending().is_err() {
-                return Ok(accepted);
+            self.set_pending(&[range], &[take]);
+            if let Err(error) = self.flush_pending() {
+                consumed += self.skipped;
+                self.skipped = 0;
+                return if consumed > 0 {
+                    Ok(consumed)
+                } else {
+                    Err(error)
+                };
             }
+            consumed += take;
+            self.skipped -= take;
         }
-        Ok(accepted)
+        Ok(consumed)
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
@@ -1084,12 +1124,38 @@ impl<W: Write> Write for SsMuxWriter<W> {
             }
             return Ok(total);
         }
-        self.flush_pending()?;
         let mut at = 0usize;
         let mut offset = 0usize;
-        let mut total = 0usize;
+        let mut consumed = 0usize;
+        if self.owed > 0
+            && let Err(error) = self.flush_pending()
+        {
+            consumed += self.skipped;
+            self.skipped = 0;
+            return if consumed > 0 {
+                Ok(consumed)
+            } else {
+                Err(error)
+            };
+        }
+        let mut left = self.skipped;
+        while left > 0 {
+            while at < bufs.len() && offset >= bufs[at].len() {
+                at += 1;
+                offset = 0;
+            }
+            let Some(part) = bufs.get(at) else {
+                return Ok(consumed);
+            };
+            let take = (part.len() - offset).min(left);
+            offset += take;
+            left -= take;
+            consumed += take;
+            self.skipped -= take;
+        }
         loop {
             let mut sealed = [(0usize, 0usize); CHUNKS_PER_BATCH];
+            let mut plains = [0usize; CHUNKS_PER_BATCH];
             let mut chunks = 0usize;
             let mut batch_plain = 0usize;
             while chunks < CHUNKS_PER_BATCH {
@@ -1107,24 +1173,33 @@ impl<W: Write> Write for SsMuxWriter<W> {
                 sealed[chunks] = match self.seal_at(head, take) {
                     Ok(range) => range,
                     Err(error) => {
-                        return if total > 0 { Ok(total) } else { Err(error) };
+                        return if consumed > 0 {
+                            Ok(consumed)
+                        } else {
+                            Err(error)
+                        };
                     }
                 };
+                plains[chunks] = take;
                 chunks += 1;
                 offset += take;
                 batch_plain += take;
             }
             if chunks == 0 {
-                return Ok(total);
+                return Ok(consumed);
             }
-            self.set_pending(&sealed[..chunks]);
-            total += batch_plain;
-            if self.flush_pending().is_err() {
-                return Ok(total);
+            self.set_pending(&sealed[..chunks], &plains[..chunks]);
+            if let Err(error) = self.flush_pending() {
+                consumed += self.skipped;
+                self.skipped = 0;
+                return if consumed > 0 {
+                    Ok(consumed)
+                } else {
+                    Err(error)
+                };
             }
-            if at == bufs.len() {
-                return Ok(total);
-            }
+            consumed += batch_plain;
+            self.skipped -= batch_plain;
         }
     }
 
@@ -3687,16 +3762,24 @@ mod tests {
             },
             Uplink::Aead(Cipher::new(method, password, &salt).expect("derives")),
         );
+        let wrote = writer
+            .write(&plain)
+            .expect("the written chunk is reported, not an error");
         assert_eq!(
-            writer.write(&plain).expect("progress is not an error"),
-            plain.len(),
-            "every plaintext byte is sealed and consumed, even the one still pending"
+            wrote, MAX_CHUNK,
+            "only the chunk the carrier took is consumed; the sealed remainder is retried"
         );
         writer.writer.room = usize::MAX;
         assert_eq!(
             writer
+                .write(&plain[wrote..])
+                .expect("the pending chunk drains on the retry"),
+            plain.len() - wrote
+        );
+        assert_eq!(
+            writer
                 .write(tail)
-                .expect("the pending chunk drains before the tail seals"),
+                .expect("the tail seals after the pending chunk drains"),
             tail.len()
         );
         let Throttled { seen, .. } = writer.writer;
