@@ -165,6 +165,7 @@ impl SendingWindow {
         max_in_flight: u32,
         conv: u16,
         sending_next: u32,
+        remote_next_number: u32,
         option: SegmentOption,
         write: &mut dyn FnMut(&[u8]),
     ) -> Option<u32> {
@@ -172,6 +173,9 @@ impl SendingWindow {
         let mut in_flight = 0u32;
         // `self.cache` and `self.arena` are disjoint fields, so a segment's header is written into the arena and the whole range handed out while the entry it came from is still borrowed from the cache.
         for seg in &mut self.cache {
+            if !wrapping_after(remote_next_number, seg.header.number) {
+                continue;
+            }
             if seg.transmit > 0 && wrapping_after(seg.timeout, current) {
                 continue;
             }
@@ -459,18 +463,27 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"hello");
         let mut emitted = Vec::new();
-        w.flush(0, 100, 16, 0, 0, SegmentOption::NONE, &mut |s| {
+        w.flush(0, 100, 16, 0, 0, u32::MAX, SegmentOption::NONE, &mut |s| {
             emitted.push(s.to_vec());
         });
         assert_eq!(emitted.len(), 1);
         emitted.clear();
-        w.flush(50, 100, 16, 0, 0, SegmentOption::NONE, &mut |s| {
+        w.flush(50, 100, 16, 0, 0, u32::MAX, SegmentOption::NONE, &mut |s| {
             emitted.push(s.to_vec());
         });
         assert_eq!(emitted.len(), 0);
-        w.flush(100, 100, 16, 0, 0, SegmentOption::NONE, &mut |s| {
-            emitted.push(s.to_vec());
-        });
+        w.flush(
+            100,
+            100,
+            16,
+            0,
+            0,
+            u32::MAX,
+            SegmentOption::NONE,
+            &mut |s| {
+                emitted.push(s.to_vec());
+            },
+        );
         assert_eq!(emitted.len(), 1);
     }
 
@@ -489,7 +502,7 @@ mod tests {
         w.push(0, b"a");
         w.push(2, b"b");
         let mut sent = Vec::new();
-        w.flush(0, 100, 2, 0, 0, SegmentOption::NONE, &mut |segment| {
+        w.flush(0, 100, 2, 0, 0, 2, SegmentOption::NONE, &mut |segment| {
             sent.push(seg_number(segment));
         });
         assert_eq!(sent, vec![0], "segment 2 is at the exclusive boundary");
@@ -502,9 +515,18 @@ mod tests {
         w.push(2, b"b");
         let before = {
             let mut out = Vec::new();
-            w.flush(0, 300, 16, 0, 0, SegmentOption::NONE, &mut |segment| {
-                out.push(seg_number(segment));
-            });
+            w.flush(
+                0,
+                300,
+                16,
+                0,
+                0,
+                u32::MAX,
+                SegmentOption::NONE,
+                &mut |segment| {
+                    out.push(seg_number(segment));
+                },
+            );
             w.cache.front().unwrap().timeout
         };
         w.handle_fast_ack(2, 300);
@@ -525,7 +547,16 @@ mod tests {
             }
             high = high.max(w.arena_capacity());
             assert_eq!(w.len(), 8, "round {round}");
-            w.flush(100 + round, 200, 64, 0, 0, SegmentOption::NONE, &mut |_| {});
+            w.flush(
+                100 + round,
+                200,
+                64,
+                0,
+                0,
+                u32::MAX,
+                SegmentOption::NONE,
+                &mut |_| {},
+            );
             w.clear(base + 8);
         }
         assert!(
@@ -545,7 +576,16 @@ mod tests {
                 w.push(n, &[n as u8; 1332]);
             }
             high = high.max(w.arena_capacity());
-            w.flush(100 + round, 200, 64, 0, 0, SegmentOption::NONE, &mut |_| {});
+            w.flush(
+                100 + round,
+                200,
+                64,
+                0,
+                0,
+                u32::MAX,
+                SegmentOption::NONE,
+                &mut |_| {},
+            );
             if round > 0 {
                 w.clear(base);
             }
@@ -569,9 +609,18 @@ mod tests {
             }
             w.clear(trim);
             let mut live = Vec::new();
-            w.flush(100, 200, 64, 0, 0, SegmentOption::NONE, &mut |segment| {
-                live.push((seg_number(segment), seg_payload(segment).to_vec()));
-            });
+            w.flush(
+                100,
+                200,
+                64,
+                0,
+                0,
+                u32::MAX,
+                SegmentOption::NONE,
+                &mut |segment| {
+                    live.push((seg_number(segment), seg_payload(segment).to_vec()));
+                },
+            );
             assert_eq!(live.len(), (32 - trim) as usize, "trim {trim}");
             for (number, payload) in &live {
                 assert_eq!(payload.len(), 64, "trim {trim}: segment {number}");
@@ -595,7 +644,7 @@ mod tests {
         w.push(0, &[0xBB; 16]);
         w.clear(u32::MAX);
         let mut live = Vec::new();
-        w.flush(10, 20, 8, 0, 0, SegmentOption::NONE, &mut |segment| {
+        w.flush(10, 20, 8, 0, 0, 1, SegmentOption::NONE, &mut |segment| {
             live.push((seg_number(segment), seg_payload(segment)[0]));
         });
         assert_eq!(live, vec![(u32::MAX, 0xAA), (0, 0xBB)]);
@@ -641,9 +690,18 @@ mod tests {
         // No push happens between here and the flush, so the base captured now is the allocation the writer's slices must live inside.
         let arena = w.arena.as_ptr();
         let mut seen = Vec::new();
-        w.flush(100, 200, 16, 0x0102, 9, SegmentOption::NONE, &mut |s| {
-            seen.push((s.as_ptr() as usize, s.as_ptr() as usize + s.len(), s.len()));
-        });
+        w.flush(
+            100,
+            200,
+            16,
+            0x0102,
+            9,
+            u32::MAX,
+            SegmentOption::NONE,
+            &mut |s| {
+                seen.push((s.as_ptr() as usize, s.as_ptr() as usize + s.len(), s.len()));
+            },
+        );
         assert_eq!(seen.len(), 2);
         let live: Vec<(usize, usize)> = w.cache.iter().map(|seg| (seg.start, seg.end)).collect();
         for (slot, (start, end)) in seen.iter().zip(&live) {
@@ -720,9 +778,18 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(0, b"x");
         let mut emitted = 0;
-        w.flush(0x8000_0000, 100, 16, 0, 1, SegmentOption::NONE, &mut |_| {
-            emitted += 1;
-        });
+        w.flush(
+            0x8000_0000,
+            100,
+            16,
+            0,
+            1,
+            u32::MAX,
+            SegmentOption::NONE,
+            &mut |_| {
+                emitted += 1;
+            },
+        );
         assert_eq!(
             emitted, 1,
             "a never-transmitted segment was skipped after the clock passed half its range"
@@ -734,7 +801,7 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"one");
         w.push(2, b"two");
-        w.flush(0, 100, 1, 0, 0, SegmentOption::NONE, &mut |_| {});
+        w.flush(0, 100, 1, 0, 0, u32::MAX, SegmentOption::NONE, &mut |_| {});
         assert_eq!(w.total_in_flight, 1);
         w.clear(2);
         assert_eq!(w.len(), 1);
@@ -749,7 +816,7 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"one");
         w.push(2, b"two");
-        w.flush(0, 100, 1, 0, 0, SegmentOption::NONE, &mut |_| {});
+        w.flush(0, 100, 1, 0, 0, u32::MAX, SegmentOption::NONE, &mut |_| {});
         assert_eq!(w.total_in_flight, 1);
         assert!(w.remove(2));
         assert_eq!(

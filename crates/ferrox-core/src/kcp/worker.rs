@@ -183,6 +183,7 @@ impl SendingWorker {
                 cwnd,
                 conv,
                 first_unack,
+                self.remote_next_number,
                 option,
                 &mut |segment| {
                     let _ = ctx.emit_slice(segment);

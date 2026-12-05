@@ -476,7 +476,10 @@ impl Listener {
                             inner.sessions.lock().unwrap().remove(&key);
                             continue;
                         }
-                        session.input(&mut segs);
+                        if !session.input(&mut segs) {
+                            inner.sessions.lock().unwrap().remove(&key);
+                            continue;
+                        }
                         if session.state() == super::connection::State::Terminated {
                             continue;
                         }

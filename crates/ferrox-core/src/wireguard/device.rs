@@ -44,6 +44,10 @@ pub const COOKIE_REFRESH: u64 = 120_000;
 /// stalled handshake cannot grow the process without a bound.
 const QUEUE_BYTES: usize = 256 * 1024;
 
+/// The most packets queued for one peer while a handshake runs, so empty
+/// payloads cannot grow the queue without the byte bound moving.
+const QUEUE_PACKETS: usize = 1024;
+
 /// TAI64N's first second; the record adds Unix seconds to it.
 const TAI64N_EPOCH: u64 = 0x4000_0000_0000_000a;
 
@@ -313,7 +317,7 @@ impl Tunnel {
         if len > QUEUE_BYTES {
             return;
         }
-        while self.queued_bytes + len > QUEUE_BYTES {
+        while self.queue.len() >= QUEUE_PACKETS || self.queued_bytes + len > QUEUE_BYTES {
             let Some((old, old_headroom)) = self.queue.pop_front() else {
                 break;
             };
