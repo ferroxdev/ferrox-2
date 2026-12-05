@@ -2870,6 +2870,39 @@ mod tests {
     }
 
     #[test]
+    fn a_delay_flushes_the_lower_stage_before_it_waits() {
+        struct Counting {
+            flushes: usize,
+            bytes: usize,
+        }
+        impl Write for Counting {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let mut sink = Counting {
+            flushes: 0,
+            bytes: 0,
+        };
+        let mut gathered = Gathered {
+            bytes: b"record".to_vec(),
+            at: 0,
+            parks: VecDeque::from([(6, 0)]),
+        };
+        flush_gathered(&mut sink, &mut gathered, None).expect("flushes");
+        assert_eq!(
+            sink.flushes, 1,
+            "the lower stage is flushed before the delay is applied"
+        );
+        assert_eq!(sink.bytes, 6, "the record reaches the stage once");
+    }
+
+    #[test]
     fn a_ready_nested_write_reports_wouldblock_for_a_nonempty_slice() {
         let mut fragment = Fragment::new(
             0,
