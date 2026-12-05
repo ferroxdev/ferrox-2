@@ -39023,6 +39023,15 @@ fn relay_handoff_with(
         relay_vectored_direct(client_read, target_write, target_read, client_write);
         return;
     }
+    #[cfg(target_os = "linux")]
+    eprintln!(
+        "ferrox-app: relay splice={splice} t_mask={} c_mask={} c_meter={} t_meter={} poll={}",
+        target_write.masked(),
+        client_write.masked(),
+        client_read.metered(),
+        target_read.metered(),
+        poll_available()
+    );
     // A descriptor fast path cannot cross the mask, and only the Linux pump strips the answer the raw VLESS dial has not seen.
     #[cfg(target_os = "linux")]
     let fast = splice
