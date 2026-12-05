@@ -238,9 +238,12 @@ fn apply_env_port(name: &str, strict: bool, value: &mut u16, set: &mut bool) {
 }
 
 fn apply_env_ports(options: &mut Options) {
+    if options.action == Action::Tun {
+        return;
+    }
     let strict = matches!(
         options.action,
-        Action::Up | Action::Serve | Action::Tun | Action::Supervise
+        Action::Up | Action::Serve | Action::Supervise
     );
     apply_env_port(
         "FOXY_SOCKS_PORT",
@@ -268,10 +271,12 @@ pub fn die(message: &str) -> ! {
 }
 
 fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str {
-    args.get(index + 1).map_or_else(
-        || die(&format!("--{flag} wants {hint}; nothing was started.")),
-        String::as_str,
-    )
+    args.get(index + 1)
+        .filter(|value| !(value.len() > 1 && value.starts_with('-')))
+        .map_or_else(
+            || die(&format!("--{flag} wants {hint}; nothing was started.")),
+            String::as_str,
+        )
 }
 
 fn digits(args: &[String], index: usize, flag: &str, hint: &str, minimum: u64) -> String {
@@ -1161,7 +1166,7 @@ pub fn parse() -> Options {
     }
     if options.instance.is_some() && (options.vpn || options.vpn_proxy) {
         die(
-            "the TUN device and the system proxy are machine-wide: run the instance without --vpn or --vpn-proxy and point the app at its fronts, or capture the host on the unnamed lane; nothing was started.",
+            "the TUN device is machine-wide and the system proxy covers the current user: run the instance without --vpn or --vpn-proxy and point the app at its fronts, or capture the host on the unnamed lane; nothing was started.",
         );
     }
     apply_env_ports(&mut options);

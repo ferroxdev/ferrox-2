@@ -175,6 +175,12 @@ fn prompt(label: &str, hidden: bool) -> Result<String, String> {
 }
 
 fn save(email: &str, password: &str, paths: &Paths) -> Result<(), String> {
+    if email.contains(['\n', '\r']) || password.contains(['\n', '\r']) {
+        return Err(
+            "the account email and password cannot contain a line break; nothing was saved."
+                .to_owned(),
+        );
+    }
     let body = format!(
         "FOXY_EMAIL={}\nFOXY_PASS={}\n",
         quote(email),

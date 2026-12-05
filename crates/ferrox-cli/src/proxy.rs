@@ -1,6 +1,8 @@
-//! The one machine-wide setting `--vpn-proxy` touches. On Windows that is `WinINET`'s
-//! Internet Settings: the same proxy Chrome, Edge and most desktop apps read.
-//! A snapshot is taken before the first arm and restored on `down`.
+//! The current user's proxy setting `--vpn-proxy` touches. On Windows that is
+//! `HKEY_CURRENT_USER`'s `WinINET` Internet Settings: the same proxy Chrome,
+//! Edge and most desktop apps read for that account. Other signed-in users
+//! keep their own settings. A snapshot is taken before the first arm and
+//! restored on `down`.
 
 use crate::config::{Ports, fronts};
 use crate::paths::{Paths, read_trim, read_trim_checked};

@@ -240,6 +240,9 @@ fn icacls(path: &Path, grant: &str) -> std::io::Result<()> {
 }
 
 pub fn secure_dir(path: &Path) -> std::io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -318,7 +321,7 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
 
 /// Read a small private file, refusing instead of silently truncating when a
 /// planted file is larger than the launcher ever writes.
-pub fn read_trim_checked(path: &Path) -> std::io::Result<String> {
+fn read_text(path: &Path) -> std::io::Result<String> {
     let mut text = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_PRIVATE_BYTES + 1)
@@ -329,7 +332,18 @@ pub fn read_trim_checked(path: &Path) -> std::io::Result<String> {
             "file is larger than 8 MiB",
         ));
     }
-    Ok(String::from_utf8_lossy(&text).trim().to_owned())
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+pub fn read_trim_checked(path: &Path) -> std::io::Result<String> {
+    Ok(read_text(path)?.trim().to_owned())
+}
+
+/// Remove only the writer's final newline, keeping significant trailing spaces.
+pub fn read_line_checked(path: &Path) -> std::io::Result<String> {
+    Ok(read_text(path)?
+        .trim_end_matches(|ch| ch == '\r' || ch == '\n')
+        .to_owned())
 }
 
 pub fn read_trim(path: &Path) -> Option<String> {
@@ -396,6 +410,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("ferrox-paths-{}-{serial}", std::process::id()));
         let path = dir.join("credentials");
+        let _ = std::fs::remove_dir_all(&dir);
         write_private(&path, "first\n").expect("write");
         #[cfg(unix)]
         {

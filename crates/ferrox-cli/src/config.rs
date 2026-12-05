@@ -217,8 +217,16 @@ pub fn stable_udid(options: &Options, paths: &Paths) -> Result<String, String> {
         return Ok(options.veepn_udid.clone());
     }
     let file = paths.conf_dir.join("veepn.udid");
-    if let Some(value) = read_trim(&file).filter(|value| !value.is_empty()) {
-        return Ok(value);
+    match read_trim_checked(&file) {
+        Ok(value) if !value.is_empty() => return Ok(value),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot read the saved device id {}: {error}",
+                file.display()
+            ));
+        }
     }
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| format!("cannot mint a device id: {error}"))?;
@@ -1090,6 +1098,16 @@ pub fn write_config(
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
+fn engine_port(inbound: &Value) -> Option<u16> {
+    let value = inbound.get("port")?;
+    let port = match value {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => text.parse::<u64>().ok()?,
+        _ => return None,
+    };
+    u16::try_from(port).ok().filter(|port| *port != 0)
+}
+
 fn adopted_ports(path: &Path, fronts: &[String], fixed: &mut [bool], ports: &mut Ports) {
     let Some(text) = read_trim(path) else {
         return;
@@ -1118,10 +1136,7 @@ fn adopted_ports(path: &Path, fronts: &[String], fixed: &mut [bool], ports: &mut
         {
             continue;
         }
-        let Some(port) = inbound.get("port").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Ok(port) = u16::try_from(port) else {
+        let Some(port) = engine_port(inbound) else {
             continue;
         };
         match index {
@@ -1134,16 +1149,21 @@ fn adopted_ports(path: &Path, fronts: &[String], fixed: &mut [bool], ports: &mut
     }
 }
 
-fn free_port(start: u16, taken: &[u16]) -> u16 {
+fn free_port(start: u16, taken: &[u16]) -> Option<u16> {
     for port in start..=u16::MAX {
         if !taken.contains(&port) && TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+            return Some(port);
         }
     }
-    start
+    for port in 1..start {
+        if !taken.contains(&port) && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Some(port);
+        }
+    }
+    None
 }
 
-pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Ports {
+pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Result<Ports, String> {
     let mut ports = Ports {
         socks: options.socks,
         http: options.http,
@@ -1172,7 +1192,11 @@ pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Ports {
                 1 => ports.http,
                 _ => ports.mixed,
             };
-            let port = free_port(value, &taken);
+            let Some(port) = free_port(value, &taken) else {
+                return Err(format!(
+                    "no free loopback port is left for the {name} front; nothing was started."
+                ));
+            };
             match index {
                 0 => ports.socks = port,
                 1 => ports.http = port,
@@ -1181,7 +1205,7 @@ pub fn plan_ports(options: &Options, paths: &Paths, scan: bool) -> Ports {
             taken.push(port);
         }
     }
-    ports
+    Ok(ports)
 }
 
 pub fn front_listeners(path: &Path, list: &str) -> Vec<(String, String)> {
@@ -1234,12 +1258,9 @@ pub fn config_fronts(
             if !matches!(name, "socks" | "http" | "mixed") {
                 continue;
             }
-            let Some(port) = inbound.get("port").and_then(Value::as_u64) else {
+            let Some(_port) = engine_port(inbound) else {
                 return Err(format!("inbound `{name}` has no port in 1-65535"));
             };
-            if port == 0 || port > 65535 {
-                return Err(format!("inbound `{name}` has no port in 1-65535"));
-            }
             if !order.iter().any(|front| front == name) {
                 order.push(name.to_owned());
             }
@@ -1517,16 +1538,16 @@ mod tests {
         .unwrap();
         let mut options = options();
         options.fronts = "socks,http".to_owned();
-        assert_eq!(plan_ports(&options, &paths, false).socks, 19080);
-        assert_eq!(plan_ports(&options, &paths, false).http, 19081);
+        assert_eq!(plan_ports(&options, &paths, false).unwrap().socks, 19080);
+        assert_eq!(plan_ports(&options, &paths, false).unwrap().http, 19081);
         options.http_set = true;
         options.http = 28080;
-        assert_eq!(plan_ports(&options, &paths, false).http, 28080);
+        assert_eq!(plan_ports(&options, &paths, false).unwrap().http, 28080);
     }
 
     #[test]
     fn an_exhausted_upward_scan_does_not_keep_the_occupied_port() {
-        assert_ne!(free_port(65535, &[65535]), 65535);
+        assert_ne!(free_port(65535, &[65535]), Some(65535));
     }
 
     #[test]
@@ -1556,7 +1577,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let taken = listener.local_addr().unwrap().port();
         options.socks = taken;
-        let ports = plan_ports(&options, &paths, true);
+        let ports = plan_ports(&options, &paths, true).unwrap();
         assert_ne!(ports.socks, taken);
         drop(listener);
     }

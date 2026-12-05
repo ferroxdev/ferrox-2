@@ -64,30 +64,31 @@ fn curl(args: &[String], timeout: u64) -> String {
     String::new()
 }
 
-fn through_proxy(front: &str, port: u16, url: &str, timeout: u64) -> String {
+fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
     let mut args = vec!["-s".to_owned()];
     if front == "socks" {
         args.push("--socks5-hostname".to_owned());
-        args.push(format!("127.0.0.1:{port}"));
+        args.push(format!("{host}:{port}"));
     } else {
         args.push("-x".to_owned());
-        args.push(format!("http://127.0.0.1:{port}"));
+        args.push(format!("http://{host}:{port}"));
     }
     args.push(url.to_owned());
     curl(&args, timeout)
 }
 
-pub fn probe_front(front: &str, port: u16, timeout: u64) -> String {
+pub fn probe_front(front: &str, host: &str, port: u16, timeout: u64) -> String {
     through_proxy(
         front,
+        host,
         port,
         "https://www.cloudflare.com/cdn-cgi/trace",
         timeout,
     )
 }
 
-pub fn probe_plain(front: &str, port: u16, timeout: u64) -> String {
-    through_proxy(front, port, "http://example.com/", timeout)
+pub fn probe_plain(front: &str, host: &str, port: u16, timeout: u64) -> String {
+    through_proxy(front, host, port, "http://example.com/", timeout)
 }
 
 pub fn exit_line(answer: &str) -> String {

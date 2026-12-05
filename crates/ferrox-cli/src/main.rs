@@ -285,11 +285,13 @@ fn prepare(options: &mut Options, paths: &mut Paths) -> (Ports, bool) {
         options.socks_set = false;
         options.http_set = false;
         options.mixed_set = false;
-        let ports = config::plan_ports(options, paths, false);
+        let ports =
+            config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
         duplicate_fronts(&options.fronts, ports);
         (ports, true)
     } else {
-        let ports = config::plan_ports(options, paths, true);
+        let ports =
+            config::plan_ports(options, paths, true).unwrap_or_else(|error| args::die(&error));
         duplicate_fronts(&options.fronts, ports);
         (ports, false)
     }
@@ -570,7 +572,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
             .as_ref()
             .map_or_else(String::new, |name| format!(" '{name}'"))
     );
-    port_map(options, ports);
+    port_map(options, ports, paths);
     if options.vpn {
         println!(
             "tun: {} engine, whole-device capture; down restores the routes.",
@@ -740,10 +742,12 @@ fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
         .cloned()
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
-    let answer = probe::probe_front(&front, port, probe::trace_timeout());
+    let host = front_host(paths, &front);
+    let answer = probe::probe_front(&front, &host, port, probe::trace_timeout());
     if !probe::carries_trace(&answer) {
         if options.outbound == Some(Outbound::Veepn)
-            && probe::probe_plain(&front, port, probe::trace_timeout()).contains("Example Domain")
+            && probe::probe_plain(&front, &host, port, probe::trace_timeout())
+                .contains("Example Domain")
         {
             println!("exit through {front}: a plain HTTP flow answered.");
             return Flow::Carry;
@@ -1079,8 +1083,8 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
             .map_or_else(String::new, |name| format!(" '{name}'")),
         lane::pid(paths).unwrap_or_default()
     );
-    let ports = config::plan_ports(options, paths, false);
-    port_map(options, ports);
+    let ports = config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
+    port_map(options, ports, paths);
     if let Some(uptime) = lane::uptime(paths) {
         println!("up for {uptime}");
     }
@@ -1120,7 +1124,7 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
     println!("exit through {front} ({port}):");
-    let answer = probe::probe_front(&front, port, 30);
+    let answer = probe::probe_front(&front, &front_host(paths, &front), port, 30);
     if probe::carries_trace(&answer) {
         println!("{}", probe::exit_line(&answer));
     } else {
@@ -1132,11 +1136,16 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
 fn ports(options: &mut Options, paths: &mut Paths) {
     adopt_lane_config(options, paths);
     load_saved_fronts(options, paths);
-    let ports = config::plan_ports(options, paths, false);
+    if options.outbound == Some(Outbound::Config) {
+        options.socks_set = false;
+        options.http_set = false;
+        options.mixed_set = false;
+    }
+    let ports = config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
     let routes = proxy::routes(&options.fronts, ports);
     println!("----------------------------------------------------------------");
-    println!("local fronts (127.0.0.1 only):");
-    port_map(options, ports);
+    println!("local fronts:");
+    port_map(options, ports, paths);
     if options.instance.is_some() {
         println!("----------------------------------------------------------------");
         if !paths.cfg.exists() {
@@ -1145,8 +1154,8 @@ fn ports(options: &mut Options, paths: &mut Paths) {
                 options.instance.as_deref().unwrap_or_default()
             );
         }
-        println!("point the app you want at these fronts: the system proxy is one");
-        println!("machine-wide setting, so an instance never arms it (--vpn belongs to the");
+        println!("point the app you want at these fronts: the system proxy belongs to");
+        println!("the current user, and an instance never arms it (--vpn belongs to the");
         println!("unnamed lane).");
         return;
     }
@@ -1176,19 +1185,40 @@ fn ports(options: &mut Options, paths: &mut Paths) {
     }
 }
 
-fn port_map(options: &Options, ports: Ports) {
+fn front_host(paths: &Paths, front: &str) -> String {
+    let listen = config::front_listeners(&paths.cfg, front)
+        .into_iter()
+        .find_map(|(name, listen)| (name == front).then_some(listen))
+        .unwrap_or_default();
+    let host = listen
+        .trim()
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or_else(|| listen.trim());
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        Ok(std::net::IpAddr::V4(ip)) => ip.to_string(),
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => "[::1]".to_owned(),
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+        Err(_) if host.is_empty() => "127.0.0.1".to_owned(),
+        Err(_) => host.to_owned(),
+    }
+}
+
+fn port_map(options: &Options, ports: Ports, paths: &Paths) {
     for front in fronts(&options.fronts) {
+        let host = front_host(paths, &front);
         match front.as_str() {
             "socks" => println!(
-                "  SOCKS5        socks5://127.0.0.1:{}   (curl --socks5-hostname, UDP-aware)",
+                "  SOCKS5        socks5://{host}:{}   (curl --socks5-hostname, UDP-aware)",
                 ports.socks
             ),
             "http" => println!(
-                "  HTTP + HTTPS  http://127.0.0.1:{}     (CONNECT tunnels, plain forwards)",
+                "  HTTP + HTTPS  http://{host}:{}     (CONNECT tunnels, plain forwards)",
                 ports.http
             ),
             "mixed" => println!(
-                "  mixed         http://127.0.0.1:{}     (SOCKS5 and HTTP on one port)",
+                "  mixed         http://{host}:{}     (SOCKS5 and HTTP on one port)",
                 ports.mixed
             ),
             _ => {}
@@ -1494,6 +1524,12 @@ mod tests {
         let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
         std::fs::create_dir_all(&paths.conf_dir).unwrap();
         std::fs::create_dir_all(&paths.state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.conf_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let missing = root.join("gone");
         crate::paths::write_private(
             &paths.lanes_file,

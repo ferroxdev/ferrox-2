@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use crate::args::die;
 use crate::config::{Ports, front_listeners, fronts, port_of};
-use crate::paths::{Paths, hand_back, read_trim, read_trim_checked, secure_dir, write_private};
+use crate::paths::{
+    Paths, hand_back, read_line_checked, read_trim, read_trim_checked, secure_dir, write_private,
+};
 
 fn bin_name() -> &'static str {
     if cfg!(windows) {
@@ -304,11 +306,28 @@ pub fn kill(paths: &Paths, pid: u32) -> Result<(), String> {
 
 /// Hold the per-lane lifecycle lock across config writes, the running check, replacement and pid
 /// publication, so two `up` calls cannot race to publish the same pid file.
+#[cfg(unix)]
+fn config_dir_is_private(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 == 0)
+}
+
+#[cfg(not(unix))]
+fn config_dir_is_private(_path: &Path) -> bool {
+    true
+}
+
 pub fn lock(paths: &Paths) -> Result<File, String> {
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
     secure_dir(&paths.state_dir)
         .map_err(|error| format!("cannot create the state dir: {error}"))?;
+    if !config_dir_is_private(&paths.conf_dir) {
+        return Err(format!(
+            "{} is readable by other accounts; point FERROX_CONF_DIR at a private directory instead; nothing was started.",
+            paths.conf_dir.display()
+        ));
+    }
     let path = paths.pid_file.with_extension("lock");
     let file = OpenOptions::new()
         .create(true)
@@ -423,7 +442,8 @@ pub fn forget_user_config(paths: &Paths) {
 }
 
 pub fn user_config(paths: &Paths) -> Option<PathBuf> {
-    read_trim(&config_marker(paths))
+    read_line_checked(&config_marker(paths))
+        .ok()
         .filter(|text| !text.is_empty())
         .map(PathBuf::from)
 }
@@ -859,12 +879,12 @@ pub fn wait_fronts(list: &str, ports: Ports, paths: &Paths) -> bool {
         let mut listener = Listener::new(listen, port);
         let mut opened = false;
         for _ in 0..90 {
+            if !running(paths) {
+                return false;
+            }
             if port_open(&listener.addresses()) {
                 opened = true;
                 break;
-            }
-            if !running(paths) {
-                return false;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
