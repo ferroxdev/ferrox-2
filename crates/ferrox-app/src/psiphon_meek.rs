@@ -23,10 +23,10 @@ const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// One stalled connect is a dead candidate, not the whole rotation's budget.
-const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(12);
 /// A UDP front that drops datagrams without an ICMP report is also a dead
 /// candidate; a full QUIC handshake fits in this budget on a slow link.
-const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(15);
 const POLL_GROWTH: f64 = 1.5;
 static RELAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";

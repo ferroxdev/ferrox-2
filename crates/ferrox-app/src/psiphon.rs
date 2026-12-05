@@ -138,10 +138,10 @@ const CDN_EDGE_ADDRESSES: &[(&str, &str)] = &[
 const MAX_REQUEST: usize = 16 * 1024;
 const DIAL_ATTEMPTS: usize = 64;
 const DIAL_WORKERS: usize = 10;
-const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
 const FLOW_STACK: usize = 2 * 1024 * 1024;
-const DIAL_STACK: usize = 32 * 1024 * 1024;
+const DIAL_STACK: usize = 64 * 1024 * 1024;
 
 /// A thread that may run the tunnel's dial path, which nests the whole protocol
 /// stack on its stack.
