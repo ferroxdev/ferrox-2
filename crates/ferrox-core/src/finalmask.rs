@@ -2331,6 +2331,7 @@ mod tests {
         let whole = client_hello("www.example.co.uk");
         let name = crate::evasion::server_name_range(&whole).expect("a name");
         let base = whole.as_ptr() as usize;
+        let capacity = whole.capacity();
         for cut in [RawCut::FirstByte, RawCut::Sni, RawCut::Labels] {
             let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
                 .expect("valid")
@@ -2357,6 +2358,11 @@ mod tests {
             whole.as_ptr() as usize,
             base,
             "the caller's buffer never moves"
+        );
+        assert_eq!(
+            whole.capacity(),
+            capacity,
+            "the caller's buffer never reallocates"
         );
     }
 
@@ -2416,7 +2422,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nameless_sni_cut_forwards_through_a_stall_without_a_second_copy() {
+    fn a_nameless_sni_cut_forwards_a_stall_without_repeating_its_octets() {
         let whole = hello(300);
         let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
             .expect("valid")
