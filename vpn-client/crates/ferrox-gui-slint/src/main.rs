@@ -619,6 +619,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.local_socks_port = u16::try_from(form.socks_port).unwrap_or(10808);
         settings.local_http_port = u16::try_from(form.http_port).unwrap_or(8080);
         settings.local_mixed_port = u16::try_from(form.mixed_port).unwrap_or(10809);
+        settings.local_socks_enabled = form.socks_enabled;
+        settings.local_http_enabled = form.http_enabled;
+        settings.local_mixed_enabled = form.mixed_enabled;
         settings.engine_socks_port = u16::try_from(form.engine_port).unwrap_or(0);
         settings.allow_lan = form.allow_lan;
         settings.autostart = form.autostart;
@@ -1120,6 +1123,9 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_socks_port(i32::from(settings.local_socks_port));
     ui.set_http_port(i32::from(settings.local_http_port));
     ui.set_mixed_port(i32::from(settings.local_mixed_port));
+    ui.set_socks_enabled(settings.local_socks_enabled);
+    ui.set_http_enabled(settings.local_http_enabled);
+    ui.set_mixed_enabled(settings.local_mixed_enabled);
     ui.set_engine_port(i32::from(settings.engine_socks_port));
     ui.set_allow_lan(settings.allow_lan);
     ui.set_autostart(settings.autostart);

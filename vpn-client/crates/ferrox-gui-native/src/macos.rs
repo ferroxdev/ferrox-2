@@ -85,6 +85,9 @@ struct ControllerIvars {
     socks_port: Retained<NSTextField>,
     http_port: Retained<NSTextField>,
     mixed_port: Retained<NSTextField>,
+    socks_enabled: Retained<NSButton>,
+    http_enabled: Retained<NSButton>,
+    mixed_enabled: Retained<NSButton>,
     tun_exclude: Retained<NSTextField>,
     latency_url: Retained<NSTextField>,
     dns_servers: Retained<NSTextField>,
@@ -541,6 +544,12 @@ define_class!(
             if let Ok(port) = self.ivars().mixed_port.stringValue().to_string().parse() {
                 settings.local_mixed_port = port;
             }
+            settings.local_socks_enabled =
+                self.ivars().socks_enabled.state() == NSControlStateValueOn;
+            settings.local_http_enabled =
+                self.ivars().http_enabled.state() == NSControlStateValueOn;
+            settings.local_mixed_enabled =
+                self.ivars().mixed_enabled.state() == NSControlStateValueOn;
             settings.latency_url = self.ivars().latency_url.stringValue().to_string();
             settings.tun_exclude =
                 split_list(&self.ivars().tun_exclude.stringValue().to_string());
@@ -1829,6 +1838,22 @@ impl Controller {
         let mixed_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
         mixed_port.setFrame(rect(340.0, 372.0, 140.0, 26.0));
 
+        let enabled_button = |title: &str, frame: NSRect| {
+            let button = NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                None,
+                None,
+                mtm,
+            );
+            button.setButtonType(NSButtonType::Switch);
+            button.setState(NSControlStateValueOn);
+            button.setFrame(frame);
+            button
+        };
+        let socks_enabled = enabled_button("Enabled", rect(20.0, 344.0, 140.0, 22.0));
+        let http_enabled = enabled_button("Enabled", rect(180.0, 344.0, 140.0, 22.0));
+        let mixed_enabled = enabled_button("Enabled", rect(340.0, 344.0, 140.0, 22.0));
+
         let latency_label = NSTextField::labelWithString(&NSString::from_str("LATENCY URL"), mtm);
         latency_label.setFrame(rect(500.0, 400.0, 240.0, 16.0));
         latency_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
@@ -2332,6 +2357,9 @@ impl Controller {
         settings_panel.addSubview(&http_port);
         settings_panel.addSubview(&mixed_label);
         settings_panel.addSubview(&mixed_port);
+        settings_panel.addSubview(&socks_enabled);
+        settings_panel.addSubview(&http_enabled);
+        settings_panel.addSubview(&mixed_enabled);
         settings_panel.addSubview(&latency_label);
         settings_panel.addSubview(&latency_url);
         settings_panel.addSubview(&save_settings);
@@ -2449,6 +2477,9 @@ impl Controller {
             socks_port,
             http_port,
             mixed_port,
+            socks_enabled,
+            http_enabled,
+            mixed_enabled,
             tun_exclude,
             latency_url,
             dns_servers: plain_field,
@@ -2966,6 +2997,27 @@ impl Controller {
                 self.ivars()
                     .mixed_port
                     .setStringValue(&NSString::from_str(&settings.local_mixed_port.to_string()));
+                self.ivars()
+                    .socks_enabled
+                    .setState(if settings.local_socks_enabled {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .http_enabled
+                    .setState(if settings.local_http_enabled {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .mixed_enabled
+                    .setState(if settings.local_mixed_enabled {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
                 self.ivars()
                     .latency_url
                     .setStringValue(&NSString::from_str(&settings.latency_url));
