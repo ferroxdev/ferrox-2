@@ -17414,9 +17414,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_dial_budget_is_twenty_seconds() {
+    fn the_default_dial_budget_is_forty_five_seconds() {
         let settings = Settings::from_json(None).expect("settings");
-        assert_eq!(settings.dial_timeout(), Duration::from_secs(20));
+        assert_eq!(settings.dial_timeout(), Duration::from_secs(45));
     }
 
     #[test]

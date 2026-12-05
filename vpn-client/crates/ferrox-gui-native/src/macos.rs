@@ -1814,10 +1814,10 @@ impl Controller {
 
         let tun_exclude_label =
             NSTextField::labelWithString(&NSString::from_str("TUN BYPASS (CIDR)"), mtm);
-        tun_exclude_label.setFrame(rect(20.0, 344.0, 400.0, 16.0));
+        tun_exclude_label.setFrame(rect(20.0, 312.0, 400.0, 16.0));
         tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tun_exclude.setFrame(rect(20.0, 318.0, 860.0, 26.0));
+        tun_exclude.setFrame(rect(20.0, 286.0, 860.0, 26.0));
         tun_exclude.setPlaceholderString(Some(&NSString::from_str("192.168.0.0/16, 10.0.0.0/8")));
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
@@ -4342,7 +4342,7 @@ pub fn run() {
         )
     };
     window.setContentMinSize(NSSize::new(980.0, 680.0));
-    window.setContentMaxSize(NSSize::new(1600.0, 680.0));
+    window.setContentMaxSize(NSSize::new(1600.0, 1200.0));
     window.setTitle(&NSString::from_str("Ferrox VPN"));
     let Some(content) = window.contentView() else {
         eprintln!("the window has no content view");
