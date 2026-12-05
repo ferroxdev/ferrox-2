@@ -1589,7 +1589,7 @@ fn read_response(reader: &mut impl Read) -> Result<Response, String> {
     if !version.starts_with("HTTP/") {
         return Err(format!("invalid HTTP status line: {line}"));
     }
-    let mut headers = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let line = capped_line(&mut reader, "header line")?;
         let line = line.trim_end_matches(['\r', '\n']);
