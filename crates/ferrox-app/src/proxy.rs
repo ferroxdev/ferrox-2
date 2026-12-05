@@ -43292,6 +43292,8 @@ pub(crate) struct RelayFinish {
     ended_at: Mutex<Option<std::time::Instant>>,
     /// The latest write either direction finished, so a lane that still moves bytes keeps its grace.
     progress_at: Mutex<Option<std::time::Instant>>,
+    started_at: std::time::Instant,
+    idle_limit: Mutex<Option<Duration>>,
     /// Lanes parked on the peer's read, so ending this flow hands its sibling back at once.
     parked: Mutex<Vec<std::sync::Weak<lane_pool::ReadySlot>>>,
     closed: AtomicBool,
@@ -43314,6 +43316,8 @@ impl RelayFinish {
             failed: AtomicBool::new(false),
             ended_at: Mutex::new(None),
             progress_at: Mutex::new(None),
+            started_at: std::time::Instant::now(),
+            idle_limit: Mutex::new(None),
             parked: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             close_first,
@@ -43395,8 +43399,30 @@ impl RelayFinish {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
     }
 
+    /// The account's idle limit for a carried flow: `ended_and_idle` treats it as an end even while
+    /// both directions are open, so a quiet session closes at the level's `connIdle`.
+    pub(crate) fn set_idle_limit(&self, idle: Option<Duration>) {
+        *self
+            .idle_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = idle;
+    }
+
     /// True once the sibling ended and `idle` has run since: a lane waits for the last reply that follows its sibling's end, then hands its thread back.
     pub(crate) fn ended_and_idle(&self, idle: Duration) -> bool {
+        if let Some(limit) = *self
+            .idle_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            let progress = *self
+                .progress_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if progress.unwrap_or(self.started_at).elapsed() >= limit {
+                return true;
+            }
+        }
         let ended = *self
             .ended_at
             .lock()
@@ -52672,6 +52698,28 @@ mod tests {
         assert!(!finish.ended_and_idle(idle), "the write restarts the grace");
         std::thread::sleep(idle + Duration::from_millis(1));
         assert!(finish.ended_and_idle(idle), "the grace runs from the write");
+    }
+
+    /// A carried flow with both directions open still closes at the account's `connIdle`.
+    #[test]
+    fn a_carried_flow_closes_at_its_account_idle_limit() {
+        let finish = RelayFinish::new(false, Arc::new(|| {}), None);
+        let idle = Duration::from_millis(20);
+        finish.set_idle_limit(Some(idle));
+        assert!(
+            !finish.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE),
+            "the flow is still fresh"
+        );
+        std::thread::sleep(idle + Duration::from_millis(5));
+        assert!(
+            finish.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE),
+            "the account idle limit closes a quiet carried flow"
+        );
+        finish.mark_progress();
+        assert!(
+            !finish.ended_and_idle(crate::budgets::RELAY_RESPONSE_IDLE),
+            "a write restarts the account idle limit"
+        );
     }
 
     /// A closed session that still holds plaintext delivers it: a read that filled the caller's

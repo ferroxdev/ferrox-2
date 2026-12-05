@@ -1,4 +1,4 @@
-use super::protocol::{read_varint_with_length, write_varint};
+use super::protocol::{read_varint_with_length, varint_size, write_varint};
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
@@ -187,10 +187,58 @@ pub fn validate_schedule(schedule: &[Turn], first_turn_prefix_length: i64) -> io
                 })?;
             }
         }
+        let prefix = if index == 0 {
+            usize::try_from(first_turn_prefix_length).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        validate_first_chunk(turn, prefix).map_err(|error| {
+            io::Error::new(error.kind(), format!("padding turn {index}: {error}"))
+        })?;
         if index > 0 && turn.direction == schedule[index - 1].direction {
             return Err(invalid_input(format!(
                 "padding turns {} and {index} have the same direction",
                 index - 1
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_first_chunk(turn: &Turn, prefix: usize) -> io::Result<()> {
+    if turn.variants.is_empty() {
+        let max = if turn.send_max_length != 0 {
+            turn.send_max_length
+        } else {
+            turn.max_length
+        };
+        let record = super::protocol::Varint::try_from(max.saturating_sub(prefix))
+            .map_err(|_| invalid_input("padding record length exceeds a varint"))?;
+        let first = if turn.write_chunk_min_length > 0 {
+            turn.write_chunk_min_length
+        } else if turn.write_chunk_length > 0 {
+            turn.write_chunk_length
+        } else {
+            PADDING_BUFFER_LENGTH
+        };
+        let header = varint_size(record);
+        if first < header {
+            return Err(invalid_input(format!(
+                "first chunk {first} cannot hold a {header}-byte record header"
+            )));
+        }
+        return Ok(());
+    }
+    for (index, variant) in turn.variants.iter().enumerate() {
+        let record =
+            super::protocol::Varint::try_from(variant_length(variant).saturating_sub(prefix))
+                .map_err(|_| invalid_input("padding record length exceeds a varint"))?;
+        let header = varint_size(record);
+        let (chunks, _) = trim_prefix(variant, prefix)?;
+        let first = chunks.first().copied().unwrap_or(0);
+        if first < header {
+            return Err(invalid_input(format!(
+                "variant {index} first chunk {first} cannot hold a {header}-byte record header"
             )));
         }
     }
@@ -691,6 +739,38 @@ mod tests {
             let mut writer = client_writer;
             run(&mut reader, &mut writer, true, 3, &schedule).expect("client");
         });
+    }
+
+    #[test]
+    fn a_first_chunk_that_cannot_hold_the_record_header_is_rejected() {
+        let explicit = Turn {
+            direction: Direction::ClientToServer,
+            variants: vec![Variant {
+                chunks: vec![1, 127],
+                delays: Vec::new(),
+            }],
+            ..Turn::default()
+        };
+        assert!(validate_schedule(&[explicit], 0).is_err());
+
+        let generated = Turn {
+            direction: Direction::ClientToServer,
+            min_length: 128,
+            max_length: 128,
+            write_chunk_length: 1,
+            ..Turn::default()
+        };
+        assert!(validate_schedule(&[generated], 0).is_err());
+
+        let fits = Turn {
+            direction: Direction::ClientToServer,
+            variants: vec![Variant {
+                chunks: vec![2, 127],
+                delays: Vec::new(),
+            }],
+            ..Turn::default()
+        };
+        assert!(validate_schedule(&[fits], 0).is_ok());
     }
 
     #[test]

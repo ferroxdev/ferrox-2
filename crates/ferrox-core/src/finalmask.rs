@@ -189,6 +189,8 @@ pub struct Fragment {
     piece_resume: Option<(usize, usize, usize)>,
     /// The segment whose trailing delay failed after its record was accepted, retried on resume.
     piece_after: Option<usize>,
+    /// The delay a lower stage's refused flush left pending, kept until that flush succeeds.
+    pending_delay: Option<i64>,
 }
 
 /// The part of a merged hello already built but not yet accepted by the sink, so a refused write
@@ -236,6 +238,7 @@ impl Fragment {
             deadline: None,
             piece_resume: None,
             piece_after: None,
+            pending_delay: None,
         })
     }
 
@@ -291,6 +294,9 @@ impl Fragment {
                 return Ok(0);
             }
             return self.write_raw_cuts(raw, p, resume, true);
+        }
+        if p.is_empty() {
+            return Ok(0);
         }
         if matches!(self.piece_resume, Some((len, _, _)) if len == p.len()) {
             return self.write_pieces(raw, p);
@@ -476,11 +482,13 @@ impl Fragment {
             while sent < HEADER {
                 match raw.write(&rest[sent..HEADER]) {
                     Ok(0) if sent > 0 => return Ok(done + sent),
+                    Ok(0) if done > 0 => return Ok(done),
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(written) => sent += written,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     // The octets that did land stay counted, so a retry resumes after them.
                     Err(_) if sent > 0 => return Ok(done + sent),
+                    Err(_) if done > 0 => return Ok(done),
                     Err(error) => return Err(error),
                 }
             }
@@ -491,11 +499,19 @@ impl Fragment {
             }
             let Some(record_len) = Self::hello_shape(rest) else {
                 self.forward_unshaped(rest);
-                return Ok(done + raw.write(rest)?);
+                return match raw.write(rest) {
+                    Ok(written) => Ok(done + written),
+                    Err(_) if done > 0 => Ok(done),
+                    Err(error) => Err(error),
+                };
             };
             if record_len != HEADER || rest.len() == HEADER {
                 self.hello_done = true;
-                let taken = self.cut_hello(raw, rest, record_len)?;
+                let taken = match self.cut_hello(raw, rest, record_len) {
+                    Ok(taken) => taken,
+                    Err(_) if done > 0 => return Ok(done),
+                    Err(error) => return Err(error),
+                };
                 return Ok(done + taken);
             }
         }
@@ -528,11 +544,12 @@ impl Fragment {
     /// one: a stage that retained it would otherwise sleep and then send it beside the next.
     fn park_after<W: Write>(&mut self, raw: &mut W, segment: usize) -> io::Result<()> {
         self.check_deadline()?;
-        let Some(ms) = self
-            .delay_at(segment)
-            .pick_from(&mut self.ent)
-            .filter(|ms| *ms > 0)
-        else {
+        let pending = self.pending_delay;
+        let Some(ms) = pending.or_else(|| {
+            self.delay_at(segment)
+                .pick_from(&mut self.ent)
+                .filter(|ms| *ms > 0)
+        }) else {
             return Ok(());
         };
         if DRAINING.with(std::cell::Cell::get) {
@@ -547,17 +564,24 @@ impl Fragment {
         }
         match raw.flush() {
             Ok(()) => {
+                self.pending_delay = None;
                 #[cfg(test)]
                 SLEEPS.with(|count| count.set(count.get() + 1));
                 self.wait(ms)?;
             }
-            // The record before this delay is out; a full socket only costs the spacing.
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) => return Err(error),
+                ) =>
+            {
+                self.pending_delay = Some(ms);
+                return Err(error);
+            }
+            Err(error) => {
+                self.pending_delay = None;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -757,7 +781,7 @@ impl Fragment {
         }
         loop {
             match raw.write(&p[record_len..]) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(0) => return Ok(record_len),
                 Ok(taken) if taken == p.len() - record_len => return Ok(p.len()),
                 Ok(taken) => {
                     self.gathered = Some(Gathered {
@@ -1267,6 +1291,9 @@ fn flush_gathered<W: Write>(
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
+        }
+        if gathered.parks.front().is_some() {
+            raw.flush()?;
         }
         if let Some((_, wait)) = gathered.parks.pop_front()
             && wait > 0
@@ -2097,6 +2124,18 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_write_does_not_consume_a_packet_window_slot() {
+        let mut mask =
+            Fragment::new(1, 1, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let mut wire = Wire::default();
+        assert_eq!(mask.write(&mut wire, b"").expect("empty"), 0);
+        assert_eq!(mask.count, 0, "the empty write consumed no packet");
+        let p = vec![0x55; 8];
+        assert_eq!(mask.write(&mut wire, &p).expect("writes"), p.len());
+        assert_eq!(wire.widths, vec![3, 3, 2], "the packet window is still cut");
+    }
+
+    #[test]
     fn a_blocked_piece_returns_the_octets_it_already_wrote() {
         let mut mask = Fragment::new(0, 0, vec![range(4, 4)], vec![range(0, 0)], range(24, 24))
             .expect("valid");
@@ -2831,6 +2870,39 @@ mod tests {
     }
 
     #[test]
+    fn a_delay_flushes_the_lower_stage_before_it_waits() {
+        struct Counting {
+            flushes: usize,
+            bytes: usize,
+        }
+        impl Write for Counting {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let mut sink = Counting {
+            flushes: 0,
+            bytes: 0,
+        };
+        let mut gathered = Gathered {
+            bytes: b"record".to_vec(),
+            at: 0,
+            parks: VecDeque::from([(6, 0)]),
+        };
+        flush_gathered(&mut sink, &mut gathered, None).expect("flushes");
+        assert_eq!(
+            sink.flushes, 1,
+            "the lower stage is flushed before the delay is applied"
+        );
+        assert_eq!(sink.bytes, 6, "the record reaches the stage once");
+    }
+
+    #[test]
     fn a_ready_nested_write_reports_wouldblock_for_a_nonempty_slice() {
         let mut fragment = Fragment::new(
             0,
@@ -2958,6 +3030,92 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_tail_the_sink_will_not_take_reports_only_the_hello() {
+        let mut mask =
+            Fragment::new(0, 1, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let mut p = hello(30);
+        let record_len = p.len();
+        p.extend_from_slice(b"tail");
+        let mut sink = FailsOnce {
+            zero: true,
+            armed: true,
+            ..FailsOnce::default()
+        };
+        assert_eq!(
+            mask.finish_hello(&mut sink, &p, record_len)
+                .expect("the hello was accepted"),
+            record_len,
+            "only the hello is reported, so the caller retries the tail"
+        );
+        assert!(sink.wire.bytes.is_empty(), "the refused tail sent nothing");
+    }
+
+    #[test]
+    fn a_refused_flush_keeps_the_delay_pending() {
+        struct RefuseFlushOnce {
+            refused: bool,
+        }
+        impl Write for RefuseFlushOnce {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.refused {
+                    Ok(())
+                } else {
+                    self.refused = true;
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+        }
+        let mut mask =
+            Fragment::new(0, 1, vec![range(3, 3)], vec![range(1, 1)], range(0, 0)).expect("valid");
+        let mut sink = RefuseFlushOnce { refused: false };
+        let error = mask.park_after(&mut sink, 0).expect_err("flush refused");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(mask.pending_delay, Some(1), "the delay is kept");
+        mask.park_after(&mut sink, 0)
+            .expect("the retry flushes and waits");
+        assert_eq!(mask.pending_delay, None, "the retry cleared the delay");
+    }
+
+    #[test]
+    fn a_refused_decoy_reports_the_bytes_already_sent() {
+        struct RefuseAfterFirst {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for RefuseAfterFirst {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.calls > 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                self.calls += 1;
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut mask =
+            Fragment::new(0, 1, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let mut whole = [0x16, 3, 3, 0, 0].to_vec();
+        whole.extend_from_slice(&hello(30));
+        let mut sink = RefuseAfterFirst {
+            bytes: Vec::new(),
+            calls: 0,
+        };
+        assert_eq!(
+            mask.write(&mut sink, &whole)
+                .expect("the decoy is progress"),
+            HEADER,
+            "the caller retries from the refused hello"
+        );
+        assert_eq!(sink.bytes, whole[..HEADER], "the decoy is not resent");
     }
 
     #[test]
@@ -3580,6 +3738,7 @@ mod tests {
             mask.gathered = None;
             mask.piece_resume = None;
             mask.piece_after = None;
+            mask.pending_delay = None;
             total += std::hint::black_box(
                 mask.write(raw, std::hint::black_box(whole))
                     .expect("the sink always takes the whole"),

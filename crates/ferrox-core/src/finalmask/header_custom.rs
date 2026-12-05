@@ -286,6 +286,15 @@ impl HeaderRun {
     /// Run the configured sequences once: the client writes then reads, the server reads then
     /// writes, and both stop on the first mismatch so a wrong peer never reaches the session.
     pub fn handshake<T: Read + Write>(&mut self, raw: &mut T, now: Duration) -> io::Result<()> {
+        self.handshake_with(raw, || now)
+    }
+
+    /// Run the handshake with a clock sampled at commit, so a delay before a capture does not age it.
+    pub fn handshake_with<T, F>(&mut self, raw: &mut T, now: F) -> io::Result<()>
+    where
+        T: Read + Write,
+        F: Fn() -> Duration,
+    {
         if self.done {
             return Ok(());
         }
@@ -299,7 +308,11 @@ impl HeaderRun {
         result
     }
 
-    fn handshake_once<T: Read + Write>(&mut self, raw: &mut T, now: Duration) -> io::Result<()> {
+    fn handshake_once<T, F>(&mut self, raw: &mut T, now: F) -> io::Result<()>
+    where
+        T: Read + Write,
+        F: Fn() -> Duration,
+    {
         let mut ctx = Context::new(self.local, self.remote, std::mem::take(&mut self.vars));
         match self.role {
             MaskRole::Client => {
@@ -336,7 +349,8 @@ impl HeaderRun {
                 }
             }
         }
-        self.mask.remember(self.local, self.remote, &ctx.vars, now);
+        self.mask
+            .remember(self.local, self.remote, &ctx.vars, now());
         self.done = true;
         Ok(())
     }
@@ -1240,5 +1254,35 @@ mod tests {
             .handshake(&mut Wire::new(Vec::new()), Duration::ZERO)
             .expect_err("too large");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn the_capture_clock_is_sampled_when_the_handshake_commits() {
+        let mut saved = item();
+        saved.packet = Some(vec![7]);
+        saved.save = "tx".to_owned();
+        let header = HeaderCustom::new(
+            vec![Sequence { items: vec![saved] }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("config is valid");
+        let local = "127.0.0.1:5000".parse().expect("local");
+        let remote = "127.0.0.2:6000".parse().expect("remote");
+        let mut run = header.open(MaskRole::Client, Some(local), Some(remote), Duration::ZERO);
+        let mut wire = Wire::new(Vec::new());
+        let calls = std::cell::Cell::new(0);
+        run.handshake_with(&mut wire, || {
+            calls.set(calls.get() + 1);
+            STATE_TTL + Duration::from_millis(1)
+        })
+        .expect("handshake");
+        assert_eq!(calls.get(), 1, "the clock is sampled once, at commit");
+        let live = header.open(MaskRole::Client, Some(local), Some(remote), STATE_TTL);
+        assert_eq!(
+            live.vars.get("tx"),
+            Some(&vec![7]),
+            "a capture committed after a long handshake is still live"
+        );
     }
 }

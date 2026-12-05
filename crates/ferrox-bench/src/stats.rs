@@ -343,8 +343,9 @@ impl Against {
                 true,
                 format!(
                     "{label}: under the comparator's median, {evidence}{ceiling}; the interval \
-                     includes 1.0x, so this run cannot resolve a loss and the row is reported, \
-                     not failed"
+                     does not establish a difference beyond the {:.0}% tolerance, so this run \
+                     cannot resolve a loss and the row is reported, not failed",
+                    TOLERANCE * 100.0
                 ),
             )
         } else if self.below() {
@@ -562,8 +563,8 @@ pub fn gate_rows(rows: &[Row]) -> Gate {
             }
             Verdict::WithinNoise(i) => lines.push(format!(
                 "{}: within noise, 95% interval [{:.3}x, {:.3}x] over {} pairs \
-                 (median {:.3}x) includes 1.0x, so this run cannot resolve a \
-                 difference of {:.0}% or more{note}",
+                 (median {:.3}x) does not establish a difference beyond the {:.0}% \
+                 tolerance{note}",
                 row.label,
                 i.low,
                 i.high,
@@ -779,6 +780,34 @@ mod tests {
             "a 4% regression must pass a 5% gate"
         );
         assert!(gate_rows(&all_gating(&with(at(0.04)))).passed);
+    }
+
+    #[test]
+    fn a_tolerance_band_says_it_does_not_establish_a_difference() {
+        let interval = Interval {
+            low: 0.97,
+            mid: 0.97,
+            high: 0.97,
+            pairs: 5,
+        };
+        let gate = gate_rows(&all_gating(&[(
+            "throughput".into(),
+            Direction::Higher,
+            Some(interval),
+        )]));
+        assert!(gate.passed, "a band inside the tolerance still passes");
+        assert!(
+            gate.lines.iter().any(
+                |line| line.contains("does not establish a difference beyond the 5% tolerance")
+            ),
+            "the report must not claim the interval contains parity: {:?}",
+            gate.lines
+        );
+        assert!(
+            !gate.lines.iter().any(|line| line.contains("includes 1.0x")),
+            "the old wording claimed parity: {:?}",
+            gate.lines
+        );
     }
 
     #[test]

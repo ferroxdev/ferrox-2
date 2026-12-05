@@ -66,8 +66,13 @@ pub(crate) struct Client {
     session_id: Vec<u8>,
     network: u8,
     connection: AtomicI64,
-    replay: Mutex<Option<String>>,
-    failed_until: Mutex<Option<Instant>>,
+    dial_state: Mutex<DialState>,
+}
+
+#[derive(Default)]
+struct DialState {
+    replay: Option<String>,
+    failed_until: Option<Instant>,
 }
 
 impl Client {
@@ -91,8 +96,7 @@ impl Client {
             config,
             entry,
             connection: AtomicI64::new(0),
-            replay: Mutex::new(None),
-            failed_until: Mutex::new(None),
+            dial_state: Mutex::new(DialState::default()),
         })
     }
 
@@ -119,17 +123,24 @@ impl Client {
         port: u16,
         proxy: Option<&crate::psiphon_ssh::Proxy>,
     ) -> Result<TcpStream, String> {
-        if lock(&self.failed_until).is_some_and(|until| Instant::now() < until) {
+        if lock(&self.dial_state)
+            .failed_until
+            .is_some_and(|until| Instant::now() < until)
+        {
             return Err("psiphon light: cooling down after a failed dial".to_owned());
         }
         let result = self.dial_once(host, port, proxy);
-        if result.is_err() {
-            *lock(&self.replay) = None;
-            *lock(&self.failed_until) = Some(Instant::now() + FAILURE_COOLDOWN);
-        } else {
-            *lock(&self.failed_until) = None;
+        {
+            let mut state = lock(&self.dial_state);
+            if let Ok((_, sni)) = &result {
+                state.replay = Some(sni.clone());
+                state.failed_until = None;
+            } else {
+                state.replay = None;
+                state.failed_until = Some(Instant::now() + FAILURE_COOLDOWN);
+            }
         }
-        result
+        result.map(|(stream, _)| stream)
     }
 
     /// The dial body, after the failure cooldown check.
@@ -138,7 +149,7 @@ impl Client {
         host: &str,
         port: u16,
         proxy: Option<&crate::psiphon_ssh::Proxy>,
-    ) -> Result<TcpStream, String> {
+    ) -> Result<(TcpStream, String), String> {
         let destination = normalize_destination(host, port)?;
         let connection = self.connection.fetch_add(1, Ordering::Relaxed) + 1;
         let started = Instant::now();
@@ -187,9 +198,8 @@ impl Client {
         let header = self.header(connection, &destination, tcp_duration, tls_duration)?;
         let stream = LightStream::new(session, header);
         let local = loopback(stream, self.config.dial_timeout)?;
-        *lock(&self.replay) = Some(sni);
         let _ = ipv6;
-        Ok(local)
+        Ok((local, sni))
     }
 
     /// Dial the proxy, racing the v4 and v6 addresses when both are configured.
@@ -238,7 +248,7 @@ impl Client {
 
     /// Draw the cover name, reusing the name a successful dial remembered.
     fn select_sni(&self) -> String {
-        if let Some(replay) = lock(&self.replay).clone() {
+        if let Some(replay) = lock(&self.dial_state).replay.clone() {
             return replay;
         }
         let has_recommended =
@@ -412,7 +422,7 @@ fn collect_names(
         let Some((tag, body, next)) = element(der, at) else {
             return;
         };
-        if tag == 0x06 && der.get(body..body + 3) == Some(&[0x55, 0x1d, 0x11][..]) {
+        if tag == 0x06 && der.get(body..next) == Some(&[0x55, 0x1d, 0x11][..]) {
             *san_present = true;
             let mut after = next;
             if let Some((0x01, _, after_bool)) = element(der, after) {
@@ -898,6 +908,7 @@ pub(crate) struct LightStream<T> {
     payload: std::ops::Range<usize>,
     pending: Vec<u8>,
     pending_at: usize,
+    deferred: Option<io::Error>,
 }
 
 impl<T> LightStream<T> {
@@ -913,6 +924,7 @@ impl<T> LightStream<T> {
             payload: 0..0,
             pending: header,
             pending_at: 0,
+            deferred: None,
         }
     }
 
@@ -1050,6 +1062,9 @@ fn fill<T: Read>(inner: &mut T, wire: &mut Vec<u8>) -> io::Result<bool> {
 impl<T: Write> Write for LightStream<T> {
     /// Queue payload, padding the first write and splitting large records.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(error) = &self.deferred {
+            return Err(io::Error::new(error.kind(), error.to_string()));
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -1058,8 +1073,7 @@ impl<T: Write> Write for LightStream<T> {
                 return self.write_direct(buf);
             }
             self.pending.extend_from_slice(buf);
-            self.drain()?;
-            return Ok(buf.len());
+            return self.drain_after(buf.len());
         }
         let mut size = self.header_left + buf.len() + 2 + 17;
         if size > PADDING_MAX {
@@ -1085,12 +1099,14 @@ impl<T: Write> Write for LightStream<T> {
             self.pending.resize(end, 0);
         }
         self.pending.extend_from_slice(buf);
-        self.drain()?;
-        Ok(buf.len())
+        self.drain_after(buf.len())
     }
 
     /// Flush queued bytes and the TLS writer.
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(error) = self.deferred.take() {
+            return Err(error);
+        }
         if !self.drain()? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1102,6 +1118,23 @@ impl<T: Write> Write for LightStream<T> {
 }
 
 impl<T: Write> LightStream<T> {
+    /// A drain error after the caller's bytes were accepted is deferred to the next call or flush.
+    fn drain_after(&mut self, accepted: usize) -> io::Result<usize> {
+        match self.drain() {
+            Ok(_) => Ok(accepted),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                self.deferred = Some(error);
+                Ok(accepted)
+            }
+        }
+    }
+
     /// Hand a record straight to the writer, staging only what it does not take, so an accepted write copies nothing.
     fn write_direct(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self.inner.write(buf) {
@@ -1112,14 +1145,13 @@ impl<T: Write> LightStream<T> {
             Ok(written) => {
                 if written < buf.len() {
                     self.pending.extend_from_slice(&buf[written..]);
-                    self.drain()?;
+                    return self.drain_after(buf.len());
                 }
                 Ok(buf.len())
             }
             Err(error) if idle(&error) => {
                 self.pending.extend_from_slice(buf);
-                self.drain()?;
-                Ok(buf.len())
+                self.drain_after(buf.len())
             }
             Err(error) => Err(error),
         }
@@ -1206,6 +1238,51 @@ mod tests {
         assert_eq!(stream.write(data).expect("writes"), data.len());
         assert_eq!(stream.inner.out.as_slice(), &data[..]);
         assert!(stream.pending.is_empty(), "the remainder was retried");
+    }
+
+    #[test]
+    fn a_drain_error_after_an_accepted_write_is_deferred_to_flush() {
+        struct PrefixThenFail {
+            calls: usize,
+            out: Vec<u8>,
+        }
+        impl Write for PrefixThenFail {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.calls > 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                self.calls += 1;
+                self.out.push(buf[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = LightStream::new(
+            PrefixThenFail {
+                calls: 0,
+                out: Vec::new(),
+            },
+            Vec::new(),
+        );
+        stream.write_padding_done = true;
+        let data = b"payload";
+        assert_eq!(
+            stream.write(data).expect("the write was accepted"),
+            data.len(),
+            "a later drain error does not reject the accepted input"
+        );
+        assert_eq!(stream.pending, b"ayload");
+        let error = stream
+            .write(b"more")
+            .expect_err("the deferred error surfaces");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = stream
+            .flush()
+            .expect_err("flush surfaces the deferred error");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(stream.deferred.is_none(), "flush clears the deferred error");
     }
 
     #[inline(never)]
@@ -1588,8 +1665,7 @@ mod tests {
             },
             config,
             connection: AtomicI64::new(0),
-            replay: Mutex::new(None),
-            failed_until: Mutex::new(None),
+            dial_state: Mutex::new(DialState::default()),
         };
         let header = client
             .header(
@@ -1696,6 +1772,40 @@ mod tests {
         )
     }
 
+    fn certificate_with_extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
+        let signature = der_parts(
+            0x30,
+            &[
+                der(
+                    0x06,
+                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+                ),
+                der(0x05, &[]),
+            ],
+        );
+        let mut tbs = vec![
+            der(0x02, &[1]),
+            signature.clone(),
+            certificate_name("Example CA"),
+            der_parts(
+                0x30,
+                &[der(0x17, b"240101000000Z"), der(0x17, b"250101000000Z")],
+            ),
+            certificate_name("edge.example"),
+        ];
+        tbs.push(der(
+            0xa3,
+            &der_parts(
+                0x30,
+                &[der_parts(0x30, &[der(0x06, oid), der(0x04, value)])],
+            ),
+        ));
+        der_parts(
+            0x30,
+            &[der_parts(0x30, &tbs), signature, der(0x03, &[0, 1])],
+        )
+    }
+
     #[test]
     fn a_server_name_matches_san_and_cn_wildcards() {
         assert!(matches_name("edge.example", "edge.example"));
@@ -1714,6 +1824,18 @@ mod tests {
         assert!(!verify_name(&named, "Example CA"));
         let address = certificate_with_san(Some(der(0x87, &[192, 0, 2, 1])));
         assert!(!verify_name(&address, "edge.example"));
+    }
+
+    #[test]
+    fn an_oid_that_only_shares_the_san_prefix_does_not_suppress_the_cn() {
+        let decoy = certificate_with_extension(
+            &[0x55, 0x1d, 0x11, 0x99],
+            &der_parts(0x30, &[der(0x82, b"evil.example")]),
+        );
+        assert!(
+            verify_name(&decoy, "edge.example"),
+            "a decoy OID must not count as a real SAN extension"
+        );
     }
 
     #[test]

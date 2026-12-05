@@ -434,7 +434,7 @@ impl Masked {
             stream: &self.stream,
             until: Instant::now() + crate::budgets::handshake(),
         };
-        let result = run.handshake(&mut source, mask_clock());
+        let result = run.handshake_with(&mut source, mask_clock);
         if let Some(prior) = prior {
             let _ = self.stream.set_read_timeout(prior);
         }

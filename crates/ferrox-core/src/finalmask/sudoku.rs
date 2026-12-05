@@ -662,6 +662,9 @@ impl Reader {
         let mut raw = mem::take(&mut self.raw);
         let read = inner.read(&mut raw);
         let decoded = match read {
+            Ok(0) if matches!(self.kind, ReaderKind::Pure) && self.hint_len > 0 => {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
             Ok(0) => Ok(false),
             Ok(n) => self.decode_chunk(&raw[..n]).map(|()| true),
             Err(error) => Err(error),
@@ -911,7 +914,7 @@ impl Sudoku {
     pub fn peek_from<R: Read>(&mut self, inner: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         match self.reader.as_mut() {
             Some(reader) => reader.peek(inner, buf),
-            None => inner.read(buf),
+            None => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
 }
@@ -1628,6 +1631,52 @@ mod tests {
             reader.decode_pure(&chunk).is_err(),
             "a second read is refused, not a panic"
         );
+    }
+    #[test]
+    fn a_pure_reader_reports_eof_inside_a_hint_tuple() {
+        let table = Table {
+            encode: Vec::new(),
+            decode_value: Vec::new(),
+            decode_rank: vec![0u16],
+            decode_present: vec![0u64],
+            layout: Layout::entropy(),
+        };
+        let mut reader = Reader::new(Arc::from(vec![table]), ReaderKind::Pure);
+        reader.hint_len = 3;
+        let mut empty: &[u8] = &[];
+        let mut out = [0u8; 1];
+        let error = reader
+            .read(&mut empty, &mut out)
+            .expect_err("truncated tuple");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_pure_reader_keeps_clean_eof_at_a_tuple_boundary() {
+        let table = Table {
+            encode: Vec::new(),
+            decode_value: Vec::new(),
+            decode_rank: vec![0u16],
+            decode_present: vec![0u64],
+            layout: Layout::entropy(),
+        };
+        let mut reader = Reader::new(Arc::from(vec![table]), ReaderKind::Pure);
+        let mut empty: &[u8] = &[];
+        let mut out = [0u8; 1];
+        assert_eq!(reader.read(&mut empty, &mut out).expect("clean eof"), 0);
+    }
+
+    #[test]
+    fn peeking_without_an_open_reader_does_not_consume_input() {
+        let mut stage = stage("peek", "", &[]);
+        stage.reader = None;
+        let mut source = std::io::Cursor::new(b"AB");
+        let mut buf = [0u8; 1];
+        let error = stage
+            .peek_from(&mut source, &mut buf)
+            .expect_err("no reader");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(source.position(), 0, "the source still starts at A");
     }
 }
 

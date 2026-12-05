@@ -1250,8 +1250,8 @@ impl Comparison {
         );
         let _ = writeln!(
             s,
-            "`ns` marks a row whose interval includes 1.0: this run declining to tell, \
-             not a tie.\n"
+            "`ns` marks a row whose interval does not establish a difference beyond the \
+             tolerance: this run declining to tell, not a tie.\n"
         );
         let _ = writeln!(
             s,
@@ -1802,11 +1802,19 @@ pub fn revalidate(result_path: &Path, repeat: usize) -> Result<Run, Error> {
     let bytes_received = num("bytes_received")?;
     let seconds = num("transfer_seconds")?;
     let cpu_millis = num("cpu_millis")?;
+    let transfer = duration_from_secs("transfer_seconds", seconds)?;
+    let wall = duration_from_secs(
+        "wall_seconds",
+        root.get("wall_seconds")
+            .and_then(Json::as_num)
+            .unwrap_or(seconds),
+    )?;
+    let samples = parse_samples(&root)?;
     check_derived(&root, bytes_sent + bytes_received, seconds, cpu_millis)?;
-    check_samples(&root, cpu_millis)?;
+    check_samples(&root, &samples, cpu_millis)?;
     check_pss(&root)?;
     check_split(&root, cpu_millis)?;
-    check_io(&root, bytes_sent + bytes_received)?;
+    check_io(&root, bytes_sent + bytes_received, &samples)?;
 
     let optional = |key: &str| root.get(key).and_then(Json::as_num).map(|n| n as u64);
 
@@ -1825,7 +1833,6 @@ pub fn revalidate(result_path: &Path, repeat: usize) -> Result<Run, Error> {
         total_us: read_setup("total_us"),
     }];
 
-    let samples = read_samples(&root);
     Ok(Run {
         repeat,
         engine: root
@@ -1841,14 +1848,9 @@ pub fn revalidate(result_path: &Path, repeat: usize) -> Result<Run, Error> {
         outcome: parity::Outcome {
             bytes_sent: bytes_sent as u64,
             bytes_received: bytes_received as u64,
-            transfer: std::time::Duration::from_secs_f64(seconds.max(0.0)),
+            transfer,
             latency_us: None,
-            wall: std::time::Duration::from_secs_f64(
-                root.get("wall_seconds")
-                    .and_then(Json::as_num)
-                    .unwrap_or(seconds)
-                    .max(0.0),
-            ),
+            wall,
             setup,
             peak_rss_kib: num("peak_rss_kib")? as u64,
             peak_pss_kib: optional("peak_pss_kib"),
@@ -1870,6 +1872,11 @@ pub fn revalidate(result_path: &Path, repeat: usize) -> Result<Run, Error> {
             server: read_server(&root, bytes_sent + bytes_received)?,
         },
     })
+}
+
+fn duration_from_secs(key: &str, seconds: f64) -> Result<std::time::Duration, Error> {
+    std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|e| Error::Invalid(format!("result.json `{key}` is not a duration: {e}")))
 }
 
 fn read_server(root: &Json, moved: f64) -> Result<Option<parity::Server>, Error> {
@@ -1949,21 +1956,20 @@ fn check_derived(root: &Json, moved: f64, seconds: f64, cpu_millis: f64) -> Resu
     Ok(())
 }
 
-fn check_samples(root: &Json, cpu_millis: f64) -> Result<(), Error> {
-    let Some(items) = root.get("samples").and_then(Json::as_arr) else {
+fn check_samples(
+    root: &Json,
+    samples: &[(parity::Phase, crate::ps::Sample)],
+    cpu_millis: f64,
+) -> Result<(), Error> {
+    if samples.is_empty() {
         return Err(Error::Invalid(
             "result.json carries no samples, so nothing in it can be re-derived".into(),
         ));
-    };
-    let rss: Vec<f64> = items
+    }
+    let peak = samples
         .iter()
-        .filter_map(|i| i.get("rss_kib").and_then(Json::as_num))
-        .collect();
-    let cpu: Vec<f64> = items
-        .iter()
-        .filter_map(|i| i.get("cpu_millis").and_then(Json::as_num))
-        .collect();
-    let peak = rss.iter().copied().fold(0.0f64, f64::max);
+        .map(|(_, sample)| sample.rss_kib as f64)
+        .fold(0.0f64, f64::max);
     let reported_peak = root
         .get("peak_rss_kib")
         .and_then(Json::as_num)
@@ -1973,12 +1979,19 @@ fn check_samples(root: &Json, cpu_millis: f64) -> Result<(), Error> {
             "peak_rss_kib {reported_peak} does not match the samples' maximum {peak}"
         )));
     }
-    let (Some(&first), Some(&last)) = (cpu.first(), cpu.last()) else {
+    let first = samples.first().map(|(_, sample)| sample.cpu_millis);
+    let last = samples.last().map(|(_, sample)| sample.cpu_millis);
+    let (Some(first), Some(last)) = (first, last) else {
         return Err(Error::Invalid(
             "result.json carries no cpu samples, so cpu_millis cannot be re-derived".into(),
         ));
     };
-    let total = last - first;
+    let Some(total) = last.checked_sub(first) else {
+        return Err(Error::Invalid(
+            "result.json cpu samples go backwards, so cpu_millis cannot be re-derived".into(),
+        ));
+    };
+    let total = total as f64;
     if (total - cpu_millis).abs() > f64::EPSILON * total.abs().max(1.0) {
         return Err(Error::Invalid(format!(
             "cpu_millis {cpu_millis} does not match its own samples' delta {total}"
@@ -2044,7 +2057,11 @@ fn check_split(root: &Json, cpu_millis: f64) -> Result<(), Error> {
     }
 }
 
-fn check_io(root: &Json, moved: f64) -> Result<(), Error> {
+fn check_io(
+    root: &Json,
+    moved: f64,
+    samples: &[(parity::Phase, crate::ps::Sample)],
+) -> Result<(), Error> {
     let count = |key: &str| {
         root.get("io")
             .and_then(|io| io.get(key))
@@ -2099,8 +2116,7 @@ fn check_io(root: &Json, moved: f64) -> Result<(), Error> {
     };
     matches("io_calls_per_gib", calls / gib)?;
     matches("io_bytes_per_gib", bytes / gib)?;
-    let samples = read_samples(root);
-    let Some(delta) = crate::ps::Io::window(samples.into_iter().filter_map(|(_, s)| s.io)) else {
+    let Some(delta) = crate::ps::Io::window(samples.iter().filter_map(|(_, s)| s.io)) else {
         // The artefact's samples carry no tally, so the reported one has nothing to be checked against.
         return Ok(());
     };
@@ -2114,44 +2130,62 @@ fn check_io(root: &Json, moved: f64) -> Result<(), Error> {
             delta.bytes(),
         )));
     }
+    let mismatched = [
+        ("syscr", delta.read_calls as f64, read_calls),
+        ("syscw", delta.write_calls as f64, write_calls),
+        ("rchar", delta.read_bytes as f64, read_bytes),
+        ("wchar", delta.write_bytes as f64, write_bytes),
+    ]
+    .into_iter()
+    .find(|(_, seen, reported)| (*seen - reported).abs() > 0.5);
+    if let Some((key, seen, reported)) = mismatched {
+        return Err(Error::Invalid(format!(
+            "io `{key}` reports {reported}, which is not the samples' window of {seen}"
+        )));
+    }
     Ok(())
 }
 
-fn read_samples(root: &Json) -> Vec<(parity::Phase, crate::ps::Sample)> {
-    root.get("samples")
-        .and_then(Json::as_arr)
-        .map_or_default(|items| {
-            items
-                .iter()
-                .map(|item| {
-                    let read = |key: &str| item.get(key).and_then(Json::as_num).unwrap_or(0.0);
-                    let phase = match item.get("phase").and_then(Json::as_str) {
-                        Some("startup") => parity::Phase::Startup,
-                        Some("traffic") => parity::Phase::Traffic,
-                        _ => parity::Phase::Settle,
-                    };
-                    (
-                        phase,
-                        crate::ps::Sample {
-                            elapsed_ms: read("elapsed_ms") as u128,
-                            rss_kib: read("rss_kib") as u64,
-                            pss_kib: item.get("pss_kib").and_then(Json::as_num).map(|n| n as u64),
-                            cpu_millis: read("cpu_millis") as u64,
-                            user_millis: item
-                                .get("user_millis")
-                                .and_then(Json::as_num)
-                                .map(|n| n as u64),
-                            sys_millis: item
-                                .get("sys_millis")
-                                .and_then(Json::as_num)
-                                .map(|n| n as u64),
-                            threads: item.get("threads").and_then(Json::as_num).map(|n| n as u64),
-                            io: read_io(item.get("io")),
-                        },
-                    )
+fn parse_samples(root: &Json) -> Result<Vec<(parity::Phase, crate::ps::Sample)>, Error> {
+    let Some(items) = root.get("samples").and_then(Json::as_arr) else {
+        return Err(Error::Invalid(
+            "result.json carries no samples, so nothing in it can be re-derived".into(),
+        ));
+    };
+    items
+        .iter()
+        .map(|item| {
+            let number = |key: &str| {
+                item.get(key).and_then(Json::as_num).ok_or_else(|| {
+                    Error::Invalid(format!("result.json sample has no number `{key}`"))
                 })
-                .collect()
+            };
+            let phase = match item.get("phase").and_then(Json::as_str) {
+                Some("startup") => parity::Phase::Startup,
+                Some("traffic") => parity::Phase::Traffic,
+                _ => parity::Phase::Settle,
+            };
+            Ok((
+                phase,
+                crate::ps::Sample {
+                    elapsed_ms: number("elapsed_ms")? as u128,
+                    rss_kib: number("rss_kib")? as u64,
+                    pss_kib: item.get("pss_kib").and_then(Json::as_num).map(|n| n as u64),
+                    cpu_millis: number("cpu_millis")? as u64,
+                    user_millis: item
+                        .get("user_millis")
+                        .and_then(Json::as_num)
+                        .map(|n| n as u64),
+                    sys_millis: item
+                        .get("sys_millis")
+                        .and_then(Json::as_num)
+                        .map(|n| n as u64),
+                    threads: item.get("threads").and_then(Json::as_num).map(|n| n as u64),
+                    io: read_io(item.get("io")),
+                },
+            ))
         })
+        .collect()
 }
 
 /// The kernel tally under the names `/proc/<pid>/io` prints it. Half a tally is no tally: a sample
@@ -2210,6 +2244,69 @@ mod tests {
     }
 
     #[test]
+    fn an_impossible_duration_is_a_validation_error_not_a_panic() {
+        assert!(
+            duration_from_secs("wall_seconds", 1e20).is_err(),
+            "a duration beyond Duration's range is invalid, not a panic"
+        );
+        assert!(
+            duration_from_secs("transfer_seconds", -1.0).is_err(),
+            "a negative duration is invalid"
+        );
+        assert!(duration_from_secs("transfer_seconds", 1.5).is_ok());
+    }
+
+    #[test]
+    fn cpu_samples_that_go_backwards_are_invalid_not_a_panic() {
+        let mut root = Json::object();
+        root.insert("peak_rss_kib", Json::Num(4096.0));
+        let mut first = Json::object();
+        first.insert("elapsed_ms", Json::Num(0.0));
+        first.insert("rss_kib", Json::Num(4096.0));
+        first.insert("cpu_millis", Json::Num(100.0));
+        let mut second = Json::object();
+        second.insert("elapsed_ms", Json::Num(10.0));
+        second.insert("rss_kib", Json::Num(4096.0));
+        second.insert("cpu_millis", Json::Num(90.0));
+        root.insert("samples", Json::Arr(vec![first, second]));
+        let samples = parse_samples(&root).expect("the samples parse");
+        assert!(
+            check_samples(&root, &samples, 0.0).is_err(),
+            "a cpu counter that goes backwards is invalid, not an underflow"
+        );
+    }
+
+    #[test]
+    fn a_sample_missing_rss_or_cpu_is_rejected() {
+        let mut root = Json::object();
+        let mut sample = Json::object();
+        sample.insert("elapsed_ms", Json::Num(0.0));
+        sample.insert("rss_kib", Json::Num(4096.0));
+        root.insert("samples", Json::Arr(vec![sample]));
+        assert!(
+            parse_samples(&root).is_err(),
+            "a sample without cpu_millis cannot be re-derived"
+        );
+        let mut sample = Json::object();
+        sample.insert("elapsed_ms", Json::Num(0.0));
+        sample.insert("cpu_millis", Json::Num(100.0));
+        root.insert("samples", Json::Arr(vec![sample]));
+        assert!(
+            parse_samples(&root).is_err(),
+            "a sample without rss_kib cannot be re-derived"
+        );
+        let mut sample = Json::object();
+        sample.insert("elapsed_ms", Json::Num(0.0));
+        sample.insert("rss_kib", Json::Num(0.0));
+        sample.insert("cpu_millis", Json::Num(0.0));
+        root.insert("samples", Json::Arr(vec![sample]));
+        assert!(
+            parse_samples(&root).is_ok(),
+            "an explicitly reported zero is a valid sample"
+        );
+    }
+
+    #[test]
     fn the_kernel_tally_in_an_artefact_has_to_be_its_own_samples_window() {
         let one_gib = 1024.0 * 1024.0 * 1024.0;
         let end = [100.0, 50.0, one_gib, one_gib];
@@ -2218,18 +2315,24 @@ mod tests {
         root.insert("io_calls_per_gib", Json::Num(150.0));
         root.insert("io_bytes_per_gib", Json::Num(2.0 * one_gib));
         root.insert("samples", Json::Arr(vec![sample([0.0; 4]), sample(end)]));
-        assert!(check_io(&root, one_gib).is_ok());
+        assert!(checked_io(&root, one_gib).is_ok());
         root.insert("io_calls_per_gib", Json::Num(151.0));
         assert!(
-            check_io(&root, one_gib).is_err(),
+            checked_io(&root, one_gib).is_err(),
             "a per-GiB number has to be the tally over the run's own bytes"
         );
         root.insert("io_calls_per_gib", Json::Num(150.0));
         root.insert("io", tally([101.0, 50.0, one_gib, one_gib]));
         root.insert("io_calls_per_gib", Json::Num(151.0));
         assert!(
-            check_io(&root, one_gib).is_err(),
+            checked_io(&root, one_gib).is_err(),
             "a tally self-consistent but not its samples' window is still a fault"
+        );
+        root.insert("io", tally([50.0, 100.0, one_gib, one_gib]));
+        root.insert("io_calls_per_gib", Json::Num(150.0));
+        assert!(
+            checked_io(&root, one_gib).is_err(),
+            "swapped read and write counters keep their sum but not their identity"
         );
         root.insert("io", tally(end));
         root.insert("io_calls_per_gib", Json::Num(150.0));
@@ -2241,12 +2344,12 @@ mod tests {
             ]),
         );
         assert!(
-            check_io(&root, one_gib).is_err(),
+            checked_io(&root, one_gib).is_err(),
             "a run whose every sample sits under its first prices no window, so the calls it \
              claims did not come from its samples"
         );
         assert!(
-            check_io(&Json::object(), one_gib).is_ok(),
+            checked_io(&Json::object(), one_gib).is_ok(),
             "a run sampled where `/proc/<pid>/io` cannot be read reports no tally, which is a gap \
              in the source and not a fault"
         );
@@ -2269,14 +2372,14 @@ mod tests {
             Json::Arr(vec![sample(base), sample(peak), sample(idle), sample(idle)]),
         );
         assert!(
-            check_io(&root, 8.0 * one_gib).is_ok(),
+            checked_io(&root, 8.0 * one_gib).is_ok(),
             "the reported tally is the peak's window, not the last sample's"
         );
         root.insert("io", tally([1.0, 0.0, 10.0, 0.0]));
         root.insert("io_calls_per_gib", Json::Null);
         root.insert("io_bytes_per_gib", Json::Null);
         assert!(
-            check_io(&root, 8.0 * one_gib).is_err(),
+            checked_io(&root, 8.0 * one_gib).is_err(),
             "the run's bytes crossed while the tallies that counted them were alive, so a report \
              that reads the last sample as the run is a fault the window catches"
         );
@@ -2294,12 +2397,12 @@ mod tests {
         root.insert("io_bytes_per_gib", Json::Null);
         root.insert("samples", Json::Arr(vec![sample([0.0; 4]), sample(blind)]));
         assert!(
-            check_io(&root, moved).is_ok(),
+            checked_io(&root, moved).is_ok(),
             "a run the tally never saw gets null, which is its own answer rather than a missing number"
         );
         root.insert("io_calls_per_gib", Json::Num(2.125));
         assert!(
-            check_io(&root, moved).is_err(),
+            checked_io(&root, moved).is_err(),
             "a per-GiB number off a blind tally reads as a win over an engine whose counter does \
              see its syscalls"
         );
@@ -2313,8 +2416,18 @@ mod tests {
         io
     }
 
+    fn checked_io(root: &Json, moved: f64) -> Result<(), Error> {
+        let samples = if root.get("samples").is_some() {
+            parse_samples(root)?
+        } else {
+            Vec::new()
+        };
+        check_io(root, moved, &samples)
+    }
+
     fn sample(counts: [f64; 4]) -> Json {
         let mut item = Json::object();
+        item.insert("elapsed_ms", Json::Num(0.0));
         item.insert("rss_kib", Json::Num(1.0));
         item.insert("cpu_millis", Json::Num(1.0));
         item.insert("io", tally(counts));

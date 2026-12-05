@@ -610,6 +610,7 @@ fn accept_stream(
     let mut uplink = crate::conn::dial_tcp(&target, Duration::from_secs(8)).ok()?;
     uplink.write_all(&head[consumed..len]).ok()?;
     writer.write_all(&iv).ok()?;
+    let uplink = uplink.with_policy(Some(crate::policy::flow(user.level)));
     Some((
         Accepted::Direct {
             uplink,
@@ -660,6 +661,7 @@ fn accept_on(
     let mut uplink = crate::conn::dial_tcp(&target, Duration::from_secs(8)).ok()?;
     uplink.write_all(&chunk[header_len..]).ok()?;
     drop(head);
+    let uplink = uplink.with_policy(Some(crate::policy::flow(user.level)));
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
     getrandom::fill(&mut salt[..salt_len]).ok()?;
@@ -931,6 +933,14 @@ pub(crate) struct SsMuxWriter<W> {
     send: Uplink,
     writer: W,
     buf: Vec<u8>,
+    pending: [(usize, usize); CHUNKS_PER_BATCH],
+    pending_plain: [usize; CHUNKS_PER_BATCH],
+    pending_chunks: usize,
+    pending_at: usize,
+    pending_off: usize,
+    owed: usize,
+    skipped: usize,
+    failed: Option<std::io::ErrorKind>,
 }
 
 impl<W: Write> SsMuxWriter<W> {
@@ -939,42 +949,216 @@ impl<W: Write> SsMuxWriter<W> {
             send,
             writer,
             buf: crate::proxy::unfilled(BATCH),
+            pending: [(0, 0); CHUNKS_PER_BATCH],
+            pending_plain: [0; CHUNKS_PER_BATCH],
+            pending_chunks: 0,
+            pending_at: 0,
+            pending_off: 0,
+            owed: 0,
+            skipped: 0,
+            failed: None,
         }
+    }
+
+    fn set_pending(&mut self, ranges: &[(usize, usize)], plains: &[usize]) {
+        debug_assert_eq!(self.owed, 0);
+        debug_assert_eq!(self.skipped, 0);
+        self.pending[..ranges.len()].copy_from_slice(ranges);
+        self.pending_plain[..plains.len()].copy_from_slice(plains);
+        self.pending_chunks = ranges.len();
+        self.pending_at = 0;
+        self.pending_off = 0;
+        self.owed = plains.iter().sum();
+    }
+
+    fn seal_at(&mut self, head: usize, take: usize) -> std::io::Result<(usize, usize)> {
+        match &mut self.send {
+            Uplink::Aead(cipher) => {
+                if let Some(range) = seal_chunk(cipher, &mut self.buf, head, take) {
+                    Ok(range)
+                } else {
+                    self.failed = Some(std::io::ErrorKind::InvalidData);
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                }
+            }
+            Uplink::Stream(rc4) => {
+                let payload = &mut self.buf[head + SEAL_HEAD..head + SEAL_HEAD + take];
+                rc4.crypt(payload);
+                Ok((head + SEAL_HEAD, take))
+            }
+        }
+    }
+
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        while self.pending_at < self.pending_chunks {
+            let mut made: [IoSlice<'_>; CHUNKS_PER_BATCH] =
+                std::array::from_fn(|_| IoSlice::new(&[]));
+            let mut pieces = 0usize;
+            for i in self.pending_at..self.pending_chunks {
+                let (start, len) = self.pending[i];
+                let skip = if i == self.pending_at {
+                    self.pending_off
+                } else {
+                    0
+                };
+                if skip < len {
+                    made[pieces] = IoSlice::new(&self.buf[start + skip..start + len]);
+                    pieces += 1;
+                }
+            }
+            if pieces == 0 {
+                let plain = self.pending_plain[self.pending_at];
+                self.owed -= plain;
+                self.skipped += plain;
+                self.pending_at += 1;
+                self.pending_off = 0;
+                continue;
+            }
+            let wrote = match self.writer.write_vectored(&made[..pieces]) {
+                Ok(0) => {
+                    self.failed = Some(std::io::ErrorKind::WriteZero);
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                }
+                Ok(wrote) => wrote,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::WouldBlock {
+                        self.failed = Some(error.kind());
+                    }
+                    return Err(error);
+                }
+            };
+            let mut left = wrote;
+            while left > 0 && self.pending_at < self.pending_chunks {
+                let (_, len) = self.pending[self.pending_at];
+                let remaining = len - self.pending_off;
+                if left < remaining {
+                    self.pending_off += left;
+                    left = 0;
+                } else {
+                    left -= remaining;
+                    let plain = self.pending_plain[self.pending_at];
+                    self.owed -= plain;
+                    self.skipped += plain;
+                    self.pending_at += 1;
+                    self.pending_off = 0;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl<W: Write> Write for SsMuxWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut offset = 0;
-        while offset < buf.len() {
-            let take = (buf.len() - offset).min(MAX_CHUNK);
-            self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[offset..offset + take]);
-            seal_all(&mut self.send, &mut self.buf, take, &mut self.writer)?;
-            offset += take;
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::from(kind));
         }
-        Ok(buf.len())
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut consumed = 0usize;
+        if self.owed > 0
+            && let Err(error) = self.flush_pending()
+        {
+            consumed += self.skipped;
+            self.skipped = 0;
+            return if consumed > 0 {
+                Ok(consumed)
+            } else {
+                Err(error)
+            };
+        }
+        let take = self.skipped.min(buf.len() - consumed);
+        self.skipped -= take;
+        consumed += take;
+        if consumed == buf.len() {
+            return Ok(consumed);
+        }
+        while consumed < buf.len() {
+            let take = (buf.len() - consumed).min(MAX_CHUNK);
+            self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[consumed..consumed + take]);
+            let range = match self.seal_at(0, take) {
+                Ok(range) => range,
+                Err(error) => {
+                    return if consumed > 0 {
+                        Ok(consumed)
+                    } else {
+                        Err(error)
+                    };
+                }
+            };
+            self.set_pending(&[range], &[take]);
+            if let Err(error) = self.flush_pending() {
+                consumed += self.skipped;
+                self.skipped = 0;
+                return if consumed > 0 {
+                    Ok(consumed)
+                } else {
+                    Err(error)
+                };
+            }
+            consumed += take;
+            self.skipped -= take;
+        }
+        Ok(consumed)
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::from(kind));
+        }
         if matches!(&self.send, Uplink::Stream(_)) {
-            let mut total = 0;
+            let mut total = 0usize;
             for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
-                self.write(buf)?;
-                total += buf.len();
+                match self.write(buf) {
+                    Ok(wrote) => {
+                        total += wrote;
+                        if wrote < buf.len() {
+                            return Ok(total);
+                        }
+                    }
+                    Err(error) => {
+                        return if total > 0 { Ok(total) } else { Err(error) };
+                    }
+                }
             }
             return Ok(total);
         }
-        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-        let cipher = match &mut self.send {
-            Uplink::Aead(cipher) => cipher,
-            Uplink::Stream(_) => return Err(invalid()),
-        };
         let mut at = 0usize;
         let mut offset = 0usize;
-        let mut total = 0usize;
+        let mut consumed = 0usize;
+        if self.owed > 0
+            && let Err(error) = self.flush_pending()
+        {
+            consumed += self.skipped;
+            self.skipped = 0;
+            return if consumed > 0 {
+                Ok(consumed)
+            } else {
+                Err(error)
+            };
+        }
+        let mut left = self.skipped;
+        while left > 0 {
+            while at < bufs.len() && offset >= bufs[at].len() {
+                at += 1;
+                offset = 0;
+            }
+            let Some(part) = bufs.get(at) else {
+                return Ok(consumed);
+            };
+            let take = (part.len() - offset).min(left);
+            offset += take;
+            left -= take;
+            consumed += take;
+            self.skipped -= take;
+        }
         loop {
             let mut sealed = [(0usize, 0usize); CHUNKS_PER_BATCH];
+            let mut plains = [0usize; CHUNKS_PER_BATCH];
             let mut chunks = 0usize;
+            let mut batch_plain = 0usize;
             while chunks < CHUNKS_PER_BATCH {
                 while at < bufs.len() && offset >= bufs[at].len() {
                     at += 1;
@@ -987,24 +1171,53 @@ impl<W: Write> Write for SsMuxWriter<W> {
                 let head = chunks * SLOT;
                 self.buf[head + SEAL_HEAD..head + SEAL_HEAD + take]
                     .copy_from_slice(&part[offset..offset + take]);
-                sealed[chunks] =
-                    seal_chunk(cipher, &mut self.buf, head, take).ok_or_else(invalid)?;
+                sealed[chunks] = match self.seal_at(head, take) {
+                    Ok(range) => range,
+                    Err(error) => {
+                        return if consumed > 0 {
+                            Ok(consumed)
+                        } else {
+                            Err(error)
+                        };
+                    }
+                };
+                plains[chunks] = take;
                 chunks += 1;
                 offset += take;
-                total += take;
+                batch_plain += take;
             }
             if chunks == 0 {
-                return Ok(total);
+                return Ok(consumed);
             }
-            write_all_runs::<CHUNKS_PER_BATCH>(&mut self.writer, &self.buf, &sealed[..chunks])?;
-            if at == bufs.len() {
-                return Ok(total);
+            self.set_pending(&sealed[..chunks], &plains[..chunks]);
+            if let Err(error) = self.flush_pending() {
+                consumed += self.skipped;
+                self.skipped = 0;
+                return if consumed > 0 {
+                    Ok(consumed)
+                } else {
+                    Err(error)
+                };
             }
+            consumed += batch_plain;
+            self.skipped -= batch_plain;
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::from(kind));
+        }
+        self.flush_pending()?;
+        match self.writer.flush() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    self.failed = Some(error.kind());
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1147,6 +1360,7 @@ pub(crate) fn pump_relay_carried<R, W>(
     let _ = plain_write.set_write_timeout(Some(crate::budgets::relay_stall()));
     // The carrier ends once both legs have: an upload that finishes first must not cut a download still sealing.
     let flow = crate::proxy::RelayFinish::new(false, std::sync::Arc::clone(close), None);
+    flow.set_idle_limit(plain.policy().and_then(|policy| policy.conn_idle()));
     let mut send = send;
     let mut writer = writer;
     let mut buf = vec![0u8; uplink_buffer_len(&send)];
@@ -3496,6 +3710,94 @@ mod tests {
         );
     }
 
+    /// A carrier that accepts one complete chunk and then refuses the next has consumed the first
+    /// plaintext even though the write cannot finish: report it, keep the sealed remainder, and let
+    /// the next call drain that remainder before sealing anything new.
+    #[test]
+    fn a_carrier_that_stops_between_chunks_keeps_the_prefix_and_resumes() {
+        struct Throttled<'a> {
+            seen: &'a mut Vec<u8>,
+            room: usize,
+        }
+        impl Write for Throttled<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.room == 0 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                let take = self.room.min(buf.len());
+                self.seen.extend_from_slice(&buf[..take]);
+                self.room -= take;
+                Ok(take)
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                let mut taken = 0usize;
+                for piece in bufs {
+                    if self.room == 0 {
+                        break;
+                    }
+                    let take = self.room.min(piece.len());
+                    self.seen.extend_from_slice(&piece[..take]);
+                    self.room -= take;
+                    taken += take;
+                }
+                if taken == 0 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                Ok(taken)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let salt = [7u8; SALT_LEN];
+        let method = Method::Aes256Gcm;
+        let password = "an-example-shared-password";
+        let plain: Vec<u8> = (0..MAX_CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        let tail = b"tail";
+        let first_chunk = SEAL_HEAD + MAX_CHUNK + TAG_LEN;
+        let mut seen = Vec::new();
+        let mut writer = SsMuxWriter::new(
+            Throttled {
+                seen: &mut seen,
+                room: first_chunk,
+            },
+            Uplink::Aead(Cipher::new(method, password, &salt).expect("derives")),
+        );
+        let wrote = writer
+            .write(&plain)
+            .expect("the written chunk is reported, not an error");
+        assert_eq!(
+            wrote, MAX_CHUNK,
+            "only the chunk the carrier took is consumed; the sealed remainder is retried"
+        );
+        writer.writer.room = usize::MAX;
+        assert_eq!(
+            writer
+                .write(&plain[wrote..])
+                .expect("the pending chunk drains on the retry"),
+            plain.len() - wrote
+        );
+        assert_eq!(
+            writer
+                .write(tail)
+                .expect("the tail seals after the pending chunk drains"),
+            tail.len()
+        );
+        let Throttled { seen, .. } = writer.writer;
+        let sealed = seen.clone();
+        let mut expected = Vec::new();
+        let mut again = Uplink::Aead(Cipher::new(method, password, &salt).expect("derives"));
+        for chunk in plain.chunks(MAX_CHUNK).chain(std::iter::once(&tail[..])) {
+            let mut slot = vec![0u8; SLOT];
+            slot[SEAL_HEAD..SEAL_HEAD + chunk.len()].copy_from_slice(chunk);
+            seal_all(&mut again, &mut slot, chunk.len(), &mut expected).expect("seals");
+        }
+        assert_eq!(
+            sealed, expected,
+            "the suspended chunk crosses once, in order, and is never re-sealed"
+        );
+    }
+
     /// The read half of the batch, counted where the count is exact: one vectored read asks for
     /// [`CHUNKS_PER_BATCH`] slots of [`MAX_CHUNK`], and a fill that stops short lands only in the
     /// last slot, which is the one layout [`seal_all`] can tile without moving a byte.
@@ -4631,6 +4933,53 @@ mod tests {
         assert!(
             !idle(Some(&flow)),
             "a lane that outlived the grace never handed its thread back"
+        );
+    }
+
+    #[test]
+    fn a_carried_flow_closes_at_the_account_idle_limit() {
+        fn pair() -> (Connection, Connection) {
+            let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            let dialled = Connection::connect(("127.0.0.1", port)).expect("connects");
+            let (accepted, _) = listener.accept().expect("accepts");
+            (dialled, accepted)
+        }
+        let (plain, _peer) = pair();
+        let flow = crate::policy::Flow {
+            handshake: None,
+            conn_idle: Some(Duration::from_millis(20)),
+            uplink_only: None,
+            downlink_only: None,
+            buffer: None,
+        };
+        let plain = plain.with_policy(Some(flow));
+        let (sealed, _client) = pair();
+        let writer = sealed.try_clone().expect("clones the carrier");
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&closed);
+        let close: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let method = Method::Aes256Gcm;
+        let salt = [7u8; SALT_LEN];
+        pump_relay_carried(
+            &plain,
+            sealed,
+            writer,
+            &close,
+            Uplink::Aead(
+                Cipher::new(method, "an-example-shared-password", &salt).expect("derives"),
+            ),
+            Recv::Ready(Cipher::new(method, "an-example-shared-password", &salt).expect("derives")),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            closed.load(std::sync::atomic::Ordering::Acquire),
+            "the carried flow closed at its account idle limit"
         );
     }
 }

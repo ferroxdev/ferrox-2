@@ -231,11 +231,16 @@ impl ServerEvents {
             .map_err(|_| "psiphon osl: request is not UTF-8".to_owned())?;
         let request =
             json::parse(text).map_err(|_| "psiphon osl: request is not JSON".to_owned())?;
-        if request
+        if let Some(seed) = request.get("seed_payload")
+            && !matches!(seed, Json::Obj(_))
+        {
+            return Err("psiphon osl: seed_payload is not an object".to_owned());
+        }
+        let clear = request
             .get("clear_local_sloks")
             .and_then(Json::as_bool)
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if clear {
             self.sloks.clear();
         }
         let Some(sloks) = request
@@ -425,6 +430,17 @@ fn parse_key_shares(shares: &Json) -> Option<KeyShares> {
             .map(parse_key_shares)
             .collect::<Option<Vec<_>>>()?,
     };
+    let by_id = !slok_ids.is_empty();
+    let by_child = !children.is_empty();
+    if threshold == 0
+        || threshold > boxed.len()
+        || boxed.len() > 254
+        || by_id == by_child
+        || (by_id && slok_ids.len() != boxed.len())
+        || (by_child && children.len() != boxed.len())
+    {
+        return None;
+    }
     Some(KeyShares {
         threshold,
         boxed,
@@ -707,6 +723,49 @@ mod tests {
         assert_eq!(shares.children.len(), 1);
         assert_eq!(shares.children[0].slok_ids.len(), 1);
         assert_eq!(shares.children[0].children.len(), 0);
+    }
+
+    #[test]
+    fn impossible_share_trees_are_rejected() {
+        let too_high = r#"{"Threshold":2,"BoxedShares":["AQ=="],"SLOKIDs":["Ag=="]}"#;
+        assert!(parse_key_shares(&json::parse(too_high).expect("shares")).is_none());
+
+        let both_sources = r#"{"Threshold":1,"BoxedShares":["AQ=="],"SLOKIDs":["Ag=="],"KeyShares":[{"Threshold":1,"BoxedShares":["Aw=="],"SLOKIDs":["BA=="]}]}"#;
+        assert!(parse_key_shares(&json::parse(both_sources).expect("shares")).is_none());
+
+        let mismatched = r#"{"Threshold":1,"BoxedShares":["AQ=="],"SLOKIDs":["Ag==","Aw=="]}"#;
+        assert!(parse_key_shares(&json::parse(mismatched).expect("shares")).is_none());
+    }
+
+    #[test]
+    fn an_invalid_seed_payload_does_not_clear_sloks() {
+        let store = SlokStore::open(None);
+        let events = ServerEvents {
+            sloks: Arc::clone(&store),
+            seeded: Arc::new(AtomicBool::new(false)),
+            emit_alerts: false,
+            emit_sloks: false,
+        };
+        let id = ferrox_core::b64::encode(&[1u8; 16]);
+        let key = ferrox_core::b64::encode(&[2u8; 32]);
+        let payload = format!(r#"{{"seed_payload":{{"SLOKs":[{{"ID":"{id}","Key":"{key}"}}]}}}}"#);
+        events
+            .handle(b"psiphon-osl", payload.as_bytes())
+            .expect("seeds");
+        assert!(
+            events
+                .handle(
+                    b"psiphon-osl",
+                    br#"{"clear_local_sloks":true,"seed_payload":7}"#
+                )
+                .is_err(),
+            "a numeric seed payload is refused"
+        );
+        assert_eq!(
+            store.get(&[1u8; 16]),
+            Some(vec![2u8; 32]),
+            "the refused request left the store intact"
+        );
     }
 
     #[test]
