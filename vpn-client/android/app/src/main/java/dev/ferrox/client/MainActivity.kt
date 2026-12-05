@@ -1,6 +1,7 @@
 package dev.ferrox.client
 
 import android.Manifest
+import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,6 +12,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import dev.ferrox.client.data.FerroxClient
@@ -19,10 +28,11 @@ import dev.ferrox.client.ui.FerroxApp
 class MainActivity : FragmentActivity() {
     private val client by lazy { FerroxClient.get(this) }
     private var contentSet = false
-    private var unlocked = false
+    private var unlocked by mutableStateOf(false)
     private var authenticating = false
     private var pendingIntent: Intent? = null
     private var processedIntent: String? = null
+    private var confirmingIntent: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,8 +97,48 @@ class MainActivity : FragmentActivity() {
         if (intent == null) return
         val key = intentKey(intent)
         if (key == processedIntent) return
+        if (isExternal(intent)) {
+            confirmIntent(intent, key)
+            return
+        }
         processedIntent = key
         handleIntent(intent)
+    }
+
+    private fun isExternal(intent: Intent): Boolean =
+        intent.action == Intent.ACTION_SEND ||
+            (intent.action == Intent.ACTION_VIEW && intent.data?.scheme == "ferrox")
+
+    private fun confirmIntent(intent: Intent, key: String) {
+        if (confirmingIntent == key || isFinishing || isDestroyed) return
+        confirmingIntent = key
+        val host = intent.data?.host.orEmpty()
+        val target = intent.data?.getQueryParameter("url")
+            ?.let { runCatching { java.net.URI(it).host }.getOrNull() }
+            .orEmpty()
+        val message = when {
+            intent.action == Intent.ACTION_SEND ->
+                "Import the shared configuration into Ferrox?"
+            host == "subscribe" -> "Subscribe to ${target.ifBlank { "this link" }}?"
+            else -> "Import this shared configuration into Ferrox?"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Shared configuration")
+            .setMessage(message)
+            .setPositiveButton("Import") { _, _ ->
+                confirmingIntent = null
+                processedIntent = key
+                handleIntent(intent)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                confirmingIntent = null
+                processedIntent = key
+            }
+            .setOnCancelListener {
+                confirmingIntent = null
+                processedIntent = key
+            }
+            .show()
     }
 
     private fun intentKey(intent: Intent): String = buildString {
@@ -122,7 +172,13 @@ class MainActivity : FragmentActivity() {
         if (contentSet) return
         contentSet = true
         setContent {
-            FerroxApp(client)
+            if (unlocked) {
+                FerroxApp(client)
+            } else {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Box(Modifier.fillMaxSize())
+                }
+            }
         }
     }
 

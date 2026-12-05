@@ -12,6 +12,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.put
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
@@ -118,9 +120,7 @@ private fun looksLikeSubscriptionUrl(text: String): Boolean {
     val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
     val authority = if (authorityEnd >= 0) afterScheme.substring(0, authorityEnd) else afterScheme
     val rest = if (authorityEnd >= 0) afterScheme.substring(authorityEnd) else ""
-    if (authority.contains('@')) return true
-    if (rest.isNotEmpty()) return true
-    return !authority.contains(':')
+    return rest.isNotEmpty()
 }
 
 fun parseLinks(text: String): ImportResult.Profiles {
@@ -169,13 +169,15 @@ fun parseLink(rawLink: String): Profile? {
         "wireguard", "wg" -> Protocol.WIREGUARD
         "socks", "socks5" -> Protocol.SOCKS
         "http", "https" -> Protocol.HTTP
-        "ss" -> Protocol.SHADOWSOCKS
+        "ss", "ss2022", "shadowsocks" -> Protocol.SHADOWSOCKS
         else -> null
     } ?: return null
 
-    if (scheme == "ss") return parseShadowsocks(link, authority, query, fragment)
+    if (scheme == "ss" || scheme == "ss2022" || scheme == "shadowsocks") {
+        return parseShadowsocks(link, authority, query, fragment, scheme)
+    }
 
-    val parsed = parseAuthority(authority, defaultPort(protocol, scheme)) ?: return null
+    val parsed = parseImportAuthority(authority, defaultPort(protocol, scheme)) ?: return null
     if (parsed.host.isEmpty()) return null
     val name = fragment.ifEmpty { "${parsed.host}:${parsed.port}" }
     return Profile(
@@ -291,7 +293,13 @@ private fun parseVmess(link: String, rest: String): Profile? {
     )
 }
 
-private fun parseShadowsocks(link: String, authority: String, query: String, fragment: String): Profile? {
+private fun parseShadowsocks(
+    link: String,
+    authority: String,
+    query: String,
+    fragment: String,
+    scheme: String,
+): Profile? {
     var user: String
     var host: String
     var port: Int
@@ -306,7 +314,7 @@ private fun parseShadowsocks(link: String, authority: String, query: String, fra
             decodeBase64(userPart) ?: percentDecode(userPart).takeIf { it.contains(':') }
                 ?: return null
         }
-        val parsed = parseAuthority(authority.substring(at + 1), 8388) ?: return null
+        val parsed = parseImportAuthority(authority.substring(at + 1), 8388) ?: return null
         host = parsed.host
         port = parsed.port
     } else {
@@ -317,7 +325,7 @@ private fun parseShadowsocks(link: String, authority: String, query: String, fra
         val at = core.lastIndexOf('@')
         if (at < 0) return null
         user = core.substring(0, at)
-        val parsed = parseAuthority(core.substring(at + 1), 8388) ?: return null
+        val parsed = parseImportAuthority(core.substring(at + 1), 8388) ?: return null
         host = parsed.host
         port = parsed.port
     }
@@ -325,6 +333,11 @@ private fun parseShadowsocks(link: String, authority: String, query: String, fra
     if (host.isEmpty() || !user.contains(':')) return null
     val method = user.substringBefore(':')
     val password = user.substringAfter(':', "")
+    val protocol = if (scheme == "ss2022" || method.contains("2022")) {
+        Protocol.SHADOWSOCKS2022
+    } else {
+        Protocol.SHADOWSOCKS
+    }
     val name = fragment.ifEmpty { "$host:$port" }
     val userInfo = base64Url("$method:$password")
     val queryPart = if (pluginQuery.isNotEmpty()) "?$pluginQuery" else ""
@@ -332,16 +345,16 @@ private fun parseShadowsocks(link: String, authority: String, query: String, fra
     val normalized = "ss://$userInfo@$hostText:$port$queryPart#${percentEncode(name)}"
     return Profile(
         name = name,
-        protocol = Protocol.SHADOWSOCKS,
+        protocol = protocol,
         address = host,
         port = port,
         link = normalized,
     )
 }
 
-private data class Authority(val host: String, val port: Int)
+internal data class ImportAuthority(val host: String, val port: Int)
 
-private fun parseAuthority(authority: String, defaultPort: Int): Authority? {
+internal fun parseImportAuthority(authority: String, defaultPort: Int): ImportAuthority? {
     val at = authority.lastIndexOf('@')
     val hostPort = if (at >= 0) authority.substring(at + 1) else authority
     if (hostPort.isEmpty()) return null
@@ -369,7 +382,7 @@ private fun parseAuthority(authority: String, defaultPort: Int): Authority? {
     }
     val port = if (portText.isEmpty()) defaultPort else portText.toIntOrNull() ?: return null
     if (port !in 1..65535) return null
-    return Authority(host, port)
+    return ImportAuthority(host, port)
 }
 
 private fun defaultPort(protocol: Protocol, scheme: String): Int = when {
@@ -533,9 +546,11 @@ fun parseSingBox(text: String): ImportResult {
             }
             continue
         }
-        val server = outbound.string("server")?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() }
-            ?: continue
-        val port = outbound.int("server_port") ?: 0
+        val peer = (outbound["peers"] as? JsonArray)?.firstOrNull() as? JsonObject
+        val server = (outbound.string("server") ?: peer?.string("server") ?: peer?.string("address"))
+            ?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() } ?: continue
+        val port = outbound.int("server_port") ?: outbound.int("port")
+            ?: peer?.int("server_port") ?: peer?.int("port") ?: 0
         if (port !in 1..65535) {
             warnings += "Skipped $name (invalid port)"
             continue

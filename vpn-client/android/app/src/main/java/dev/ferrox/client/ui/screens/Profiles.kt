@@ -1,5 +1,7 @@
 package dev.ferrox.client.ui.screens
 
+import dev.ferrox.client.ui.copySensitive
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -431,10 +433,7 @@ private fun ProfileRow(
                             menu = false
                             val text = profile.link ?: profile.raw.orEmpty()
                             if (text.isNotBlank()) {
-                                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                                clipboard?.setPrimaryClip(
-                                    android.content.ClipData.newPlainText(profile.name, text),
-                                )
+                                copySensitive(context, profile.name, text)
                                 android.widget.Toast.makeText(
                                     context,
                                     "Link copied",
@@ -711,10 +710,7 @@ private fun ConfigPreviewDialog(profile: Profile, config: String, onDismiss: () 
         },
         confirmButton = {
             TextButton(onClick = {
-                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                clipboard?.setPrimaryClip(
-                    android.content.ClipData.newPlainText("${profile.name} config", config),
-                )
+                copySensitive(context, "${profile.name} config", config)
                 onDismiss()
             }) { Text("Copy") }
         },
@@ -752,10 +748,7 @@ private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!text.isNullOrBlank()) {
                     TextButton(onClick = {
-                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                        clipboard?.setPrimaryClip(
-                            android.content.ClipData.newPlainText(profile.name, text),
-                        )
+                        copySensitive(context, profile.name, text)
                     }) { Text("Copy") }
                     TextButton(onClick = {
                         val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {

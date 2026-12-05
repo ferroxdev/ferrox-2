@@ -110,7 +110,7 @@ class Engine(
                 continue
             }
             startLogPump(process)
-            if (awaitReady(socksPort, process, timeoutMs)) {
+            if (awaitReady(socksPort, metricsPort, process, timeoutMs)) {
                 running = process
                 break
             }
@@ -149,7 +149,7 @@ class Engine(
 
     fun isRunning(): Boolean = current?.process?.isAlive == true
 
-    fun pid(): Int = current?.process?.pid() ?: 0
+    fun pid(): Int = current?.process?.pid()?.toInt() ?: 0
 
     fun traffic(): EngineTraffic? {
         val port = current?.metricsPort ?: return null
@@ -283,7 +283,12 @@ class Engine(
         thread.start()
     }
 
-    private fun awaitReady(port: Int, process: Process, timeoutMs: Long): Boolean {
+    private fun awaitReady(
+        port: Int,
+        metricsPort: Int,
+        process: Process,
+        timeoutMs: Long,
+    ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (!process.isAlive) return false
@@ -292,7 +297,10 @@ class Engine(
                     socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
                 }
             }.isSuccess
-            if (connected) return true
+            if (connected) {
+                val metrics = runCatching { readMetrics(metricsPort) }.getOrNull()
+                if (metrics?.contains("\"stats\"") == true) return true
+            }
             Thread.sleep(40)
         }
         return false

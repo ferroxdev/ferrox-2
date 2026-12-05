@@ -30,7 +30,6 @@ import dev.ferrox.client.model.UpdateInfo
 import dev.ferrox.client.model.newId
 import dev.ferrox.client.model.nowMs
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -103,6 +102,9 @@ class FerroxClient(context: Context) {
     private var lastTun: ParcelFileDescriptor? = null
 
     @Volatile
+    private var ownedTun: ParcelFileDescriptor? = null
+
+    @Volatile
     private var connectionGeneration = 0L
 
     private val restartLock = Any()
@@ -131,6 +133,7 @@ class FerroxClient(context: Context) {
     fun prepare() {
         if (prepared) return
         prepared = true
+        repository.clearConfigs()
         val loaded = repository.load()
         val store = if (loaded.settings.mode == ProxyMode.MANUAL) {
             loaded.copy(settings = loaded.settings.copy(mode = ProxyMode.SYSTEM))
@@ -195,22 +198,42 @@ class FerroxClient(context: Context) {
         currentFront = null
         runCatching { engine.stop() }
         lastTun = null
+        closeTunnel(ownedTun)
+        ownedTun = null
     }
 
     fun connect(tun: ParcelFileDescriptor? = null) {
         val generation = ++connectionGeneration
         scope.launch {
-            connectMutex.withLock {
-                if (connectionGeneration == generation) connectNow(tun)
+            try {
+                connectMutex.withLock {
+                    val active = _state.value.connection
+                    if (connectionGeneration != generation || active.isConnected || active.isBusy) {
+                        closeTunnel(tun)
+                    } else {
+                        val previous = ownedTun
+                        ownedTun = tun
+                        if (previous !== tun) closeTunnel(previous)
+                        connectNow(tun, generation)
+                    }
+                }
+            } finally {
+                if (connectionGeneration != generation) closeTunnel(tun)
             }
         }
     }
 
     fun disconnect() {
         val generation = ++connectionGeneration
+        val requested = ownedTun
         scope.launch {
             connectMutex.withLock {
-                if (connectionGeneration == generation) disconnectNow(notify = true)
+                if (connectionGeneration == generation) {
+                    disconnectNow(notify = true)
+                } else if (requested != null) {
+                    if (ownedTun === requested) ownedTun = null
+                    closeTunnel(requested)
+                }
             }
         }
     }
@@ -219,11 +242,15 @@ class FerroxClient(context: Context) {
         val generation = ++connectionGeneration
         scope.launch {
             connectMutex.withLock {
-                if (connectionGeneration != generation) return@withLock
+                if (connectionGeneration != generation) {
+                    closeTunnel(tun)
+                    return@withLock
+                }
                 beginRestart()
                 try {
                     disconnectNow(notify = false)
-                    connectNow(tun)
+                    ownedTun = tun
+                    connectNow(tun, generation)
                 } finally {
                     endRestart()
                 }
@@ -231,12 +258,17 @@ class FerroxClient(context: Context) {
         }
     }
 
+    private fun closeTunnel(tun: ParcelFileDescriptor?) {
+        if (tun == null) return
+        runCatching { tun.close() }
+    }
+
     fun toggle(tun: ParcelFileDescriptor? = null) {
         val snapshot = _state.value
         if (snapshot.connection.isConnected || snapshot.connection.isBusy) disconnect() else connect(tun)
     }
 
-    private suspend fun connectNow(tun: ParcelFileDescriptor?) {
+    private suspend fun connectNow(tun: ParcelFileDescriptor?, generation: Long) {
         val snapshot = _state.value
         if (snapshot.connection.isBusy || snapshot.connection.isConnected) return
         val settings = snapshot.settings
@@ -267,6 +299,22 @@ class FerroxClient(context: Context) {
             } else {
                 engine.start(profile!!, settings, tun)
             }
+            if (generation != connectionGeneration) {
+                engine.stop()
+                if (ownedTun === tun) {
+                    ownedTun = null
+                    lastTun = null
+                    closeTunnel(tun)
+                }
+                _state.update {
+                    if (it.connection is ConnectionState.Connecting) {
+                        it.copy(connection = ConnectionState.Disconnected, enginePid = 0)
+                    } else {
+                        it
+                    }
+                }
+                return
+            }
             val front = try {
                 Front.start(
                     settings.localSocksPort,
@@ -288,7 +336,7 @@ class FerroxClient(context: Context) {
             _state.update {
                 it.copy(
                     connection = ConnectionState.Connected,
-                    enginePid = launch.process.pid(),
+                    enginePid = launch.process.pid().toInt(),
                     socksPort = front.socksPort,
                     httpPort = front.httpPort,
                     stats = Stats(startedMs = connectedAt),
@@ -301,6 +349,8 @@ class FerroxClient(context: Context) {
             currentFront?.stop()
             currentFront = null
             lastTun = null
+            closeTunnel(ownedTun)
+            ownedTun = null
             connectedAt = 0L
             engineBaseUp = 0
             engineBaseDown = 0
@@ -319,13 +369,21 @@ class FerroxClient(context: Context) {
         }
     }
 
-    private fun disconnectNow(notify: Boolean) {
-        if (_state.value.connection is ConnectionState.Disconnected) return
+    private fun disconnectNow(notify: Boolean, keepTunnel: Boolean = false) {
+        val tun = ownedTun
+        if (!keepTunnel) {
+            ownedTun = null
+            lastTun = null
+        }
+        if (_state.value.connection is ConnectionState.Disconnected) {
+            if (!keepTunnel) closeTunnel(tun)
+            return
+        }
         _state.update { it.copy(connection = ConnectionState.Disconnecting) }
         currentFront?.stop()
         currentFront = null
         engine.stop()
-        lastTun = null
+        if (!keepTunnel) closeTunnel(tun)
         connectedAt = 0L
         engineBaseUp = 0
         engineBaseDown = 0
@@ -345,16 +403,20 @@ class FerroxClient(context: Context) {
         if (!_state.value.connection.isConnected) return
         connectMutex.withLock {
             if (!_state.value.connection.isConnected) return@withLock
+            val generation = connectionGeneration
             beginRestart()
             try {
                 val tun = lastTun
-                disconnectNow(notify = false)
-                connectNow(tun)
-                _state.update {
-                    if (it.connection is ConnectionState.Disconnected) {
-                        it.copy(connection = ConnectionState.Failed("Not connected"))
-                    } else {
-                        it
+                disconnectNow(notify = false, keepTunnel = true)
+                ownedTun = tun
+                connectNow(tun, generation)
+                if (generation == connectionGeneration) {
+                    _state.update {
+                        if (it.connection is ConnectionState.Disconnected) {
+                            it.copy(connection = ConnectionState.Failed("Not connected"))
+                        } else {
+                            it
+                        }
                     }
                 }
             } finally {
@@ -860,8 +922,9 @@ class FerroxClient(context: Context) {
                     Unit to store.copy(settings = store.settings.copy(lane = lane))
                 }
                 if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
+                val generation = ++connectionGeneration
                 if (snapshot.connection.isConnected) disconnectNow(notify = false)
-                connectNow(null)
+                connectNow(null, generation)
             }
         }
     }
@@ -1473,7 +1536,9 @@ class FerroxClient(context: Context) {
                 val latest = obj?.text("version")
                     ?: obj?.text("tag_name")
                     ?: text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
-                val link = obj?.text("url") ?: obj?.text("html_url") ?: url
+                val link = httpUrlOrNull(obj?.text("url"))
+                    ?: httpUrlOrNull(obj?.text("html_url"))
+                    ?: url
                 if (latest.isBlank()) throw IOException("the update response has no version")
                 _state.update {
                     it.copy(update = UpdateInfo(current = versionName, latest = latest, url = link))
@@ -1531,6 +1596,14 @@ class FerroxClient(context: Context) {
     private fun sanitizeRestoredStore(store: Store, current: Store): Pair<Store, String?> {
         var warning: String? = null
         fun port(value: Int, fallback: Int): Int = value.takeIf { it in 1..65535 } ?: fallback
+        fun httpUrl(value: String, fallback: String): String {
+            val trimmed = value.trim()
+            return if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                trimmed
+            } else {
+                fallback
+            }
+        }
         val usedProfiles = mutableSetOf<Long>()
         val profiles = store.profiles.mapNotNull { profile ->
             var id = profile.id
@@ -1592,12 +1665,14 @@ class FerroxClient(context: Context) {
             allowLan = allowLan,
             proxyUsername = if (allowLan) store.settings.proxyUsername else "",
             proxyPassword = if (allowLan) store.settings.proxyPassword else "",
+            updateUrl = httpUrl(store.settings.updateUrl, current.settings.updateUrl),
+            latencyUrl = httpUrl(store.settings.latencyUrl, current.settings.latencyUrl),
             tunMtu = store.settings.tunMtu.coerceIn(576, 9000),
             tunExclude = store.settings.tunExclude.map { it.trim() }.filter { it.isNotEmpty() }
                 .distinct().take(256),
             autoUpdateMinutes = store.settings.autoUpdateMinutes.coerceIn(0, 7 * 24 * 60),
-            enginePath = store.settings.enginePath?.takeIf { File(it).isFile },
-            singboxPath = store.settings.singboxPath?.takeIf { File(it).isFile },
+            enginePath = null,
+            singboxPath = null,
             dns = store.settings.dns.copy(
                 servers = store.settings.dns.servers.map { it.trim() }.filter { it.isNotEmpty() }
                     .distinct().take(16),
@@ -1660,23 +1735,42 @@ class FerroxClient(context: Context) {
     }
 
     private fun fetch(url: String): String {
-        val parsed = URL(url)
-        if (parsed.protocol != "http" && parsed.protocol != "https") {
-            throw IOException("Unsupported URL scheme")
+        var parsed = URL(url)
+        repeat(6) {
+            if (parsed.protocol != "http" && parsed.protocol != "https") {
+                throw IOException("Unsupported URL scheme")
+            }
+            val connection = parsed.openConnection() as HttpURLConnection
+            connection.connectTimeout = 20_000
+            connection.readTimeout = 20_000
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("User-Agent", "ferrox-android/$versionName")
+            connection.setRequestProperty("Accept", "*/*")
+            val code = try {
+                connection.responseCode
+            } catch (error: Exception) {
+                connection.disconnect()
+                throw error
+            }
+            if (code in 300..399) {
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (location.isNullOrBlank()) throw IOException("Redirect without a location")
+                val next = URL(parsed, location)
+                if (parsed.protocol == "https" && next.protocol != "https") {
+                    throw IOException("Refusing an insecure redirect")
+                }
+                parsed = next
+                return@repeat
+            }
+            return try {
+                if (code !in 200..299) throw IOException("HTTP $code")
+                connection.inputStream.use { readLimited(it) }
+            } finally {
+                connection.disconnect()
+            }
         }
-        val connection = parsed.openConnection() as HttpURLConnection
-        connection.connectTimeout = 20_000
-        connection.readTimeout = 20_000
-        connection.instanceFollowRedirects = true
-        connection.setRequestProperty("User-Agent", "ferrox-android/$versionName")
-        connection.setRequestProperty("Accept", "*/*")
-        return try {
-            val code = connection.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            connection.inputStream.use { readLimited(it) }
-        } finally {
-            connection.disconnect()
-        }
+        throw IOException("Too many redirects")
     }
 
     private fun readLimited(input: InputStream): String {
@@ -1691,6 +1785,13 @@ class FerroxClient(context: Context) {
             output.write(buffer, 0, read)
         }
         return output.toString(Charsets.UTF_8.name())
+    }
+
+    private fun httpUrlOrNull(value: String?): String? {
+        val trimmed = value?.trim().orEmpty()
+        return trimmed.takeIf {
+            it.startsWith("http://", true) || it.startsWith("https://", true)
+        }
     }
 
     companion object {

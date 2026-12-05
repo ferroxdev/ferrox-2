@@ -1,5 +1,7 @@
 package dev.ferrox.client.ui.screens
 
+import dev.ferrox.client.ui.copySensitive
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,8 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -96,10 +96,7 @@ fun LogsScreen(client: FerroxClient, state: AppState) {
                 )
             }
             IconButton(onClick = {
-                val clipboard = context.getSystemService(ClipboardManager::class.java)
-                clipboard?.setPrimaryClip(
-                    ClipData.newPlainText("Ferrox logs", logsText(filtered)),
-                )
+                copySensitive(context, "Ferrox logs", logsText(filtered))
             }) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = "Copy")
             }

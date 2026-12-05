@@ -22,6 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 
 enum class EngineKind {
     FERROX,
@@ -131,7 +132,7 @@ fun buildLane(
         put("protocol", "blackhole")
         put("settings", buildJsonObject {})
     }
-    rules += routingRules(settings.routing)
+    rules.addAll(routingRules(settings.routing))
     val document = buildJsonObject {
         put("log", buildJsonObject { put("loglevel", settings.logLevel.label) })
         put("inbounds", JsonArray(inbounds))
@@ -374,7 +375,10 @@ private fun buildRaw(
 }
 
 private fun translateOutbound(value: JsonObject): JsonObject? {
-    val pair = if (value.containsKey("server_port")) {
+    val type = value.str("type")?.lowercase()
+    val pair = if (value.containsKey("server_port") ||
+        (type == "wireguard" && value.containsKey("peers"))
+    ) {
         shareFromSingBox(value)
     } else {
         shareFromClash(value)
@@ -384,8 +388,11 @@ private fun translateOutbound(value: JsonObject): JsonObject? {
 
 private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
     val type = value.str("type")?.lowercase() ?: return null
-    val server = value.str("server")?.removeSurrounding("[", "]") ?: return null
-    val port = value.int("server_port") ?: value.int("port") ?: 0
+    val peer = (value["peers"] as? JsonArray)?.firstOrNull() as? JsonObject
+    val server = (value.str("server") ?: peer?.str("server") ?: peer?.str("address"))
+        ?.removeSurrounding("[", "]") ?: return null
+    val port = value.int("server_port") ?: value.int("port")
+        ?: peer?.int("server_port") ?: peer?.int("port") ?: 0
     val params = mutableMapOf<String, String>()
 
     val tls = value.obj("tls")
@@ -472,7 +479,7 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
             if (value.bool("zero_rtt_handshake") == true) params["zero_rtt_handshake"] = "1"
         }
         Protocol.WIREGUARD -> {
-            value.str("peer_public_key")?.let { params["publickey"] = it }
+            (value.str("peer_public_key") ?: peer?.str("public_key"))?.let { params["publickey"] = it }
             val local = value.arr("local_address")?.mapNotNull { it.stringOrNull() } ?: emptyList()
             if (local.isNotEmpty()) params["address"] = local.joinToString(",")
             value.int("mtu")?.let { params["mtu"] = it.toString() }
@@ -499,12 +506,12 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
     if (value.bool("tls") == true) {
         params["security"] = "tls"
         if (value.bool("skip-cert-verify") == true) params["allowinsecure"] = "1"
-        value.str("client-fingerprint")?.let { params["fp"] = it }
         value.arr("alpn")?.let { alpn ->
             params["alpn"] = alpn.mapNotNull { it.stringOrNull() }.joinToString(",")
         }
     }
     (value.str("servername") ?: value.str("sni"))?.let { params["sni"] = it }
+    value.str("client-fingerprint")?.let { params["fp"] = it }
     value.obj("ws-opts")?.let { ws ->
         ws.str("path")?.let { params["path"] = it }
         ws.obj("headers")?.str("Host")?.let { params["host"] = it }
@@ -541,7 +548,7 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.SHADOWSOCKS, Protocol.SHADOWSOCKS2022 ->
             "${value.str("cipher") ?: ""}:${value.str("password") ?: ""}"
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
-            value.str("auth-str") ?: value.str("auth") ?: ""
+            value.str("auth-str") ?: value.str("auth") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
         Protocol.WIREGUARD -> value.str("private-key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
@@ -556,9 +563,11 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         }
         Protocol.SHADOWSOCKS, Protocol.SHADOWSOCKS2022 -> {
             value.str("plugin")?.let { params["plugin"] = it }
-            (value.str("plugin-opts") ?: value.str("plugin_opts"))?.let {
-                params["plugin_opts"] = it
-            }
+            val pluginOpts = value.str("plugin-opts") ?: value.str("plugin_opts")
+                ?: value.obj("plugin-opts")?.entries?.joinToString(";") { entry ->
+                    "${entry.key}=${entry.value.stringOrNull() ?: entry.value.toString()}"
+                }
+            pluginOpts?.let { params["plugin_opts"] = it }
         }
         Protocol.HYSTERIA, Protocol.HYSTERIA2 -> {
             value.str("up")?.let { params["up"] = it }
@@ -619,7 +628,7 @@ private fun splitShare(link: String): Share {
         "http" -> 80
         "https" -> 443
         "socks", "socks5" -> 1080
-        "ss" -> 8388
+        "ss", "ss2022", "shadowsocks" -> 8388
         "wireguard", "wg" -> 51820
         else -> 443
     }
@@ -631,7 +640,7 @@ private fun splitShare(link: String): Share {
     val beforeQuery = if (question >= 0) beforeHash.substring(0, question) else beforeHash
     val query = if (question >= 0) beforeHash.substring(question + 1) else ""
     val at = beforeQuery.lastIndexOf('@')
-    if (scheme == "ss" && at < 0) {
+    if ((scheme == "ss" || scheme == "ss2022" || scheme == "shadowsocks") && at < 0) {
         val legacy = legacyShadowsocks(beforeQuery)
             ?: throw ConfigException("ss: body is not a legacy base64 share link")
         return legacy.copy(name = name)
@@ -689,7 +698,7 @@ private fun legacyShadowsocks(encoded: String): Share? {
     val at = body.lastIndexOf('@')
     if (at < 0) return null
     val userinfo = body.substring(0, at)
-    val parsed = parseAuthority(body.substring(at + 1), 8388) ?: return null
+    val parsed = parseImportAuthority(body.substring(at + 1), 8388) ?: return null
     val params = mutableMapOf<String, String>()
     if (question >= 0) {
         for (pair in decoded.substring(question + 1).split('&')) {
@@ -760,7 +769,8 @@ private fun vlessOutbound(share: Share): JsonObject {
 }
 
 private fun vmessOutbound(link: String): JsonObject {
-    val body = link.trim().removePrefix("vmess://").split('#').first()
+    val clean = link.trim()
+    val body = clean.substringAfter("://", clean).split('#').first()
     val decoded = decodeBase64(body) ?: throw ConfigException("vmess: body is not base64")
     val value = runCatching { json.parseToJsonElement(decoded) }.getOrNull() as? JsonObject
         ?: throw ConfigException("vmess: body is not JSON")
@@ -990,7 +1000,9 @@ private fun wireguardOutbound(share: Share): JsonObject {
     val peer = buildJsonObject {
         put("publicKey", public)
         put("endpoint", endpoint)
-        get(share, "keepalive")?.toIntOrNull()?.let { put("keepAlive", it) }
+        (get(share, "keepalive") ?: get(share, "persistentkeepalive")
+            ?: get(share, "persistent_keepalive"))
+            ?.toIntOrNull()?.let { put("keepAlive", it) }
         (get(share, "presharedkey") ?: get(share, "pre-shared-key"))?.let {
             put("preSharedKey", it)
         }

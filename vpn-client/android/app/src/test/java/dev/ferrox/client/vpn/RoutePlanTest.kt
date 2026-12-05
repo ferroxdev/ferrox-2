@@ -31,6 +31,13 @@ class RoutePlanTest {
     }
 
     @Test
+    fun reportsNoRoutesWhenEveryFamilyIsExcluded() {
+        assertTrue(
+            RoutePlan.included(listOf("0.0.0.0/0", "::/0"), ipv6 = true).isEmpty(),
+        )
+    }
+
+    @Test
     fun normalizesHostBitsAndIgnoresInvalidEntries() {
         assertEquals(
             RoutePlan.included(listOf("10.0.0.0/8"), ipv6 = false),

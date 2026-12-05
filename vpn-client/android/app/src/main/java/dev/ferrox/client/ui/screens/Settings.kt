@@ -1,12 +1,12 @@
 package dev.ferrox.client.ui.screens
 
+import dev.ferrox.client.ui.copySensitive
+
 import android.app.Activity
-import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
-import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -85,6 +85,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     var showFoxy by remember { mutableStateOf(false) }
     var showRawConfig by remember { mutableStateOf(false) }
     var pendingExport by remember { mutableStateOf<BackupExport?>(null) }
+    var pendingRestore by remember { mutableStateOf<String?>(null) }
     val connected = state.connection.isConnected || state.connection.isBusy
     val version = remember {
         runCatching {
@@ -127,7 +128,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 if (text.isNullOrBlank()) {
                     Toast.makeText(context, "Could not read the backup", Toast.LENGTH_SHORT).show()
                 } else {
-                    client.restoreBackup(text)
+                    pendingRestore = text
                 }
             }
         }
@@ -308,7 +309,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 title = "IPv6",
                 checked = draft.tunIpv6,
                 onCheckedChange = { draft = draft.copy(tunIpv6 = it) },
-                subtitle = "Add an IPv6 address and default route to the tunnel.",
+                subtitle = "Carry IPv6 through the tunnel; when off, IPv6 is blocked.",
                 enabled = !connected,
             )
             OutlinedTextField(
@@ -467,7 +468,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (update.url.isNotBlank()) {
+                if (update.url.startsWith("http://", true) || update.url.startsWith("https://", true)) {
                     TextButton(onClick = {
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
@@ -502,7 +503,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     if (text.isBlank()) {
                         Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
                     } else {
-                        client.restoreBackup(text)
+                        pendingRestore = text
                     }
                 }) { Text(t("restore")) }
             }
@@ -530,7 +531,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedButton(onClick = {
-                copyToClipboard(context, diagnostics(state, version))
+                copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
                 Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
             }) { Text("Copy diagnostics") }
         }
@@ -583,7 +584,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     pendingExport = null
                     when (kind) {
                         BackupExport.CLIPBOARD -> {
-                            copyToClipboard(context, client.exportBackup())
+                            copySensitive(context, "Ferrox backup", client.exportBackup())
                             Toast.makeText(context, "Backup copied", Toast.LENGTH_SHORT).show()
                         }
                         BackupExport.SHARE -> {
@@ -599,6 +600,27 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             },
             dismissButton = {
                 TextButton(onClick = { pendingExport = null }) { Text(t("cancel")) }
+            },
+        )
+    }
+    pendingRestore?.let { text ->
+        AlertDialog(
+            onDismissRequest = { pendingRestore = null },
+            title = { Text("Restore backup") },
+            text = {
+                Text(
+                    "This replaces profiles, subscriptions, routing, DNS and settings, " +
+                        "and disconnects the current VPN.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRestore = null
+                    client.restoreBackup(text)
+                }) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestore = null }) { Text(t("cancel")) }
             },
         )
     }
@@ -845,15 +867,6 @@ private fun diagnostics(state: AppState, version: String): String = buildString 
 
 private fun splitList(value: String): List<String> =
     value.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-
-private fun copyToClipboard(context: Context, text: String) {
-    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-    val clip = ClipData.newPlainText("Ferrox backup", text)
-    clip.description.extras = PersistableBundle().apply {
-        putBoolean("android.content.extra.IS_SENSITIVE", true)
-    }
-    clipboard?.setPrimaryClip(clip)
-}
 
 private fun readLimited(reader: java.io.Reader, limit: Int): String {
     val output = StringBuilder()

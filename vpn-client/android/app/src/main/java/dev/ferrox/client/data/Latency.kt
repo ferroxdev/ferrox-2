@@ -100,8 +100,8 @@ fun httpDelay(proxyPort: Int, url: String, timeoutMs: Int = HTTP_TIMEOUT_MS): In
 }
 
 fun measure(profile: Profile, settings: Settings, frontPort: Int?): Int? {
-    if (frontPort != null) return httpDelay(frontPort, settings.latencyUrl)
-    return tcpPing(profile.address, profile.port)
+    val delay = frontPort?.let { httpDelay(it, settings.latencyUrl) }
+    return delay ?: tcpPing(profile.address, profile.port)
 }
 
 private data class HttpTarget(val host: String, val port: Int, val path: String, val tls: Boolean)

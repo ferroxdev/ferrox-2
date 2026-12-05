@@ -89,7 +89,7 @@ class StoreRepository(context: Context) {
 
     fun writeConfig(name: String, text: String): File {
         val file = File(configDir, name)
-        file.writeText(text)
+        writePrivate(file, text)
         return file
     }
 

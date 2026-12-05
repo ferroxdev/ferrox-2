@@ -100,7 +100,6 @@ class FerroxVpnService : VpnService() {
             observing?.cancel()
             observing = null
             client.disconnect()
-            runCatching { tunnel?.close() }
             tunnel = null
         }
         scope.cancel()
@@ -118,7 +117,6 @@ class FerroxVpnService : VpnService() {
                 startWatchdog = null
                 observing?.cancel()
                 observing = null
-                runCatching { tunnel?.close() }
                 tunnel = null
             }
             val settings = client.state.value.settings
@@ -142,9 +140,13 @@ class FerroxVpnService : VpnService() {
                 .setSession("Ferrox")
                 .setMtu(settings.tunMtu.coerceIn(576, 9000))
                 .addAddress("10.0.0.2", 32)
-            val ipv6 = settings.tunIpv6 &&
-                runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
-            applyDns(builder, settings, ipv6)?.let { message ->
+            val ipv6 = runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
+            if (!ipv6) {
+                updateNotification("Cannot install the IPv6 tunnel address")
+                stopVpn()
+                return
+            }
+            applyDns(builder, settings, settings.tunIpv6)?.let { message ->
                 updateNotification(message)
                 stopVpn()
                 return
@@ -154,7 +156,7 @@ class FerroxVpnService : VpnService() {
                 stopVpn()
                 return
             }
-            if (!applyRoutes(builder, settings, ipv6)) {
+            if (!applyRoutes(builder, settings, ipv6 = true)) {
                 updateNotification("Cannot install the tunnel routes")
                 stopVpn()
                 return
@@ -174,8 +176,14 @@ class FerroxVpnService : VpnService() {
             observe()
             startWatchdog?.cancel()
             startWatchdog = scope.launch {
-                delay(150_000)
-                starting = false
+                delay(12_000)
+                val latest = client.state.value
+                if (latest.connection is ConnectionState.Disconnected && !latest.restarting) {
+                    stopVpn()
+                } else {
+                    delay(138_000)
+                    starting = false
+                }
             }
         } finally {
             if (tunnel == null) starting = false
@@ -191,9 +199,14 @@ class FerroxVpnService : VpnService() {
         }
         if (added > 0) return null
         if (settings.dns.servers.isEmpty() &&
-            settings.dns.dohServers.isEmpty() &&
-            settings.dns.dotServers.isEmpty()
+            (settings.dns.dohServers.isNotEmpty() || settings.dns.dotServers.isNotEmpty())
         ) {
+            for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
+                runCatching { builder.addDnsServer(InetAddress.getByName(fallback)) }
+            }
+            return null
+        }
+        if (settings.dns.servers.isEmpty()) {
             for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
                 runCatching { builder.addDnsServer(InetAddress.getByName(fallback)) }
             }
@@ -208,7 +221,7 @@ class FerroxVpnService : VpnService() {
         for (route in plan) {
             if (runCatching { builder.addRoute(route.address, route.prefix) }.isSuccess) added++
         }
-        return plan.isEmpty() || added == plan.size
+        return plan.isNotEmpty() && added == plan.size
     }
 
     private fun applySplitTunnel(builder: Builder, settings: Settings): Boolean {
@@ -276,9 +289,7 @@ class FerroxVpnService : VpnService() {
                 if (state.connection is ConnectionState.Failed && !state.restarting) {
                     if (state.settings.autoReconnect && retryAttempts < MAX_RESTARTS && tunnel != null) {
                         retryAttempts++
-                        val current = tunnel
                         tunnel = null
-                        runCatching { current?.close() }
                         starting = false
                         retryJob?.cancel()
                         retryJob = scope.launch {
@@ -314,7 +325,6 @@ class FerroxVpnService : VpnService() {
         observing?.cancel()
         observing = null
         client.disconnect()
-        runCatching { tunnel?.close() }
         tunnel = null
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelfResult(startId)

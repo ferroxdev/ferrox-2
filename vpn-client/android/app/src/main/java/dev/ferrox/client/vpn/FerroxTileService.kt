@@ -65,6 +65,10 @@ class FerroxTileService : TileService() {
         super.onClick()
         val client = FerroxClient.get(this)
         val state = client.state.value
+        if (state.settings.biometricLock) {
+            launchApp()
+            return
+        }
         if (state.connection.isConnected || state.connection.isBusy) {
             client.disconnect()
             qsTile?.let {

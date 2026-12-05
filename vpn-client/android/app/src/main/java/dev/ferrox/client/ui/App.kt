@@ -126,7 +126,7 @@ fun FerroxApp(client: FerroxClient) {
                             )
                             Text(
                                 "Android",
-                                modifier = Modifier.padding(horizontal = 24.dp, bottom = 16.dp),
+                                modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

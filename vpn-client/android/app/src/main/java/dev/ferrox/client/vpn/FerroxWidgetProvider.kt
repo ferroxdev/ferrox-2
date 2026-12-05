@@ -35,6 +35,10 @@ class FerroxWidgetProvider : AppWidgetProvider() {
     private fun toggle(context: Context) {
         val client = FerroxClient.get(context)
         val state = client.state.value
+        if (state.settings.biometricLock) {
+            open(context)
+            return
+        }
         when {
             state.connection.isConnected || state.connection.isBusy -> client.disconnect()
             state.settings.tun || state.settings.mode == ProxyMode.TUN -> open(context)

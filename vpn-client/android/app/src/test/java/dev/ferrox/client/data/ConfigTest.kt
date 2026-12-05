@@ -89,6 +89,24 @@ class ConfigTest {
     }
 
     @Test
+    fun translatesPeerOnlySingBoxWireGuard() {
+        val profile = Profile(
+            name = "wg",
+            protocol = Protocol.WIREGUARD,
+            raw = """{"type":"wireguard","tag":"wg","private_key":"private","peers":[{"server":"example.com","server_port":51820,"public_key":"public"}]}""",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("wireguard", outbound["protocol"]!!.jsonPrimitive.content)
+        val settings = outbound["settings"]!!.jsonObject
+        assertEquals("private", settings["secretKey"]!!.jsonPrimitive.content)
+        val peer = settings["peers"]!!.jsonArray[0].jsonObject
+        assertEquals("public", peer["publicKey"]!!.jsonPrimitive.content)
+        assertEquals("example.com:51820", peer["endpoint"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun keepsEncodedPasswordAndColonInTrojan() {
         val profile = Profile(
             name = "trojan",

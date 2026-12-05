@@ -16,6 +16,26 @@ import org.junit.Test
 
 class ImportTest {
     @Test
+    fun importsABareHttpsHostAsAProfile() {
+        val result = importText("https://example.com")
+        assertTrue(result is ImportResult.Profiles)
+        val profile = (result as ImportResult.Profiles).profiles.single()
+        assertEquals(Protocol.HTTP, profile.protocol)
+        assertEquals("example.com", profile.address)
+    }
+
+    @Test
+    fun recognisesShadowsocks2022Links() {
+        val credentials = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("2022-blake3-aes-128-gcm:secret".toByteArray())
+        val result = importText("ss://$credentials@example.com:8388#ss2022")
+        assertTrue(result is ImportResult.Profiles)
+        val profile = (result as ImportResult.Profiles).profiles.single()
+        assertEquals(Protocol.SHADOWSOCKS2022, profile.protocol)
+        assertEquals(8388, profile.port)
+    }
+
+    @Test
     fun parsesVlessLink() {
         val link = "vless://11111111-1111-1111-1111-111111111111@example.com:443" +
             "?security=tls&type=ws&path=%2Fws#Frankfurt"

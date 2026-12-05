@@ -190,7 +190,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
                                 Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     rules.joinToString(" · ") { rule ->
-                                        "${rule.kind.label}: ${rule.value} → ${actionLabel(rule.action)}"
+                                        "${kindLabel(rule.kind)}: ${rule.value} → ${actionLabel(rule.action)}"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -229,7 +229,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(t("delete")) },
-            text = { Text("Remove the `${rule.kind.label}` rule?") },
+            text = { Text("Remove the `${kindLabel(rule.kind)}` rule?") },
             confirmButton = {
                 TextButton(onClick = {
                     client.deleteRoutingRule(rule.id)
