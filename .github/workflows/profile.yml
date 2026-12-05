@@ -92,6 +92,7 @@ jobs:
           TIER: ${{ inputs.tier }}
           PROFILE_SERVER: ${{ inputs.engine }}
           PROFILE_STRACE: "1"
+          PROFILE_TRACE: "1"
         run: |
           PROFILE_DIR="$PWD/profile" timeout --kill-after=30s 900 ./scripts/run-benchmark-matrix.sh \
             --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,sing-box \
@@ -140,4 +141,8 @@ jobs:
           for table in profile/*.strace.txt; do
             echo "## syscalls: $(basename "$table" .strace.txt)"
             cat "$table" || true
+          done >> "$GITHUB_STEP_SUMMARY"
+          for trace in profile/*.trace.txt; do
+            echo "## setup trace: $(basename "$trace" .trace.txt)"
+            head -80 "$trace" || true
           done >> "$GITHUB_STEP_SUMMARY"

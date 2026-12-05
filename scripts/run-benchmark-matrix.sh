@@ -1024,9 +1024,15 @@ PY
               exe="$(basename "$(readlink "/proc/$child/exe" 2>/dev/null)" 2>/dev/null || true)"
               [[ -z "$exe" ]] && continue
               seen="$seen$child "
-              strace -f -c -p "$child" \
-                -e trace=splice,vmsplice,tee,sendfile,read,readv,write,writev,sendto,recvfrom,sendmsg,recvmsg,ppoll,poll,epoll_wait,epoll_pwait,io_uring_enter \
-                -o "$PROFILE_DIR/$cell.cli.$exe.$child.strace.txt" &
+              if [[ "${PROFILE_TRACE:-0}" == "1" && "$exe" == "ferrox-app" ]]; then
+                strace -f -ttt -p "$child" \
+                  -e trace=connect,sendto,recvfrom,read,write,close \
+                  -o "$PROFILE_DIR/$cell.cli.$exe.$child.trace.txt" &
+              else
+                strace -f -c -p "$child" \
+                  -e trace=splice,vmsplice,tee,sendfile,read,readv,write,writev,sendto,recvfrom,sendmsg,recvmsg,ppoll,poll,epoll_wait,epoll_pwait,io_uring_enter \
+                  -o "$PROFILE_DIR/$cell.cli.$exe.$child.strace.txt" &
+              fi
             done < <(pgrep -P "$bench_pid" 2>/dev/null || true)
             sleep 0.02
           done
