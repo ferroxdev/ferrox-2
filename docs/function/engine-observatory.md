@@ -69,7 +69,7 @@ No duration is claimed: benchmarks are CI-only, and a local probe measures this 
 
 The ring's ten slots and zero allocations are `a_burst_ring_holds_the_sampling_window_and_puts_without_allocating`, which puts ten samples under `ferrox_core::alloc_count`; a per-sample buffer fails it. `a_failed_legacy_probe_keeps_the_reference_delay` publishes a failed status and reads `99999999`. `burst_settings_default_to_ten_samples_and_head` pins an empty `pingConfig`'s defaults.
 
-The two probe pairs on `ops.yml` `40883882281` (x86_64 Linux, `method-ops`, this branch): `the_front_scan_costs_every_window_it_has_already_walked` retires **35 909 345** instructions vs `the_seam_scan_costs_the_octets_it_has_not_walked`'s **1 775 408** for the same 8 KiB head in sixteen windows, answered 64 times — 0.049×, **20.2×** fewer. Neither is a gate; the gate is `an_answer_head_is_found_at_every_split_of_its_arrival`, which drives every arrival width and asserts end, kept octets and terminator, so the count reads against a scan already bit-identical.
+The two probe pairs on an `ops.yml` CI run (x86_64 Linux, `method-ops`, this branch): `the_front_scan_costs_every_window_it_has_already_walked` retires **35 909 345** instructions vs `the_seam_scan_costs_the_octets_it_has_not_walked`'s **1 775 408** for the same 8 KiB head in sixteen windows, answered 64 times — 0.049×, **20.2×** fewer. Neither is a gate; the gate is `an_answer_head_is_found_at_every_split_of_its_arrival`, which drives every arrival width and asserts end, kept octets and terminator, so the count reads against a scan already bit-identical.
 
 ## Pins
 

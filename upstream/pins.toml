@@ -176,10 +176,30 @@ note          = "Android VPN client for VLESS, REALITY, XHTTP, Cloudflare WARP, 
 
 [sources.arman-vpn-client]
 repo          = "https://github.com/armanlife/arman-vpn-client"
-rev           = "48228f9277d10067fcc231de68938d838c485694"
-topics        = "foxy, masque, h1, h2, h3, socks, go"
+rev           = "984fcea2a2380bb9f591a52d60accb70f5726a7d"
+topics        = "foxy, foxyvpn, arman, masque, h1, h2, h3, socks, go"
 default_branch = "main"
 path          = "core"
 test_enabled  = false
 ferrox_binary = ""
 note          = "the Go core of a second Firefox-VPN client: its own h1/h2/h3 MASQUE sessions, utls and a 64 KiB relay buffer. Read as the A/B comparator in foxy-relay.yml's foxy-ab job, which drives its h2/h3 session directly behind its own SOCKS server with the pass ferrox minted, so both engines dial the same edge and credential. No suite seam injects ferrox-app."
+
+[sources.foxyvpn]
+repo          = "https://github.com/Vauth/FoxyVPN"
+rev           = "c3ebf6c5abca7fdf6653e4d9d16b5b5dbcbc81a2"
+topics        = "foxy, masque, h1, h2, h3, android, relayer, split-tunnel"
+default_branch = "main"
+path          = "app"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the Android client this lane ports (v2.0.5, MIT): its FxA/Guardian account plane, remote config and relayer, edge scanner, exit check, recovery budget, traffic monitor, per-app split tunnel, quick-settings tile and widget, and service/TUN settings. Read only for the client surfaces the README matrix had no row for; no line enters this tree and no suite seam injects ferrox-app."
+
+[sources.bpb-vpn]
+repo          = "https://github.com/bia-pain-bache/BPB-VPN"
+rev           = "a50f2446b7f5931ba9a585fb8df992e565c0daf8"
+topics        = "cloudflare, worker, pages, vless, warp, chain, dns, bpb"
+default_branch = "main"
+path          = "lib"
+test_enabled  = false
+ferrox_binary = ""
+note          = "the Cloudflare serverless client and its Worker/Pages panel (v1.3.4, GPLv3): guided deployment, VLESS over Worker/Pages with domain fronting and a generated MITM CA, serverless DoH, Fake SNI + ECH, REAL Cloudflare-IP and WARP/MASQUE scanners from geo CIDRs, chain-proxy imports with optional MUX, SSH with an exit node, Tor bridges, my-IP/ISP metrics and a markdown release-notes reader. Read only; the GPLv3 tree is never copied into this MIT/Apache-2.0 source."

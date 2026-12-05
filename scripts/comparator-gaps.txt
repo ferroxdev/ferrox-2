@@ -1,5 +1,5 @@
 # Every cell where the engine under test is under another comparator's median,
-# as measured by benchmark-matrix run 42932453001 (standard, ubuntu-latest) and
+# as measured by a benchmark-matrix CI run (standard, ubuntu-latest) and
 # decided by the harness's own `deficit` flag: the whole 95% interval is below
 # 1.00x of that comparator. A new one, or one worse than its last filed ratio by
 # more than 0.10, still fails the matrix; fixing one warns until its line goes.
@@ -7,8 +7,8 @@
 # cell.json and vendor is intel, amd or apple. A row without a vendor governs
 # every host; a vendor row governs only that class and wins over the classless
 # one. The bench reads this same list, so a filed deficit does not fail the cell.
-# AnyTLS, after #244 removed the per-byte queue: run 44478024143, standard, ubuntu-latest.
-# TUIC, after #252 turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: run 44533300615, standard, ubuntu-latest.
+# AnyTLS, after an earlier change removed the per-byte queue: a CI run, standard, ubuntu-latest.
+# TUIC, after an earlier change turned the client lane's batched send on and stopped GRO coalescing reads its reader takes one at a time: a CI run, standard, ubuntu-latest.
 tuic-raw-up-1--srv-ferrox|sing-box|0.85|204
 tuic-raw-up-1--srv-sing-box|sing-box|0.95|204
 tuic-raw-down-8--srv-ferrox|sing-box|0.51|261
@@ -38,13 +38,13 @@ vless-raw-mixed-8--srv-xray-core|sing-box|0.69|359
 vless-raw-routed-down-8--srv-ferrox|sing-box|0.72|359
 vless-raw-routed-down-8--srv-xray-core|sing-box|0.82|359
 vless-raw-udp-8--srv-ferrox|xray-rust|0.92|359
-# Run 46275330071 (59e650aa) lifted up-1 against ferrox's own server to 0.94x sing-box and
+# A CI run (59e650aa) lifted up-1 against ferrox's own server to 0.94x sing-box and
 # 1.64x xray-rust, so both lines are gone.
 # WireGuard's remaining deficits are against sing-box's kernel-TCP upload client and its
 # duplex cell; ferrox is best on every download row and on four of nine priced rows.
-# Measured by run 43127254767. The duplex cell is bimodal in both trees: main (43231758915)
-# split 183-194 in five repeats and 53-102 in four, this branch (43234775695) 179-260 in
-# four and 100-115 in five, at the same CPU per GiB; the file holds the slow mode.
+# Measured by a CI run. The duplex cell is bimodal in both trees: main split 183-194 in five
+# repeats and 53-102 in four, this branch split 179-260 in four and 100-115 in five, at the same
+# CPU per GiB; the file holds the slow mode.
 wireguard-raw-duplex-8--srv-sing-box|sing-box|0.36|1214
 wireguard-raw-up-1--srv-ferrox|sing-box|0.86|1214
 wireguard-raw-up-1--srv-sing-box|sing-box|0.71|1214

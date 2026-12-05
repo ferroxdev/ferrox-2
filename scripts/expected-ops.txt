@@ -25,7 +25,7 @@
 # loopback test to the same ferrox-app bin, putting back the 13 Ir that
 # 3c878f5's took out; quic.rs untouched.
 
-# Re-blessed by the 1.100.0 migration (ops.yml run 45682374422): the measured
+# Re-blessed by the 1.100.0 migration (the CI ops run): the measured
 # paths are unchanged except for edition-2024 let-chains and import order, so
 # the moves are the compiler's codegen and thin-LTO layout. The largest are
 # multi_payload_probe (+49152, 12 per cap) and merged_hello_probe (+24575,
@@ -178,56 +178,53 @@ append_pem 562
 # the five decisions still walk 4096 times.
 # Re-blessed 51893352 by the grpc re-base: the tls version bounds (#1555) shift
 # this probe's thin-LTO frame back to the pre-ech 51893352; dns.rs is untouched
-# and the five decisions still walk 4096 times. ops.yml run 43329638157.
+# and the five decisions still walk 4096 times. The CI ops run.
 # Re-blessed 51893238 on p2-socks: the SOCKS address and datagram writes move this
 # probe back under the grpc re-base; dns.rs is untouched and the five decisions
-# still walk 4096 times. ops.yml run 43344587778.
+# still walk 4096 times. The CI ops run.
 # Measured with Rust 1.100.0, Ubuntu 24.04, glibc 2.39 and Valgrind 3.22.0;
 # the identical binary reproduces CI in that userspace; other profiling userspaces differ.
-# Re-blessed 51893400 on main 96d147c9: the carried vless-encryption layout moved it; dns.rs is untouched. ops.yml run 43373102520.
+# Re-blessed 51893400 on main 96d147c9: the carried vless-encryption layout moved it; dns.rs is untouched. The CI ops run.
 # Re-blessed 51893238 by the cover re-base: the in-place cover shifts this
 # probe's frame back; dns.rs is untouched and the five decisions still walk
-# 4096 times. ops.yml run 43378506875.
+# 4096 times. The CI ops run.
 # Re-blessed 51893360 on e12773a6 with the clean-target ops job: an empty target
 # (cache-targets: false) reproduces this frame, as the cached runs did; dns.rs is
-# untouched and the five decisions still walk 4096 times. ops.yml run 43430333461.
+# untouched and the five decisions still walk 4096 times. The CI ops run.
 # The audit's added code moved this frame back to the e12773a6 pair: dns.rs is untouched
-# and the five decisions still walk 4096 times. ops.yml run 43548610074.
+# and the five decisions still walk 4096 times. The CI ops run.
 # Re-blessed 51893198 by p2-kcp-mkcp: the receive guard, the rejected-payload
 # recycle and their witness tests move the same ferrox-core test binary's
 # thin-LTO layout; dns.rs is untouched and the five decisions still walk 4096
-# times. ops.yml run 43603010310.
+# times. The CI ops run.
 # Re-blessed 51893400 by the ferrox-core re-land (#38, #39): the added modules moved this
 # test binary's thin-LTO layout by forty instructions; dns.rs is untouched and the five
-# decisions still walk 4096 times. ops.yml run 43806222498.
+# decisions still walk 4096 times. The CI ops run.
 # Re-blessed 52343912 by main's SOCKS guards and mux header initialization
 # (aa2db45, feb11e7): the added code moved this test binary's thin-LTO layout;
-# dns.rs is untouched and the five decisions still walk 4096 times. ops.yml run
-# 44015809956.
+# dns.rs is untouched and the five decisions still walk 4096 times. The CI ops run.
 # Re-blessed 51147718 by math-slice-2 on main f5fcfc2a: dns.rs packs a query
 # into one buffer, reads its question type and its answer fields through one
 # bounds check, and writes the reply header in one append; the five decisions
-# still walk 4096 times and do strictly less work. ops.yml run 46688802253.
+# still walk 4096 times and do strictly less work. The CI ops run.
 # Re-blessed 51147698 by math-30: main's 2af17e4d changes the EDNS extended
 # rcode byte from 0xfe to 0xe0, and the decide probe follows 20 fewer
-# instructions; dns.rs is otherwise this slice's base. ops.yml run 46761128343.
+# instructions; dns.rs is otherwise this slice's base. The CI ops run.
 # Re-blessed 50869170 by math-31: dns::ip_answer writes the header and counts
 # the answers it packs in one walk, so the decide probe's reply build drops the
-# separate filter().count() pass; the bytes are unchanged. ops.yml run 46781184182.
+# separate filter().count() pass; the bytes are unchanged. The CI ops run.
 # Re-blessed 50557894 by math-31: rebased onto f5bc09a1, whose qclass CWE fix
 # changes the decide probe's parse; the one-pass answer is already in the row
-# above. ops.yml run 46788408768.
+# above. The CI ops run.
 # Re-blessed 50557874 by the math-34 app-side probes: the dns parse is unchanged
 # (its own file is identical to fa4fd523), but the shared ferrox-app test binary
 # carries four new probe modules and the xhttp/xdrive/warp call-site edits, and
-# thin-LTO moves this row by 20 Ir. Same bytes, same draws, same writes. ops.yml
-# run 46943027194.
+# thin-LTO moves this row by 20 Ir. Same bytes, same draws, same writes. The CI ops run.
 # Re-blessed 50557894 by math-39's finalmask probe reset: dns.rs is untouched,
-# and the shared ferrox-core test binary's thin-LTO frame moves 20 Ir. ops.yml
-# run 47312765457.
+# and the shared ferrox-core test binary's thin-LTO frame moves 20 Ir. The CI ops run.
 # Re-blessed 50557874 by math-41's header packing: dns.rs is untouched, and the
 # shared ferrox-core test binary's thin-LTO frame moves 20 Ir the other way.
-# ops.yml run 47419180782.
+# The CI ops run.
 ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557874 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
@@ -247,8 +244,8 @@ ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_n
 # caller buffer's length once instead of matching the Option per frame, and one
 # at/next pair advances the cursor where two dot updates stood. The probe drops
 # 4608 (14.9%); the frames, commands and bytes are unchanged.
-# Re-blessed 26304 by the PR 31/44 landing (e92912b) on main, not by this
-# branch: the probe measures that tree's frame walk. ops.yml run 44245430676.
+# Re-blessed 26304 by an earlier landing (e92912b) on main, not by this
+# branch: the probe measures that tree's frame walk. The CI ops run.
 ferrox_app::vision::tests::Fake::pump 26304 vision::tests::the_frame_parser_probe_costs_the_walk_and_nothing_else
 
 # Blessed 1170 by the mux rendezvous: the domain arm compares the host against
@@ -260,7 +257,7 @@ ferrox_app::vision::tests::Fake::pump 26304 vision::tests::the_frame_parser_prob
 # The stats landing (#1722) split the parser into `decode_trojan_request_index`; the
 # wrapper is inlined, so the row names the index frame the probe leaves.
 # Re-blessed 1292 by the proxy landings on main (a737c11, 4f4658a, ce26e56),
-# not by this branch: main's own ops is red on this row. ops.yml run 44245430676.
+# not by this branch: main's own ops is red on this row. The CI ops run.
 proxy::decode_trojan_request_index 1285 proxy::tests::the_trojan_header_costs_two_reads_not_seven
 
 # Blessed 73251 by grpc-common-varint: the probe's one-byte varints and sub-128
@@ -271,9 +268,9 @@ proxy::decode_trojan_request_index 1285 proxy::tests::the_trojan_header_costs_tw
 grpc::tests::the_envelope_and_the_hunk_cost_their_loops_and_nothing_else 73251 grpc::tests::the_envelope_and_the_hunk_cost_their_loops_and_nothing_else
 # The wide probe reads the 16375-byte envelope and Hunk a relay read carries,
 # where both lengths take two bytes. Blessed 332283 by grpc-read-straight
-# (ops.yml run 43313013240): 4096 two-byte Hunk lengths of 16375 take the
+# (the CI ops run): 4096 two-byte Hunk lengths of 16375 take the
 # straight read, against 430587
-# for the field walk in run 43298148854, so 98304 (22.8%) came out. The fast
+# for the field walk in a CI run, so 98304 (22.8%) came out. The fast
 # read is compiled only into the wide monomorph, so the one-byte row above
 # keeps its 73251 walk.
 grpc::tests::the_wide_envelope_and_the_hunk_cost_their_length_and_nothing_else 332295 grpc::tests::the_wide_envelope_and_the_hunk_cost_their_length_and_nothing_else
@@ -285,7 +282,7 @@ grpc::tests::the_wide_envelope_and_the_hunk_cost_their_length_and_nothing_else 3
 grpc::tests::direct_write_probe 102414 grpc::tests::the_direct_write_costs_the_second_byte_and_nothing_else
 # Blessed 147461 by grpc-multi-payload-fit: the multi writer's payload fit was a
 # one-byte walk; the closed form lands on the same payload with two length
-# lookups. The walk reads 311301 on the same probe (run 43408759589), so 163840
+# lookups. The walk reads 311301 on the same probe (a CI run), so 163840
 # (52.6%) came out; the chosen payload is equal at every cap 8..=70000 and the
 # bytes, frames and window splits are unchanged.
 grpc::tests::multi_payload_probe 196613 grpc::tests::the_multi_payload_fixed_point_costs_less_than_the_walk
@@ -317,12 +314,11 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # row's multi-slice branch; psiphon_shadowsocks.rs is untouched.
 # The rebase onto 4d472b16 takes the 8192 back out of that branch: the h3 xhttp,
 # browser-dialer and finalmask merges join the same bin; psiphon_shadowsocks.rs
-# is untouched. ops.yml run 43555173581.
+# is untouched. The CI ops run.
 # The rebase onto 72406110 puts the 8192 back in: the GSO read and the psiphon
-# timeouts join the same bin; psiphon_shadowsocks.rs is untouched. ops.yml run
-# 43558930890.
-# Retired as a gate: one tree measured 47475578 (ops.yml run 43704006483, on
-# 73d2d9652) and 47483770 (run 43706561000, on 73d2d9652 plus documentation
+# timeouts join the same bin; psiphon_shadowsocks.rs is untouched. The CI ops run.
+# Retired as a gate: one tree measured 47475578 (the CI ops run, on
+# 73d2d9652) and 47483770 (a CI run, on 73d2d9652 plus documentation
 # only), the same 8192 the row's history above tracks. The 8192 is two
 # instructions per write in the multi-slice branch, so the probe follows each
 # build's memcpy path, not a change in `write_slices`; a number two runs of one
@@ -336,34 +332,33 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # Re-blessed 47621538 by p2-ech: the in-place HPKE seal and its witness test
 # change the same ferrox-app bin's layout; psiphon_shadowsocks.rs is untouched.
 # Re-blessed 47621526 by the grpc wide read: the straight read changes the same
-# ferrox-app bin's layout; psiphon_shadowsocks.rs is untouched. ops.yml run
-# 43329638157.
+# ferrox-app bin's layout; psiphon_shadowsocks.rs is untouched. The CI ops run.
 # Re-blessed 47621538 on p2-socks: the SOCKS address and datagram writes move this
 # probe forward under the grpc wide read; psiphon_shadowsocks.rs is untouched.
-# ops.yml run 43344587778.
-# Re-blessed 47621526 on main 96d147c9: the carried vless-encryption layout moved it; psiphon_shadowsocks.rs is untouched. ops.yml run 43373102520.
+# The CI ops run.
+# Re-blessed 47621526 on main 96d147c9: the carried vless-encryption layout moved it; psiphon_shadowsocks.rs is untouched. The CI ops run.
 # Re-blessed 47621538 by the cover re-base: the same frame shift in the
-# ferrox-app bin; psiphon_shadowsocks.rs is untouched. ops.yml run 43378506875.
+# ferrox-app bin; psiphon_shadowsocks.rs is untouched. The CI ops run.
 # Re-blessed 47621526 on e12773a6 with the clean-target ops job: the same frame
 # shift in the ferrox-app bin, reproduced from an empty target; psiphon_shadowsocks.rs
-# is untouched. ops.yml run 43430333461.
+# is untouched. The CI ops run.
 # The same added code moved this ferrox-app frame back to the e12773a6 pair;
-# psiphon_shadowsocks.rs is untouched. ops.yml run 43548610074.
+# psiphon_shadowsocks.rs is untouched. The CI ops run.
 # Re-blessed 47621538 by p2-kcp-mkcp: the KCP receive path and its witness tests
 # link into the same ferrox-app bin, moving its thin-LTO layout;
-# psiphon_shadowsocks.rs is untouched. ops.yml run 43603010310.
+# psiphon_shadowsocks.rs is untouched. The CI ops run.
 # Re-blessed 47810162 by the KCP sockopt and ack-batch tests: the added code
 # links into the same ferrox-app bin, moving its thin-LTO layout;
-# psiphon_shadowsocks.rs is untouched. ops.yml run 43968877918.
+# psiphon_shadowsocks.rs is untouched. The CI ops run.
 # Re-blessed 47810192 on main df177ae: the rebase moved the same ferrox-app
 # thin-LTO layout another thirty instructions; psiphon_shadowsocks.rs is
-# untouched. ops.yml run 43989485702.
+# untouched. The CI ops run.
 # Re-blessed 49775923 on 9725582 by the QUIC send-buffer pass: the same
 # ferrox-app thin-LTO layout moved 349 instructions; psiphon_shadowsocks.rs
-# is untouched. ops.yml run 45014795044.
+# is untouched. The CI ops run.
 # Re-blessed 49816888 by math-30: main's 2af17e4d changes the psiphon broker and
 # its tests, and the same ferrox-app thin-LTO layout moved the flattened write
-# 4109 instructions; psiphon_shadowsocks.rs is untouched. ops.yml run 46761128343.
+# 4109 instructions; psiphon_shadowsocks.rs is untouched. The CI ops run.
 ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49816888 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
 # The fused size-line walk: 256 turns over a twelve-byte line, the first digit
 # changed each turn so the call is not hoisted. The hex run is parsed in place
@@ -378,38 +373,36 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # Re-blessed from 317726 by main's finalmask range fix (aa2db45) and xmc write
 # and length contracts (7678f98): the zero delay still selects the low bound and
 # the cuts are unchanged, while the widened span and the added code moved this
-# test binary's thin-LTO layout. ops.yml run 44009241010.
+# test binary's thin-LTO layout. The CI ops run.
 # Re-blessed 345889 by the sni-mode branch in `Fragment::write`: the width path
 # still answers 256 * whole.len and draws the same cuts, while the extra arm
-# moved this test binary's thin-LTO layout. ops.yml run 44032106261.
+# moved this test binary's thin-LTO layout. The CI ops run.
 # Re-blessed 348194 by the hello gate: 256 turns now test `hello_done` and ask
 # `hello_shape` once before the dispatch, so the cuts, the gather and the bytes
 # are unchanged and the probe still resets both counters per turn. The probe
-# times one hello per stream, as the gate intends. ops.yml run 44120794571.
+# times one hello per stream, as the gate intends. The CI ops run.
 # Re-blessed 349989 by `hello_skip`, the counter that keeps a forwarded record's
 # continuation out of the cutter: one branch per turn, no new draw, copy or
-# write, and the probe still resets every counter it uses. ops.yml run
-# 44130371666.
+# write, and the probe still resets every counter it uses. The CI ops run.
 # Re-blessed 347940 by two removals in the hello path: the gate hands the parsed
 # record length to the cutter instead of asking `hello_shape` twice, and the
 # label cuts are shifted and filtered in their own vec instead of collected into
 # a second one. Eight instructions and one allocation fewer per hello, same
-# bytes, same draws, same writes. ops.yml run 44215224558.
+# bytes, same draws, same writes. The CI ops run.
 # Re-blessed 347421 after the decoy scan moved out of the merged path and the
 # branch rebased onto ce26e56: 256 hellos, 10 instructions fewer than the 349989
-# the hello gate left, same bytes, same draws, same writes. ops.yml run
-# 44245430676.
+# the hello gate left, same bytes, same draws, same writes. The CI ops run.
 # Re-blessed 382492 after d962a310 added the zero-width hello cut skip (an empty
 # record is refused): the same 256 hellos now run the `to == from` test and the
 # segment bump on every cut, same bytes, same draws, same writes. The row was
-# 371996 from b5b89423; this is the audit fix's own cost. ops.yml run 46924866804.
+# 371996 from b5b89423; this is the audit fix's own cost. The CI ops run.
 # Re-blessed 382748 by math-36: the vless hex table and the foxy link plain
 # fast path join the same ferrox-core test binary, so thin LTO places the probe
 # one Ir a turn (256 total) further on; finalmask.rs is untouched and the probe
 # still answers 256 * hello length.
 # Re-blessed 381464 by math-39: the duplicate gathered write is gone and each
 # round resets the probe state, so the same 256 turns retire 1284 fewer
-# instructions. ops.yml run 47312765457.
+# instructions. The CI ops run.
 ferrox_core::finalmask::tests::merged_hello_probe 381464 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
@@ -419,7 +412,7 @@ ferrox_core::finalmask::tests::merged_hello_probe 381464 finalmask::tests::the_m
 # writer's bytes.
 # Re-blessed 895 by main's SOCKS name-length guards (#145): the assert in
 # `Target::Name` adds six instructions over the oracle's six lines, and every
-# byte still matches the pinned Go writer. ops.yml run 44015809956.
+# byte still matches the pinned Go writer. The CI ops run.
 ferrox_core::socks::request 895 socks::tests::the_client_writes_the_bytes_the_pinned_go_writes
 # The sealed record write: 256 turns over a four-part Vision frame (uuid, five-byte
 # head, seven 8 KiB payload records, trailer) through an AES engine and a discard
@@ -428,11 +421,11 @@ ferrox_core::socks::request 895 socks::tests::the_client_writes_the_bytes_the_pi
 # Re-blessed from 50871336 by the KCP sockopt and ack-batch tests: the added code
 # links into the same ferrox-core test binary, moving its thin-LTO layout;
 # vless_encryption.rs is untouched and the seal still copies only the two
-# crossing records. ops.yml run 43968877918.
+# crossing records. The CI ops run.
 # Re-blessed to 50874900 on main df177ae by the KCP sockopt and ack-batch tests:
 # the rebase moved the same ferrox-core test binary's thin-LTO layout again;
 # vless_encryption.rs is untouched and the seal still copies only the two
-# crossing records. ops.yml run 43989485702.
+# crossing records. The CI ops run.
 ferrox_core::vless_encryption::tests::sealed_write_probe 50877299 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
 # The mux decode probe: 4096 decodes of one fixed New/domain frame, so the row
 # prices the frame walk and nothing else. The probe branch built from origin/main
@@ -441,19 +434,18 @@ ferrox_core::vless_encryption::tests::sealed_write_probe 50877299 vless_encrypti
 # then let `decode` ask the target alone for the UDP identity instead of also
 # requiring DATA, reading 610304 (149 a call). Every status, option and target
 # shape is held by the decoder's own sweep, so the bytes do not move.
-# Re-blessed by that fix in ops.yml run 44009241010.
+# Re-blessed by that fix in the CI ops run.
 ferrox_core::mux::decode 610304 mux::tests::the_decode_probe_costs_the_frame_walk_and_nothing_else
 # The two encode probes landed with the decode change, so these rows are the
 # code they found, not a before/after pair: the first attempt to fuse the fixed
 # head and skip `clear`/`reserve` measured 884736 and 409600, 2 and 4 Ir a call
 # dearer than these, and was reverted rather than blessed. Main's header
 # initialization (feb11e7) made `encode_header_into` a frame: the probe reads
-# 507904 (124 a call), the zero fill the safe form added, in ops.yml run
-# 44015809956.
+# 507904 (124 a call), the zero fill the safe form added, in the CI ops run.
 ferrox_core::mux::Outgoing::encode_into 876544 mux::tests::the_frame_probe_costs_the_metadata_and_payload_write_and_nothing_else
 ferrox_core::mux::Outgoing::encode_header_into 507904 mux::tests::the_header_probe_costs_the_metadata_write_and_nothing_else
 # The tun render had no blessed row: this is the first, 691 for the v4 and v6
-# gso renders in ops.yml run 44345699821 that named the number as UNBLESSED.
+# gso renders in the CI ops run that named the number as UNBLESSED.
 # Not a before/after pair -- the pseudo-header scratch buffer and the vector
 # kernel's setup on a four-octet address had already gone when it was taken.
 ferrox_app::tun::render_tcp_headers_ip 691 tun::tests::a_gso_frame_carries_the_folded_pseudo_sum

@@ -73,7 +73,7 @@ The 50 cases are the 31 presets plus the 19 names that alias onto them, so the a
 
 ## Time
 
-CI's `benchmark-matrix` vision reality cell carries a fingerprint and times the shaped client. Run `40033337593` on linux-x86_64, three repeats, measured `vless-vision-reality-raw-down-8` at 1040 MiB/s behind the ferrox server and 1163 MiB/s behind xray-core's, a **5.53x** client-leg ratio and a **1.03x** server-leg ratio; both cells passed the workload gate. The TLS vision cell carries no fingerprint and measures the stock rustls client, so it is not this method's rate. The counts block gates the operations removed — a warm relayed record takes no heap, a carrier record stages no plaintext, and a TLS 1.2 GCM record moves none — but a copy count is not a duration. Durations come only from CI runners.
+CI's `benchmark-matrix` vision reality cell carries a fingerprint and times the shaped client. A CI run on linux-x86_64, three repeats, measured `vless-vision-reality-raw-down-8` at 1040 MiB/s behind the ferrox server and 1163 MiB/s behind xray-core's, a **5.53x** client-leg ratio and a **1.03x** server-leg ratio; both cells passed the workload gate. The TLS vision cell carries no fingerprint and measures the stock rustls client, so it is not this method's rate. The counts block gates the operations removed — a warm relayed record takes no heap, a carrier record stages no plaintext, and a TLS 1.2 GCM record moves none — but a copy count is not a duration. Durations come only from CI runners.
 
 ## What we removed
 

@@ -1,12 +1,12 @@
 # The method matrix this core must carry
 
-This is **not** a method page. A method page under `docs/function/` carries the four counts, the `graph TD` of the data path and the `## Time` section for something this tree *implements*, and `scripts/check-method-docs.sh` is its gate. This file is the other half: **which** methods this tree carries, which it refuses by name, and for each row where at least one of the four pinned reading copies proves the method exists in the world this core has to drop into.
+This is **not** a method page. A method page under `docs/function/` carries the counts, the `graph TD` of the data path and the `## Time` section for something this tree *implements*, and `scripts/check-method-docs.sh` is its gate. This file is the other half: **which** methods this tree carries, which it refuses by name, and for each row where at least one of the pinned reading copies proves the method exists in the world this core has to drop into.
 
 `scripts/check-method-superset.sh` is the checker, and it runs in `./scripts/check.sh`. It enforces three things and nothing else:
 
 1. every row names a state from a closed vocabulary, a layer, at least one reference path that exists, and a note;
 2. **every method this tree already carries has a row** — every `Support::Implemented` method string in `crates/ferrox-core/src/vless.rs` (above `#[cfg(test)]`) and every page under `docs/function/`;
-3. **every method any of the four pinned trees carries has a row** — every directory in `xray-core/proxy`, `xray-core/transport/internet`, `sing-box/protocol`, `sing-box/transport`, `xray-rust/crates`, `zeronet/crates`, plus `zeronet/bench/hotpath`, `xray-rust/fuzz` and `zeronet/fuzz`, is cited by at least one row's references.
+3. **every method any of the catalogued trees carries has a row** — every directory in `xray-core/proxy`, `xray-core/transport/internet`, `sing-box/protocol`, `sing-box/transport`, `xray-rust/crates`, `zeronet/crates`, plus `zeronet/bench/hotpath`, `xray-rust/fuzz` and `zeronet/fuzz`, is cited by at least one row's references.
 
 Rules 2 and 3 together are the superset claim, and they are what makes a rewrite safe: the matrix cannot shrink in either direction without a gate going red. A row that moves from `planned` to `implemented` is either a `docs/function` page with counts, or it is not implemented.
 
@@ -16,7 +16,7 @@ The shared protocol in `crates/ferrox-prompt/prompts.md` states it as "a superse
 
 - **The ways**: xray-core is the drop-in target, so every protocol tag, every transport tag, every security key and every `app/` app it accepts is a row. sing-box, xray-rust and ZeroNet are then read for what *they* carry that xray-core does not — AnyTLS, ShadowTLS, Snell, SSH, Naive, TUIC, Tailscale, Tor, OpenVPN/OpenConnect, selectors/urltest, MASQUE as an endpoint, the `finalmask` and `zero-evasion` obfuscation families — and each of those becomes a row too. That is the direction where a core ends up *narrower* than the thing it replaces, which is the failure a drop-in exists to avoid.
 - **The code**: no upstream line enters this tree. A row is a *target*, not a port. Learn where the reference puts each byte, then write the smaller, cheaper, bit-identical thing, and prove it the way everything else here is proved. `upstream/` is a reading copy: it proves what exists, never what to write.
-- **A superset is not an obligation to implement.** `not-scheduled` is an honest state: it says the four trees carry it, this tree does not, and nothing in this tree pretends otherwise. `refused` is a deliberate no with a reason, the way `Carrier::Masque` and `TransportKind::Xdrive` refuse today. What is forbidden is a method that parses to nothing — `TransportKind::Other` with `"unknown type: parses, transport not scheduled"` is exactly that, and it is why rows exist for `tuic`, `anytls`, `shadowtls`, `snell`, `ssh` and `naive` (README table A row 23).
+- **A superset is not an obligation to implement.** `not-scheduled` is an honest state: it says the catalogued trees carry it, this tree does not, and nothing in this tree pretends otherwise. `refused` is a deliberate no with a reason, the way `Carrier::Masque` and `TransportKind::Xdrive` refuse today. What is forbidden is a method that parses to nothing — `TransportKind::Other` with `"unknown type: parses, transport not scheduled"` is exactly that, and it is why rows exist for `tuic`, `anytls`, `shadowtls`, `snell`, `ssh` and `naive` (README table A row 23).
 
 ## The matrix
 
@@ -126,6 +126,7 @@ The shared protocol in `crates/ferrox-prompt/prompts.md` states it as "a superse
 | engine-discovery | engine | planned | upstream/zeronet/crates/zero-discovery | feeds, link sorting, WARP registration |
 | engine-chaining | engine | implemented | upstream/zeronet/crates/zero-runtime, docs/function/engine-chaining.md, README.md | sing-box `detour` and xray `dialerProxy` normalise to one cycle-checked hop graph; LxBox ordered `type: chain` lists flatten a leading nested chain, refuse missing, self, duplicate, cyclic and non-first nesting, and dial each TCP hop while UDP rides the named hop |
 | surface-cli | surface | implemented | upstream/xray-rust/crates/xray-cli, upstream/zeronet/crates/zray-cli | `run -c`, `check`, parser tooling |
+| tls-tool | surface | implemented | upstream/xray-core/main/commands/all/tls, crates/ferrox-app/src/tls_tool.rs, docs/function/tls-tool.md | README's `docs/function` table: the `tls cert`/`hash`/`ping`/`ech` tools share the reference's parsers and wire shapes; counts live on the page |
 | surface-ffi | surface | planned | upstream/xray-rust/crates/xray-ffi, upstream/zeronet/crates/zray-mobile | C ABI and JNI with panic containment |
 | surface-bench | surface | implemented | upstream/xray-rust/crates/xray-bench, upstream/zeronet/bench/hotpath, crates/ferrox-bench | counting gates and comparators |
 | surface-tui | surface | not-scheduled | upstream/zeronet/crates/zeronet-tui | a desktop UI is not a core |

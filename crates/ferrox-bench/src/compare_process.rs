@@ -2709,7 +2709,7 @@ mod tests {
     /// The window a cell may spend measuring is bounded by the CI job that runs it: a job cut off at its timeout prints no verdict and uploads no bundle, which is exactly what a per-measure budget of 240s did to macos-15 `vless-raw-duplex-8` - the cell ran 04:47:09 to 05:16:55 of a 30-minute job and was cancelled mid-run. The grid now runs both server passes in that job, so the bound doubles.
     #[test]
     fn the_cell_window_leaves_room_for_the_job_timeout_the_matrix_declares() {
-        // What the job spends outside the harness. Measured on the macos-15 duplex-8 cell of run 39194705301: 27s from `Set up job` to the cell step, 4s from the step's end to `Complete job`, rounded up.
+        // What the job spends outside the harness. Measured on the macos-15 duplex-8 cell: 27s from `Set up job` to the cell step, 4s from the step's end to `Complete job`, rounded up.
         const CELL_JOB_STEPS: Duration = Duration::from_secs(60);
         const SERVER_PASSES: u32 = 2;
         let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
