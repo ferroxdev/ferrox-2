@@ -132,15 +132,12 @@ impl Client {
         let result = self.dial_once(host, port, proxy);
         {
             let mut state = lock(&self.dial_state);
-            match &result {
-                Ok((_, sni)) => {
-                    state.replay = Some(sni.clone());
-                    state.failed_until = None;
-                }
-                Err(_) => {
-                    state.replay = None;
-                    state.failed_until = Some(Instant::now() + FAILURE_COOLDOWN);
-                }
+            if let Ok((_, sni)) = &result {
+                state.replay = Some(sni.clone());
+                state.failed_until = None;
+            } else {
+                state.replay = None;
+                state.failed_until = Some(Instant::now() + FAILURE_COOLDOWN);
             }
         }
         result.map(|(stream, _)| stream)

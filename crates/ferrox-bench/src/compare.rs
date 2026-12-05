@@ -89,23 +89,7 @@ pub fn compare_offline(link: &VlessLink) -> String {
         );
     }
 
-    s.push_str("\n| upstream | pinned rev | suite |\n");
-    s.push_str("|---|---|---|\n");
-    for (name, rev, suite) in pinned_sources() {
-        let short = rev.chars().take(7).collect::<String>();
-        let suite_cell = if suite.is_empty() {
-            "—".to_owned()
-        } else {
-            suite
-        };
-        let _ = writeln!(
-            s,
-            "| {} | `{}` | {} |",
-            escape_cell(&name),
-            escape_cell(&short),
-            escape_cell(&suite_cell)
-        );
-    }
+    write_pinned_table(&mut s);
 
     s.push_str("\n| core | vless-tcp-reality-vision | live throughput |\n");
     s.push_str("|---|---|---|\n");
@@ -127,6 +111,26 @@ pub fn compare_offline(link: &VlessLink) -> String {
     s.push_str("| zeronet/zray | empty: ferrox-app tracks its app surface on ferrox-core; built from pin in compare.yml | empty: needs FERROX_LIVE=1 + secret |\n");
     s.push_str("\n> Credentials (uuid, pbk, sid, host) are never printed. A live column\n> appears only when CI is given a working config as a secret and\n> `FERROX_LIVE=1`; otherwise every live cell stays empty with its reason.\n");
     s
+}
+
+fn write_pinned_table(s: &mut String) {
+    s.push_str("\n| upstream | pinned rev | suite |\n");
+    s.push_str("|---|---|---|\n");
+    for (name, rev, suite) in pinned_sources() {
+        let short = rev.chars().take(7).collect::<String>();
+        let suite_cell = if suite.is_empty() {
+            "—".to_owned()
+        } else {
+            suite
+        };
+        let _ = writeln!(
+            s,
+            "| {} | `{}` | {} |",
+            escape_cell(&name),
+            escape_cell(&short),
+            escape_cell(&suite_cell)
+        );
+    }
 }
 
 fn pinned_sources() -> Vec<(String, String, String)> {
