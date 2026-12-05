@@ -167,7 +167,7 @@ fn create_temp(temporary: &std::path::Path) -> Result<std::fs::File, String> {
             Err(error) => return Err(format!("create temporary state file: {error}")),
         }
     }
-    let Some(mut file) = opened else {
+    let Some(file) = opened else {
         return Err("create temporary state file: the path stayed occupied".to_owned());
     };
     #[cfg(unix)]
