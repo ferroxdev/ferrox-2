@@ -193,6 +193,9 @@ impl Front {
                 "no local listener is enabled",
             ));
         }
+        let socks_port = socks.as_ref().map_or(0, |(_, port)| *port);
+        let http_port = http.as_ref().map_or(0, |(_, port)| *port);
+        let mixed_port = mixed.as_ref().map_or(0, |(_, port)| *port);
         let stop = Arc::new(AtomicBool::new(false));
         let meter = Arc::new(Meter::default());
         let mut threads = Vec::with_capacity(3);
@@ -212,9 +215,9 @@ impl Front {
             }
         }
         Ok(Self {
-            socks_port: socks.map_or(0, |(_, port)| port),
-            http_port: http.map_or(0, |(_, port)| port),
-            mixed_port: mixed.map_or(0, |(_, port)| port),
+            socks_port,
+            http_port,
+            mixed_port,
             stop,
             meter,
             threads,

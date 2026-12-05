@@ -1839,12 +1839,9 @@ impl Controller {
         mixed_port.setFrame(rect(340.0, 372.0, 140.0, 26.0));
 
         let enabled_button = |title: &str, frame: NSRect| {
-            let button = NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(title),
-                None,
-                None,
-                mtm,
-            );
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+            };
             button.setButtonType(NSButtonType::Switch);
             button.setState(NSControlStateValueOn);
             button.setFrame(frame);
