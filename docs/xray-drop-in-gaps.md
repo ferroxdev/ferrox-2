@@ -95,8 +95,10 @@ These are rows the matrix marks partial or that code shows are incomplete:
 
 - **finalmask.** Shipped: `fragment`, `filter`, `sudoku`, `header-custom`, `xmc`
   on TCP (`config.rs:2516`–`2538`), and `salamander`, `filter`, `mkcp-legacy`
-  on UDP/KCP (`config.rs:2323`–`2346`); `realm` rides hysteria's rendezvous.
-  Missing xray types: **`noise`**, **`udphop`**, **`xdns`**, **`xicmp`**.
+  on UDP/KCP (`config.rs:2323`–`2346`); `realm` rides hysteria's rendezvous,
+  and `udphop` is a client-only KCP/masque stage (`crates/ferrox-core/src/kcp/hop.rs`,
+  `crates/ferrox-app/src/quic.rs:2872`). Missing xray types: **`noise`**, **`xdns`**,
+  **`xicmp`**.
   Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
@@ -194,8 +196,11 @@ Each item names the checker that proves it:
 2. **Reconciled: the prose and the protobuf table.** Checker:
    `scripts/check-method-superset.sh`, the `xray_pb.rs` tun tests and the
    `transport_internet.go` removed-feature verdict; no work remains.
-3. **finalmask `noise`, `udphop`, `xdns`, `xicmp`.** Checker: a config test that
-   accepts each and a wire test against the reference.
+3. **finalmask `noise`, `xdns`, `xicmp`.** `udphop` ships as a client-only
+   KCP/masque stage; its checker is
+   `ferrox-app-config::tests::a_udphop_stage_parses_its_modes_interval_and_destinations`
+   plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
+   with reference conformance in CI.
 4. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
 5. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
 6. **CLI utility subcommands.** `uuid`, `base64`, `mldsa65`, `mlkem768`,

@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::config::Config;
+use super::hop::{Hop, HopSpec};
 
 /// The room a datagram is received into: the largest a KCP datagram can be.
 const DATAGRAM_MAX: usize = 65_536;
@@ -54,16 +55,45 @@ fn datagram_room() -> Vec<u8> {
     vec![0u8; DATAGRAM_MAX]
 }
 
+/// The socket a client dial sends and reads through: one fixed flow, or a
+/// `udphop` schedule that moves the source and/or destination.
+enum ClientSock {
+    Plain(UdpSocket),
+    Hop(Arc<Hop>),
+}
+
+impl ClientSock {
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(sock) => sock.send(data).map(|_| ()),
+            Self::Hop(hop) => hop.send(data).map(|_| ()),
+        }
+    }
+}
+
 /// Every conversation to one remote shares one UDP socket and one feed thread; the server keys
 /// sessions by `(source, conversation)`, so the source port is the outbound's, not the flow's.
 struct ClientSocket {
-    sock: UdpSocket,
+    sock: ClientSock,
     local: SocketAddr,
     remote: SocketAddr,
     config: Config,
     sessions: Mutex<HashMap<u16, Weak<Connection>>>,
     live: AtomicU16,
     cached: bool,
+}
+
+impl ClientSocket {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.sock {
+            ClientSock::Plain(sock) => sock.recv(buf),
+            ClientSock::Hop(hop) => hop.recv(buf, Duration::from_millis(50)).map(|(n, _)| n),
+        }
+    }
+}
+
+fn hop_active(spec: &HopSpec) -> bool {
+    spec.local || spec.remote || spec.remote_once
 }
 
 static CLIENTS: Mutex<Vec<Arc<ClientSocket>>> = Mutex::new(Vec::new());
@@ -95,10 +125,21 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
     } else {
         "0.0.0.0:0"
     };
-    let sock = UdpSocket::bind(bind)?;
-    sock.connect(remote)?;
-    let local = sock.local_addr()?;
-    arm_timeouts(&sock)?;
+    let sock = match config.hop.as_ref() {
+        Some(spec) if hop_active(spec) => {
+            ClientSock::Hop(Arc::new(Hop::open(spec.clone(), remote, bind)?))
+        }
+        _ => {
+            let sock = UdpSocket::bind(bind)?;
+            sock.connect(remote)?;
+            arm_timeouts(&sock)?;
+            ClientSock::Plain(sock)
+        }
+    };
+    let local = match &sock {
+        ClientSock::Plain(sock) => sock.local_addr()?,
+        ClientSock::Hop(hop) => hop.local_addr()?,
+    };
     let client = Arc::new(ClientSocket {
         sock,
         local,
@@ -135,7 +176,7 @@ fn feed_client(weak: &Weak<ClientSocket>) {
         let Some(client) = weak.upgrade() else {
             break;
         };
-        match client.sock.recv(&mut buf) {
+        match client.recv(&mut buf) {
             Ok(n) => {
                 let Some(framed) = client.config.mask.decode_in_place(&mut buf[..n]) else {
                     continue; // fails the mask's own check: the reference drops the packet
@@ -174,23 +215,26 @@ fn start(
     conv: u16,
     stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<Arc<Connection>> {
-    let sock_w = match client.sock.try_clone() {
-        Ok(sock) => sock,
-        Err(e) => {
-            release_client(client, conv);
-            return Err(e);
-        }
+    let sock_w = match &client.sock {
+        ClientSock::Plain(sock) => match sock.try_clone() {
+            Ok(sock) => ClientSock::Plain(sock),
+            Err(e) => {
+                release_client(client, conv);
+                return Err(e);
+            }
+        },
+        ClientSock::Hop(hop) => ClientSock::Hop(Arc::clone(hop)),
     };
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
     let writer: Writer = if config.mask.is_empty() {
-        Box::new(move |data: &[u8]| sock_w.send(data).map(|_| ()))
+        Box::new(move |data: &[u8]| sock_w.send(data))
     } else {
         let mut enc = Encoder::new(&config.mask);
         Box::new(move |data: &[u8]| {
             let Some(wire) = enc.encode(data) else {
                 return Err(io::Error::other("no entropy for the mask"));
             };
-            sock_w.send(wire).map(|_| ())
+            sock_w.send(wire)
         })
     };
     let closer_client = Arc::clone(client);
@@ -244,9 +288,21 @@ pub fn dial_with(
     let local = sock.local_addr().inspect_err(|_| {
         stop.store(true, Ordering::Relaxed);
     })?;
-    arm_timeouts(&sock).inspect_err(|_| {
-        stop.store(true, Ordering::Relaxed);
-    })?;
+    let sock = match config.hop.as_ref() {
+        Some(spec) if hop_active(spec) => match Hop::adopt(spec.clone(), sock, addr) {
+            Ok(hop) => ClientSock::Hop(Arc::new(hop)),
+            Err(error) => {
+                stop.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        },
+        _ => {
+            arm_timeouts(&sock).inspect_err(|_| {
+                stop.store(true, Ordering::Relaxed);
+            })?;
+            ClientSock::Plain(sock)
+        }
+    };
     let client = Arc::new(ClientSocket {
         sock,
         local,

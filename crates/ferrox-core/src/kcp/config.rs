@@ -1,3 +1,4 @@
+use super::hop::HopSpec;
 use super::mask::Mask;
 use super::segment::DATA_SEGMENT_OVERHEAD;
 
@@ -16,6 +17,9 @@ pub struct Config {
     pub mask: Mask,
     /// The source-address allow/deny lists applied to received datagrams.
     pub filters: Vec<crate::finalmask::SourceFilter>,
+    /// The `udphop` schedule a client dial moves its socket and/or destination
+    /// on, or `None` for one fixed flow.
+    pub hop: Option<HopSpec>,
     /// The sessions one listener admits before it drops a new conversation.
     pub max_sessions: usize,
 }
@@ -31,6 +35,7 @@ impl Default for Config {
             max_sending_window: 2 * 1024 * 1024,
             mask: Mask::default(),
             filters: Vec::new(),
+            hop: None,
             max_sessions: DEFAULT_MAX_SESSIONS,
         }
     }

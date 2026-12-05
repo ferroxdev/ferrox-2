@@ -633,6 +633,10 @@ kcp mask-read-side-payload-copies-per-datagram 0 ferrox-core-kcp::mask::tests::t
 kcp mask-encode-buffer-allocations-per-frame 0 ferrox-core-kcp::mask::tests::the_scratch_holds_its_capacity_across_frames
 kcp datagram-room-zero-filled-bytes 65536 ferrox-core-kcp::listener::tests::the_datagram_room_is_zeroed_once
 kcp listener-session-cap 256 ferrox-core-kcp::listener::tests::the_listener_caps_sessions_before_accept
+kcp udphop-ops-retired-instructions UNBLESSED scripts/count-ops.sh
+kcp udphop-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
+kcp udphop-copies-per-datagram UNBLESSED scripts/count-ops.sh
+kcp udphop-time UNBLESSED CI bench.yml (no cell yet)
 kcp oracle-mask-lines-against-the-pinned-go 86 ferrox-core-kcp::oracle::the_scripted_core_matches_the_pinned_go
 trojan header-reads-numeric-address 2 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven
 trojan header-reads-domain-address 3 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven
