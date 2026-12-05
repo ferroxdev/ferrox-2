@@ -1986,7 +1986,12 @@ fn check_samples(
             "result.json carries no cpu samples, so cpu_millis cannot be re-derived".into(),
         ));
     };
-    let total = (last - first) as f64;
+    let Some(total) = last.checked_sub(first) else {
+        return Err(Error::Invalid(
+            "result.json cpu samples go backwards, so cpu_millis cannot be re-derived".into(),
+        ));
+    };
+    let total = total as f64;
     if (total - cpu_millis).abs() > f64::EPSILON * total.abs().max(1.0) {
         return Err(Error::Invalid(format!(
             "cpu_millis {cpu_millis} does not match its own samples' delta {total}"
@@ -2249,6 +2254,26 @@ mod tests {
             "a negative duration is invalid"
         );
         assert!(duration_from_secs("transfer_seconds", 1.5).is_ok());
+    }
+
+    #[test]
+    fn cpu_samples_that_go_backwards_are_invalid_not_a_panic() {
+        let mut root = Json::object();
+        root.insert("peak_rss_kib", Json::Num(4096.0));
+        let mut first = Json::object();
+        first.insert("elapsed_ms", Json::Num(0.0));
+        first.insert("rss_kib", Json::Num(4096.0));
+        first.insert("cpu_millis", Json::Num(100.0));
+        let mut second = Json::object();
+        second.insert("elapsed_ms", Json::Num(10.0));
+        second.insert("rss_kib", Json::Num(4096.0));
+        second.insert("cpu_millis", Json::Num(90.0));
+        root.insert("samples", Json::Arr(vec![first, second]));
+        let samples = parse_samples(&root).expect("the samples parse");
+        assert!(
+            check_samples(&root, &samples, 0.0).is_err(),
+            "a cpu counter that goes backwards is invalid, not an underflow"
+        );
     }
 
     #[test]

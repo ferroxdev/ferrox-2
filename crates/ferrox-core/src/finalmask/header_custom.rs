@@ -1255,4 +1255,34 @@ mod tests {
             .expect_err("too large");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn the_capture_clock_is_sampled_when_the_handshake_commits() {
+        let mut saved = item();
+        saved.packet = Some(vec![7]);
+        saved.save = "tx".to_owned();
+        let header = HeaderCustom::new(
+            vec![Sequence { items: vec![saved] }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("config is valid");
+        let local = "127.0.0.1:5000".parse().expect("local");
+        let remote = "127.0.0.2:6000".parse().expect("remote");
+        let mut run = header.open(MaskRole::Client, Some(local), Some(remote), Duration::ZERO);
+        let mut wire = Wire::new(Vec::new());
+        let calls = std::cell::Cell::new(0);
+        run.handshake_with(&mut wire, || {
+            calls.set(calls.get() + 1);
+            STATE_TTL + Duration::from_millis(1)
+        })
+        .expect("handshake");
+        assert_eq!(calls.get(), 1, "the clock is sampled once, at commit");
+        let live = header.open(MaskRole::Client, Some(local), Some(remote), STATE_TTL);
+        assert_eq!(
+            live.vars.get("tx"),
+            Some(&vec![7]),
+            "a capture committed after a long handshake is still live"
+        );
+    }
 }

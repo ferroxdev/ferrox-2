@@ -4636,4 +4636,51 @@ mod tests {
             "a lane that outlived the grace never handed its thread back"
         );
     }
+
+    #[test]
+    fn a_carried_flow_closes_at_the_account_idle_limit() {
+        fn pair() -> (Connection, Connection) {
+            let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            let dialled = Connection::connect(("127.0.0.1", port)).expect("connects");
+            let (accepted, _) = listener.accept().expect("accepts");
+            (dialled, accepted)
+        }
+        let (plain, _peer) = pair();
+        let flow = crate::policy::Flow {
+            handshake: None,
+            conn_idle: Some(Duration::from_millis(20)),
+            uplink_only: None,
+            downlink_only: None,
+            buffer: None,
+        };
+        let plain = plain.with_policy(Some(flow));
+        let (sealed, _client) = pair();
+        let writer = sealed.try_clone().expect("clones the carrier");
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&closed);
+        let close: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let method = Method::Aes256Gcm;
+        let salt = [7u8; SALT_LEN];
+        pump_relay_carried(
+            &plain,
+            sealed,
+            writer,
+            &close,
+            Uplink::Aead(
+                Cipher::new(method, "an-example-shared-password", &salt).expect("derives"),
+            ),
+            Recv::Ready(Cipher::new(method, "an-example-shared-password", &salt).expect("derives")),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            closed.load(std::sync::atomic::Ordering::Acquire),
+            "the carried flow closed at its account idle limit"
+        );
+    }
 }

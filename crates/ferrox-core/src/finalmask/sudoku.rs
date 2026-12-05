@@ -1729,4 +1729,51 @@ mod normalize_cost {
             custom_lower(" XXPP VVVV ", 512)
         );
     }
+
+    #[test]
+    fn a_pure_reader_reports_eof_inside_a_hint_tuple() {
+        let table = Table {
+            encode: Vec::new(),
+            decode_value: Vec::new(),
+            decode_rank: vec![0u16],
+            decode_present: vec![0u64],
+            layout: Layout::entropy(),
+        };
+        let mut reader = Reader::new(Arc::from(vec![table]), ReaderKind::Pure);
+        reader.hint_len = 3;
+        let mut empty: &[u8] = &[];
+        let mut out = [0u8; 1];
+        let error = reader
+            .read(&mut empty, &mut out)
+            .expect_err("truncated tuple");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_pure_reader_keeps_clean_eof_at_a_tuple_boundary() {
+        let table = Table {
+            encode: Vec::new(),
+            decode_value: Vec::new(),
+            decode_rank: vec![0u16],
+            decode_present: vec![0u64],
+            layout: Layout::entropy(),
+        };
+        let mut reader = Reader::new(Arc::from(vec![table]), ReaderKind::Pure);
+        let mut empty: &[u8] = &[];
+        let mut out = [0u8; 1];
+        assert_eq!(reader.read(&mut empty, &mut out).expect("clean eof"), 0);
+    }
+
+    #[test]
+    fn peeking_without_an_open_reader_does_not_consume_input() {
+        let mut stage = stage("peek", "", &[]);
+        stage.reader = None;
+        let mut source = std::io::Cursor::new(b"AB");
+        let mut buf = [0u8; 1];
+        let error = stage
+            .peek_from(&mut source, &mut buf)
+            .expect_err("no reader");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(source.position(), 0, "the source still starts at A");
+    }
 }
