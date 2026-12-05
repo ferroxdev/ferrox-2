@@ -77,8 +77,8 @@ unsafe fn encode_tail(bytes: &[u8], at: usize, dst: *mut u8) {
 #[target_feature(enable = "sse2")]
 unsafe fn encode16_sse2(src: *const u8, dst: *mut u8) {
     use std::arch::x86_64::{
-        _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
-        _mm_srli_epi16, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128,
+        _mm_unpackhi_epi8, _mm_unpacklo_epi8,
     };
     // SAFETY: the caller's contract holds both ranges.
     unsafe {
@@ -96,9 +96,12 @@ unsafe fn encode16_sse2(src: *const u8, dst: *mut u8) {
 #[target_feature(enable = "sse2")]
 unsafe fn nibbles_to_ascii(nibbles: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
     use std::arch::x86_64::{_mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_set1_epi8};
-    let ascii = _mm_add_epi8(nibbles, _mm_set1_epi8(b'0' as i8));
-    let letters = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
-    _mm_add_epi8(ascii, _mm_and_si128(letters, _mm_set1_epi8(39)))
+    // SAFETY: sse2 is enabled for this function and the intrinsics are register-only.
+    unsafe {
+        let ascii = _mm_add_epi8(nibbles, _mm_set1_epi8(b'0' as i8));
+        let letters = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
+        _mm_add_epi8(ascii, _mm_and_si128(letters, _mm_set1_epi8(39)))
+    }
 }
 
 #[must_use]

@@ -1897,7 +1897,7 @@ mod tests {
 #[cfg(test)]
 mod http_body_cost {
     use super::{MAX_HTTP_LINE, read_http_body, read_line_bounded};
-    use std::io::{BufReader, Read, Write};
+    use std::io::{BufReader, Read};
 
     fn old_read_http_body(stream: &mut dyn super::Io, with_tls: bool) -> Option<String> {
         const MAX_BODY: usize = 64 * 1024;
@@ -1976,7 +1976,9 @@ mod http_body_cost {
     fn raw(status: &str) -> Vec<u8> {
         let mut out = format!("HTTP/1.1 {status} OK\r\n");
         for index in 0..24 {
-            out.push_str(&format!("X-Probe-{index}: value\r\n"));
+            out.push_str("X-Probe-");
+            out.push_str(&index.to_string());
+            out.push_str(": value\r\n");
         }
         out.push_str("Content-Length: 5\r\n\r\nhello");
         out.into_bytes()

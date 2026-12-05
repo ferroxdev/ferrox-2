@@ -4220,7 +4220,7 @@ mod noise_lookup_cost {
         })
     }
 
-    fn code(noise: Option<QuicNoise>) -> usize {
+    fn code(noise: Option<&QuicNoise>) -> usize {
         noise.map_or(0, |noise| {
             (usize::from(noise.before) << 8)
                 | (usize::from(noise.after_first) << 4)
@@ -4232,7 +4232,8 @@ mod noise_lookup_cost {
     fn lookup_fast(name: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(code(QuicNoise::lookup(std::hint::black_box(name))));
+            total =
+                total.wrapping_add(code(QuicNoise::lookup(std::hint::black_box(name)).as_ref()));
         }
         total
     }
@@ -4241,7 +4242,7 @@ mod noise_lookup_cost {
     fn lookup_lower(name: &str, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(code(lookup_old(std::hint::black_box(name))));
+            total = total.wrapping_add(code(lookup_old(std::hint::black_box(name)).as_ref()));
         }
         total
     }
