@@ -340,6 +340,7 @@ pub(crate) fn build(
 }
 
 /// Attach the addresses the builder's single IPv4 slot cannot carry: a refusal is a warning once any configured address is installed, and a startup error when none is.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) -> io::Result<()> {
     #[cfg(any(
         target_os = "linux",
@@ -385,6 +386,7 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
     installed(primary, attached)
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn installed(primary: bool, attached: usize) -> io::Result<()> {
     if primary || attached > 0 {
         Ok(())

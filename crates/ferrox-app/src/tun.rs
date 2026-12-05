@@ -345,6 +345,7 @@ impl Spec {
         self.gso
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
