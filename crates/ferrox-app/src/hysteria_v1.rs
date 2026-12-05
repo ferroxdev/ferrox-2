@@ -896,7 +896,6 @@ struct Inbound {
     send: Arc<StreamWake>,
     udp: Arc<Mutex<UdpLane>>,
     next_udp: u32,
-    client_cid: Vec<u8>,
     initial_dcid: Vec<u8>,
 }
 
@@ -1483,7 +1482,6 @@ struct Router<'a> {
     serve: &'a Serve,
     udp_idle: Duration,
     routes: HashMap<Vec<u8>, Inbound>,
-    by_client_cid: HashMap<Vec<u8>, Vec<u8>>,
     by_initial_dcid: HashMap<Vec<u8>, Vec<u8>>,
 }
 
@@ -1493,7 +1491,6 @@ impl Router<'_> {
         packet: &mut [u8],
         from: SocketAddr,
         template: &mut quiche::Config,
-        client_cid: &[u8],
         initial_dcid: &[u8],
     ) {
         let mut scid = [0u8; SCID_LEN];
@@ -1524,40 +1521,20 @@ impl Router<'_> {
             send: StreamWake::new(),
             udp: Arc::new(Mutex::new(UdpLane::default())),
             next_udp: 1,
-            client_cid: client_cid.to_vec(),
             initial_dcid: initial_dcid.to_vec(),
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
-            forget_route(
-                &mut self.by_client_cid,
-                &mut self.by_initial_dcid,
-                &key,
-                &old.client_cid,
-                &old.initial_dcid,
-            );
-        }
-        if !client_cid.is_empty() {
-            self.by_client_cid.insert(client_cid.to_vec(), key.clone());
+            forget_route(&mut self.by_initial_dcid, &key, &old.initial_dcid);
         }
         if !initial_dcid.is_empty() {
             self.by_initial_dcid.insert(initial_dcid.to_vec(), key);
         }
     }
 
-    /// The route a retransmitted Initial names, if one already carries it: its DCID is the key it arrives under, and a client CID matches the first flight's source id.
-    fn initial_route(&self, dcid: &[u8], peer_cid: &[u8]) -> Option<Vec<u8>> {
-        if let Some(key) = self
-            .by_initial_dcid
+    /// The route a retransmitted Initial names, if one already carries it: its DCID is the key it arrives under.
+    fn initial_route(&self, dcid: &[u8]) -> Option<Vec<u8>> {
+        self.by_initial_dcid
             .get(dcid)
-            .filter(|key| self.routes.contains_key(key.as_slice()))
-        {
-            return Some(key.clone());
-        }
-        if peer_cid.is_empty() {
-            return None;
-        }
-        self.by_client_cid
-            .get(peer_cid)
             .filter(|key| self.routes.contains_key(key.as_slice()))
             .cloned()
     }
@@ -1649,7 +1626,6 @@ impl Router<'_> {
     fn idle_at(&mut self, now: u64) {
         let Self {
             routes,
-            by_client_cid,
             by_initial_dcid,
             sock,
             udp_idle,
@@ -1661,13 +1637,7 @@ impl Router<'_> {
                 return true;
             };
             if conn.is_closed() {
-                forget_route(
-                    by_client_cid,
-                    by_initial_dcid,
-                    key,
-                    &inbound.client_cid,
-                    &inbound.initial_dcid,
-                );
+                forget_route(by_initial_dcid, key, &inbound.initial_dcid);
                 if let Ok(mut lane) = inbound.udp.lock() {
                     for flow in lane.flows.values() {
                         flow.stop.store(true, Ordering::Relaxed);
@@ -1770,7 +1740,6 @@ pub(crate) fn serve_loop(
         serve,
         udp_idle: Duration::from_secs(config.udp_idle),
         routes: HashMap::new(),
-        by_client_cid: HashMap::new(),
         by_initial_dcid: HashMap::new(),
     };
     let mut buf = Unfilled::<RECV_ROOM>::new();
@@ -1827,20 +1796,7 @@ pub(crate) fn serve_loop(
 }
 
 /// Drop a route's reverse names when they still point at it, so a reaped lane leaves no stale lookup.
-fn forget_route(
-    by_client_cid: &mut HashMap<Vec<u8>, Vec<u8>>,
-    by_initial_dcid: &mut HashMap<Vec<u8>, Vec<u8>>,
-    key: &[u8],
-    client_cid: &[u8],
-    initial_dcid: &[u8],
-) {
-    if !client_cid.is_empty()
-        && by_client_cid
-            .get(client_cid)
-            .is_some_and(|held| held.as_slice() == key)
-    {
-        by_client_cid.remove(client_cid);
-    }
+fn forget_route(by_initial_dcid: &mut HashMap<Vec<u8>, Vec<u8>>, key: &[u8], initial_dcid: &[u8]) {
     if !initial_dcid.is_empty()
         && by_initial_dcid
             .get(initial_dcid)
@@ -1864,23 +1820,19 @@ fn route_packet(
     }
     let initial = header.ty == quiche::Type::Initial;
     let dcid = header.dcid.as_ref();
-    let peer_cid = header.scid.as_ref();
-    if dcid.len() > 20 || peer_cid.len() > 20 {
+    if dcid.len() > 20 {
         return;
     }
     let mut dcid_buf = [0u8; 20];
     dcid_buf[..dcid.len()].copy_from_slice(dcid);
-    let mut peer_buf = [0u8; 20];
-    peer_buf[..peer_cid.len()].copy_from_slice(peer_cid);
     let dcid = &dcid_buf[..dcid.len()];
-    let peer_cid = &peer_buf[..peer_cid.len()];
     if initial {
         if router.routes.contains_key(dcid) {
             router.drive(dcid, packet, from);
-        } else if let Some(key) = router.initial_route(dcid, peer_cid) {
+        } else if let Some(key) = router.initial_route(dcid) {
             router.drive(&key, packet, from);
         } else {
-            router.accept(packet, from, template, peer_cid, dcid);
+            router.accept(packet, from, template, dcid);
         }
     } else {
         router.drive(dcid, packet, from);
@@ -2163,7 +2115,7 @@ mod tests {
             .expect("negotiates");
         let local: SocketAddr = "127.0.0.1:0".parse().expect("addr");
         let peer: SocketAddr = "127.0.0.1:1".parse().expect("addr");
-        let mut make_inbound = |seed: u8, client: Vec<u8>, initial: Vec<u8>| {
+        let mut make_inbound = |seed: u8, initial: Vec<u8>| {
             let scid = [seed; SCID_LEN];
             let cid = quiche::ConnectionId::from_ref(&scid);
             let conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
@@ -2183,24 +2135,14 @@ mod tests {
                 send: StreamWake::new(),
                 udp: Arc::new(Mutex::new(UdpLane::default())),
                 next_udp: 1,
-                client_cid: client,
                 initial_dcid: initial,
             }
         };
         let first_key = vec![1u8; SCID_LEN];
         let second_key = vec![2u8; SCID_LEN];
-        let mut routes = HashMap::new();
-        routes.insert(
-            first_key.clone(),
-            make_inbound(1, vec![3u8; 8], vec![4u8; 8]),
-        );
-        routes.insert(
-            second_key.clone(),
-            make_inbound(2, vec![5u8; 8], vec![6u8; 8]),
-        );
-        let mut by_source = HashMap::new();
-        by_source.insert(vec![3u8; 8], first_key.clone());
-        by_source.insert(vec![5u8; 8], second_key.clone());
+        let mut table = HashMap::new();
+        table.insert(first_key.clone(), make_inbound(1, vec![4u8; 8]));
+        table.insert(second_key.clone(), make_inbound(2, vec![6u8; 8]));
         let mut by_original = HashMap::new();
         by_original.insert(vec![4u8; 8], first_key.clone());
         by_original.insert(vec![6u8; 8], second_key.clone());
@@ -2213,17 +2155,16 @@ mod tests {
             auths: &auths,
             serve: &handler,
             udp_idle: Duration::from_secs(60),
-            routes,
-            by_client_cid: by_source,
+            routes: table,
             by_initial_dcid: by_original,
         };
         assert_eq!(
-            router.initial_route(&[9u8; 8], &[3u8; 8]),
+            router.initial_route(&[9u8; 8]),
             None,
             "an unknown initial DCID cannot ride a matching client source CID"
         );
         assert_eq!(
-            router.initial_route(&[4u8; 8], &[3u8; 8]),
+            router.initial_route(&[4u8; 8]),
             Some(first_key),
             "a retransmitted Initial still reaches its own route"
         );
@@ -2277,7 +2218,6 @@ mod tests {
                     send: StreamWake::new(),
                     udp: Arc::new(Mutex::new(lane)),
                     next_udp: 2,
-                    client_cid: vec![2u8; 8],
                     initial_dcid: vec![3u8; 8],
                 },
             );
@@ -2289,7 +2229,6 @@ mod tests {
                 serve: &handler,
                 udp_idle,
                 routes: by_scid,
-                by_client_cid: HashMap::new(),
                 by_initial_dcid: HashMap::new(),
             };
             router.idle_at(stamp + age);

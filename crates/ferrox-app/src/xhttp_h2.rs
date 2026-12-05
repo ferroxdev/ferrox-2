@@ -3553,12 +3553,7 @@ impl H2Client {
             self.conn.fail_stream(sid);
             return Err(H2OpenError::Failed);
         }
-        let flags = if end_request {
-            F_END_HEADERS | F_END
-        } else {
-            F_END_HEADERS
-        };
-        if !self.conn.frame(T_HEADERS, flags, sid, block) {
+        if !self.conn.header_block(sid, block, end_request, None) {
             self.conn.fail_stream(sid);
             return Err(H2OpenError::Failed);
         }

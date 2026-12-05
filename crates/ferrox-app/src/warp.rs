@@ -4396,6 +4396,12 @@ pub(crate) fn one_tap(
         ("mode", string(mode.label())),
         ("identityFile", string(&path.to_string_lossy())),
     ];
+    if let Some(api) = &spec.api {
+        settings.push(("api", string(api)));
+    }
+    if let Some(address) = &spec.api_address {
+        settings.push(("apiAddress", string(address)));
+    }
     if let Some(edge) = wiw_outer {
         settings.push(("wiwOuter", string(&edge.to_string())));
     }

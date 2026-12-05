@@ -1311,6 +1311,12 @@ const GRO_ROOM: usize = MAX_DATAGRAM * GRO_SEGMENTS;
 #[cfg(target_os = "linux")]
 const CONTROL_ROOM: usize = 64;
 
+/// Control-message storage shaped for the kernel's `cmsghdr`: a byte array alone is only byte-aligned.
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct ControlSlot([u8; CONTROL_ROOM]);
+
 /// The arrays one thread's batch reads into. Kept out of `Batch` itself so a pool can hand the same allocation to
 /// every pump on a thread: the slots are a GSO burst wide, which is too much to build again for each visit.
 #[cfg(target_os = "linux")]
@@ -1319,7 +1325,7 @@ struct BatchData {
     peers: Vec<std::mem::MaybeUninit<libc::sockaddr_storage>>,
     names: Vec<std::mem::MaybeUninit<libc::socklen_t>>,
     lens: Vec<std::mem::MaybeUninit<libc::c_uint>>,
-    controls: Vec<[u8; CONTROL_ROOM]>,
+    controls: Vec<ControlSlot>,
     segs: Vec<usize>,
     starts: Vec<usize>,
     used: usize,
@@ -1342,7 +1348,7 @@ impl BatchData {
             lens: (0..RECV_SLOTS)
                 .map(|_| std::mem::MaybeUninit::uninit())
                 .collect(),
-            controls: vec![[0u8; CONTROL_ROOM]; RECV_SLOTS],
+            controls: vec![ControlSlot([0u8; CONTROL_ROOM]); RECV_SLOTS],
             segs: vec![0; RECV_SLOTS],
             starts: vec![0; RECV_SLOTS + 1],
             used: 0,
@@ -1552,7 +1558,7 @@ pub(crate) fn recv_batch(sock: &Datagram, batch: &mut Batch) -> Drain {
                 msg_namelen: room,
                 msg_iov: (&raw mut parts[at]).cast(),
                 msg_iovlen: 1,
-                msg_control: data.controls[at].as_mut_ptr().cast(),
+                msg_control: data.controls[at].0.as_mut_ptr().cast(),
                 msg_controllen: CONTROL_ROOM,
                 msg_flags: 0,
             },

@@ -885,6 +885,28 @@ impl UserData for DomainMatches {
     }
 }
 
+fn ip_args(value: Option<Value>) -> LuaResult<Arc<Vec<IpAddr>>> {
+    match value {
+        Some(Value::UserData(ips)) => Ok(Arc::clone(&ips.borrow::<IpList>()?.items)),
+        Some(Value::Table(array)) => {
+            let mut items = Vec::new();
+            for item in array.sequence_values::<Value>() {
+                let Value::UserData(ip) = item? else {
+                    return Err(LuaError::RuntimeError(
+                        "an IP matcher takes a slice or an array of IP userdata".into(),
+                    ));
+                };
+                items.push(ip.borrow::<IpUser>()?.0);
+            }
+            Ok(Arc::new(items))
+        }
+        Some(Value::Nil) | None => Ok(Arc::new(Vec::new())),
+        Some(_) => Err(LuaError::RuntimeError(
+            "an IP matcher takes a slice or an array of IP userdata".into(),
+        )),
+    }
+}
+
 struct IpMatcherUser {
     matchers: Vec<IpMatcher>,
     reverse: Option<bool>,
@@ -909,27 +931,18 @@ impl UserData for IpMatcherUser {
             let ip = ip.borrow::<IpUser>()?;
             Ok(this.matches(ip.0))
         });
-        methods.add_method("AnyMatch", |_, this, ips: Option<AnyUserData>| {
-            let Some(ips) = ips else {
-                return Ok(false);
-            };
-            let ips = ips.borrow::<IpList>()?;
-            Ok(ips.items.iter().any(|ip| this.matches(*ip)))
+        methods.add_method("AnyMatch", |_, this, ips: Option<Value>| {
+            let ips = ip_args(ips)?;
+            Ok(ips.iter().any(|ip| this.matches(*ip)))
         });
-        methods.add_method("Matches", |_, this, ips: Option<AnyUserData>| {
-            let Some(ips) = ips else {
-                return Ok(false);
-            };
-            let ips = ips.borrow::<IpList>()?;
+        methods.add_method("Matches", |_, this, ips: Option<Value>| {
+            let ips = ip_args(ips)?;
             Ok(this.matchers.iter().any(|matcher| {
-                matcher.matches_all_override(ips.items.as_slice(), this.reverse, this.flip)
+                matcher.matches_all_override(ips.as_slice(), this.reverse, this.flip)
             }))
         });
-        methods.add_method("FilterIPs", |lua, this, ips: Option<AnyUserData>| {
-            let ips = match ips {
-                Some(ips) => ips.borrow::<IpList>()?.items.clone(),
-                None => Arc::new(Vec::<IpAddr>::new()),
-            };
+        methods.add_method("FilterIPs", |lua, this, ips: Option<Value>| {
+            let ips = ip_args(ips)?;
             let mut kept = Vec::new();
             let mut remaining = ips.as_ref().clone();
             let ordered = this.matchers.len() > 1

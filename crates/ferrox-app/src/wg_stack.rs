@@ -2412,7 +2412,7 @@ impl ServerStack {
         for (port, listeners) in &self.listeners {
             for listener in listeners {
                 let socket = self.sockets.get::<TcpSocket>(listener.handle);
-                if socket.state() == State::Established
+                if matches!(socket.state(), State::Established | State::CloseWait)
                     && let (Some(local), Some(remote)) =
                         (socket.local_endpoint(), socket.remote_endpoint())
                 {
