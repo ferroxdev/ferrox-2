@@ -1024,7 +1024,7 @@ PY
               exe="$(basename "$(readlink "/proc/$child/exe" 2>/dev/null)" 2>/dev/null || true)"
               [[ -z "$exe" ]] && continue
               seen="$seen$child "
-              if [[ "${PROFILE_TRACE:-0}" == "1" && "$exe" == "ferrox-app" ]]; then
+              if [[ "${PROFILE_TRACE:-0}" == "1" && ( "$exe" == "ferrox-app" || "$exe" == "sing-box" ) ]]; then
                 strace -f -ttt -p "$child" \
                   -e trace=connect,sendto,recvfrom,read,write,close \
                   -o "$PROFILE_DIR/$cell.cli.$exe.$child.trace.txt" &
