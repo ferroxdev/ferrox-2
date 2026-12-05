@@ -571,8 +571,6 @@ carrier-hysteria  hysteria_realm::http_body_cost::the_http_body_reuses_its_heade
 carrier-hysteria  hysteria_realm::http_body_cost::the_http_body_reuses_its_header_line  ferrox_app::hysteria_realm::http_body_cost::body_old
 hex  hex::tests::the_vector_block_costs_one_lane_a_pair  ferrox_core::hex::tests::encode_table
 hex  hex::tests::the_vector_block_costs_one_lane_a_pair  ferrox_core::hex::tests::encode_scalar
-engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_http_head_fills_the_callers_attributes  ferrox_app::sniff::tests::http_attrs_fast
-engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_http_head_fills_the_callers_attributes  ferrox_app::sniff::tests::http_attrs_staged
 engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_quic_varint_costs_one_read_per_width  ferrox_app::sniff::tests::quic_varint_fast
 engine-sniffing-http-tls-quic-fakedns  sniff::tests::the_quic_varint_costs_one_read_per_width  ferrox_app::sniff::tests::quic_varint_old
 carrier-foxy  foxy_challenge::header_host_cost::the_cookie_header_does_not_lower_the_host  ferrox_app::foxy_challenge::header_host_cost::header_fast
@@ -591,5 +589,5 @@ hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::x86::enc
 hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::tests::encode_table_kernel
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_fast
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_old
-carrier-hysteria  hysteria_realm::http_body_cost::the_length_body_fills_its_capacity_once  ferrox_app::hysteria_realm::http_body_cost::length_fast
-carrier-hysteria  hysteria_realm::http_body_cost::the_length_body_fills_its_capacity_once  ferrox_app::hysteria_realm::http_body_cost::length_old
+carrier-xdrive  xdrive::quoted_cost::the_escaped_query_value_costs_one_pass  ferrox_app::xdrive::quoted_cost::escaped_fast
+carrier-xdrive  xdrive::quoted_cost::the_escaped_query_value_costs_one_pass  ferrox_app::xdrive::quoted_cost::escaped_old

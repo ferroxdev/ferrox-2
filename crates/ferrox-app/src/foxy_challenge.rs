@@ -905,13 +905,13 @@ pub(crate) fn encode(text: &str) -> String {
         if safe(byte) {
             out.push(byte);
         } else if byte == b' ' {
-            out.extend_from_slice(b"%20");
+            out.push(b'%');
+            out.push(b'2');
+            out.push(b'0');
         } else {
-            out.extend_from_slice(&[
-                b'%',
-                HEX[usize::from(byte >> 4)],
-                HEX[usize::from(byte & 0x0f)],
-            ]);
+            out.push(b'%');
+            out.push(HEX[usize::from(byte >> 4)]);
+            out.push(HEX[usize::from(byte & 0x0f)]);
         }
     }
     // SAFETY: every byte written is ASCII.

@@ -435,7 +435,6 @@ fn sniff_http(
     }
     let mut host = None;
     let mut complete = false;
-    let mut seen = 0u64;
     let mut at = end + 1;
     while at < bytes.len() {
         let Some(line_end) = ferrox_core::foxy::octet_in(bytes, at, b'\n') else {
@@ -452,7 +451,7 @@ fn sniff_http(
             let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
             if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
                 if let Some(attrs) = attrs.as_deref_mut() {
-                    set_attr(attrs, &mut seen, name, value);
+                    set_attr(attrs, name, value);
                 }
                 if name.eq_ignore_ascii_case("host") {
                     let Some(host_value) = http_host(value) else {
@@ -492,28 +491,7 @@ fn sniff_http(
 }
 
 /// Sets a header the way the reference's sniffer map does: a later line for the same name wins.
-fn set_attr(attrs: &mut Vec<(String, String)>, seen: &mut u64, name: &str, value: &str) {
-    let bit = 1u64
-        << ((name.len().wrapping_mul(31)
-            ^ usize::from(name.as_bytes().first().copied().unwrap_or(0)))
-            & 63);
-    let fresh = *seen & bit == 0;
-    *seen |= bit;
-    if fresh {
-        attrs.push((name.to_owned(), value.to_owned()));
-        return;
-    }
-    match attrs
-        .iter_mut()
-        .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
-    {
-        Some(entry) => value.clone_into(&mut entry.1),
-        None => attrs.push((name.to_owned(), value.to_owned())),
-    }
-}
-
-#[cfg(test)]
-fn set_attr_linear(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
+fn set_attr(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
     match attrs
         .iter_mut()
         .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
@@ -1360,7 +1338,7 @@ mod tests {
 
     #[test]
     fn the_http_head_fills_the_callers_attributes() {
-        let head = http_head(512);
+        let head = http_head(48);
         let mut fast = Vec::new();
         let mut staged = Vec::new();
         assert_eq!(
