@@ -6294,6 +6294,32 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_path_that_is_a_directory_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-warp-directory-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("warp-identity.json");
+        std::fs::create_dir(&path).expect("a directory where the identity should be");
+        let spec = WarpSpec {
+            mode: Mode::WireGuard,
+            identity_file: Some(path.clone()),
+            ..sample_spec()
+        };
+        let error = spec
+            .identity_at_in(&path, false, true)
+            .expect_err("a directory is not an identity file");
+        assert!(
+            error.contains("not a regular file"),
+            "the directory is named before any registration: {error}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[test]
     fn a_gool_identity_file_stands_without_an_outer_identity_file() {
         let inner = std::env::temp_dir().join(format!(
             "ferrox-gool-explicit-{}-{:?}.json",
@@ -7213,6 +7239,20 @@ mod tests {
         assert_eq!(http_status_code(b"HTTP/1.1 200 OK"), Some(200));
         assert_eq!(http_status_code(b"204"), None);
         assert_eq!(http_status_code(b"GET / HTTP/1.1"), None);
+    }
+
+    #[test]
+    fn an_ironclad_probe_needs_a_complete_status_line() {
+        use std::io::Write as _;
+        let answered = http_check(
+            |mut tunnel, _| {
+                tunnel
+                    .write_all(b"HTTP/1.1 204")
+                    .expect("the partial answer is written");
+            },
+            IRONCLAD_PORT,
+        );
+        assert!(!answered, "a status line cut by EOF is not an answer");
     }
 
     #[test]

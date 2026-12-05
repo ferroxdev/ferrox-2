@@ -941,6 +941,16 @@ mod tests {
             LastEdge::default(),
             "an oversized file is not a listing"
         );
+        let listing = format!(
+            r#"{{"recent":[{{"carrier":"wireguard","endpoint":"192.0.2.9:2408"}}]}}{}"#,
+            " ".repeat(LAST_EDGE_CAP)
+        );
+        std::fs::write(&path, listing).expect("a valid listing past the cap");
+        assert_eq!(
+            LastEdge::load(&path),
+            LastEdge::default(),
+            "a listing with bytes past the cap is not a listing"
+        );
         #[cfg(unix)]
         {
             let outside = dir.join("outside.json");
