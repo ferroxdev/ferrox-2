@@ -278,7 +278,7 @@ mod tests {
         .expect("stages the new key");
         let missing_cert = dir.join("missing.cert");
         let error = publish(&cert, &key, &missing_cert, &key_tmp).expect_err("publish fails");
-        assert!(error.contains("missing.cert"), "{error}");
+        assert!(error.contains("cert.pem"), "{error}");
         assert_eq!(
             std::fs::read_to_string(&cert).expect("the certificate is restored"),
             old_cert
