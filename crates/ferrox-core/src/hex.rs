@@ -36,15 +36,71 @@ const VALUES: [u8; 256] = values();
 pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() * 2);
     let len = out.len();
-    // SAFETY: reserve holds room for two bytes per input, and PAIRS is ASCII.
+    // SAFETY: reserve holds room for two bytes per input, and every store is inside it.
     unsafe {
         let dst = out.as_mut_ptr().add(len);
-        for (index, &byte) in bytes.iter().enumerate() {
-            let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
-            std::ptr::copy_nonoverlapping(src, dst.add(index * 2), 2);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut at = 0;
+            while at + 16 <= bytes.len() {
+                encode16_sse2(bytes.as_ptr().add(at), dst.add(at * 2));
+                at += 16;
+            }
+            encode_tail(bytes, at, dst);
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        encode_tail(bytes, 0, dst);
         out.set_len(len + bytes.len() * 2);
     }
+}
+
+/// The bytes after the sixteen-octet vector blocks, two table bytes each.
+///
+/// # Safety
+///
+/// `dst` must hold `bytes.len() * 2` writable octets.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+unsafe fn encode_tail(bytes: &[u8], at: usize, dst: *mut u8) {
+    for (index, &byte) in bytes[at..].iter().enumerate() {
+        // SAFETY: the caller reserved two octets per byte, and PAIRS holds 512.
+        unsafe {
+            let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
+            std::ptr::copy_nonoverlapping(src, dst.add((at + index) * 2), 2);
+        }
+    }
+}
+
+/// Sixteen input octets as thirty-two lowercase hex octets.
+///
+/// # Safety
+///
+/// `src` must read sixteen octets and `dst` must write thirty-two.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn encode16_sse2(src: *const u8, dst: *mut u8) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128,
+        _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+    // SAFETY: the caller's contract holds both ranges.
+    unsafe {
+        let bytes = _mm_loadu_si128(src.cast());
+        let low = _mm_and_si128(bytes, _mm_set1_epi8(0x0f));
+        let high = _mm_and_si128(_mm_srli_epi16(bytes, 4), _mm_set1_epi8(0x0f));
+        let first = _mm_unpacklo_epi8(high, low);
+        let second = _mm_unpackhi_epi8(high, low);
+        _mm_storeu_si128(dst.cast(), nibbles_to_ascii(first));
+        _mm_storeu_si128(dst.add(16).cast(), nibbles_to_ascii(second));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn nibbles_to_ascii(nibbles: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::{_mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_set1_epi8};
+    let ascii = _mm_add_epi8(nibbles, _mm_set1_epi8(b'0'.cast_signed()));
+    let letters = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
+    _mm_add_epi8(ascii, _mm_and_si128(letters, _mm_set1_epi8(39)))
 }
 
 #[must_use]
@@ -121,6 +177,16 @@ mod tests {
             b'a'..=b'f' => Some(byte - b'a' + 10),
             b'A'..=b'F' => Some(byte - b'A' + 10),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn every_vector_block_and_tail_is_the_table_answer() {
+        for len in 0..=80usize {
+            let bytes: Vec<u8> = (0..len)
+                .map(|index| (index as u8).wrapping_mul(37))
+                .collect();
+            assert_eq!(encode(&bytes), reference_encode(&bytes), "len {len}");
         }
     }
 
@@ -218,6 +284,34 @@ mod tests {
             decode_table(text.as_bytes(), 8),
             decode_branch(text.as_bytes(), 8)
         );
+    }
+
+    #[inline(never)]
+    fn encode_scalar(buf: &[u8], rounds: usize) -> usize {
+        let mut out: Vec<u8> = Vec::with_capacity(buf.len() * 2);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let buf = std::hint::black_box(buf);
+            let len = out.len();
+            // SAFETY: the capacity holds two octets per input, and PAIRS holds 512.
+            unsafe {
+                let dst = out.as_mut_ptr().add(len);
+                for (index, &byte) in buf.iter().enumerate() {
+                    let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
+                    std::ptr::copy_nonoverlapping(src, dst.add(index * 2), 2);
+                }
+                out.set_len(len + buf.len() * 2);
+            }
+            total = total.wrapping_add(std::hint::black_box(&out).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_vector_block_costs_one_lane_a_pair() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        assert_eq!(encode_table(&bytes, 8), encode_scalar(&bytes, 8));
     }
 
     #[test]

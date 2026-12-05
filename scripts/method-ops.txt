@@ -547,3 +547,27 @@ tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::conn
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_new
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_old
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_new
+
+# math-42: name comparisons without a folded copy, and the SSE2 hex block.
+shadowsocks  shadowsocks::method_parse_cost::the_method_name_costs_the_comparison_not_the_fold  ferrox_core::shadowsocks::method_parse_cost::parse_fast
+shadowsocks  shadowsocks::method_parse_cost::the_method_name_costs_the_comparison_not_the_fold  ferrox_core::shadowsocks::method_parse_cost::parse_lower
+shadowsocks-2022  shadowsocks2022::method_parse_cost::the_2022_method_name_costs_the_comparison_not_the_fold  ferrox_core::shadowsocks2022::method_parse_cost::parse_fast
+shadowsocks-2022  shadowsocks2022::method_parse_cost::the_2022_method_name_costs_the_comparison_not_the_fold  ferrox_core::shadowsocks2022::method_parse_cost::parse_lower
+finalmask  finalmask::sudoku::normalize_cost::the_sudoku_name_costs_the_comparison_not_the_fold  ferrox_core::finalmask::sudoku::normalize_cost::ascii_fast
+finalmask  finalmask::sudoku::normalize_cost::the_sudoku_name_costs_the_comparison_not_the_fold  ferrox_core::finalmask::sudoku::normalize_cost::ascii_lower
+finalmask  finalmask::sudoku::normalize_cost::the_sudoku_name_costs_the_comparison_not_the_fold  ferrox_core::finalmask::sudoku::normalize_cost::custom_fast
+finalmask  finalmask::sudoku::normalize_cost::the_sudoku_name_costs_the_comparison_not_the_fold  ferrox_core::finalmask::sudoku::normalize_cost::custom_lower
+vmess  vmess::cipher_parse_cost::the_vmess_cipher_name_costs_the_comparison_not_the_fold  ferrox_app::vmess::cipher_parse_cost::parse_fast
+vmess  vmess::cipher_parse_cost::the_vmess_cipher_name_costs_the_comparison_not_the_fold  ferrox_app::vmess::cipher_parse_cost::parse_lower
+engine-router  router::network_parse_cost::the_routing_network_costs_the_comparison_not_the_fold  ferrox_app::router::network_parse_cost::parse_fast
+engine-router  router::network_parse_cost::the_routing_network_costs_the_comparison_not_the_fold  ferrox_app::router::network_parse_cost::parse_lower
+engine-config  sockopt::strategy_parse_cost::the_sockopt_strategy_costs_the_comparison_not_the_fold  ferrox_app::sockopt::strategy_parse_cost::domain_fast
+engine-config  sockopt::strategy_parse_cost::the_sockopt_strategy_costs_the_comparison_not_the_fold  ferrox_app::sockopt::strategy_parse_cost::domain_lower
+engine-config  sockopt::strategy_parse_cost::the_sockopt_strategy_costs_the_comparison_not_the_fold  ferrox_app::sockopt::strategy_parse_cost::address_fast
+engine-config  sockopt::strategy_parse_cost::the_sockopt_strategy_costs_the_comparison_not_the_fold  ferrox_app::sockopt::strategy_parse_cost::address_lower
+carrier-quic  psiphon_quic::noise_lookup_cost::the_quic_noise_name_costs_the_comparison_not_the_fold  ferrox_app::psiphon_quic::noise_lookup_cost::lookup_fast
+carrier-quic  psiphon_quic::noise_lookup_cost::the_quic_noise_name_costs_the_comparison_not_the_fold  ferrox_app::psiphon_quic::noise_lookup_cost::lookup_lower
+carrier-hysteria  hysteria_realm::http_body_cost::the_http_body_reuses_its_header_line  ferrox_app::hysteria_realm::http_body_cost::body_fast
+carrier-hysteria  hysteria_realm::http_body_cost::the_http_body_reuses_its_header_line  ferrox_app::hysteria_realm::http_body_cost::body_old
+hex  hex::tests::the_vector_block_costs_one_lane_a_pair  ferrox_core::hex::tests::encode_table
+hex  hex::tests::the_vector_block_costs_one_lane_a_pair  ferrox_core::hex::tests::encode_scalar

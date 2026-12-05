@@ -133,6 +133,6 @@ What a change here owes, read by `scripts/ci-scope.py`; see [`docs/ci-scope.md`]
 
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/transparent.rs
-- symbols: dokodemo_udp_door, dokodemo_transparent_udp_door, DokodemoRewrite, DokodemoPortMapEntry, dokodemo_networks, dokodemo_has, dokodemo_default_host, dokodemo_destination, dokodemo_with_port, dokodemo_split_host_port, dokodemo_original_destination, dokodemo_loopback, dokodemo_transparent, dokodemo_port_map, dokodemo_settings, dokodemo_port_map_entry, udp_association, relay_leg, original_destination, inbound_tproxy
+- symbols: dokodemo_udp_door, dokodemo_transparent_udp_door, DokodemoRewrite, DokodemoPortMapEntry, dokodemo_networks, dokodemo_has, dokodemo_default_host, dokodemo_destination, dokodemo_with_port, dokodemo_split_host_port, dokodemo_original_destination, dokodemo_loopback, dokodemo_transparent, dokodemo_port_map, dokodemo_settings, dokodemo_port_map_entry, udp_association, relay_leg, original_destination
 - go: ./proxy/dokodemo/...
 <!-- scope:end -->

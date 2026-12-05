@@ -224,8 +224,10 @@ append_pem 562
 # and the shared ferrox-core test binary's thin-LTO frame moves 20 Ir. The CI ops run.
 # Re-blessed 50557874 by math-41's header packing: dns.rs is untouched, and the
 # shared ferrox-core test binary's thin-LTO frame moves 20 Ir the other way.
-# The CI ops run.
-ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557874 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
+# Re-blessed 50557894 by math-42's name-fold probes: dns.rs is untouched, and
+# the shared ferrox-core test binary's thin-LTO frame moves 20 Ir back. ops.yml
+# run 47480521097.
+ferrox_core::dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else 50557894 dns::tests::the_decide_probe_costs_the_parse_rules_and_answer_and_nothing_else
 # Re-blessed 16896 by the Vision walk's local state: the parser probe (512
 # empty frames) read and wrote every Walk field through self each turn and
 # loaded the five header bytes one at a time. It now keeps the cursor and the

@@ -41,11 +41,17 @@ pub(crate) enum Cipher {
 
 impl Cipher {
     pub(crate) fn parse(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "aes-128-gcm" => Self::Aes,
-            "chacha20-poly1305" | "chacha20-ietf-poly1305" => Self::Chacha,
-            "none" => Self::None,
-            _ => Self::Auto,
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("aes-128-gcm") {
+            Self::Aes
+        } else if value.eq_ignore_ascii_case("chacha20-poly1305")
+            || value.eq_ignore_ascii_case("chacha20-ietf-poly1305")
+        {
+            Self::Chacha
+        } else if value.eq_ignore_ascii_case("none") {
+            Self::None
+        } else {
+            Self::Auto
         }
     }
     fn code(self) -> u8 {
@@ -6403,5 +6409,56 @@ mod tests {
         assert!(opens_shared(2, true));
         assert!(opens_shared(3, true));
         assert!(!opens_shared(3, false));
+    }
+}
+
+#[cfg(test)]
+mod cipher_parse_cost {
+    use super::Cipher;
+
+    fn parse_old(value: &str) -> Cipher {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "aes-128-gcm" => Cipher::Aes,
+            "chacha20-poly1305" | "chacha20-ietf-poly1305" => Cipher::Chacha,
+            "none" => Cipher::None,
+            _ => Cipher::Auto,
+        }
+    }
+
+    #[inline(never)]
+    fn parse_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(Cipher::parse(std::hint::black_box(value)) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_lower(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(parse_old(std::hint::black_box(value)) as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_vmess_cipher_name_costs_the_comparison_not_the_fold() {
+        for value in [
+            "AES-128-GCM",
+            " CHACHA20-POLY1305 ",
+            "chacha20-ietf-poly1305",
+            "NONE",
+            " auto ",
+        ] {
+            assert_eq!(
+                Cipher::parse(value) as usize,
+                parse_old(value) as usize,
+                "{value}"
+            );
+        }
+        let value = " CHACHA20-IETF-POLY1305 ";
+        assert_eq!(parse_fast(value, 512), parse_lower(value, 512));
     }
 }
