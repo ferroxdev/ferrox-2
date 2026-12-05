@@ -269,11 +269,20 @@ pub struct Comparison {
     pub machine: String,
 }
 
-/// Whether every run moves bytes and spans enough cpu for a per-GiB ratio to resolve the
-/// tolerance. An engine with no runs vacates the check, so missing data keeps its gate.
-fn prices_per_gib(runs: &[Run]) -> bool {
-    runs.iter()
-        .all(|run| run.bytes_moved() > 0 && stats::cpu_span_is_pricable(run.outcome.cpu_millis))
+/// Whether every matched repeat moves bytes and spans enough cpu for a per-GiB ratio to resolve
+/// the tolerance. Repeats one engine did not run cannot pair, so they neither price nor unpriced
+/// the row; an engine with no matched repeat vacates the check, so missing data keeps its gate.
+fn prices_per_gib(candidate: &[Run], reference: &[Run]) -> bool {
+    let by_repeat: HashMap<usize, &Run> = reference.iter().map(|run| (run.repeat, run)).collect();
+    candidate
+        .iter()
+        .filter_map(|run| by_repeat.get(&run.repeat).map(|base| (run, *base)))
+        .all(|(run, base)| {
+            run.bytes_moved() > 0
+                && base.bytes_moved() > 0
+                && stats::cpu_span_is_pricable(run.outcome.cpu_millis)
+                && stats::cpu_span_is_pricable(base.outcome.cpu_millis)
+        })
 }
 
 /// Add the startup memory high-water mark and the median front-setup time to
@@ -680,8 +689,7 @@ impl Comparison {
             .into_iter()
             .flat_map(|candidate| {
                 let gates = Some(candidate) == self.gated;
-                let priced =
-                    prices_per_gib(self.runs(candidate)) && prices_per_gib(self.runs(reference));
+                let priced = prices_per_gib(self.runs(candidate), self.runs(reference));
                 let latency = self.latency_cells(candidate).len() == self.runs(candidate).len()
                     && self.latency_cells(reference).len() == self.runs(reference).len()
                     && !self.runs(candidate).is_empty();
@@ -746,7 +754,7 @@ impl Comparison {
                         true,
                     ),
                 ];
-                if latency {
+                if latency || self.workload.traffic == "tcp-latency" {
                     specs.push((
                         format!("round trip ({candidate} vs {reference}, lower is better)"),
                         Direction::Lower,
@@ -3532,6 +3540,79 @@ mod tests {
         assert!(
             !comparison.gate().passed,
             "and missing data must not pass on the strength of an unpriced row"
+        );
+    }
+
+    #[test]
+    fn matched_repeats_decide_whether_cpu_can_gate() {
+        let mut candidate = synth_engine(
+            "ferrox",
+            [(200, 3000, 10240), (220, 3100, 10250), (240, 3200, 10260)],
+        );
+        candidate.runs.truncate(2);
+        let mut reference = synth_engine(
+            "xray-core",
+            [(100, 6000, 20480), (110, 6200, 20500), (120, 6400, 20600)],
+        );
+        reference.runs[2].outcome.cpu_millis = 0;
+        let comparison = Comparison {
+            workload: workload(),
+            repeats: 3,
+            by_engine: vec![reference, candidate],
+            ceilings_mib_s: vec![900.0, 950.0, 1000.0],
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let cpu = gated_row(&comparison, "cpu per GiB");
+        assert!(
+            cpu.gates && !cpu.unpriced,
+            "the two matched repeats price the row: {cpu:?}"
+        );
+        assert_eq!(
+            cpu.interval.expect("two usable pairs").pairs,
+            2,
+            "the unmatched zero-cpu repeat is not a pair"
+        );
+    }
+
+    #[test]
+    fn tcp_latency_always_files_a_gating_round_trip_row() {
+        let mut workload = workload();
+        workload.traffic = "tcp-latency".into();
+        workload.tcp_latency_iterations = 1;
+        let comparison = Comparison {
+            workload,
+            repeats: 3,
+            by_engine: vec![
+                synth_engine(
+                    "xray-core",
+                    [(100, 6000, 20480), (110, 6200, 20500), (120, 6400, 20600)],
+                ),
+                synth_engine(
+                    "ferrox",
+                    [(200, 3000, 10240), (220, 3100, 10250), (240, 3200, 10260)],
+                ),
+            ],
+            ceilings_mib_s: vec![900.0, 950.0, 1000.0],
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let round = comparison
+            .rows()
+            .into_iter()
+            .find(|row| row.label.starts_with("round trip"))
+            .expect("tcp-latency always files the round trip row");
+        assert!(round.gates);
+        assert!(round.interval.is_none(), "no run measured latency");
+        assert!(
+            !comparison.gate().passed,
+            "an unproven latency row fails the cell"
         );
     }
 

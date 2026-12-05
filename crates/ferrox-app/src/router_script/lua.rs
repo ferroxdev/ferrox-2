@@ -885,6 +885,28 @@ impl UserData for DomainMatches {
     }
 }
 
+fn ip_args(value: Option<Value>) -> LuaResult<Arc<Vec<IpAddr>>> {
+    match value {
+        Some(Value::UserData(ips)) => Ok(Arc::clone(&ips.borrow::<IpList>()?.items)),
+        Some(Value::Table(array)) => {
+            let mut items = Vec::new();
+            for item in array.sequence_values::<Value>() {
+                let Value::UserData(ip) = item? else {
+                    return Err(LuaError::RuntimeError(
+                        "an IP matcher takes a slice or an array of IP userdata".into(),
+                    ));
+                };
+                items.push(ip.borrow::<IpUser>()?.0);
+            }
+            Ok(Arc::new(items))
+        }
+        Some(Value::Nil) | None => Ok(Arc::new(Vec::new())),
+        Some(_) => Err(LuaError::RuntimeError(
+            "an IP matcher takes a slice or an array of IP userdata".into(),
+        )),
+    }
+}
+
 struct IpMatcherUser {
     matchers: Vec<IpMatcher>,
     reverse: Option<bool>,
@@ -909,27 +931,18 @@ impl UserData for IpMatcherUser {
             let ip = ip.borrow::<IpUser>()?;
             Ok(this.matches(ip.0))
         });
-        methods.add_method("AnyMatch", |_, this, ips: Option<AnyUserData>| {
-            let Some(ips) = ips else {
-                return Ok(false);
-            };
-            let ips = ips.borrow::<IpList>()?;
-            Ok(ips.items.iter().any(|ip| this.matches(*ip)))
+        methods.add_method("AnyMatch", |_, this, ips: Option<Value>| {
+            let ips = ip_args(ips)?;
+            Ok(ips.iter().any(|ip| this.matches(*ip)))
         });
-        methods.add_method("Matches", |_, this, ips: Option<AnyUserData>| {
-            let Some(ips) = ips else {
-                return Ok(false);
-            };
-            let ips = ips.borrow::<IpList>()?;
+        methods.add_method("Matches", |_, this, ips: Option<Value>| {
+            let ips = ip_args(ips)?;
             Ok(this.matchers.iter().any(|matcher| {
-                matcher.matches_all_override(ips.items.as_slice(), this.reverse, this.flip)
+                matcher.matches_all_override(ips.as_slice(), this.reverse, this.flip)
             }))
         });
-        methods.add_method("FilterIPs", |lua, this, ips: Option<AnyUserData>| {
-            let ips = match ips {
-                Some(ips) => ips.borrow::<IpList>()?.items.clone(),
-                None => Arc::new(Vec::<IpAddr>::new()),
-            };
+        methods.add_method("FilterIPs", |lua, this, ips: Option<Value>| {
+            let ips = ip_args(ips)?;
             let mut kept = Vec::new();
             let mut remaining = ips.as_ref().clone();
             let ordered = this.matchers.len() > 1
@@ -1809,6 +1822,56 @@ assert(#seen == 2 and seen[1] == "1:192.0.2.1" and seen[2] == "2:198.51.100.2")
                 .iter()
                 .any(|matcher| matcher.matches_all_override(&ips, None, false))
         );
+    }
+
+    #[test]
+    fn an_ip_matcher_accepts_a_consecutive_lua_array() {
+        use crate::json::Json;
+        let lua = Lua::new();
+        install(
+            &lua,
+            &Arc::new(CallHooks::default()),
+            &Arc::new(Vec::new()),
+            &Arc::new(Mutex::new(HashMap::new())),
+        )
+        .expect("installs");
+        let mut assets = Assets::new(Vec::new());
+        let matcher = ip_matcher(
+            &Json::Arr(vec![Json::Str("192.0.2.0/24".into())]),
+            &mut assets,
+            "test",
+        )
+        .expect("matcher");
+        let matcher = lua
+            .create_userdata(IpMatcherUser {
+                matchers: vec![matcher],
+                reverse: None,
+                flip: false,
+            })
+            .expect("matcher userdata");
+        let ips = lua
+            .create_userdata(IpList {
+                items: Arc::new(vec![
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                ]),
+            })
+            .expect("list");
+        lua.globals()
+            .set("matcher", matcher)
+            .expect("matcher global");
+        lua.globals().set("ips", ips).expect("ips global");
+        lua.load(
+            r"
+local array = { ips[1], ips[2] }
+assert(matcher:AnyMatch(array) == true)
+assert(matcher:Matches({ ips[1] }) == true)
+local kept, rest = matcher:FilterIPs(array)
+assert(kept ~= nil and rest ~= nil)
+",
+        )
+        .exec()
+        .expect("accepts an array of IP userdata");
     }
 
     #[test]

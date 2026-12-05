@@ -1050,7 +1050,7 @@ impl<S: Stream> Session<S> {
         } else {
             signed.to_vec()
         };
-        verify_signature(leaf, scheme, &content, signature)
+        verify_signature(leaf, scheme, &content, signature, tls13)
     }
 
     /// Appends ciphertext while keeping the initialised-tail watermark honest across a move.
@@ -1664,6 +1664,11 @@ impl<S: Stream> TlsProvider for Session<S> {
     fn enable_ktls(&mut self, fd: RawFd) -> std::io::Result<()> {
         if self.ktls.is_some() || !self.wants_ktls() {
             return Ok(());
+        }
+        if self.plain_at < self.plain_end || !self.inbuf.is_empty() {
+            return Err(std::io::Error::other(
+                "ktls: buffered data must be delivered before offload",
+            ));
         }
         if !self.done || self.version != Some(Version::Tls13) {
             return Err(std::io::Error::new(
@@ -2530,11 +2535,30 @@ fn verify_signature(
     scheme: u16,
     content: &[u8],
     signature: &[u8],
+    tls13: bool,
 ) -> Result<(), TlsError> {
     let key = subject_public_key(leaf)?;
     let algorithm: &'static dyn ring::signature::VerificationAlgorithm = match scheme {
-        0x0403 if key.algorithm == OID_EC => &ring::signature::ECDSA_P256_SHA256_ASN1,
-        0x0503 if key.algorithm == OID_EC => &ring::signature::ECDSA_P384_SHA384_ASN1,
+        0x0403 if key.algorithm == OID_EC && tls13 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+        0x0503 if key.algorithm == OID_EC && tls13 => &ring::signature::ECDSA_P384_SHA384_ASN1,
+        0x0403 if key.algorithm == OID_EC => match key.key.len() {
+            65 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            97 => &ring::signature::ECDSA_P384_SHA256_ASN1,
+            _ => {
+                return Err(TlsError::BadCertificate(
+                    "an ECDSA leaf has no verifier for its curve and hash".to_owned(),
+                ));
+            }
+        },
+        0x0503 if key.algorithm == OID_EC => match key.key.len() {
+            65 => &ring::signature::ECDSA_P256_SHA384_ASN1,
+            97 => &ring::signature::ECDSA_P384_SHA384_ASN1,
+            _ => {
+                return Err(TlsError::BadCertificate(
+                    "an ECDSA leaf has no verifier for its curve and hash".to_owned(),
+                ));
+            }
+        },
         0x0807 if key.algorithm == OID_ED25519 => &ring::signature::ED25519,
         0x0201 if key.algorithm == OID_RSA => {
             &ring::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY
@@ -2708,6 +2732,69 @@ mod tests {
             Direction::tls13(Suite::Aes128GcmSha256, &[0u8; 32]),
             Direction::tls13(Suite::Aes128GcmSha256, &[0u8; 32]),
         )
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        let bytes = text.as_bytes();
+        (0..bytes.len())
+            .step_by(2)
+            .map(|at| (digits(bytes[at]).expect("hex") << 4) | digits(bytes[at + 1]).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn ktls_refuses_undelivered_buffers() {
+        let mut subject = tls13_session(CloseRecorder::default());
+        subject.write_key = None;
+        subject.read_key = None;
+        subject.kernel_tx = true;
+        subject.plain = vec![1, 2, 3];
+        subject.plain_at = 0;
+        subject.plain_end = 3;
+        let error = subject.enable_ktls(0).expect_err("undelivered plaintext");
+        assert!(
+            error.to_string().contains("buffered") || error.to_string().contains("undelivered"),
+            "{error}"
+        );
+        subject.plain.clear();
+        subject.plain_at = 0;
+        subject.plain_end = 0;
+        subject.inbuf = vec![1, 2, 3];
+        subject.inbuf_init = 3;
+        let error = subject.enable_ktls(0).expect_err("undelivered ciphertext");
+        assert!(
+            error.to_string().contains("buffered") || error.to_string().contains("undelivered"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_tls12_p256_leaf_verifies_a_sha384_signature() {
+        let leaf = unhex(concat!(
+            "308201143081bba003020102020101300a06082a8648ce3d04030230143112301006035504030c09703235362e74657374301e",
+            "170d3230303130313030303030305a170d3336303130313030303030305a30143112301006035504030c09703235362e7465",
+            "73743059301306072a8648ce3d020106082a8648ce3d0301070342000470eeff26cdf61275d3274e3dcaff1f8cf931a6bf4b22",
+            "53c1ba0a9c398c3ade9b875145333f3be3b2da09f0b9de8afabe05f66a318512d049804a3bda5242948c300a06082a8648ce3d",
+            "040302034800304502203b16cf8dcfee80ed50b1ba099138f7e2d08b861dd1980ed9377f18ac1e775935022100abfc7a979cc9",
+            "d2cea832e34b33e1b3f863d347cd71c34c3fe0e98d8d009c30f2",
+        ));
+        let content = unhex("746c73313220736572766572206b65792065786368616e6765");
+        let signature = unhex(concat!(
+            "304402201510977bf49546a8f95506318ea40957e708549e5bf531f5eb502913804919f6022046b8a6f727016915d09fd414c6ca",
+            "35a8b7a906098f26c840329e1f8d4c609524",
+        ));
+        verify_signature(&leaf, 0x0503, &content, &signature, false)
+            .expect("a P-256 key signs with SHA-384 under scheme 0x0503");
+        assert!(
+            verify_signature(&leaf, 0x0503, &content, &signature, true).is_err(),
+            "TLS 1.3 still pairs the curve with the scheme's hash"
+        );
     }
 
     /// A reader that fails the test if it is ever asked to read.
