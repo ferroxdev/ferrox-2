@@ -3772,7 +3772,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
         {
             text = rest;
         }
-        let text = text.strip_prefix(&[b'+'][..]).unwrap_or(text);
+        let text = text.strip_prefix(*b"+").unwrap_or(text);
         if text.is_empty() {
             return None;
         }
@@ -9811,8 +9811,10 @@ mod contains_case_cost {
     fn old_contains(haystack: &str, needle: &str) -> bool {
         let hay = haystack.as_bytes();
         let pin = needle.as_bytes();
-        hay.windows(pin.len())
-            .any(|window| window.eq_ignore_ascii_case(pin))
+        pin.is_empty()
+            || hay
+                .windows(pin.len())
+                .any(|window| window.eq_ignore_ascii_case(pin))
     }
 
     #[inline(never)]
