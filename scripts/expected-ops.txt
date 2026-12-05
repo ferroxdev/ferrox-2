@@ -408,7 +408,10 @@ ferrox_app::xhttp::tests::xhttp_line_probe 33046 xhttp::tests::the_chunk_line_co
 # Re-blessed 389144 by math-43: c4fef538 grew finalmask with the raw-segment cut
 # and thin LTO moved this probe 30 Ir a turn (7680 total); the probe body and the
 # default RawCut::None path are unchanged, and it still answers 256 * hello length.
-ferrox_core::finalmask::tests::merged_hello_probe 389144 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
+# Re-blessed 389911 by deeper-wins: 23a62ddd (#245) added the pending-delay flush
+# around the hello path, so the same 256 turns retire 767 more instructions; the
+# probe still answers 256 * whole.len() and its bytes are unmoved.
+ferrox_core::finalmask::tests::merged_hello_probe 389911 finalmask::tests::the_merged_hello_costs_the_cuts_and_the_gather
 # The client request built by `request`: one address type byte, the address and
 # the port, written in one match with the vector's room reserved exactly once,
 # through `spare_capacity_mut` and one `copy_nonoverlapping` per field so no

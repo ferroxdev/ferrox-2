@@ -3702,8 +3702,41 @@ fn guard(want: usize, limit: Option<usize>) -> io::Result<()> {
 fn contains_ascii_case(haystack: &str, needle: &str) -> bool {
     let hay = haystack.as_bytes();
     let pin = needle.as_bytes();
-    hay.windows(pin.len())
-        .any(|window| window.eq_ignore_ascii_case(pin))
+    if pin.is_empty() || pin.len() > hay.len() {
+        return pin.is_empty();
+    }
+    let first = pin[0].to_ascii_lowercase();
+    if !first.is_ascii_alphabetic() {
+        let mut from = 0;
+        while let Some(at) = ferrox_core::foxy::octet_in(hay, from, first) {
+            if hay[at..].eq_ignore_ascii_case(pin) {
+                return true;
+            }
+            from = at + 1;
+        }
+        return false;
+    }
+    let other = first.to_ascii_uppercase();
+    let mut lower = ferrox_core::foxy::octet_in(hay, 0, first);
+    let mut upper = ferrox_core::foxy::octet_in(hay, 0, other);
+    loop {
+        let at = match (lower, upper) {
+            (None, None) => return false,
+            (Some(lower), None) => lower,
+            (None, Some(upper)) => upper,
+            (Some(lower), Some(upper)) => lower.min(upper),
+        };
+        if hay[at..].eq_ignore_ascii_case(pin) {
+            return true;
+        }
+        let from = at + 1;
+        if lower == Some(at) {
+            lower = ferrox_core::foxy::octet_in(hay, from, first);
+        }
+        if upper == Some(at) {
+            upper = ferrox_core::foxy::octet_in(hay, from, other);
+        }
+    }
 }
 
 /// The status out of `HTTP/1.1 200 OK`.
@@ -3714,19 +3747,44 @@ fn status_of(line: &[u8]) -> Option<u16> {
         return None;
     }
     let code = parts.next()?;
-    let text = String::from_utf8_lossy(code);
-    (text.len() == 3)
-        .then(|| text.parse::<u16>().ok())
-        .flatten()
+    if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(
+        u16::from(code[0] - b'0') * 100
+            + u16::from(code[1] - b'0') * 10
+            + u16::from(code[2] - b'0'),
+    )
 }
 
 /// A chunk's hex length, with its extension dropped.
 fn chunk_size(line: &[u8]) -> Option<usize> {
-    let hex = line
-        .split(|byte| *byte == b';')
-        .next()
-        .map_or("", |part| std::str::from_utf8(part).unwrap_or(""));
-    usize::from_str_radix(hex.trim(), 16).ok()
+    let hex = line.split(|byte| *byte == b';').next().unwrap_or(&[]);
+    if hex.iter().all(u8::is_ascii) {
+        let mut text = hex;
+        while let Some((first, rest)) = text.split_first()
+            && first.is_ascii_whitespace()
+        {
+            text = rest;
+        }
+        while let Some((last, rest)) = text.split_last()
+            && last.is_ascii_whitespace()
+        {
+            text = rest;
+        }
+        let text = text.strip_prefix(&[b'+'][..]).unwrap_or(text);
+        if text.is_empty() {
+            return None;
+        }
+        let mut value = 0usize;
+        for &byte in text {
+            let digit = hex_digit(byte)?;
+            value = value.checked_mul(16)?.checked_add(usize::from(digit))?;
+        }
+        return Some(value);
+    }
+    let text = std::str::from_utf8(hex).ok()?;
+    usize::from_str_radix(text.trim(), 16).ok()
 }
 
 /// Where one service url says to go: the authority for the `Host` header, the path and query for the request line.
@@ -4468,6 +4526,24 @@ fn reserved(byte: u8) -> bool {
 
 const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
+const fn pct_bytes(byte: u8) -> [u8; 3] {
+    [
+        b'%',
+        UPPER_HEX[(byte >> 4) as usize],
+        UPPER_HEX[(byte & 0x0f) as usize],
+    ]
+}
+
+const PCT_BYTES: [[u8; 3]; 256] = {
+    let mut table = [[0u8; 3]; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        table[byte] = pct_bytes(byte as u8);
+        byte += 1;
+    }
+    table
+};
+
 /// One byte as the percent-escape the services' url library writes: uppercase, two digits.
 fn pct(out: &mut String, byte: u8) {
     out.push('%');
@@ -4477,11 +4553,13 @@ fn pct(out: &mut String, byte: u8) {
 
 /// One form key or value: unreserved bytes verbatim, a space as `+`, everything else percent-quoted.
 fn form_component(out: &mut String, value: &str) {
-    if value.bytes().all(|byte| !reserved(byte)) {
+    let bytes = value.as_bytes();
+    let Some(start) = bytes.iter().position(|byte| reserved(*byte)) else {
         out.push_str(value);
         return;
-    }
-    for byte in value.as_bytes() {
+    };
+    out.push_str(&value[..start]);
+    for byte in &bytes[start..] {
         match byte {
             b' ' => out.push('+'),
             other if reserved(*other) => pct(out, *other),
@@ -4508,21 +4586,23 @@ fn query(pairs: &[(&str, &str)]) -> String {
 
 /// A `'`-quoted value inside a Drive query, with its own quotes and backslashes escaped.
 fn quoted(value: &str) -> String {
-    if !value.bytes().any(|byte| matches!(byte, b'\\' | b'\'')) {
-        return value.to_owned();
-    }
-    let escapes = value
-        .bytes()
+    let bytes = value.as_bytes();
+    let escapes = bytes
+        .iter()
         .filter(|byte| matches!(byte, b'\\' | b'\''))
         .count();
-    let mut out = String::with_capacity(value.len() + escapes);
-    for character in value.chars() {
-        if matches!(character, '\\' | '\'') {
-            out.push('\\');
-        }
-        out.push(character);
+    if escapes == 0 {
+        return value.to_owned();
     }
-    out
+    let mut out = Vec::with_capacity(bytes.len() + escapes);
+    for &byte in bytes {
+        if matches!(byte, b'\\' | b'\'') {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    // The input is UTF-8 and every inserted byte is ASCII, so the result is UTF-8.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// One step of a dotted answer path.
@@ -5638,18 +5718,19 @@ fn percent_decode(text: &str) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'%'
-            && at + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_digit(bytes[at + 1]), hex_digit(bytes[at + 2]))
+    while let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') {
+        out.extend_from_slice(&bytes[at..hit]);
+        if hit + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_digit(bytes[hit + 1]), hex_digit(bytes[hit + 2]))
         {
             out.push(high << 4 | low);
-            at += 3;
-            continue;
+            at = hit + 3;
+        } else {
+            out.push(b'%');
+            at = hit + 1;
         }
-        out.push(bytes[at]);
-        at += 1;
     }
+    out.extend_from_slice(&bytes[at..]);
     out
 }
 
@@ -5666,18 +5747,19 @@ fn s3_escape_with(value: &str, slash: bool) -> String {
 }
 
 fn s3_escape_bytes(value: &[u8], slash: bool) -> String {
-    let mut out = String::with_capacity(value.len());
+    let mut out = Vec::with_capacity(value.len());
     for &byte in value {
         if byte.is_ascii_alphanumeric()
             || matches!(byte, b'-' | b'_' | b'.' | b'~')
             || (byte == b'/' && !slash)
         {
-            out.push(byte as char);
+            out.push(byte);
         } else {
-            pct(&mut out, byte);
+            out.extend_from_slice(&PCT_BYTES[byte as usize]);
         }
     }
-    out
+    // Every byte written here is ASCII: verbatim unreserved bytes or a `%` and two hex digits.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 fn s3_query(pairs: &[(&str, &str)]) -> String {
@@ -9627,5 +9709,196 @@ mod quoted_cost {
         for escaped in ["a'b", r"a\b", r"a\'b", ""] {
             assert_eq!(super::quoted(escaped), old_quoted(escaped));
         }
+    }
+}
+
+#[cfg(test)]
+mod status_cost {
+    #[inline(never)]
+    fn status_fast(line: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(super::status_of(std::hint::black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    fn old_status(line: &[u8]) -> Option<u16> {
+        let mut parts = line.split(|byte| *byte == b' ');
+        let version = parts.next()?;
+        if !version.starts_with(b"HTTP/1.") {
+            return None;
+        }
+        let code = parts.next()?;
+        let text = String::from_utf8_lossy(code);
+        (text.len() == 3)
+            .then(|| text.parse::<u16>().ok())
+            .flatten()
+    }
+
+    #[inline(never)]
+    fn status_old(line: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(old_status(std::hint::black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_reply_status_costs_the_three_digits() {
+        for line in [
+            &b"HTTP/1.1 200 OK"[..],
+            b"HTTP/1.1 404 Not Found",
+            b"HTTP/1.1 429 Too Many Requests",
+        ] {
+            assert_eq!(super::status_of(line), old_status(line));
+        }
+        let line = b"HTTP/1.1 204 No Content";
+        assert_eq!(status_fast(line, 64), status_old(line, 64));
+    }
+}
+
+#[cfg(test)]
+mod chunk_cost {
+    fn old_chunk(line: &[u8]) -> Option<usize> {
+        let hex = line
+            .split(|byte| *byte == b';')
+            .next()
+            .map_or("", |part| std::str::from_utf8(part).unwrap_or(""));
+        usize::from_str_radix(hex.trim(), 16).ok()
+    }
+
+    #[inline(never)]
+    fn chunk_fast(line: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::chunk_size(std::hint::black_box(line)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_old(line: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_chunk(std::hint::black_box(line)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[test]
+    fn the_chunk_length_costs_the_hex_digits() {
+        for line in [
+            &b"1a2b"[..],
+            b"  2000;ext=value\r",
+            b"fffffffffffffff",
+            b"",
+            b"zz",
+            b"+20",
+            b"20 ",
+        ] {
+            assert_eq!(super::chunk_size(line), old_chunk(line), "{line:?}");
+        }
+        let line = b"1f3c;chunked=yes";
+        assert_eq!(chunk_fast(line, 64), chunk_old(line, 64));
+    }
+}
+
+#[cfg(test)]
+mod contains_case_cost {
+    fn old_contains(haystack: &str, needle: &str) -> bool {
+        let hay = haystack.as_bytes();
+        let pin = needle.as_bytes();
+        hay.windows(pin.len())
+            .any(|window| window.eq_ignore_ascii_case(pin))
+    }
+
+    #[inline(never)]
+    fn contains_fast(haystack: &str, needle: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::contains_ascii_case(
+                std::hint::black_box(haystack),
+                std::hint::black_box(needle),
+            ) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn contains_old(haystack: &str, needle: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_contains(
+                std::hint::black_box(haystack),
+                std::hint::black_box(needle),
+            ) as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_header_word_costs_one_first_octet_walk() {
+        let haystack = "gzip, deflate, br, zstd, identity; transfer-encoding: Chunked";
+        for needle in ["chunked", "CHUNKED", "close", "gzip", "", "zstd"] {
+            assert_eq!(
+                super::contains_ascii_case(haystack, needle),
+                old_contains(haystack, needle),
+                "{needle}"
+            );
+        }
+        assert_eq!(
+            contains_fast(haystack, "chunked", 64),
+            contains_old(haystack, "chunked", 64)
+        );
+    }
+}
+
+#[cfg(test)]
+mod s3_escape_cost {
+    fn old_escape(value: &[u8], slash: bool) -> String {
+        let mut out = String::with_capacity(value.len());
+        for &byte in value {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                || (byte == b'/' && !slash)
+            {
+                out.push(byte as char);
+            } else {
+                super::pct(&mut out, byte);
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn escape_fast(value: &[u8], slash: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(super::s3_escape_bytes(std::hint::black_box(value), slash).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_old(value: &[u8], slash: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_escape(std::hint::black_box(value), slash).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_s3_name_costs_one_escape_table_lookup() {
+        let name = b"a folder/with spaces & symbols?=\xff";
+        for slash in [false, true] {
+            assert_eq!(super::s3_escape_bytes(name, slash), old_escape(name, slash));
+        }
+        assert_eq!(escape_fast(name, false, 64), escape_old(name, false, 64));
     }
 }

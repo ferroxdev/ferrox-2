@@ -1327,33 +1327,43 @@ fn default_mask(addr: IpAddr) -> Option<Vec<u8>> {
 }
 
 fn mask_ip(addr: IpAddr, mask: &[u8]) -> Option<IpAddr> {
-    let mut bytes = match addr {
-        IpAddr::V4(ip) => ip.octets().to_vec(),
-        IpAddr::V6(ip) => ip.octets().to_vec(),
+    let mut bytes = [0u8; 16];
+    let mut start = 0usize;
+    let mut length = match addr {
+        IpAddr::V4(ip) => {
+            bytes[..4].copy_from_slice(&ip.octets());
+            4
+        }
+        IpAddr::V6(ip) => {
+            bytes.copy_from_slice(&ip.octets());
+            16
+        }
     };
-    let mut mask = mask.to_vec();
-    if mask.len() == 16 && bytes.len() == 4 && mask[..12].iter().all(|byte| *byte == 0xff) {
-        mask = mask[12..].to_vec();
+    let mut mask_start = 0usize;
+    let mut mask_length = mask.len();
+    if mask_length == 16 && length == 4 && mask[..12].iter().all(|byte| *byte == 0xff) {
+        mask_start = 12;
+        mask_length = 4;
     }
-    if mask.len() == 4
-        && bytes.len() == 16
-        && bytes[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+    if mask_length == 4 && length == 16 && bytes[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
     {
-        bytes = bytes[12..].to_vec();
+        start = 12;
+        length = 4;
     }
-    if bytes.len() != mask.len() {
+    if length != mask_length {
         return None;
     }
-    for (byte, mask) in bytes.iter_mut().zip(mask.iter()) {
-        *byte &= mask;
+    for index in 0..length {
+        bytes[start + index] &= mask[mask_start + index];
     }
-    Some(match bytes.len() {
-        4 => IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])),
-        16 => {
-            let mut raw = [0u8; 16];
-            raw.copy_from_slice(&bytes);
-            IpAddr::V6(Ipv6Addr::from(raw))
-        }
+    Some(match length {
+        4 => IpAddr::V4(Ipv4Addr::new(
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        )),
+        16 => IpAddr::V6(Ipv6Addr::from(bytes)),
         _ => return None,
     })
 }
@@ -2203,5 +2213,87 @@ mod mask_cost {
     fn the_mask_old_costs_the_table() {
         let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
         assert_eq!(mask_old(&bytes, 4), 64);
+    }
+}
+
+#[cfg(test)]
+mod mask_ip_cost {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    fn old_mask_ip(addr: IpAddr, mask: &[u8]) -> Option<IpAddr> {
+        let mut bytes = match addr {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        let mut mask = mask.to_vec();
+        if mask.len() == 16 && bytes.len() == 4 && mask[..12].iter().all(|byte| *byte == 0xff) {
+            mask = mask[12..].to_vec();
+        }
+        if mask.len() == 4
+            && bytes.len() == 16
+            && bytes[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+        {
+            bytes = bytes[12..].to_vec();
+        }
+        if bytes.len() != mask.len() {
+            return None;
+        }
+        for (byte, mask) in bytes.iter_mut().zip(mask.iter()) {
+            *byte &= mask;
+        }
+        Some(match bytes.len() {
+            4 => IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])),
+            16 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).ok()?)),
+            _ => return None,
+        })
+    }
+
+    #[inline(never)]
+    fn mask_ip_fast(addr: IpAddr, mask: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(super::mask_ip(
+                    std::hint::black_box(addr),
+                    std::hint::black_box(mask),
+                ))
+                .is_some() as usize,
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn mask_ip_old(addr: IpAddr, mask: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(old_mask_ip(
+                    std::hint::black_box(addr),
+                    std::hint::black_box(mask),
+                ))
+                .is_some() as usize,
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_lua_ip_mask_costs_the_stack_words() {
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 44).to_ipv6_mapped());
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 1, 2, 3, 4));
+        for (addr, mask) in [
+            (
+                IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)),
+                &[0xff, 0xff, 0, 0][..],
+            ),
+            (mapped, &[0xff, 0, 0, 0][..]),
+            (v6, &[0xff; 16][..]),
+            (v6, &[0xff; 12][..]),
+        ] {
+            assert_eq!(super::mask_ip(addr, mask), old_mask_ip(addr, mask));
+        }
+        assert_eq!(mask_ip_fast(mapped, &[0xff, 0, 0, 0], 64), 64);
+        assert_eq!(mask_ip_old(mapped, &[0xff, 0, 0, 0], 64), 64);
     }
 }

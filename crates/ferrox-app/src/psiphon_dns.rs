@@ -1222,7 +1222,8 @@ fn query_one(
 struct CasingBits {
     bytes: [u8; 32],
     at: usize,
-    bit: u8,
+    word: u64,
+    left: u8,
 }
 
 impl CasingBits {
@@ -1230,19 +1231,33 @@ impl CasingBits {
         Self {
             bytes,
             at: 0,
-            bit: 0,
+            word: 0,
+            left: 0,
         }
     }
 
     fn next(&mut self) -> bool {
-        if self.bit == 8 {
-            self.bit = 0;
-            self.at += 1;
+        if self.left == 0 {
+            if self.at >= self.bytes.len() {
+                return true;
+            }
+            let end = (self.at + 8).min(self.bytes.len());
+            let mut word = 0u64;
+            for index in self.at..end {
+                word |= u64::from(self.bytes[index]) << ((index - self.at) * 8);
+            }
+            self.word = word;
+            self.left = ((end - self.at) * 8) as u8;
+            self.at = end;
         }
-        let byte = self.bytes.get(self.at).copied().unwrap_or(0);
-        let upper = (byte >> self.bit) & 1 == 0;
-        self.bit += 1;
+        let upper = self.word & 1 == 0;
+        self.word >>= 1;
+        self.left -= 1;
         upper
+    }
+
+    fn consumed(&self) -> usize {
+        self.at * 8 - usize::from(self.left)
     }
 }
 
@@ -2556,6 +2571,6 @@ mod casing_cost {
         for _ in 0..label.len() {
             bits.next();
         }
-        assert_eq!(bits.at + usize::from(bits.bit > 0), label.len().div_ceil(8));
+        assert_eq!(bits.consumed(), label.len());
     }
 }
