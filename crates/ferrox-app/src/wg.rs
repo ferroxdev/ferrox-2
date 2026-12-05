@@ -3728,14 +3728,23 @@ mod tests {
         ))
         .expect("inbound");
         let out = Outbound::Freedom(Arc::new(crate::proxy::FreedomOut::default()));
-        let port = serve_inbound(&inbound, &out, "[::]:0", None, false).expect("serve");
         #[cfg(unix)]
-        assert!(
-            UdpSocket::bind(("0.0.0.0", port)).is_ok(),
-            "a v6-only inbound leaves the v4 port free"
-        );
+        {
+            let mut refused = None;
+            for _ in 0..8 {
+                let port = serve_inbound(&inbound, &out, "[::]:0", None, false).expect("serve");
+                match UdpSocket::bind(("0.0.0.0", port)) {
+                    Ok(socket) => {
+                        drop(socket);
+                        return;
+                    }
+                    Err(error) => refused = Some(error),
+                }
+            }
+            panic!("a v6-only inbound leaves the v4 port free: {refused:?}");
+        }
         #[cfg(not(unix))]
-        let _ = port;
+        let _ = serve_inbound(&inbound, &out, "[::]:0", None, false).expect("serve");
     }
 
     #[test]

@@ -149,56 +149,75 @@ impl Meter {
     }
 }
 
+/// The listeners an operator asked for; a missing entry is a port the app keeps closed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Listeners {
+    pub socks: Option<u16>,
+    pub http: Option<u16>,
+    pub mixed: Option<u16>,
+}
+
 #[derive(Debug)]
 pub struct Front {
     socks_port: u16,
     http_port: u16,
+    mixed_port: u16,
     stop: Arc<AtomicBool>,
     meter: Arc<Meter>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Front {
-    /// Binds both listeners and starts the accept loops. A port of `0` asks the
-    /// system for one; the chosen value is available from the accessors.
-    pub fn start(
-        socks_port: u16,
-        http_port: u16,
-        allow_lan: bool,
-        upstream_port: u16,
-    ) -> io::Result<Self> {
+    /// Binds each requested listener and starts its accept loop. A port of `0`
+    /// asks the system for one; a `None` listener stays closed. The mixed
+    /// listener accepts SOCKS5 and HTTP on one port.
+    pub fn start(listeners: Listeners, allow_lan: bool, upstream_port: u16) -> io::Result<Self> {
         let bind = if allow_lan {
             Ipv4Addr::UNSPECIFIED
         } else {
             Ipv4Addr::LOCALHOST
         };
-        let socks_listener = TcpListener::bind((bind, socks_port))?;
-        let http_listener = TcpListener::bind((bind, http_port))?;
-        socks_listener.set_nonblocking(true)?;
-        http_listener.set_nonblocking(true)?;
-        let socks_port = socks_listener.local_addr()?.port();
-        let http_port = http_listener.local_addr()?.port();
+        let bind_one = |port: Option<u16>| -> io::Result<Option<(TcpListener, u16)>> {
+            let Some(port) = port else { return Ok(None) };
+            let listener = TcpListener::bind((bind, port))?;
+            listener.set_nonblocking(true)?;
+            let chosen = listener.local_addr()?.port();
+            Ok(Some((listener, chosen)))
+        };
+        let socks = bind_one(listeners.socks)?;
+        let http = bind_one(listeners.http)?;
+        let mixed = bind_one(listeners.mixed)?;
+        if socks.is_none() && http.is_none() && mixed.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no local listener is enabled",
+            ));
+        }
+        let socks_port = socks.as_ref().map_or(0, |(_, port)| *port);
+        let http_port = http.as_ref().map_or(0, |(_, port)| *port);
+        let mixed_port = mixed.as_ref().map_or(0, |(_, port)| *port);
         let stop = Arc::new(AtomicBool::new(false));
         let meter = Arc::new(Meter::default());
-        let threads = vec![
-            accept_loop(
-                socks_listener,
-                Arc::clone(&stop),
-                Arc::clone(&meter),
-                upstream_port,
-                Kind::Socks,
-            ),
-            accept_loop(
-                http_listener,
-                Arc::clone(&stop),
-                Arc::clone(&meter),
-                upstream_port,
-                Kind::Http,
-            ),
-        ];
+        let mut threads = Vec::with_capacity(3);
+        for (listener, kind) in [
+            (socks, Kind::Socks),
+            (http, Kind::Http),
+            (mixed, Kind::Mixed),
+        ] {
+            if let Some((listener, _)) = listener {
+                threads.push(accept_loop(
+                    listener,
+                    Arc::clone(&stop),
+                    Arc::clone(&meter),
+                    upstream_port,
+                    kind,
+                ));
+            }
+        }
         Ok(Self {
             socks_port,
             http_port,
+            mixed_port,
             stop,
             meter,
             threads,
@@ -211,6 +230,10 @@ impl Front {
 
     pub fn http_port(&self) -> u16 {
         self.http_port
+    }
+
+    pub fn mixed_port(&self) -> u16 {
+        self.mixed_port
     }
 
     pub fn meter(&self) -> Arc<Meter> {
@@ -231,6 +254,7 @@ impl Drop for Front {
 enum Kind {
     Socks,
     Http,
+    Mixed,
 }
 
 fn accept_loop(
@@ -244,6 +268,7 @@ fn accept_loop(
         .name(match kind {
             Kind::Socks => "ferrox-front-socks".to_owned(),
             Kind::Http => "ferrox-front-http".to_owned(),
+            Kind::Mixed => "ferrox-front-mixed".to_owned(),
         })
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -264,6 +289,7 @@ fn accept_loop(
                                 let _ = match kind {
                                     Kind::Socks => serve_socks(stream, upstream_port, &meter),
                                     Kind::Http => serve_http(stream, upstream_port, &meter),
+                                    Kind::Mixed => serve_mixed(stream, upstream_port, &meter),
                                 };
                             });
                     }
@@ -294,6 +320,21 @@ impl Target {
 
 fn read_exact_into(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<()> {
     stream.read_exact(buffer)
+}
+
+/// One listener for both local clients: the first byte separates a SOCKS5
+/// greeting (`0x05`) from an HTTP request, and the chosen server reads that
+/// byte itself because `peek` leaves it queued.
+fn serve_mixed(client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
+    let mut first = [0u8; 1];
+    if client.peek(&mut first)? == 0 {
+        return Ok(());
+    }
+    if first[0] == 5 {
+        serve_socks(client, upstream_port, meter)
+    } else {
+        serve_http(client, upstream_port, meter)
+    }
 }
 
 fn serve_socks(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
@@ -655,8 +696,122 @@ mod tests {
             }
         });
 
-        let front = Front::start(0, 0, false, upstream_port).expect("front");
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: Some(0),
+                mixed: Some(0),
+            },
+            false,
+            upstream_port,
+        )
+        .expect("front");
         let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nping")
+                    .as_bytes(),
+            )
+            .expect("request");
+        let mut response = [0u8; 39];
+        client.read_exact(&mut response).expect("response");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).expect("echo");
+        assert_eq!(&echoed, b"ping");
+    }
+
+    #[test]
+    fn a_mixed_port_answers_a_socks_greeting() {
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: Some(0),
+                mixed: Some(0),
+            },
+            false,
+            1,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.mixed_port())).expect("client");
+        client.write_all(&[5, 1, 0]).expect("greeting");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(reply, [5, 0]);
+    }
+
+    #[test]
+    fn a_disabled_listener_keeps_its_port_closed() {
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: None,
+                mixed: None,
+            },
+            false,
+            1,
+        )
+        .expect("front");
+        assert_eq!(front.http_port(), 0);
+        assert_eq!(front.mixed_port(), 0);
+        assert!(TcpStream::connect(("127.0.0.1", front.socks_port())).is_ok());
+    }
+
+    #[test]
+    fn no_enabled_listener_is_refused() {
+        let error = Front::start(Listeners::default(), false, 1).expect_err("no listener");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_mixed_port_answers_an_http_connect() {
+        let echo = TcpListener::bind(("127.0.0.1", 0)).expect("echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let mut buffer = [0u8; 4];
+                if stream.read_exact(&mut buffer).is_ok() {
+                    let _ = stream.write_all(&buffer);
+                }
+            }
+        });
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut skip = [0u8; 4 + 2];
+                let _ = stream.read_exact(&mut skip);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let mut target = TcpStream::connect(("127.0.0.1", echo_port)).expect("echo");
+                let mut ping = [0u8; 4];
+                if stream.read_exact(&mut ping).is_ok() {
+                    let _ = target.write_all(&ping);
+                    let mut echoed = [0u8; 4];
+                    if target.read_exact(&mut echoed).is_ok() {
+                        let _ = stream.write_all(&echoed);
+                    }
+                }
+            }
+        });
+
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: Some(0),
+                mixed: Some(0),
+            },
+            false,
+            upstream_port,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.mixed_port())).expect("client");
         client
             .write_all(
                 format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nping")
@@ -710,7 +865,16 @@ mod tests {
             }
         });
 
-        let front = Front::start(0, 0, false, upstream_port).expect("front");
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: Some(0),
+                mixed: Some(0),
+            },
+            false,
+            upstream_port,
+        )
+        .expect("front");
         let mut client = TcpStream::connect(("127.0.0.1", front.socks_port())).expect("client");
         client.write_all(&[5, 1, 0]).expect("greeting");
         let mut reply = [0u8; 2];

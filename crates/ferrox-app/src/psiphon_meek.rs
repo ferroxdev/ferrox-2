@@ -23,10 +23,10 @@ const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// One stalled connect is a dead candidate, not the whole rotation's budget.
-const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(12);
 /// A UDP front that drops datagrams without an ICMP report is also a dead
 /// candidate; a full QUIC handshake fits in this budget on a slow link.
-const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(15);
 const POLL_GROWTH: f64 = 1.5;
 static RELAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
@@ -311,6 +311,35 @@ pub(crate) struct Meek {
     pub(crate) shape: TlsShape,
 }
 
+impl Meek {
+    /// The name a TLS front is verified against: the entry's fronting name, then its cover
+    /// host, then a dialled DNS name. An IP literal is only the last resort, because rustls
+    /// refuses an empty name and an IP name carries no SNI. With SNI disabled the dialled IP
+    /// suppresses the extension while still giving rustls a name it accepts.
+    fn tls_name(&self, address: Option<IpAddr>) -> String {
+        if self.disable_sni {
+            return address.map_or_else(|| "0.0.0.0".to_owned(), |address| address.to_string());
+        }
+        let mut literal = None;
+        for name in [&self.sni, &self.host, &self.dial] {
+            if name.is_empty() {
+                continue;
+            }
+            if name.parse::<IpAddr>().is_ok() {
+                literal.get_or_insert(name.as_str());
+                continue;
+            }
+            if rustls::pki_types::ServerName::try_from(name.as_str()).is_ok() {
+                return name.to_owned();
+            }
+        }
+        literal
+            .map(str::to_owned)
+            .or_else(|| address.map(|address| address.to_string()))
+            .unwrap_or_else(|| "0.0.0.0".to_owned())
+    }
+}
+
 /// Start the loopback relay and return the socket the SSH handshake rides.
 pub(crate) fn connect(
     meek: &Meek,
@@ -335,8 +364,7 @@ pub(crate) fn connect(
     let proxy = proxy.cloned();
     let dns = dns.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -382,11 +410,7 @@ pub(crate) fn connect_inproxy(
         )?))
     } else if meek.https {
         stream.set_timeout(Some(timeout));
-        let server_name = if meek.disable_sni {
-            "0.0.0.0".to_owned()
-        } else {
-            meek.sni.clone()
-        };
+        let server_name = meek.tls_name(None);
         let fragment = server_name.parse::<IpAddr>().is_err()
             && meek.shape.fragment_client_hello(meek.protocol);
         let verify = !meek.verify_server_names.is_empty() || !meek.verify_pins.is_empty();
@@ -458,11 +482,7 @@ pub(crate) fn connect_inproxy_quic(
         )?))
     } else if meek.https {
         stream.set_timeout(Some(timeout));
-        let server_name = if meek.disable_sni {
-            "0.0.0.0".to_owned()
-        } else {
-            meek.sni.clone()
-        };
+        let server_name = meek.tls_name(None);
         let fragment = server_name.parse::<IpAddr>().is_err()
             && meek.shape.fragment_client_hello(meek.protocol);
         let verify = !meek.verify_server_names.is_empty() || !meek.verify_pins.is_empty();
@@ -547,8 +567,7 @@ fn start_relay(
         .map_err(|error| format!("psiphon meek loopback: {error}"))?;
     let config = meek.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -1326,11 +1345,7 @@ impl MeekHttp {
             FragmentOrTcp::Tcp(stream)
         };
         // The SSH host key authenticates the payload; the fronting certificate is only cover.
-        let server_name = if self.meek.disable_sni {
-            address.ip().to_string()
-        } else {
-            self.meek.sni.clone()
-        };
+        let server_name = self.meek.tls_name(Some(address.ip()));
         let alpn =
             if self.meek.alpn.is_empty() || self.meek.alpn.iter().any(|name| name == b"http/1.1") {
                 vec![b"http/1.1".to_vec()]
@@ -1846,6 +1861,48 @@ mod tests {
         assert!(why.contains("psiphon meek connect"), "{why}");
         assert!(http.stream.is_none());
         assert_eq!(http.front_index, 2);
+    }
+
+    #[test]
+    fn a_rotated_front_keeps_the_entry_sni_across_its_addresses() {
+        let meek = Meek {
+            dial: "first.example".to_owned(),
+            fronts: vec![
+                ("first.example".to_owned(), 443),
+                ("203.0.113.7".to_owned(), 443),
+                ("third.example".to_owned(), 443),
+            ],
+            sni: "front.example".to_owned(),
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        for (dial, sni) in [
+            ("first.example", "front.example"),
+            ("203.0.113.7", "front.example"),
+            ("third.example", "front.example"),
+        ] {
+            http.rotate_front();
+            assert_eq!(http.meek.dial, dial);
+            assert_eq!(http.meek.sni, sni);
+        }
+    }
+
+    #[test]
+    fn an_empty_front_sni_falls_back_to_a_name_rustls_accepts() {
+        let mut meek = entry();
+        meek.sni.clear();
+        meek.dial = "203.0.113.7".to_owned();
+        assert_eq!(meek.tls_name(None), "cdn.example");
+        meek.host.clear();
+        assert_eq!(meek.tls_name(None), "203.0.113.7");
+        meek.dial = "front.example".to_owned();
+        assert_eq!(meek.tls_name(None), "front.example");
+        meek.disable_sni = true;
+        assert_eq!(meek.tls_name(None), "0.0.0.0");
+        assert_eq!(
+            meek.tls_name(Some("203.0.113.7".parse().expect("ip"))),
+            "203.0.113.7"
+        );
     }
 
     /// An absolute deadline caps the next operation and expires before a later one.

@@ -455,12 +455,24 @@ impl Service {
                 return;
             }
         };
-        let front = match Front::start(
-            self.store.settings.local_socks_port,
-            self.store.settings.local_http_port,
-            self.store.settings.allow_lan,
-            port,
-        ) {
+        let listeners = crate::front::Listeners {
+            socks: self
+                .store
+                .settings
+                .local_socks_enabled
+                .then_some(self.store.settings.local_socks_port),
+            http: self
+                .store
+                .settings
+                .local_http_enabled
+                .then_some(self.store.settings.local_http_port),
+            mixed: self
+                .store
+                .settings
+                .local_mixed_enabled
+                .then_some(self.store.settings.local_mixed_port),
+        };
+        let front = match Front::start(listeners, self.store.settings.allow_lan, port) {
             Ok(front) => front,
             Err(error) => {
                 drop(engine);
@@ -887,7 +899,8 @@ impl Service {
             .front
             .as_ref()
             .filter(|_| self.state.is_connected())
-            .map(Front::socks_port);
+            .map(Front::socks_port)
+            .filter(|port| *port != 0);
         let (tx, rx) = mpsc::channel();
         self.latency_results = Some(rx);
         thread::Builder::new()
@@ -913,6 +926,10 @@ impl Service {
         let restart = self.state.is_connected()
             && (previous.local_socks_port != settings.local_socks_port
                 || previous.local_http_port != settings.local_http_port
+                || previous.local_mixed_port != settings.local_mixed_port
+                || previous.local_socks_enabled != settings.local_socks_enabled
+                || previous.local_http_enabled != settings.local_http_enabled
+                || previous.local_mixed_enabled != settings.local_mixed_enabled
                 || previous.engine_socks_port != settings.engine_socks_port
                 || previous.allow_lan != settings.allow_lan
                 || previous.engine_path != settings.engine_path

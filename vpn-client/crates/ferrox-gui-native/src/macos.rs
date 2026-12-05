@@ -1,5 +1,5 @@
 //! macOS native frontend: `AppKit` controls wired to the same service the Slint
-//! frontend uses. A sidebar switches between seven panels; an event thread wakes
+//! frontend uses. A sidebar switches between eight panels; an event thread wakes
 //! the main loop, so an idle window costs no timer ticks.
 
 use ferrox_client::config::normalize_tun_mtu;
@@ -58,11 +58,14 @@ struct ControllerIvars {
     log_dirty: Cell<bool>,
     log_filter: RefCell<String>,
     status: Retained<NSTextField>,
+    status_dot: Retained<NSView>,
+    sidebar_state: Retained<NSTextField>,
     connection: Retained<NSTextField>,
     engine: Retained<NSTextField>,
     stats: Retained<NSTextField>,
     traffic_totals: Retained<NSTextField>,
     reset_stats: Retained<NSButton>,
+    refresh_traffic: Retained<NSButton>,
     traffic_spark: Retained<NSTextField>,
     down_history: RefCell<VecDeque<u64>>,
     home_status: Retained<NSTextField>,
@@ -74,10 +77,18 @@ struct ControllerIvars {
     home_activity: Retained<NSTextView>,
     home_connect: Retained<NSButton>,
     home_test: Retained<NSButton>,
+    home_import: Retained<NSButton>,
+    home_proxy: Retained<NSButton>,
+    home_tun: Retained<NSButton>,
     quick_lanes: Vec<Retained<NSButton>>,
+    profile_count: Retained<NSTextField>,
     subscription: Retained<NSTextField>,
     socks_port: Retained<NSTextField>,
     http_port: Retained<NSTextField>,
+    mixed_port: Retained<NSTextField>,
+    socks_enabled: Retained<NSButton>,
+    http_enabled: Retained<NSButton>,
+    mixed_enabled: Retained<NSButton>,
     tun_exclude: Retained<NSTextField>,
     tun_mtu: Retained<NSTextField>,
     latency_url: Retained<NSTextField>,
@@ -87,6 +98,11 @@ struct ControllerIvars {
     dns_fake: Retained<NSButton>,
     dns_cache: Retained<NSButton>,
     dns_split: Retained<NSButton>,
+    dns_summary: Retained<NSTextField>,
+    dns_presets: Vec<Retained<NSButton>>,
+    engine_port: Retained<NSTextField>,
+    engine_path: Retained<NSTextField>,
+    singbox_path: Retained<NSTextField>,
     autostart: Retained<NSButton>,
     start_minimized: Retained<NSButton>,
     auto_connect: Retained<NSButton>,
@@ -109,6 +125,7 @@ struct ControllerIvars {
     edit_sub: Retained<NSButton>,
     remove_sub: Retained<NSButton>,
     update_sub: Retained<NSButton>,
+    toggle_sub: Retained<NSButton>,
     language_popup: Retained<NSPopUpButton>,
     theme_popup: Retained<NSPopUpButton>,
     mode_popup: Retained<NSPopUpButton>,
@@ -161,6 +178,7 @@ struct ControllerIvars {
     tun: Retained<NSButton>,
     panels: Vec<Retained<NSView>>,
     nav: Vec<Retained<NSButton>>,
+    nav_pages: Vec<usize>,
 }
 
 define_class!(
@@ -412,12 +430,16 @@ define_class!(
         #[unsafe(method(toggleProxy:))]
         fn toggle_proxy(&self, sender: &NSButton) {
             let on = sender.state() == NSControlStateValueOn;
+            self.ivars().proxy.setState(sender.state());
+            self.ivars().home_proxy.setState(sender.state());
             let _ = self.ivars().handle.send(Command::SetSystemProxy(on));
         }
 
         #[unsafe(method(toggleTun:))]
         fn toggle_tun(&self, sender: &NSButton) {
             let on = sender.state() == NSControlStateValueOn;
+            self.ivars().tun.setState(sender.state());
+            self.ivars().home_tun.setState(sender.state());
             let _ = self.ivars().handle.send(Command::SetTun(on));
         }
 
@@ -446,14 +468,70 @@ define_class!(
             self.show_panel(4);
         }
 
-        #[unsafe(method(showLogs:))]
-        fn show_logs(&self, _sender: &AnyObject) {
+        #[unsafe(method(showDns:))]
+        fn show_dns(&self, _sender: &AnyObject) {
             self.show_panel(5);
         }
 
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: &AnyObject) {
             self.show_panel(6);
+        }
+
+        #[unsafe(method(showLogs:))]
+        fn show_logs(&self, _sender: &AnyObject) {
+            self.show_panel(7);
+        }
+
+        #[unsafe(method(refreshStats:))]
+        fn refresh_stats(&self, _sender: &AnyObject) {
+            let _ = self.ivars().handle.send(Command::RefreshStats);
+        }
+
+        #[unsafe(method(toggleSubscription:))]
+        fn toggle_subscription(&self, _sender: &AnyObject) {
+            let index = self.ivars().subscription_list.indexOfSelectedItem();
+            let Some(mut subscription) = usize::try_from(index)
+                .ok()
+                .and_then(|index| self.ivars().subscriptions.borrow().get(index).cloned())
+            else {
+                return;
+            };
+            subscription.enabled = !subscription.enabled;
+            self.ivars()
+                .subscription_selected
+                .set(usize::try_from(index).unwrap_or(0));
+            let _ = self
+                .ivars()
+                .handle
+                .send(Command::SaveSubscription(Box::new(subscription)));
+        }
+
+        #[unsafe(method(dnsPreset:))]
+        fn dns_preset(&self, sender: &NSButton) {
+            let (servers, doh) = match sender.title().to_string().as_str() {
+                "Cloudflare" => (
+                    "1.1.1.1, 1.0.0.1",
+                    "https://cloudflare-dns.com/dns-query",
+                ),
+                "Google" => ("8.8.8.8, 8.8.4.4", "https://dns.google/dns-query"),
+                "Quad9" => (
+                    "9.9.9.9, 149.112.112.112",
+                    "https://dns.quad9.net/dns-query",
+                ),
+                _ => ("", ""),
+            };
+            self.ivars()
+                .dns_servers
+                .setStringValue(&NSString::from_str(servers));
+            self.ivars()
+                .dns_doh
+                .setStringValue(&NSString::from_str(doh));
+            if servers.is_empty() {
+                self.ivars()
+                    .dns_dot
+                    .setStringValue(&NSString::from_str(""));
+            }
         }
 
         #[unsafe(method(saveSettings:))]
@@ -465,6 +543,15 @@ define_class!(
             if let Ok(port) = self.ivars().http_port.stringValue().to_string().parse() {
                 settings.local_http_port = port;
             }
+            if let Ok(port) = self.ivars().mixed_port.stringValue().to_string().parse() {
+                settings.local_mixed_port = port;
+            }
+            settings.local_socks_enabled =
+                self.ivars().socks_enabled.state() == NSControlStateValueOn;
+            settings.local_http_enabled =
+                self.ivars().http_enabled.state() == NSControlStateValueOn;
+            settings.local_mixed_enabled =
+                self.ivars().mixed_enabled.state() == NSControlStateValueOn;
             settings.latency_url = self.ivars().latency_url.stringValue().to_string();
             settings.tun_exclude =
                 split_list(&self.ivars().tun_exclude.stringValue().to_string());
@@ -492,6 +579,23 @@ define_class!(
             settings.theme = theme_from_index(self.ivars().theme_popup.indexOfSelectedItem());
             settings.mode = mode_from_index(self.ivars().mode_popup.indexOfSelectedItem());
             settings.allow_lan = self.ivars().allow_lan.state() == NSControlStateValueOn;
+            settings.system_proxy =
+                self.ivars().proxy.state() == NSControlStateValueOn;
+            settings.tun = self.ivars().tun.state() == NSControlStateValueOn;
+            if let Ok(port) = self
+                .ivars()
+                .engine_port
+                .stringValue()
+                .to_string()
+                .parse()
+            {
+                settings.engine_socks_port = port;
+            }
+            let engine_path = self.ivars().engine_path.stringValue().to_string();
+            settings.engine_path = (!engine_path.trim().is_empty()).then_some(engine_path);
+            let singbox_path = self.ivars().singbox_path.stringValue().to_string();
+            settings.singbox_path =
+                (!singbox_path.trim().is_empty()).then_some(singbox_path);
             settings.log_level =
                 log_level_from_index(self.ivars().log_level_popup.indexOfSelectedItem());
             let _ = self
@@ -1151,24 +1255,32 @@ impl Controller {
         tagline.setFont(Some(&NSFont::systemFontOfSize(11.0)));
 
         let mut nav = Vec::new();
-        let mut nav_y = 570.0;
-        let entries = [
-            ("Home", "house"),
-            ("Profiles", "square.stack.3d.up"),
-            ("Subscriptions", "arrow.triangle.2.circlepath"),
-            ("Traffic", "arrow.up.arrow.down"),
-            ("Routing", "arrow.triangle.branch"),
-            ("Logs", "list.bullet.rectangle"),
-            ("Settings", "gearshape"),
-        ];
-        for (title, symbol) in entries {
+        let mut nav_pages = Vec::new();
+        let mut nav_headings = Vec::new();
+        for (text, y) in [("CONNECTION", 552.0), ("LIBRARY", 378.0)] {
+            let heading = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+            heading.setFrame(rect(18.0, y, 170.0, 16.0));
+            heading.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
+            heading.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            nav_headings.push(heading);
+        }
+        for (title, symbol, page, y) in [
+            ("Home", "house", 0, 518.0),
+            ("Profiles", "square.stack.3d.up", 1, 480.0),
+            ("Traffic", "arrow.up.arrow.down", 3, 442.0),
+            ("Logs", "list.bullet.rectangle", 7, 404.0),
+            ("Subscriptions", "arrow.triangle.2.circlepath", 2, 344.0),
+            ("Routing", "arrow.triangle.branch", 4, 306.0),
+            ("DNS", "globe", 5, 268.0),
+            ("Settings", "gearshape", 6, 230.0),
+        ] {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
             };
             button.setButtonType(NSButtonType::PushOnPushOff);
             button.setBordered(false);
             button.setWantsLayer(true);
-            button.setFrame(rect(14.0, nav_y, 172.0, 34.0));
+            button.setFrame(rect(14.0, y, 172.0, 34.0));
             button.setFont(Some(&NSFont::systemFontOfSize(13.0)));
             button.setAlignment(NSTextAlignment::Left);
             button.setImagePosition(NSCellImagePosition::ImageLeading);
@@ -1182,13 +1294,26 @@ impl Controller {
                 image.setSize(NSSize::new(15.0, 15.0));
                 button.setImage(Some(&image));
             }
-            nav_y -= 42.0;
+            nav_pages.push(page);
             nav.push(button);
         }
 
         let footer = NSTextField::labelWithString(&NSString::from_str("ferrox-client 0.1"), mtm);
         footer.setFrame(rect(18.0, 20.0, 170.0, 18.0));
         footer.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        footer.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+        let status_dot = NSView::initWithFrame(mtm.alloc(), rect(18.0, 72.0, 9.0, 9.0));
+        status_dot.setWantsLayer(true);
+        if let Some(layer) = status_dot.layer() {
+            layer.setCornerRadius(4.5);
+            let cg = NSColor::secondaryLabelColor().CGColor();
+            layer.setBackgroundColor(Some(&cg));
+        }
+        let sidebar_state = NSTextField::labelWithString(&NSString::from_str("Disconnected"), mtm);
+        sidebar_state.setFrame(rect(34.0, 66.0, 156.0, 18.0));
+        sidebar_state.setFont(Some(&NSFont::boldSystemFontOfSize(11.0)));
+        sidebar_state.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
         let profiles_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
@@ -1196,8 +1321,9 @@ impl Controller {
             NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
         let traffic_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
         let routing_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
-        let logs_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let dns_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
         let settings_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
+        let logs_panel = NSView::initWithFrame(mtm.alloc(), rect(200.0, 0.0, 920.0, 570.0));
 
         for panel in [
             &home_panel,
@@ -1205,8 +1331,9 @@ impl Controller {
             &subscriptions_panel,
             &traffic_panel,
             &routing_panel,
-            &logs_panel,
+            &dns_panel,
             &settings_panel,
+            &logs_panel,
         ] {
             stretch_width(panel);
         }
@@ -1221,9 +1348,10 @@ impl Controller {
         let traffic_card = card(mtm, rect(10.0, 10.0, 900.0, 448.0));
         let logs_card = card(mtm, rect(10.0, 10.0, 900.0, 490.0));
         let settings_appearance = card(mtm, rect(10.0, 470.0, 900.0, 90.0));
-        let settings_dns = card(mtm, rect(10.0, 100.0, 900.0, 200.0));
+        let settings_engine = card(mtm, rect(10.0, 110.0, 900.0, 180.0));
         let settings_connection = card(mtm, rect(10.0, 310.0, 900.0, 150.0));
         let settings_startup = card(mtm, rect(10.0, 0.0, 900.0, 90.0));
+        let dns_card = card(mtm, rect(10.0, 70.0, 900.0, 430.0));
         for card in [
             &home_top,
             &home_bottom,
@@ -1234,8 +1362,9 @@ impl Controller {
             &traffic_stats_card,
             &traffic_card,
             &logs_card,
+            &dns_card,
             &settings_appearance,
-            &settings_dns,
+            &settings_engine,
             &settings_connection,
             &settings_startup,
         ] {
@@ -1250,8 +1379,9 @@ impl Controller {
         traffic_panel.addSubview(&traffic_card);
         traffic_panel.addSubview(&traffic_stats_card);
         logs_panel.addSubview(&logs_card);
+        dns_panel.addSubview(&dns_card);
         settings_panel.addSubview(&settings_appearance);
-        settings_panel.addSubview(&settings_dns);
+        settings_panel.addSubview(&settings_engine);
         settings_panel.addSubview(&settings_connection);
         settings_panel.addSubview(&settings_startup);
 
@@ -1261,6 +1391,10 @@ impl Controller {
         );
         hint.setFrame(rect(20.0, 525.0, 520.0, 18.0));
         hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+
+        let profile_count = NSTextField::labelWithString(&NSString::from_str("0 profiles"), mtm);
+        profile_count.setFrame(rect(20.0, 548.0, 600.0, 18.0));
+        profile_count.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
 
         let popup_label =
             NSTextField::labelWithString(&NSString::from_str("SELECTED PROFILE"), mtm);
@@ -1510,6 +1644,10 @@ impl Controller {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Reset"), None, None, mtm)
         };
         reset_stats.setFrame(rect(770.0, 534.0, 120.0, 30.0));
+        let refresh_traffic = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Refresh"), None, None, mtm)
+        };
+        refresh_traffic.setFrame(rect(640.0, 534.0, 120.0, 30.0));
 
         let traffic_spark =
             NSTextField::labelWithString(&NSString::from_str("No traffic yet."), mtm);
@@ -1574,6 +1712,11 @@ impl Controller {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Refresh"), None, None, mtm)
         };
         update_sub.setFrame(rect(725.0, 342.0, 75.0, 30.0));
+        let toggle_sub = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Pause"), None, None, mtm)
+        };
+        toggle_sub.setFrame(rect(810.0, 342.0, 80.0, 30.0));
+        anchor_right(&toggle_sub);
 
         let language_popup = NSPopUpButton::new(mtm);
         language_popup.setFrame(rect(20.0, 500.0, 140.0, 26.0));
@@ -1682,7 +1825,7 @@ impl Controller {
 
         let tun_exclude_label =
             NSTextField::labelWithString(&NSString::from_str("TUN BYPASS (CIDR)"), mtm);
-        tun_exclude_label.setFrame(rect(20.0, 344.0, 400.0, 16.0));
+        tun_exclude_label.setFrame(rect(20.0, 312.0, 400.0, 16.0));
         tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         tun_exclude.setFrame(rect(20.0, 318.0, 620.0, 26.0));
@@ -1705,44 +1848,86 @@ impl Controller {
         let http_label = NSTextField::labelWithString(&NSString::from_str("HTTP PORT"), mtm);
         http_label.setFrame(rect(180.0, 400.0, 140.0, 16.0));
         http_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        let http_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
+        let http_port = NSTextField::textFieldWithString(&NSString::from_str("8080"), mtm);
         http_port.setFrame(rect(180.0, 372.0, 140.0, 26.0));
 
+        let mixed_label = NSTextField::labelWithString(&NSString::from_str("MIXED PORT"), mtm);
+        mixed_label.setFrame(rect(340.0, 400.0, 140.0, 16.0));
+        mixed_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let mixed_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
+        mixed_port.setFrame(rect(340.0, 372.0, 140.0, 26.0));
+
+        let enabled_button = |title: &str, frame: NSRect| {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+            };
+            button.setButtonType(NSButtonType::Switch);
+            button.setState(NSControlStateValueOn);
+            button.setFrame(frame);
+            button
+        };
+        let socks_enabled = enabled_button("Enabled", rect(20.0, 344.0, 140.0, 22.0));
+        let http_enabled = enabled_button("Enabled", rect(180.0, 344.0, 140.0, 22.0));
+        let mixed_enabled = enabled_button("Enabled", rect(340.0, 344.0, 140.0, 22.0));
+
         let latency_label = NSTextField::labelWithString(&NSString::from_str("LATENCY URL"), mtm);
-        latency_label.setFrame(rect(340.0, 400.0, 320.0, 16.0));
+        latency_label.setFrame(rect(500.0, 400.0, 240.0, 16.0));
         latency_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let latency_url = NSTextField::textFieldWithString(
             &NSString::from_str("http://www.gstatic.com/generate_204"),
             mtm,
         );
-        latency_url.setFrame(rect(340.0, 372.0, 400.0, 26.0));
+        latency_url.setFrame(rect(500.0, 372.0, 240.0, 26.0));
 
         let save_settings = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Save"), None, None, mtm)
         };
         save_settings.setFrame(rect(760.0, 372.0, 120.0, 28.0));
 
-        let plain_caption = NSTextField::labelWithString(&NSString::from_str("DNS SERVERS"), mtm);
-        plain_caption.setFrame(rect(20.0, 270.0, 300.0, 16.0));
+        let dns_title = NSTextField::labelWithString(&NSString::from_str("Resolver"), mtm);
+        dns_title.setFrame(rect(20.0, 540.0, 400.0, 24.0));
+        dns_title.setFont(Some(&NSFont::boldSystemFontOfSize(18.0)));
+        let dns_subtitle = NSTextField::labelWithString(
+            &NSString::from_str("How the local front resolves names before dialing."),
+            mtm,
+        );
+        dns_subtitle.setFrame(rect(20.0, 518.0, 600.0, 18.0));
+        dns_subtitle.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        dns_subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+        let dns_summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        dns_summary.setFrame(rect(20.0, 44.0, 860.0, 18.0));
+        stretch_width(&dns_summary);
+        dns_summary.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        dns_summary.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+        let plain_caption = NSTextField::labelWithString(
+            &NSString::from_str("PLAIN SERVERS (COMMA SEPARATED)"),
+            mtm,
+        );
+        plain_caption.setFrame(rect(30.0, 430.0, 500.0, 16.0));
         plain_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let plain_field =
             NSTextField::textFieldWithString(&NSString::from_str("1.1.1.1, 8.8.8.8"), mtm);
-        plain_field.setFrame(rect(20.0, 244.0, 740.0, 26.0));
-        stretch_width(&plain_field);
+        plain_field.setFrame(rect(30.0, 400.0, 500.0, 28.0));
+        plain_field.setPlaceholderString(Some(&NSString::from_str("1.1.1.1, 8.8.8.8")));
 
-        let https_caption = NSTextField::labelWithString(&NSString::from_str("DOH SERVERS"), mtm);
-        https_caption.setFrame(rect(20.0, 214.0, 300.0, 16.0));
+        let https_caption =
+            NSTextField::labelWithString(&NSString::from_str("DNS OVER HTTPS"), mtm);
+        https_caption.setFrame(rect(30.0, 360.0, 500.0, 16.0));
         https_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let https_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        https_field.setFrame(rect(20.0, 188.0, 740.0, 26.0));
-        stretch_width(&https_field);
+        https_field.setFrame(rect(30.0, 330.0, 500.0, 28.0));
+        https_field.setPlaceholderString(Some(&NSString::from_str(
+            "https://cloudflare-dns.com/dns-query",
+        )));
 
-        let tls_caption = NSTextField::labelWithString(&NSString::from_str("DOT SERVERS"), mtm);
-        tls_caption.setFrame(rect(20.0, 158.0, 300.0, 16.0));
+        let tls_caption = NSTextField::labelWithString(&NSString::from_str("DNS OVER TLS"), mtm);
+        tls_caption.setFrame(rect(30.0, 290.0, 500.0, 16.0));
         tls_caption.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tls_field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tls_field.setFrame(rect(20.0, 132.0, 740.0, 26.0));
-        stretch_width(&tls_field);
+        tls_field.setFrame(rect(30.0, 260.0, 500.0, 28.0));
+        tls_field.setPlaceholderString(Some(&NSString::from_str("tls://1.1.1.1")));
 
         let dns_fake = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1753,12 +1938,17 @@ impl Controller {
             )
         };
         dns_fake.setButtonType(NSButtonType::Switch);
-        dns_fake.setFrame(rect(20.0, 104.0, 130.0, 24.0));
+        dns_fake.setFrame(rect(30.0, 212.0, 130.0, 24.0));
         let dns_cache = unsafe {
-            NSButton::buttonWithTitle_target_action(&NSString::from_str("Cache"), None, None, mtm)
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Cache responses"),
+                None,
+                None,
+                mtm,
+            )
         };
         dns_cache.setButtonType(NSButtonType::Switch);
-        dns_cache.setFrame(rect(160.0, 104.0, 110.0, 24.0));
+        dns_cache.setFrame(rect(170.0, 212.0, 160.0, 24.0));
         let dns_split = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Split DNS"),
@@ -1768,7 +1958,48 @@ impl Controller {
             )
         };
         dns_split.setButtonType(NSButtonType::Switch);
-        dns_split.setFrame(rect(280.0, 104.0, 140.0, 24.0));
+        dns_split.setFrame(rect(340.0, 212.0, 140.0, 24.0));
+        let dns_hint = NSTextField::labelWithString(
+            &NSString::from_str(
+                "Fake DNS keeps answers synthetic; the cache keeps repeated lookups hot.",
+            ),
+            mtm,
+        );
+        dns_hint.setFrame(rect(30.0, 178.0, 500.0, 18.0));
+        dns_hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        dns_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+        let preset_title = NSTextField::labelWithString(&NSString::from_str("PRESETS"), mtm);
+        preset_title.setFrame(rect(580.0, 430.0, 280.0, 16.0));
+        preset_title.setFont(Some(&NSFont::boldSystemFontOfSize(10.0)));
+        preset_title.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let mut dns_presets = Vec::new();
+        for (title, x, y, width) in [
+            ("Cloudflare", 580.0, 392.0, 140.0),
+            ("Google", 730.0, 392.0, 140.0),
+            ("Quad9", 580.0, 352.0, 140.0),
+            ("Clear", 730.0, 352.0, 140.0),
+        ] {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+            };
+            button.setFrame(rect(x, y, width, 30.0));
+            dns_presets.push(button);
+        }
+        let preset_note = NSTextField::labelWithString(
+            &NSString::from_str("A preset fills the plain and DoH fields."),
+            mtm,
+        );
+        preset_note.setFrame(rect(580.0, 316.0, 300.0, 18.0));
+        preset_note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        preset_note.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let preset_priority = NSTextField::labelWithString(
+            &NSString::from_str("DoH and DoT take priority when both are set."),
+            mtm,
+        );
+        preset_priority.setFrame(rect(580.0, 292.0, 300.0, 18.0));
+        preset_priority.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        preset_priority.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let autostart = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -1842,8 +2073,39 @@ impl Controller {
                 mtm,
             )
         };
-        save_dns.setFrame(rect(760.0, 104.0, 120.0, 28.0));
+        save_dns.setFrame(rect(760.0, 532.0, 130.0, 30.0));
         anchor_right(&save_dns);
+        style_primary(&save_dns, &NSColor::controlAccentColor());
+
+        let engine_title = NSTextField::labelWithString(&NSString::from_str("Runtime"), mtm);
+        engine_title.setFrame(rect(30.0, 258.0, 300.0, 20.0));
+        engine_title.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
+        let engine_path_label =
+            NSTextField::labelWithString(&NSString::from_str("ENGINE PATH"), mtm);
+        engine_path_label.setFrame(rect(30.0, 226.0, 300.0, 16.0));
+        engine_path_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let engine_path = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        engine_path.setFrame(rect(30.0, 198.0, 400.0, 26.0));
+        engine_path.setPlaceholderString(Some(&NSString::from_str("ferrox-app")));
+        let singbox_label = NSTextField::labelWithString(&NSString::from_str("SING-BOX PATH"), mtm);
+        singbox_label.setFrame(rect(450.0, 226.0, 300.0, 16.0));
+        singbox_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let singbox_path = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        singbox_path.setFrame(rect(450.0, 198.0, 440.0, 26.0));
+        singbox_path.setPlaceholderString(Some(&NSString::from_str("sing-box")));
+        let engine_port_label =
+            NSTextField::labelWithString(&NSString::from_str("ENGINE PORT (0 = AUTO)"), mtm);
+        engine_port_label.setFrame(rect(30.0, 158.0, 300.0, 16.0));
+        engine_port_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let engine_port = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
+        engine_port.setFrame(rect(30.0, 130.0, 140.0, 26.0));
+        let engine_note = NSTextField::labelWithString(
+            &NSString::from_str("Leave the paths blank to use the bundled engine."),
+            mtm,
+        );
+        engine_note.setFrame(rect(190.0, 136.0, 600.0, 18.0));
+        engine_note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        engine_note.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_status = NSTextField::labelWithString(&NSString::from_str("NOT PROTECTED"), mtm);
         home_status.setFrame(rect(20.0, 488.0, 880.0, 16.0));
@@ -1918,6 +2180,12 @@ impl Controller {
         };
         home_test.setFrame(rect(182.0, 288.0, 120.0, 40.0));
 
+        let home_import = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Import"), None, None, mtm)
+        };
+        home_import.setFrame(rect(770.0, 288.0, 120.0, 40.0));
+        anchor_right(&home_import);
+
         let quick_lanes: Vec<Retained<NSButton>> = [
             ("WARP", 310.0, 84.0),
             ("Psiphon", 400.0, 84.0),
@@ -1934,6 +2202,27 @@ impl Controller {
             button
         })
         .collect();
+
+        let home_proxy = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("System proxy"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        home_proxy.setButtonType(NSButtonType::Switch);
+        home_proxy.setFrame(rect(520.0, 218.0, 170.0, 24.0));
+        let home_tun = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("TUN mode"),
+                None,
+                None,
+                mtm,
+            )
+        };
+        home_tun.setButtonType(NSButtonType::Switch);
+        home_tun.setFrame(rect(700.0, 218.0, 140.0, 24.0));
 
         let subscription_label =
             NSTextField::labelWithString(&NSString::from_str("ADD SUBSCRIPTION URL"), mtm);
@@ -1972,6 +2261,8 @@ impl Controller {
             &*brand as &NSView,
             &*tagline,
             &*footer,
+            &*status_dot,
+            &*sidebar_state,
             &*status,
             &*connection,
             &*engine,
@@ -1979,6 +2270,9 @@ impl Controller {
             &*connect,
         ] {
             content.addSubview(view);
+        }
+        for heading in &nav_headings {
+            content.addSubview(heading);
         }
         for button in &nav {
             content.addSubview(button);
@@ -1994,10 +2288,14 @@ impl Controller {
         home_panel.addSubview(&home_activity_scroll);
         home_panel.addSubview(&home_connect);
         home_panel.addSubview(&home_test);
+        home_panel.addSubview(&home_import);
+        home_panel.addSubview(&home_proxy);
+        home_panel.addSubview(&home_tun);
         for button in &quick_lanes {
             home_panel.addSubview(button);
         }
 
+        profiles_panel.addSubview(&profile_count);
         profiles_panel.addSubview(&hint);
         profiles_panel.addSubview(&popup_label);
         profiles_panel.addSubview(&popup);
@@ -2042,9 +2340,11 @@ impl Controller {
         subscriptions_panel.addSubview(&edit_sub);
         subscriptions_panel.addSubview(&remove_sub);
         subscriptions_panel.addSubview(&update_sub);
+        subscriptions_panel.addSubview(&toggle_sub);
 
         traffic_panel.addSubview(&traffic_totals);
         traffic_panel.addSubview(&reset_stats);
+        traffic_panel.addSubview(&refresh_traffic);
         traffic_panel.addSubview(&traffic_spark);
         traffic_panel.addSubview(&traffic_scroll);
 
@@ -2073,18 +2373,22 @@ impl Controller {
         settings_panel.addSubview(&socks_port);
         settings_panel.addSubview(&http_label);
         settings_panel.addSubview(&http_port);
+        settings_panel.addSubview(&mixed_label);
+        settings_panel.addSubview(&mixed_port);
+        settings_panel.addSubview(&socks_enabled);
+        settings_panel.addSubview(&http_enabled);
+        settings_panel.addSubview(&mixed_enabled);
         settings_panel.addSubview(&latency_label);
         settings_panel.addSubview(&latency_url);
         settings_panel.addSubview(&save_settings);
-        settings_panel.addSubview(&plain_caption);
-        settings_panel.addSubview(&plain_field);
-        settings_panel.addSubview(&https_caption);
-        settings_panel.addSubview(&https_field);
-        settings_panel.addSubview(&tls_caption);
-        settings_panel.addSubview(&tls_field);
-        settings_panel.addSubview(&dns_fake);
-        settings_panel.addSubview(&dns_cache);
-        settings_panel.addSubview(&dns_split);
+        settings_panel.addSubview(&engine_title);
+        settings_panel.addSubview(&engine_path_label);
+        settings_panel.addSubview(&engine_path);
+        settings_panel.addSubview(&singbox_label);
+        settings_panel.addSubview(&singbox_path);
+        settings_panel.addSubview(&engine_port_label);
+        settings_panel.addSubview(&engine_port);
+        settings_panel.addSubview(&engine_note);
         settings_panel.addSubview(&autostart);
         settings_panel.addSubview(&start_minimized);
         settings_panel.addSubview(&auto_connect);
@@ -2094,7 +2398,6 @@ impl Controller {
         settings_panel.addSubview(&update_label);
         settings_panel.addSubview(&update_url);
         settings_panel.addSubview(&check_update);
-        settings_panel.addSubview(&save_dns);
         settings_panel.addSubview(&language_label);
         settings_panel.addSubview(&language_popup);
         settings_panel.addSubview(&theme_label);
@@ -2108,20 +2411,44 @@ impl Controller {
         settings_panel.addSubview(&restore);
         settings_panel.addSubview(&export);
 
+        dns_panel.addSubview(&dns_title);
+        dns_panel.addSubview(&dns_subtitle);
+        dns_panel.addSubview(&dns_summary);
+        dns_panel.addSubview(&plain_caption);
+        dns_panel.addSubview(&plain_field);
+        dns_panel.addSubview(&https_caption);
+        dns_panel.addSubview(&https_field);
+        dns_panel.addSubview(&tls_caption);
+        dns_panel.addSubview(&tls_field);
+        dns_panel.addSubview(&dns_fake);
+        dns_panel.addSubview(&dns_cache);
+        dns_panel.addSubview(&dns_split);
+        dns_panel.addSubview(&dns_hint);
+        dns_panel.addSubview(&preset_title);
+        dns_panel.addSubview(&preset_note);
+        dns_panel.addSubview(&preset_priority);
+        dns_panel.addSubview(&save_dns);
+        for button in &dns_presets {
+            dns_panel.addSubview(button);
+        }
+
         for panel in [
             &home_panel,
             &profiles_panel,
             &subscriptions_panel,
             &traffic_panel,
             &routing_panel,
-            &logs_panel,
+            &dns_panel,
             &settings_panel,
+            &logs_panel,
         ] {
             content.addSubview(panel);
         }
         profiles_panel.setHidden(true);
+        subscriptions_panel.setHidden(true);
         traffic_panel.setHidden(true);
         routing_panel.setHidden(true);
+        dns_panel.setHidden(true);
         logs_panel.setHidden(true);
         settings_panel.setHidden(true);
 
@@ -2140,11 +2467,14 @@ impl Controller {
             log_dirty: Cell::new(false),
             log_filter: RefCell::new(String::new()),
             status,
+            status_dot,
+            sidebar_state,
             connection,
             engine,
             stats: traffic,
             traffic_totals,
             reset_stats,
+            refresh_traffic,
             traffic_spark,
             down_history: RefCell::new(VecDeque::with_capacity(72)),
             home_status,
@@ -2156,10 +2486,18 @@ impl Controller {
             home_activity,
             home_connect,
             home_test,
+            home_import,
+            home_proxy,
+            home_tun,
             quick_lanes,
+            profile_count,
             subscription,
             socks_port,
             http_port,
+            mixed_port,
+            socks_enabled,
+            http_enabled,
+            mixed_enabled,
             tun_exclude,
             tun_mtu,
             latency_url,
@@ -2169,6 +2507,11 @@ impl Controller {
             dns_fake,
             dns_cache,
             dns_split,
+            dns_summary,
+            dns_presets,
+            engine_port,
+            engine_path,
+            singbox_path,
             autostart,
             start_minimized,
             auto_connect,
@@ -2191,6 +2534,7 @@ impl Controller {
             edit_sub,
             remove_sub,
             update_sub,
+            toggle_sub,
             language_popup,
             theme_popup,
             mode_popup,
@@ -2247,10 +2591,12 @@ impl Controller {
                 subscriptions_panel,
                 traffic_panel,
                 routing_panel,
-                logs_panel,
+                dns_panel,
                 settings_panel,
+                logs_panel,
             ],
             nav,
+            nav_pages,
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -2271,9 +2617,27 @@ impl Controller {
             self.ivars().home_connect.setAction(Some(sel!(connect:)));
             self.ivars().home_test.setTarget(Some(target));
             self.ivars().home_test.setAction(Some(sel!(test:)));
+            self.ivars().home_import.setTarget(Some(target));
+            self.ivars().home_import.setAction(Some(sel!(openFile:)));
+            self.ivars().home_proxy.setTarget(Some(target));
+            self.ivars().home_proxy.setAction(Some(sel!(toggleProxy:)));
+            self.ivars().home_tun.setTarget(Some(target));
+            self.ivars().home_tun.setAction(Some(sel!(toggleTun:)));
             for button in &self.ivars().quick_lanes {
                 button.setTarget(Some(target));
                 button.setAction(Some(sel!(quickLane:)));
+            }
+            self.ivars().refresh_traffic.setTarget(Some(target));
+            self.ivars()
+                .refresh_traffic
+                .setAction(Some(sel!(refreshStats:)));
+            self.ivars().toggle_sub.setTarget(Some(target));
+            self.ivars()
+                .toggle_sub
+                .setAction(Some(sel!(toggleSubscription:)));
+            for button in &self.ivars().dns_presets {
+                button.setTarget(Some(target));
+                button.setAction(Some(sel!(dnsPreset:)));
             }
             self.ivars().subscription_button.setTarget(Some(target));
             self.ivars()
@@ -2386,10 +2750,11 @@ impl Controller {
             let actions = [
                 sel!(showHome:),
                 sel!(showProfiles:),
-                sel!(showSubscriptions:),
                 sel!(showTraffic:),
-                sel!(showRouting:),
                 sel!(showLogs:),
+                sel!(showSubscriptions:),
+                sel!(showRouting:),
+                sel!(showDns:),
                 sel!(showSettings:),
             ];
             for (button, action) in self.ivars().nav.iter().zip(actions) {
@@ -2399,11 +2764,12 @@ impl Controller {
             for (button, tip) in self.ivars().nav.iter().zip([
                 "Connection status and live throughput",
                 "Manage profiles and connection lanes",
-                "Fetch and refresh profile subscriptions",
                 "Per-connection traffic and totals",
-                "Rules that decide what bypasses the proxy",
                 "Search and filter connection logs",
-                "Connection, DNS, lane, and startup settings",
+                "Fetch and refresh profile subscriptions",
+                "Rules that decide what bypasses the proxy",
+                "Resolver, DoH, DoT, and cache settings",
+                "Connection, runtime, lane, and startup settings",
             ]) {
                 button.setToolTip(Some(&NSString::from_str(tip)));
             }
@@ -2417,7 +2783,18 @@ impl Controller {
                     "Toggle the system proxy without a profile",
                 ),
                 (&self.ivars().tun, "Toggle TUN mode"),
+                (
+                    &self.ivars().home_proxy,
+                    "Enable the system proxy from the home screen",
+                ),
+                (&self.ivars().home_tun, "Enable TUN mode from home"),
+                (&self.ivars().home_import, "Import a profile or config file"),
+                (
+                    &self.ivars().refresh_traffic,
+                    "Refresh the traffic snapshot",
+                ),
                 (&self.ivars().reset_stats, "Reset traffic totals"),
+                (&self.ivars().toggle_sub, "Pause or resume the subscription"),
                 (
                     &self.ivars().copy_link,
                     "Copy the selected profile share link",
@@ -2486,7 +2863,7 @@ impl Controller {
         if index == 0 {
             let _ = self.ivars().handle.send(Command::RefreshStats);
         }
-        if index == 5 {
+        if index == 7 {
             self.render_logs();
         }
         for (position, panel) in self.ivars().panels.iter().enumerate() {
@@ -2498,8 +2875,9 @@ impl Controller {
             "Subscriptions",
             "Traffic",
             "Routing",
-            "Logs",
+            "DNS",
             "Settings",
+            "Logs",
         ];
         if let Some(title) = titles.get(index) {
             self.ivars()
@@ -2507,7 +2885,7 @@ impl Controller {
                 .setStringValue(&NSString::from_str(title));
         }
         for (position, button) in self.ivars().nav.iter().enumerate() {
-            let active = position == index;
+            let active = self.ivars().nav_pages.get(position) == Some(&index);
             button.setState(if active {
                 NSControlStateValueOn
             } else {
@@ -2551,16 +2929,20 @@ impl Controller {
                 let settings = self.ivars().settings.borrow();
                 self.ivars().language.replace(settings.language);
                 let language = settings.language;
-                for (button, key) in self.ivars().nav.iter().zip([
+                let keys = [
                     "home",
                     "profiles",
                     "subscriptions",
                     "traffic",
                     "routing",
-                    "logs",
+                    "dns",
                     "settings",
-                ]) {
-                    button.setTitle(&NSString::from_str(ferrox_client::i18n::t(language, key)));
+                    "logs",
+                ];
+                for (button, page) in self.ivars().nav.iter().zip(self.ivars().nav_pages.iter()) {
+                    if let Some(key) = keys.get(*page) {
+                        button.setTitle(&NSString::from_str(ferrox_client::i18n::t(language, key)));
+                    }
                 }
                 self.ivars()
                     .proxy
@@ -2615,12 +2997,46 @@ impl Controller {
                 } else {
                     NSControlStateValueOff
                 });
+                self.ivars().home_proxy.setState(if settings.system_proxy {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                self.ivars().home_tun.setState(if settings.tun {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
                 self.ivars()
                     .socks_port
                     .setStringValue(&NSString::from_str(&settings.local_socks_port.to_string()));
                 self.ivars()
                     .http_port
                     .setStringValue(&NSString::from_str(&settings.local_http_port.to_string()));
+                self.ivars()
+                    .mixed_port
+                    .setStringValue(&NSString::from_str(&settings.local_mixed_port.to_string()));
+                self.ivars()
+                    .socks_enabled
+                    .setState(if settings.local_socks_enabled {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .http_enabled
+                    .setState(if settings.local_http_enabled {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                self.ivars()
+                    .mixed_enabled
+                    .setState(if settings.local_mixed_enabled {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
                 self.ivars()
                     .latency_url
                     .setStringValue(&NSString::from_str(&settings.latency_url));
@@ -2654,6 +3070,28 @@ impl Controller {
                 } else {
                     NSControlStateValueOff
                 });
+                self.ivars()
+                    .dns_summary
+                    .setStringValue(&NSString::from_str(&format!(
+                        "{} plain · {} DoH · {} DoT · fake DNS {} · cache {} · split {}",
+                        settings.dns.servers.len(),
+                        settings.dns.doh_servers.len(),
+                        settings.dns.dot_servers.len(),
+                        if settings.dns.fake_dns { "on" } else { "off" },
+                        if settings.dns.cache { "on" } else { "off" },
+                        if settings.dns.split { "on" } else { "off" },
+                    )));
+                self.ivars()
+                    .engine_port
+                    .setStringValue(&NSString::from_str(&settings.engine_socks_port.to_string()));
+                self.ivars().engine_path.setStringValue(&NSString::from_str(
+                    settings.engine_path.as_deref().unwrap_or(""),
+                ));
+                self.ivars()
+                    .singbox_path
+                    .setStringValue(&NSString::from_str(
+                        settings.singbox_path.as_deref().unwrap_or(""),
+                    ));
                 self.ivars().autostart.setState(if settings.autostart {
                     NSControlStateValueOn
                 } else {
@@ -2770,6 +3208,22 @@ impl Controller {
                     .connection
                     .setStringValue(&NSString::from_str(&label));
                 self.ivars().connection.setTextColor(Some(&tint));
+                self.ivars()
+                    .sidebar_state
+                    .setStringValue(&NSString::from_str(&label));
+                self.ivars().sidebar_state.setTextColor(Some(&tint));
+                let dot = match &state {
+                    ConnectionState::Connected => NSColor::systemGreenColor(),
+                    ConnectionState::Failed(_) => NSColor::systemRedColor(),
+                    ConnectionState::Connecting | ConnectionState::Disconnecting => {
+                        NSColor::systemOrangeColor()
+                    }
+                    ConnectionState::Disconnected => NSColor::secondaryLabelColor(),
+                };
+                if let Some(layer) = self.ivars().status_dot.layer() {
+                    let cg = dot.CGColor();
+                    layer.setBackgroundColor(Some(&cg));
+                }
                 self.ivars()
                     .home_status
                     .setStringValue(&NSString::from_str(&label.to_uppercase()));
@@ -3013,7 +3467,7 @@ impl Controller {
         self.ivars()
             .home_activity
             .setString(&NSString::from_str(&tail));
-        if self.ivars().active_panel.get() == 5 {
+        if self.ivars().active_panel.get() == 7 {
             self.render_logs();
         }
     }
@@ -3101,29 +3555,46 @@ impl Controller {
         popup.removeAllItems();
         for subscription in subscriptions.iter() {
             popup.addItemWithTitle(&NSString::from_str(&format!(
-                "{}  ·  {}  ·  {}  ·  {}m",
+                "{}  ·  {}  ·  {} profiles  ·  {}  ·  {}m  ·  {}",
                 subscription.name,
                 subscription_format_label(subscription.format),
+                subscription.profile_count,
+                if subscription.enabled {
+                    "Active"
+                } else {
+                    "Paused"
+                },
+                subscription.auto_update_minutes,
                 subscription.url,
-                subscription.auto_update_minutes
             )));
         }
+        let selected = self
+            .ivars()
+            .subscription_selected
+            .get()
+            .min(subscriptions.len().saturating_sub(1));
         if subscriptions.is_empty() {
             popup.addItemWithTitle(&NSString::from_str("No subscriptions"));
         } else {
-            let selected = self
-                .ivars()
-                .subscription_selected
-                .get()
-                .min(subscriptions.len().saturating_sub(1));
             popup.selectItemAtIndex(isize::try_from(selected).unwrap_or(0));
         }
+        let enabled = subscriptions.iter().filter(|item| item.enabled).count();
         self.ivars()
             .subscription_count
             .setStringValue(&NSString::from_str(&format!(
-                "{} subscription(s)",
-                subscriptions.len()
+                "{} subscription(s) · {} active · {} paused",
+                subscriptions.len(),
+                enabled,
+                subscriptions.len().saturating_sub(enabled),
             )));
+        let selected_enabled = subscriptions.get(selected).is_none_or(|item| item.enabled);
+        self.ivars()
+            .toggle_sub
+            .setTitle(&NSString::from_str(if selected_enabled {
+                "Pause"
+            } else {
+                "Resume"
+            }));
     }
 
     fn rebuild_routing(&self) {
@@ -3203,6 +3674,15 @@ impl Controller {
         } else {
             NSControlStateValueOff
         });
+        let favorites = visible.iter().filter(|profile| profile.favorite).count();
+        self.ivars()
+            .profile_count
+            .setStringValue(&NSString::from_str(&format!(
+                "{} profile(s) · {} favorite(s) · {} shown",
+                profiles.len(),
+                favorites,
+                visible.len(),
+            )));
     }
 
     fn selected_profile(&self) -> Option<Profile> {
@@ -3735,13 +4215,14 @@ fn page_menu_entries() -> Vec<MenuEntry> {
             "5",
             NSEventModifierFlags::Command,
         ),
-        ("Logs", sel!(showLogs:), "6", NSEventModifierFlags::Command),
+        ("DNS", sel!(showDns:), "6", NSEventModifierFlags::Command),
         (
             "Settings",
             sel!(showSettings:),
-            ",",
+            "7",
             NSEventModifierFlags::Command,
         ),
+        ("Logs", sel!(showLogs:), "8", NSEventModifierFlags::Command),
     ]
 }
 
@@ -3883,7 +4364,7 @@ pub fn run() {
         )
     };
     window.setContentMinSize(NSSize::new(980.0, 680.0));
-    window.setContentMaxSize(NSSize::new(1600.0, 680.0));
+    window.setContentMaxSize(NSSize::new(1600.0, 1200.0));
     window.setTitle(&NSString::from_str("Ferrox VPN"));
     let Some(content) = window.contentView() else {
         eprintln!("the window has no content view");

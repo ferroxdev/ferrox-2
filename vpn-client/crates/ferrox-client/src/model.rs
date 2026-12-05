@@ -437,6 +437,14 @@ pub struct Settings {
     pub tun_mtu: u16,
     pub local_socks_port: u16,
     pub local_http_port: u16,
+    #[serde(default = "default_mixed_port")]
+    pub local_mixed_port: u16,
+    #[serde(default = "default_listener_enabled")]
+    pub local_socks_enabled: bool,
+    #[serde(default = "default_listener_enabled")]
+    pub local_http_enabled: bool,
+    #[serde(default = "default_listener_enabled")]
+    pub local_mixed_enabled: bool,
     pub engine_socks_port: u16,
     pub allow_lan: bool,
     pub autostart: bool,
@@ -456,6 +464,28 @@ pub struct Settings {
     pub window: WindowState,
 }
 
+impl Settings {
+    /// Keep the three front ports distinct when an older document predates the
+    /// mixed listener: that document stored HTTP on the mixed default.
+    pub(crate) fn normalize_ports(&mut self) {
+        if self.local_mixed_port == self.local_http_port && self.local_http_port == 10809 {
+            self.local_http_port = 8080;
+        }
+        if self.local_mixed_port == self.local_socks_port {
+            self.local_mixed_port = 0;
+            self.local_mixed_enabled = false;
+        }
+    }
+}
+
+fn default_listener_enabled() -> bool {
+    true
+}
+
+fn default_mixed_port() -> u16 {
+    10809
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -467,7 +497,11 @@ impl Default for Settings {
             tun_exclude: Vec::new(),
             tun_mtu: 0,
             local_socks_port: 10808,
-            local_http_port: 10809,
+            local_http_port: 8080,
+            local_mixed_port: 10809,
+            local_socks_enabled: true,
+            local_http_enabled: true,
+            local_mixed_enabled: true,
             engine_socks_port: 0,
             allow_lan: false,
             autostart: false,
@@ -596,4 +630,49 @@ pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_three_front_ports_are_distinct_by_default() {
+        let settings = Settings::default();
+        assert_eq!(settings.local_socks_port, 10808);
+        assert_eq!(settings.local_http_port, 8080);
+        assert_eq!(settings.local_mixed_port, 10809);
+        assert!(settings.local_socks_enabled);
+        assert!(settings.local_http_enabled);
+        assert!(settings.local_mixed_enabled);
+    }
+
+    #[test]
+    fn an_old_document_enables_every_listener() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"local_socks_port":10808}"#).expect("settings");
+        assert!(settings.local_socks_enabled);
+        assert!(settings.local_http_enabled);
+        assert!(settings.local_mixed_enabled);
+    }
+
+    #[test]
+    fn an_old_document_gains_the_mixed_port_without_losing_http() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"local_http_port":10809}"#).expect("settings");
+        assert_eq!(settings.local_mixed_port, 10809);
+        settings.normalize_ports();
+        assert_eq!(settings.local_http_port, 8080);
+        assert_eq!(settings.local_mixed_port, 10809);
+    }
+
+    #[test]
+    fn a_mixed_port_that_duplicates_socks_is_disabled() {
+        let mut settings = Settings::default();
+        settings.local_mixed_port = settings.local_socks_port;
+        settings.normalize_ports();
+        assert_eq!(settings.local_mixed_port, 0);
+        assert_eq!(settings.local_socks_port, 10808);
+        assert!(!settings.local_mixed_enabled);
+    }
 }
