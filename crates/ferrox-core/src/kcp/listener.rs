@@ -11,6 +11,14 @@ use super::config::Config;
 /// The room a datagram is received into: the largest a KCP datagram can be.
 const DATAGRAM_MAX: usize = 65_536;
 
+/// A socket operation may not park the shared scheduler indefinitely.
+const SOCKET_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn arm_timeouts(sock: &UdpSocket) -> io::Result<()> {
+    sock.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    sock.set_write_timeout(Some(SOCKET_TIMEOUT))
+}
+
 use super::connection::{ConnMetadata, Connection};
 use super::mask::Encoder;
 use super::segment::{Command, Segment, read_segment};
@@ -90,7 +98,7 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
     let sock = UdpSocket::bind(bind)?;
     sock.connect(remote)?;
     let local = sock.local_addr()?;
-    sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+    arm_timeouts(&sock)?;
     let client = Arc::new(ClientSocket {
         sock,
         local,
@@ -236,10 +244,9 @@ pub fn dial_with(
     let local = sock.local_addr().inspect_err(|_| {
         stop.store(true, Ordering::Relaxed);
     })?;
-    sock.set_read_timeout(Some(Duration::from_millis(50)))
-        .inspect_err(|_| {
-            stop.store(true, Ordering::Relaxed);
-        })?;
+    arm_timeouts(&sock).inspect_err(|_| {
+        stop.store(true, Ordering::Relaxed);
+    })?;
     let client = Arc::new(ClientSocket {
         sock,
         local,
@@ -283,6 +290,8 @@ struct ListenerInner {
     feed_done: Mutex<bool>,
     feed_cv: Condvar,
     addr: SocketAddr,
+    #[cfg(test)]
+    sock: Arc<UdpSocket>,
 }
 
 impl std::fmt::Debug for Listener {
@@ -300,6 +309,9 @@ impl Listener {
     #[allow(clippy::too_many_lines)]
     pub fn with_socket(sock: UdpSocket, config: Config) -> io::Result<Self> {
         let local = sock.local_addr()?;
+        sock.set_nonblocking(false)?;
+        arm_timeouts(&sock)?;
+        let sock = Arc::new(sock);
         let inner = Arc::new(ListenerInner {
             sessions: Mutex::new(HashMap::new()),
             ready: Mutex::new(VecDeque::new()),
@@ -311,10 +323,10 @@ impl Listener {
             feed_done: Mutex::new(false),
             feed_cv: Condvar::new(),
             addr: local,
+            #[cfg(test)]
+            sock: Arc::clone(&sock),
         });
         let sock_r = sock;
-        sock_r.set_nonblocking(false)?;
-        sock_r.set_read_timeout(Some(Duration::from_millis(50)))?;
         let weak = Arc::downgrade(&inner);
         thread::spawn(move || {
             let mut buf = datagram_room();
@@ -360,9 +372,7 @@ impl Listener {
                         if terminates {
                             continue;
                         }
-                        let Ok(sock_w) = sock_r.try_clone() else {
-                            continue;
-                        };
+                        let sock_w = Arc::clone(&sock_r);
                         let writer: Writer = if inner.config.mask.is_empty() {
                             Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
                         } else {
@@ -900,6 +910,23 @@ mod tests {
         // 4 (srtp) + 12 (nonce) + 16 (tag) of fixed overhead over the segment.
         assert_eq!(wire.len(), segs.len() + 32, "the mask's whole overhead");
         stop.store(true, Ordering::Relaxed);
+        listener.close();
+    }
+
+    #[cfg_attr(miri, ignore = "binds a loopback UDP socket")]
+    #[test]
+    fn the_listener_arms_a_send_timeout_on_its_socket() {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let listener = Listener::with_socket(sock, Config::default()).expect("listener");
+        assert!(
+            listener
+                .inner
+                .sock
+                .write_timeout()
+                .expect("timeout")
+                .is_some(),
+            "the feed must not block the shared scheduler on a send"
+        );
         listener.close();
     }
 }

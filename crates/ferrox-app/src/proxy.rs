@@ -7168,9 +7168,9 @@ impl FreedomDomain {
         match self {
             Self::AsIs | Self::UseIp | Self::ForceIp => ips.first().copied(),
             Self::UseIp4 | Self::ForceIp4 => v4(),
-            Self::UseIp6 | Self::ForceIp6 => v6(),
+            Self::UseIp6 | Self::UseIp64 | Self::ForceIp64 => v6().or_else(v4),
+            Self::ForceIp6 => v6(),
             Self::UseIp46 | Self::ForceIp46 => v4().or_else(v6),
-            Self::UseIp64 | Self::ForceIp64 => v6().or_else(v4),
         }
     }
 
@@ -84727,6 +84727,14 @@ mod tests {
         assert_eq!(FreedomDomain::UseIp4.pick(&[v6, v4]), Some(v4));
         assert_eq!(FreedomDomain::UseIp6.pick(&[v4, v6]), Some(v6));
         assert_eq!(FreedomDomain::UseIp4.pick(&[v6]), None);
+    }
+
+    /// A `use` strategy falls back to the family the resolver did return; only `force` fails.
+    #[test]
+    fn a_use_strategy_falls_back_but_a_force_strategy_does_not() {
+        let v4: std::net::IpAddr = "192.0.2.1".parse().expect("v4");
+        assert_eq!(FreedomDomain::UseIp6.pick(&[v4]), Some(v4));
+        assert_eq!(FreedomDomain::ForceIp6.pick(&[v4]), None);
     }
 
     /// An empty redirect host keeps the requested name and changes only its port; a zero

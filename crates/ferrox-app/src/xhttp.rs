@@ -799,7 +799,7 @@ impl Packer {
         let Ok(mut queue) = self.queue.lock() else {
             return crate::proxy::Push::Lost;
         };
-        if self.failed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.failed.load(Ordering::SeqCst) {
             return crate::proxy::Push::Lost;
         }
         let room = max.saturating_sub(queue.len());
@@ -6238,6 +6238,44 @@ mod tests {
         );
         assert!(up.failed.load(Ordering::SeqCst), "the failure is recorded");
         drop(release);
+    }
+
+    #[test]
+    fn a_push_that_raced_closure_is_refused_under_the_queue_lock() {
+        struct NoPost;
+        impl PacketPost for NoPost {
+            fn post(&mut self, _seq: u64, _piece: &[u8]) -> bool {
+                false
+            }
+        }
+        let up = Arc::new(Packer {
+            transport: Mutex::new(Box::new(NoPost)),
+            queue: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            settings: packet_settings(XhttpMode::PacketUp),
+            seq: AtomicU64::new(0),
+            last: Mutex::new(None),
+        });
+        let queue = up.queue.lock().expect("queue");
+        let producer = Arc::clone(&up);
+        let (started, start) = std::sync::mpsc::channel();
+        let (done, finish) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = started.send(());
+            let _ = done.send(producer.push(b"x"));
+        });
+        start.recv().expect("the producer started");
+        thread::sleep(Duration::from_millis(50));
+        up.closed.store(true, Ordering::SeqCst);
+        drop(queue);
+        let push = finish.recv_timeout(Duration::from_secs(2)).expect("push");
+        assert!(
+            matches!(push, crate::proxy::Push::Lost),
+            "closure under the queue lock must refuse the push"
+        );
+        handle.join().expect("the producer finished");
     }
 
     /// Any tail the relay hands over rides the post it queued behind, and the posts put the upload back byte for byte.

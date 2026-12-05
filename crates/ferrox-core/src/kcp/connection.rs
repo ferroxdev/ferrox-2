@@ -578,6 +578,11 @@ impl Connection {
         {
             self.close();
         }
+        if self.state() == State::PeerClosed
+            && current.wrapping_sub(self.last_incoming_time.load(Ordering::SeqCst)) >= 30000
+        {
+            self.set_state(State::Terminating);
+        }
         if self.state() == State::ReadyToClose && self.sending.lock().unwrap().is_empty() {
             self.set_state(State::Terminating);
         }
@@ -741,7 +746,11 @@ impl Connection {
         let mut pushed = false;
         while offset < b.len() {
             if self.state() != State::Active {
-                return Err(ConnError::Closed);
+                return if offset > 0 {
+                    Ok(offset)
+                } else {
+                    Err(ConnError::Closed)
+                };
             }
             let snap = self.data_output.generation();
             let n = (b.len() - offset).min(self.mss as usize);
@@ -771,10 +780,12 @@ impl Connection {
 
     pub fn set_read_deadline(&self, t: Instant) {
         *self.rd.lock().unwrap() = Some(t);
+        self.data_input.signal();
     }
 
     pub fn set_write_deadline(&self, t: Instant) {
         *self.wd.lock().unwrap() = Some(t);
+        self.data_output.signal();
     }
 
     #[cfg(test)]
@@ -1623,5 +1634,61 @@ mod tests {
             before,
             false
         ));
+    }
+
+    #[test]
+    fn a_silent_peer_closed_connection_expires() {
+        let conn = echoing_connection();
+        conn.on_peer_closed();
+        assert_eq!(conn.state(), State::PeerClosed);
+        let current = conn.elapsed();
+        conn.last_incoming_time
+            .store(current.wrapping_sub(30_001), Ordering::SeqCst);
+        conn.flush();
+        assert_eq!(conn.state(), State::Terminating);
+    }
+
+    #[test]
+    fn a_partial_write_reports_its_queued_prefix_when_close_wakes_it() {
+        let conn = echoing_connection();
+        let segment = conn.mss as usize;
+        let capacity = (Config::default().sending_buffer_size() as usize + 1) * segment;
+        let data = vec![0u8; capacity + segment];
+        let data_len = data.len();
+        let c = Arc::clone(&conn);
+        let (started, start) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = started.send(());
+            c.write(&data)
+        });
+        start.recv().expect("the writer started");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while conn.sending.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        conn.close();
+        let result = handle.join().expect("the writer finished");
+        assert!(
+            matches!(result, Ok(n) if n > 0 && n < data_len),
+            "a queued prefix must survive close: {result:?}"
+        );
+    }
+
+    #[test]
+    fn setting_a_read_deadline_wakes_a_waiting_read() {
+        let conn = echoing_connection();
+        conn.set_read_deadline(Instant::now() + Duration::from_secs(1));
+        let c = Arc::clone(&conn);
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || c.read(&mut [0u8; 8]));
+        std::thread::sleep(Duration::from_millis(50));
+        conn.set_read_deadline(Instant::now());
+        let result = handle.join().expect("the reader finished");
+        assert_eq!(result, Err(super::ConnError::IoTimeout));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "a deadline change must wake the read"
+        );
     }
 }

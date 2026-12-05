@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -1515,6 +1515,42 @@ struct UdpSource {
     idle: Duration,
 }
 
+fn remember_destination(
+    by_dest: &mut HashMap<SocketAddr, SocketAddr>,
+    order: &mut VecDeque<SocketAddr>,
+    dest: SocketAddr,
+    src: SocketAddr,
+    cap: usize,
+) {
+    if !by_dest.contains_key(&dest) {
+        while by_dest.len() >= cap {
+            let Some(old) = order.pop_front() else {
+                break;
+            };
+            by_dest.remove(&old);
+        }
+        order.push_back(dest);
+    }
+    by_dest.insert(dest, src);
+}
+
+fn expire_sources(sources: &mut HashMap<SocketAddr, UdpSource>, now: Instant) {
+    sources.retain(|_, source| now.duration_since(source.last) < source.idle);
+}
+
+fn make_room_for_source(
+    sources: &mut HashMap<SocketAddr, UdpSource>,
+    src: SocketAddr,
+    now: Instant,
+    cap: usize,
+) -> bool {
+    if sources.len() < cap || sources.contains_key(&src) {
+        return true;
+    }
+    expire_sources(sources, now);
+    sources.len() < cap
+}
+
 /// A UDP association's idle limit is the account level's `connIdle`, with the UDP budget as the
 /// fallback, so a level that shortens TCP connections shortens its datagram association too.
 fn source_idle(user: &SsUser, fallback: Duration) -> Duration {
@@ -1635,6 +1671,7 @@ fn serve_udp_stream(
         return;
     }
     let mut by_dest: HashMap<SocketAddr, SocketAddr> = HashMap::new();
+    let mut order = VecDeque::new();
     let mut hop = None;
     let mut buf = vec![0u8; DATAGRAM_MAX];
     let mut reply = vec![0u8; DATAGRAM_MAX];
@@ -1648,10 +1685,7 @@ fn serve_udp_stream(
                 if let Some((dest, payload)) =
                     open_datagram_watching(&user.master, user.method, datagram, &mut hop, stop)
                 {
-                    if by_dest.len() >= SS_UDP_DESTS {
-                        by_dest.clear();
-                    }
-                    by_dest.insert(dest, src);
+                    remember_destination(&mut by_dest, &mut order, dest, src, SS_UDP_DESTS);
                     if dest.is_ipv6() {
                         if let Some(sock) = v6.as_ref() {
                             let _ = sock.send_to(payload, dest);
@@ -1713,6 +1747,7 @@ fn serve_udp_aead(
         if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst)) {
             break;
         }
+        expire_sources(&mut sources, Instant::now());
         rows.clear();
         owners.clear();
         rows.push(poll_set::socket_row(clients));
@@ -1742,6 +1777,7 @@ fn serve_udp_aead(
         let Ok(ready) = poll_set::wait(&mut rows, timeout) else {
             break;
         };
+        expire_sources(&mut sources, Instant::now());
         if ready > 0 {
             for (row, owner) in rows.iter().zip(owners.iter()) {
                 if !poll_set::is_ready(*row) {
@@ -1789,12 +1825,8 @@ fn serve_udp_aead(
                         else {
                             continue;
                         };
-                        if sources.len() >= SS_UDP_SOURCES {
-                            sources
-                                .retain(|_, source| now.duration_since(source.last) < source.idle);
-                            if sources.len() >= SS_UDP_SOURCES {
-                                continue;
-                            }
+                        if !make_room_for_source(&mut sources, src, now, SS_UDP_SOURCES) {
+                            continue;
                         }
                         let Ok(v4) = UdpSocket::bind("0.0.0.0:0") else {
                             continue;
@@ -1871,8 +1903,6 @@ fn serve_udp_aead(
                 }
             }
         }
-        let now = Instant::now();
-        sources.retain(|_, source| now.duration_since(source.last) < source.idle);
     }
 }
 
@@ -3846,6 +3876,69 @@ mod tests {
             assert_eq!(got, target, "{name}");
             assert_eq!(payload, b"ping", "{name}");
         }
+    }
+
+    #[test]
+    fn a_full_destination_table_keeps_the_routes_it_already_had() {
+        let mut by_dest = std::collections::HashMap::new();
+        let mut order = std::collections::VecDeque::new();
+        let dest = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let src = |port| SocketAddr::from(([127, 0, 0, 2], port));
+        remember_destination(&mut by_dest, &mut order, dest(1), src(1), 2);
+        remember_destination(&mut by_dest, &mut order, dest(2), src(2), 2);
+        remember_destination(&mut by_dest, &mut order, dest(3), src(3), 2);
+        assert_eq!(by_dest.len(), 2);
+        assert!(by_dest.contains_key(&dest(2)));
+        assert!(by_dest.contains_key(&dest(3)));
+        assert!(!by_dest.contains_key(&dest(1)));
+    }
+
+    #[test]
+    fn an_idle_source_expires_before_its_ready_packets_are_read() {
+        let now = Instant::now();
+        let mut sources = std::collections::HashMap::new();
+        let src = SocketAddr::from(([127, 0, 0, 1], 1));
+        sources.insert(
+            src,
+            UdpSource {
+                user: 0,
+                v4: UdpSocket::bind("127.0.0.1:0").expect("bind"),
+                v6: None,
+                hop: None,
+                last: now.checked_sub(Duration::from_secs(10)).expect("past"),
+                idle: Duration::from_secs(5),
+            },
+        );
+        expire_sources(&mut sources, now);
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn an_existing_source_can_change_accounts_when_the_table_is_full() {
+        let now = Instant::now();
+        let mut sources = std::collections::HashMap::new();
+        let source = |port| {
+            (
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                UdpSource {
+                    user: 0,
+                    v4: UdpSocket::bind("127.0.0.1:0").expect("bind"),
+                    v6: None,
+                    hop: None,
+                    last: now,
+                    idle: Duration::from_secs(30),
+                },
+            )
+        };
+        let existing = source(1).0;
+        sources.extend([source(1), source(2)]);
+        assert!(make_room_for_source(&mut sources, existing, now, 2));
+        assert!(!make_room_for_source(
+            &mut sources,
+            SocketAddr::from(([127, 0, 0, 1], 3)),
+            now,
+            2
+        ));
     }
 
     #[test]

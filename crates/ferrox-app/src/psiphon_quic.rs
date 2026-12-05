@@ -1602,6 +1602,7 @@ impl Engine {
         self.stream = 0;
         self.bidi = 0;
         let mut at = 0usize;
+        let mut max_udp = None;
         while at < params.len() {
             let id = get_varint(params, &mut at)
                 .ok_or_else(|| "psiphon quic transport parameter".to_owned())?;
@@ -1614,12 +1615,23 @@ impl Engine {
                 .filter(|end| *end <= params.len())
                 .ok_or_else(|| "psiphon quic transport parameter".to_owned())?;
             match id {
+                0x03 => max_udp = Some(get_varint(params, &mut at).unwrap_or(0)),
                 0x04 => self.data = get_varint(params, &mut at).unwrap_or(0),
                 0x06 => self.stream = get_varint(params, &mut at).unwrap_or(0),
                 0x08 => self.bidi = get_varint(params, &mut at).unwrap_or(0),
                 _ => {}
             }
             at = end;
+        }
+        if let Some(max) = max_udp.map(|max| usize::try_from(max).unwrap_or(usize::MAX))
+            && max >= MAX_PAYLOAD
+        {
+            self.packet_limit = self.packet_limit.min(max);
+            self.max_datagram = self.max_datagram.min(self.packet_limit);
+            self.probe_target = self
+                .probe_target
+                .map(|target| target.min(self.packet_limit));
+            self.probe_size = self.probe_size.map(|size| size.min(self.packet_limit));
         }
         self.peer_params = true;
         if self.bidi == 0 {
@@ -4087,6 +4099,22 @@ mod tests {
             .expect_err("stream grant omitted");
         assert!(error.contains("stream credit"));
         assert_eq!((engine.data, engine.stream, engine.bidi), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_peer_payload_cap_clamps_the_packet_and_probe_size() {
+        let mut engine = test_engine();
+        engine.packet_limit = MAX_PACKET_SIZE;
+        engine.max_datagram = 1300;
+        engine.probe_target = Some(MAX_PACKET_SIZE);
+        let mut params = Vec::new();
+        super::put_parameter(&mut params, 0x03, &super::varint_bytes(1200));
+        super::put_parameter(&mut params, 0x06, &super::varint_bytes(1));
+        super::put_parameter(&mut params, 0x08, &super::varint_bytes(1));
+        engine.apply_peer_params(&params).expect("params");
+        assert_eq!(engine.packet_limit, 1200);
+        assert!(engine.max_datagram <= 1200);
+        assert!(engine.probe_target.is_none_or(|target| target <= 1200));
     }
 
     #[test]
