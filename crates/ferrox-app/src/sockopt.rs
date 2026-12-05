@@ -34,6 +34,29 @@ pub(crate) enum AddressPortStrategy {
 }
 
 impl AddressPortStrategy {
+    fn parse(text: &str) -> Result<Self, String> {
+        if text.is_empty() || text.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else if text.eq_ignore_ascii_case("srvportonly") {
+            Ok(Self::SrvPortOnly)
+        } else if text.eq_ignore_ascii_case("srvaddressonly") {
+            Ok(Self::SrvAddressOnly)
+        } else if text.eq_ignore_ascii_case("srvportandaddress") {
+            Ok(Self::SrvPortAndAddress)
+        } else if text.eq_ignore_ascii_case("txtportonly") {
+            Ok(Self::TxtPortOnly)
+        } else if text.eq_ignore_ascii_case("txtaddressonly") {
+            Ok(Self::TxtAddressOnly)
+        } else if text.eq_ignore_ascii_case("txtportandaddress") {
+            Ok(Self::TxtPortAndAddress)
+        } else {
+            Err(format!(
+                "unsupported address and port strategy: {}",
+                text.to_ascii_lowercase()
+            ))
+        }
+    }
+
     /// The record family, and whether its port, its address, or both replace
     /// the configured edge.
     pub(crate) fn overrides(self) -> Option<(bool, bool, bool)> {
@@ -201,6 +224,36 @@ enum DomainStrategy {
 }
 
 impl DomainStrategy {
+    fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.is_empty() || text.eq_ignore_ascii_case("asis") {
+            Ok(Self::AsIs)
+        } else if text.eq_ignore_ascii_case("useip") || text.eq_ignore_ascii_case("forceip") {
+            Ok(Self::UseIp)
+        } else if text.eq_ignore_ascii_case("useipv4") {
+            Ok(Self::UseIp4)
+        } else if text.eq_ignore_ascii_case("useipv6") {
+            Ok(Self::UseIp6)
+        } else if text.eq_ignore_ascii_case("useipv4v6") {
+            Ok(Self::UseIp46)
+        } else if text.eq_ignore_ascii_case("useipv6v4") {
+            Ok(Self::UseIp64)
+        } else if text.eq_ignore_ascii_case("forceipv4") {
+            Ok(Self::ForceIp4)
+        } else if text.eq_ignore_ascii_case("forceipv6") {
+            Ok(Self::ForceIp6)
+        } else if text.eq_ignore_ascii_case("forceipv4v6") {
+            Ok(Self::ForceIp46)
+        } else if text.eq_ignore_ascii_case("forceipv6v4") {
+            Ok(Self::ForceIp64)
+        } else {
+            Err(format!(
+                "unsupported sockopt domainStrategy {}",
+                text.to_ascii_lowercase()
+            ))
+        }
+    }
+
     /// Whether xray resolves a name under this strategy; `AsIs` leaves it to the system dialer.
     fn has_strategy(self) -> bool {
         !matches!(self, Self::AsIs)
@@ -352,35 +405,14 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
         },
         Some(_) => return Err("sockopt.tcpFastOpen is neither a boolean nor an integer".to_owned()),
     };
-    let tproxy = match node
-        .get("tproxy")
-        .and_then(Json::as_str)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("tproxy") => Tproxy::Tproxy,
-        Some("redirect") => Tproxy::Redirect,
+    let tproxy = match node.get("tproxy").and_then(Json::as_str) {
+        Some(text) if text.eq_ignore_ascii_case("tproxy") => Tproxy::Tproxy,
+        Some(text) if text.eq_ignore_ascii_case("redirect") => Tproxy::Redirect,
         _ => Tproxy::Off,
     };
-    let domain = match node
-        .get("domainStrategy")
-        .and_then(Json::as_str)
-        .map(str::trim)
-    {
-        None | Some("") => DomainStrategy::AsIs,
-        Some(text) => match text.to_ascii_lowercase().as_str() {
-            "asis" => DomainStrategy::AsIs,
-            "useip" | "forceip" => DomainStrategy::UseIp,
-            "useipv4" => DomainStrategy::UseIp4,
-            "useipv6" => DomainStrategy::UseIp6,
-            "useipv4v6" => DomainStrategy::UseIp46,
-            "useipv6v4" => DomainStrategy::UseIp64,
-            "forceipv4" => DomainStrategy::ForceIp4,
-            "forceipv6" => DomainStrategy::ForceIp6,
-            "forceipv4v6" => DomainStrategy::ForceIp46,
-            "forceipv6v4" => DomainStrategy::ForceIp64,
-            other => return Err(format!("unsupported sockopt domainStrategy {other}")),
-        },
+    let domain = match node.get("domainStrategy").and_then(Json::as_str) {
+        None => DomainStrategy::AsIs,
+        Some(text) => DomainStrategy::parse(text)?,
     };
     let keep_alive = Some(keep_alive(node)?);
     let keep_alive_set = ["tcpKeepAliveIdle", "tcpKeepAliveInterval"]
@@ -440,16 +472,7 @@ fn address_port(node: &Json) -> Result<AddressPortStrategy, String> {
     let text = text
         .as_str()
         .ok_or_else(|| "sockopt.addressPortStrategy is not a string".to_owned())?;
-    match text.to_ascii_lowercase().as_str() {
-        "none" | "" => Ok(AddressPortStrategy::None),
-        "srvportonly" => Ok(AddressPortStrategy::SrvPortOnly),
-        "srvaddressonly" => Ok(AddressPortStrategy::SrvAddressOnly),
-        "srvportandaddress" => Ok(AddressPortStrategy::SrvPortAndAddress),
-        "txtportonly" => Ok(AddressPortStrategy::TxtPortOnly),
-        "txtaddressonly" => Ok(AddressPortStrategy::TxtAddressOnly),
-        "txtportandaddress" => Ok(AddressPortStrategy::TxtPortAndAddress),
-        other => Err(format!("unsupported address and port strategy: {other}")),
-    }
+    AddressPortStrategy::parse(text)
 }
 
 fn happy_eyeballs(node: &Json) -> Result<Option<HappyEyeballs>, String> {
@@ -2206,5 +2229,111 @@ mod tests {
         };
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
         value
+    }
+}
+
+#[cfg(test)]
+mod strategy_parse_cost {
+    use super::{AddressPortStrategy, DomainStrategy};
+
+    fn domain_old(text: &str) -> Result<DomainStrategy, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "asis" => Ok(DomainStrategy::AsIs),
+            "useip" | "forceip" => Ok(DomainStrategy::UseIp),
+            "useipv4" => Ok(DomainStrategy::UseIp4),
+            "useipv6" => Ok(DomainStrategy::UseIp6),
+            "useipv4v6" => Ok(DomainStrategy::UseIp46),
+            "useipv6v4" => Ok(DomainStrategy::UseIp64),
+            "forceipv4" => Ok(DomainStrategy::ForceIp4),
+            "forceipv6" => Ok(DomainStrategy::ForceIp6),
+            "forceipv4v6" => Ok(DomainStrategy::ForceIp46),
+            "forceipv6v4" => Ok(DomainStrategy::ForceIp64),
+            other => Err(format!("unsupported sockopt domainStrategy {other}")),
+        }
+    }
+
+    fn address_old(text: &str) -> Result<AddressPortStrategy, String> {
+        match text.to_ascii_lowercase().as_str() {
+            "none" | "" => Ok(AddressPortStrategy::None),
+            "srvportonly" => Ok(AddressPortStrategy::SrvPortOnly),
+            "srvaddressonly" => Ok(AddressPortStrategy::SrvAddressOnly),
+            "srvportandaddress" => Ok(AddressPortStrategy::SrvPortAndAddress),
+            "txtportonly" => Ok(AddressPortStrategy::TxtPortOnly),
+            "txtaddressonly" => Ok(AddressPortStrategy::TxtAddressOnly),
+            "txtportandaddress" => Ok(AddressPortStrategy::TxtPortAndAddress),
+            other => Err(format!("unsupported address and port strategy: {other}")),
+        }
+    }
+
+    #[inline(never)]
+    fn domain_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                DomainStrategy::parse(std::hint::black_box(text))
+                    .map_or(99, |strategy| strategy as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn domain_lower(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                domain_old(std::hint::black_box(text)).map_or(99, |strategy| strategy as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                AddressPortStrategy::parse(std::hint::black_box(text))
+                    .map_or(99, |strategy| strategy as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_lower(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                address_old(std::hint::black_box(text)).map_or(99, |strategy| strategy as usize),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_sockopt_strategy_costs_the_comparison_not_the_fold() {
+        for text in ["", " ASIS ", "UseIP", "forceipv4v6", "forceipv6v4"] {
+            assert_eq!(
+                DomainStrategy::parse(text).map(|strategy| strategy as usize),
+                domain_old(text).map(|strategy| strategy as usize),
+                "{text}"
+            );
+        }
+        for text in ["", "NONE", "SrvPortOnly", "txtportandaddress"] {
+            assert_eq!(
+                AddressPortStrategy::parse(text).map(|strategy| strategy as usize),
+                address_old(text).map(|strategy| strategy as usize),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            domain_fast(" FORCEIPV6V4 ", 512),
+            domain_lower(" FORCEIPV6V4 ", 512)
+        );
+        assert_eq!(
+            address_fast("TxtPortAndAddress", 512),
+            address_lower("TxtPortAndAddress", 512)
+        );
     }
 }

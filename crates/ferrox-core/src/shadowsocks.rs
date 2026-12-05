@@ -18,17 +18,26 @@ pub enum Method {
 impl Method {
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        Some(match name.trim().to_ascii_lowercase().as_str() {
-            "aes-128-gcm" | "aead_aes_128_gcm" => Self::Aes128Gcm,
-            "aes-256-gcm" | "aead_aes_256_gcm" => Self::Aes256Gcm,
-            "chacha20-ietf-poly1305" | "aead_chacha20_poly1305" | "chacha20-poly1305" => {
-                Self::Chacha20Poly1305
-            }
-            "xchacha20-ietf-poly1305" | "xchacha20-poly1305" | "aead_xchacha20_poly1305" => {
-                Self::XChacha20Poly1305
-            }
-            "rc4-md5" => Self::Rc4Md5,
-            _ => return None,
+        let name = name.trim();
+        let same = |candidate: &str| name.eq_ignore_ascii_case(candidate);
+        Some(if same("aes-128-gcm") || same("aead_aes_128_gcm") {
+            Self::Aes128Gcm
+        } else if same("aes-256-gcm") || same("aead_aes_256_gcm") {
+            Self::Aes256Gcm
+        } else if same("chacha20-ietf-poly1305")
+            || same("aead_chacha20_poly1305")
+            || same("chacha20-poly1305")
+        {
+            Self::Chacha20Poly1305
+        } else if same("xchacha20-ietf-poly1305")
+            || same("xchacha20-poly1305")
+            || same("aead_xchacha20_poly1305")
+        {
+            Self::XChacha20Poly1305
+        } else if same("rc4-md5") {
+            Self::Rc4Md5
+        } else {
+            return None;
         })
     }
 
@@ -1085,5 +1094,64 @@ mod tests {
                 assert_eq!(tag, &want_tag[..], "tag len {len}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod method_parse_cost {
+    use super::Method;
+
+    fn parse_old(name: &str) -> Option<Method> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "aes-128-gcm" | "aead_aes_128_gcm" => Method::Aes128Gcm,
+            "aes-256-gcm" | "aead_aes_256_gcm" => Method::Aes256Gcm,
+            "chacha20-ietf-poly1305" | "aead_chacha20_poly1305" | "chacha20-poly1305" => {
+                Method::Chacha20Poly1305
+            }
+            "xchacha20-ietf-poly1305" | "xchacha20-poly1305" | "aead_xchacha20_poly1305" => {
+                Method::XChacha20Poly1305
+            }
+            "rc4-md5" => Method::Rc4Md5,
+            _ => return None,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_fast(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::Method::parse(std::hint::black_box(name))
+                    .map_or(0, |method| method as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_lower(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                parse_old(std::hint::black_box(name)).map_or(0, |method| method as usize),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_method_name_costs_the_comparison_not_the_fold() {
+        for name in [
+            "AES-128-GCM",
+            " aead_aes_256_gcm ",
+            "ChaCha20-IETF-Poly1305",
+            "XCHACHA20-POLY1305",
+            "Rc4-Md5",
+            " unknown ",
+        ] {
+            assert_eq!(Method::parse(name), parse_old(name), "{name}");
+        }
+        let name = " CHACHA20-IETF-POLY1305 ";
+        assert_eq!(parse_fast(name, 512), parse_lower(name, 512));
     }
 }

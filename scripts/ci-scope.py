@@ -1033,7 +1033,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         "vmess-tls-ws-ed-down-8", "vmess-raw-udp-8", "vmess-raw-idle-100",
         "vmess-raw-tcp-latency-1",
     ]
-    ok = plan["scenarios"] == vmess_cells and len(plan["rows"]) == 7 \
+    ok = plan["scenarios"] == vmess_cells and len(plan["rows"]) == 9 \
         and "TestVMessGCM" in plan["suites"].get("xray-core", "") \
         and "vmess" not in plan["suites"].get("xray-rust", "") \
         and "rust_" not in plan["suites"].get("xray-rust", "") \
@@ -1099,7 +1099,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     prose = output_flags(build_plan(root, ["docs/function/vmess.md"]))
     # The vmess op-row count is asserted twice, once as a plan and once as a flag; a new row moves both.
     ok = prose["rust"] == "false" and prose["matrix"] == "true" \
-        and prose["ops_rows"] == "7" and prose["go"] == "true"
+        and prose["ops_rows"] == "9" and prose["go"] == "true"
     failed += 0 if ok else 1
     print(f"selftest: {'ok  ' if ok else 'FAIL'} a page edit owes the comparisons "
           f"but not the compiler (rust={prose['rust']}, cells={prose['cells']})")

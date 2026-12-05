@@ -133,6 +133,8 @@ pub(crate) struct FoxyDial {
     pub(crate) roots: ferrox_core::tls::Anchors,
     pub(crate) pins: foxy::pin::Pins,
     pub(crate) pass: Pass,
+    /// The `ClientHello` cut armed on the rustls carriers; the h3 handshake is quiche's own.
+    pub(crate) fragment: Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>,
 }
 
 /// One hop before the edge: plain HTTP CONNECT or a no-auth SOCKS5 handshake; anything else, including credentials, refuses.
@@ -298,6 +300,11 @@ fn finish_tls(
     dial: &FoxyDial,
     stream: Connection,
 ) -> Result<ferrox_core::tls::RustlsProvider<Connection>, Failure> {
+    let cut = dial
+        .fragment
+        .as_ref()
+        .map(|fragment| ferrox_core::finalmask::Chain::default().with_front(fragment));
+    let stream = stream.with_mask(cut.as_ref());
     let mut tls = match ferrox_core::tls::RustlsProvider::connect(&tls_config(dial), stream) {
         Ok(tls) => tls,
         Err(error) => {
@@ -4949,6 +4956,7 @@ mod tests {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
         }
     }
 
@@ -5218,6 +5226,7 @@ pub(crate) mod loopback {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
         }
     }
 
@@ -5313,6 +5322,7 @@ pub(crate) mod loopback {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
         };
         let tls = dial_peers(
             &dial,
@@ -5345,6 +5355,7 @@ pub(crate) mod loopback {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
         };
         assert!(
             tls_to_edge(&dial).is_err(),
@@ -5568,6 +5579,7 @@ pub(crate) mod loopback {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
         }
     }
 

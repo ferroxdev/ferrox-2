@@ -136,6 +136,28 @@ impl Range {
     }
 }
 
+/// Where a `RawCut` splits the first `ClientHello` write, as untouched TCP segments rather than
+/// re-framed records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RawCut {
+    /// The write goes out whole.
+    #[default]
+    None,
+    /// One byte, then everything else: the reference's `first_byte` split.
+    FirstByte,
+    /// Before the server name, the name's first octet, then the rest.
+    Sni,
+    /// One cut inside every label of the server name, the segment-layer split.
+    Labels,
+}
+
+/// The raw boundaries still owed after a short write, as offsets into the unwritten remainder.
+#[derive(Debug, Clone)]
+struct RawResume {
+    cuts: Vec<usize>,
+    next: usize,
+}
+
 /// The `fragment` mask: `packets` picks which writes are cut, `lengths` the piece widths, `delays`
 /// the waits between them, and `max_split` how many records one write may become.
 #[derive(Debug, Clone)]
@@ -148,6 +170,10 @@ pub struct Fragment {
     /// Cut inside every label of the hello's server name, one record per piece. The widths are
     /// unused here; `tlsSettings.recordFragment` is what arms it.
     sni: bool,
+    /// Splits the hello as raw TCP segments instead of records; the two shapes are exclusive.
+    raw: RawCut,
+    /// The raw boundaries a short write still owes, and the segment whose delay comes next.
+    raw_resume: Option<RawResume>,
     /// The hello this stage already cut; decoy records before it spend no slot, and handshake
     /// records after it (a `KeyUpdate`) are not mistaken for a second hello.
     hello_done: bool,
@@ -200,6 +226,8 @@ impl Fragment {
             delays,
             max_split,
             sni: false,
+            raw: RawCut::None,
+            raw_resume: None,
             hello_done: false,
             hello_skip: 0,
             ent: Entropy::new(),
@@ -217,6 +245,19 @@ impl Fragment {
     pub fn sni(mut self) -> Self {
         self.sni = true;
         self
+    }
+
+    /// The same stage cutting the hello as raw TCP segments, at boundaries the DPI's own hello
+    /// reader knows: one byte, the name's first octet, or inside every label.
+    #[must_use]
+    pub fn raw_cut(mut self, raw: RawCut) -> Self {
+        self.raw = raw;
+        self
+    }
+
+    /// How this stage cuts the hello's raw segments, if it does.
+    pub const fn raw(&self) -> RawCut {
+        self.raw
     }
 
     /// The same stage whose waits are bounded by `deadline`; a schedule that finishes first is unchanged.
@@ -244,6 +285,13 @@ impl Fragment {
                 return Ok(0);
             }
         }
+        if let Some(resume) = self.raw_resume.take() {
+            if p.is_empty() {
+                self.raw_resume = Some(resume);
+                return Ok(0);
+            }
+            return self.write_raw_cuts(raw, p, resume, true);
+        }
         if matches!(self.piece_resume, Some((len, _, _)) if len == p.len()) {
             return self.write_pieces(raw, p);
         }
@@ -264,11 +312,7 @@ impl Fragment {
             };
             if record_len != HEADER || p.len() == HEADER {
                 self.hello_done = true;
-                return if self.sni {
-                    self.write_sni(raw, p, record_len)
-                } else {
-                    self.write_hello(raw, p, record_len)
-                };
+                return self.cut_hello(raw, p, record_len);
             }
             return self.write_past_decoys(raw, p);
         }
@@ -278,6 +322,148 @@ impl Fragment {
             return raw.write(p);
         }
         self.write_pieces(raw, p)
+    }
+
+    /// The one shape the first hello takes: records, raw segments, or the write untouched.
+    fn cut_hello<W: Write>(
+        &mut self,
+        raw: &mut W,
+        p: &[u8],
+        record_len: usize,
+    ) -> io::Result<usize> {
+        match self.raw {
+            RawCut::None => {
+                if self.sni {
+                    self.write_sni(raw, p, record_len)
+                } else {
+                    self.write_hello(raw, p, record_len)
+                }
+            }
+            _ => self.write_raw(raw, p, record_len),
+        }
+    }
+
+    /// The raw-segment cut: the same octets in the same order, handed to the socket one boundary at
+    /// a time so a DPI that reassembles records still sees the hello split where the reference split
+    /// it. A retry resumes after what already reached the wire.
+    fn write_raw<W: Write>(
+        &mut self,
+        raw: &mut W,
+        p: &[u8],
+        record_len: usize,
+    ) -> io::Result<usize> {
+        let Some(cuts) = self.raw_cuts(p, record_len) else {
+            return write_progress(raw, p);
+        };
+        self.hello_done = true;
+        self.write_raw_cuts(raw, p, RawResume { cuts, next: 0 }, false)
+    }
+
+    /// The raw boundaries in order, resuming where a short write stopped so a retry keeps every
+    /// cut instead of handing the un-sent remainder over as one segment.
+    fn write_raw_cuts<W: Write>(
+        &mut self,
+        raw: &mut W,
+        p: &[u8],
+        resume: RawResume,
+        resuming: bool,
+    ) -> io::Result<usize> {
+        let RawResume { cuts, mut next } = resume;
+        let mut from = 0usize;
+        let mut sent = 0usize;
+        for to in cuts.iter().copied() {
+            let to = to.min(p.len());
+            if to <= from {
+                next += 1;
+                continue;
+            }
+            let piece = &p[from..to];
+            match write_progress(raw, piece) {
+                Ok(taken) => {
+                    sent += taken;
+                    from += taken;
+                }
+                Err(error) => {
+                    if sent > 0 {
+                        self.raw_resume = Some(RawResume {
+                            cuts: raw_remaining(&cuts, from),
+                            next,
+                        });
+                        return Ok(sent);
+                    }
+                    self.raw_resume = resuming.then(|| RawResume {
+                        cuts: cuts.clone(),
+                        next,
+                    });
+                    if !resuming {
+                        self.hello_done = false;
+                    }
+                    return Err(error);
+                }
+            }
+            if from < to {
+                self.raw_resume = Some(RawResume {
+                    cuts: raw_remaining(&cuts, from),
+                    next,
+                });
+                return Ok(sent);
+            }
+            if to < p.len() {
+                if let Err(error) = self.park_after(raw, next) {
+                    if sent > 0 {
+                        self.raw_resume = Some(RawResume {
+                            cuts: raw_remaining(&cuts, from),
+                            next: next + 1,
+                        });
+                        return Ok(sent);
+                    }
+                    self.raw_resume = resuming.then(|| RawResume {
+                        cuts: cuts.clone(),
+                        next,
+                    });
+                    if !resuming {
+                        self.hello_done = false;
+                    }
+                    return Err(error);
+                }
+                if READY.with(std::cell::Cell::get) && READY_WAIT.with(std::cell::Cell::get) > 0 {
+                    self.raw_resume = Some(RawResume {
+                        cuts: raw_remaining(&cuts, from),
+                        next: next + 1,
+                    });
+                    return Ok(sent);
+                }
+            }
+            next += 1;
+            from = to;
+        }
+        Ok(sent)
+    }
+
+    /// Where the raw cut lands, or `None` when the write names no server name the cut can follow.
+    fn raw_cuts(&self, p: &[u8], record_len: usize) -> Option<Vec<usize>> {
+        let mut cuts = match self.raw {
+            RawCut::None => return None,
+            RawCut::FirstByte => vec![1],
+            RawCut::Sni => {
+                let name = crate::evasion::server_name_range(&p[..record_len])?;
+                vec![name.start, name.start + 1]
+            }
+            RawCut::Labels => {
+                let name = crate::evasion::server_name_range(&p[..record_len])?;
+                let base = name.start;
+                crate::evasion::label_cuts(&p[name.clone()])
+                    .into_iter()
+                    .map(|at| base + at)
+                    .collect()
+            }
+        };
+        cuts.retain(|at| *at > 0 && *at < record_len);
+        cuts.push(record_len);
+        if p.len() > record_len {
+            cuts.push(p.len());
+        }
+        Some(cuts)
     }
 
     /// An empty handshake record ahead of the hello in the same write is a decoy: it goes out
@@ -309,11 +495,7 @@ impl Fragment {
             };
             if record_len != HEADER || rest.len() == HEADER {
                 self.hello_done = true;
-                let taken = if self.sni {
-                    self.write_sni(raw, rest, record_len)?
-                } else {
-                    self.write_hello(raw, rest, record_len)?
-                };
+                let taken = self.cut_hello(raw, rest, record_len)?;
                 return Ok(done + taken);
             }
         }
@@ -996,6 +1178,15 @@ impl Fragment {
             Ok(from)
         }
     }
+}
+
+/// The boundaries still ahead of `from`, as offsets into the buffer that starts at `from`.
+fn raw_remaining(cuts: &[usize], from: usize) -> Vec<usize> {
+    cuts.iter()
+        .copied()
+        .filter(|at| *at > from)
+        .map(|at| at - from)
+        .collect()
 }
 
 /// Write as much of `p` as a nonblocking sink will take in one call, answering the progress made
@@ -1691,6 +1882,40 @@ mod tests {
         }
     }
 
+    /// A socket that takes a fixed budget, then blocks until the test re-arms it.
+    struct Stalled {
+        budget: usize,
+        bytes: Vec<u8>,
+        segments: Vec<(usize, usize)>,
+    }
+
+    impl Stalled {
+        fn new(budget: usize) -> Self {
+            Self {
+                budget,
+                bytes: Vec::new(),
+                segments: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for Stalled {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let take = buf.len().min(self.budget);
+            self.budget -= take;
+            self.segments.push((buf.as_ptr() as usize, take));
+            self.bytes.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_reversed_set_does_not_match_the_other_family() {
         let v4 = |start: &str, end: &str| {
@@ -2040,6 +2265,136 @@ mod tests {
     }
 
     #[test]
+    fn a_first_byte_cut_splits_the_hello_into_two_raw_segments() {
+        let whole = client_hello("www.example.co.uk");
+        let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+            .expect("valid")
+            .raw_cut(RawCut::FirstByte);
+        let mut wire = Wire::default();
+        assert_eq!(mask.write(&mut wire, &whole).expect("writes"), whole.len());
+        assert_eq!(wire.widths, vec![1, whole.len() - 1]);
+        assert_eq!(wire.bytes, whole, "the peer reads the identical hello");
+    }
+
+    #[test]
+    fn an_sni_cut_hands_the_name_over_one_octet_at_a_time() {
+        let whole = client_hello("www.example.co.uk");
+        let name = crate::evasion::server_name_range(&whole).expect("a name");
+        let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+            .expect("valid")
+            .raw_cut(RawCut::Sni);
+        let mut wire = Wire::default();
+        assert_eq!(mask.write(&mut wire, &whole).expect("writes"), whole.len());
+        assert_eq!(
+            wire.widths,
+            vec![name.start, 1, whole.len() - name.start - 1]
+        );
+        assert_eq!(wire.bytes, whole, "the peer reads the identical hello");
+        assert_eq!(
+            wire.bytes[name.start], whole[name.start],
+            "one segment is the name's first octet"
+        );
+    }
+
+    #[test]
+    fn a_label_cut_writes_the_same_octets_as_separate_segments() {
+        let whole = client_hello("www.example.co.uk");
+        let name = crate::evasion::server_name_range(&whole).expect("a name");
+        let base = whole.as_ptr() as usize;
+        let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+            .expect("valid")
+            .raw_cut(RawCut::Labels);
+        let mut wire = Wire::default();
+        assert_eq!(mask.write(&mut wire, &whole).expect("writes"), whole.len());
+        assert_eq!(wire.bytes, whole, "the peer reads the identical hello");
+        assert!(
+            wire.widths.len() > 2 && wire.widths.iter().all(|width| *width > 0),
+            "every label holds a cut and no segment is empty"
+        );
+        assert_eq!(wire.widths.iter().sum::<usize>(), whole.len());
+        let starts: Vec<usize> = wire.segments.iter().map(|(at, _)| at - base).collect();
+        let mut at = name.start;
+        for label in whole[name].split(|byte| *byte == b'.') {
+            let end = at + label.len();
+            if label.len() >= 2 {
+                assert!(
+                    starts.iter().any(|cut| *cut > at && *cut < end),
+                    "the label {label:?} carries a cut"
+                );
+            }
+            at = end + 1;
+        }
+    }
+
+    #[test]
+    fn a_raw_cut_hands_the_socket_the_callers_octets() {
+        let whole = client_hello("www.example.co.uk");
+        let name = crate::evasion::server_name_range(&whole).expect("a name");
+        let base = whole.as_ptr() as usize;
+        let capacity = whole.capacity();
+        for cut in [RawCut::FirstByte, RawCut::Sni, RawCut::Labels] {
+            let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+                .expect("valid")
+                .raw_cut(cut);
+            let mut wire = Wire::default();
+            assert_eq!(mask.write(&mut wire, &whole).expect("writes"), whole.len());
+            assert_eq!(wire.bytes, whole, "the peer reads the identical hello");
+            assert!(
+                wire.segments.iter().all(|(at, len)| {
+                    *at >= base && at.saturating_add(*len) <= base + whole.len()
+                }),
+                "every segment is a subslice of the caller's buffer"
+            );
+            assert_eq!(
+                wire.segments[0].0, base,
+                "the first segment starts at byte zero"
+            );
+            if cut == RawCut::Sni {
+                let starts: Vec<usize> = wire.segments.iter().map(|(at, _)| at - base).collect();
+                assert_eq!(starts, vec![0, name.start, name.start + 1]);
+            }
+        }
+        assert_eq!(
+            whole.as_ptr() as usize,
+            base,
+            "the caller's buffer never moves"
+        );
+        assert_eq!(
+            whole.capacity(),
+            capacity,
+            "the caller's buffer never reallocates"
+        );
+    }
+
+    #[test]
+    fn a_raw_cut_resumes_every_boundary_after_a_short_write() {
+        let whole = client_hello("www.example.co.uk");
+        let name = crate::evasion::server_name_range(&whole).expect("a name");
+        let base = whole.as_ptr() as usize;
+        let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+            .expect("valid")
+            .raw_cut(RawCut::Sni);
+        let mut wire = Stalled::new(3);
+        let mut sent = 0;
+        while sent < whole.len() {
+            wire.budget = 3;
+            let taken = mask.write(&mut wire, &whole[sent..]).expect("writes");
+            assert!(taken > 0, "a stalled write still answers what it sent");
+            sent += taken;
+        }
+        assert_eq!(wire.bytes, whole, "the peer reads the identical hello");
+        let starts: Vec<usize> = wire.segments.iter().map(|(at, _)| at - base).collect();
+        assert!(
+            starts.contains(&name.start),
+            "the pre-name boundary survived the stall"
+        );
+        assert!(
+            starts.contains(&(name.start + 1)),
+            "the one-octet boundary survived the stall"
+        );
+    }
+
+    #[test]
     fn a_hello_without_a_name_falls_back_to_the_width_cut() {
         let whole = hello(300);
         let mut mask = Fragment::new(
@@ -2064,6 +2419,23 @@ mod tests {
         mask.write(&mut sni_wire, &whole).expect("writes");
         plain.write(&mut plain_wire, &whole).expect("writes");
         assert_eq!(sni_wire.bytes, plain_wire.bytes);
+    }
+
+    #[test]
+    fn a_nameless_sni_cut_forwards_a_stall_without_repeating_its_octets() {
+        let whole = hello(300);
+        let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+            .expect("valid")
+            .raw_cut(RawCut::Sni);
+        let mut wire = Stalled::new(3);
+        let mut sent = 0;
+        while sent < whole.len() {
+            wire.budget = 3;
+            let taken = mask.write(&mut wire, &whole[sent..]).expect("writes");
+            assert!(taken > 0, "a stalled write still answers what it sent");
+            sent += taken;
+        }
+        assert_eq!(wire.bytes, whole, "the peer reads the identical hello once");
     }
 
     #[test]

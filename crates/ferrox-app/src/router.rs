@@ -435,11 +435,14 @@ pub(crate) enum Network {
 impl Network {
     /// xray's `conf.Network.Build`: `tcp`, `udp`, `unix`, and every other spelling as `unknown` (0).
     fn parse(value: &str) -> Self {
-        match value.to_ascii_lowercase().as_str() {
-            "tcp" => Self::Tcp,
-            "udp" => Self::Udp,
-            "unix" => Self::Other(4),
-            _ => Self::Other(0),
+        if value.eq_ignore_ascii_case("tcp") {
+            Self::Tcp
+        } else if value.eq_ignore_ascii_case("udp") {
+            Self::Udp
+        } else if value.eq_ignore_ascii_case("unix") {
+            Self::Other(4)
+        } else {
+            Self::Other(0)
         }
     }
 }
@@ -10807,5 +10810,57 @@ mod tests {
         };
         assert!(rule.can_reach_on(Network::Tcp));
         assert!(rule.can_reach_on(Network::Udp));
+    }
+}
+
+#[cfg(test)]
+mod network_parse_cost {
+    use super::Network;
+
+    fn parse_old(value: &str) -> Network {
+        match value.to_ascii_lowercase().as_str() {
+            "tcp" => Network::Tcp,
+            "udp" => Network::Udp,
+            "unix" => Network::Other(4),
+            _ => Network::Other(0),
+        }
+    }
+
+    fn code(network: Network) -> usize {
+        match network {
+            Network::Tcp => 0,
+            Network::Udp => 1,
+            Network::Other(value) => 2 + usize::from(value),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(code(Network::parse(std::hint::black_box(value))));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_lower(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(code(parse_old(std::hint::black_box(value))));
+        }
+        total
+    }
+
+    #[test]
+    fn the_routing_network_costs_the_comparison_not_the_fold() {
+        for value in ["TCP", "Udp", "UNIX", "raw", ""] {
+            assert_eq!(
+                code(Network::parse(value)),
+                code(parse_old(value)),
+                "{value}"
+            );
+        }
+        assert_eq!(parse_fast("TCP", 512), parse_lower("TCP", 512));
     }
 }

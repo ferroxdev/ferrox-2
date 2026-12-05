@@ -664,6 +664,7 @@ fn servers_of(
                     quota_reset: None,
                     quota_limit: None,
                 },
+                fragment: None,
             });
         }
     }
@@ -882,6 +883,7 @@ mod tests {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
         }
     }
 

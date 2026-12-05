@@ -960,19 +960,25 @@ fn push_packed_pad(rng: &mut SudokuRng, out: &mut Vec<u8>, layout: &Layout) -> i
 }
 
 fn normalize_ascii(mode: &str) -> Option<Mode> {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "" | "entropy" | "prefer_entropy" => Some(Mode::Entropy),
-        "ascii" | "prefer_ascii" => Some(Mode::Ascii),
-        _ => None,
+    let mode = mode.trim();
+    if mode.is_empty()
+        || mode.eq_ignore_ascii_case("entropy")
+        || mode.eq_ignore_ascii_case("prefer_entropy")
+    {
+        Some(Mode::Entropy)
+    } else if mode.eq_ignore_ascii_case("ascii") || mode.eq_ignore_ascii_case("prefer_ascii") {
+        Some(Mode::Ascii)
+    } else {
+        None
     }
 }
 
 fn normalize_custom(pattern: &str) -> Option<String> {
     let cleaned: String = pattern
         .trim()
-        .to_ascii_lowercase()
         .chars()
         .filter(|c| *c != ' ')
+        .map(|c| c.to_ascii_lowercase())
         .collect();
     if cleaned.len() != 8 || !cleaned.is_ascii() {
         return None;
@@ -1621,6 +1627,103 @@ mod tests {
         assert!(
             reader.decode_pure(&chunk).is_err(),
             "a second read is refused, not a panic"
+        );
+    }
+}
+
+#[cfg(test)]
+mod normalize_cost {
+    use super::{Mode, normalize_ascii, normalize_custom};
+
+    fn ascii_old(mode: &str) -> Option<Mode> {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "entropy" | "prefer_entropy" => Some(Mode::Entropy),
+            "ascii" | "prefer_ascii" => Some(Mode::Ascii),
+            _ => None,
+        }
+    }
+
+    fn custom_old(pattern: &str) -> Option<String> {
+        let cleaned: String = pattern
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| *c != ' ')
+            .collect();
+        if cleaned.len() != 8 || !cleaned.is_ascii() {
+            return None;
+        }
+        let (mut x, mut p, mut v) = (0usize, 0usize, 0usize);
+        for byte in cleaned.bytes() {
+            match byte {
+                b'x' => x += 1,
+                b'p' => p += 1,
+                b'v' => v += 1,
+                _ => return None,
+            }
+        }
+        ((x, p, v) == (2, 2, 4)).then_some(cleaned)
+    }
+
+    #[inline(never)]
+    fn ascii_fast(mode: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                normalize_ascii(std::hint::black_box(mode)).map_or(0, |mode| mode as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn ascii_lower(mode: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                ascii_old(std::hint::black_box(mode)).map_or(0, |mode| mode as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn custom_fast(pattern: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                normalize_custom(std::hint::black_box(pattern)).map_or(0, |custom| custom.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn custom_lower(pattern: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                custom_old(std::hint::black_box(pattern)).map_or(0, |custom| custom.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_sudoku_name_costs_the_comparison_not_the_fold() {
+        for mode in ["", " Entropy ", "PREFER_ASCII", "ascii", " other "] {
+            assert_eq!(normalize_ascii(mode), ascii_old(mode), "{mode}");
+        }
+        for pattern in [" XXPPVVVV", "xxppvvvv", "xxp pvvvv", "xxppvvv", "xxxxxxxx"] {
+            assert_eq!(normalize_custom(pattern), custom_old(pattern), "{pattern}");
+        }
+        assert_eq!(
+            ascii_fast(" PREFER_ENTROPY ", 512),
+            ascii_lower(" PREFER_ENTROPY ", 512)
+        );
+        assert_eq!(
+            custom_fast(" XXPP VVVV ", 512),
+            custom_lower(" XXPP VVVV ", 512)
         );
     }
 }
