@@ -1399,7 +1399,7 @@ engine-config seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)
 
 # --- custom tunnel MTU -------------------------------------------------------
 engine-mtu ops-retired-instructions UNBLESSED scripts/count-ops.sh
-engine-mtu mtu-clamp-cases 7 ferrox-app-tun::tests::the_named_mtu_is_clamped_to_the_reference_range
+engine-mtu mtu-clamp-cases 7 ferrox-app-proxy::tests::the_tun_spec_clamps_a_named_mtu_to_the_reference_range
 engine-mtu syscalls-per-megabyte UNBLESSED scripts/count-ops.sh
 engine-mtu user-space-copies-per-megabyte UNBLESSED no copy checker yet
 engine-mtu seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)

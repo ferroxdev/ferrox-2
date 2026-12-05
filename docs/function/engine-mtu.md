@@ -13,7 +13,7 @@ Row 180: a tunnel MTU knob from 576 to 9000, with zero meaning the reference's a
 
 The clamp is the reference's own choice, not a refusal. FoxyVPN's `SettingsStore` setter clamps `custom_mtu` into 576..=9000 with a 1280 default; mqvpn treats `tun_mtu` as zero for automatic and caps a positive value with a 1280 floor; arman-vpn-client validates zero or 1280..=9000 on `Tun.MTU` and hands the host interface's MTU to the proxy. A refusal where the reference clamps would break the drop-in rule, so this tree clamps.
 
-The desktop client carries the same window. `Settings::tun_mtu` is serialized with the rest of the app settings; zero keeps the automatic 1500, and `tun_mtu` clamps a positive value into 576..=9000. Both TUN builders (the xray-shaped `tun_inbound` and the sing-box-shaped inline object in `singbox_document`) read the one helper, so the two dialects cannot drift. The TUN still names both address families; an IPv6 tunnel below the 1280 floor stays the config owner's choice, exactly as sing-box's `uint32` field allows.
+The desktop client carries the same window. `Settings::tun_mtu` is serialized with the rest of the app settings; zero keeps the automatic 1500, and `normalize_tun_mtu` clamps a positive value into 576..=9000. Both frontends expose it — the Slint settings panel's TUN MTU spin box and the native macOS TUN MTU field — and save through the one normalizer, so a typed 500 is stored as 576 and zero stays automatic. Both TUN builders (the xray-shaped `tun_inbound` and the sing-box-shaped inline object in `singbox_document`) read the one helper, so the two dialects cannot drift. The TUN still names both address families; an IPv6 tunnel below the 1280 floor stays the config owner's choice, exactly as sing-box's `uint32` field allows.
 
 The CLI keeps its own parser guard: `--vpn-mtu` accepts 576..=9000 and refuses anything else before the config is built, so a shell typo fails at the flag rather than after the device opens.
 
@@ -49,10 +49,10 @@ Nothing here is timed by a local run: the knob is parsed and clamped once per co
 | key | value | checked by |
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
-| mtu-clamp-cases | 7 | ferrox-app-tun::tests::the_named_mtu_is_clamped_to_the_reference_range |
+| mtu-clamp-cases | 7 | ferrox-app-proxy::tests::the_tun_spec_clamps_a_named_mtu_to_the_reference_range |
 | syscalls-per-megabyte | UNBLESSED | scripts/count-ops.sh |
 | user-space-copies-per-megabyte | UNBLESSED | no copy checker yet |
 | seconds-per-megabyte | UNBLESSED | CI bench.yml (gate 3) |
 <!-- counts:end -->
 
-The desktop client's half is checked by `ferrox-client::config::tests::the_tun_mtu_is_clamped_to_the_reference_range` and `ferrox-client::config::tests::the_singbox_tun_inbound_carries_the_named_mtu` in the separate `vpn-client` workspace; it is prose here because `scripts/count-ops.sh` counts the root workspace only.
+The desktop client's half is checked by `ferrox-client::config::tests::the_tun_mtu_is_clamped_to_the_reference_range`, `the_singbox_tun_inbound_carries_the_named_mtu` and `an_old_settings_document_keeps_the_automatic_tun_mtu` in the separate `vpn-client` workspace; `client.yml` builds and lints both frontends. It is prose here because `scripts/count-ops.sh` counts the root workspace only.
