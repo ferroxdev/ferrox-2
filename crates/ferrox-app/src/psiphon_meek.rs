@@ -23,10 +23,10 @@ const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// One stalled connect is a dead candidate, not the whole rotation's budget.
-const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(12);
 /// A UDP front that drops datagrams without an ICMP report is also a dead
 /// candidate; a full QUIC handshake fits in this budget on a slow link.
-const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(15);
 const POLL_GROWTH: f64 = 1.5;
 static RELAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
@@ -285,6 +285,15 @@ fn quic_verification_supported(meek: &Meek) -> Result<(), String> {
     Err("psiphon meek: QUIC cannot enforce verifyServerNames or verifyPins".to_owned())
 }
 
+/// The SNI a fronted connection presents, omitted when disabled, plaintext, or an IP literal.
+fn front_sni(dial: &str, disable_sni: bool, https: bool) -> String {
+    if disable_sni || !https || dial.parse::<std::net::IpAddr>().is_ok() {
+        String::new()
+    } else {
+        dial.to_owned()
+    }
+}
+
 /// One server entry's meek front.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -335,8 +344,7 @@ pub(crate) fn connect(
     let proxy = proxy.cloned();
     let dns = dns.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -547,8 +555,7 @@ fn start_relay(
         .map_err(|error| format!("psiphon meek loopback: {error}"))?;
     let config = meek.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -1445,6 +1452,9 @@ impl MeekHttp {
         if let Some(host) = self.meek.hosts.get(index % self.meek.hosts.len().max(1)) {
             self.meek.host.clone_from(host);
         }
+        if self.meek.fronted {
+            self.meek.sni = front_sni(&self.meek.dial, self.meek.disable_sni, self.meek.https);
+        }
     }
 
     /// Whether the current front closed the stream.
@@ -1846,6 +1856,30 @@ mod tests {
         assert!(why.contains("psiphon meek connect"), "{why}");
         assert!(http.stream.is_none());
         assert_eq!(http.front_index, 2);
+    }
+
+    #[test]
+    fn a_rotated_front_carries_its_own_sni_and_drops_it_for_an_ip() {
+        let meek = Meek {
+            dial: "first.example".to_owned(),
+            fronts: vec![
+                ("first.example".to_owned(), 443),
+                ("203.0.113.7".to_owned(), 443),
+                ("third.example".to_owned(), 443),
+            ],
+            sni: "first.example".to_owned(),
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        http.rotate_front();
+        assert_eq!(http.meek.dial, "first.example");
+        assert_eq!(http.meek.sni, "first.example");
+        http.rotate_front();
+        assert_eq!(http.meek.dial, "203.0.113.7");
+        assert_eq!(http.meek.sni, "");
+        http.rotate_front();
+        assert_eq!(http.meek.dial, "third.example");
+        assert_eq!(http.meek.sni, "third.example");
     }
 
     /// An absolute deadline caps the next operation and expires before a later one.

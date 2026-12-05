@@ -29,6 +29,9 @@ pub(crate) const SINK_GRACE: Duration = Duration::from_millis(500);
 /// How long a shared read holds the lock while its flow is moving: under one grain on purpose, so a writer never waits out the wait.
 pub(crate) const SESSION_POLL: Duration = Duration::from_millis(1);
 
+/// The wall a Psiphon flow gives the local SOCKS handshake: the tunnel's own channel open waits up to thirty seconds before it refuses the target, so the front that drives it must not time out first.
+pub(crate) const PSIPHON_DIAL: Duration = Duration::from_secs(35);
+
 /// Empty shared reads a flow may keep the short grain for: a pause between two writes must not cost the second the long grain.
 pub(crate) const RELAY_MOVING_READS: u32 = 64;
 

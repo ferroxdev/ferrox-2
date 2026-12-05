@@ -68,6 +68,10 @@ export struct SettingsForm {
     tun-exclude: string,
     socks-port: int,
     http-port: int,
+    mixed-port: int,
+    socks-enabled: bool,
+    http-enabled: bool,
+    mixed-enabled: bool,
     engine-port: int,
     allow-lan: bool,
     autostart: bool,
@@ -650,7 +654,11 @@ export component AppWindow inherits Window {
     in-out property <bool> tun: false;
     in-out property <string> tun-exclude: "";
     in-out property <int> socks-port: 10808;
-    in-out property <int> http-port: 10809;
+    in-out property <int> http-port: 8080;
+    in-out property <int> mixed-port: 10809;
+    in-out property <bool> socks-enabled: true;
+    in-out property <bool> http-enabled: true;
+    in-out property <bool> mixed-enabled: true;
     in-out property <int> engine-port: 0;
     in-out property <bool> allow-lan: false;
     in-out property <bool> autostart: false;
@@ -1587,6 +1595,10 @@ export component AppWindow inherits Window {
                                 tun-exclude: root.tun-exclude,
                                 socks-port: root.socks-port,
                                 http-port: root.http-port,
+                                mixed-port: root.mixed-port,
+                                socks-enabled: root.socks-enabled,
+                                http-enabled: root.http-enabled,
+                                mixed-enabled: root.mixed-enabled,
                                 engine-port: root.engine-port,
                                 allow-lan: root.allow-lan,
                                 autostart: root.autostart,
@@ -1655,12 +1667,20 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 5px;
                                     FieldLabel { text: "SOCKS PORT"; }
-                                    SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; }
+                                    SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; enabled: root.socks-enabled; }
+                                    Toggle { text: "Enabled"; checked <=> root.socks-enabled; }
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
                                     FieldLabel { text: "HTTP PORT"; }
-                                    SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; }
+                                    SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; enabled: root.http-enabled; }
+                                    Toggle { text: "Enabled"; checked <=> root.http-enabled; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "MIXED PORT"; }
+                                    SpinBox { width: 100%; value <=> root.mixed-port; minimum: 0; maximum: 65535; enabled: root.mixed-enabled; }
+                                    Toggle { text: "Enabled"; checked <=> root.mixed-enabled; }
                                 }
                                 VerticalLayout {
                                     spacing: 5px;

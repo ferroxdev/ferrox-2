@@ -268,8 +268,13 @@ impl<S: Read + Write + RelayPoll> Session<S> {
     ///
     /// A server that answers a method this session cannot serve is refused: the pinned Go
     /// client refuses it too (`"auth method not supported."`).
-    pub(crate) fn open(mut stream: S, credential: &Credential) -> Option<Self> {
-        let until = Instant::now() + crate::budgets::handshake();
+    pub(crate) fn open(stream: S, credential: &Credential) -> Option<Self> {
+        Self::open_for(stream, credential, crate::budgets::handshake())
+    }
+
+    /// Open the handshake with the caller's own wall: a lane whose server may sit on the request longer than the generic handshake is not cut off before it answers.
+    pub(crate) fn open_for(mut stream: S, credential: &Credential, wait: Duration) -> Option<Self> {
+        let until = Instant::now() + wait;
         let offered = credential.method()?;
         write_all_within(
             &mut stream,
@@ -440,14 +445,32 @@ pub(crate) fn connect<S: Read + Write + RelayPoll>(
     destination: &Destination<'_>,
     version: Version,
 ) -> Option<S> {
+    connect_for(
+        stream,
+        credential,
+        destination,
+        version,
+        crate::budgets::handshake(),
+    )
+}
+
+/// Open a TCP tunnel with the caller's own wall for the reply, for a lane that answers slower than a plain SOCKS server.
+pub(crate) fn connect_for<S: Read + Write + RelayPoll>(
+    stream: S,
+    credential: &Credential,
+    destination: &Destination<'_>,
+    version: Version,
+    wait: Duration,
+) -> Option<S> {
     match version {
         Version::V5 => {
-            let mut session = Session::open(stream, credential)?;
+            let mut session = Session::open_for(stream, credential, wait)?;
             session.connect(destination)?;
             Some(session.into_stream())
         }
         Version::V4 => {
             let mut session = Session::open4(stream);
+            session.until = Instant::now() + wait;
             session.connect4(destination, credential)?;
             Some(session.into_stream())
         }

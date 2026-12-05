@@ -849,8 +849,11 @@ impl Endpoint {
     pub(crate) fn parse(url: &str, roots: ferrox_core::tls::Anchors) -> Option<Self> {
         let rest = url.strip_prefix("https://")?;
         let (hostport, path) = match rest.find('/') {
-            Some(at) => (&rest[..at], rest[at..].trim_end_matches('/')),
-            None => (rest, ""),
+            Some(at) => {
+                let path = rest[at..].trim_end_matches('/');
+                (&rest[..at], if path.is_empty() { "/" } else { path })
+            }
+            None => (rest, "/"),
         };
         let (host, port) = match hostport.strip_prefix('[') {
             Some(rest) => {
@@ -958,7 +961,12 @@ impl Endpoint {
     /// Where a request goes: the origin's own prefix, then the path.
     #[must_use]
     pub(crate) fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+        let base = self.base.trim_end_matches('/');
+        if base.is_empty() && path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{base}{path}")
+        }
     }
 
     /// The same origin under another Firefox Accounts host: a pinned loopback keeps its address, a real host resolves the new name.
@@ -2475,6 +2483,19 @@ mod tests {
                 .port,
             8443
         );
+        for url in ["https://host", "https://host/"] {
+            let endpoint = Endpoint::parse(url, Vec::new().into()).expect("parses");
+            assert_eq!(
+                endpoint.url(""),
+                "/",
+                "a root URL keeps the origin-form target the server expects"
+            );
+            assert_eq!(
+                endpoint.url("/account/login"),
+                "/account/login",
+                "a root URL does not double its slash before an API path"
+            );
+        }
     }
 
     #[test]
