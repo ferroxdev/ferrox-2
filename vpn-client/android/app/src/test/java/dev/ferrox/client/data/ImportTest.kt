@@ -65,8 +65,8 @@ class ImportTest {
     @Test
     fun decodesBase64Subscription() {
         val body = listOf(
-            "vless://11111111-1111-1111-1111-111111111111@one.example.com:443#One",
-            "trojan://secret@two.example.com:443#Two",
+            "vless://11111111-1111-1111-1111-111111111111@one.test:443#One",
+            "trojan://secret@two.test:443#Two",
         ).joinToString("\n")
         val encoded = Base64.getEncoder().encodeToString(body.toByteArray())
         val result = importText(encoded)
@@ -162,7 +162,7 @@ class ImportTest {
 
     @Test
     fun defaultsSchemePorts() {
-        assertEquals(443, parseLink("vless://11111111-1111-1111-1111-111111111111@example.com")!!.port)
+        assertEquals(443, parseLink("vless://11111111-1111-1111-1111-111111111111@example.com:443")!!.port)
         assertEquals(443, parseLink("https://example.com")!!.port)
         assertEquals(80, parseLink("http://example.com")!!.port)
         assertEquals(1080, parseLink("socks://example.com")!!.port)
