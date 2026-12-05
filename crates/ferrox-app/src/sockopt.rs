@@ -1741,6 +1741,7 @@ mod tests {
     #[test]
     fn a_windows_interface_is_bound_by_name() {
         use std::ffi::CStr;
+        use std::os::windows::io::AsRawSocket as _;
         use windows_sys::Win32::NetworkManagement::IpHelper::if_indextoname;
         use windows_sys::Win32::Networking::WinSock::{
             IP_UNICAST_IF, IPPROTO_IP, SOCKET, getsockopt,
