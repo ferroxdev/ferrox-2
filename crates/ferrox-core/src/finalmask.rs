@@ -353,7 +353,7 @@ impl Fragment {
         record_len: usize,
     ) -> io::Result<usize> {
         let Some(cuts) = self.raw_cuts(p, record_len) else {
-            return raw.write_all(p).map(|()| p.len());
+            return write_progress(raw, p);
         };
         self.hello_done = true;
         self.write_raw_cuts(raw, p, RawResume { cuts, next: 0 }, false)
@@ -2413,6 +2413,23 @@ mod tests {
         mask.write(&mut sni_wire, &whole).expect("writes");
         plain.write(&mut plain_wire, &whole).expect("writes");
         assert_eq!(sni_wire.bytes, plain_wire.bytes);
+    }
+
+    #[test]
+    fn a_nameless_sni_cut_forwards_through_a_stall_without_a_second_copy() {
+        let whole = hello(300);
+        let mut mask = Fragment::new(0, 1, vec![range(1, 1)], vec![range(0, 0)], range(0, 0))
+            .expect("valid")
+            .raw_cut(RawCut::Sni);
+        let mut wire = Stalled::new(3);
+        let mut sent = 0;
+        while sent < whole.len() {
+            wire.budget = 3;
+            let taken = mask.write(&mut wire, &whole[sent..]).expect("writes");
+            assert!(taken > 0, "a stalled write still answers what it sent");
+            sent += taken;
+        }
+        assert_eq!(wire.bytes, whole, "the peer reads the identical hello once");
     }
 
     #[test]

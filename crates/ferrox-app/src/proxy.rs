@@ -49119,15 +49119,16 @@ fn foxy_tls_fragment(
     Ok(Some(std::sync::Arc::new(stage)))
 }
 
-/// The reference's clamp: v2.0.5 stores `fragmentFallbackDelay` in `50..=2000`, defaulting to 300,
-/// and a record-only cut ignores it because it leaves as one burst.
+/// The reference's clamp: v2.0.5 stores `fragmentFallbackDelay` in `50..=2000`; the packet modes
+/// default to 300, the splits to no wait, and a record-only cut ignores it because it leaves as one
+/// burst.
 fn foxy_fragment_wait(mode: &str, delay: Option<u64>) -> i64 {
     match mode {
         "record" | "recordfragment" => 0,
         "packet" | "combined" => {
             i64::try_from(delay.unwrap_or(300).clamp(50, 2000)).unwrap_or(2000)
         }
-        _ => i64::try_from(delay.unwrap_or(0)).unwrap_or(i64::MAX),
+        _ => delay.map_or(0, |ms| i64::try_from(ms.clamp(50, 2000)).unwrap_or(2000)),
     }
 }
 
@@ -49136,11 +49137,22 @@ fn foxy_fragment_delay(
     link: &ferrox_core::foxy::link::FoxyLink,
     settings: Option<&Json>,
 ) -> Result<Option<u64>, String> {
-    let keys = ["fragmentFallbackDelay", "fragment_fallback_delay"];
+    let keys = [
+        "fragmentFallbackDelay",
+        "fragment_fallback_delay",
+        "tlsFragmentFallbackDelay",
+        "tls_fragment_fallback_delay",
+    ];
     for key in keys {
-        if let Some(node) = settings.and_then(|settings| settings.get(key))
-            && !matches!(node, Json::Null)
-        {
+        if let Some(node) = settings.and_then(|settings| settings.get(key)) {
+            if matches!(node, Json::Null) {
+                continue;
+            }
+            if let Json::Str(text) = node
+                && text.trim().is_empty()
+            {
+                continue;
+            }
             return crate::config::duration_ms(node)
                 .map(Some)
                 .ok_or_else(|| format!("{key} must be a non-negative duration"));
@@ -87755,6 +87767,19 @@ mod tests {
             "record re-frames the hello instead of cutting its segments"
         );
         assert_eq!(
+            armed(r#""tlsFragmentMode":"combined""#)
+                .expect("combined arms")
+                .raw(),
+            RawCut::None,
+            "combined re-frames too, parking between the records"
+        );
+        assert_eq!(
+            armed(r#""tlsFragmentMode":"packet","fragmentFallbackDelay":"""#)
+                .expect("an empty delay is unset")
+                .raw(),
+            RawCut::Labels
+        );
+        assert_eq!(
             armed(r#""tlsFragment":true"#)
                 .expect("a bare tlsFragment arms")
                 .raw(),
@@ -87810,7 +87835,7 @@ mod tests {
         assert_eq!(foxy_fragment_wait("packet", Some(0)), 50);
         assert_eq!(foxy_fragment_wait("combined", Some(5_000)), 2_000);
         assert_eq!(foxy_fragment_wait("sni", None), 0);
-        assert_eq!(foxy_fragment_wait("sni", Some(42)), 42);
+        assert_eq!(foxy_fragment_wait("sni", Some(42)), 50);
     }
 
     #[test]
