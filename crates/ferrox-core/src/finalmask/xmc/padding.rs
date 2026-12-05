@@ -706,4 +706,36 @@ mod tests {
         assert!(validate_schedule(&schedule, 2).is_ok());
         assert!(validate_schedule(&schedule, 3).is_err());
     }
+
+    #[test]
+    fn a_first_chunk_that_cannot_hold_the_record_header_is_rejected() {
+        let explicit = Turn {
+            direction: Direction::ClientToServer,
+            variants: vec![Variant {
+                chunks: vec![1, 127],
+                delays: Vec::new(),
+            }],
+            ..Turn::default()
+        };
+        assert!(validate_schedule(&[explicit], 0).is_err());
+
+        let generated = Turn {
+            direction: Direction::ClientToServer,
+            min_length: 128,
+            max_length: 128,
+            write_chunk_length: 1,
+            ..Turn::default()
+        };
+        assert!(validate_schedule(&[generated], 0).is_err());
+
+        let fits = Turn {
+            direction: Direction::ClientToServer,
+            variants: vec![Variant {
+                chunks: vec![2, 127],
+                delays: Vec::new(),
+            }],
+            ..Turn::default()
+        };
+        assert!(validate_schedule(&[fits], 0).is_ok());
+    }
 }

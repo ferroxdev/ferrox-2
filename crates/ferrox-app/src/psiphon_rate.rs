@@ -178,4 +178,18 @@ mod tests {
         let mut rate = Rate::new(1, 100, 0, 0, true);
         assert_eq!(rate.read(4096), Account::Close);
     }
+
+    #[test]
+    fn fractional_refill_credit_is_kept() {
+        let mut bucket = Bucket::new(2, 0);
+        assert_eq!(bucket.account(2), Duration::ZERO);
+        bucket.last = Instant::now()
+            .checked_sub(Duration::from_millis(250))
+            .expect("the clock is past 250 ms");
+        let delay = bucket.account(1);
+        assert!(
+            delay >= Duration::from_millis(200) && delay < Duration::from_millis(400),
+            "half a token of credit must shorten the wait, got {delay:?}"
+        );
+    }
 }

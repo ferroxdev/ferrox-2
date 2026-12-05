@@ -3268,4 +3268,16 @@ mod tests {
         }
         assert_eq!(at, wire.len(), "every record parsed whole: {wire:?}");
     }
+
+    #[test]
+    fn an_empty_write_does_not_consume_a_packet_window_slot() {
+        let mut mask =
+            Fragment::new(1, 1, vec![range(3, 3)], vec![range(0, 0)], range(0, 0)).expect("valid");
+        let mut wire = Wire::default();
+        assert_eq!(mask.write(&mut wire, b"").expect("empty"), 0);
+        assert_eq!(mask.count, 0, "the empty write consumed no packet");
+        let p = vec![0x55; 8];
+        assert_eq!(mask.write(&mut wire, &p).expect("writes"), p.len());
+        assert_eq!(wire.widths, vec![3, 3, 2], "the packet window is still cut");
+    }
 }
