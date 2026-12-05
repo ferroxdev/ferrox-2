@@ -8206,7 +8206,7 @@ mod tests {
     fn a_request_header_block_fragments_at_the_peer_frame_limit() {
         let (conn, written, _) = bare_conn();
         conn.max_frame.store(8, Ordering::SeqCst);
-        let client = H2Client {
+        let client = super::H2Client {
             conn: Arc::clone(&conn),
             next: AtomicU32::new(1),
             open_order: Mutex::new(()),

@@ -6615,8 +6615,7 @@ mod tests {
     fn control_slots_are_aligned_for_cmsghdr() {
         let batch = BatchData::new();
         assert!(
-            std::mem::align_of_val(&batch.controls[0])
-                >= std::mem::align_of::<libc::cmsghdr>(),
+            std::mem::align_of_val(&batch.controls[0]) >= std::mem::align_of::<libc::cmsghdr>(),
             "the kernel writes a cmsghdr through this storage"
         );
         assert_eq!(std::mem::size_of_val(&batch.controls[0]), CONTROL_ROOM);
