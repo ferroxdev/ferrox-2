@@ -456,20 +456,23 @@ fn push(out: &mut Vec<u8>, byte: u8) -> Result<(), String> {
     Ok(())
 }
 
-/// Expand `$1`/`${name}` references in a generated replacement.
-fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(replacement.len());
+/// Expand `$1`/`${name}` references into `out`, refusing to grow past the replacement bound.
+fn expand_into(
+    out: &mut Vec<u8>,
+    replacement: &[u8],
+    captures: &regex::bytes::Captures<'_>,
+) -> io::Result<()> {
     let mut at = 0;
     while at < replacement.len() {
         let byte = replacement[at];
         if byte != b'$' {
-            out.push(byte);
+            append_bounded(out, &replacement[at..=at])?;
             at += 1;
             continue;
         }
         at += 1;
         if replacement.get(at) == Some(&b'$') {
-            out.push(b'$');
+            append_bounded(out, b"$")?;
             at += 1;
             continue;
         }
@@ -480,7 +483,7 @@ fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> 
                 .position(|byte| *byte == b'}')
                 .map(|index| start + index)
             else {
-                out.push(b'$');
+                append_bounded(out, b"$")?;
                 continue;
             };
             (&replacement[start..end], end + 1)
@@ -493,7 +496,7 @@ fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> 
                 at += 1;
             }
             if start == at {
-                out.push(b'$');
+                append_bounded(out, b"$")?;
                 continue;
             }
             (&replacement[start..at], at)
@@ -505,11 +508,19 @@ fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> 
             .and_then(|index| captures.get(index))
             .or_else(|| captures.name(name));
         if let Some(found) = found {
-            out.extend_from_slice(found.as_bytes());
+            append_bounded(out, found.as_bytes())?;
         }
         at = next;
     }
-    out
+    Ok(())
+}
+
+fn append_bounded(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    if out.len().saturating_add(bytes.len()) > REPLACEMENT_MAX {
+        return Err(too_long());
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// Apply the configured transforms to a packet through its hex form.
@@ -576,21 +587,11 @@ fn replace_bounded(
         if found.start() < at {
             continue;
         }
-        if out.len().saturating_add(found.start() - at) > REPLACEMENT_MAX {
-            return Err(too_long());
-        }
-        out.extend_from_slice(&value[at..found.start()]);
-        let expanded = expand(replacement, &captures);
-        if out.len().saturating_add(expanded.len()) > REPLACEMENT_MAX {
-            return Err(too_long());
-        }
-        out.extend_from_slice(&expanded);
+        append_bounded(&mut out, &value[at..found.start()])?;
+        expand_into(&mut out, replacement, &captures)?;
         at = found.end();
     }
-    if out.len().saturating_add(value.len() - at) > REPLACEMENT_MAX {
-        return Err(too_long());
-    }
-    out.extend_from_slice(&value[at..]);
+    append_bounded(&mut out, &value[at..])?;
     Ok(out)
 }
 

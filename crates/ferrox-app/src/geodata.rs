@@ -1185,7 +1185,7 @@ fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), 
             current = resolve_location(&current, location)?;
             continue;
         }
-        check_body_status(response.status)?;
+        check_body_status(&response)?;
         write_body(&response, writer)?;
         return Ok(());
     }
@@ -1212,21 +1212,54 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
             current = resolve_remote_location(&current, location)?;
             continue;
         }
-        check_body_status(response.status)?;
+        check_body_status(&response)?;
         let mut body = Vec::new();
         write_body(&response, &mut body)?;
         return Ok(body);
     }
 }
 
-fn check_body_status(status: u16) -> Result<(), String> {
-    if status == 206 {
-        return Err(format!("unexpected partial content: {status}"));
+fn check_body_status(response: &Response) -> Result<(), String> {
+    if response.status == 206 {
+        let range = response
+            .header("content-range")
+            .ok_or_else(|| "partial content without Content-Range".to_owned())?;
+        if !full_content_range(range) {
+            return Err(format!("partial content is not the full body: {range}"));
+        }
+        return Ok(());
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("unexpected status code: {status}"));
+    if !(200..300).contains(&response.status) {
+        return Err(format!("unexpected status code: {}", response.status));
     }
     Ok(())
+}
+
+fn full_content_range(value: &str) -> bool {
+    let mut words = value.split_whitespace();
+    if !words
+        .next()
+        .is_some_and(|unit| unit.eq_ignore_ascii_case("bytes"))
+    {
+        return false;
+    }
+    let Some(range) = words.next() else {
+        return false;
+    };
+    let Some((span, total)) = range.split_once('/') else {
+        return false;
+    };
+    let Some((start, end)) = span.split_once('-') else {
+        return false;
+    };
+    let (Ok(start), Ok(end), Ok(total)) = (
+        start.trim().parse::<u64>(),
+        end.trim().parse::<u64>(),
+        total.trim().parse::<u64>(),
+    ) else {
+        return false;
+    };
+    start == 0 && end.checked_add(1) == Some(total)
 }
 
 /// Publish a cache only after its bytes have been validated, and never leave a half-written file:
@@ -1605,6 +1638,14 @@ fn read_response(reader: &mut impl Read) -> Result<Response, String> {
         if headers.len() >= MAX_HEADERS {
             return Err(format!("geodata response headers exceed {MAX_HEADERS}"));
         }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let Some((_, value)) = headers.last_mut() else {
+                return Err(format!("invalid HTTP header continuation: {line}"));
+            };
+            value.push(' ');
+            value.push_str(line.trim());
+            continue;
+        }
         let Some((name, value)) = line.split_once(':') else {
             return Err(format!("invalid HTTP header line: {line}"));
         };
@@ -1867,6 +1908,15 @@ mod tests {
         );
         let error = read_response(&mut cursor).expect_err("a malformed header is refused");
         assert!(error.contains("header line"), "{error}");
+    }
+
+    #[test]
+    fn a_folded_geodata_header_keeps_its_continuation() {
+        let mut cursor = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nX-Test: one\r\n two\r\nContent-Length: 3\r\n\r\nabc".to_vec(),
+        );
+        let response = read_response(&mut cursor).expect("a folded header reads");
+        assert_eq!(response.header("x-test"), Some("one two"));
     }
 
     /// A small well-formed response still reads: the caps only bite the runs above them.
@@ -2338,8 +2388,7 @@ mod tests {
         assert_eq!(body, b"ok");
     }
 
-    #[test]
-    fn a_partial_remote_response_is_refused() {
+    fn remote_response(reply: &'static [u8]) -> Result<Vec<u8>, String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
@@ -2349,14 +2398,29 @@ mod tests {
             stream
                 .read_to_end(&mut request)
                 .expect("the request arrives whole");
-            stream
-                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok")
-                .expect("replies");
+            stream.write_all(reply).expect("replies");
         });
-        let error = fetch_remote(&format!("http://127.0.0.1:{port}/rules"))
-            .expect_err("partial content is refused");
+        let answer = fetch_remote(&format!("http://127.0.0.1:{port}/rules"));
         server.join().expect("server");
-        assert!(error.contains("partial"), "{error}");
+        answer
+    }
+
+    #[test]
+    fn a_partial_remote_response_is_refused() {
+        let error = remote_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .expect_err("partial content is refused");
+        assert_eq!(error, "partial content is not the full body: bytes 1-2/3");
+    }
+
+    #[test]
+    fn a_full_body_206_still_reads() {
+        let body = remote_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\n\r\nok",
+        )
+        .expect("a full-body 206 reads");
+        assert_eq!(body, b"ok");
     }
 
     #[test]
