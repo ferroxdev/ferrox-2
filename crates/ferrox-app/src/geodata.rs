@@ -2343,7 +2343,7 @@ mod tests {
                 .read_to_end(&mut request)
                 .expect("the request arrives whole");
             stream
-                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok")
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok")
                 .expect("replies");
         });
         let error = fetch_remote(&format!("http://127.0.0.1:{port}/rules"))
