@@ -1011,12 +1011,27 @@ PY
         perf record -F 997 -g --call-graph fp -p "$client_pid" \
           -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
         client_perf_pid=$!
-        if [[ "${PROFILE_STRACE:-0}" == "1" ]] && command -v strace >/dev/null; then
-          strace -f -c -p "$client_pid" \
-            -e trace=splice,vmsplice,tee,sendfile,read,readv,write,writev,sendto,recvfrom,sendmsg,recvmsg,ppoll,poll,epoll_wait,epoll_pwait,io_uring_enter \
-            -o "$PROFILE_DIR/$cell.cli.strace.txt" &
-          cli_strace_pid=$!
-        fi
+      fi
+      if [[ "${PROFILE_STRACE:-0}" == "1" ]] && command -v strace >/dev/null; then
+        # The bench runs each client engine in turn as its own child; count every one, so the
+        # splice path and the copy path sit in tables we can read side by side.
+        (
+          seen=" "
+          while kill -0 "$bench_pid" 2>/dev/null; do
+            while read -r child; do
+              [[ -z "$child" ]] && continue
+              case "$seen" in *" $child "*) continue ;; esac
+              exe="$(basename "$(readlink "/proc/$child/exe" 2>/dev/null)" 2>/dev/null || true)"
+              [[ -z "$exe" ]] && continue
+              seen="$seen$child "
+              strace -f -c -p "$child" \
+                -e trace=splice,vmsplice,tee,sendfile,read,readv,write,writev,sendto,recvfrom,sendmsg,recvmsg,ppoll,poll,epoll_wait,epoll_pwait,io_uring_enter \
+                -o "$PROFILE_DIR/$cell.cli.$exe.$child.strace.txt" &
+            done < <(pgrep -P "$bench_pid" 2>/dev/null || true)
+            sleep 0.02
+          done
+        ) &
+        cli_strace_pid=$!
       fi
       if wait "$bench_pid"; then code=0; else code=$?; fi
     else
@@ -1049,6 +1064,7 @@ PY
       wait "$srv_strace_pid" 2>/dev/null || true
     fi
     if [[ -n "$cli_strace_pid" ]]; then
+      pkill -INT -P "$cli_strace_pid" 2>/dev/null || true
       kill -INT "$cli_strace_pid" 2>/dev/null || true
       wait "$cli_strace_pid" 2>/dev/null || true
     fi
