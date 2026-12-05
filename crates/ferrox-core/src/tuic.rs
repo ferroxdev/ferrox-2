@@ -192,25 +192,55 @@ pub fn parse_packet(data: &[u8]) -> Result<Packet<'_>, FrameError> {
 }
 
 pub fn encode_auth(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) {
+    let mut head = [0u8; AUTH_LEN];
+    head[0] = VERSION;
+    head[1] = AUTHENTICATE;
+    head[2..18].copy_from_slice(uuid);
+    head[18..].copy_from_slice(token);
     out.reserve(AUTH_LEN);
-    out.extend_from_slice(&[VERSION, AUTHENTICATE]);
-    out.extend_from_slice(uuid);
-    out.extend_from_slice(token);
+    out.extend_from_slice(&head);
 }
 
 pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
     let address = Address::of(host).ok_or(FrameError::EmptyName)?;
     out.reserve(2 + address.wire_len() + 2);
-    out.extend_from_slice(&[VERSION, CONNECT]);
-    address.encode_into(out)?;
-    out.extend_from_slice(&port.to_be_bytes());
+    match address {
+        Address::V4(octets) => {
+            let mut head = [0u8; 9];
+            head[0] = VERSION;
+            head[1] = CONNECT;
+            head[2] = 1;
+            head[3..7].copy_from_slice(&octets);
+            head[7..9].copy_from_slice(&port.to_be_bytes());
+            out.extend_from_slice(&head);
+        }
+        Address::V6(octets) => {
+            let mut head = [0u8; 21];
+            head[0] = VERSION;
+            head[1] = CONNECT;
+            head[2] = 2;
+            head[3..19].copy_from_slice(&octets);
+            head[19..21].copy_from_slice(&port.to_be_bytes());
+            out.extend_from_slice(&head);
+        }
+        Address::Name(bytes) => {
+            out.extend_from_slice(&[VERSION, CONNECT]);
+            out.push(0);
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+    }
     Ok(())
 }
 
 pub fn encode_dissociate(association: u16, out: &mut Vec<u8>) {
+    let mut head = [0u8; 4];
+    head[0] = VERSION;
+    head[1] = DISSOCIATE;
+    head[2..4].copy_from_slice(&association.to_be_bytes());
     out.reserve(4);
-    out.extend_from_slice(&[VERSION, DISSOCIATE]);
-    out.extend_from_slice(&association.to_be_bytes());
+    out.extend_from_slice(&head);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,5 +544,130 @@ mod tests {
             [0xaa, 0xbb],
             "an oversized payload leaves the wire untouched"
         );
+    }
+    #[inline(never)]
+    fn auth_header_old(
+        uuid: &[u8; 16],
+        token: &[u8; TOKEN_LEN],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            out.reserve(AUTH_LEN);
+            out.extend_from_slice(&[VERSION, AUTHENTICATE]);
+            out.extend_from_slice(uuid);
+            out.extend_from_slice(token);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn auth_header_new(
+        uuid: &[u8; 16],
+        token: &[u8; TOKEN_LEN],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_auth(uuid, token, out);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn an_auth_header_is_one_write() {
+        let uuid = [0x5au8; 16];
+        let token = [0xa5u8; TOKEN_LEN];
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        auth_header_old(&uuid, &token, &mut old, 1);
+        auth_header_new(&uuid, &token, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = auth_header_old(&uuid, &token, &mut old, 4096);
+        let new_spent = auth_header_new(&uuid, &token, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn dissociate_header_old(association: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            out.reserve(4);
+            out.extend_from_slice(&[VERSION, DISSOCIATE]);
+            out.extend_from_slice(&association.to_be_bytes());
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn dissociate_header_new(association: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_dissociate(association, out);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_dissociate_header_is_one_write() {
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        dissociate_header_old(7, &mut old, 1);
+        dissociate_header_new(7, &mut new, 1);
+        assert_eq!(old, new);
+        let old_spent = dissociate_header_old(7, &mut old, 4096);
+        let new_spent = dissociate_header_new(7, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
+    }
+    #[inline(never)]
+    fn connect_header_old(host: &str, port: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let address = Address::of(host).expect("an address");
+            out.reserve(2 + address.wire_len() + 2);
+            out.extend_from_slice(&[VERSION, CONNECT]);
+            address.encode_into(out).expect("an address");
+            out.extend_from_slice(&port.to_be_bytes());
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn connect_header_new(host: &str, port: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_connect(host, port, out).expect("an address");
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[test]
+    fn a_connect_header_is_one_write() {
+        for host in ["192.0.2.1", "2001:db8::1", "example.test"] {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            connect_header_old(host, 443, &mut old, 1);
+            connect_header_new(host, 443, &mut new, 1);
+            assert_eq!(old, new, "{host} keeps its connect bytes");
+        }
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        let old_spent = connect_header_old("192.0.2.1", 443, &mut old, 4096);
+        let new_spent = connect_header_new("192.0.2.1", 443, &mut new, 4096);
+        assert_eq!(old_spent, new_spent);
     }
 }

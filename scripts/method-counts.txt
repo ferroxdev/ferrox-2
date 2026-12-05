@@ -29,6 +29,9 @@ record-layer backends-a-differential-test-cannot-lie-to 6 ferrox-bench-gate-1
 
 # --- TUIC v5 ----------------------------------------------------------------
 tuic ops-retired-instructions UNBLESSED scripts/count-ops.sh
+tuic auth-header-instructions 45435 ferrox-core-tuic::tests::auth_header_new
+tuic dissociate-header-instructions 20831 ferrox-core-tuic::tests::dissociate_header_new
+tuic connect-header-instructions 702340 ferrox-core-tuic::tests::connect_header_new
 tuic syscalls-per-connect UNBLESSED scripts/count-ops.sh
 tuic packet-run-clock-reads 1 ferrox-app-tuic::tests::a_packet_run_stamps_its_associations_from_one_clock
 tuic single-fragment-payload-copies-per-packet 0 ferrox-app-tuic::tests::a_single_fragment_packet_payload_is_not_copied
@@ -40,6 +43,8 @@ tuic sink-lookup-ns-per-datagram 4.7 .github/workflows/bench.yml
 tuic address-families 3 ferrox-core-tuic::tests::the_three_address_families_match_the_wire
 tuic outbound-spellings-parsed 1 ferrox-app-tuic::tests::a_tuic_outbound_reads_the_reference_spellings
 anytls ops-retired-instructions UNBLESSED scripts/count-ops.sh
+anytls frame-header-instructions 115372 ferrox-app-anytls::tests::frame_header_new
+anytls settings-bytes-instructions 5987928 ferrox-app-anytls::tests::settings_bytes_new
 anytls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 anytls payload-copies-per-frame UNBLESSED scripts/count-ops.sh
 anytls frame-scheme-copies 0 ferrox-app-anytls::tests::a_frame_does_not_copy_the_padding_scheme
@@ -635,6 +640,11 @@ trojan header-bytes-copied-out-of-the-buffer 0 ferrox-app-proxy::tests::the_troj
 trojan key-bytes-compared-early-exit 0 ferrox-app-proxy::tests::the_key_compare_reads_every_byte
 trojan numeric-domain-header-allocations 0 ferrox-app-proxy::tests::the_trojan_numeric_domain_header_allocates_nothing
 carrier-hysteria ops-retired-instructions UNBLESSED scripts/count-ops.sh
+carrier-hysteria client-hello-instructions 168589 ferrox-core-hysteria_v1::tests::client_hello_new
+carrier-hysteria server-hello-instructions 172692 ferrox-core-hysteria_v1::tests::server_hello_new
+carrier-hysteria server-response-instructions 164537 ferrox-core-hysteria_v1::tests::server_response_new
+carrier-hysteria xplus-keystream-instructions 29589504 ferrox-core-hysteria_v1::tests::xplus_keystream_new
+carrier-hysteria ordered-walk-instructions 12299 ferrox-core-hysteria_v1::tests::ordered_scan_new
 carrier-hysteria tcp-flows-per-handshake 2 ferrox-app-proxy::tests::hysteria_shares_one_connection_between_two_flows
 carrier-hysteria closed-connections-reused 0 ferrox-app-proxy::tests::hysteria_redials_when_a_pooled_connection_closes
 carrier-hysteria datagrams-per-turn-witnessed 16 ferrox-app-hysteria::tests::a_turn_takes_the_datagrams_queued_behind_its_first
@@ -902,7 +912,7 @@ finalmask sudoku-entropy-getrandoms 512 ferrox-core-finalmask-sudoku::tests::the
 finalmask sudoku-encoder-capacity-growth 0 ferrox-core-finalmask-sudoku::tests::the_encoder_buffer_holds_its_capacity
 finalmask sudoku-pure-octets-per-plaintext-octet 4 ferrox-core-finalmask-sudoku::tests::the_wire_ratio_is_the_reference_shape
 finalmask sudoku-packed-octets-per-three-octets 4 ferrox-core-finalmask-sudoku::tests::the_wire_ratio_is_the_reference_shape
-finalmask ops-retired-instructions 346140 scripts/count-ops.sh
+finalmask ops-retired-instructions 381464 scripts/count-ops.sh
 finalmask pieces-restaged-per-hello 0 ferrox-core-finalmask::tests::a_delayed_piece_hands_the_body_over_where_it_lies
 finalmask filter-verdicts-from-one-list 5 ferrox-app-config::tests::a_finalmask_filter_reads_both_lists
 finalmask merged-pieces-restaged-per-hello 0 ferrox-core-finalmask::tests::a_merged_run_gathers_the_callers_body_without_restaging_it

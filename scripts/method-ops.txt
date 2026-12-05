@@ -526,3 +526,24 @@ carrier-foxy  foxy_challenge::cookie_domain_cost::the_cookie_domains_cost_the_ho
 carrier-foxy  foxy_challenge::cookie_domain_cost::the_cookie_domains_cost_the_host_copy  ferrox_app::foxy_challenge::cookie_domain_cost::cookie_old
 carrier-foxy  foxy_challenge::cookie_header_capacity_cost::the_cookie_header_costs_the_growth  ferrox_app::foxy_challenge::cookie_header_capacity_cost::header_fast
 carrier-foxy  foxy_challenge::cookie_header_capacity_cost::the_cookie_header_costs_the_growth  ferrox_app::foxy_challenge::cookie_header_capacity_cost::header_old
+# The fixed headers written as one slice, against the field-at-a-time form.
+tuic  tuic::tests::an_auth_header_is_one_write  ferrox_core::tuic::tests::auth_header_old
+tuic  tuic::tests::an_auth_header_is_one_write  ferrox_core::tuic::tests::auth_header_new
+tuic  tuic::tests::a_dissociate_header_is_one_write  ferrox_core::tuic::tests::dissociate_header_old
+tuic  tuic::tests::a_dissociate_header_is_one_write  ferrox_core::tuic::tests::dissociate_header_new
+carrier-hysteria  hysteria_v1::tests::the_xplus_prefix_is_hashed_once  ferrox_core::hysteria_v1::tests::xplus_keystream_old
+carrier-hysteria  hysteria_v1::tests::the_xplus_prefix_is_hashed_once  ferrox_core::hysteria_v1::tests::xplus_keystream_new
+carrier-hysteria  hysteria_v1::tests::a_client_hello_header_is_one_write  ferrox_core::hysteria_v1::tests::client_hello_old
+carrier-hysteria  hysteria_v1::tests::a_client_hello_header_is_one_write  ferrox_core::hysteria_v1::tests::client_hello_new
+carrier-hysteria  hysteria_v1::tests::a_server_hello_header_is_one_write  ferrox_core::hysteria_v1::tests::server_hello_old
+carrier-hysteria  hysteria_v1::tests::a_server_hello_header_is_one_write  ferrox_core::hysteria_v1::tests::server_hello_new
+carrier-hysteria  hysteria_v1::tests::a_server_response_header_is_one_write  ferrox_core::hysteria_v1::tests::server_response_old
+carrier-hysteria  hysteria_v1::tests::a_server_response_header_is_one_write  ferrox_core::hysteria_v1::tests::server_response_new
+anytls  anytls::tests::a_frame_header_is_one_write  ferrox_app::anytls::tests::frame_header_old
+anytls  anytls::tests::a_frame_header_is_one_write  ferrox_app::anytls::tests::frame_header_new
+anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_old
+anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_new
+tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_old
+tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_new
+carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_old
+carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_new
