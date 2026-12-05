@@ -1669,6 +1669,16 @@ mod tests {
         over.push(0);
         assert_eq!(get_uvarint(&over).map(|(seen, _)| seen), None);
         assert_eq!(reference_uvarint(&over).map(|(seen, _)| seen), None);
+        let mut overflowing = vec![0xffu8; 9];
+        overflowing.push(0x02);
+        assert_eq!(
+            get_uvarint(&overflowing).map(|(seen, _)| seen),
+            None,
+            "only one bit fits in the tenth octet"
+        );
+        let mut maximum = vec![0xffu8; 9];
+        maximum.push(0x01);
+        assert_eq!(get_uvarint(&maximum).map(|(seen, _)| seen), Some(u64::MAX));
         // Every byte value at a one-, two- and seven-octet terminator, against the loop.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..20_000 {
@@ -2166,10 +2176,10 @@ mod tests {
             limited: false,
             no_match: false,
             must_upgrade: false,
-            connection_id: Vec::new(),
+            connection_id: vec![4; 32],
             protocol_version: 1,
-            answer_sdp: String::new(),
-            relay_packet_to_server: Vec::new(),
+            answer_sdp: "answer".to_owned(),
+            relay_packet_to_server: vec![8; 8],
         };
         assert!(validate_offer_version(&offer, false).is_ok());
         assert!(validate_offer_version(&offer, true).is_err());
@@ -2277,5 +2287,46 @@ mod tests {
             )])))
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_relay_request_needs_one_complete_map() {
+        assert!(
+            relay_request_packet(&encode(&Value::Array(vec![Value::UInt(1)]))).is_err(),
+            "an array is not a relay request"
+        );
+        let mut trailing = encode(&Value::Map(vec![(
+            Value::UInt(1),
+            Value::Bytes(vec![7; 4]),
+        )]));
+        trailing.extend_from_slice(&encode(&Value::UInt(2)));
+        assert!(
+            relay_request_packet(&trailing).is_err(),
+            "a second CBOR item is not part of the request"
+        );
+    }
+
+    #[test]
+    fn a_matched_offer_needs_its_connection_fields() {
+        let mut offer = Offer {
+            limited: false,
+            no_match: false,
+            must_upgrade: false,
+            connection_id: vec![4; 32],
+            protocol_version: 2,
+            answer_sdp: "answer".to_owned(),
+            relay_packet_to_server: vec![8; 8],
+        };
+        assert!(validate_offer_version(&offer, false).is_ok());
+        offer.connection_id.truncate(31);
+        assert!(validate_offer_version(&offer, false).is_err());
+        offer.connection_id = vec![4; 32];
+        offer.answer_sdp.clear();
+        assert!(validate_offer_version(&offer, false).is_err());
+        offer.answer_sdp = "answer".to_owned();
+        offer.relay_packet_to_server.clear();
+        assert!(validate_offer_version(&offer, false).is_err());
+        offer.limited = true;
+        assert!(validate_offer_version(&offer, false).is_ok());
     }
 }

@@ -7601,6 +7601,14 @@ mod tests {
         assert_eq!(queued.queued, 2048);
         assert_eq!(queued.chunks.len(), 1);
         drop(queued);
+        let mut channel = test_channel(Arc::clone(&inner), Arc::clone(&state));
+        let mut out = vec![0u8; 2048];
+        assert_eq!(channel.read(&mut out).expect("read"), out.len());
+        assert_eq!(
+            lock(&state.recv).local_window,
+            1024,
+            "credit returned cannot exceed the configured window"
+        );
         let payload = vec![b'x'; 34000];
         let mut packet = vec![MSG_CHANNEL_DATA];
         put_u32(&mut packet, 1);
@@ -7799,6 +7807,26 @@ mod tests {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         );
         assert!(random_hostname(r"(a|b)+").is_none());
+    }
+
+    #[test]
+    fn a_repetition_past_the_generator_limit_is_refused() {
+        assert!(random_hostname(r"a{33}\.example").is_none());
+        assert!(random_bytes(r"a{33}\.example", 253).is_none());
+        let name = random_hostname(r"a{32}\.example").expect("host name");
+        assert_eq!(name, format!("{}.example", "a".repeat(32)));
+    }
+
+    #[test]
+    fn an_overlapping_class_width_cannot_wrap_or_panic() {
+        let mut bytes = String::from("[");
+        bytes.push_str(&r"\x00-\xff".repeat(256));
+        bytes.push(']');
+        assert!(random_bytes(&bytes, 253).is_some());
+        let mut host = String::from("[");
+        host.push_str(&"a-b".repeat(32_768));
+        host.push(']');
+        assert!(random_hostname(&host).is_some());
     }
 
     /// A provider that disables every named hello gets the reference's unshaped fallback, not the one it disabled.
@@ -8224,6 +8252,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         assert_eq!(http_response_body(chunked).expect("chunked body"), b"hello");
         assert!(http_response_body(b"HTTP/1.1 403 Forbidden\r\n\r\n").is_err());
+        assert!(
+            http_response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello").is_err(),
+            "a short fixed-length body is not complete"
+        );
     }
 
     #[test]

@@ -537,6 +537,20 @@ mod tests {
     }
 
     #[test]
+    fn an_adjusted_zero_udp_checksum_is_written_as_all_ones() {
+        let mut packet = udp6(
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            1445,
+            53,
+        );
+        packet[8..24].copy_from_slice(&RESOLVER_V6);
+        packet[46..48].copy_from_slice(&[0x32, 0x48]);
+        let dns = Dns::parse("", "fd00:ffff:ffff::1").expect("dns");
+        assert!(downstream(&mut packet, &dns));
+        assert_eq!(&packet[46..48], &[0xff, 0xff]);
+    }
+
+    #[test]
     fn a_loopback_destination_is_refused() {
         let mut packet = udp4([127, 0, 0, 1], 443, 5555);
         assert!(!upstream(&mut packet, &dns()));
