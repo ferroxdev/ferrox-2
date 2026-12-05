@@ -5158,12 +5158,6 @@ fn add_geosite(
     let entries = match assets.site(file, code, &attrs) {
         Ok(entries) => entries,
         Err(_) if private_fallback => return add_private_sites(matcher, assets),
-        // A missing asset is a hole in the rules, not a reason to refuse the whole
-        // config: warn once per rule and let the remaining rules route.
-        Err(error) if asset_missing(&error) => {
-            eprintln!("routing: {error}; `{file}:{code}` matches nothing");
-            return Ok(());
-        }
         Err(error) => return Err(error),
     };
     for entry in entries.iter() {
@@ -5390,24 +5384,10 @@ fn add_geoip(
         return add_private(positive, negative, reverse);
     }
     let target = if reverse { negative } else { positive };
-    let ranges = match assets.ip(file, code) {
-        Ok(ranges) => ranges,
-        Err(error) if asset_missing(&error) => {
-            eprintln!("routing: {error}; `{file}:{code}` matches nothing");
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    for (ip, prefix) in ranges.iter() {
+    for (ip, prefix) in assets.ip(file, code)?.iter() {
         target.add(*ip, *prefix)?;
     }
     Ok(())
-}
-
-/// A config can name a geo asset the install never staged; the reference refuses,
-/// but a lane that still routes the other rules is more useful than one that does not start.
-fn asset_missing(error: &str) -> bool {
-    error.contains("was not found under the asset directories")
 }
 
 fn parse_cidr(value: &str) -> Result<(IpAddr, u32), String> {
@@ -5695,12 +5675,23 @@ impl Assets {
                     .contains_key(path)
             })
         };
-        let path = self
+        let found = self
             .dirs
             .iter()
             .map(|dir| dir.join(file))
-            .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path))
-            .ok_or_else(|| format!("asset `{file}` was not found under the asset directories"))?;
+            .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path));
+        let path = match found {
+            Some(path) => path,
+            None => {
+                #[cfg(not(test))]
+                let staged = crate::geodata::ensure_asset(file, &self.dirs);
+                #[cfg(test)]
+                let staged = Err::<PathBuf, String>("unit tests do not download assets".to_owned());
+                staged.map_err(|error| {
+                    format!("asset `{file}` was not found under the asset directories: {error}")
+                })?
+            }
+        };
         if let Some(staged) = candidate_asset(&path) {
             // The candidate reads the staged bytes but keys them by the public entry publication will install, so a later pool miss reuses this snapshot.
             if let Some(bytes) = self.files.get(&path) {

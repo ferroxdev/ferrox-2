@@ -1223,6 +1223,65 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Stage a missing `geosite.dat` or `geoip.dat` once, from the pinned rules dataset, into the
+/// first asset directory this process can write; the caller retries its lookup afterwards.
+#[cfg(not(test))]
+pub(crate) fn ensure_asset(file: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    static STAGED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
+        std::sync::OnceLock::new();
+    if std::env::var_os("FERROX_GEO_NO_FETCH").is_some() {
+        return Err("asset staging is disabled by FERROX_GEO_NO_FETCH".to_owned());
+    }
+    let name = Path::new(file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("asset `{file}` is not a file name"))?;
+    let url = match name {
+        "geosite.dat" => {
+            "https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geosite.dat"
+        }
+        "geoip.dat" => "https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip.dat",
+        _ => return Err(format!("asset `{file}` has no pinned download source")),
+    };
+    let staged = STAGED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(path) = staged
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(name)
+        .cloned()
+    {
+        return Ok(path);
+    }
+    let bytes =
+        fetch_remote(url).map_err(|error| format!("could not download `{name}`: {error}"))?;
+    if bytes.len() < 1024 {
+        return Err(format!(
+            "downloaded `{name}` is too small to be a geo asset"
+        ));
+    }
+    let mut last = None;
+    for dir in dirs {
+        if std::fs::create_dir_all(dir).is_err() {
+            continue;
+        }
+        let path = dir.join(name);
+        match write_atomic(&path, &bytes) {
+            Ok(()) => {
+                staged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(name.to_owned(), path.clone());
+                return Ok(path);
+            }
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.map_or_else(
+        || "no asset directory was writable".to_owned(),
+        |error| format!("no asset directory was writable: {error}"),
+    ))
+}
+
 /// Publish a cache only after its bytes have been validated, and never leave a half-written file:
 /// the temp lives beside the target and the previous file is moved aside only after the write ends.
 pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {

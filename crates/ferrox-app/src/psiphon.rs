@@ -145,7 +145,7 @@ const DIAL_STACK: usize = 32 * 1024 * 1024;
 
 /// A thread that may run the tunnel's dial path, which nests the whole protocol
 /// stack on its stack.
-fn dial_thread(name: &str) -> thread::Builder {
+pub(crate) fn dial_thread(name: &str) -> thread::Builder {
     thread::Builder::new()
         .name(name.to_owned())
         .stack_size(DIAL_STACK)
@@ -5716,9 +5716,7 @@ fn protocol_list_named(settings: Option<&Json>, key: &str) -> Vec<String> {
 /// The protocol limit the Android client derives from its connection mode.
 fn selection_protocols(selection: Option<&str>) -> Vec<String> {
     let named: &[&str] = match selection {
-        // The native CDN lane leads with its OSSH carrier: the HTTP and QUIC
-        // siblings share the scan cap, so naming them first starves the one
-        // carrier this transport can finish before the readiness window.
+        // The native CDN lane leads with its OSSH carrier before the shared scan cap.
         Some("cdn_fronting" | "fronted" | "fronted-meek" | "cdn") => &CDN_FRONTING_PROTOCOLS[..1],
         Some("direct") => DIRECT_PROTOCOLS,
         Some("conduit") => CONDUIT_PROTOCOLS,
@@ -8625,9 +8623,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
     } else {
         FRONTED_SERVERS
     };
-    // Walk every group's own front before any group's scan candidates: a
-    // reachable entry must be dialled in the opening pass, not after another
-    // entry's full candidate corpus has timed out.
+    // Walk every group's own front before any scan candidate's timed-out corpus.
     let depth = groups.iter().map(Vec::len).max().unwrap_or(0);
     for base in 0..depth {
         for group in &groups {
@@ -8645,8 +8641,7 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
             expanded.push(server.clone());
         }
     }
-    // A direct fallback follows the whole fronted corpus: a reachable front's
-    // scan candidate must not queue behind a direct dial that cannot finish.
+    // A direct fallback follows the whole fronted corpus, not a reachable scan.
     expanded.extend(fallbacks);
     *servers = expanded;
 }
@@ -9269,9 +9264,7 @@ fn select_protocols_with(
         });
         servers.extend(variants);
         if fronted_fallback {
-            // An auto lane keeps every direct fallback, but a censored network
-            // reaches the fronts first; a direct entry that leads spends the
-            // whole window on SSH resets before a front is dialled.
+            // A censored network reaches the fronts before a direct entry's SSH resets.
             servers.sort_by_key(|server| {
                 !(server.meek.as_ref().is_some_and(|meek| meek.fronted)
                     || server

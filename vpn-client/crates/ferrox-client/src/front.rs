@@ -320,7 +320,7 @@ fn read_exact_into(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<()> 
 /// One listener for both local clients: the first byte separates a SOCKS5
 /// greeting (`0x05`) from an HTTP request, and the chosen server reads that
 /// byte itself because `peek` leaves it queued.
-fn serve_mixed(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
+fn serve_mixed(client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
     let mut first = [0u8; 1];
     if client.peek(&mut first)? == 0 {
         return Ok(());
@@ -714,6 +714,60 @@ mod tests {
         let mut reply = [0u8; 2];
         client.read_exact(&mut reply).expect("reply");
         assert_eq!(reply, [5, 0]);
+    }
+
+    #[test]
+    fn a_mixed_port_answers_an_http_connect() {
+        let echo = TcpListener::bind(("127.0.0.1", 0)).expect("echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let mut buffer = [0u8; 4];
+                if stream.read_exact(&mut buffer).is_ok() {
+                    let _ = stream.write_all(&buffer);
+                }
+            }
+        });
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut skip = [0u8; 4 + 2];
+                let _ = stream.read_exact(&mut skip);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let mut target = TcpStream::connect(("127.0.0.1", echo_port)).expect("echo");
+                let mut ping = [0u8; 4];
+                if stream.read_exact(&mut ping).is_ok() {
+                    let _ = target.write_all(&ping);
+                    let mut echoed = [0u8; 4];
+                    if target.read_exact(&mut echoed).is_ok() {
+                        let _ = stream.write_all(&echoed);
+                    }
+                }
+            }
+        });
+
+        let front = Front::start(0, 0, 0, false, upstream_port).expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.mixed_port())).expect("client");
+        client
+            .write_all(
+                format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nping")
+                    .as_bytes(),
+            )
+            .expect("request");
+        let mut response = [0u8; 39];
+        client.read_exact(&mut response).expect("response");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).expect("echo");
+        assert_eq!(&echoed, b"ping");
     }
 
     #[test]

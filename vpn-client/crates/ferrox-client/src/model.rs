@@ -435,6 +435,7 @@ pub struct Settings {
     pub tun_exclude: Vec<String>,
     pub local_socks_port: u16,
     pub local_http_port: u16,
+    #[serde(default = "default_mixed_port")]
     pub local_mixed_port: u16,
     pub engine_socks_port: u16,
     pub allow_lan: bool,
@@ -466,6 +467,10 @@ impl Settings {
             self.local_mixed_port = 0;
         }
     }
+}
+
+fn default_mixed_port() -> u16 {
+    10809
 }
 
 impl Default for Settings {
@@ -608,4 +613,36 @@ pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_three_front_ports_are_distinct_by_default() {
+        let settings = Settings::default();
+        assert_eq!(settings.local_socks_port, 10808);
+        assert_eq!(settings.local_http_port, 8080);
+        assert_eq!(settings.local_mixed_port, 10809);
+    }
+
+    #[test]
+    fn an_old_document_gains_the_mixed_port_without_losing_http() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"local_http_port":10809}"#).expect("settings");
+        assert_eq!(settings.local_mixed_port, 10809);
+        settings.normalize_ports();
+        assert_eq!(settings.local_http_port, 8080);
+        assert_eq!(settings.local_mixed_port, 10809);
+    }
+
+    #[test]
+    fn a_mixed_port_that_duplicates_socks_is_disabled() {
+        let mut settings = Settings::default();
+        settings.local_mixed_port = settings.local_socks_port;
+        settings.normalize_ports();
+        assert_eq!(settings.local_mixed_port, 0);
+        assert_eq!(settings.local_socks_port, 10808);
+    }
 }
