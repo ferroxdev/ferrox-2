@@ -704,6 +704,8 @@ pub struct Outcome {
     /// The bench's own cpu spent inside the transfer window, where `/proc/<pid>/stat` priced it:
     /// what the harness on the same cores cost while it generated and drained the run.
     pub bench_cpu_millis: Option<u64>,
+    /// Download bytes read against the run clock, sampled to show the transfer's ramp; empty off the download path.
+    pub download_timeline: Vec<(u64, u64)>,
     /// Round-trip times for a latency workload; `None` where the run measured throughput instead.
     pub latency_us: Option<Quartiles>,
     pub samples: Vec<(Phase, ps::Sample)>,
@@ -870,6 +872,17 @@ impl Run {
         root.insert("cpu_sys_millis", split(o.sys_millis));
         root.insert("cpu_millis_per_gib", Json::Num(self.cpu_millis_per_gib()));
         root.insert("bench_cpu_millis", split(o.bench_cpu_millis));
+        root.insert(
+            "download_timeline",
+            Json::Arr(
+                o.download_timeline
+                    .iter()
+                    .map(|(us, bytes)| {
+                        Json::Arr(vec![Json::Num(*us as f64), Json::Num(*bytes as f64)])
+                    })
+                    .collect(),
+            ),
+        );
         let per_gib = self.io_per_gib();
         let number = |value: Option<f64>| value.map_or(Json::Null, Json::Num);
         root.insert("io", io_json(o.io));
@@ -1276,16 +1289,28 @@ fn measure_once(
 
     let server = server_pid.map(ServerSampler::start).transpose()?;
     let bench_before = ps::process_cpu_millis(std::process::id());
+    DOWNLOAD_BYTES.store(0, Ordering::Relaxed);
     let (flows, sampler_thread, stop, rx) =
         start_traffic(pid, request, socks, &tcp_targets, &udp_targets, &desync);
     let wall = Instant::now();
+    let timeline_stop = Arc::new(AtomicBool::new(false));
+    let timeline_handle = if request.traffic == Traffic::Download {
+        Some(spawn_download_timeline(wall, Arc::clone(&timeline_stop)))
+    } else {
+        None
+    };
     // An idle run opens no flow, so the hold itself is the workload and the fan-in has nothing to wait on.
     if request.traffic == Traffic::Idle {
         std::thread::sleep(request.duration);
     }
     // The cap is enforced inside the fan-in: a stalled flow blocks `read`, so a post-hoc check here could never fire. A stall past the cap produced no number to bank, so `measure` re-measures it inside the budget rather than banking a workload fault.
     let cap = fan_in_cap(request);
-    let moved = collect_flows(flows, &stop, wall + cap, cap)?;
+    let moved = collect_flows(flows, &stop, wall + cap, cap);
+    timeline_stop.store(true, Ordering::Relaxed);
+    let download_timeline = timeline_handle
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    let moved = moved?;
     let bench_cpu_millis = ps::process_cpu_millis(std::process::id())
         .zip(bench_before)
         .map(|(after, before)| after.saturating_sub(before));
@@ -1352,6 +1377,7 @@ fn measure_once(
             startup_cpu_millis,
             startup_seconds,
             bench_cpu_millis,
+            download_timeline,
             latency_us: summary.latency_us,
             samples,
             server,
@@ -2642,6 +2668,23 @@ fn bound_flow_send(stream: &TcpStream) -> std::io::Result<()> {
     }
 }
 
+/// Download bytes read so far, sampled while a run is live so the transfer's ramp is visible.
+static DOWNLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn spawn_download_timeline(origin: Instant, stop: Arc<AtomicBool>) -> JoinHandle<Vec<(u64, u64)>> {
+    std::thread::spawn(move || {
+        let micros =
+            |since: Instant| u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let mut points = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            points.push((micros(origin), DOWNLOAD_BYTES.load(Ordering::Relaxed)));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        points.push((micros(origin), DOWNLOAD_BYTES.load(Ordering::Relaxed)));
+        points
+    })
+}
+
 fn read_validated(stream: &mut TcpStream, pattern: &[u8], bytes: u64) -> Result<u64, String> {
     let mut chunk = vec![0u8; pattern.len().clamp(1, DOWNLOAD_CHUNK)];
     let mut read_total = 0u64;
@@ -2663,6 +2706,7 @@ fn read_validated(stream: &mut TcpStream, pattern: &[u8], bytes: u64) -> Result<
             ));
         }
         read_total += want as u64;
+        DOWNLOAD_BYTES.fetch_add(want as u64, Ordering::Relaxed);
     }
     Ok(read_total)
 }
