@@ -5680,17 +5680,16 @@ impl Assets {
             .iter()
             .map(|dir| dir.join(file))
             .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path));
-        let path = match found {
-            Some(path) => path,
-            None => {
-                #[cfg(not(test))]
-                let staged = crate::geodata::ensure_asset(file, &self.dirs);
-                #[cfg(test)]
-                let staged = Err::<PathBuf, String>("unit tests do not download assets".to_owned());
-                staged.map_err(|error| {
-                    format!("asset `{file}` was not found under the asset directories: {error}")
-                })?
-            }
+        let path = if let Some(path) = found {
+            path
+        } else {
+            #[cfg(not(test))]
+            let staged = crate::geodata::ensure_asset(file, &self.dirs);
+            #[cfg(test)]
+            let staged = Err::<PathBuf, String>("unit tests do not download assets".to_owned());
+            staged.map_err(|error| {
+                format!("asset `{file}` was not found under the asset directories: {error}")
+            })?
         };
         if let Some(staged) = candidate_asset(&path) {
             // The candidate reads the staged bytes but keys them by the public entry publication will install, so a later pool miss reuses this snapshot.
