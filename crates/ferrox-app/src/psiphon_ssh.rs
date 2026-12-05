@@ -2229,8 +2229,18 @@ impl Session {
             &server.host_key,
             identity.ssh_algorithms,
         )?;
-        output.activate(kex.client_cipher.0, kex.client_cipher.1, kex.client_mac);
-        input.activate(kex.server_cipher.0, kex.server_cipher.1, kex.server_mac);
+        output.activate(
+            kex.client_cipher.0,
+            kex.client_cipher.1,
+            kex.client_cipher.2,
+            kex.client_mac,
+        );
+        input.activate(
+            kex.server_cipher.0,
+            kex.server_cipher.1,
+            kex.server_cipher.2,
+            kex.server_mac,
+        );
         service(&mut output, &mut input)?;
         authenticate(
             &mut output,
@@ -2559,7 +2569,16 @@ impl Session {
         lock(&self.inner.channels).insert(local, Arc::clone(&state));
 
         let payload = channel_open_payload(channel_type, local, channel_window, extra);
+        if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
+            eprintln!(
+                "psiphon: ssh open {target} local {local} bytes {}",
+                payload.len()
+            );
+        }
         if let Err(why) = self.inner.send_until(&payload, deadline) {
+            if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
+                eprintln!("psiphon: ssh open send failed: {why}");
+            }
             lock(&self.inner.channels).remove(&local);
             self.inner.close();
             return Err(why);
@@ -2569,7 +2588,7 @@ impl Session {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    self.inner.close();
+                    self.inner.retire(local, &state);
                     return Err(format!("psiphon ssh channel to {target} timed out"));
                 }
                 left
@@ -2594,7 +2613,7 @@ impl Session {
             // A refusal names the target, not the tunnel, so the session stays open for other flows.
             Ok(Err(why)) => Err(why),
             Err(RecvTimeoutError::Timeout) => {
-                self.inner.close();
+                self.inner.retire(local, &state);
                 Err(format!("psiphon ssh channel to {target} timed out"))
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -4256,7 +4275,37 @@ impl Rc4 {
     }
 }
 
-type AesCtr = ctr::Ctr128BE<aes::Aes128>;
+/// The AES-CTR key lengths the reference server offers; the negotiated name picks the width.
+enum AesCtr {
+    Aes128(ctr::Ctr128BE<aes::Aes128>),
+    Aes192(ctr::Ctr128BE<aes::Aes192>),
+    Aes256(ctr::Ctr128BE<aes::Aes256>),
+}
+
+impl AesCtr {
+    fn new(key: &[u8; 32], iv: &[u8; 16], len: u8) -> Self {
+        let key = &key[..usize::from(len)];
+        match len {
+            32 => Self::Aes256(
+                ctr::Ctr128BE::new_from_slices(key, iv).expect("aes256-ctr key and iv"),
+            ),
+            24 => Self::Aes192(
+                ctr::Ctr128BE::new_from_slices(key, iv).expect("aes192-ctr key and iv"),
+            ),
+            _ => Self::Aes128(
+                ctr::Ctr128BE::new_from_slices(key, iv).expect("aes128-ctr key and iv"),
+            ),
+        }
+    }
+
+    fn apply_keystream(&mut self, buffer: &mut [u8]) {
+        match self {
+            Self::Aes128(cipher) => cipher.apply_keystream(buffer),
+            Self::Aes192(cipher) => cipher.apply_keystream(buffer),
+            Self::Aes256(cipher) => cipher.apply_keystream(buffer),
+        }
+    }
+}
 
 /// Padding entropy drawn a page at a time, so a relayed megabyte is not a megabyte of `getrandom` calls.
 struct Entropy {
@@ -4387,8 +4436,8 @@ impl PacketWriter {
     }
 
     /// Start packet crypto after the key exchange.
-    fn activate(&mut self, key: [u8; 16], iv: [u8; 16], mac: [u8; 32]) {
-        self.cipher = Some(AesCtr::new(&key.into(), &iv.into()));
+    fn activate(&mut self, key: [u8; 32], iv: [u8; 16], key_len: u8, mac: [u8; 32]) {
+        self.cipher = Some(AesCtr::new(&key, &iv, key_len));
         self.mac = Some(HmacKey::new(&mac));
         self.block = 16;
     }
@@ -4539,8 +4588,8 @@ impl PacketReader {
     }
 
     /// Start packet crypto after the key exchange.
-    fn activate(&mut self, key: [u8; 16], iv: [u8; 16], mac: [u8; 32]) {
-        self.cipher = Some(AesCtr::new(&key.into(), &iv.into()));
+    fn activate(&mut self, key: [u8; 32], iv: [u8; 16], key_len: u8, mac: [u8; 32]) {
+        self.cipher = Some(AesCtr::new(&key, &iv, key_len));
         self.mac = Some(HmacKey::new(&mac));
         self.block = 16;
     }
@@ -4692,6 +4741,7 @@ fn tag_bytes(tag: hmac::Tag) -> [u8; 32] {
     bytes
 }
 
+#[allow(dead_code)]
 fn write_vectored_all(
     io: &mut Stream,
     deadline: Option<Instant>,
@@ -4844,9 +4894,9 @@ fn read_identification(reader: &mut PacketReader) -> Result<Vec<u8>, String> {
 }
 
 struct Keys {
-    client_cipher: ([u8; 16], [u8; 16]),
+    client_cipher: ([u8; 32], [u8; 16], u8),
     client_mac: [u8; 32],
-    server_cipher: ([u8; 16], [u8; 16]),
+    server_cipher: ([u8; 32], [u8; 16], u8),
     server_mac: [u8; 32],
 }
 
@@ -4893,7 +4943,7 @@ fn kex_names(algorithms: Option<&[String; 4]>) -> [&str; 4] {
         ],
         None => [
             "curve25519-sha256,curve25519-sha256@libssh.org",
-            "aes128-ctr",
+            "aes256-ctr,aes192-ctr,aes128-ctr",
             "hmac-sha2-256",
             "rsa-sha2-256,rsa-sha2-512,ssh-rsa,ssh-ed25519",
         ],
@@ -4927,6 +4977,7 @@ fn kex(
     let client_host = host_key.split(',').next().unwrap_or_default();
     let parsed = parse_kexinit(
         reply.raw(),
+        cipher,
         expected_host_key,
         kex_name,
         client_host.as_bytes(),
@@ -4935,6 +4986,11 @@ fn kex(
         recv(reader).map_err(|error| format!("psiphon ssh discard kex guess: {error}"))?;
     }
     let host_key_algorithm = parsed.host_key;
+    let key_len = match parsed.cipher.as_str() {
+        "aes256-ctr" => 32,
+        "aes192-ctr" => 24,
+        _ => 16,
+    };
     if !matches!(
         host_key_algorithm.as_str(),
         "rsa-sha2-256" | "rsa-sha2-512" | "ssh-rsa" | "ssh-ed25519"
@@ -5029,29 +5085,31 @@ fn kex(
     let server_key = derive(b'D');
     let client_mac = derive(b'E');
     let server_mac = derive(b'F');
-    let mut client_iv16 = [0u8; 16];
-    let mut client_key16 = [0u8; 16];
-    let mut server_iv16 = [0u8; 16];
-    let mut server_key16 = [0u8; 16];
-    client_iv16.copy_from_slice(&client_iv[..16]);
-    client_key16.copy_from_slice(&client_key[..16]);
-    server_iv16.copy_from_slice(&server_iv[..16]);
-    server_key16.copy_from_slice(&server_key[..16]);
     Ok(Keys {
-        client_cipher: (client_key16, client_iv16),
+        client_cipher: (
+            client_key,
+            client_iv[..16].try_into().expect("16-byte iv"),
+            key_len,
+        ),
         client_mac,
-        server_cipher: (server_key16, server_iv16),
+        server_cipher: (
+            server_key,
+            server_iv[..16].try_into().expect("16-byte iv"),
+            key_len,
+        ),
         server_mac,
     })
 }
 
 struct KexInit {
     host_key: String,
+    cipher: String,
     discard_guess: bool,
 }
 
 fn parse_kexinit(
     packet: &[u8],
+    cipher_offer: &str,
     expected_host_key: &[u8],
     client_kex: &str,
     client_host_key: &[u8],
@@ -5085,8 +5143,23 @@ fn parse_kexinit(
     {
         return Err("psiphon ssh server does not offer curve25519-sha256".to_owned());
     }
+    let mut cipher_name = None;
+    for name in cipher_offer
+        .split(',')
+        .filter(|name| matches!(*name, "aes256-ctr" | "aes192-ctr" | "aes128-ctr"))
+    {
+        if [cipher_client, cipher_server].iter().all(|offered| {
+            offered
+                .split(|byte| *byte == b',')
+                .any(|item| item == name.as_bytes())
+        }) {
+            cipher_name = Some(name.to_owned());
+            break;
+        }
+    }
+    let cipher_name =
+        cipher_name.ok_or_else(|| "psiphon ssh server offers no supported cipher".to_owned())?;
     for (name, list) in [
-        ("aes128-ctr", [cipher_client, cipher_server]),
         ("hmac-sha2-256", [mac_client, mac_server]),
         ("none", [compress_client, compress_server]),
     ] {
@@ -5117,6 +5190,7 @@ fn parse_kexinit(
             let client_kex = client_kex.split(',').next().unwrap_or_default().as_bytes();
             return Ok(KexInit {
                 host_key: (*client).to_owned(),
+                cipher: cipher_name,
                 discard_guess: follows
                     && (server_kex != client_kex || server_host != client_host_key),
             });
@@ -5996,6 +6070,9 @@ fn read_loop(inner: Arc<Inner>, mut reader: PacketReader) {
         };
         inner.touch();
         let kind = packet.kind();
+        if trace {
+            eprintln!("psiphon: ssh packet kind {}", kind.unwrap_or(0));
+        }
         match dispatch(&inner, packet) {
             Dispatch::Recycle(buffer) => reader.recycle(buffer),
             Dispatch::Queued => {}
@@ -6031,8 +6108,15 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 return Dispatch::Stop;
             };
             let Some(state) = lock(&inner.channels).get(&local).cloned() else {
+                if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
+                    eprintln!("psiphon: ssh confirmation for unknown local {local}");
+                }
+                let _ = inner.send(&channel_close(remote));
                 return Dispatch::Recycle(packet.buffer);
             };
+            if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
+                eprintln!("psiphon: ssh channel confirmed local {local} remote {remote}");
+            }
             state.remote.store(remote, Ordering::Release);
             *lock(&state.remote_window) = u64::from(window);
             state.remote_packet.store(packet_size, Ordering::Release);
@@ -6088,6 +6172,9 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             let offset = packet.start + 1 + at - data.len();
             let end = offset + data.len();
             let data_len = data.len();
+            if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
+                eprintln!("psiphon: ssh channel data {data_len} local {local}");
+            }
             let Some(state) = by_local(inner, local) else {
                 return Dispatch::Recycle(packet.buffer);
             };
@@ -6146,6 +6233,9 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 return Dispatch::Stop;
             };
             if let Some(state) = by_local(inner, local) {
+                if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
+                    eprintln!("psiphon: ssh channel close local {local}");
+                }
                 lock(&inner.channels).remove(&local);
                 inner.close_channel(&state);
                 state.peer_closed();
@@ -6266,10 +6356,10 @@ fn put_str(out: &mut Vec<u8>, value: &[u8]) {
 
 /// The `direct-tcpip` fields, with exactly the capacity their encoding needs.
 fn direct_tcpip_extra(host: &str, port: u16) -> Vec<u8> {
-    let mut extra = Vec::with_capacity(host.len() + 25);
+    let mut extra = Vec::with_capacity(host.len() + 23);
     put_str(&mut extra, host.as_bytes());
     put_u32(&mut extra, u32::from(port));
-    put_str(&mut extra, b"127.0.0.1");
+    put_str(&mut extra, b"0.0.0.0");
     put_u32(&mut extra, 0);
     extra
 }
@@ -6460,14 +6550,26 @@ mod tests {
         };
         let expected = b"\0\0\0\x0bssh-ed25519";
         let mismatch = kexinit("curve25519-sha256", "ssh-ed25519", true);
-        let parsed = parse_kexinit(&mismatch, expected, "curve25519-sha256", b"rsa-sha2-256")
-            .expect("the server's first host key differs from the client's");
+        let parsed = parse_kexinit(
+            &mismatch,
+            "aes128-ctr",
+            expected,
+            "curve25519-sha256",
+            b"rsa-sha2-256",
+        )
+        .expect("the server's first host key differs from the client's");
         assert_eq!(parsed.host_key, "ssh-ed25519");
         assert!(parsed.discard_guess);
         let rsa = b"\0\0\0\x07ssh-rsa";
         let right = kexinit("curve25519-sha256", "rsa-sha2-256,ssh-ed25519", true);
-        let parsed = parse_kexinit(&right, rsa, "curve25519-sha256", b"rsa-sha2-256")
-            .expect("the first host key matches");
+        let parsed = parse_kexinit(
+            &right,
+            "aes128-ctr",
+            rsa,
+            "curve25519-sha256",
+            b"rsa-sha2-256",
+        )
+        .expect("the first host key matches");
         assert_eq!(parsed.host_key, "rsa-sha2-256");
         assert!(!parsed.discard_guess);
     }
@@ -6481,7 +6583,7 @@ mod tests {
             defaults,
             [
                 "curve25519-sha256,curve25519-sha256@libssh.org",
-                "aes128-ctr",
+                "aes256-ctr,aes192-ctr,aes128-ctr",
                 "hmac-sha2-256",
                 "rsa-sha2-256,rsa-sha2-512,ssh-rsa,ssh-ed25519"
             ]
@@ -6578,7 +6680,7 @@ mod tests {
     fn a_direct_tcpip_extra_is_one_allocation_with_no_spare_room() {
         let host = "example.test";
         let (extra, counts) = ferrox_core::alloc_count::measure(|| direct_tcpip_extra(host, 443));
-        assert_eq!(extra.len(), host.len() + 25);
+        assert_eq!(extra.len(), host.len() + 23);
         assert_eq!(counts.allocs, 1, "the fields fill the one allocation");
         assert_eq!(counts.bytes, extra.len(), "no spare room is requested");
     }
@@ -6616,7 +6718,7 @@ mod tests {
             let mut extra = Vec::with_capacity("example.test".len() + 16);
             put_str(&mut extra, b"example.test");
             put_u32(&mut extra, 443);
-            put_str(&mut extra, b"127.0.0.1");
+            put_str(&mut extra, b"0.0.0.0");
             put_u32(&mut extra, 0);
             sum += std::hint::black_box(&extra).len();
         }
@@ -6853,14 +6955,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let peer = TcpStream::connect(listener.local_addr().expect("address")).expect("peer");
         let (socket, _) = listener.accept().expect("accept");
-        let key = [7u8; 16];
+        let key = [7u8; 32];
         let iv = [9u8; 16];
         let mac = [3u8; 32];
         let mut writer = PacketWriter::new(socket, None, None, None);
-        writer.activate(key, iv, mac);
+        writer.activate(key, iv, 16, mac);
         let pool = Arc::new(Mutex::new(Vec::new()));
         let mut reader = PacketReader::new(peer, None, None, None, pool);
-        reader.activate(key, iv, mac);
+        reader.activate(key, iv, 16, mac);
         let mut data = *b"payload";
         writer
             .send_channel_data_in_place(42, &mut data)

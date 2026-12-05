@@ -23,11 +23,13 @@ const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// One stalled connect is a dead candidate, not the whole rotation's budget.
-const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(12);
 /// A UDP front that drops datagrams without an ICMP report is also a dead
 /// candidate; a full QUIC handshake fits in this budget on a slow link.
-const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(15);
 const POLL_GROWTH: f64 = 1.5;
+/// A rejected request never reached the tunnel server, so its bytes are safe to resend.
+const MAX_REQUEST_RETRIES: u8 = 4;
 static RELAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
@@ -311,6 +313,35 @@ pub(crate) struct Meek {
     pub(crate) shape: TlsShape,
 }
 
+impl Meek {
+    /// The name a TLS front is verified against: the entry's fronting name, then a dialled DNS
+    /// name, then its cover host. An IP literal is only the last resort, because rustls
+    /// refuses an empty name and an IP name carries no SNI. With SNI disabled the dialled IP
+    /// suppresses the extension while still giving rustls a name it accepts.
+    fn tls_name(&self, address: Option<IpAddr>) -> String {
+        if self.disable_sni {
+            return address.map_or_else(|| "0.0.0.0".to_owned(), |address| address.to_string());
+        }
+        let mut literal = None;
+        for name in [&self.sni, &self.dial, &self.host] {
+            if name.is_empty() {
+                continue;
+            }
+            if name.parse::<IpAddr>().is_ok() {
+                literal.get_or_insert(name.as_str());
+                continue;
+            }
+            if rustls::pki_types::ServerName::try_from(name.as_str()).is_ok() {
+                return name.to_owned();
+            }
+        }
+        literal
+            .map(str::to_owned)
+            .or_else(|| address.map(|address| address.to_string()))
+            .unwrap_or_else(|| "0.0.0.0".to_owned())
+    }
+}
+
 /// Start the loopback relay and return the socket the SSH handshake rides.
 pub(crate) fn connect(
     meek: &Meek,
@@ -335,8 +366,7 @@ pub(crate) fn connect(
     let proxy = proxy.cloned();
     let dns = dns.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -382,11 +412,7 @@ pub(crate) fn connect_inproxy(
         )?))
     } else if meek.https {
         stream.set_timeout(Some(timeout));
-        let server_name = if meek.disable_sni {
-            "0.0.0.0".to_owned()
-        } else {
-            meek.sni.clone()
-        };
+        let server_name = meek.tls_name(None);
         let fragment = server_name.parse::<IpAddr>().is_err()
             && meek.shape.fragment_client_hello(meek.protocol);
         let verify = !meek.verify_server_names.is_empty() || !meek.verify_pins.is_empty();
@@ -462,11 +488,7 @@ pub(crate) fn connect_inproxy_quic(
         )?))
     } else if meek.https {
         stream.set_timeout(Some(timeout));
-        let server_name = if meek.disable_sni {
-            "0.0.0.0".to_owned()
-        } else {
-            meek.sni.clone()
-        };
+        let server_name = meek.tls_name(None);
         let fragment = server_name.parse::<IpAddr>().is_err()
             && meek.shape.fragment_client_hello(meek.protocol);
         let verify = !meek.verify_server_names.is_empty() || !meek.verify_pins.is_empty();
@@ -555,8 +577,7 @@ fn start_relay(
         .map_err(|error| format!("psiphon meek loopback: {error}"))?;
     let config = meek.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -945,6 +966,30 @@ pub(crate) struct MeekHttp {
     injected_addresses: Option<Vec<SocketAddr>>,
 }
 
+/// Why one meek request failed; a front rejection never carried the body.
+struct MeekFailure {
+    message: String,
+    rejected: bool,
+}
+
+impl MeekFailure {
+    fn rejected(status: u16) -> Self {
+        Self {
+            message: format!("psiphon meek status {status}"),
+            rejected: true,
+        }
+    }
+}
+
+impl From<String> for MeekFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            rejected: false,
+        }
+    }
+}
+
 impl MeekHttp {
     /// Build a meek HTTP client from an entry and optional proxy.
     fn new(
@@ -1155,11 +1200,6 @@ impl MeekHttp {
         self.profile.request_limit
     }
 
-    /// Whether a retry cannot resend a request that may already have reached the server.
-    fn retry_safe(&self) -> bool {
-        self.stream.is_none()
-    }
-
     /// Send one request body and return the response body.
     pub(crate) fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
         let mut reply = Vec::new();
@@ -1198,17 +1238,23 @@ impl MeekHttp {
             inner: sink,
             written: 0,
         };
-        match self.exchange_into(body, &mut sink, max_body) {
-            Ok(()) => {}
-            Err(why) if !self.preconnected && sink.written == 0 && (poll || self.retry_safe()) => {
-                self.stream = None;
-                self.open()?;
-                self.exchange_into(body, &mut sink, max_body)
-                    .map_err(|_| why)?;
-            }
-            Err(why) => {
-                self.stream = None;
-                return Err(why);
+        let mut attempts = 0u8;
+        loop {
+            match self.exchange_into(body, &mut sink, max_body) {
+                Ok(()) => break,
+                Err(failure) => {
+                    let retry = !self.preconnected
+                        && sink.written == 0
+                        && attempts < MAX_REQUEST_RETRIES
+                        && (poll || failure.rejected || self.stream.is_none());
+                    self.stream = None;
+                    if !retry {
+                        return Err(failure.message);
+                    }
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(50 * u64::from(attempts)));
+                    self.open()?;
+                }
             }
         }
         if coin_probability(self.profile.redial_tls) && !self.preconnected {
@@ -1334,11 +1380,7 @@ impl MeekHttp {
             FragmentOrTcp::Tcp(stream)
         };
         // The SSH host key authenticates the payload; the fronting certificate is only cover.
-        let server_name = if self.meek.disable_sni {
-            address.ip().to_string()
-        } else {
-            self.meek.sni.clone()
-        };
+        let server_name = self.meek.tls_name(Some(address.ip()));
         let alpn =
             if self.meek.alpn.is_empty() || self.meek.alpn.iter().any(|name| name == b"http/1.1") {
                 vec![b"http/1.1".to_vec()]
@@ -1453,6 +1495,14 @@ impl MeekHttp {
         if let Some((dial, port)) = self.meek.fronts.get(index % self.meek.fronts.len().max(1)) {
             self.meek.dial.clone_from(dial);
             self.meek.port = *port;
+            // A domain front names its own certificate; an IP front keeps the decoded SNI.
+            if self.meek.fronted
+                && self.meek.https
+                && !self.meek.disable_sni
+                && dial.parse::<IpAddr>().is_err()
+            {
+                self.meek.sni.clone_from(dial);
+            }
         }
         if let Some(host) = self.meek.hosts.get(index % self.meek.hosts.len().max(1)) {
             self.meek.host.clone_from(host);
@@ -1470,7 +1520,7 @@ impl MeekHttp {
         body: &[u8],
         sink: &mut W,
         max_body: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), MeekFailure> {
         if self.stream.is_none() {
             self.open()?;
         }
@@ -1529,7 +1579,7 @@ impl MeekHttp {
                 h3_read_chunk(self.limit_buffer_sizes),
             )?;
             if reply.status != 200 {
-                return Err(format!("psiphon meek status {}", reply.status));
+                return Err(MeekFailure::rejected(reply.status));
             }
             self.absorb_cookie(&reply.headers);
             let body = reply.body;
@@ -1566,7 +1616,7 @@ impl MeekHttp {
             reply = crate::foxy_account::read_head(&mut reader)
                 .map_err(|_| "psiphon meek response".to_owned())?;
             if reply.status != 200 {
-                return Err(format!("psiphon meek status {}", reply.status));
+                return Err(MeekFailure::rejected(reply.status));
             }
             connection_close = crate::foxy_account::connection_closes(&reply.headers);
             if let Some(receiver) = self.response_padding.as_mut() {
@@ -1860,6 +1910,68 @@ mod tests {
         assert_eq!(http.front_index, 2);
     }
 
+    #[test]
+    fn a_rotated_domain_front_carries_its_own_sni_and_an_ip_keeps_the_last_one() {
+        let meek = Meek {
+            dial: "first.example".to_owned(),
+            fronts: vec![
+                ("first.example".to_owned(), 443),
+                ("203.0.113.7".to_owned(), 443),
+                ("third.example".to_owned(), 443),
+            ],
+            sni: "front.example".to_owned(),
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        for (dial, sni) in [
+            ("first.example", "first.example"),
+            ("203.0.113.7", "first.example"),
+            ("third.example", "third.example"),
+        ] {
+            http.rotate_front();
+            assert_eq!(http.meek.dial, dial);
+            assert_eq!(http.meek.sni, sni);
+        }
+    }
+
+    #[test]
+    fn a_domain_rotation_leaves_sni_alone_when_it_is_disabled() {
+        let meek = Meek {
+            dial: "first.example".to_owned(),
+            fronts: vec![
+                ("first.example".to_owned(), 443),
+                ("second.example".to_owned(), 443),
+            ],
+            sni: String::new(),
+            disable_sni: true,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        http.rotate_front();
+        assert_eq!(http.meek.dial, "first.example");
+        http.rotate_front();
+        assert_eq!(http.meek.dial, "second.example");
+        assert_eq!(http.meek.sni, "");
+    }
+
+    #[test]
+    fn an_empty_front_sni_falls_back_to_a_name_rustls_accepts() {
+        let mut meek = entry();
+        meek.sni.clear();
+        meek.dial = "203.0.113.7".to_owned();
+        assert_eq!(meek.tls_name(None), "cdn.example");
+        meek.host.clear();
+        assert_eq!(meek.tls_name(None), "203.0.113.7");
+        meek.dial = "front.example".to_owned();
+        assert_eq!(meek.tls_name(None), "front.example");
+        meek.disable_sni = true;
+        assert_eq!(meek.tls_name(None), "0.0.0.0");
+        assert_eq!(
+            meek.tls_name(Some("203.0.113.7".parse().expect("ip"))),
+            "203.0.113.7"
+        );
+    }
+
     /// An absolute deadline caps the next operation and expires before a later one.
     #[test]
     fn an_absolute_deadline_caps_the_operation_budget() {
@@ -1918,6 +2030,103 @@ mod tests {
         assert_eq!(read, body_len);
         assert_eq!(reply.len(), body_len);
         assert!(reply.iter().all(|byte| *byte == b'x'));
+        server.join().expect("server");
+    }
+
+    /// Read one HTTP request (head and Content-Length body) from a front.
+    fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !data.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).expect("request head");
+            if read == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..read]);
+        }
+        let split = data
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map_or(data.len(), |at| at + 4);
+        let head = String::from_utf8_lossy(&data[..split]).into_owned();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = data[split..].to_vec();
+        while body.len() < length {
+            let read = stream.read(&mut buffer).expect("request body");
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buffer[..read]);
+        }
+        body.truncate(length);
+        (head, body)
+    }
+
+    /// A front that rejects the first request never passed the body on, so the
+    /// relay resends the same bytes on a fresh connection instead of dropping
+    /// the tunnel.
+    #[test]
+    fn a_rejected_request_is_retried_on_a_fresh_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a front");
+        let port = listener.local_addr().expect("front address").port();
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut rejected, _) = listener.accept().expect("accept the rejected dial");
+            let (_, rejected_body) = read_request(&mut rejected);
+            sent.send(rejected_body).expect("report the rejected body");
+            rejected
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .expect("reject");
+            rejected.flush().expect("flush the rejection");
+            drop(rejected);
+            let (mut retried, _) = listener.accept().expect("accept the retried dial");
+            let (_, retried_body) = read_request(&mut retried);
+            sent.send(retried_body).expect("report the retried body");
+            retried
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("accept");
+            retried.flush().expect("flush the acceptance");
+        });
+        let meek = Meek {
+            dial: "127.0.0.1".to_owned(),
+            port,
+            fronts: vec![(Ipv4Addr::LOCALHOST.to_string(), port)],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        let mut reply = Vec::new();
+        let read = http
+            .round_trip_to(b"hello", &mut reply)
+            .expect("the retry carries the body");
+        assert_eq!(read, 0);
+        assert_eq!(reply.len(), 0);
+        assert_eq!(
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first body"),
+            b"hello".to_vec()
+        );
+        assert_eq!(
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .expect("retried body"),
+            b"hello".to_vec()
+        );
         server.join().expect("server");
     }
 

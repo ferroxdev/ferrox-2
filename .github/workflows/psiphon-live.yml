@@ -223,16 +223,21 @@ jobs:
             return 1
           }
           trace_front() {
-            local front="$1" port="$2" label="$3" code=0 timing
-            : > trace.txt
-            timing=$(via "$front" "$port" --max-time 120 \
-              -w '%{size_download} %{time_total} %{speed_download}' \
-              https://www.cloudflare.com/cdn-cgi/trace -o trace.txt) || code=$?
+            local front="$1" port="$2" label="$3" code=0 timing attempt
+            for attempt in 1 2 3; do
+              : > trace.txt
+              code=0
+              timing=$(via "$front" "$port" --max-time 120 \
+                -w '%{size_download} %{time_total} %{speed_download}' \
+                https://www.cloudflare.com/cdn-cgi/trace -o trace.txt) || code=$?
+              if test "$code" = 0 && grep -q '^loc=' trace.txt; then
+                echo "$label trace ${timing:-0 0 0}" >> psiphon-legs.tsv
+                grep -E '^(loc|ip)=' trace.txt || true
+                return 0
+              fi
+              test "$attempt" = 3 || sleep 2
+            done
             echo "$label trace ${timing:-0 0 0}" >> psiphon-legs.tsv
-            if test "$code" = 0 && grep -q '^loc=' trace.txt; then
-              grep -E '^(loc|ip)=' trace.txt || true
-              return 0
-            fi
             echo "$label trace FAILED: curl exit $code" >&2
             return 1
           }

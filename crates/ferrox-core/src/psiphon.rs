@@ -9,7 +9,7 @@ pub const READY_SECS: u64 = 180;
 
 /// The public server list the native lane fetches and verifies with the key below.
 pub const SERVER_LIST_URL: &str =
-    "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed";
+    "https://s3.amazonaws.com/psiphon/web/h861-azv0-6p98/server_list_compressed";
 
 /// The publisher's key for [`SERVER_LIST_URL`].
 pub const SERVER_LIST_SIGNATURE_KEY: &str = concat!(

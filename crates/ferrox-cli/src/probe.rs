@@ -129,4 +129,64 @@ mod tests {
         let args: Vec<&OsStr> = command.get_args().collect();
         assert_eq!(args.first().copied(), Some(OsStr::new("-q")));
     }
+
+    #[test]
+    fn a_probe_never_lets_a_no_proxy_list_bypass_the_lane() {
+        let command = curl_command(
+            std::path::Path::new("curl"),
+            &["-s".to_owned(), "https://example.com".to_owned()],
+            1,
+        );
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == [OsStr::new("--noproxy"), OsStr::new("")]),
+            "an inherited NO_PROXY must not send the probe around the front"
+        );
+        assert!(args.contains(&OsStr::new("--max-time")));
+    }
+
+    #[test]
+    fn an_exit_line_keeps_only_the_ip_and_loc_fields() {
+        assert_eq!(
+            exit_line("fl=1\nip=192.0.2.1\nloc=NL\nwarp=off\n"),
+            "ip=192.0.2.1 loc=NL"
+        );
+    }
+
+    #[test]
+    fn a_probe_waits_at_least_twenty_seconds() {
+        assert!(trace_timeout() >= 20);
+    }
+
+    #[test]
+    fn an_unrelated_answer_is_not_a_trace() {
+        assert!(!carries_trace(""));
+        assert!(!carries_trace("<html>captive portal</html>"));
+        assert!(carries_trace("fl=1\nip=192.0.2.1\n"));
+    }
+
+    #[test]
+    fn an_answer_without_a_loc_line_has_no_country() {
+        assert_eq!(exit_country("ip=192.0.2.1\n"), "");
+        assert_eq!(exit_country("loc=de\n"), "DE");
+    }
+
+    #[test]
+    fn a_trace_is_recognized_by_its_ip_or_loc_line() {
+        assert!(carries_trace("fl=1\nip=203.0.113.7\nloc=NL\n"));
+        assert!(carries_trace("loc=US\n"));
+        assert!(!carries_trace("<html>blocked</html>"));
+        assert!(!carries_trace(""));
+    }
+
+    #[test]
+    fn an_exit_country_reads_and_uppercases_loc() {
+        assert_eq!(exit_country("ip=203.0.113.7\nloc=nl\n"), "NL");
+        assert_eq!(exit_country("ip=203.0.113.7\n"), "");
+        assert_eq!(
+            exit_line("ip=203.0.113.7\nloc=nl\n"),
+            "ip=203.0.113.7 loc=nl"
+        );
+    }
 }

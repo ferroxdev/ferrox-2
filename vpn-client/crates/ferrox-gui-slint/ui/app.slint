@@ -69,6 +69,10 @@ export struct SettingsForm {
     tun-mtu: int,
     socks-port: int,
     http-port: int,
+    mixed-port: int,
+    socks-enabled: bool,
+    http-enabled: bool,
+    mixed-enabled: bool,
     engine-port: int,
     allow-lan: bool,
     proxy-username: string,
@@ -605,6 +609,8 @@ export component AppWindow inherits Window {
     in-out property <string> label-dns: "DNS";
     in-out property <string> label-settings: "Settings";
     in-out property <string> label-logs: "Logs";
+    in-out property <string> label-lanes: "Lanes";
+    in-out property <string> label-diagnostics: "Diagnostics";
     in-out property <string> label-connect: "Connect";
     in-out property <string> label-disconnect: "Disconnect";
     in-out property <string> label-cancel: "Cancel";
@@ -614,7 +620,7 @@ export component AppWindow inherits Window {
     in-out property <string> label-failed: "Failed";
     in-out property <string> label-protected: "Protected";
     in-out property <string> label-not-protected: "Not protected";
-    out property <string> header-title: root.page == 0 ? root.label-home : root.page == 1 ? root.label-profiles : root.page == 2 ? root.label-subscriptions : root.page == 3 ? root.label-traffic : root.page == 4 ? root.label-routing : root.page == 5 ? root.label-dns : root.page == 6 ? root.label-settings : root.label-logs;
+    out property <string> header-title: root.page == 0 ? root.label-home : root.page == 1 ? root.label-profiles : root.page == 2 ? root.label-subscriptions : root.page == 3 ? root.label-traffic : root.page == 4 ? root.label-routing : root.page == 5 ? root.label-dns : root.page == 6 ? root.label-settings : root.page == 7 ? root.label-logs : root.label-lanes;
     in-out property <string> label-ready: "Ready";
     in-out property <string> label-stopped: "Stopped";
     in-out property <string> status: "Ready";
@@ -654,7 +660,11 @@ export component AppWindow inherits Window {
     in-out property <string> tun-exclude: "";
     in-out property <int> tun-mtu: 0;
     in-out property <int> socks-port: 10808;
-    in-out property <int> http-port: 10809;
+    in-out property <int> http-port: 8080;
+    in-out property <int> mixed-port: 10809;
+    in-out property <bool> socks-enabled: true;
+    in-out property <bool> http-enabled: true;
+    in-out property <bool> mixed-enabled: true;
     in-out property <int> engine-port: 0;
     in-out property <bool> allow-lan: false;
     in-out property <string> proxy-username: "";
@@ -739,6 +749,7 @@ export component AppWindow inherits Window {
     callback restore(string);
     callback clear-logs();
     callback copy-logs();
+    callback copy-diagnostics();
     callback set-language(string);
     callback set-theme(string);
     callback set-mode(string);
@@ -832,6 +843,7 @@ export component AppWindow inherits Window {
                 height: 22px;
             }
             NavButton { compact: root.compact; icon: Icons.home; label: root.label-home; active: root.page == 0; clicked => { root.page = 0; } }
+            NavButton { compact: root.compact; icon: Icons.bolt; label: root.label-lanes; active: root.page == 8; clicked => { root.page = 8; } }
             NavButton { compact: root.compact; icon: Icons.profiles; label: root.label-profiles; active: root.page == 1; clicked => { root.page = 1; } }
             NavButton { compact: root.compact; icon: Icons.traffic; label: root.label-traffic; active: root.page == 3; clicked => { root.page = 3; } }
             NavButton { compact: root.compact; icon: Icons.logs; label: root.label-logs; active: root.page == 7; clicked => { root.page = 7; } }
@@ -1042,6 +1054,43 @@ export component AppWindow inherits Window {
                 }
 
                 Card {
+                    min-height: 132px;
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            SectionTitle { text: root.label-diagnostics; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Text {
+                                text: root.failed-message == "" ? "No error reported" : root.failed-message;
+                                color: root.failed-message == "" ? Theme.muted : Theme.danger;
+                                font-size: 11px; overflow: elide; width: 280px;
+                                horizontal-alignment: right;
+                            }
+                            GhostButton { text: "Copy"; icon: Icons.copy; height: 30px; tooltip: "Copy the mode, listeners, lane, and last error"; clicked => { root.copy-diagnostics(); } }
+                        }
+                        GridLayout {
+                            spacing: 8px;
+                            Row {
+                                Stat { caption: "MODE"; value: root.mode-index == 0 ? "System proxy" : root.mode-index == 1 ? "TUN" : "Manual"; tint: Theme.text; }
+                                Stat { caption: "SOCKS"; value: root.socks-enabled ? root.socks-port + "" : "off"; }
+                                Stat { caption: "HTTP"; value: root.http-enabled ? root.http-port + "" : "off"; }
+                                Stat { caption: "MIXED"; value: root.mixed-enabled ? root.mixed-port + "" : "off"; }
+                                Stat { caption: "ENGINE"; value: root.engine-port == 0 ? "auto" : root.engine-port + ""; }
+                            }
+                        }
+                        Text {
+                            text: "Lane: " + root.lane-name + (root.lane-region == "" ? "" : " · " + root.lane-region) + (root.lane-city == "" ? "" : " / " + root.lane-city) + (root.engine == "" ? "" : "  ·  " + root.engine);
+                            color: Theme.muted; font-size: 11px; overflow: elide;
+                        }
+                        Text {
+                            text: "Assets: FERROX_ASSET_DIR, the executable directory, then ~/.config/ferrox and the app support directory; diagnostics live in the logs.";
+                            color: Theme.muted; font-size: 11px; wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Card {
                     min-height: 118px;
                     VerticalLayout {
                         padding: 18px; spacing: 10px;
@@ -1056,7 +1105,7 @@ export component AppWindow inherits Window {
                                 width: 180px; horizontal-alignment: right;
                                 vertical-alignment: center; overflow: elide;
                             }
-                            GhostButton { text: "Lane settings"; width: 116px; height: 30px; tooltip: "Edit the lane used by quick connect"; clicked => { root.page = 6; } }
+                            GhostButton { text: "Lane settings"; width: 116px; height: 30px; tooltip: "Open the lane editor used by quick connect"; clicked => { root.page = 8; } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
@@ -1445,6 +1494,13 @@ export component AppWindow inherits Window {
                     padding: 18px; spacing: 10px;
                     Text { text: "New rule"; color: Theme.text; font-size: 15px; font-weight: 700; }
                     Text { text: "Match traffic before it leaves the proxy."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    FieldLabel { text: "PRESETS"; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        GhostButton { text: "Block ads"; height: 28px; tooltip: "Block the geosite ads category"; clicked => { root.add-route({ kind: 5, value: "category-ads-all", action: 2 }); } }
+                        GhostButton { text: "Private"; height: 28px; tooltip: "Send private addresses direct"; clicked => { root.add-route({ kind: 4, value: "private", action: 1 }); } }
+                        GhostButton { text: "CN direct"; height: 28px; tooltip: "Send the CN geosite direct"; clicked => { root.add-route({ kind: 5, value: "cn", action: 1 }); } }
+                    }
                     FieldLabel { text: "MATCH"; }
                     ComboBox { vertical-stretch: 0; model: ["Domain", "Domain suffix", "Domain keyword", "IP CIDR", "GeoIP", "Geosite", "Port", "Process", "Network"]; current-index <=> root.route-kind; }
                     FieldLabel { text: "VALUE"; }
@@ -1594,6 +1650,10 @@ export component AppWindow inherits Window {
                                 tun-mtu: root.tun-mtu,
                                 socks-port: root.socks-port,
                                 http-port: root.http-port,
+                                mixed-port: root.mixed-port,
+                                socks-enabled: root.socks-enabled,
+                                http-enabled: root.http-enabled,
+                                mixed-enabled: root.mixed-enabled,
                                 engine-port: root.engine-port,
                                 allow-lan: root.allow-lan,
                                 proxy-username: root.proxy-username,
@@ -1664,12 +1724,20 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 5px;
                                     FieldLabel { text: "SOCKS PORT"; }
-                                    SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; }
+                                    SpinBox { width: 100%; value <=> root.socks-port; minimum: 0; maximum: 65535; enabled: root.socks-enabled; }
+                                    Toggle { text: "Enabled"; checked <=> root.socks-enabled; }
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
                                     FieldLabel { text: "HTTP PORT"; }
-                                    SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; }
+                                    SpinBox { width: 100%; value <=> root.http-port; minimum: 0; maximum: 65535; enabled: root.http-enabled; }
+                                    Toggle { text: "Enabled"; checked <=> root.http-enabled; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "MIXED PORT"; }
+                                    SpinBox { width: 100%; value <=> root.mixed-port; minimum: 0; maximum: 65535; enabled: root.mixed-enabled; }
+                                    Toggle { text: "Enabled"; checked <=> root.mixed-enabled; }
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
@@ -1738,99 +1806,6 @@ export component AppWindow inherits Window {
                                     spacing: 5px;
                                     FieldLabel { text: "UPDATE MANIFEST URL"; }
                                     LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.update-url; placeholder-text: "https://example.com/ferrox-version.txt"; }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Card {
-                    VerticalLayout {
-                        padding: 18px; spacing: 12px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: "Connection lane"; color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            GhostButton { text: "Refresh regions"; icon: Icons.refresh; height: 30px; tooltip: "Reload regions for the selected lane"; clicked => { root.fetch-lane-regions(root.lane-kind-index); } }
-                            PrimaryButton { text: "Apply lane"; height: 30px; clicked => { root.apply-lane(); } }
-                        }
-                        GridLayout {
-                            spacing: 12px;
-                            Row {
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "LANE"; }
-                                    ComboBox { vertical-stretch: 0;
-                                        width: 100%;
-                                        model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "WARP"];
-                                        current-index <=> root.lane-kind-index;
-                                        selected(value) => { root.fetch-lane-regions(root.lane-kind-index); }
-                                    }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "REGION / COUNTRY"; }
-                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.lane-region; placeholder-text: "US"; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "CITY"; }
-                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.lane-city; placeholder-text: "SFO"; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "AVAILABLE REGIONS"; }
-                                    ComboBox { vertical-stretch: 0;
-                                        width: 100%;
-                                        model: root.lane-regions;
-                                        selected(value) => { root.select-lane-region(value); }
-                                    }
-                                }
-                            }
-                            Row {
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "FOXY CARRIER"; }
-                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["auto", "h2", "h1", "h3"]; current-index <=> root.lane-carrier-index; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "WARP MODE"; }
-                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"]; current-index <=> root.lane-warp-mode-index; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "UDP VIA"; }
-                                    ComboBox { vertical-stretch: 0; width: 100%; model: ["Lane default", "direct", "block", "warp", "psiphon", "psiphon-cdn"]; current-index <=> root.lane-udp-index; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "CHAIN"; }
-                                    Toggle { text: "Through WARP"; checked <=> root.lane-chain-warp; }
-                                }
-                            }
-                            Row {
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "FOXY EMAIL"; }
-                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.foxy-email; placeholder-text: "you@example.com"; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "FOXY PASSWORD"; }
-                                    LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.foxy-password; input-type: password; placeholder-text: "password"; }
-                                }
-                                VerticalLayout {
-                                    spacing: 5px;
-                                    FieldLabel { text: "ACCOUNT"; }
-                                    PrimaryButton { width: 100%; text: "Save account"; clicked => { root.save-foxy-account(); } }
-                                }
-                                Text {
-                                    text: "Or paste a foxy link / config into Import.";
-                                    color: Theme.muted;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                    wrap: word-wrap;
                                 }
                             }
                         }
@@ -2199,6 +2174,199 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                         PrimaryButton { text: "Close"; clicked => { root.show-qr = false; } }
+                    }
+                }
+            }
+        }
+    }
+
+    // Lanes: the Android client's dedicated lane screen, with the same controls
+    // the settings card carries plus the quick-connect and Foxy actions.
+    if root.page == 8 : Rectangle {
+        x: root.sidebar-width; y: root.header-height; width: parent.width - root.sidebar-width; height: parent.height - root.header-height;
+        background: Theme.bg;
+        ScrollView {
+            VerticalLayout {
+                padding: 22px; spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 10px; cross-axis-alignment: center;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Connection lanes"; color: Theme.text; font-size: 15px; font-weight: 700; }
+                        Text { text: "Pick a free or account lane, tune its region, and chain WARP underneath it."; color: Theme.muted; font-size: 11px; }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    PrimaryButton {
+                        text: "Connect lane";
+                        icon: Icons.power;
+                        height: 36px;
+                        clicked => { root.quick-lane(root.lane-kind-index); }
+                    }
+                    GhostButton {
+                        text: "Apply";
+                        icon: Icons.check;
+                        height: 36px;
+                        tooltip: "Save the lane settings without connecting";
+                        clicked => { root.apply-lane(); }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            SectionTitle { text: "LANE"; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Text { text: "Current: " + root.lane-name; color: Theme.muted; font-size: 11px; }
+                        }
+                        GridLayout {
+                            spacing: 12px;
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "KIND"; }
+                                    ComboBox {
+                                        vertical-stretch: 0; width: 100%;
+                                        model: ["Profiles", "Foxy", "VeePN", "Psiphon", "Psiphon CDN", "WARP"];
+                                        current-index <=> root.lane-kind-index;
+                                        selected(value) => { root.fetch-lane-regions(root.lane-kind-index); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "REGION / COUNTRY"; }
+                                    LineEdit { height: 38px; text <=> root.lane-region; placeholder-text: "auto or a country code"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "AVAILABLE REGIONS"; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        ComboBox {
+                                            vertical-stretch: 0; horizontal-stretch: 1;
+                                            model: root.lane-regions;
+                                            selected(value) => { root.select-lane-region(value); }
+                                        }
+                                        GhostButton {
+                                            text: "Refresh";
+                                            height: 38px;
+                                            clicked => { root.fetch-lane-regions(root.lane-kind-index); }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "CITY"; }
+                                    LineEdit { height: 38px; text <=> root.lane-city; placeholder-text: "optional city"; }
+                                }
+                            }
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "CARRIER"; }
+                                    ComboBox {
+                                        vertical-stretch: 0; width: 100%;
+                                        model: ["auto", "h2", "h1", "h3"];
+                                        current-index <=> root.lane-carrier-index;
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "WARP MODE"; }
+                                    ComboBox {
+                                        vertical-stretch: 0; width: 100%;
+                                        model: ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"];
+                                        current-index <=> root.lane-warp-mode-index;
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "UDP VIA"; }
+                                    ComboBox {
+                                        vertical-stretch: 0; width: 100%;
+                                        model: ["Lane default", "direct", "block", "warp", "psiphon", "psiphon-cdn"];
+                                        current-index <=> root.lane-udp-index;
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "UNDERLAY"; }
+                                    Toggle { text: "Chain through WARP"; checked <=> root.lane-chain-warp; }
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.lane-kind-index == 0 ? "Profiles carries the selected profile; choose a lane to use a free or account path." : "Quick connect uses this lane's region, city, carrier, WARP mode, and UDP route.";
+                            color: Theme.muted; font-size: 11px; wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            SectionTitle { text: "SHORTCUTS"; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GhostButton { text: "WARP"; icon: Icons.bolt; width: 110px; clicked => { root.quick-lane(5); } }
+                            GhostButton { text: "Psiphon"; width: 116px; clicked => { root.quick-lane(3); } }
+                            GhostButton { text: "Psiphon CDN"; width: 138px; clicked => { root.quick-lane(4); } }
+                            GhostButton { text: "VeePN"; width: 108px; clicked => { root.quick-lane(2); } }
+                            GhostButton { text: "Foxy"; width: 104px; clicked => { root.quick-lane(1); } }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        SectionTitle { text: "WHAT EACH LANE DOES"; }
+                        Text { text: "Profiles carries the selected subscription profile over its own protocol."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                        Text { text: "WARP is the free Cloudflare tunnel; chain it under another lane to change the exit."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                        Text { text: "Psiphon dials the free SSH/OSSH network directly; Psiphon CDN front-loads the same network through a CDN front."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                        Text { text: "VeePN uses the free VeePN plane; Foxy signs in to your Foxy account, or resumes a pasted link."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                        Text { text: "A free lane listens on loopback only and never arms the system proxy; arm it from Home when you want the whole device."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+                    }
+                }
+
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            SectionTitle { text: "FOXY ACCOUNT"; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Text { text: "Optional; links and configs work without it."; color: Theme.muted; font-size: 11px; }
+                        }
+                        GridLayout {
+                            spacing: 12px;
+                            Row {
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "EMAIL"; }
+                                    LineEdit { height: 38px; text <=> root.foxy-email; placeholder-text: "name@example.com"; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
+                                    FieldLabel { text: "PASSWORD"; }
+                                    LineEdit { height: 38px; text <=> root.foxy-password; placeholder-text: "account password"; }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            GhostButton { text: "Save account"; width: 130px; clicked => { root.save-foxy-account(); } }
+                            GhostButton { text: "Use copied link"; width: 140px; clicked => { root.paste-foxy(); } }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+                        if root.foxy-text != "" : Text { text: root.foxy-text; color: Theme.muted; font-size: 11px; overflow: elide; }
                     }
                 }
             }

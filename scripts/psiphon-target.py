@@ -43,6 +43,27 @@ def chosen(log_path):
     return seen
 
 
+def last(log_path):
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    found = None
+    for address, protocol in re.findall(r"tunnel up via (\S+) (\S+)", text):
+        if (
+            protocol not in DIRECT_PROTOCOLS
+            and protocol not in MEEK_PROTOCOLS
+            and protocol not in UNSUPPORTED_PROTOCOLS
+        ):
+            continue
+        host, port = address.rsplit(":", 1)
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        found = (host, int(port), protocol)
+    return found
+
+
 def port(value):
     if not isinstance(value, int) or isinstance(value, bool):
         return 0
@@ -318,8 +339,21 @@ def selftest():
             ("192.0.2.17", 443, "FRONTED-MEEK-QUIC-OSSH"),
             ("192.0.2.18", 443, "QUIC-OSSH"),
         }
+        assert last(log) == ("192.0.2.18", 443, "QUIC-OSSH")
     finally:
         os.unlink(log)
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
+        handle.write(
+            "psiphon: tunnel up via 192.0.2.1:22 SSH\n"
+            "psiphon: tunnel up via 192.0.2.8:443 FRONTED-MEEK-OSSH\n"
+            "psiphon: tunnel up via 192.0.2.1:22 SSH\n"
+        )
+        repeated = handle.name
+    try:
+        assert last(repeated) == ("192.0.2.1", 22, "SSH")
+    finally:
+        os.unlink(repeated)
 
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "config.json")
@@ -369,20 +403,23 @@ def main():
     parser.add_argument("--state", required=True)
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
-    picked = chosen(args.log)
-    if not picked:
+    servers = chosen(args.log)
+    if not servers:
         print("psiphon-target: the native lane named no tunnel", file=sys.stderr)
         return 1
-    if len(picked) > 1:
+    if len(servers) > 1:
         named = ", ".join(
-            f"{host}:{port} {protocol}" for host, port, protocol in sorted(picked)
+            f"{host}:{port} {protocol}" for host, port, protocol in sorted(servers)
         )
         print(
-            f"psiphon-target: the native lane used more than one server ({named})",
+            f"psiphon-target: the native lane used more than one server ({named}); "
+            "pinning the last",
             file=sys.stderr,
         )
+    picked = last(args.log)
+    if picked is None:
+        print("psiphon-target: the native lane named no tunnel", file=sys.stderr)
         return 1
-    picked = next(iter(picked))
     if picked[2] in UNSUPPORTED_PROTOCOLS:
         print(
             f"psiphon-target: the native lane selected {picked[2]}, "
