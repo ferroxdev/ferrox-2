@@ -287,7 +287,7 @@ fn parse_pss(text: &str) -> Option<u64> {
 
 /// The tally, with how many of the process's tasks were read into it: one task is the leader alone,
 /// which is what a run's zero has to be told apart from.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn walked_io(pid: u32) -> Option<(Io, usize)> {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
     let mut total: Option<(Io, usize)> = None;

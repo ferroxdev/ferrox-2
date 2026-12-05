@@ -212,7 +212,8 @@ fn validate_first_chunk(turn: &Turn, prefix: usize) -> io::Result<()> {
         } else {
             turn.max_length
         };
-        let record = max.saturating_sub(prefix);
+        let record = super::protocol::Varint::try_from(max.saturating_sub(prefix))
+            .map_err(|_| invalid_input("padding record length exceeds a varint"))?;
         let first = if turn.write_chunk_min_length > 0 {
             turn.write_chunk_min_length
         } else if turn.write_chunk_length > 0 {
@@ -220,7 +221,7 @@ fn validate_first_chunk(turn: &Turn, prefix: usize) -> io::Result<()> {
         } else {
             PADDING_BUFFER_LENGTH
         };
-        let header = varint_size(record as super::protocol::Varint);
+        let header = varint_size(record);
         if first < header {
             return Err(invalid_input(format!(
                 "first chunk {first} cannot hold a {header}-byte record header"
@@ -229,8 +230,10 @@ fn validate_first_chunk(turn: &Turn, prefix: usize) -> io::Result<()> {
         return Ok(());
     }
     for (index, variant) in turn.variants.iter().enumerate() {
-        let record = variant_length(variant).saturating_sub(prefix);
-        let header = varint_size(record as super::protocol::Varint);
+        let record =
+            super::protocol::Varint::try_from(variant_length(variant).saturating_sub(prefix))
+                .map_err(|_| invalid_input("padding record length exceeds a varint"))?;
+        let header = varint_size(record);
         let (chunks, _) = trim_prefix(variant, prefix)?;
         let first = chunks.first().copied().unwrap_or(0);
         if first < header {
