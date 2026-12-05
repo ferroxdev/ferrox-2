@@ -103,7 +103,9 @@ impl DeviceConfig {
         let mtu = match settings.get("mtu").and_then(Json::as_u32) {
             None | Some(0) => DEFAULT_MTU,
             Some(mtu) if mtu > u32::from(u16::MAX) => {
-                return Err("wireguard: `mtu` is past the packet path's 65535-byte ceiling".to_owned());
+                return Err(
+                    "wireguard: `mtu` is past the packet path's 65535-byte ceiling".to_owned(),
+                );
             }
             Some(mtu) => mtu as usize,
         };
