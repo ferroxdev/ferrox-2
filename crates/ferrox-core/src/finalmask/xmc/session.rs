@@ -715,4 +715,21 @@ mod tests {
         .expect_err("mismatched pair");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn a_public_key_that_cannot_fit_the_login_challenge_is_rejected() {
+        let key = derive_rsa_key("shared-password").expect("key");
+        let error = Config::new(
+            vec![profile("SignedUser")],
+            "shared-password".to_owned(),
+            "example.test".to_owned(),
+            private_key_der(&key).expect("private"),
+            vec![
+                0u8;
+                usize::try_from(crate::finalmask::xmc::protocol::MAX_BYTES_LENGTH).expect("limit")
+            ],
+        )
+        .expect_err("public key too long");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
 }
