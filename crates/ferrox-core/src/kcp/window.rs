@@ -464,45 +464,18 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"hello");
         let mut emitted = Vec::new();
-        w.flush(
-            0,
-            100,
-            16,
-            0,
-            0,
-            Some(u32::MAX),
-            SegmentOption::NONE,
-            &mut |s| {
-                emitted.push(s.to_vec());
-            },
-        );
+        w.flush(0, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |s| {
+            emitted.push(s.to_vec());
+        });
         assert_eq!(emitted.len(), 1);
         emitted.clear();
-        w.flush(
-            50,
-            100,
-            16,
-            0,
-            0,
-            Some(u32::MAX),
-            SegmentOption::NONE,
-            &mut |s| {
-                emitted.push(s.to_vec());
-            },
-        );
+        w.flush(50, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |s| {
+            emitted.push(s.to_vec());
+        });
         assert_eq!(emitted.len(), 0);
-        w.flush(
-            100,
-            100,
-            16,
-            0,
-            0,
-            Some(u32::MAX),
-            SegmentOption::NONE,
-            &mut |s| {
-                emitted.push(s.to_vec());
-            },
-        );
+        w.flush(100, 100, 16, 0, 0, None, SegmentOption::NONE, &mut |s| {
+            emitted.push(s.to_vec());
+        });
         assert_eq!(emitted.len(), 1);
     }
 
@@ -549,7 +522,7 @@ mod tests {
                 16,
                 0,
                 0,
-                Some(u32::MAX),
+                None,
                 SegmentOption::NONE,
                 &mut |segment| {
                     out.push(seg_number(segment));
@@ -581,7 +554,7 @@ mod tests {
                 64,
                 0,
                 0,
-                Some(u32::MAX),
+                None,
                 SegmentOption::NONE,
                 &mut |_| {},
             );
@@ -610,7 +583,7 @@ mod tests {
                 64,
                 0,
                 0,
-                Some(u32::MAX),
+                None,
                 SegmentOption::NONE,
                 &mut |_| {},
             );
@@ -643,7 +616,7 @@ mod tests {
                 64,
                 0,
                 0,
-                Some(u32::MAX),
+                None,
                 SegmentOption::NONE,
                 &mut |segment| {
                     live.push((seg_number(segment), seg_payload(segment).to_vec()));
@@ -733,7 +706,7 @@ mod tests {
             16,
             0x0102,
             9,
-            Some(u32::MAX),
+            None,
             SegmentOption::NONE,
             &mut |s| {
                 seen.push((s.as_ptr() as usize, s.as_ptr() as usize + s.len(), s.len()));
@@ -821,7 +794,7 @@ mod tests {
             16,
             0,
             1,
-            Some(u32::MAX),
+            None,
             SegmentOption::NONE,
             &mut |_| {
                 emitted += 1;
@@ -838,16 +811,7 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"one");
         w.push(2, b"two");
-        w.flush(
-            0,
-            100,
-            1,
-            0,
-            0,
-            Some(u32::MAX),
-            SegmentOption::NONE,
-            &mut |_| {},
-        );
+        w.flush(0, 100, 1, 0, 0, None, SegmentOption::NONE, &mut |_| {});
         assert_eq!(w.total_in_flight, 1);
         w.clear(2);
         assert_eq!(w.len(), 1);
@@ -862,16 +826,7 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"one");
         w.push(2, b"two");
-        w.flush(
-            0,
-            100,
-            1,
-            0,
-            0,
-            Some(u32::MAX),
-            SegmentOption::NONE,
-            &mut |_| {},
-        );
+        w.flush(0, 100, 1, 0, 0, None, SegmentOption::NONE, &mut |_| {});
         assert_eq!(w.total_in_flight, 1);
         assert!(w.remove(2));
         assert_eq!(
