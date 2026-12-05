@@ -203,8 +203,11 @@ mod tests {
         let second = bucket.account(1000);
         assert!(first >= Duration::from_millis(999), "got {first:?}");
         assert!(second >= Duration::from_millis(999), "got {second:?}");
+        let expected = (first_last + second)
+            .checked_sub(Duration::from_millis(1))
+            .expect("the reservation ends after the clock starts");
         assert!(
-            bucket.last >= (first_last + second).saturating_sub(Duration::from_millis(1)),
+            bucket.last >= expected,
             "the second reservation must start where the first ended"
         );
     }
