@@ -193,11 +193,12 @@ mod linux {
         Ok(UdpSocket::from(socket))
     }
 
-    /// The bytes one control message may copy: its declared payload.
-    fn cmsg_size(cmsg_len: usize, offset: usize, _available: usize) -> usize {
+    /// The bytes one control message may copy: its declared payload, never past the control buffer.
+    fn cmsg_size(cmsg_len: usize, offset: usize, available: usize) -> usize {
         cmsg_len
             .saturating_sub(offset)
             .min(size_of::<libc::sockaddr_storage>())
+            .min(available)
     }
 
     pub(crate) fn receive_original(

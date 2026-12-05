@@ -176,6 +176,16 @@ impl Framing {
     }
 }
 
+/// The packet length in one framed read: `None` at end of file, `Some(0)` for a frame that carried no packet.
+#[cfg(unix)]
+const fn framed_payload(n: usize, head: usize) -> Option<usize> {
+    if n == 0 {
+        None
+    } else {
+        Some(n.saturating_sub(head))
+    }
+}
+
 pub(crate) fn is_device(protocol: &str) -> bool {
     matches!(protocol, "tun" | "utun" | "wintun" | "tun2socks")
 }
@@ -1279,7 +1289,11 @@ impl Device {
                     }
                     return Err(error);
                 }
-                return Ok((n as usize).saturating_sub(head));
+                match framed_payload(n as usize, head) {
+                    None => return Ok(0),
+                    Some(0) => {}
+                    Some(len) => return Ok(len),
+                }
             }
         }
         #[cfg(not(unix))]

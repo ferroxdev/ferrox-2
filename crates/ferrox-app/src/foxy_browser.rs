@@ -139,9 +139,7 @@ fn open_command(url: &str) -> Command {
     let mut command = if cfg!(target_os = "macos") {
         Command::new("open")
     } else if cfg!(target_os = "windows") {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        return command;
+        Command::new("explorer")
     } else {
         Command::new("xdg-open")
     };
