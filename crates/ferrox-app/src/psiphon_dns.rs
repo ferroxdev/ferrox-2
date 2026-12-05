@@ -1256,6 +1256,7 @@ impl CasingBits {
         upper
     }
 
+    #[cfg(test)]
     fn consumed(&self) -> usize {
         self.at * 8 - usize::from(self.left)
     }

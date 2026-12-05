@@ -121,35 +121,29 @@ fn unshift_scalar(datagram: &mut [u8], shift: usize, key: &[u8; WIDTH]) -> usize
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::{STEP, WIDTH};
-    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
+    use std::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
 
     #[target_feature(enable = "sse2")]
     pub(super) unsafe fn encrypt(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
-        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast::<__m128i>()) };
-        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast::<__m128i>()) };
+        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast()) };
         let mut at = 0usize;
         while at + WIDTH <= src.len() {
-            let low = unsafe { _mm_loadu_si128(src.as_ptr().add(at).cast::<__m128i>()) };
-            let high = unsafe { _mm_loadu_si128(src.as_ptr().add(at + STEP).cast::<__m128i>()) };
+            let low = unsafe { _mm_loadu_si128(src.as_ptr().add(at).cast()) };
+            let high = unsafe { _mm_loadu_si128(src.as_ptr().add(at + STEP).cast()) };
             unsafe {
+                _mm_storeu_si128(dst.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
                 _mm_storeu_si128(
-                    dst.as_mut_ptr().add(at).cast::<__m128i>(),
-                    _mm_xor_si128(low, key0),
-                );
-                _mm_storeu_si128(
-                    dst.as_mut_ptr().add(at + STEP).cast::<__m128i>(),
+                    dst.as_mut_ptr().add(at + STEP).cast(),
                     _mm_xor_si128(high, key1),
                 );
             }
             at += WIDTH;
         }
         if at + STEP <= src.len() {
-            let low = unsafe { _mm_loadu_si128(src.as_ptr().add(at).cast::<__m128i>()) };
+            let low = unsafe { _mm_loadu_si128(src.as_ptr().add(at).cast()) };
             unsafe {
-                _mm_storeu_si128(
-                    dst.as_mut_ptr().add(at).cast::<__m128i>(),
-                    _mm_xor_si128(low, key0),
-                );
+                _mm_storeu_si128(dst.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
             }
             at += STEP;
         }
@@ -161,31 +155,25 @@ mod x86 {
 
     #[target_feature(enable = "sse2")]
     pub(super) unsafe fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
-        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast::<__m128i>()) };
-        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast::<__m128i>()) };
+        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast()) };
         let mut at = 0usize;
         while at + WIDTH <= bytes.len() {
-            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast::<__m128i>()) };
-            let high = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at + STEP).cast::<__m128i>()) };
+            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
+            let high = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at + STEP).cast()) };
             unsafe {
+                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
                 _mm_storeu_si128(
-                    bytes.as_mut_ptr().add(at).cast::<__m128i>(),
-                    _mm_xor_si128(low, key0),
-                );
-                _mm_storeu_si128(
-                    bytes.as_mut_ptr().add(at + STEP).cast::<__m128i>(),
+                    bytes.as_mut_ptr().add(at + STEP).cast(),
                     _mm_xor_si128(high, key1),
                 );
             }
             at += WIDTH;
         }
         if at + STEP <= bytes.len() {
-            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast::<__m128i>()) };
+            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
             unsafe {
-                _mm_storeu_si128(
-                    bytes.as_mut_ptr().add(at).cast::<__m128i>(),
-                    _mm_xor_si128(low, key0),
-                );
+                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
             }
             at += STEP;
         }
@@ -198,33 +186,29 @@ mod x86 {
     #[target_feature(enable = "sse2")]
     pub(super) unsafe fn unshift(datagram: &mut [u8], shift: usize, key: &[u8; WIDTH]) -> usize {
         let payload = datagram.len().saturating_sub(shift);
-        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast::<__m128i>()) };
-        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast::<__m128i>()) };
+        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast()) };
         let mut at = 0usize;
         while at + WIDTH <= payload {
-            let low =
-                unsafe { _mm_loadu_si128(datagram.as_ptr().add(at + shift).cast::<__m128i>()) };
-            let high = unsafe {
-                _mm_loadu_si128(datagram.as_ptr().add(at + STEP + shift).cast::<__m128i>())
-            };
+            let low = unsafe { _mm_loadu_si128(datagram.as_ptr().add(at + shift).cast()) };
+            let high = unsafe { _mm_loadu_si128(datagram.as_ptr().add(at + STEP + shift).cast()) };
             unsafe {
                 _mm_storeu_si128(
-                    datagram.as_mut_ptr().add(at).cast::<__m128i>(),
+                    datagram.as_mut_ptr().add(at).cast(),
                     _mm_xor_si128(low, key0),
                 );
                 _mm_storeu_si128(
-                    datagram.as_mut_ptr().add(at + STEP).cast::<__m128i>(),
+                    datagram.as_mut_ptr().add(at + STEP).cast(),
                     _mm_xor_si128(high, key1),
                 );
             }
             at += WIDTH;
         }
         if at + STEP <= payload {
-            let low =
-                unsafe { _mm_loadu_si128(datagram.as_ptr().add(at + shift).cast::<__m128i>()) };
+            let low = unsafe { _mm_loadu_si128(datagram.as_ptr().add(at + shift).cast()) };
             unsafe {
                 _mm_storeu_si128(
-                    datagram.as_mut_ptr().add(at).cast::<__m128i>(),
+                    datagram.as_mut_ptr().add(at).cast(),
                     _mm_xor_si128(low, key0),
                 );
             }
