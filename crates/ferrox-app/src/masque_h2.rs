@@ -112,6 +112,7 @@ pub(crate) struct DeadlineStream {
     read_wait: std::cell::Cell<Duration>,
     armed: std::cell::Cell<Duration>,
     landed: std::cell::Cell<bool>,
+    wrote: std::cell::Cell<bool>,
     read_tight: std::cell::Cell<bool>,
     write_tight: std::cell::Cell<bool>,
 }
@@ -124,6 +125,7 @@ impl DeadlineStream {
             read_wait: std::cell::Cell::new(HANDSHAKE),
             armed: std::cell::Cell::new(HANDSHAKE),
             landed: std::cell::Cell::new(false),
+            wrote: std::cell::Cell::new(false),
             read_tight: std::cell::Cell::new(false),
             write_tight: std::cell::Cell::new(false),
         }
@@ -159,8 +161,8 @@ impl DeadlineStream {
                 if self.read_tight.replace(false) {
                     self.io.set_read_until(None);
                 }
-                // A read that landed bytes is a burst: the stack's reply is one hop behind it, so the next read waits the tail rather than the idle wait.
-                let want = if self.landed.get() {
+                // A read that landed bytes is a burst, and a write burst is egress still draining: either way the next read waits the tail rather than the idle wait.
+                let want = if self.landed.get() || self.wrote.get() {
                     self.read_wait.get().min(READ_TAIL)
                 } else {
                     self.read_wait.get()
@@ -218,7 +220,11 @@ impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.prepare_read()?;
         let read = self.io.read(buf);
-        self.landed.set(matches!(&read, Ok(n) if *n > 0));
+        let landed = matches!(&read, Ok(n) if *n > 0);
+        self.landed.set(landed);
+        if !landed {
+            self.wrote.set(false);
+        }
         read
     }
 }
@@ -226,7 +232,9 @@ impl Read for DeadlineStream {
 impl Write for DeadlineStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.prepare_write()?;
-        self.io.write(buf)
+        let written = self.io.write(buf);
+        self.wrote.set(matches!(&written, Ok(n) if *n > 0));
+        written
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -2710,6 +2718,35 @@ mod tests {
             "the burst's tail timed out"
         );
         assert_eq!(stream.armed(), READ_TAIL, "a burst parks on the tail");
+        assert!(stream.read(&mut idle).is_err(), "the idle read timed out");
+        assert_eq!(
+            stream.armed(),
+            READ_WAIT,
+            "a timeout restores the idle wait"
+        );
+        let _ = peer.join();
+    }
+
+    /// The server's downlink is written, not read, so a write burst must arm the tail too: a quiet peer must not put the egress back on the idle wait.
+    #[test]
+    fn a_write_burst_arms_the_tail_so_egress_keeps_draining() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let address = listener.local_addr().expect("an address");
+        let peer = std::thread::spawn(move || {
+            let stream = TcpStream::connect(address).expect("connects");
+            std::thread::sleep(Duration::from_millis(500));
+            drop(stream);
+        });
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut stream = DeadlineStream::new(stream.into(), Deadline::default());
+        stream.set_read_timeout(Some(READ_WAIT));
+        stream.write_all(&[7; 4]).expect("the burst");
+        let mut idle = [0u8; 4];
+        assert!(
+            stream.read(&mut idle).is_err(),
+            "the burst's tail timed out"
+        );
+        assert_eq!(stream.armed(), READ_TAIL, "a write burst parks on the tail");
         assert!(stream.read(&mut idle).is_err(), "the idle read timed out");
         assert_eq!(
             stream.armed(),
