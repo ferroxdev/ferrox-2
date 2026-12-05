@@ -4251,8 +4251,8 @@ mod noise_lookup_cost {
     fn the_quic_noise_name_costs_the_comparison_not_the_fold() {
         for name in ["", " OFF ", "Light", "GFW", "aggressive", "heavy", "other"] {
             assert_eq!(
-                code(QuicNoise::lookup(name)),
-                code(lookup_old(name)),
+                code(QuicNoise::lookup(name).as_ref()),
+                code(lookup_old(name).as_ref()),
                 "{name}"
             );
         }
