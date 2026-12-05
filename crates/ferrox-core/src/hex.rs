@@ -57,7 +57,7 @@ mod x86 {
                 let second = _mm_loadu_si128(text.as_ptr().add(at + 16).cast());
                 let (low, first_valid) = nibbles(first);
                 let (high, second_valid) = nibbles(second);
-                if (_mm_movemask_epi8(first_valid) & _mm_movemask_epi8(second_valid)) != -1 {
+                if (_mm_movemask_epi8(first_valid) & _mm_movemask_epi8(second_valid)) != 0xFFFF {
                     break;
                 }
                 let low = _mm_packus_epi16(
