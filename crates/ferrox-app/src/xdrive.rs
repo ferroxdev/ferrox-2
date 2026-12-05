@@ -3772,7 +3772,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
         {
             text = rest;
         }
-        let text = text.strip_prefix('+').unwrap_or(text);
+        let text = text.strip_prefix(b"+").unwrap_or(text);
         if text.is_empty() {
             return None;
         }
