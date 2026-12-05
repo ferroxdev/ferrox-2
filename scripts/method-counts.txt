@@ -1396,6 +1396,13 @@ engine-config strategy-spelling-allocations 0 ferrox-app-lint::tests::a_strategy
 engine-config syscalls-per-megabyte UNBLESSED scripts/count-ops.sh
 engine-config user-space-copies-per-megabyte UNBLESSED no copy checker yet
 engine-config seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)
+
+# --- custom tunnel MTU -------------------------------------------------------
+engine-mtu ops-retired-instructions UNBLESSED scripts/count-ops.sh
+engine-mtu mtu-clamp-cases 7 ferrox-app-proxy::tests::the_tun_spec_clamps_a_named_mtu_to_the_reference_range
+engine-mtu syscalls-per-megabyte UNBLESSED scripts/count-ops.sh
+engine-mtu user-space-copies-per-megabyte UNBLESSED no copy checker yet
+engine-mtu seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)
 hex ops-retired-instructions UNBLESSED scripts/count-ops.sh
 hex syscalls-per-encode UNBLESSED scripts/count-ops.sh
 hex staging-copies-per-byte UNBLESSED not measured

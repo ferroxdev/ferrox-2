@@ -433,6 +433,8 @@ pub struct Settings {
     pub system_proxy: bool,
     pub tun: bool,
     pub tun_exclude: Vec<String>,
+    /// The tunnel MTU; zero keeps the engine's automatic value.
+    pub tun_mtu: u16,
     pub local_socks_port: u16,
     pub local_http_port: u16,
     pub engine_socks_port: u16,
@@ -463,6 +465,7 @@ impl Default for Settings {
             system_proxy: false,
             tun: false,
             tun_exclude: Vec::new(),
+            tun_mtu: 0,
             local_socks_port: 10808,
             local_http_port: 10809,
             engine_socks_port: 0,

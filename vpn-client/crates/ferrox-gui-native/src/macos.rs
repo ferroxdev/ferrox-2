@@ -2,6 +2,7 @@
 //! frontend uses. A sidebar switches between seven panels; an event thread wakes
 //! the main loop, so an idle window costs no timer ticks.
 
+use ferrox_client::config::normalize_tun_mtu;
 use ferrox_client::model::{
     ConnectionState, FoxyAccount, LaneKind, LaneSettings, Language, LogLevel, Profile, ProxyMode,
     RouteAction, RouteKind, RoutingRule, Settings, Subscription, SubscriptionFormat, Theme,
@@ -78,6 +79,7 @@ struct ControllerIvars {
     socks_port: Retained<NSTextField>,
     http_port: Retained<NSTextField>,
     tun_exclude: Retained<NSTextField>,
+    tun_mtu: Retained<NSTextField>,
     latency_url: Retained<NSTextField>,
     dns_servers: Retained<NSTextField>,
     dns_doh: Retained<NSTextField>,
@@ -466,6 +468,15 @@ define_class!(
             settings.latency_url = self.ivars().latency_url.stringValue().to_string();
             settings.tun_exclude =
                 split_list(&self.ivars().tun_exclude.stringValue().to_string());
+            if let Ok(mtu) = self
+                .ivars()
+                .tun_mtu
+                .stringValue()
+                .to_string()
+                .parse::<u16>()
+            {
+                settings.tun_mtu = normalize_tun_mtu(mtu);
+            }
             settings.autostart = self.ivars().autostart.state() == NSControlStateValueOn;
             settings.start_minimized =
                 self.ivars().start_minimized.state() == NSControlStateValueOn;
@@ -1674,8 +1685,16 @@ impl Controller {
         tun_exclude_label.setFrame(rect(20.0, 344.0, 400.0, 16.0));
         tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tun_exclude.setFrame(rect(20.0, 318.0, 860.0, 26.0));
+        tun_exclude.setFrame(rect(20.0, 318.0, 620.0, 26.0));
         tun_exclude.setPlaceholderString(Some(&NSString::from_str("192.168.0.0/16, 10.0.0.0/8")));
+
+        let tun_mtu_label =
+            NSTextField::labelWithString(&NSString::from_str("TUN MTU (0 = AUTO)"), mtm);
+        tun_mtu_label.setFrame(rect(660.0, 344.0, 220.0, 16.0));
+        tun_mtu_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let tun_mtu = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
+        tun_mtu.setFrame(rect(660.0, 318.0, 120.0, 26.0));
+        tun_mtu.setPlaceholderString(Some(&NSString::from_str("0")));
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
         socks_label.setFrame(rect(20.0, 400.0, 140.0, 16.0));
@@ -2048,6 +2067,8 @@ impl Controller {
         settings_panel.addSubview(&tun);
         settings_panel.addSubview(&tun_exclude_label);
         settings_panel.addSubview(&tun_exclude);
+        settings_panel.addSubview(&tun_mtu_label);
+        settings_panel.addSubview(&tun_mtu);
         settings_panel.addSubview(&socks_label);
         settings_panel.addSubview(&socks_port);
         settings_panel.addSubview(&http_label);
@@ -2140,6 +2161,7 @@ impl Controller {
             socks_port,
             http_port,
             tun_exclude,
+            tun_mtu,
             latency_url,
             dns_servers: plain_field,
             dns_doh: https_field,
@@ -2605,6 +2627,9 @@ impl Controller {
                 self.ivars()
                     .tun_exclude
                     .setStringValue(&NSString::from_str(&settings.tun_exclude.join(", ")));
+                self.ivars()
+                    .tun_mtu
+                    .setStringValue(&NSString::from_str(&settings.tun_mtu.to_string()));
                 self.ivars()
                     .dns_servers
                     .setStringValue(&NSString::from_str(&settings.dns.servers.join(", ")));
