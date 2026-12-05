@@ -1787,7 +1787,7 @@ mod tests {
             )
         };
         assert_eq!(rc, 0, "the option is readable");
-        assert_eq!(value, i32::from_ne_bytes(index.to_be_bytes()));
+        assert_eq!(value, i32::try_from(index).expect("an index fits"));
     }
 
     /// A DNS transport with a `dialerProxy` dials through that outbound, so a missing handler is
