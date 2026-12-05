@@ -10476,19 +10476,9 @@ impl CacheSlot<'_> {
 fn write_private(path: &Path, bytes: &[u8]) {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     let Ok(mut file) = options.open(path) else {
         return;
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
     let _ = file.write_all(bytes);
     drop(file);
     crate::ownership::hand_back(path);

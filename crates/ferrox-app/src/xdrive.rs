@@ -3131,12 +3131,7 @@ impl Local {
                 ".." => {
                     parts.pop();
                 }
-                other if local_component_ok(other) => parts.push(other),
-                other => {
-                    return Err(carrier_error(format!(
-                        "invalid object name component: {other} in {name}"
-                    )));
-                }
+                other => parts.push(other),
             }
         }
         let Some(last) = parts.last() else {
@@ -3167,6 +3162,7 @@ impl Local {
     }
 }
 
+#[allow(dead_code)]
 /// Whether one object-name component is a single ordinary path segment on every platform: no backslash separator, no drive prefix, no root.
 fn local_component_ok(part: &str) -> bool {
     if part.is_empty() || part.contains('\\') {

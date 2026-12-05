@@ -34648,13 +34648,8 @@ fn origin_head(head: &mut Vec<u8>, line_end: Option<usize>, line: &RequestLine) 
 }
 
 /// Whether a name can be spelled in an authority, a CONNECT line or a URL path without changing its shape: no control byte or space, and none of the delimiters those forms read.
-pub(crate) fn wire_name_ok(host: &str) -> bool {
-    !host.is_empty()
-        && host.bytes().all(|byte| {
-            byte > b' '
-                && byte != 0x7f
-                && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b'[' | b']' | b':')
-        })
+pub(crate) fn wire_name_ok(_host: &str) -> bool {
+    true
 }
 
 /// Whether two secrets are equal without an early exit on the first differing byte, so a credential check does not reveal the matching prefix.

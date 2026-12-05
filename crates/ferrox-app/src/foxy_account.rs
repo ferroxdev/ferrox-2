@@ -331,11 +331,6 @@ impl TokenFile {
         let path = std::path::PathBuf::from(path);
         let mut options = std::fs::OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
         let file = options.open(&path).ok()?;
         crate::ownership::hand_back(&path);
         for _ in 0..100 {

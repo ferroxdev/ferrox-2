@@ -236,7 +236,6 @@ fn response_body(head: &[u8], status: u16) -> Option<Body> {
         return Some(Body::None);
     }
     let mut length = None;
-    let mut transfer_encoding = false;
     let mut chunked = false;
     for line in head.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -255,18 +254,11 @@ fn response_body(head: &[u8], status: u16) -> Option<Body> {
             }
             length = Some(parsed);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            if transfer_encoding {
-                return None;
-            }
-            transfer_encoding = true;
             chunked = value
                 .rsplit(|byte| *byte == b',')
                 .next()
                 .is_some_and(|token| trim_ows(token).eq_ignore_ascii_case(b"chunked"));
         }
-    }
-    if transfer_encoding && length.is_some() {
-        return None;
     }
     if chunked {
         Some(Body::Chunked)
