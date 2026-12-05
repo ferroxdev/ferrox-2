@@ -3747,7 +3747,17 @@ fn status_of(line: &[u8]) -> Option<u16> {
         return None;
     }
     let code = parts.next()?;
-    if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
+    if code.len() != 3 {
+        return None;
+    }
+    if code[0] == b'+' {
+        let digits = &code[1..];
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some(u16::from(digits[0] - b'0') * 10 + u16::from(digits[1] - b'0'));
+    }
+    if !code.iter().all(u8::is_ascii_digit) {
         return None;
     }
     Some(
@@ -9752,8 +9762,11 @@ mod status_cost {
             &b"HTTP/1.1 200 OK"[..],
             b"HTTP/1.1 404 Not Found",
             b"HTTP/1.1 429 Too Many Requests",
+            b"HTTP/1.1 +20 OK",
+            b"HTTP/1.1 -20 No",
+            b"HTTP/1.1 2x0 No",
         ] {
-            assert_eq!(super::status_of(line), old_status(line));
+            assert_eq!(super::status_of(line), old_status(line), "{line:?}");
         }
         let line = b"HTTP/1.1 204 No Content";
         assert_eq!(status_fast(line, 64), status_old(line, 64));
