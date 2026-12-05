@@ -578,7 +578,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn encode_scalar(bytes: &[u8], out: *mut u8) -> usize {
+    fn encode_table_kernel(bytes: &[u8], out: *mut u8) -> usize {
         for (index, &byte) in bytes.iter().enumerate() {
             // SAFETY: the caller reserved two octets per byte, and PAIRS holds 512.
             unsafe {
@@ -610,7 +610,7 @@ mod tests {
         let mut out = vec![0u8; bytes.len() * 2];
         let mut total = 0usize;
         for _ in 0..rounds {
-            let written = encode_scalar(std::hint::black_box(bytes), out.as_mut_ptr());
+            let written = encode_table_kernel(std::hint::black_box(bytes), out.as_mut_ptr());
             // SAFETY: the kernel wrote `written` octets.
             let out = unsafe { std::slice::from_raw_parts(out.as_ptr(), written) };
             total = total.wrapping_add(sample(out));

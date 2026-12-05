@@ -588,6 +588,6 @@ carrier-foxy  foxy_challenge::proof_of_work_cost::the_proof_of_work_compresses_t
 hex  hex::tests::the_decode_kernel_costs_the_nibble_table  ferrox_core::hex::x86::decode_prefix
 hex  hex::tests::the_decode_kernel_costs_the_nibble_table  ferrox_core::hex::tests::decode_scalar
 hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::x86::encode_prefix_avx2
-hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::tests::encode_scalar
+hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::tests::encode_table_kernel
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_fast
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_old
