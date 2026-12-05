@@ -3042,9 +3042,12 @@ impl Hopper {
             } else {
                 "0.0.0.0:0"
             };
-            if self.local
-                && let Ok(sock) = bind_datagram_plain(bind)
-            {
+            let rebind = self.local
+                || state
+                    .current
+                    .local_addr()
+                    .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6());
+            if rebind && let Ok(sock) = bind_datagram_plain(bind) {
                 self.apply_timeout(&sock);
                 let linger = now + Duration::from_millis(HOP_LINGER);
                 let left = std::mem::replace(&mut state.current, Arc::new(sock));

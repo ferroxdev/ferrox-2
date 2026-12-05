@@ -260,8 +260,13 @@ impl Inner {
                 remote.set_port(self.spec.remote_ports[index]);
             }
         }
-        if self.spec.local {
-            if let Ok(sock) = bind_socket(&self.bind) {
+        let rebind = self.spec.local
+            || state
+                .current
+                .local_addr()
+                .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6());
+        if rebind {
+            if let Ok(sock) = bind_socket(&bind_for(&self.bind, remote.ip())) {
                 if self.connected.load(Ordering::Relaxed) {
                     let _ = sock.connect(remote);
                 }
@@ -284,7 +289,7 @@ impl Inner {
                 return;
             }
         }
-        if self.connected.load(Ordering::Relaxed) && !self.spec.local {
+        if self.connected.load(Ordering::Relaxed) && !rebind {
             let _ = state.current.connect(remote);
         }
         state.remote = remote;
@@ -297,6 +302,14 @@ fn bind_socket(bind: &str) -> io::Result<UdpSocket> {
     sock.set_read_timeout(Some(READ_WAIT))?;
     sock.set_write_timeout(Some(READ_WAIT))?;
     Ok(sock)
+}
+
+fn bind_for(bind: &str, ip: IpAddr) -> String {
+    match bind.parse::<SocketAddr>() {
+        Ok(local) if local.is_ipv6() == ip.is_ipv6() => bind.to_owned(),
+        _ if ip.is_ipv6() => "[::]:0".to_owned(),
+        _ => "0.0.0.0:0".to_owned(),
+    }
 }
 
 /// A client datagram socket whose destination and/or source moves.
@@ -332,7 +345,6 @@ impl Hop {
             |local| SocketAddr::new(local.ip(), 0).to_string(),
         );
         let connected = sock.peer_addr().is_ok();
-        let sock = Arc::new(sock);
         let mut remote = remote;
         if spec.remote || spec.remote_once {
             if !spec.remote_ips.is_empty() {
@@ -344,6 +356,14 @@ impl Hop {
                 remote.set_port(spec.remote_ports[index]);
             }
         }
+        let mut sock = sock;
+        if sock
+            .local_addr()
+            .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6())
+        {
+            sock = bind_socket(&bind_for(&bind, remote.ip()))?;
+        }
+        let sock = Arc::new(sock);
         if connected {
             let _ = sock.connect(remote);
         }
@@ -462,6 +482,22 @@ mod tests {
         assert!(IpPrefix::parse("10.0.0.0/33").is_none());
         assert!(IpPrefix::parse("not-an-ip").is_none());
         assert!(IpPrefix::parse("2001:db8::/129").is_none());
+    }
+
+    #[test]
+    fn a_hop_binds_the_family_the_destination_names() {
+        assert_eq!(
+            bind_for("127.0.0.1:0", IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            "[::]:0"
+        );
+        assert_eq!(
+            bind_for("[::1]:0", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "0.0.0.0:0"
+        );
+        assert_eq!(
+            bind_for("127.0.0.1:0", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "127.0.0.1:0"
+        );
     }
 
     #[test]
