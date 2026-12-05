@@ -1050,7 +1050,7 @@ impl<S: Stream> Session<S> {
         } else {
             signed.to_vec()
         };
-        verify_signature(leaf, scheme, &content, signature)
+        verify_signature(leaf, scheme, &content, signature, tls13)
     }
 
     /// Appends ciphertext while keeping the initialised-tail watermark honest across a move.
@@ -2535,14 +2535,24 @@ fn verify_signature(
     scheme: u16,
     content: &[u8],
     signature: &[u8],
+    tls13: bool,
 ) -> Result<(), TlsError> {
     let key = subject_public_key(leaf)?;
     let algorithm: &'static dyn ring::signature::VerificationAlgorithm = match scheme {
-        0x0403 | 0x0503 if key.algorithm == OID_EC => match (key.key.len(), scheme) {
-            (65, 0x0403) => &ring::signature::ECDSA_P256_SHA256_ASN1,
-            (65, 0x0503) => &ring::signature::ECDSA_P256_SHA384_ASN1,
-            (97, 0x0403) => &ring::signature::ECDSA_P384_SHA256_ASN1,
-            (97, 0x0503) => &ring::signature::ECDSA_P384_SHA384_ASN1,
+        0x0403 if key.algorithm == OID_EC && tls13 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+        0x0503 if key.algorithm == OID_EC && tls13 => &ring::signature::ECDSA_P384_SHA384_ASN1,
+        0x0403 if key.algorithm == OID_EC => match key.key.len() {
+            65 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            97 => &ring::signature::ECDSA_P384_SHA256_ASN1,
+            _ => {
+                return Err(TlsError::BadCertificate(
+                    "an ECDSA leaf has no verifier for its curve and hash".to_owned(),
+                ));
+            }
+        },
+        0x0503 if key.algorithm == OID_EC => match key.key.len() {
+            65 => &ring::signature::ECDSA_P256_SHA384_ASN1,
+            97 => &ring::signature::ECDSA_P384_SHA384_ASN1,
             _ => {
                 return Err(TlsError::BadCertificate(
                     "an ECDSA leaf has no verifier for its curve and hash".to_owned(),
@@ -2779,8 +2789,12 @@ mod tests {
             "304402201510977bf49546a8f95506318ea40957e708549e5bf531f5eb502913804919f6022046b8a6f727016915d09fd414c6ca",
             "35a8b7a906098f26c840329e1f8d4c609524",
         ));
-        verify_signature(&leaf, 0x0503, &content, &signature)
+        verify_signature(&leaf, 0x0503, &content, &signature, false)
             .expect("a P-256 key signs with SHA-384 under scheme 0x0503");
+        assert!(
+            verify_signature(&leaf, 0x0503, &content, &signature, true).is_err(),
+            "TLS 1.3 still pairs the curve with the scheme's hash"
+        );
     }
 
     /// A reader that fails the test if it is ever asked to read.
