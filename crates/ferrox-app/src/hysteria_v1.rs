@@ -2306,6 +2306,8 @@ mod tests {
             roots: Some(roots.into()),
         };
         let session = connect(&dial).expect("connects");
+        let (_flow, udp_session) =
+            open_udp_flow(&session, "127.0.0.1", canary_port).expect("opens a UDP flow");
         let mut datagram = Vec::new();
         wire::encode_udp(
             &UdpMessage {
@@ -2326,16 +2328,51 @@ mod tests {
             crate::quic::flush_egress(&mut conn, &session.sock);
         }
         let mut buf = [0u8; 64];
+        canary
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("timeout");
         assert!(
             canary.recv_from(&mut buf).is_err(),
             "unknown session reached its destination"
         );
-        std::thread::sleep(Duration::from_millis(100));
-        crate::hysteria::drive_once(&session, Duration::from_millis(100));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            crate::hysteria::drive_once(&session, Duration::from_millis(20));
+            if session.shared.lock().expect("locks").is_closed() {
+                break;
+            }
+        }
         assert!(
             !session.shared.lock().expect("locks").is_closed(),
             "a late datagram closed the carrier"
         );
+        let mut valid = Vec::new();
+        wire::encode_udp(
+            &UdpMessage {
+                session: udp_session,
+                host: "127.0.0.1",
+                port: canary_port,
+                packet: 2,
+                frag: 0,
+                frags: 1,
+                payload: b"valid",
+            },
+            &mut valid,
+        )
+        .expect("encodes");
+        {
+            let mut conn = session.shared.lock().expect("locks");
+            conn.dgram_send(&valid)
+                .expect("the carrier accepts the next datagram");
+            crate::quic::flush_egress(&mut conn, &session.sock);
+        }
+        canary
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let (n, _) = canary
+            .recv_from(&mut buf)
+            .expect("the carrier survives an unknown session");
+        assert_eq!(&buf[..n], b"valid");
     }
 
     #[test]
