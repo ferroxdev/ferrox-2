@@ -39041,6 +39041,12 @@ fn relay_handoff_with(
         && poll_available();
     if fast {
         #[cfg(target_os = "linux")]
+        if answer.is_none() {
+            let _ends =
+                poll_relay::handoff_blocking(client_read, target_write, target_read, client_write);
+            return;
+        }
+        #[cfg(target_os = "linux")]
         let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
         #[cfg(not(target_os = "linux"))]
         let _ends = poll_handoff(client_read, target_write, target_read, client_write);
@@ -94556,6 +94562,113 @@ mod poll_relay {
             let _ = second_tx.send(Ok(()));
         });
         (first_rx, second_rx)
+    }
+
+    /// A plaintext flow splices on two parked threads, one per direction, with the kernel doing
+    /// the waiting: no readiness syscall and no shared worker turn between the ingest and the
+    /// drain, the shape the comparator's `io.Copy` reaches. An answer the pipe would strip
+    /// keeps the pump, because only the pump strips it.
+    pub(super) fn handoff_blocking(
+        client_read: Connection,
+        target_write: Connection,
+        target_read: Connection,
+        client_write: Connection,
+    ) -> (super::RelayEnd, super::RelayEnd) {
+        let (first_tx, first_rx) = mpsc::channel::<Result<(), ()>>();
+        let (second_tx, second_rx) = mpsc::channel::<Result<(), ()>>();
+        std::thread::spawn(move || {
+            splice_blocking(client_read, target_write);
+            let _ = first_tx.send(Ok(()));
+        });
+        std::thread::spawn(move || {
+            splice_blocking(target_read, client_write);
+            let _ = second_tx.send(Ok(()));
+        });
+        (first_rx, second_rx)
+    }
+
+    /// Both sockets park in the kernel: `splice` without `SPLICE_F_NONBLOCK` waits for the
+    /// source byte and the drain waits for destination room, so a burst crosses the pipe with
+    /// one syscall per half instead of a `poll` wake between them.
+    fn splice_blocking(src: Connection, dst: Connection) {
+        let _ = src.set_read_timeout(None);
+        let _ = dst.set_write_timeout(None);
+        if src.set_nonblocking(false).is_err() || dst.set_nonblocking(false).is_err() {
+            let _ = dst.shutdown(Shutdown::Write);
+            return;
+        }
+        let Some(pipe) = SplicePipe::new() else {
+            copy_blocking(src, dst);
+            return;
+        };
+        let capacity = pipe.capacity;
+        let pipe_read = pipe.fds[0];
+        let pipe_write = pipe.fds[1];
+        loop {
+            let moved = unsafe {
+                libc::splice(
+                    src.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    pipe_write,
+                    std::ptr::null_mut(),
+                    capacity,
+                    0,
+                )
+            };
+            if moved == 0 {
+                break;
+            }
+            if moved < 0 {
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::EINTR | libc::EAGAIN) => continue,
+                    _ => break,
+                }
+            }
+            let total = moved as usize;
+            note_spliced(total);
+            let mut off = 0usize;
+            while off < total {
+                let sent = unsafe {
+                    libc::splice(
+                        pipe_read,
+                        std::ptr::null_mut(),
+                        dst.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        total - off,
+                        0,
+                    )
+                };
+                if sent > 0 {
+                    off += sent as usize;
+                    continue;
+                }
+                if sent < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                let _ = dst.shutdown(Shutdown::Write);
+                return;
+            }
+        }
+        let _ = dst.shutdown(Shutdown::Write);
+    }
+
+    /// A pipe the host refuses falls back to a blocking window copy on the same parked thread.
+    fn copy_blocking(mut src: Connection, mut dst: Connection) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if dst.write_all(&buf[..n]).is_err() {
+                        let _ = dst.shutdown(Shutdown::Both);
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = dst.shutdown(Shutdown::Write);
     }
 
     /// A datagram association joins the same workers as the splice flows: the client half is
