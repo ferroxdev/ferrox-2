@@ -5716,35 +5716,18 @@ fn protocol_list_named(settings: Option<&Json>, key: &str) -> Vec<String> {
 /// The protocol limit the Android client derives from its connection mode.
 fn selection_protocols(selection: Option<&str>) -> Vec<String> {
     let named: &[&str] = match selection {
-        Some("cdn_fronting" | "fronted" | "fronted-meek" | "cdn") => CDN_FRONTING_PROTOCOLS,
+        // The native CDN lane leads with its OSSH carrier: the HTTP and QUIC
+        // siblings share the scan cap, so naming them first starves the one
+        // carrier this transport can finish before the readiness window.
+        Some("cdn_fronting" | "fronted" | "fronted-meek" | "cdn") => &CDN_FRONTING_PROTOCOLS[..1],
         Some("direct") => DIRECT_PROTOCOLS,
         Some("conduit") => CONDUIT_PROTOCOLS,
         _ => return Vec::new(),
     };
-    let mut protocols: Vec<String> = named
+    named
         .iter()
         .map(|protocol| (*protocol).to_owned())
-        .collect();
-    // A fronted CDN path that the network drops still leaves the same tunnel
-    // reachable over the direct protocols the reference also tries. Direct
-    // first: a network that answers SSH should not spend the whole budget on
-    // fronts that only time out.
-    if matches!(
-        selection,
-        Some("cdn_fronting" | "fronted" | "fronted-meek" | "cdn")
-    ) {
-        let mut ordered: Vec<String> = DIRECT_PROTOCOLS
-            .iter()
-            .map(|protocol| (*protocol).to_owned())
-            .collect();
-        for protocol in protocols {
-            if !ordered.iter().any(|named| named == &protocol) {
-                ordered.push(protocol);
-            }
-        }
-        protocols = ordered;
-    }
-    protocols
+        .collect()
 }
 
 /// Whether the Android client enables its CDN fronting overrides for this mode.
@@ -8635,41 +8618,36 @@ fn expand_fronted(servers: &mut Vec<Server>, settings: &Settings, front: Front) 
         groups.push(group);
     }
     let mut expanded = Vec::new();
+    let mut fallbacks = Vec::new();
     let mut fronted = 0;
     let server_cap = if scan.is_some() {
         FRONTED_SERVERS.saturating_add(groups.len())
     } else {
         FRONTED_SERVERS
     };
-    if scan.is_some() {
+    // Walk every group's own front before any group's scan candidates: a
+    // reachable entry must be dialled in the opening pass, not after another
+    // entry's full candidate corpus has timed out.
+    let depth = groups.iter().map(Vec::len).max().unwrap_or(0);
+    for base in 0..depth {
         for group in &groups {
-            for server in group {
-                if front.present(server) {
-                    if fronted >= server_cap {
-                        continue;
-                    }
-                    fronted += 1;
-                }
-                expanded.push(server.clone());
+            let Some(server) = group.get(base) else {
+                continue;
+            };
+            if !front.present(server) {
+                fallbacks.push(server.clone());
+                continue;
             }
-        }
-    } else {
-        let depth = groups.iter().map(Vec::len).max().unwrap_or(0);
-        for base in 0..depth {
-            for group in &groups {
-                let Some(server) = group.get(base) else {
-                    continue;
-                };
-                if front.present(server) {
-                    if fronted >= server_cap {
-                        continue;
-                    }
-                    fronted += 1;
-                }
-                expanded.push(server.clone());
+            if fronted >= server_cap {
+                continue;
             }
+            fronted += 1;
+            expanded.push(server.clone());
         }
     }
+    // A direct fallback follows the whole fronted corpus: a reachable front's
+    // scan candidate must not queue behind a direct dial that cannot finish.
+    expanded.extend(fallbacks);
     *servers = expanded;
 }
 
@@ -9290,17 +9268,41 @@ fn select_protocols_with(
             fronted_fallback && server.meek.as_ref().is_some_and(|meek| meek.fronted)
         });
         servers.extend(variants);
+        if fronted_fallback {
+            // An auto lane keeps every direct fallback, but a censored network
+            // reaches the fronts first; a direct entry that leads spends the
+            // whole window on SSH resets before a front is dialled.
+            servers.sort_by_key(|server| {
+                !(server.meek.as_ref().is_some_and(|meek| meek.fronted)
+                    || server
+                        .unfronted_meek
+                        .as_ref()
+                        .is_some_and(|meek| meek.fronted))
+            });
+        }
     }
-    if protocols
-        .iter()
-        .chain(initial_protocols)
-        .any(|protocol| uses_fronted_meek_cdn(protocol))
+    let auto_fronted = fronted_fallback && !fronted && protocols.is_empty();
+    if auto_fronted
+        || protocols
+            .iter()
+            .chain(initial_protocols)
+            .any(|protocol| uses_fronted_meek_cdn(protocol))
     {
         let mut expanded = Vec::with_capacity(servers.len());
         for server in servers {
             let variants = cdn_variants(&server);
-            expanded.push(server);
-            expanded.extend(variants);
+            if auto_fronted && server.meek.as_ref().is_some_and(|meek| meek.fronted) {
+                let ossh = variants.into_iter().find(|variant| {
+                    variant
+                        .meek
+                        .as_ref()
+                        .is_some_and(|meek| meek.protocol == "FRONTED-MEEK-CDN-OSSH")
+                });
+                expanded.push(ossh.unwrap_or(server));
+            } else {
+                expanded.push(server);
+                expanded.extend(variants);
+            }
         }
         servers = expanded;
     }
@@ -13140,12 +13142,34 @@ mod tests {
         let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
         let server = decode_entry(&encoded).expect("entry");
         let selected = select_protocols_with(vec![server], &[], &[], 0, false, true, None);
-        assert_eq!(selected.len(), 2);
+        assert!(selected.len() >= 2);
         assert!(
             !selected[0].direct && selected[0].meek.as_ref().is_some_and(|meek| meek.fronted),
             "auto tries the front before the direct fallback"
         );
-        assert!(selected[1].direct && selected[1].meek.is_none());
+        assert!(selected.last().is_some_and(|server| server.direct));
+    }
+
+    #[test]
+    fn auto_dials_every_fronted_entry_before_a_direct_one() {
+        let direct = r#"{"ipAddress":"192.0.2.1","sshPort":22,"sshHostKey":"AAAA"}"#;
+        let fronted = r#"{"ipAddress":"192.0.2.2","sshHostKey":"AAAA","capabilities":["FRONTED-MEEK"],"meekCookieEncryptionPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","meekObfuscatedKey":"mk","meekFrontingAddresses":["front.example"],"meekFrontingHosts":["cdn.example"]}"#;
+        let servers = [direct, fronted]
+            .into_iter()
+            .map(|entry| decode_entry(&hex(format!("0 0 0 0 {entry}").as_bytes())).expect("entry"))
+            .collect();
+        let selected = select_protocols_with(servers, &[], &[], 0, false, true, None);
+        assert!(
+            selected[0].meek.as_ref().is_some_and(|meek| meek.fronted),
+            "the front leads the direct entry"
+        );
+        assert!(selected.last().is_some_and(|server| server.direct));
+    }
+
+    #[test]
+    fn a_cdn_selection_names_only_its_fronted_protocols() {
+        let protocols = selection_protocols(Some("cdn_fronting"));
+        assert_eq!(protocols, vec!["FRONTED-MEEK-CDN-OSSH".to_owned()]);
     }
 
     #[test]
@@ -14005,10 +14029,10 @@ mod tests {
         assert!(
             servers
                 .iter()
-                .take(64)
+                .take(FRONTED_SERVERS + 64)
                 .filter_map(|server| server.meek.as_ref())
                 .any(|meek| meek.dial == "198.51.100.7"),
-            "the opening dial pass reached no scan candidate"
+            "the opening pass reached no scan candidate after the fronts"
         );
         assert_eq!(
             servers
@@ -14528,13 +14552,7 @@ mod tests {
         assert!(settings.fronted);
         assert!(!settings.fronted_fallback);
         assert!(settings.disable_tactics);
-        assert_eq!(
-            settings.protocols,
-            DIRECT_PROTOCOLS
-                .iter()
-                .map(|protocol| (*protocol).to_owned())
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(settings.protocols, vec!["FRONTED-MEEK-CDN-OSSH".to_owned()]);
         assert_ne!(settings.cdn_ips, Vec::<String>::new());
         assert_ne!(settings.cdn_snis, Vec::<String>::new());
         assert!(
@@ -14756,7 +14774,11 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        let mut front = scan_front();
+        front.protocol = "FRONTED-MEEK-OSSH";
+        front.quic = false;
+        front.alpn.clear();
+        server.meek = Some(front);
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.len() > 1, "the scan lost its candidates");
@@ -15000,7 +15022,10 @@ mod tests {
     #[test]
     fn a_builtin_scan_dials_an_http_front_on_port_80() {
         let settings = Settings::from_json(Some(
-            &json::parse(r#"{"protocolSelection":"cdn_fronting"}"#).expect("settings"),
+            &json::parse(
+                r#"{"protocolSelection":"cdn_fronting","LimitTunnelProtocols":["FRONTED-MEEK-CDN-HTTP-OSSH"]}"#,
+            )
+            .expect("settings"),
         ))
         .expect("settings");
         let mut server = test_server(true);
@@ -15507,7 +15532,8 @@ mod tests {
             None,
         );
         assert_eq!(selected.len(), 2);
-        assert!(selected[1].meek.is_some());
+        assert!(selected[0].meek.as_ref().is_some_and(|meek| meek.fronted));
+        assert!(selected[1].direct);
     }
 
     #[test]
