@@ -135,21 +135,22 @@ fn parse_code(input: &str) -> Option<String> {
     (clean.len() >= 8).then_some(clean)
 }
 
-fn open(url: &str) {
+fn open_command(url: &str) -> Command {
     let mut command = if cfg!(target_os = "macos") {
-        let mut command = Command::new("open");
-        command.arg(url);
-        command
+        Command::new("open")
     } else if cfg!(target_os = "windows") {
         let mut command = Command::new("cmd");
         command.args(["/C", "start", "", url]);
-        command
+        return command;
     } else {
-        let mut command = Command::new("xdg-open");
-        command.arg(url);
-        command
+        Command::new("xdg-open")
     };
-    if command.spawn().is_err() {
+    command.arg(url);
+    command
+}
+
+fn open(url: &str) {
+    if open_command(url).spawn().is_err() {
         println!("open this in a browser: {url}");
     }
 }
@@ -252,6 +253,16 @@ fn exit(message: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_windows_opener_keeps_the_url_out_of_a_shell() {
+        let url = "https://example.test/login?a=1&b=2";
+        let command = open_command(url);
+        assert_ne!(command.get_program(), std::ffi::OsStr::new("cmd"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, [std::ffi::OsStr::new(url)]);
+    }
 
     #[test]
     fn the_challenge_is_the_rfc_vector() {

@@ -4493,6 +4493,35 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_framed_frame_with_no_packet_is_not_end_of_file() {
+        use std::io::Write as _;
+        let (handle, mut peer) = unix_socketpair().unwrap();
+        let mut device = Device {
+            handle: Handle::File(handle),
+            name: String::new(),
+            mtu: 1500,
+            framing: Framing::Virtio,
+            gso: false,
+            bridge: None,
+            #[cfg(unix)]
+            _owner: None,
+            #[cfg(unix)]
+            _fd_owner: None,
+            frame: Vec::new(),
+        };
+        peer.write_all(&[0u8; VIRTIO_NET_HDR_LEN]).unwrap();
+        let packet = [0x45u8; 20];
+        let mut frame = vec![0u8; VIRTIO_NET_HDR_LEN];
+        frame.extend_from_slice(&packet);
+        peer.write_all(&frame).unwrap();
+        let mut buf = vec![0u8; MAX_PACKET + 64];
+        let n = device.read_packet(&mut buf).unwrap();
+        assert_eq!(n, packet.len());
+        assert_eq!(&buf[..n], &packet);
+    }
+
     #[test]
     fn a_quoted_v6_flow_is_read_through_an_extension_header() {
         let mut quoted = vec![0u8; IPV6_HEADER + 16];
