@@ -13,6 +13,10 @@ on:
       - "scripts/utls-oracle/script.txt"
       - "scripts/utls-oracle/expected.txt"
       - "scripts/check-utls-oracle.sh"
+      - "scripts/mldsa65-oracle/go.mod"
+      - "scripts/mldsa65-oracle/main.go"
+      - "scripts/mldsa65-oracle/expected.txt"
+      - "scripts/check-mldsa65-oracle.sh"
       - ".github/workflows/pins.yml"
   schedule:
     - cron: "23 5 * * 1"
@@ -46,6 +50,9 @@ jobs:
       - name: check the uTLS oracle matches
         shell: bash
         run: ./scripts/check-utls-oracle.sh
+      - name: check the ML-DSA-65 oracle matches
+        shell: bash
+        run: ./scripts/check-mldsa65-oracle.sh
 
   result:
     name: result

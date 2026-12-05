@@ -136,9 +136,6 @@ These are rows the matrix marks partial or that code shows are incomplete:
   `quic::tests::a_plain_v6only_lane_sets_the_option_before_the_bind`,
   `wg::tests::a_wireguard_inbound_reads_v6only_before_it_binds` and
   `proxy::tests::a_v6only_dokodemo_udp_door_serves_v6_and_refuses_v4`.
-- **REALITY post-quantum binding.** `mldsa65` is generated and checked in both
-  roles, but the external oracle row is not wired (`README.md:352`, row 171
-  "partial"). The gap is a missing independent checker, not a missing handshake.
 - **standalone UDP transport / full-cone.** mux-cool carries XUDP, but the
   `transport/internet/udp` full-cone carrier is not carried
   (`docs/xray-parity.md:54`).
@@ -173,6 +170,11 @@ These were prose contradictions, not engine gaps. They are fixed, and
 `scripts/check-method-superset.sh` now fails when the README or this page drifts
 back:
 
+- README row **171** and `docs/xray-parity.md` now read `implemented` for the
+  REALITY post-quantum binding. The external oracle is
+  `scripts/check-mldsa65-oracle.sh`, which has Go `crypto/mldsa` sign the fixed
+  digest with `SignDeterministic`; `mldsa65_binding_matches_the_pinned_go_oracle`
+  replays the signature through the shipped leaf builder.
 - README rows **169** (`acceptProxyProtocol`), **170** (freedom `proxyProtocol`
   send) and **172** (`customSockopt`) now read `implemented`. The code paths are
   `crates/ferrox-app/src/conn.rs` (inbound PROXY v1/v2), `proxy.rs` (freedom
@@ -201,7 +203,9 @@ Each item names the checker that proves it:
    `ferrox-app-config::tests::a_udphop_stage_parses_its_modes_interval_and_destinations`
    plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
    with reference conformance in CI.
-4. **Wire the `mldsa65` oracle row.** Checker: the ZeroNet oracle seam.
+4. **Reconciled: the `mldsa65` oracle row.** Checker:
+   `scripts/check-mldsa65-oracle.sh` and
+   `ferrox-core-reality::tests::mldsa65_binding_matches_the_pinned_go_oracle`.
 5. **Standalone UDP transport / full-cone.** Checker: a full-cone scenario.
 6. **CLI utility subcommands.** `uuid`, `base64`, `mldsa65`, `mlkem768`,
    `wg`, `vlessenc` and `tls` ship, gated by `cli_util::tests`,

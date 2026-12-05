@@ -4044,6 +4044,61 @@ mod tests {
     }
 
     #[test]
+    fn mldsa65_binding_matches_the_pinned_go_oracle() {
+        use ml_dsa::Keypair as _;
+
+        fn line<'a>(expected: &'a str, name: &str) -> &'a str {
+            expected
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(name)
+                        .and_then(|rest| rest.strip_prefix(' '))
+                })
+                .unwrap_or_else(|| panic!("the oracle has no {name} line"))
+        }
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len() / 2)
+                .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("hex"))
+                .collect()
+        }
+
+        let expected = include_str!("../../../../scripts/mldsa65-oracle/expected.txt");
+        let seed: [u8; 32] = unhex(line(expected, "seed"))
+            .try_into()
+            .expect("32-byte seed");
+        let auth: [u8; 32] = unhex(line(expected, "auth"))
+            .try_into()
+            .expect("32-byte key");
+        let client = unhex(line(expected, "client"));
+        let server = unhex(line(expected, "server"));
+        let verify: [u8; 1952] = unhex(line(expected, "verify"))
+            .try_into()
+            .expect("1952-byte verifying key");
+
+        assert_eq!(public_key().as_slice(), unhex(line(expected, "ed25519")));
+        let mut mac =
+            ring::hmac::Context::with_key(&ring::hmac::Key::new(ring::hmac::HMAC_SHA512, &auth));
+        mac.update(public_key());
+        mac.update(&client);
+        mac.update(&server);
+        assert_eq!(
+            mac.sign().as_ref(),
+            unhex(line(expected, "digest")).as_slice(),
+            "the binding is the oracle's digest"
+        );
+        let leaf = bound_certificate_binding(&auth, SNI, Some((&seed, &client, &server)));
+        assert_eq!(
+            parse_leaf_binding(&leaf).expect("the leaf carries the binding"),
+            unhex(line(expected, "signature")).as_slice(),
+            "the extension is the oracle's signature"
+        );
+        verify_leaf_binding(&verify, &auth, &leaf, &client, &server)
+            .expect("the oracle's verifying key accepts the leaf");
+        let signing = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed.into());
+        assert_eq!(signing.verifying_key().encode().as_slice(), verify);
+    }
+
+    #[test]
     fn a_client_refuses_a_binding_that_does_not_verify() {
         let seed = [0x42u8; 32];
         let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
