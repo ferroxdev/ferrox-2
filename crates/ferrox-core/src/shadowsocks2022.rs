@@ -18,12 +18,16 @@ pub enum Method {
 impl Method {
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        Some(match name.trim().to_ascii_lowercase().as_str() {
-            "2022-blake3-aes-128-gcm" => Self::Aes128Gcm,
-            "2022-blake3-aes-256-gcm" => Self::Aes256Gcm,
-            "2022-blake3-chacha20-poly1305" => Self::Chacha20Poly1305,
-            _ => return None,
-        })
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("2022-blake3-aes-128-gcm") {
+            Some(Self::Aes128Gcm)
+        } else if name.eq_ignore_ascii_case("2022-blake3-aes-256-gcm") {
+            Some(Self::Aes256Gcm)
+        } else if name.eq_ignore_ascii_case("2022-blake3-chacha20-poly1305") {
+            Some(Self::Chacha20Poly1305)
+        } else {
+            None
+        }
     }
     #[must_use]
     pub const fn key_len(self) -> usize {
@@ -947,5 +951,56 @@ mod window_fill_cost {
         }
         assert_eq!(filled.ring, walked.ring);
         assert_eq!(filled.last, walked.last);
+    }
+}
+
+#[cfg(test)]
+mod method_parse_cost {
+    use super::Method;
+
+    fn parse_old(name: &str) -> Option<Method> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "2022-blake3-aes-128-gcm" => Method::Aes128Gcm,
+            "2022-blake3-aes-256-gcm" => Method::Aes256Gcm,
+            "2022-blake3-chacha20-poly1305" => Method::Chacha20Poly1305,
+            _ => return None,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_fast(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::Method::parse(std::hint::black_box(name))
+                    .map_or(0, |method| method as usize),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn parse_lower(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                parse_old(std::hint::black_box(name)).map_or(0, |method| method as usize),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_2022_method_name_costs_the_comparison_not_the_fold() {
+        for name in [
+            "2022-BLAKE3-AES-128-GCM",
+            " 2022-blake3-aes-256-gcm ",
+            "2022-blake3-chacha20-poly1305",
+            " aes-128-gcm ",
+        ] {
+            assert_eq!(Method::parse(name), parse_old(name), "{name}");
+        }
+        let name = " 2022-BLAKE3-CHACHA20-POLY1305 ";
+        assert_eq!(parse_fast(name, 512), parse_lower(name, 512));
     }
 }

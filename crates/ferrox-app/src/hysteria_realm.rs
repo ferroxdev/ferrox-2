@@ -587,8 +587,9 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     let status = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
     let mut content_length = 0usize;
     let mut chunked = false;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         if !read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)? {
             return None;
         }
@@ -596,15 +597,14 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_ascii_lowercase();
+            let name = name.trim();
             let value = value.trim();
-            if name == "content-length" {
+            if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.parse().ok()?;
-            } else if name == "transfer-encoding"
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
                 && value
-                    .to_ascii_lowercase()
                     .split(',')
-                    .any(|part| part.trim() == "chunked")
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
             {
                 chunked = true;
             }
@@ -1891,5 +1891,126 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)).expect("the waiter"),
             from
         );
+    }
+}
+
+#[cfg(test)]
+mod http_body_cost {
+    use super::{MAX_HTTP_LINE, read_http_body, read_line_bounded};
+    use std::io::{BufReader, Read, Write};
+
+    fn old_read_http_body(stream: &mut dyn super::Io, with_tls: bool) -> Option<String> {
+        const MAX_BODY: usize = 64 * 1024;
+        let _ = with_tls;
+        let mut reader = BufReader::new(super::StreamReader {
+            stream,
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+        });
+        let mut head = String::new();
+        super::read_line_bounded(&mut reader, &mut head, MAX_HTTP_LINE)?;
+        let status = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+        let mut content_length = 0usize;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            if !read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)? {
+                return None;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().ok()?;
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    chunked = true;
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        reader.get_mut().deadline = Some(deadline);
+        let body = if chunked {
+            let mut out = String::new();
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                let mut line = String::new();
+                read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)?;
+                let size_text = line.trim().split(';').next()?.trim();
+                let size = usize::from_str_radix(size_text, 16).ok()?;
+                if size == 0 {
+                    read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)?;
+                    break;
+                }
+                if size > MAX_BODY - out.len() {
+                    return None;
+                }
+                let mut buf = vec![0u8; size];
+                reader.read_exact(&mut buf).ok()?;
+                out.push_str(std::str::from_utf8(&buf).ok()?);
+                let mut tail = [0u8; 2];
+                reader.read_exact(&mut tail).ok()?;
+            }
+            out
+        } else {
+            if content_length > MAX_BODY {
+                return None;
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf).ok()?;
+            String::from_utf8(buf).ok()?
+        };
+        if !(200..300).contains(&status) && status != 204 {
+            return None;
+        }
+        Some(body)
+    }
+
+    fn raw(status: &str) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status} OK\r\n");
+        for index in 0..24 {
+            out.push_str(&format!("X-Probe-{index}: value\r\n"));
+        }
+        out.push_str("Content-Length: 5\r\n\r\nhello");
+        out.into_bytes()
+    }
+
+    #[inline(never)]
+    fn body_fast(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut stream = std::io::Cursor::new(std::hint::black_box(raw).to_vec());
+            total =
+                total.wrapping_add(read_http_body(&mut stream, false).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn body_old(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut stream = std::io::Cursor::new(std::hint::black_box(raw).to_vec());
+            total = total
+                .wrapping_add(old_read_http_body(&mut stream, false).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[test]
+    fn the_http_body_reuses_its_header_line() {
+        let raw = raw("200");
+        assert_eq!(
+            read_http_body(&mut std::io::Cursor::new(raw.clone()), false),
+            old_read_http_body(&mut std::io::Cursor::new(raw.clone()), false)
+        );
+        assert_eq!(body_fast(&raw, 64), body_old(&raw, 64));
     }
 }

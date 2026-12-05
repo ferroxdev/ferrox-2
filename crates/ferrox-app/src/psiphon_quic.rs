@@ -88,37 +88,46 @@ struct QuicNoise {
 
 impl QuicNoise {
     fn lookup(name: &str) -> Option<Self> {
-        let (before, after_first, junk_min, junk_max, first, second, interval) =
-            match name.trim().to_ascii_lowercase().as_str() {
-                "" | "off" | "none" => return None,
-                "light" => (
-                    1,
-                    0,
-                    32,
-                    96,
-                    "<b 0d0a0d0a><t><r 16>",
-                    "",
-                    Duration::from_millis(3),
-                ),
-                "gfw" | "aggressive" | "heavy" => (
-                    2,
-                    1,
-                    64,
-                    256,
-                    "<b 0d0a0d0a><t><r 24>",
-                    "<r 32>",
-                    Duration::from_millis(5),
-                ),
-                _ => (
-                    2,
-                    2,
-                    48,
-                    190,
-                    "<b 0d0a0d0a><t><r 24>",
-                    "<r 48>",
-                    Duration::from_millis(4),
-                ),
-            };
+        let name = name.trim();
+        let (before, after_first, junk_min, junk_max, first, second, interval) = if name.is_empty()
+            || name.eq_ignore_ascii_case("off")
+            || name.eq_ignore_ascii_case("none")
+        {
+            return None;
+        } else if name.eq_ignore_ascii_case("light") {
+            (
+                1,
+                0,
+                32,
+                96,
+                "<b 0d0a0d0a><t><r 16>",
+                "",
+                Duration::from_millis(3),
+            )
+        } else if name.eq_ignore_ascii_case("gfw")
+            || name.eq_ignore_ascii_case("aggressive")
+            || name.eq_ignore_ascii_case("heavy")
+        {
+            (
+                2,
+                1,
+                64,
+                256,
+                "<b 0d0a0d0a><t><r 24>",
+                "<r 32>",
+                Duration::from_millis(5),
+            )
+        } else {
+            (
+                2,
+                2,
+                48,
+                190,
+                "<b 0d0a0d0a><t><r 24>",
+                "<r 48>",
+                Duration::from_millis(4),
+            )
+        };
         Some(Self {
             before,
             after_first,
@@ -4160,5 +4169,95 @@ mod tests {
         assert_eq!(stream.write(b"after-fin").expect("write"), 9);
         let mut byte = [0u8; 1];
         assert_eq!(stream.read(&mut byte).expect("read"), 0);
+    }
+}
+
+#[cfg(test)]
+mod noise_lookup_cost {
+    use super::QuicNoise;
+    use std::time::Duration;
+
+    fn lookup_old(name: &str) -> Option<QuicNoise> {
+        let (before, after_first, junk_min, junk_max, first, second, interval) =
+            match name.trim().to_ascii_lowercase().as_str() {
+                "" | "off" | "none" => return None,
+                "light" => (
+                    1,
+                    0,
+                    32,
+                    96,
+                    "<b 0d0a0d0a><t><r 16>",
+                    "",
+                    Duration::from_millis(3),
+                ),
+                "gfw" | "aggressive" | "heavy" => (
+                    2,
+                    1,
+                    64,
+                    256,
+                    "<b 0d0a0d0a><t><r 24>",
+                    "<r 32>",
+                    Duration::from_millis(5),
+                ),
+                _ => (
+                    2,
+                    2,
+                    48,
+                    190,
+                    "<b 0d0a0d0a><t><r 24>",
+                    "<r 48>",
+                    Duration::from_millis(4),
+                ),
+            };
+        Some(QuicNoise {
+            before,
+            after_first,
+            junk_min,
+            junk_max,
+            first,
+            second,
+            interval,
+        })
+    }
+
+    fn code(noise: Option<QuicNoise>) -> usize {
+        noise.map_or(0, |noise| {
+            (usize::from(noise.before) << 8)
+                | (usize::from(noise.after_first) << 4)
+                | noise.junk_min
+        })
+    }
+
+    #[inline(never)]
+    fn lookup_fast(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(code(QuicNoise::lookup(std::hint::black_box(name))));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn lookup_lower(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(code(lookup_old(std::hint::black_box(name))));
+        }
+        total
+    }
+
+    #[test]
+    fn the_quic_noise_name_costs_the_comparison_not_the_fold() {
+        for name in ["", " OFF ", "Light", "GFW", "aggressive", "heavy", "other"] {
+            assert_eq!(
+                code(QuicNoise::lookup(name)),
+                code(lookup_old(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            lookup_fast(" AGGRESSIVE ", 512),
+            lookup_lower(" AGGRESSIVE ", 512)
+        );
     }
 }
