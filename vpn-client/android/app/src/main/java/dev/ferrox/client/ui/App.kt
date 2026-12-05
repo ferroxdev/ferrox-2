@@ -1,0 +1,200 @@
+package dev.ferrox.client.ui
+
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AltRoute
+import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.collect
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import dev.ferrox.client.data.FerroxClient
+import dev.ferrox.client.data.I18n
+import dev.ferrox.client.model.Theme
+import dev.ferrox.client.ui.components.ConnectionBadge
+import dev.ferrox.client.ui.screens.DnsScreen
+import dev.ferrox.client.ui.screens.HomeScreen
+import dev.ferrox.client.ui.screens.LanesScreen
+import dev.ferrox.client.ui.screens.LogsScreen
+import dev.ferrox.client.ui.screens.ProfilesScreen
+import dev.ferrox.client.ui.screens.RoutingScreen
+import dev.ferrox.client.ui.screens.SettingsScreen
+import dev.ferrox.client.ui.screens.SubscriptionsScreen
+import dev.ferrox.client.ui.screens.TrafficScreen
+import dev.ferrox.client.ui.theme.FerroxTheme
+import kotlinx.coroutines.launch
+
+private data class Route(val route: String, val key: String, val icon: ImageVector)
+
+private val routes = listOf(
+    Route("home", "home", Icons.Filled.Home),
+    Route("profiles", "profiles", Icons.Filled.List),
+    Route("subscriptions", "subscriptions", Icons.Filled.Cloud),
+    Route("traffic", "traffic", Icons.Filled.BarChart),
+    Route("routing", "routing", Icons.Filled.AltRoute),
+    Route("dns", "dns", Icons.Filled.Dns),
+    Route("logs", "logs", Icons.Filled.Article),
+    Route("settings", "settings", Icons.Filled.Settings),
+    Route("lanes", "lanes", Icons.Filled.Hub),
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FerroxApp(client: FerroxClient) {
+    val state by client.state.collectAsStateWithLifecycle()
+    val dark = when (state.settings.theme) {
+        Theme.LIGHT -> false
+        Theme.DARK -> true
+        Theme.SYSTEM -> isSystemInDarkTheme()
+    }
+    FerroxTheme(dark) {
+        CompositionLocalProvider(
+            LocalLayoutDirection provides if (state.settings.language.rightToLeft) {
+                LayoutDirection.Rtl
+            } else {
+                LayoutDirection.Ltr
+            },
+        ) {
+            if (!state.ready) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            } else {
+                val nav = rememberNavController()
+                val drawerState = rememberDrawerState(DrawerValue.Closed)
+                val scope = rememberCoroutineScope()
+                val snackbar = remember { SnackbarHostState() }
+                LaunchedEffect(Unit) {
+                    client.toasts.collect { snackbar.showSnackbar(it.message) }
+                }
+                val entry by nav.currentBackStackEntryAsState()
+                val current = entry?.destination?.route ?: "home"
+                val title = routes.firstOrNull { it.route == current }
+                    ?.key
+                    ?.let { I18n.t(state.settings.language, it) }
+                    ?: "Ferrox"
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    drawerContent = {
+                        ModalDrawerSheet {
+                            Text(
+                                "Ferrox",
+                                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 28.dp),
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                "Android",
+                                modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            routes.forEach { item ->
+                                NavigationDrawerItem(
+                                    label = { Text(I18n.t(state.settings.language, item.key)) },
+                                    selected = current == item.route,
+                                    onClick = {
+                                        scope.launch { drawerState.close() }
+                                        nav.navigate(item.route) {
+                                            popUpTo(nav.graph.startDestinationId) { saveState = true }
+                                            launchSingleTop = true
+                                            restoreState = true
+                                        }
+                                    },
+                                    icon = { Icon(item.icon, contentDescription = null) },
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    Scaffold(
+                        topBar = {
+                            TopAppBar(
+                                title = { Text(title) },
+                                navigationIcon = {
+                                    IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                        Icon(Icons.Filled.Menu, contentDescription = "Menu")
+                                    }
+                                },
+                                actions = {
+                                    ConnectionBadge(
+                                        connection = state.connection,
+                                        language = state.settings.language,
+                                        modifier = Modifier.padding(end = 12.dp),
+                                    )
+                                },
+                            )
+                        },
+                        snackbarHost = { SnackbarHost(snackbar) },
+                    ) { padding ->
+                        NavHost(
+                            navController = nav,
+                            startDestination = "home",
+                            modifier = Modifier.padding(padding),
+                        ) {
+                            composable("home") {
+                                HomeScreen(
+                                    client = client,
+                                    state = state,
+                                    onNavigate = { target ->
+                                        nav.navigate(target) { launchSingleTop = true }
+                                    },
+                                )
+                            }
+                            composable("profiles") { ProfilesScreen(client, state) }
+                            composable("subscriptions") { SubscriptionsScreen(client, state) }
+                            composable("traffic") { TrafficScreen(client, state) }
+                            composable("routing") { RoutingScreen(client, state) }
+                            composable("dns") { DnsScreen(client, state) }
+                            composable("logs") { LogsScreen(client, state) }
+                            composable("settings") { SettingsScreen(client, state) }
+                            composable("lanes") { LanesScreen(client, state) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

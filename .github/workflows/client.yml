@@ -4,13 +4,19 @@ on:
   pull_request:
     paths:
       - "vpn-client/**"
+      - "crates/ferrox-app/**"
       - "crates/ferrox-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/client.yml"
   push:
     branches: [main]
     paths:
       - "vpn-client/**"
+      - "crates/ferrox-app/**"
       - "crates/ferrox-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/client.yml"
   workflow_dispatch:
 
@@ -48,6 +54,65 @@ jobs:
         run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-client --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
       - name: test
         run: cargo test --manifest-path vpn-client/Cargo.toml -p ferrox-client --locked
+
+  android:
+    name: android apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: install the SDK and NDK
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platforms;android-37.2" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: client-android
+          cache-on-failure: true
+          cache-targets: false
+      - name: build the engine for both ABIs
+        run: ./vpn-client/android/scripts/build-engine.sh release
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.3"
+      - name: build and test the APK
+        working-directory: vpn-client/android
+        run: gradle :app:assembleDebug :app:testDebugUnitTest --no-daemon --stacktrace
+      - name: publish the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ferrox-android-debug
+          path: vpn-client/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+          if-no-files-found: error
+      - name: publish the summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### client android"
+            echo '```'
+            uname -a
+            java -version 2>&1 | head -n 1
+            echo "NDK: ${ANDROID_NDK_HOME}"
+            ls -l vpn-client/android/app/src/main/jniLibs/*/*.so 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   native:
     name: native macos
