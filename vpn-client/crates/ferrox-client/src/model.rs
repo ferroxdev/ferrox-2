@@ -435,6 +435,7 @@ pub struct Settings {
     pub tun_exclude: Vec<String>,
     pub local_socks_port: u16,
     pub local_http_port: u16,
+    pub local_mixed_port: u16,
     pub engine_socks_port: u16,
     pub allow_lan: bool,
     pub autostart: bool,
@@ -454,6 +455,19 @@ pub struct Settings {
     pub window: WindowState,
 }
 
+impl Settings {
+    /// Keep the three front ports distinct when an older document predates the
+    /// mixed listener: that document stored HTTP on the mixed default.
+    pub(crate) fn normalize_ports(&mut self) {
+        if self.local_mixed_port == self.local_http_port && self.local_http_port == 10809 {
+            self.local_http_port = 8080;
+        }
+        if self.local_mixed_port == self.local_socks_port {
+            self.local_mixed_port = 0;
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -464,7 +478,8 @@ impl Default for Settings {
             tun: false,
             tun_exclude: Vec::new(),
             local_socks_port: 10808,
-            local_http_port: 10809,
+            local_http_port: 8080,
+            local_mixed_port: 10809,
             engine_socks_port: 0,
             allow_lan: false,
             autostart: false,

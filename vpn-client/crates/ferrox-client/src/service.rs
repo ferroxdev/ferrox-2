@@ -458,6 +458,7 @@ impl Service {
         let front = match Front::start(
             self.store.settings.local_socks_port,
             self.store.settings.local_http_port,
+            self.store.settings.local_mixed_port,
             self.store.settings.allow_lan,
             port,
         ) {
@@ -913,6 +914,7 @@ impl Service {
         let restart = self.state.is_connected()
             && (previous.local_socks_port != settings.local_socks_port
                 || previous.local_http_port != settings.local_http_port
+                || previous.local_mixed_port != settings.local_mixed_port
                 || previous.engine_socks_port != settings.engine_socks_port
                 || previous.allow_lan != settings.allow_lan
                 || previous.engine_path != settings.engine_path

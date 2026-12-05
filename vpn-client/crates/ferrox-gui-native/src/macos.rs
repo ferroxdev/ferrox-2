@@ -84,6 +84,7 @@ struct ControllerIvars {
     subscription: Retained<NSTextField>,
     socks_port: Retained<NSTextField>,
     http_port: Retained<NSTextField>,
+    mixed_port: Retained<NSTextField>,
     tun_exclude: Retained<NSTextField>,
     latency_url: Retained<NSTextField>,
     dns_servers: Retained<NSTextField>,
@@ -536,6 +537,9 @@ define_class!(
             }
             if let Ok(port) = self.ivars().http_port.stringValue().to_string().parse() {
                 settings.local_http_port = port;
+            }
+            if let Ok(port) = self.ivars().mixed_port.stringValue().to_string().parse() {
+                settings.local_mixed_port = port;
             }
             settings.latency_url = self.ivars().latency_url.stringValue().to_string();
             settings.tun_exclude =
@@ -1816,17 +1820,23 @@ impl Controller {
         let http_label = NSTextField::labelWithString(&NSString::from_str("HTTP PORT"), mtm);
         http_label.setFrame(rect(180.0, 400.0, 140.0, 16.0));
         http_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        let http_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
+        let http_port = NSTextField::textFieldWithString(&NSString::from_str("8080"), mtm);
         http_port.setFrame(rect(180.0, 372.0, 140.0, 26.0));
 
+        let mixed_label = NSTextField::labelWithString(&NSString::from_str("MIXED PORT"), mtm);
+        mixed_label.setFrame(rect(340.0, 400.0, 140.0, 16.0));
+        mixed_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let mixed_port = NSTextField::textFieldWithString(&NSString::from_str("10809"), mtm);
+        mixed_port.setFrame(rect(340.0, 372.0, 140.0, 26.0));
+
         let latency_label = NSTextField::labelWithString(&NSString::from_str("LATENCY URL"), mtm);
-        latency_label.setFrame(rect(340.0, 400.0, 320.0, 16.0));
+        latency_label.setFrame(rect(500.0, 400.0, 240.0, 16.0));
         latency_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let latency_url = NSTextField::textFieldWithString(
             &NSString::from_str("http://www.gstatic.com/generate_204"),
             mtm,
         );
-        latency_url.setFrame(rect(340.0, 372.0, 400.0, 26.0));
+        latency_url.setFrame(rect(500.0, 372.0, 240.0, 26.0));
 
         let save_settings = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Save"), None, None, mtm)
@@ -2320,6 +2330,8 @@ impl Controller {
         settings_panel.addSubview(&socks_port);
         settings_panel.addSubview(&http_label);
         settings_panel.addSubview(&http_port);
+        settings_panel.addSubview(&mixed_label);
+        settings_panel.addSubview(&mixed_port);
         settings_panel.addSubview(&latency_label);
         settings_panel.addSubview(&latency_url);
         settings_panel.addSubview(&save_settings);
@@ -2436,6 +2448,7 @@ impl Controller {
             subscription,
             socks_port,
             http_port,
+            mixed_port,
             tun_exclude,
             latency_url,
             dns_servers: plain_field,
@@ -2950,6 +2963,9 @@ impl Controller {
                 self.ivars()
                     .http_port
                     .setStringValue(&NSString::from_str(&settings.local_http_port.to_string()));
+                self.ivars()
+                    .mixed_port
+                    .setStringValue(&NSString::from_str(&settings.local_mixed_port.to_string()));
                 self.ivars()
                     .latency_url
                     .setStringValue(&NSString::from_str(&settings.latency_url));

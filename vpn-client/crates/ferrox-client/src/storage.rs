@@ -65,16 +65,18 @@ impl Store {
     /// profiles are not something to overwrite because one byte moved.
     pub fn load() -> io::Result<Self> {
         let path = store_path();
-        match fs::read(&path) {
+        let mut store = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{}: {error}", path.display()),
                 )
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error),
+        };
+        store.settings.normalize_ports();
+        Ok(store)
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -99,8 +101,10 @@ impl Store {
     /// Reads a backup and replaces the in-memory document. The caller persists.
     pub fn import(path: &Path) -> io::Result<Self> {
         let bytes = fs::read(path)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        let mut store: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        store.settings.normalize_ports();
+        Ok(store)
     }
 
     /// A stable, sortable backup name.
