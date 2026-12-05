@@ -181,6 +181,18 @@ pub fn resolution_millis() -> u64 {
 }
 
 pub fn sample(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleError> {
+    sampled(host, pid, elapsed_ms, true)
+}
+
+/// A sample that reads `stat` and `io` but never walks `smaps_rollup`. The proportional walk costs
+/// the sampler in proportion to the target's page table, so running it inside the timed transfer
+/// taxes the bench more when it measures the larger process and biases one engine's number against
+/// the other's. The transfer sampler takes this form; the phase boundaries still take a full sample.
+pub fn sample_light(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleError> {
+    sampled(host, pid, elapsed_ms, false)
+}
+
+fn sampled(host: Host, pid: u32, elapsed_ms: u128, pss: bool) -> Result<Sample, SampleError> {
     #[cfg(target_os = "windows")]
     if host == Host::Windows {
         return win32::sample(pid, elapsed_ms);
@@ -214,13 +226,21 @@ pub fn sample(host: Host, pid: u32, elapsed_ms: u128) -> Result<Sample, SampleEr
         sample.user_millis = Some(user);
         sample.sys_millis = Some(sys);
         sample.io = proc_io(pid);
-        sample.pss_kib = proc_pss(pid);
+        if pss {
+            sample.pss_kib = proc_pss(pid);
+        }
     }
     #[cfg(target_os = "macos")]
     if host == Host::Macos {
         sample.threads = macos_thread_count(pid);
     }
     Ok(sample)
+}
+
+/// The process's own cpu (all its threads) since it started, from `/proc/<pid>/stat`; `None` where
+/// there is no `/proc`, i.e. off Linux. Two reads around a window price the harness's own work in it.
+pub fn process_cpu_millis(pid: u32) -> Option<u64> {
+    proc_stat_cpu(pid).map(|(user, sys)| user + sys)
 }
 
 /// Mach keeps the thread list behind `proc_pidinfo`: the flavour is not in `libc`, and `ps` has
@@ -1230,6 +1250,42 @@ mod tests {
             #[cfg(not(target_os = "windows"))]
             Host::Windows => assert_eq!(floor, CpuSource::GetProcessTimes.resolution_millis()),
             Host::Other => assert_eq!(floor, 1_000),
+        }
+    }
+
+    #[test]
+    fn the_light_sample_skips_the_page_table_walk_but_reads_the_same_rest() {
+        let pid = std::process::id();
+        let host = Host::current();
+        let full = sample(host, pid, 0).expect("this process is sampleable");
+        let light = sample_light(host, pid, 0).expect("this process is sampleable");
+        assert_eq!(
+            light.pss_kib, None,
+            "the light sample never reads smaps_rollup"
+        );
+        assert_eq!(
+            light.rss_kib, full.rss_kib,
+            "and reads the same resident set"
+        );
+        assert!(
+            light.cpu_millis >= full.cpu_millis,
+            "taken later, it reports no less cpu than the full sample"
+        );
+        match Host::current() {
+            Host::Linux => {
+                assert!(
+                    full.pss_kib.is_some(),
+                    "the full sample still walks the rollup"
+                );
+                assert_eq!(light.user_millis.is_some(), full.user_millis.is_some());
+                assert_eq!(light.sys_millis.is_some(), full.sys_millis.is_some());
+                assert_eq!(light.io.is_some(), full.io.is_some());
+                assert!(
+                    process_cpu_millis(pid).is_some(),
+                    "the harness prices its own cpu"
+                );
+            }
+            _ => assert_eq!(light.pss_kib, None),
         }
     }
 

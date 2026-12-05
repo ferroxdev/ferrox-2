@@ -701,6 +701,9 @@ pub struct Outcome {
     pub io: Option<ps::Io>,
     pub startup_cpu_millis: u64,
     pub startup_seconds: f64,
+    /// The bench's own cpu spent inside the transfer window, where `/proc/<pid>/stat` priced it:
+    /// what the harness on the same cores cost while it generated and drained the run.
+    pub bench_cpu_millis: Option<u64>,
     /// Round-trip times for a latency workload; `None` where the run measured throughput instead.
     pub latency_us: Option<Quartiles>,
     pub samples: Vec<(Phase, ps::Sample)>,
@@ -866,6 +869,7 @@ impl Run {
         root.insert("cpu_user_millis", split(o.user_millis));
         root.insert("cpu_sys_millis", split(o.sys_millis));
         root.insert("cpu_millis_per_gib", Json::Num(self.cpu_millis_per_gib()));
+        root.insert("bench_cpu_millis", split(o.bench_cpu_millis));
         let per_gib = self.io_per_gib();
         let number = |value: Option<f64>| value.map_or(Json::Null, Json::Num);
         root.insert("io", io_json(o.io));
@@ -1271,6 +1275,7 @@ fn measure_once(
     }
 
     let server = server_pid.map(ServerSampler::start).transpose()?;
+    let bench_before = ps::process_cpu_millis(std::process::id());
     let (flows, sampler_thread, stop, rx) =
         start_traffic(pid, request, socks, &tcp_targets, &udp_targets, &desync);
     let wall = Instant::now();
@@ -1281,6 +1286,9 @@ fn measure_once(
     // The cap is enforced inside the fan-in: a stalled flow blocks `read`, so a post-hoc check here could never fire. A stall past the cap produced no number to bank, so `measure` re-measures it inside the budget rather than banking a workload fault.
     let cap = fan_in_cap(request);
     let moved = collect_flows(flows, &stop, wall + cap, cap)?;
+    let bench_cpu_millis = ps::process_cpu_millis(std::process::id())
+        .zip(bench_before)
+        .map(|(after, before)| after.saturating_sub(before));
     let wall_elapsed = wall.elapsed();
     // The client's settle runs while the sink drains; joining before the server window closes keeps every late byte inside its measurement.
     let sink_expected = request.sink_bytes();
@@ -1343,6 +1351,7 @@ fn measure_once(
             io: summary.io,
             startup_cpu_millis,
             startup_seconds,
+            bench_cpu_millis,
             latency_us: summary.latency_us,
             samples,
             server,
@@ -1776,7 +1785,7 @@ fn spawn_sampler(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            match ps::sample(host, pid, start.elapsed().as_millis()) {
+            match ps::sample_light(host, pid, start.elapsed().as_millis()) {
                 Ok(sample) => {
                     if tx.send((Phase::Traffic, sample)).is_err() {
                         break;
