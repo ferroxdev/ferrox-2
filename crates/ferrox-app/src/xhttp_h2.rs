@@ -8200,6 +8200,40 @@ mod tests {
         assert_eq!(conn.peer_window(), 100_000);
     }
 
+    /// A request head larger than the peer's frame limit has to leave as `HEADERS` plus
+    /// `CONTINUATION`, or a compliant peer rejects the connection.
+    #[test]
+    fn a_request_header_block_fragments_at_the_peer_frame_limit() {
+        let (conn, written, _) = bare_conn();
+        conn.max_frame.store(8, Ordering::SeqCst);
+        let block = b"a request head that is wider than eight bytes";
+        assert!(
+            conn.open_headers(block, None, true).is_some(),
+            "the request opens"
+        );
+        let bytes = written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut at = 0;
+        let mut frames = Vec::new();
+        while at < bytes.len() {
+            let (len, kind, flags, sid) = read_head(&mut &bytes[at..at + 9]).expect("a frame head");
+            assert_eq!(sid, 1);
+            assert!(len <= 8, "frame length {len} exceeds the peer limit");
+            frames.push((kind, flags));
+            at += 9 + len;
+        }
+        assert!(frames.len() > 1, "the block was not fragmented: {frames:?}");
+        let (kind, flags) = frames[0];
+        assert_eq!(kind, T_HEADERS);
+        assert_eq!(flags & F_END, F_END, "END_STREAM rides the first frame");
+        assert_eq!(flags & F_END_HEADERS, 0, "only the last frame ends headers");
+        let (kind, flags) = *frames.last().expect("a last frame");
+        assert_eq!(kind, T_CONT);
+        assert_eq!(flags & F_END_HEADERS, F_END_HEADERS);
+    }
+
     /// `END_STREAM` arrives on the `HEADERS` frame that opens a block, not on the last
     /// `CONTINUATION` that completes it: the flag has to ride the assembly, or a header-only
     /// request opens with a body it never has and its entry is never retired.

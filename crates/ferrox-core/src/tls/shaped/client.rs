@@ -2710,6 +2710,64 @@ mod tests {
         )
     }
 
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        };
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| (digits(pair[0]).expect("hex") << 4) | digits(pair[1]).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn ktls_refuses_undelivered_buffers() {
+        let mut subject = tls13_session(CloseRecorder::default());
+        subject.write_key = None;
+        subject.read_key = None;
+        subject.kernel_tx = true;
+        subject.plain = vec![1, 2, 3];
+        subject.plain_at = 0;
+        subject.plain_end = 3;
+        let error = subject.enable_ktls(0).expect_err("undelivered plaintext");
+        assert!(
+            error.to_string().contains("buffered") || error.to_string().contains("undelivered"),
+            "{error}"
+        );
+        subject.plain.clear();
+        subject.plain_at = 0;
+        subject.plain_end = 0;
+        subject.inbuf = vec![1, 2, 3];
+        subject.inbuf_init = 3;
+        let error = subject.enable_ktls(0).expect_err("undelivered ciphertext");
+        assert!(
+            error.to_string().contains("buffered") || error.to_string().contains("undelivered"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_tls12_p256_leaf_verifies_a_sha384_signature() {
+        let leaf = unhex(concat!(
+            "308201143081bba003020102020101300a06082a8648ce3d04030230143112301006035504030c09703235362e74657374301e",
+            "170d3230303130313030303030305a170d3336303130313030303030305a30143112301006035504030c09703235362e7465",
+            "73743059301306072a8648ce3d020106082a8648ce3d0301070342000470eeff26cdf61275d3274e3dcaff1f8cf931a6bf4b22",
+            "53c1ba0a9c398c3ade9b875145333f3be3b2da09f0b9de8afabe05f66a318512d049804a3bda5242948c300a06082a8648ce3d",
+            "040302034800304502203b16cf8dcfee80ed50b1ba099138f7e2d08b861dd1980ed9377f18ac1e775935022100abfc7a979cc9",
+            "d2cea832e34b33e1b3f863d347cd71c34c3fe0e98d8d009c30f2",
+        ));
+        let content = unhex("746c73313220736572766572206b65792065786368616e6765");
+        let signature = unhex(concat!(
+            "304402201510977bf49546a8f95506318ea40957e708549e5bf531f5eb502913804919f6022046b8a6f727016915d09fd414c6ca",
+            "35a8b7a906098f26c840329e1f8d4c609524",
+        ));
+        verify_signature(&leaf, 0x0503, &content, &signature)
+            .expect("a P-256 key signs with SHA-384 under scheme 0x0503");
+    }
+
     /// A reader that fails the test if it is ever asked to read.
     struct NoRead;
 

@@ -1812,6 +1812,56 @@ assert(#seen == 2 and seen[1] == "1:192.0.2.1" and seen[2] == "2:198.51.100.2")
     }
 
     #[test]
+    fn an_ip_matcher_accepts_a_consecutive_lua_array() {
+        use crate::json::Json;
+        let lua = Lua::new();
+        install(
+            &lua,
+            &Arc::new(CallHooks::default()),
+            &Arc::new(Vec::new()),
+            &Arc::new(Mutex::new(HashMap::new())),
+        )
+        .expect("installs");
+        let mut assets = Assets::new(Vec::new());
+        let matcher = ip_matcher(
+            &Json::Arr(vec![Json::Str("192.0.2.0/24".into())]),
+            &mut assets,
+            "test",
+        )
+        .expect("matcher");
+        let matcher = lua
+            .create_userdata(IpMatcherUser {
+                matchers: vec![matcher],
+                reverse: None,
+                flip: false,
+            })
+            .expect("matcher userdata");
+        let ips = lua
+            .create_userdata(IpList {
+                items: Arc::new(vec![
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                ]),
+            })
+            .expect("list");
+        lua.globals()
+            .set("matcher", matcher)
+            .expect("matcher global");
+        lua.globals().set("ips", ips).expect("ips global");
+        lua.load(
+            r#"
+local array = { ips[1], ips[2] }
+assert(matcher:AnyMatch(array) == true)
+assert(matcher:Matches({ ips[1] }) == true)
+local kept, rest = matcher:FilterIPs(array)
+assert(kept ~= nil and rest ~= nil)
+"#,
+        )
+        .exec()
+        .expect("accepts an array of IP userdata");
+    }
+
+    #[test]
     fn filter_ips_preserves_unmatched_order_for_one_matcher() {
         use crate::json::Json;
         let lua = Lua::new();

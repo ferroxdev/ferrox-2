@@ -5661,6 +5661,45 @@ mod tests {
         assert!(out.is_ok(), "{out:?}");
     }
 
+    #[test]
+    fn a_resumed_registration_keeps_its_api_route() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-warp-api-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        sample_identity().save(&path).expect("saves the identity");
+        let out = one_tap(
+            &path.to_string_lossy(),
+            "auto",
+            Some("https://api.example.test"),
+            Some("127.0.0.1:8443"),
+            None,
+            false,
+            &ForcedPeers {
+                wiw_outer: None,
+                wiw_inner: None,
+                mim_outer: None,
+                mim_inner: None,
+                noize: None,
+                no_profile_retry: false,
+                no_quic_v2: false,
+            },
+            crate::warp_tls::WarpTls::default(),
+            None,
+        );
+        std::fs::remove_file(&path).ok();
+        let out = out.expect("the config");
+        assert!(
+            out.contains(r#""api":"https://api.example.test""#),
+            "the generated config lost the API origin: {out}"
+        );
+        assert!(
+            out.contains(r#""apiAddress":"127.0.0.1:8443""#),
+            "the generated config lost the API dial address: {out}"
+        );
+    }
+
     /// The old rule derived beside a base that already named the MASQUE half; an identity enrolled
     /// then must still be the one a later run loads, both for the outer hop and its inner hops.
     #[test]

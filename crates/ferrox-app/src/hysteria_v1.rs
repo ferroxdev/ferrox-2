@@ -2156,6 +2156,74 @@ mod tests {
     }
 
     #[test]
+    fn a_new_initial_does_not_ride_another_clients_source_cid() {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        config
+            .set_application_protos(&[wire::ALPN])
+            .expect("negotiates");
+        let local: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let peer: SocketAddr = "127.0.0.1:1".parse().expect("addr");
+        let inbound = |seed: u8, client: Vec<u8>, initial: Vec<u8>| {
+            let scid = [seed; SCID_LEN];
+            let cid = quiche::ConnectionId::from_ref(&scid);
+            let conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+                None,
+                &cid,
+                local,
+                peer,
+                &mut config,
+            )
+            .expect("connects");
+            Inbound {
+                conn: Arc::new(Mutex::new(conn)),
+                authed: true,
+                auth_buf: Vec::new(),
+                served: HashSet::new(),
+                wakes: HashMap::new(),
+                send: StreamWake::new(),
+                udp: Arc::new(Mutex::new(UdpLane::default())),
+                next_udp: 1,
+                client_cid: client,
+                initial_dcid: initial,
+            }
+        };
+        let first_key = vec![1u8; SCID_LEN];
+        let second_key = vec![2u8; SCID_LEN];
+        let mut routes = HashMap::new();
+        routes.insert(first_key.clone(), inbound(1, vec![3u8; 8], vec![4u8; 8]));
+        routes.insert(second_key.clone(), inbound(2, vec![5u8; 8], vec![6u8; 8]));
+        let mut by_client_cid = HashMap::new();
+        by_client_cid.insert(vec![3u8; 8], first_key.clone());
+        by_client_cid.insert(vec![5u8; 8], second_key.clone());
+        let mut by_initial_dcid = HashMap::new();
+        by_initial_dcid.insert(vec![4u8; 8], first_key.clone());
+        by_initial_dcid.insert(vec![6u8; 8], second_key.clone());
+        let auths: Vec<String> = Vec::new();
+        let handler: Serve = Arc::new(|_, _, _| {});
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let router = Router {
+            sock: Arc::new(crate::quic::Datagram::plain(sock)),
+            local,
+            auths: &auths,
+            serve: &handler,
+            udp_idle: Duration::from_secs(60),
+            routes,
+            by_client_cid,
+            by_initial_dcid,
+        };
+        assert_eq!(
+            router.initial_route(&[9u8; 8], &[3u8; 8]),
+            None,
+            "an unknown initial DCID cannot ride a matching client source CID"
+        );
+        assert_eq!(
+            router.initial_route(&[4u8; 8], &[3u8; 8]),
+            Some(first_key),
+            "a retransmitted Initial still reaches its own route"
+        );
+    }
+
+    #[test]
     fn a_v1_datagram_association_reaps_on_the_configured_idle() {
         // The v1 server's reaper takes the stream's `udpIdleTimeout` too: a six-second-old association dies at five and lives at sixty.
         let stamp = now_nanos();

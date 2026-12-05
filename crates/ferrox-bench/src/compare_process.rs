@@ -3535,6 +3535,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn matched_repeats_decide_whether_cpu_can_gate() {
+        let mut candidate = synth_engine(
+            "ferrox",
+            [(200, 3000, 10240), (220, 3100, 10250), (240, 3200, 10260)],
+        );
+        candidate.runs.truncate(2);
+        let mut reference = synth_engine(
+            "xray-core",
+            [(100, 6000, 20480), (110, 6200, 20500), (120, 6400, 20600)],
+        );
+        reference.runs[2].outcome.cpu_millis = 0;
+        let comparison = Comparison {
+            workload: workload(),
+            repeats: 3,
+            by_engine: vec![reference, candidate],
+            ceilings_mib_s: vec![900.0, 950.0, 1000.0],
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let cpu = gated_row(&comparison, "cpu per GiB");
+        assert!(
+            cpu.gates && !cpu.unpriced,
+            "the two matched repeats price the row: {cpu:?}"
+        );
+        assert_eq!(
+            cpu.interval.expect("two usable pairs").pairs,
+            2,
+            "the unmatched zero-cpu repeat is not a pair"
+        );
+    }
+
+    #[test]
+    fn tcp_latency_always_files_a_gating_round_trip_row() {
+        let mut workload = workload();
+        workload.traffic = "tcp-latency".into();
+        workload.tcp_latency_iterations = 1;
+        let comparison = Comparison {
+            workload,
+            repeats: 3,
+            by_engine: vec![
+                synth_engine(
+                    "xray-core",
+                    [(100, 6000, 20480), (110, 6200, 20500), (120, 6400, 20600)],
+                ),
+                synth_engine(
+                    "ferrox",
+                    [(200, 3000, 10240), (220, 3100, 10250), (240, 3200, 10260)],
+                ),
+            ],
+            ceilings_mib_s: vec![900.0, 950.0, 1000.0],
+            gated: Some("ferrox"),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+            ceiling_failures: Vec::new(),
+            machine: "test".into(),
+        };
+        let round = comparison
+            .rows()
+            .into_iter()
+            .find(|row| row.label.starts_with("round trip"))
+            .expect("tcp-latency always files the round trip row");
+        assert!(round.gates);
+        assert!(round.interval.is_none(), "no run measured latency");
+        assert!(
+            !comparison.gate().passed,
+            "an unproven latency row fails the cell"
+        );
+    }
+
     /// Three engines on one cell: the reference, the gated engine, and one peer.
     fn three_engine_comparison(traffic: &str) -> Comparison {
         let mut workload = workload();

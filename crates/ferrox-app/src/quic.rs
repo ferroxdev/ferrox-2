@@ -6610,6 +6610,16 @@ pub(crate) fn issue_spare_scids_len(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn control_slots_are_aligned_for_cmsghdr() {
+        assert!(
+            std::mem::align_of::<ControlSlot>() >= std::mem::align_of::<libc::cmsghdr>(),
+            "the kernel writes a cmsghdr through this storage"
+        );
+        assert_eq!(std::mem::size_of::<ControlSlot>(), CONTROL_ROOM);
+    }
+
     #[test]
     fn a_plain_v6only_lane_sets_the_option_before_the_bind() {
         let sock = bind_datagram_plain_v6_only("[::]:0").expect("binds a v6-only plain lane");

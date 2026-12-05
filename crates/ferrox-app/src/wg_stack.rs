@@ -5097,6 +5097,91 @@ mod tests {
         assert_eq!(fields.get(4), Some(&b"1234".as_slice()), "{line:?}");
     }
 
+    /// A client that sends its last data and FIN before the handoff runs is in `CloseWait`, but
+    /// its flow still has to reach the target.
+    #[test]
+    fn a_handoff_keeps_a_client_that_half_closed() {
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").expect("sink");
+        let sink_port = sink.local_addr().expect("addr").port();
+        let (header, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = sink.accept().expect("accepts");
+            let mut line = Vec::new();
+            while line.len() < 1024 {
+                let mut byte = [0u8; 1];
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                line.push(byte[0]);
+                if line.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+            let _ = header.send(line);
+        });
+
+        let freedom = crate::json::parse(&format!(
+            r#"{{"protocol":"freedom","tag":"f","settings":{{"redirect":"127.0.0.1:{sink_port}","proxyProtocol":1}}}}"#
+        ))
+        .expect("parses");
+        let out = crate::proxy::build_outbound(&freedom, "f").expect("builds");
+        let (to_tunnel, packets) = std::sync::mpsc::channel();
+        let mut stack = ServerStack::new(&device(&["10.13.0.1"], false), to_tunnel, out, 0);
+        let source = [10, 13, 0, 2];
+        let destination = [192, 0, 2, 1];
+        stack.receive(Packet {
+            peer: [0u8; 32],
+            bytes: tcp_segment(source, 1234, destination, 80, 1000, 0, 0x02),
+            at: 0,
+        });
+        stack.poll();
+        let syn_ack = packets
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the server's SYN-ACK");
+        let ihl = usize::from(syn_ack[0] & 0x0f) * 4;
+        let server_sequence = u32::from_be_bytes(
+            syn_ack[ihl + 4..ihl + 8]
+                .try_into()
+                .expect("the server's sequence"),
+        );
+        stack.receive(Packet {
+            peer: [0u8; 32],
+            bytes: tcp_segment_data(
+                source,
+                1234,
+                destination,
+                80,
+                1001,
+                server_sequence + 1,
+                b"x",
+            ),
+            at: 0,
+        });
+        stack.receive(Packet {
+            peer: [0u8; 32],
+            bytes: tcp_segment(
+                source,
+                1234,
+                destination,
+                80,
+                1002,
+                server_sequence + 1,
+                0x11,
+            ),
+            at: 0,
+        });
+        stack.poll();
+
+        let line = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the half-closed flow still reached the redirect");
+        assert_eq!(
+            line.split(|byte| *byte == b' ').next(),
+            Some(b"PROXY".as_slice()),
+            "{line:?}"
+        );
+    }
+
     #[test]
     fn a_server_download_leaves_as_fragments_the_client_reassembles() {
         let payload: Vec<u8> = (0..16 * 1024).map(|byte| (byte % 251) as u8).collect();
