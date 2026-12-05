@@ -329,13 +329,14 @@ impl TokenFile {
         let mut path = self.path.as_os_str().to_owned();
         path.push(".lock");
         let path = std::path::PathBuf::from(path);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path).ok()?;
         crate::ownership::hand_back(&path);
         for _ in 0..100 {
             match file.try_lock() {
@@ -2614,6 +2615,32 @@ mod tests {
         let endpoint = endpoint.without_resumption();
         assert!(!endpoint.tls().resumption);
         assert!(!endpoint.tls_h2().resumption);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_file_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let directory =
+            std::env::temp_dir().join(format!("ferrox-foxy-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("session.json");
+        let victim = directory.join("victim");
+        std::fs::write(&victim, b"do not touch").expect("victim");
+        symlink(&victim, directory.join("session.json.lock")).expect("symlink");
+        let file =
+            TokenFile::new(path.to_str().expect("utf-8"), "user@example.test").expect("token file");
+        assert!(
+            file.lock_file().is_none(),
+            "a symlink at the lock path is not followed"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("victim after"),
+            b"do not touch",
+            "the lock target was not touched"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
 

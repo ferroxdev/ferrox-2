@@ -10448,13 +10448,11 @@ impl CacheSlot<'_> {
         }
         crate::ownership::hand_back(self.dir);
         let body_path = self.path("body");
-        let _ = std::fs::write(&body_path, body);
-        crate::ownership::hand_back(&body_path);
+        write_private(&body_path, body);
         match etag.filter(|etag| !etag.is_empty()) {
             Some(etag) => {
                 let etag_path = self.path("etag");
-                let _ = std::fs::write(&etag_path, etag);
-                crate::ownership::hand_back(&etag_path);
+                write_private(&etag_path, etag.as_bytes());
             }
             None => {
                 let _ = std::fs::remove_file(self.path("etag"));
@@ -10472,6 +10470,28 @@ impl CacheSlot<'_> {
     fn part(self) -> PathBuf {
         self.path("part")
     }
+}
+
+/// A cache entry holds a remote body that may name a private resource, so it is owner-only and never written through a link.
+fn write_private(path: &Path, bytes: &[u8]) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(mut file) = options.open(path) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = file.write_all(bytes);
+    drop(file);
+    crate::ownership::hand_back(path);
 }
 
 /// Fetch a URL, honouring its `ETag`: a 304 reuses the cached body instead of downloading it again.
@@ -12603,6 +12623,49 @@ mod tests {
     #[test]
     fn a_flow_thread_can_carry_the_handshake() {
         const { assert!(DIAL_STACK >= 8 * 1024 * 1024) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_body_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-psiphon-cache-{}-{}",
+            std::process::id(),
+            hex(&random::<8>())
+        ));
+        let body_path = CacheSlot {
+            dir: &dir,
+            key: "k",
+        }
+        .path("body");
+        let etag_path = CacheSlot {
+            dir: &dir,
+            key: "k",
+        }
+        .path("etag");
+        CacheSlot {
+            dir: &dir,
+            key: "k",
+        }
+        .save(b"secret", Some("tag"));
+        assert_eq!(
+            std::fs::metadata(&body_path)
+                .expect("body")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&etag_path)
+                .expect("etag")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

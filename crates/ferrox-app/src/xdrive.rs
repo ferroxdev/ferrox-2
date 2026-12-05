@@ -3131,7 +3131,12 @@ impl Local {
                 ".." => {
                     parts.pop();
                 }
-                other => parts.push(other),
+                other if local_component_ok(other) => parts.push(other),
+                other => {
+                    return Err(carrier_error(format!(
+                        "invalid object name component: {other} in {name}"
+                    )));
+                }
             }
         }
         let Some(last) = parts.last() else {
@@ -3160,6 +3165,18 @@ impl Local {
         }
         Ok(path)
     }
+}
+
+/// Whether one object-name component is a single ordinary path segment on every platform: no backslash separator, no drive prefix, no root.
+fn local_component_ok(part: &str) -> bool {
+    if part.is_empty() || part.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(part).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 /// A folder with the reference's permissions: readable by nobody but the process that polls it.
@@ -7211,6 +7228,23 @@ mod tests {
             let _ = std::fs::remove_dir_all(&outside);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_local_store_refuses_a_windows_separator_or_drive_in_an_object_name() {
+        let (dir, _) = local("backslash");
+        let store = Local::new(dir.to_str().expect("utf-8")).expect("opens");
+        for name in [
+            r"..\..\escape",
+            r"streams\a\..\..\escape",
+            r"C:\Windows\system32",
+        ] {
+            assert!(
+                store.resolve(name).is_err(),
+                "a backslash or drive prefix was accepted: {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

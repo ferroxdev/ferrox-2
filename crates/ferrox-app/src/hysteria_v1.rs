@@ -904,7 +904,10 @@ fn answer_hello(
     hello: &wire::ClientHello<'_>,
     auths: &[String],
 ) -> bool {
-    let ok = auths.iter().any(|auth| auth.as_bytes() == hello.auth);
+    let mut ok = false;
+    for auth in auths {
+        ok |= crate::proxy::constant_time_eq(auth.as_bytes(), hello.auth);
+    }
     let mut reply = Vec::with_capacity(20);
     wire::encode_server_hello(
         &wire::ServerHello {
