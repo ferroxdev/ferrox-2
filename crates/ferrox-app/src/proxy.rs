@@ -31176,6 +31176,27 @@ fn serve_trojan_ws(stream: Connection, key: &[[u8; 56]], path: &str, freedom: bo
     crate::proxy::relay_sink_ws(reader, &writer, &uplink);
 }
 
+/// A shallow send queue keeps a small-reading peer from copying against a full backlog.
+#[cfg(target_os = "linux")]
+fn shallow_download(conn: &Connection) {
+    use std::os::fd::AsRawFd;
+
+    let want: libc::c_int = 8192;
+    // SAFETY: `want` outlives the call and `conn` owns the descriptor.
+    unsafe {
+        libc::setsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::addr_of!(want).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shallow_download(_conn: &Connection) {}
+
 fn serve_trojan_httpupgrade(
     stream: Connection,
     key: &[[u8; 56]],
@@ -31240,6 +31261,7 @@ fn serve_trojan_httpupgrade(
         return;
     };
     reader.set_poll(Some(RELAY_POLL));
+    shallow_download(&write);
     crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
 }
 
