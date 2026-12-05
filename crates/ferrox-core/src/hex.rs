@@ -293,8 +293,15 @@ mod tests {
         for _ in 0..rounds {
             out.clear();
             let buf = std::hint::black_box(buf);
-            for &byte in buf {
-                out.extend_from_slice(&PAIRS[usize::from(byte) * 2..][..2]);
+            let len = out.len();
+            // SAFETY: the capacity holds two octets per input, and PAIRS holds 512.
+            unsafe {
+                let dst = out.as_mut_ptr().add(len);
+                for (index, &byte) in buf.iter().enumerate() {
+                    let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
+                    std::ptr::copy_nonoverlapping(src, dst.add(index * 2), 2);
+                }
+                out.set_len(len + buf.len() * 2);
             }
             total = total.wrapping_add(std::hint::black_box(&out).len());
         }
