@@ -419,11 +419,11 @@ pub(crate) fn aead_report(rows: &[Row]) -> String {
          because the two shapes generate the same `ceil(len/64) + 1` blocks and from one\n\
          pass wide upwards issue them in the same number of passes: the fusion removes an\n\
          invocation only while the message and the head's block fit one pass, and above it\n\
-         the row is a function call. The rows read as the counts say: run `39064183190`\n\
+         the row is a function call. The rows read as the counts say: a CI run\n\
          measures 1.41x-1.75x at 64 bytes and 1.24x-1.57x at 256 on all four runners, and\n\
          0.99x-1.06x across the twenty whole-pass rows. A whole-pass row cannot carry the\n\
-         bar: run `39000283851` passed this gate on macos `aarch64` at `70fdfd0` while the\n\
-         nightly's run `39001299614` confirmed 0.939x on its 16 KiB row at that same commit.\n\
+         bar: a CI run passed this gate on macos `aarch64` at `70fdfd0` while\n\
+         a nightly CI run confirmed 0.939x on its 16 KiB row at that same commit.\n\
          The arithmetic, and what still checks these rows, is in\n\
          `docs/function/record-layer.md`.\n",
         crate::ROUNDS,

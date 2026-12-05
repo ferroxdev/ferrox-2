@@ -977,8 +977,8 @@ engine-router seconds-per-decision UNBLESSED CI benchmark-matrix.yml (no routing
 
 # --- SOCKS5, both roles ------------------------------------------------------
 socks ops-retired-instructions 895 scripts/count-ops.sh
-socks socks-raw-down-8-client-mib-per-second 2658 CI benchmark-matrix.yml run 43292720499
-socks socks-raw-down-8-server-mib-per-second 2808 CI benchmark-matrix.yml run 43292720499
+socks socks-raw-down-8-client-mib-per-second 2658 CI benchmark-matrix.yml
+socks socks-raw-down-8-server-mib-per-second 2808 CI benchmark-matrix.yml
 socks oracle-lines-matching-the-pinned-go 10 ferrox-core-socks::tests::the_client_writes_the_bytes_the_pinned_go_writes
 socks methods-offered-in-the-greeting 1 ferrox-core-socks::tests::the_greeting_is_the_bytes_the_pinned_writer_writes
 socks request-bytes-per-tcp-dial 10 ferrox-core-socks::tests::the_request_is_the_bytes_the_pinned_writer_writes
@@ -1152,8 +1152,8 @@ engine-api seconds-per-api-call UNBLESSED CI bench.yml (no cell yet)
 # --- wireguard tunnel, both roles ---------------------------------------------
 wireguard ops-retired-instructions UNBLESSED scripts/count-ops.sh
 wireguard syscalls-per-transport-record UNBLESSED scripts/count-ops.sh
-wireguard wireguard-raw-down-8-client-ubuntu-arm-mib-per-second 220 CI benchmark-matrix.yml run 43127254767
-wireguard seconds-per-relayed-megabyte 0.0045 CI benchmark-matrix.yml run 43127254767 (220 MiB/s down-8)
+wireguard wireguard-raw-down-8-client-ubuntu-arm-mib-per-second 220 CI benchmark-matrix.yml
+wireguard seconds-per-relayed-megabyte 0.0045 CI benchmark-matrix.yml (220 MiB/s down-8)
 wireguard route-scan-instructions 68609 scripts/count-ops.sh
 wireguard route-table-instructions 585 scripts/count-ops.sh
 wireguard transport-header-bytes 16 ferrox-core-wireguard::tests::the_reference_message_sizes

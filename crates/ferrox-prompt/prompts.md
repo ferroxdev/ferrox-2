@@ -23,7 +23,7 @@ A body is the single fenced `text` block in the section — a second fenced bloc
 | --- | --- |
 | `{method}` | the chosen row's method name |
 | `{index}` | its `#` in the matrix |
-| `{section}` | the table letter (`A`..`R`) |
+| `{section}` | the table letter (`A`..`U`) |
 | `{state}` | its verdict cell, verbatim |
 | `{page}` | its method page, or the page its slug suggests |
 | `{target}` | its key — `{section}{index}` |
@@ -74,7 +74,7 @@ Do not widen the slice. If it exposes a larger problem, tighten an existing prom
 **Random weight:** 8
 
 ```text
-Implement {method} — matrix row {index} of table {section}, currently "{state}". Finish the whole row, both roles where the method has two. Take the best idea from each of {references}. Prove byte-identity before any speed claim, and where a reference ships a suite with a seam to inject `ferrox-app`, run it unmodified in `conformance.yml`.
+Implement {method} — matrix row {index} of table {section}, currently "{state}". Finish the whole row, both roles where it has two, or the client surface it names. Take the best idea from each of {references}. Prove byte-identity where bytes move before any speed claim, and where a reference ships a suite with a seam to inject `ferrox-app`, run it unmodified in `conformance.yml`.
 ```
 
 **Add-on — both-roles:** If the state cell concedes one role only, the missing role is the whole slice.
@@ -97,7 +97,7 @@ Implement {method} — matrix row {index} of table {section}, currently "{state}
 **Random weight:** 9
 
 ```text
-Move {method} — matrix row {index} of table {section}, state "{state}" — towards the best known implementation among {references}. Throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`.
+Move {method} — matrix row {index} of table {section}, state "{state}" — towards the best known implementation among {references}. Where bytes move, throughput and leanness at bit-identical output: fewer retired instructions, fewer copies, fewer branches. Think in eliminated work, not added code: factor the math, fuse passes that touch the buffer twice, hoist per-record dispatch, narrow a parse that re-checks what a caller already checked. Re-measure the exact count with `scripts/count-ops.sh`.
 ```
 
 **Add-on — shared-codec-scope:** When the row's codec lives in a `ferrox-core` module no page owns because a second method calls it too (`early_encode_into` is also `proxy.rs::b64url`'s encoder for a REALITY x25519 key), do not add that module to the page's `paths` or `symbols` to narrow the run: a claim narrows the plan to one carrier and hides the other caller. Leave it shared, take the wide plan, and name the second caller in the page's `CI scope` prose so the next reader knows why the run is wide rather than assuming it is sloppy.

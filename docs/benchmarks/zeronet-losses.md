@@ -7,8 +7,7 @@ full standard-tier run measured zeronet against ferrox across the whole grid.
 This page keeps the cells where zeronet was faster, so the knowledge survives
 the removal and a future slice can target them.
 
-Source: benchmark-matrix run
-[45941236575](https://github.com/ferroxdev/ferrox-2/actions/runs/45941236575)
+Source: a benchmark-matrix CI run
 (#46, `main` @ `84a286ad`), standard tier, `linux-x86_64`, ubuntu-latest,
 4 vCPU (AMD EPYC 9V74), three repeats. Throughput is the median of the three
 repeats in MiB/s; the ratio is `zeronet / ferrox` for the same cell (same
@@ -40,8 +39,7 @@ xray-core's to win either.
 
 ## Targeted after #46
 
-Run
-[46141630494](https://github.com/ferroxdev/ferrox-2/actions/runs/46141630494)
+A CI run
 (`tuic-duplex-win` @ `6377051d`) re-ran the worst TUIC cells at the full tier.
 `tuic-raw-duplex-8--srv-sing-box` read ferrox **632.2 MiB/s** (three repeats
 705.9 / 632.2 / 632.2), **3.28×** the #46 leg and **2.14×** zeronet's 295.1;
@@ -53,8 +51,7 @@ The change is the client lane's blocking connection lock, described in
 `tuic-raw-up-1--srv-sing-box` read ferrox 430.6 against sing-box's 508.6
 (0.847×), up from 0.593× on the prior branch run but still under the comparator.
 
-The final run
-[46205615861](https://github.com/ferroxdev/ferrox-2/actions/runs/46205615861)
+The final CI run
 (`zeronet-tuic-duplex` @ `0c764d6c`, standard tier, five repeats) read ferrox
 **643.9 MiB/s** in `tuic-raw-duplex-8--srv-sing-box` against sing-box's 429.0:
 **3.34×** the #46 leg, **1.54×** the same-cell comparator, **2.18×** zeronet's

@@ -5,26 +5,26 @@
 # class; a vendor row applies only there. A `best` row compares the copy client
 # with the fastest non-ferrox client; `best-splice` does the same for the splice
 # relay.
-# Full-tier runs 43669590474 (83d7235f), 43674011752/43675054535 (cbb2f8a1) and 43688223029
-# (b0c4d66b), linux-x86_64, three repeats, the hysteria cells alone: down-8's server leg is at
+# Full-tier CI runs (83d7235f, cbb2f8a1 and b0c4d66b), linux-x86_64, three repeats, the hysteria
+# cells alone: down-8's server leg is at
 # parity, so the old 0.04 entry is gone. The relay peaks at 15 threads against 11 on down-8 and 15
 # against 13 on duplex-8. Duplex-8's server CPU leg reads 1.11x and 1.13x on the cbb2f8a1 runs
 # against 0.58x on 83d7235f, the two cells landing on different hosts, so it is filed here rather
 # than as a reproducible cost gap.
-# Full-tier run 43968769974 (59e18793) cleared up-1 (client 1.24x, server 1.03x), so its line is gone.
+# A full-tier CI run (59e18793) cleared up-1 (client 1.24x, server 1.03x), so its line is gone.
 masque-down-8|server|0.15|861
-# The WARP server leg's xray client is bimodal on arm: 69/74/74/75/192 MiB/s in run 43155796255 and
-# 74/189/190/192/194 in run 43127254767, against a ferrox server that held 208-213. The writer's own
+# The WARP server leg's xray client is bimodal on arm: 69/74/74/75/192 MiB/s in one CI run and
+# 74/189/190/192/194 in another, against a ferrox server that held 208-213. The writer's own
 # evidence is the 1.03x median when the client does not collapse; the cell median is the client's.
 wireguard-raw-down-8|server|0.18|861|ceiling
 masque-down-8|server-threads|1.40|861
 shadowsocks-raw-duplex-8|client|0.84|696
 # Serving the xray client's shared gRPC connection reveals the cost the single-stream row never produced: one control thread per connection and the xray client's small stream window, both #696.
-# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.31 across runs 47011520383/47025886864/47027804387/47029653319. Filed at the top of that spread.
+# The ferrox server holds a constant 17 threads; the xray baseline runs 13-16, so the ratio spreads 1.06-1.31 across CI runs. Filed at the top of that spread.
 shadowsocks-grpc-down-8|server-cpu|1.50|696
 shadowsocks-grpc-down-8|server-threads|1.31|696
 shadowsocks2022-raw-up-1|server|0.72|696
-# Run 46605969972 (2db964d3) serves each relay without pinning a handler thread: down-8's server peaks at 16 vs 11 (1.45x).
+# A CI run (2db964d3) serves each relay without pinning a handler thread: down-8's server peaks at 16 vs 11 (1.45x).
 vless-hysteria-down-8|server-threads|1.45|696
 vless-hysteria-duplex-8|server-cpu|1.11|696
 vless-hysteria-duplex-8|server-threads|1.15|696
@@ -32,7 +32,7 @@ vless-grpc-down-8|server-threads|1.14|696
 vless-kcp-down-8|server-threads|2.10|696
 vless-raw-down-16|server-threads|1.44|696
 # Serving the copy dial's spliced reply still leaves the ferrox server at 16 threads against
-# xray-core's 12-14 (runs 46685663988 read 16/12, 46689119208 16/14 and 46653516377 16/13); the
+# xray-core's 12-14 (CI runs read 16/12, 16/14 and 16/13); the
 # UDP association peaks 15 against 11. These are the server leg, untouched by the client splice.
 vless-raw-down-8|server-threads|1.33|696
 vless-raw-down-8|best|0.89|704|raw|intel
@@ -43,18 +43,17 @@ vless-raw-routed-down-8|server-threads|1.33|696
 vless-raw-udp-8|server-threads|1.36|696
 # The classic mixed cell runs eight TCP downloads and eight UDP echo associations through the
 # server's eight-worker splice pool, where xray-core keeps the same sixteen flows inside 10-11 OS
-# threads. Run 46600644829 reads 17 vs 10 (1.70x) and run 46607597656 reads 15 vs 11 (1.36x); the
+# threads. One CI run reads 17 vs 10 (1.70x) and another reads 15 vs 11 (1.36x); the
 # client reactor does not serve this leg.
 vless-raw-mixed-8|server-threads|1.70|696
 # The fair mux cell runs eight mux sessions plus one process-wide UDP reactor; the reactor is the
-# one thread over xray-core, whose server reads 9 or 10 (runs 46548958242 and 46587517485 read
-# 11/10 and 11/9).
+# one thread over xray-core, whose server reads 9 or 10 (CI runs read 11/10 and 11/9).
 vless-raw-mux-mixed-8|server-threads|1.22|696
-# Run 46278828765 (802115ee, on main's Nagle fix) reads 0.92x of the ceiling, so up-1's legs are clear.
-# The mux lane pool moved this server leg from 0.39 to 0.70-0.82 across runs 46201756150 and
-# 46204554552; the session's per-frame downlink is the remaining cost, so the line is filed.
+# A CI run (802115ee, on main's Nagle fix) reads 0.92x of the ceiling, so up-1's legs are clear.
+# The mux lane pool moved this server leg from 0.39 to 0.70-0.82 across CI runs; the session's
+# per-frame downlink is the remaining cost, so the line is filed.
 vless-raw-mux-duplex-8|server|0.70|389|ceiling
-# Run 46315283605 (739f0565) reads 9/9/10 server threads against the reference's 9/9/10: the eight
+# A CI run (739f0565) reads 9/9/10 server threads against the reference's 9/9/10: the eight
 # extra were the resolver pool starting on the v1.mux.cool marker xray-core-rust names on a TCP
 # request. Serving the marker as a session cleared the threads and that engine's transients, so the
 # 1.42 server-threads line is gone.
@@ -67,7 +66,7 @@ vless-tls-grpc-multi-down-8|server-threads|1.13|696
 vless-reality-grpc-down-8|server-cpu|1.11|696
 vless-reality-grpc-down-8|server-threads|1.29|696
 vless-reality-xhttp-down-8|server-threads|2.08|696
-# host-model dependent: 0.95x on EPYC 9V45 (42091428145), 1.38x on 9V74 (42093273330); the wider pairing is filed.
+# host-model dependent: 0.95x on EPYC 9V45, 1.38x on 9V74; the wider pairing is filed.
 vless-tls-grpc-down-8|server-cpu|1.38|696
 vless-tls-grpc-down-8|server-cpu|1.84|696|raw|intel
 vless-tls-grpc-down-8|server-cpu|2.15|696|raw|amd
@@ -84,7 +83,7 @@ vless-vision-tls-raw-up-1|client|0.63|683
 vless-vision-tls-raw-up-1|server|0.79|486
 vless-vision-tls-raw-up-1|server-cpu|1.12|486
 # Parking the upgrade head frees the setup lanes, so eight flows reach the relay pool instead of two
-# setup lanes; the throughput legs clear but the pool's on-demand workers peak higher than xray-core's 11-14 (run 46976585703).
+# setup lanes; the throughput legs clear but the pool's on-demand workers peak higher than xray-core's 11-14 (a CI run).
 vless-httpupgrade-down-8|server-threads|1.75|696
 vless-httpupgrade-down-8|best|0.84|704|raw|amd
 vless-httpupgrade-down-8|best-splice|0.87|704|raw|amd
@@ -132,7 +131,7 @@ vmess-reality-raw-down-8|server-threads|1.08|696
 # Trojan over REALITY loses only to the Go xray client: it reads 0.56 on EPYC and 0.78 on Xeon,
 # so the worse pairing is filed.
 trojan-reality-raw-down-8|server|0.56|486|ceiling
-# Worst observed pairing from fork benchmark-matrix run 42631614669 (standard, ferrox+xray-core, three
+# Worst observed pairing from a fork benchmark-matrix CI run (standard, ferrox+xray-core, three
 # repeats): the VMess and Trojan TLS servers pay the 500 ms setup wave the VLESS park removed, and the
 # HTTPUpgrade frame adds one more round trip, so these file 0.68, 0.47 and 0.70 of the ceiling.
 vmess-tls-raw-down-8|server|0.68|486|ceiling
@@ -147,7 +146,7 @@ shadowsocks2022-kcp-down-8|server-threads|1.20|696
 # The Hysteria relay peaks 11-18 threads against the reference's 10-11 across runs; file the worst pairing.
 trojan-hysteria-down-8|server-threads|1.64|696
 
-# Full-tier run 43529363754 (linux-aarch64, 5 repeats): server legs newly below 0.90 and the REALITY upload client.
+# A full-tier CI run (linux-aarch64, 5 repeats): server legs newly below 0.90 and the REALITY upload client.
 shadowsocks-tls-httpupgrade-down-8|server|0.77|1208
 shadowsocks-tls-httpupgrade-ed-down-8|server|0.74|1208
 shadowsocks-tls-raw-down-8|server|0.72|1208

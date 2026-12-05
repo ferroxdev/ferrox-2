@@ -8,7 +8,7 @@ Pinned reference: `upstream/xray-core` @ `c456141815359e1d2c00dfc673f5f26adf22fa
 > verdict.
 
 This page records the CI scenario-map verdict and the static audit behind it.
-The map ran twice in CI (`conformance.yml`, runs `46286086078` and `46289232397`
+The map ran twice in CI (`conformance.yml`, two runs
 on 2026-11-29) because the suite needs Go module fetches and a spawned
 reference; local durations and local pass/fail are not evidence (`AGENTS.md`).
 
