@@ -176,6 +176,16 @@ impl Framing {
     }
 }
 
+/// The packet length in one framed read: `None` at end of file, `Some(0)` for a frame that carried no packet.
+#[cfg(unix)]
+const fn framed_payload(n: usize, head: usize) -> Option<usize> {
+    if n == 0 {
+        None
+    } else {
+        Some(n.saturating_sub(head))
+    }
+}
+
 pub(crate) fn is_device(protocol: &str) -> bool {
     matches!(protocol, "tun" | "utun" | "wintun" | "tun2socks")
 }
@@ -1279,7 +1289,11 @@ impl Device {
                     }
                     return Err(error);
                 }
-                return Ok((n as usize).saturating_sub(head));
+                match framed_payload(n as usize, head) {
+                    None => return Ok(0),
+                    Some(0) => {}
+                    Some(len) => return Ok(len),
+                }
             }
         }
         #[cfg(not(unix))]
@@ -4491,6 +4505,35 @@ mod tests {
             let n = reader.read(&mut got).unwrap();
             assert_eq!(&got[..n], expected, "{framing:?} split its frame");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_framed_frame_with_no_packet_is_not_end_of_file() {
+        use std::io::Write as _;
+        let (handle, mut peer) = unix_socketpair().unwrap();
+        let mut device = Device {
+            handle: Handle::File(handle),
+            name: String::new(),
+            mtu: 1500,
+            framing: Framing::Virtio,
+            gso: false,
+            bridge: None,
+            #[cfg(unix)]
+            _owner: None,
+            #[cfg(unix)]
+            _fd_owner: None,
+            frame: Vec::new(),
+        };
+        peer.write_all(&[0u8; VIRTIO_NET_HDR_LEN]).unwrap();
+        let packet = [0x45u8; 20];
+        let mut frame = vec![0u8; VIRTIO_NET_HDR_LEN];
+        frame.extend_from_slice(&packet);
+        peer.write_all(&frame).unwrap();
+        let mut buf = vec![0u8; MAX_PACKET + 64];
+        let n = device.read_packet(&mut buf).unwrap();
+        assert_eq!(n, packet.len());
+        assert_eq!(&buf[..n], &packet);
     }
 
     #[test]

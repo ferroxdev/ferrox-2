@@ -193,6 +193,14 @@ mod linux {
         Ok(UdpSocket::from(socket))
     }
 
+    /// The bytes one control message may copy: its declared payload, never past the control buffer.
+    fn cmsg_size(cmsg_len: usize, offset: usize, available: usize) -> usize {
+        cmsg_len
+            .saturating_sub(offset)
+            .min(size_of::<libc::sockaddr_storage>())
+            .min(available)
+    }
+
     pub(crate) fn receive_original(
         socket: &UdpSocket,
         buf: &mut [u8],
@@ -231,9 +239,10 @@ mod linux {
                 {
                     let data = libc::CMSG_DATA(header);
                     let offset = data.offset_from(header.cast::<u8>()) as usize;
-                    let size = ((*header).cmsg_len as usize)
-                        .saturating_sub(offset)
-                        .min(size_of::<libc::sockaddr_storage>());
+                    let control_end =
+                        control.as_ptr().cast::<u8>() as usize + size_of_val(&control);
+                    let available = control_end.saturating_sub(data.cast::<u8>() as usize);
+                    let size = cmsg_size((*header).cmsg_len as usize, offset, available);
                     let mut destination: libc::sockaddr_storage = zeroed();
                     std::ptr::copy_nonoverlapping(
                         data,
@@ -278,6 +287,16 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_control_message_copy_is_bounded_by_the_control_buffer() {
+            let room = std::mem::size_of::<libc::sockaddr_storage>();
+            let offset = 16;
+            assert_eq!(cmsg_size(offset + 16, offset, room), 16);
+            assert_eq!(cmsg_size(offset + room + 64, offset, room), room);
+            assert_eq!(cmsg_size(offset + room + 64, offset, 4), 4);
+            assert_eq!(cmsg_size(offset, offset, room), 0);
+        }
 
         #[test]
         fn a_direct_connection_has_no_other_destination() {
