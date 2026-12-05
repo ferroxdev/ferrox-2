@@ -286,6 +286,15 @@ impl HeaderRun {
     /// Run the configured sequences once: the client writes then reads, the server reads then
     /// writes, and both stop on the first mismatch so a wrong peer never reaches the session.
     pub fn handshake<T: Read + Write>(&mut self, raw: &mut T, now: Duration) -> io::Result<()> {
+        self.handshake_with(raw, || now)
+    }
+
+    /// Run the handshake with a clock sampled at commit, so a delay before a capture does not age it.
+    pub fn handshake_with<T, F>(&mut self, raw: &mut T, now: F) -> io::Result<()>
+    where
+        T: Read + Write,
+        F: Fn() -> Duration,
+    {
         if self.done {
             return Ok(());
         }
@@ -299,7 +308,11 @@ impl HeaderRun {
         result
     }
 
-    fn handshake_once<T: Read + Write>(&mut self, raw: &mut T, now: Duration) -> io::Result<()> {
+    fn handshake_once<T, F>(&mut self, raw: &mut T, now: F) -> io::Result<()>
+    where
+        T: Read + Write,
+        F: Fn() -> Duration,
+    {
         let mut ctx = Context::new(self.local, self.remote, std::mem::take(&mut self.vars));
         match self.role {
             MaskRole::Client => {
@@ -336,7 +349,8 @@ impl HeaderRun {
                 }
             }
         }
-        self.mask.remember(self.local, self.remote, &ctx.vars, now);
+        self.mask
+            .remember(self.local, self.remote, &ctx.vars, now());
         self.done = true;
         Ok(())
     }

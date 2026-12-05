@@ -37,6 +37,7 @@ pub fn compare_offline(link: &VlessLink) -> String {
     for _ in 0..iters {
         let n = link.encode_into(target, 443, &mut hdr_buf);
         std::hint::black_box(n);
+        std::hint::black_box(&hdr_buf[..]);
     }
     let ns = t0.elapsed().as_secs_f64() * 1e9 / iters as f64;
     let _ = writeln!(s, "\n| what | result |");
@@ -93,11 +94,17 @@ pub fn compare_offline(link: &VlessLink) -> String {
     for (name, rev, suite) in pinned_sources() {
         let short = rev.chars().take(7).collect::<String>();
         let suite_cell = if suite.is_empty() {
-            "—"
+            "—".to_owned()
         } else {
-            suite.as_str()
+            suite
         };
-        let _ = writeln!(s, "| {name} | `{short}` | {suite_cell} |");
+        let _ = writeln!(
+            s,
+            "| {} | `{}` | {} |",
+            escape_cell(&name),
+            escape_cell(&short),
+            escape_cell(&suite_cell)
+        );
     }
 
     s.push_str("\n| core | vless-tcp-reality-vision | live throughput |\n");
@@ -158,6 +165,10 @@ fn pinned_sources() -> Vec<(String, String, String)> {
     out
 }
 
+fn escape_cell(cell: &str) -> String {
+    cell.replace('|', "\\|")
+}
+
 fn value_of(line: &str, key: &str) -> Option<String> {
     let (k, v) = line.split_once('=')?;
     if k.trim() != key {
@@ -169,4 +180,14 @@ fn value_of(line: &str, key: &str) -> Option<String> {
             .trim_end_matches('"')
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_cell;
+
+    #[test]
+    fn markdown_cells_escape_pipes() {
+        assert_eq!(escape_cell("xray|sing"), "xray\\|sing");
+    }
 }

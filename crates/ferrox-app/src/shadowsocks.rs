@@ -610,6 +610,7 @@ fn accept_stream(
     let mut uplink = crate::conn::dial_tcp(&target, Duration::from_secs(8)).ok()?;
     uplink.write_all(&head[consumed..len]).ok()?;
     writer.write_all(&iv).ok()?;
+    let uplink = uplink.with_policy(Some(crate::policy::flow(user.level)));
     Some((
         Accepted::Direct {
             uplink,
@@ -660,6 +661,7 @@ fn accept_on(
     let mut uplink = crate::conn::dial_tcp(&target, Duration::from_secs(8)).ok()?;
     uplink.write_all(&chunk[header_len..]).ok()?;
     drop(head);
+    let uplink = uplink.with_policy(Some(crate::policy::flow(user.level)));
     let salt_len = user.method.key_len();
     let mut salt = [0u8; SALT_LEN];
     getrandom::fill(&mut salt[..salt_len]).ok()?;
@@ -1147,6 +1149,7 @@ pub(crate) fn pump_relay_carried<R, W>(
     let _ = plain_write.set_write_timeout(Some(crate::budgets::relay_stall()));
     // The carrier ends once both legs have: an upload that finishes first must not cut a download still sealing.
     let flow = crate::proxy::RelayFinish::new(false, std::sync::Arc::clone(close), None);
+    flow.set_idle_limit(plain.policy().and_then(|policy| policy.conn_idle()));
     let mut send = send;
     let mut writer = writer;
     let mut buf = vec![0u8; uplink_buffer_len(&send)];

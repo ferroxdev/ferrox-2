@@ -12,7 +12,7 @@ struct Bucket {
     rate: u64,
     unthrottled: u64,
     seen: u64,
-    tokens: u64,
+    tokens: f64,
     last: Instant,
 }
 
@@ -23,7 +23,7 @@ impl Bucket {
             rate,
             unthrottled,
             seen: 0,
-            tokens: rate,
+            tokens: rate as f64,
             last: Instant::now(),
         }
     }
@@ -35,22 +35,22 @@ impl Bucket {
         if self.rate == 0 || free >= bytes {
             return Duration::ZERO;
         }
-        let throttled = bytes - free;
+        let throttled = (bytes - free) as f64;
         let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last);
-        let refill = elapsed.as_nanos().saturating_mul(u128::from(self.rate)) / 1_000_000_000;
-        let refill = u64::try_from(refill).unwrap_or(u64::MAX);
-        self.tokens = self.tokens.saturating_add(refill).min(self.rate);
-        self.last = now;
+        let base = now.max(self.last);
+        let elapsed = base.saturating_duration_since(self.last);
+        let refill = elapsed.as_secs_f64() * self.rate as f64;
+        self.tokens = (self.tokens + refill).min(self.rate as f64);
+        self.last = base;
         if self.tokens >= throttled {
             self.tokens -= throttled;
             return Duration::ZERO;
         }
-        let deficit = throttled.saturating_sub(self.tokens);
-        self.tokens = 0;
-        let nanos = (u128::from(deficit) * 1_000_000_000) / u128::from(self.rate.max(1));
-        let delay = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-        self.last = now + delay;
+        let deficit = throttled - self.tokens;
+        self.tokens = 0.0;
+        let nanos = (deficit * 1_000_000_000.0 / self.rate.max(1) as f64) as u64;
+        let delay = Duration::from_nanos(nanos);
+        self.last = base + delay;
         delay
     }
 }
@@ -177,5 +177,32 @@ mod tests {
     fn a_call_that_crosses_the_allowance_closes() {
         let mut rate = Rate::new(1, 100, 0, 0, true);
         assert_eq!(rate.read(4096), Account::Close);
+    }
+
+    #[test]
+    fn fractional_refill_credit_is_kept() {
+        let mut bucket = Bucket::new(2, 0);
+        assert_eq!(bucket.account(2), Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(250));
+        let delay = bucket.account(1);
+        assert!(
+            delay >= Duration::from_millis(200) && delay < Duration::from_millis(400),
+            "half a token of credit must shorten the wait, got {delay:?}"
+        );
+    }
+
+    #[test]
+    fn a_reservation_extends_the_previous_one() {
+        let mut bucket = Bucket::new(1000, 0);
+        assert_eq!(bucket.account(1000), Duration::ZERO);
+        let first = bucket.account(1000);
+        let first_last = bucket.last;
+        let second = bucket.account(1000);
+        assert_eq!(first, Duration::from_secs(1));
+        assert_eq!(second, Duration::from_secs(1));
+        assert!(
+            bucket.last >= first_last + second,
+            "the second reservation must start where the first ended"
+        );
     }
 }

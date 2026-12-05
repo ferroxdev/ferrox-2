@@ -264,7 +264,8 @@ fn macos_thread_count(pid: u32) -> Option<u64> {
 /// mid-walk only ever drops its own line, so the tally stays a floor. No `/proc` at all, or a runner
 /// that hides it, is no tally rather than a failed run.
 fn proc_io(pid: u32) -> Option<Io> {
-    walked_io(pid).map(|(io, _tasks)| io)
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    parse_io(&text)
 }
 
 /// The proportional set from the kernel's rollup, when the host exposes it: a shared page
@@ -286,6 +287,7 @@ fn parse_pss(text: &str) -> Option<u64> {
 
 /// The tally, with how many of the process's tasks were read into it: one task is the leader alone,
 /// which is what a run's zero has to be told apart from.
+#[cfg(test)]
 fn walked_io(pid: u32) -> Option<(Io, usize)> {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
     let mut total: Option<(Io, usize)> = None;
@@ -409,7 +411,7 @@ const FIXTURE_HZ: u64 = 100;
 #[cfg(target_os = "windows")]
 mod win32 {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -541,7 +543,14 @@ mod win32 {
         loop {
             entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
             if unsafe { Thread32Next(snapshot, &raw mut entry) } == 0 {
-                return Ok(super::count_owned(owners, pid));
+                let code = unsafe { GetLastError() };
+                if code == ERROR_NO_MORE_FILES {
+                    return Ok(super::count_owned(owners, pid));
+                }
+                return Err(SampleError::Win32 {
+                    call: "Thread32Next",
+                    code,
+                });
             }
             owners.push(entry.th32OwnerProcessID);
         }
@@ -1025,20 +1034,16 @@ mod tests {
         assert_eq!(window.read_bytes, 4_100);
     }
 
-    /// The collapse the window exists for, measured on a thread this test really joined: exiting
-    /// takes the counters out of the tally, so the last sample's delta reports the run as the idle
-    /// leader's own bytes. That a live thread's writes reach the tally at all is
-    /// `a_tally_counts_a_child_process_s_worker_thread`; this is the half it cannot see.
+    /// A worker thread that exits before the next sample still leaves its bytes in the process's
+    /// thread-group tally, so the run's delta keeps them.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_joined_writer_thread_leaves_its_bytes_for_the_window_to_keep() {
+    fn a_joined_writer_thread_leaves_its_bytes_for_the_run_delta() {
         const WRITTEN: u64 = 8 << 20;
         let pid = std::process::id();
-        let start = proc_io(pid).expect("a linux process has per-thread io counters");
+        let start = proc_io(pid).expect("a linux process has a thread-group io tally");
         let path = std::env::temp_dir().join(format!("ferrox-io-window-{pid}"));
         let file_path = path.clone();
-        let (written, wait_written) = std::sync::mpsc::channel::<()>();
-        let (release, wait_release) = std::sync::mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
             use std::io::Write;
             let mut file = std::fs::File::create(&file_path).expect("a temp file to write into");
@@ -1050,33 +1055,22 @@ mod tests {
                     .expect("a write reaches the kernel");
                 left -= take;
             }
-            drop(file);
-            written
-                .send(())
-                .expect("the peak tally is taken while the writer lives");
-            wait_release
-                .recv()
-                .expect("the parked writer thread is released");
         });
-        wait_written
-            .recv()
-            .expect("the writer thread finishes its bytes");
-        let alive = proc_io(pid).expect("the tally is readable while its writer lives");
-        release.send(()).expect("the writer thread is parked");
         writer.join().expect("the writer thread ends");
         let joined = proc_io(pid).expect("the tally is readable after its writer ends");
+        let delta = joined
+            .since(&start)
+            .expect("the thread-group tally only rises");
         assert!(
-            alive.write_bytes >= joined.write_bytes + WRITTEN / 2,
-            "{} B written by a thread that then exited: the tally fell from {} B to {} B",
+            delta.write_bytes >= WRITTEN,
+            "{} B written by a thread that then exited: the run's delta saw {} B",
             WRITTEN,
-            alive.write_bytes,
-            joined.write_bytes
+            delta.write_bytes
         );
-        let window = Io::window([start, alive, joined]).expect("three tallies are a window");
-        let last_run = joined.since(&start).map_or(0, |io| io.write_bytes);
+        let window = Io::window([start, joined]).expect("two tallies are a window");
         assert!(
-            window.write_bytes >= last_run + WRITTEN / 2,
-            "the last sample prices the run at {last_run} B where its own peak reached {} B",
+            window.write_bytes >= WRITTEN,
+            "the window saw {} B where the run wrote {WRITTEN} B",
             window.write_bytes
         );
         let _ = std::fs::remove_file(&path);

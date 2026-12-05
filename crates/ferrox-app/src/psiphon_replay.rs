@@ -74,6 +74,7 @@ struct State {
     entries: HashMap<String, Entry>,
     candidates: i64,
     round: u64,
+    attempts: u64,
 }
 
 struct Entry {
@@ -86,6 +87,7 @@ struct Entry {
     created: Instant,
     session_id: usize,
     probe_session: Option<usize>,
+    probe_owner: Option<u64>,
     established: bool,
     succeeded: bool,
 }
@@ -97,7 +99,9 @@ pub(crate) struct Lease {
     server: Server,
     seed: [u8; 32],
     config_state: u64,
+    observed_state: u64,
     server_hash: u64,
+    attempt: u64,
     is_replay: bool,
     probe: bool,
 }
@@ -111,6 +115,7 @@ impl Cache {
                 entries: HashMap::new(),
                 candidates: 0,
                 round: 0,
+                attempts: 0,
             }),
         }
     }
@@ -178,11 +183,14 @@ impl Cache {
         let mut seed = random::<32>();
         let mut is_replay = false;
         let mut probe = false;
+        let mut observed_state = config_state;
+        let attempt = state.attempts;
+        state.attempts = state.attempts.saturating_add(1);
         if !self.settings.disable
             && profile.ttl > Duration::ZERO
             && candidates_left
             && coin(profile.probability)
-            && let Some(entry) = state.entries.get(&key)
+            && let Some(entry) = state.entries.get_mut(&key)
         {
             let config_ok = entry.config_state == config_state
                 || coin(self.settings.ignore_changed_config_state);
@@ -192,10 +200,14 @@ impl Cache {
                 && config_ok
             {
                 selected = entry.server.clone();
+                observed_state = entry.config_state;
                 match entry.next_seed {
-                    Some(pending) if entry.probe_session.is_none() => {
+                    Some(pending)
+                        if entry.probe_session.is_none() && entry.probe_owner.is_none() =>
+                    {
                         seed = pending;
                         probe = true;
+                        entry.probe_owner = Some(attempt);
                     }
                     _ => {
                         seed = entry.seed;
@@ -211,7 +223,9 @@ impl Cache {
             server: selected,
             seed,
             config_state,
+            observed_state,
             server_hash,
+            attempt,
             is_replay,
             probe,
         }
@@ -229,12 +243,15 @@ impl Cache {
 
     /// Retire closed sessions, clearing any pending probe they leave behind.
     pub(crate) fn retain_open(&self, sessions: &mut Vec<Arc<Session>>) {
-        let closed: Vec<usize> = sessions
-            .iter()
-            .filter(|session| session.is_closed())
-            .map(|session| session.id())
-            .collect();
-        sessions.retain(|session| !session.is_closed());
+        let mut closed = Vec::new();
+        sessions.retain(|session| {
+            if session.is_closed() {
+                closed.push(session.id());
+                false
+            } else {
+                true
+            }
+        });
         if !closed.is_empty() {
             self.forget_probes(&closed);
         }
@@ -254,6 +271,7 @@ impl Cache {
             {
                 entry.next_seed = None;
                 entry.probe_session = None;
+                entry.probe_owner = None;
             }
         }
     }
@@ -277,6 +295,7 @@ impl Cache {
                         entry.seed = seed;
                     }
                     entry.probe_session = None;
+                    entry.probe_owner = None;
                     entry.succeeded = true;
                     entry.last_used = Instant::now();
                     entry.created = Instant::now();
@@ -284,6 +303,7 @@ impl Cache {
                 } else if session.is_closed() {
                     entry.next_seed = None;
                     entry.probe_session = None;
+                    entry.probe_owner = None;
                 }
                 continue;
             }
@@ -337,8 +357,10 @@ impl Lease {
             if let Some(entry) = state.entries.get_mut(&self.key)
                 && entry.next_seed == Some(self.seed)
                 && entry.server_hash == self.server_hash
+                && entry.probe_owner == Some(self.attempt)
             {
                 entry.probe_session = Some(session_id);
+                entry.probe_owner = None;
             }
             return;
         }
@@ -355,6 +377,7 @@ impl Lease {
                 created: now,
                 session_id,
                 probe_session: None,
+                probe_owner: None,
                 established: false,
                 succeeded: false,
             });
@@ -370,12 +393,14 @@ impl Lease {
             entry.seed = self.seed;
             entry.next_seed = None;
             entry.probe_session = None;
+            entry.probe_owner = None;
             entry.created = now;
         } else if entry.probe_session.is_none()
             && profile.update_frequency > Duration::ZERO
             && entry.created.elapsed() >= profile.update_frequency
         {
             entry.next_seed = Some(random::<32>());
+            entry.probe_owner = None;
             entry.created = now;
         }
     }
@@ -386,9 +411,11 @@ impl Lease {
             let mut state = lock(&self.cache.state);
             if let Some(entry) = state.entries.get_mut(&self.key)
                 && entry.next_seed == Some(self.seed)
+                && entry.probe_owner == Some(self.attempt)
             {
                 entry.next_seed = None;
                 entry.probe_session = None;
+                entry.probe_owner = None;
             }
             return;
         }
@@ -408,7 +435,7 @@ impl Lease {
             return;
         };
         if entry.server_hash != self.server_hash
-            || entry.config_state != self.config_state
+            || entry.config_state != self.observed_state
             || entry.seed != self.seed
         {
             return;
@@ -744,6 +771,69 @@ mod tests {
         }
         failed.failed();
         assert!(cache.begin(&entry, 7).is_replay());
+    }
+
+    #[test]
+    fn a_failed_replay_uses_the_state_it_saw_not_the_accepted_state() {
+        let cache = new_cache(Settings {
+            retain_failed: 0.0,
+            ignore_changed_config_state: 1.0,
+            ..Settings::default()
+        });
+        let entry = server("example.test", 443);
+        cache.begin(&entry, 7).succeeded(1);
+        cache.mark_succeeded("example.test");
+        let replay = cache.begin(&entry, 8);
+        assert!(replay.is_replay());
+        replay.failed();
+        assert!(
+            !cache.begin(&entry, 8).is_replay(),
+            "the failed replay is evicted even though the accepted state differs"
+        );
+    }
+
+    #[test]
+    fn a_pending_seed_is_reserved_for_one_probe() {
+        let cache = new_cache(Settings {
+            fronted_update_frequency: Duration::from_millis(1),
+            fronted_retain_failed: 1.0,
+            ..Settings::default()
+        });
+        let mut entry = server("example.test", 443);
+        entry.fronting_provider_id = Some("provider".to_owned());
+        let first = cache.begin(&entry, 7);
+        first.succeeded(1);
+        cache.mark_succeeded("example.test");
+        {
+            let mut state = lock(&cache.state);
+            state
+                .entries
+                .get_mut("example.test")
+                .expect("entry")
+                .created = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("clock");
+        }
+        let replay = cache.begin(&entry, 7);
+        assert!(replay.is_replay());
+        replay.succeeded(2);
+        let probe = cache.begin(&entry, 7);
+        assert!(!probe.is_replay());
+        let other = cache.begin(&entry, 7);
+        assert!(other.is_replay(), "another attempt keeps the active seed");
+        assert_eq!(other.seed(), first.seed());
+        probe.succeeded(3);
+        other.failed();
+        {
+            let state = lock(&cache.state);
+            let stored = state.entries.get("example.test").expect("entry");
+            assert_eq!(
+                stored.probe_session,
+                Some(3),
+                "a non-owner cannot clear the successful probe"
+            );
+            assert_eq!(stored.next_seed, Some(probe.seed()));
+        }
     }
 
     #[test]

@@ -662,6 +662,9 @@ impl Reader {
         let mut raw = mem::take(&mut self.raw);
         let read = inner.read(&mut raw);
         let decoded = match read {
+            Ok(0) if matches!(self.kind, ReaderKind::Pure) && self.hint_len > 0 => {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
             Ok(0) => Ok(false),
             Ok(n) => self.decode_chunk(&raw[..n]).map(|()| true),
             Err(error) => Err(error),
@@ -911,7 +914,7 @@ impl Sudoku {
     pub fn peek_from<R: Read>(&mut self, inner: &mut R, buf: &mut [u8]) -> io::Result<usize> {
         match self.reader.as_mut() {
             Some(reader) => reader.peek(inner, buf),
-            None => inner.read(buf),
+            None => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
 }

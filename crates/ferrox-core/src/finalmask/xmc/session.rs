@@ -4,9 +4,10 @@ use super::padding::run_stream;
 use super::padding_preset::{new_client_schedule, new_server_schedule};
 use super::profile::{Profile, find_profile, profiles_from_config, read_login_success};
 use super::protocol::{
-    MAX_STRING_LENGTH, read_bytes, read_packet, read_packet_with_length, read_string,
-    read_unsigned_short, read_uuid, read_varint, write_boolean, write_bytes, write_packet,
-    write_packet_with_length, write_string, write_unsigned_short, write_uuid, write_varint,
+    MAX_BYTES_LENGTH, MAX_STRING_LENGTH, read_bytes, read_packet, read_packet_with_length,
+    read_string, read_unsigned_short, read_uuid, read_varint, write_boolean, write_bytes,
+    write_packet, write_packet_with_length, write_string, write_unsigned_short, write_uuid,
+    write_varint,
 };
 use boring::pkey::PKey;
 use boring::rsa::{Padding, Rsa};
@@ -61,6 +62,11 @@ impl Config {
         }
         if private_key_der.is_empty() || public_key_der.is_empty() {
             return Err(invalid_input("xmc: empty key"));
+        }
+        if public_key_der.len() >= usize::try_from(MAX_BYTES_LENGTH).unwrap_or(usize::MAX) {
+            return Err(invalid_input(
+                "xmc: public key is longer than the login challenge carries",
+            ));
         }
         let key = PKey::public_key_from_der(&public_key_der)
             .and_then(|key| key.rsa())
@@ -650,6 +656,20 @@ mod tests {
             public_key_der(&key).expect("public"),
         )
         .expect_err("hostname too long");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_public_key_that_cannot_fit_the_login_challenge_is_rejected() {
+        let key = derive_rsa_key("shared-password").expect("key");
+        let error = Config::new(
+            vec![profile("SignedUser")],
+            "shared-password".to_owned(),
+            "example.test".to_owned(),
+            private_key_der(&key).expect("private"),
+            vec![0u8; usize::try_from(MAX_BYTES_LENGTH).expect("limit")],
+        )
+        .expect_err("public key too long");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
