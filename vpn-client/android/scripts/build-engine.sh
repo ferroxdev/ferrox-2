@@ -45,8 +45,6 @@ build() {
     export "AR_$env_target=$prebuilt/bin/llvm-ar"
     export CLANG_PATH="$clang"
     export "BINDGEN_EXTRA_CLANG_ARGS_$env_target=--target=$target$api"
-    export "CMAKE_TOOLCHAIN_FILE_$env_target=$ndk/build/cmake/android.toolchain.cmake"
-    export CMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake"
 
     cargo build --manifest-path "$root/Cargo.toml" -p ferrox-app \
         --profile "$cargo_profile" --target "$target" --locked
