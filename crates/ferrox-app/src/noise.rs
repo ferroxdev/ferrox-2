@@ -660,9 +660,9 @@ end
         .expect("write");
         let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
         let config = parse(Some(&json(&text))).expect("noise");
-        let packets = config.source.packets("1.2.3.4:443");
+        let packets = config.source.packets("192.0.2.1:443");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(packets[0].bytes, b"1.2.3.4:443");
+        assert_eq!(packets[0].bytes, b"192.0.2.1:443");
         assert_eq!(packets[1].bytes.len(), 4);
         assert_eq!(packets[2].bytes, b"A", "RandomBetween answers its top");
     }
