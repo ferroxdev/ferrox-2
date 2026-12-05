@@ -1794,6 +1794,7 @@ pub(crate) fn kcp_config(settings: Option<&Json>) -> Option<ferrox_core::kcp::Co
         max_sending_window,
         mask: base.mask,
         filters: base.filters,
+        hop: base.hop,
         max_sessions,
     })
 }
@@ -2342,7 +2343,7 @@ fn resolve_quic(_: Option<&Json>, _: &str) -> Carrier {
 }
 
 fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
-    let Some((mask, filters)) = kcp_mask(settings) else {
+    let Some((mask, filters, hop)) = kcp_mask(settings) else {
         return Carrier::Unknown {
             network: network.to_owned(),
         };
@@ -2354,6 +2355,7 @@ fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
     };
     config.mask = mask;
     config.filters = filters;
+    config.hop = hop;
     Carrier::Kcp(config)
 }
 
@@ -2365,6 +2367,7 @@ pub(crate) fn kcp_mask(
 ) -> Option<(
     ferrox_core::kcp::Mask,
     Vec<ferrox_core::finalmask::SourceFilter>,
+    Option<ferrox_core::kcp::HopSpec>,
 )> {
     use ferrox_core::kcp::{HeaderKind, Mask, Spec};
     let Some(udp) = settings
@@ -2372,11 +2375,12 @@ pub(crate) fn kcp_mask(
         .and_then(|f| f.get("udp"))
         .and_then(Json::as_arr)
     else {
-        return Some((Mask::default(), Vec::new()));
+        return Some((Mask::default(), Vec::new(), None));
     };
     let mut specs = Vec::with_capacity(udp.len());
     let mut headers = Vec::with_capacity(udp.len());
     let mut filters = Vec::new();
+    let mut hop = None;
     for entry in udp {
         let conf = entry.get("settings");
         match entry
@@ -2402,6 +2406,12 @@ pub(crate) fn kcp_mask(
                     password: password.to_owned(),
                 });
                 headers.push(false);
+            }
+            Some("udphop") => {
+                if hop.is_some() {
+                    return None;
+                }
+                hop = Some(udphop_spec(conf)?);
             }
             Some("filter") => {
                 if let Some(stage) = source_filter(conf).ok()? {
@@ -2448,7 +2458,12 @@ pub(crate) fn kcp_mask(
             _ => return None,
         }
     }
-    // A run of `mkcp-legacy` entries is written front-to-back from the reversed list, so its wire order is the reverse of its config order; a wrapper keeps its place.
+    reverse_legacy_runs(&mut specs, &headers);
+    Some((Mask::from_spec(&specs).ok()?, filters, hop))
+}
+
+/// A run of `mkcp-legacy` entries is written front-to-back from the reversed list, so its wire order is the reverse of its config order; a wrapper keeps its place.
+fn reverse_legacy_runs(specs: &mut [ferrox_core::kcp::Spec], headers: &[bool]) {
     let mut at = 0;
     while at < specs.len() {
         if !headers[at] {
@@ -2462,7 +2477,99 @@ pub(crate) fn kcp_mask(
         specs[at..end].reverse();
         at = end;
     }
-    Some((Mask::from_spec(&specs).ok()?, filters))
+}
+
+/// The `udphop` settings the reference's `UDPHop.Build` reads: `mode` names
+/// the moves (`intervalLocal`, `intervalRemote`, `perConnRemote`), `interval`
+/// is the stay in seconds, and `remoteIPs`/`remotePorts` are the candidate
+/// destinations. An unknown mode, a stay under five seconds, or a malformed
+/// prefix refuses the carrier, as the reference refuses the config.
+fn udphop_spec(conf: Option<&Json>) -> Option<ferrox_core::kcp::HopSpec> {
+    use ferrox_core::kcp::IpPrefix;
+    let conf = conf?;
+    let mode = conf.get("mode").and_then(Json::as_str)?;
+    let mut local = false;
+    let mut remote = false;
+    let mut remote_once = false;
+    for piece in mode.split(',') {
+        match piece.to_lowercase().as_str() {
+            "intervallocal" => local = true,
+            "intervalremote" => remote = true,
+            "perconnremote" => remote_once = true,
+            _ => return None,
+        }
+    }
+    let (low, high) = conf
+        .get("interval")
+        .and_then(int32_range)
+        .map_or((30, 30), |range| (range.low, range.high));
+    let (low, high) = if low == 0 && high == 0 {
+        (30, 30)
+    } else {
+        (low, high)
+    };
+    if low < 5 || high < 5 {
+        return None;
+    }
+    let interval = (
+        u64::try_from(low).ok()? * 1000,
+        u64::try_from(high).ok()? * 1000,
+    );
+    let remote_ips = match conf.get("remoteIPs") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Arr(items)) => items
+            .iter()
+            .map(|item| item.as_str().and_then(IpPrefix::parse))
+            .collect::<Option<Vec<_>>>()?,
+        Some(_) => return None,
+    };
+    let remote_ports = match conf.get("remotePorts") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(value) => hop_ports(value)?,
+    };
+    Some(ferrox_core::kcp::HopSpec {
+        local,
+        remote,
+        remote_once,
+        interval,
+        remote_ips,
+        remote_ports,
+    })
+}
+
+/// A `PortList` as the reference accepts it: a number, a comma/range string,
+/// or an array of either. A malformed piece refuses the carrier rather than
+/// silently dropping a destination the user named.
+fn hop_ports(value: &Json) -> Option<Vec<u16>> {
+    match value {
+        Json::Num(_) => value.as_port().map(|port| vec![port]),
+        Json::Str(text) => {
+            let mut ports = Vec::new();
+            for piece in text.split(',') {
+                let piece = piece.trim();
+                if piece.is_empty() {
+                    continue;
+                }
+                let (from, to) = piece.split_once('-').unwrap_or((piece, piece));
+                let (Ok(from), Ok(to)) = (from.parse::<u16>(), to.parse::<u16>()) else {
+                    return None;
+                };
+                if from > to {
+                    return None;
+                }
+                ports.extend(from..=to);
+            }
+            Some(ports)
+        }
+        Json::Arr(items) => {
+            let mut ports = Vec::new();
+            for item in items {
+                ports.extend(hop_ports(item)?);
+            }
+            Some(ports)
+        }
+        _ => None,
+    }
 }
 
 /// The source-address lists one `filter` stage carries. An absent or empty list is no list; a
@@ -4475,6 +4582,61 @@ mod tests {
             assert!(
                 matches!(stream_carrier(Some(&settings)), Carrier::Unknown { .. }),
                 "{doc} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_udphop_stage_parses_its_modes_interval_and_destinations() {
+        let doc = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal,intervalRemote","interval":"7-9","remoteIPs":["198.51.100.0/24","2001:db8::1"],"remotePorts":"443,1000-1002"}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&doc)) else {
+            panic!("a udphop kcp carrier");
+        };
+        let hop = config.hop.expect("the hop rides the config");
+        assert!(hop.local && hop.remote && !hop.remote_once);
+        assert_eq!(hop.interval, (7_000, 9_000));
+        assert_eq!(hop.remote_ips.len(), 2);
+        assert_eq!(hop.remote_ports, vec![443, 1000, 1001, 1002]);
+        assert!(config.mask.is_empty(), "the hop writes no byte");
+
+        let per_conn = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"perConnRemote","remotePorts":[443]}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&per_conn)) else {
+            panic!("a per-connection hop");
+        };
+        let hop = config.hop.expect("the hop rides the config");
+        assert!(hop.remote_once && !hop.local && !hop.remote);
+        assert_eq!(hop.interval, (30_000, 30_000));
+
+        let zero = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":"0"}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&zero)) else {
+            panic!("a zero interval uses the reference default");
+        };
+        assert_eq!(
+            config.hop.expect("the hop rides the config").interval,
+            (30_000, 30_000)
+        );
+
+        for refused in [
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"bogus"}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":"4-9"}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal","interval":-1}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remoteIPs":["192.0.2.0/33"]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":"70000"}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote"}},{"type":"udphop","settings":{"mode":"intervalLocal"}}]}}"#,
+        ] {
+            let settings = crate::json::parse(refused).expect("parses");
+            assert!(
+                matches!(stream_carrier(Some(&settings)), Carrier::Unknown { .. }),
+                "{refused} must be refused"
             );
         }
     }

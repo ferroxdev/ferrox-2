@@ -2863,6 +2863,7 @@ const HOP_LINGER_SOCKETS: usize = 16;
 /// previous socket is not enough to drain it.
 struct HopState {
     current: Arc<UdpSocket>,
+    ip: IpAddr,
     port: u16,
     until: Instant,
     linger: Vec<(Arc<UdpSocket>, Instant)>,
@@ -2879,6 +2880,9 @@ struct HopState {
 pub(crate) struct Hopper {
     server: SocketAddr,
     ports: Vec<u16>,
+    ips: Vec<ferrox_core::kcp::IpPrefix>,
+    local: bool,
+    remote: bool,
     interval_ms: (u64, u64),
     bind: &'static str,
     /// The socket the dial opened with, kept so a poisoned schedule lock — unreachable
@@ -2917,12 +2921,76 @@ impl Hopper {
         Ok(Self {
             server,
             ports,
+            ips: Vec::new(),
+            local: true,
+            remote: true,
             interval_ms,
             bind,
             timeout: Mutex::new(None),
             anchor,
             state: Mutex::new(HopState {
                 current,
+                ip: server.ip(),
+                port,
+                until,
+                linger: Vec::new(),
+            }),
+        })
+    }
+
+    /// A `udphop` plan: the modes choose whether a move binds a fresh local
+    /// socket, picks a new destination, or both. `first` is the socket the
+    /// dial opened, kept as the anchor and the first flow.
+    pub(crate) fn from_spec(
+        server: SocketAddr,
+        spec: &ferrox_core::kcp::HopSpec,
+        first: &UdpSocket,
+    ) -> std::io::Result<Self> {
+        let mut ports = spec.remote_ports.clone();
+        if ports.is_empty() {
+            ports.push(server.port());
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        let anchor = Arc::new(first.try_clone()?);
+        let mut current = Arc::clone(&anchor);
+        let ip = if (spec.remote || spec.remote_once) && !spec.remote_ips.is_empty() {
+            let index = entropy() as usize % spec.remote_ips.len();
+            spec.remote_ips[index].pick(entropy())
+        } else {
+            server.ip()
+        };
+        let port = if (spec.remote || spec.remote_once) && !spec.remote_ports.is_empty() {
+            spec.remote_ports[entropy() as usize % spec.remote_ports.len()]
+        } else {
+            server.port()
+        };
+        if first
+            .local_addr()
+            .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6())
+            && let Ok(sock) = bind_datagram_plain(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
+        {
+            current = Arc::new(sock);
+        }
+        let until = Instant::now()
+            + Duration::from_millis(ferrox_core::hysteria::stay_ms(spec.interval, entropy()));
+        Ok(Self {
+            server,
+            ports,
+            ips: spec.remote_ips.clone(),
+            local: spec.local,
+            remote: spec.remote,
+            interval_ms: spec.interval,
+            bind: if server.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            },
+            timeout: Mutex::new(None),
+            anchor,
+            state: Mutex::new(HopState {
+                current,
+                ip,
                 port,
                 until,
                 linger: Vec::new(),
@@ -2944,17 +3012,39 @@ impl Hopper {
     /// current socket rather than stalling the flow, but still repicks and re-arms so
     /// the next attempt moves on. Called on both send and receive, so one clock drives
     /// the whole connection.
-    fn current(&self) -> (Arc<UdpSocket>, u16) {
+    fn current(&self) -> (Arc<UdpSocket>, SocketAddr) {
         let Ok(mut state) = self.state.lock() else {
-            return (Arc::clone(&self.anchor), self.server.port());
+            return (Arc::clone(&self.anchor), self.server);
         };
         let now = Instant::now();
         if now >= state.until {
-            let port =
-                ferrox_core::hysteria::pick_next(&self.ports, state.port, entropy() as usize);
+            let mut ip = state.ip;
+            let mut port = state.port;
+            if self.remote {
+                if !self.ips.is_empty() {
+                    let index = entropy() as usize % self.ips.len();
+                    ip = self.ips[index].pick(entropy());
+                }
+                if !self.ports.is_empty() {
+                    port = ferrox_core::hysteria::pick_next(
+                        &self.ports,
+                        state.port,
+                        entropy() as usize,
+                    );
+                }
+            }
             let stay =
                 Duration::from_millis(ferrox_core::hysteria::stay_ms(self.interval_ms, entropy()));
-            if let Ok(sock) = bind_datagram_plain(self.bind) {
+            let bind = if self.ips.is_empty() {
+                self.bind
+            } else if ip.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            if self.local
+                && let Ok(sock) = bind_datagram_plain(bind)
+            {
                 self.apply_timeout(&sock);
                 let linger = now + Duration::from_millis(HOP_LINGER);
                 let left = std::mem::replace(&mut state.current, Arc::new(sock));
@@ -2965,21 +3055,23 @@ impl Hopper {
                 }
                 state.linger.push((left, linger));
             }
+            state.ip = ip;
             state.port = port;
             state.until = now + stay;
         }
-        (Arc::clone(&state.current), state.port)
+        (
+            Arc::clone(&state.current),
+            SocketAddr::new(state.ip, state.port),
+        )
     }
 
     /// The socket and destination for a datagram aimed at `to`: only the server's own
-    /// port moves, so a datagram to any other target keeps its address and the flow.
+    /// address moves, so a datagram to any other target keeps its address and the flow.
     fn egress(&self, to: SocketAddr) -> (Arc<UdpSocket>, SocketAddr) {
-        let (sock, port) = self.current();
-        if to != self.server || port == self.server.port() {
+        let (sock, dest) = self.current();
+        if to != self.server {
             return (sock, to);
         }
-        let mut dest = self.server;
-        dest.set_port(port);
         (sock, dest)
     }
 
@@ -3046,9 +3138,14 @@ impl Hopper {
 
     /// A reply from any hopped port names the nominal server port, the address QUIC above dialed.
     fn nominal_source(&self, from: &mut SocketAddr) {
-        if from.ip() == self.server.ip()
-            && ferrox_core::hysteria::is_hop_port(&self.ports, self.server.port(), from.port())
+        let known = if self.ips.is_empty() {
+            from.ip() == self.server.ip()
+        } else {
+            self.ips.iter().any(|prefix| prefix.contains(from.ip()))
+        };
+        if known && ferrox_core::hysteria::is_hop_port(&self.ports, self.server.port(), from.port())
         {
+            from.set_ip(self.server.ip());
             from.set_port(self.server.port());
         }
     }
@@ -3619,6 +3716,21 @@ impl Datagram {
         clear_gro(&self.sock);
         self.udp_mask = Some(Arc::new(UdpMask::new(mask, filters)));
         self
+    }
+
+    /// Put a `udphop` schedule above whatever layer this lane already has. The
+    /// first socket is the first flow; a move binds a fresh one and keeps the
+    /// old readable until its linger expires.
+    pub(crate) fn with_udp_hop(
+        mut self,
+        spec: &ferrox_core::kcp::HopSpec,
+        server: SocketAddr,
+    ) -> std::io::Result<Self> {
+        if spec.local || spec.remote || spec.remote_once {
+            clear_gro(&self.sock);
+            self.hop = Some(Arc::new(Hopper::from_spec(server, spec, &self.sock)?));
+        }
+        Ok(self)
     }
 
     /// Size both kernel queues for a burst the carrier already accepted.
@@ -8095,6 +8207,47 @@ mod tests {
             counts.allocs, 0,
             "the lingering sweep allocates nothing: {counts:?}"
         );
+    }
+
+    #[test]
+    fn a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port() {
+        let mut ports = Vec::new();
+        let mut listeners = Vec::new();
+        for _ in 0..4 {
+            let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            ports.push(sock.local_addr().expect("addr").port());
+            sock.set_read_timeout(Some(Duration::from_millis(20))).ok();
+            listeners.push(sock);
+        }
+        let server: SocketAddr = format!("127.0.0.1:{}", ports[0]).parse().expect("addr");
+        let spec = ferrox_core::kcp::HopSpec {
+            local: false,
+            remote: true,
+            remote_once: false,
+            interval: (0, 0),
+            remote_ips: Vec::new(),
+            remote_ports: ports.clone(),
+        };
+        let hop = Datagram::plain(UdpSocket::bind("127.0.0.1:0").expect("client"))
+            .with_udp_hop(&spec, server)
+            .expect("hops");
+        let sends = 200;
+        for _ in 0..sends {
+            hop.send_to(b"x", server).expect("sends");
+        }
+        let mut received = 0usize;
+        let mut touched = std::collections::HashSet::new();
+        for listener in &listeners {
+            let mut buf = [0u8; 8];
+            while let Ok((n, _)) = listener.recv_from(&mut buf) {
+                if n == 1 && buf[0] == b'x' {
+                    received += 1;
+                    touched.insert(listener.local_addr().expect("addr").port());
+                }
+            }
+        }
+        assert_eq!(received, sends, "every datagram reached exactly one port");
+        assert!(touched.len() > 1, "the plan moved off the dialed port");
     }
 
     fn gecko_salamander() -> ferrox_core::hysteria::Salamander {

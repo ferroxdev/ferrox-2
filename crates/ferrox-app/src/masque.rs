@@ -969,6 +969,12 @@ fn open(spec: &ClientSpec, probe: bool) -> Result<Inner, String> {
         Some(mask) => sock.with_udp_mask(mask, Vec::new()),
         None => sock,
     };
+    let sock = match spec.udp_hop.as_ref() {
+        Some(hop) => sock
+            .with_udp_hop(hop, peer)
+            .map_err(|error| format!("masque udphop: {error}"))?,
+        None => sock,
+    };
     let sock = sock.with_gso(spec.quic.is_none_or(|params| !params.disable_gso));
     let mut lane = establish(spec, &sock, peer, local, probe)?;
     let addresses = lane.addresses.clone();
@@ -1352,6 +1358,7 @@ struct ClientSpec {
     quic: Option<ferrox_core::hysteria::QuicParams>,
     tcp_mask: Option<ferrox_core::finalmask::Chain>,
     udp_mask: Option<ferrox_core::kcp::Mask>,
+    udp_hop: Option<ferrox_core::kcp::HopSpec>,
     sockopt: Option<Arc<crate::sockopt::SocketOptions>>,
     mtu: usize,
     mtu_named: bool,
@@ -1496,7 +1503,7 @@ impl ClientSpec {
             crate::config::tcp_mask(stream)
                 .ok_or("masque names a finalmask.tcp stage this tree cannot carry")?,
         );
-        let (udp_mask, _) = crate::config::kcp_mask(stream)
+        let (udp_mask, _, udp_hop) = crate::config::kcp_mask(stream)
             .ok_or("masque names a finalmask.udp stage this tree cannot carry")?;
         let sockopt = crate::sockopt::parse_outbound(stream.and_then(|s| s.get("sockopt")))
             .map_err(|why| format!("masque sockopt: {why}"))?
@@ -1528,6 +1535,7 @@ impl ClientSpec {
             quic,
             tcp_mask,
             udp_mask: (!udp_mask.is_empty()).then_some(udp_mask),
+            udp_hop,
             sockopt,
             mtu,
             mtu_named,
@@ -1571,6 +1579,7 @@ impl std::fmt::Debug for ClientSpec {
             .field("quic", &self.quic)
             .field("tcp_mask", &self.tcp_mask.is_some())
             .field("udp_mask", &self.udp_mask.is_some())
+            .field("udp_hop", &self.udp_hop)
             .field("sockopt", &self.sockopt.is_some())
             .field("mtu", &self.mtu)
             .field("mtu_named", &self.mtu_named)
@@ -3354,8 +3363,11 @@ impl ServerSpec {
             crate::config::tcp_mask(stream)
                 .ok_or("masque names a finalmask.tcp stage this tree cannot carry")?,
         );
-        let (udp_mask, udp_filters) = crate::config::kcp_mask(stream)
+        let (udp_mask, udp_filters, udp_hop) = crate::config::kcp_mask(stream)
             .ok_or("masque names a finalmask.udp stage this tree cannot carry")?;
+        if udp_hop.is_some() {
+            return Err("masque inbound names a client-only udphop stage".to_owned());
+        }
         let sockopt = crate::sockopt::parse_inbound(stream.and_then(|s| s.get("sockopt")))
             .map_err(|why| format!("masque sockopt: {why}"))?
             .map(Arc::new);
@@ -5168,6 +5180,7 @@ mod tests {
             quic: None,
             tcp_mask: None,
             udp_mask: None,
+            udp_hop: None,
             sockopt: None,
             mtu: DEFAULT_MTU,
             mtu_named: false,
@@ -6277,6 +6290,7 @@ mod tests {
             quic: None,
             tcp_mask: None,
             udp_mask: None,
+            udp_hop: None,
             sockopt: None,
             mtu: DEFAULT_MTU,
             mtu_named: false,
@@ -7827,6 +7841,7 @@ mod tests {
             quic: None,
             tcp_mask: None,
             udp_mask: None,
+            udp_hop: None,
             sockopt: None,
             mtu: DEFAULT_MTU,
             mtu_named: false,
