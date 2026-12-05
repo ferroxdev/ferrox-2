@@ -1232,11 +1232,7 @@ where
         registration_body(&public, &tos, &android_serial())
     };
     let enrollment = if enroll {
-        let key = rcgen::KeyPair::generate()
-            .map_err(|error| RegisterError::fatal(format!("warp MASQUE key: {error}")))?;
-        let spki = decode_pem(&key.public_key_pem())
-            .ok_or_else(|| RegisterError::fatal("warp MASQUE key: no public key"))?;
-        Some((key, spki))
+        Some(enrollment_key()?)
     } else {
         None
     };
@@ -1325,6 +1321,14 @@ where
         masque,
         gateway: spec.team.as_ref().and(registered.gateway),
     })
+}
+
+fn enrollment_key() -> Result<(rcgen::KeyPair, Vec<u8>), RegisterError> {
+    let key = rcgen::KeyPair::generate()
+        .map_err(|error| RegisterError::fatal(format!("warp MASQUE key: {error}")))?;
+    let spki = decode_pem(&key.public_key_pem())
+        .ok_or_else(|| RegisterError::fatal("warp MASQUE key: no public key"))?;
+    Ok((key, spki))
 }
 
 fn cleanup_reply(reply: Result<Reply, RegisterError>) -> Result<(), String> {
