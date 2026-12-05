@@ -591,3 +591,5 @@ hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::x86::enc
 hex  hex::tests::the_wide_hex_kernel_costs_the_table  ferrox_core::hex::tests::encode_table_kernel
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_fast
 carrier-hysteria  hysteria_realm::http_body_cost::the_chunked_body_reuses_its_buffers  ferrox_app::hysteria_realm::http_body_cost::chunked_old
+carrier-hysteria  hysteria_realm::http_body_cost::the_length_body_fills_its_capacity_once  ferrox_app::hysteria_realm::http_body_cost::length_fast
+carrier-hysteria  hysteria_realm::http_body_cost::the_length_body_fills_its_capacity_once  ferrox_app::hysteria_realm::http_body_cost::length_old

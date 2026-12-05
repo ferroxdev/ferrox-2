@@ -643,8 +643,16 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
         if content_length > MAX_BODY {
             return None;
         }
-        let mut buf = vec![0u8; content_length];
-        reader.read_exact(&mut buf).ok()?;
+        // A body of known length fills spare capacity and is read once: zeroing a `vec![0; n]` only to overwrite every octet is a second pass the reader does not need.
+        let mut buf = Vec::with_capacity(content_length);
+        reader
+            .by_ref()
+            .take(content_length as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() != content_length {
+            return None;
+        }
         String::from_utf8(buf).ok()?
     };
     if !(200..300).contains(&status) && status != 204 {
@@ -2007,6 +2015,44 @@ mod http_body_cost {
                 .wrapping_add(old_read_http_body(&mut stream, false).map_or(0, |body| body.len()));
         }
         total
+    }
+
+    fn large_body() -> Vec<u8> {
+        let mut out = Vec::from(&b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n"[..]);
+        out.extend(std::iter::repeat_n(b'x', 65536));
+        out
+    }
+
+    #[inline(never)]
+    fn length_fast(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut stream = std::io::Cursor::new(std::hint::black_box(raw).to_vec());
+            total =
+                total.wrapping_add(read_http_body(&mut stream, false).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn length_old(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut stream = std::io::Cursor::new(std::hint::black_box(raw).to_vec());
+            total = total
+                .wrapping_add(old_read_http_body(&mut stream, false).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[test]
+    fn the_length_body_fills_its_capacity_once() {
+        let raw = large_body();
+        assert_eq!(
+            read_http_body(&mut std::io::Cursor::new(raw.clone()), false),
+            old_read_http_body(&mut std::io::Cursor::new(raw.clone()), false)
+        );
+        assert_eq!(length_fast(&raw, 4), length_old(&raw, 4));
     }
 
     fn chunked(chunks: usize) -> Vec<u8> {

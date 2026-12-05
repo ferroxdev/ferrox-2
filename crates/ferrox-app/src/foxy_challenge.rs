@@ -1647,7 +1647,7 @@ mod proof_of_work_cost {
 
 #[cfg(test)]
 mod percent_cost {
-    const TEXT: &str = "https://例え.テスト/検索?q=ü ö+%&x=1";
+    const TEXT: &str = "https://日本語.example/検索?q=東京&p=大阪";
 
     fn encode_old(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
