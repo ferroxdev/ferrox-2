@@ -5718,19 +5718,18 @@ fn percent_decode(text: &str) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
-    while let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') {
-        out.extend_from_slice(&bytes[at..hit]);
-        if hit + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_digit(bytes[hit + 1]), hex_digit(bytes[hit + 2]))
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_digit(bytes[at + 1]), hex_digit(bytes[at + 2]))
         {
             out.push(high << 4 | low);
-            at = hit + 3;
-        } else {
-            out.push(b'%');
-            at = hit + 1;
+            at += 3;
+            continue;
         }
+        out.push(bytes[at]);
+        at += 1;
     }
-    out.extend_from_slice(&bytes[at..]);
     out
 }
 

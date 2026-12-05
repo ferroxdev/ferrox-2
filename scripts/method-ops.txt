@@ -601,8 +601,6 @@ carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_looku
 carrier-xdrive  xdrive::s3_escape_cost::the_s3_name_costs_one_escape_table_lookup  ferrox_app::xdrive::s3_escape_cost::escape_old
 engine-router  router_script::lua::mask_ip_cost::the_lua_ip_mask_costs_the_stack_words  ferrox_app::router_script::lua::mask_ip_cost::mask_ip_fast
 engine-router  router_script::lua::mask_ip_cost::the_lua_ip_mask_costs_the_stack_words  ferrox_app::router_script::lua::mask_ip_cost::mask_ip_old
-carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::apply_fast
-carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::apply_old
 carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::encrypt_fast
 carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::encrypt_old
 carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::unshift_fast
