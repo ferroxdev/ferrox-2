@@ -1214,8 +1214,7 @@ fn relay_datagrams(
             continue;
         }
         if !lane.sessions.contains(&session) {
-            let _ = conn.close(false, 0, b"");
-            return;
+            continue;
         }
         let UdpLane {
             flows,
@@ -2237,6 +2236,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn an_unknown_udp_session_never_reaches_its_destination() {
         let canary = UdpSocket::bind("127.0.0.1:0").expect("binds");
         canary

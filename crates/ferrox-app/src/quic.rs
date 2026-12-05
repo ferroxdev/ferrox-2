@@ -4150,16 +4150,20 @@ impl Datagram {
         let Some(relay) = self.relay.as_ref() else {
             return self.recv_on(buf);
         };
-        let (found, from) = self.recv_on(buf)?;
+        let mut room = Unfilled::<{ RELAY_HEADER + MAX_DATAGRAM }>::new();
+        let want = RELAY_HEADER + buf.len().min(MAX_DATAGRAM);
+        let (found, from) = self.recv_on(&mut room.as_mut()[..want])?;
         if from != relay.via {
             // A datagram from anywhere but the hop is not for this association.
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         }
-        let Some((header, peer)) = relay_inbound(&buf[..found]) else {
+        let room = room.as_mut();
+        let Some((header, peer)) = relay_inbound(&room[..found]) else {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
         };
-        buf.copy_within(header..found, 0);
-        Ok((found - header, peer))
+        let payload = &room[header..found];
+        buf[..payload.len()].copy_from_slice(payload);
+        Ok((payload.len(), peer))
     }
 
     pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {

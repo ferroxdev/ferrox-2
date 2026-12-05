@@ -248,7 +248,7 @@ impl VeepnOut {
                     Err(ferrox_core::foxy::Failure::Rejected(status))
                         if ferrox_core::foxy::pass_is_rejected(status) =>
                     {
-                        self.forget(&region);
+                        self.forget(&region, &servers);
                         return Err(Refusal::from(format!(
                             "{region} refuses its pairs ({status}): asked again"
                         )));
@@ -436,8 +436,15 @@ impl VeepnOut {
     }
 
     /// A refused pair retires the region's cache, so the flow after this one pays a fetch instead of the same refusal.
-    fn forget(&self, region: &str) {
+    fn forget(&self, region: &str, refusing: &Arc<Servers>) {
         if let Ok(mut plane) = self.plane.lock() {
+            if !plane
+                .lists
+                .get(region)
+                .is_some_and(|(list, _)| Arc::ptr_eq(list, refusing))
+            {
+                return;
+            }
             plane.lists.remove(region);
             plane.access = None;
             plane.generation = plane.generation.wrapping_add(1);
@@ -771,7 +778,7 @@ mod tests {
             plane.access = Some(("token".to_owned(), u64::MAX));
             plane.generation = 7;
         }
-        out.forget("DE");
+        out.forget("DE", &retired);
         let plane = out.plane.lock().expect("locks");
         let (list, _) = plane.lists.get("DE").expect("the replacement survives");
         assert!(Arc::ptr_eq(list, &replacement));

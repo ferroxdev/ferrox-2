@@ -1032,6 +1032,24 @@ pub(crate) struct H2StreamReader {
     idle_since: Option<std::time::Instant>,
 }
 
+impl Drop for H2StreamReader {
+    fn drop(&mut self) {
+        let wire = std::mem::take(&mut self.cur_wire);
+        if wire == 0 {
+            return;
+        }
+        self.conn.release_recv(wire as usize);
+        let closed = self.stream.state.lock().map_or(true, |st| {
+            st.dead || st.read_ended() || st.abandoned || st.stopped
+        });
+        if closed {
+            self.conn.replenish_connection(wire as usize);
+        } else {
+            self.conn.credit_read(self.id, wire);
+        }
+    }
+}
+
 impl H2StreamReader {
     /// The request is abandoned with its body still open: an `RST_STREAM` frees the table entry and
     /// the queued chunks, where dropping the handles would leave both for the connection's life.
