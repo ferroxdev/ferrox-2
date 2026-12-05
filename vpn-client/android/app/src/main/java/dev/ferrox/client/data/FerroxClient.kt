@@ -1,0 +1,1708 @@
+package dev.ferrox.client.data
+
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
+import androidx.core.content.ContextCompat
+import dev.ferrox.client.vpn.FerroxVpnService
+import dev.ferrox.client.vpn.FerroxWidgetProvider
+import dev.ferrox.client.model.AppState
+import dev.ferrox.client.model.ConfigValid
+import dev.ferrox.client.model.ConnectionState
+import dev.ferrox.client.model.DnsSettings
+import dev.ferrox.client.model.LaneKind
+import dev.ferrox.client.model.LaneRegion
+import dev.ferrox.client.model.LaneSettings
+import dev.ferrox.client.model.LogEntry
+import dev.ferrox.client.model.LogLevel
+import dev.ferrox.client.model.Profile
+import dev.ferrox.client.model.ProxyMode
+import dev.ferrox.client.model.RoutingRule
+import dev.ferrox.client.model.Settings
+import dev.ferrox.client.model.Stats
+import dev.ferrox.client.model.Store
+import dev.ferrox.client.model.Subscription
+import dev.ferrox.client.model.SubscriptionFormat
+import dev.ferrox.client.model.ToastLevel
+import dev.ferrox.client.model.ToastMessage
+import dev.ferrox.client.model.UpdateInfo
+import dev.ferrox.client.model.newId
+import dev.ferrox.client.model.nowMs
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
+private const val LOG_CAPACITY = 2000
+private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+private val clientJson = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+    encodeDefaults = true
+    prettyPrint = true
+    coerceInputValues = true
+}
+
+private fun JsonObject.text(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull
+
+class FerroxClient(context: Context) {
+    private val appContext = context.applicationContext
+    private val repository = StoreRepository(appContext)
+    private val engine = Engine(appContext, repository) { line -> onEngineLog(line) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectMutex = Mutex()
+    private val storeMutex = Mutex()
+
+    private val _state = MutableStateFlow(AppState())
+    val state: StateFlow<AppState> = _state.asStateFlow()
+
+    private val _toasts = MutableSharedFlow<ToastMessage>(extraBufferCapacity = 64)
+    val toasts: SharedFlow<ToastMessage> = _toasts.asSharedFlow()
+
+    @Volatile
+    private var prepared = false
+
+    @Volatile
+    private var started = false
+
+    @Volatile
+    private var currentFront: Front? = null
+
+    @Volatile
+    private var lastTun: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var connectionGeneration = 0L
+
+    private val restartLock = Any()
+
+    private var activeRestarts = 0
+
+    @Volatile
+    private var connectedAt = 0L
+
+    @Volatile
+    private var engineBaseUp = 0L
+
+    @Volatile
+    private var engineBaseDown = 0L
+
+    @Volatile
+    private var validationGeneration = 0L
+
+    private val versionName: String by lazy {
+        runCatching {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "0" }
+    }
+
+    @Synchronized
+    fun prepare() {
+        if (prepared) return
+        prepared = true
+        val loaded = repository.load()
+        val store = if (loaded.settings.mode == ProxyMode.MANUAL) {
+            loaded.copy(settings = loaded.settings.copy(mode = ProxyMode.SYSTEM))
+                .also { repository.save(it) }
+        } else {
+            loaded
+        }
+        _state.value = AppState(
+            ready = true,
+            store = store,
+            foxyEmail = Foxy.email(repository),
+        )
+        repository.loadError?.let { message ->
+            log(LogLevel.ERROR, "store", message)
+            toast(ToastLevel.ERROR, message)
+        }
+    }
+
+    @Synchronized
+    fun start() {
+        prepare()
+        if (started) return
+        started = true
+        scope.launch { ticker() }
+        scope.launch { autoUpdate() }
+        scope.launch { watchdog() }
+    }
+
+    fun autoConnect() {
+        val snapshot = _state.value
+        val settings = snapshot.settings
+        if (!settings.autoConnect) return
+        if (wantsTun(settings)) {
+            autoConnectTun()
+            return
+        }
+        if (snapshot.connection.isConnected || snapshot.connection.isBusy) return
+        connect()
+    }
+
+    fun autoConnectTun() {
+        val snapshot = _state.value
+        val settings = snapshot.settings
+        if (!settings.autoConnect || !wantsTun(settings)) return
+        if (snapshot.connection.isConnected || snapshot.connection.isBusy) return
+        val store = snapshot.store
+        val laneActive = !store.settings.lane.kind.isOff
+        if (!laneActive && store.profiles.none { it.enabled }) return
+        if (laneActive && store.settings.lane.kind == LaneKind.FOXY && snapshot.foxyEmail.isBlank()) return
+        if (VpnService.prepare(appContext) != null) return
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                Intent(appContext, FerroxVpnService::class.java),
+            )
+        }
+    }
+
+    fun shutdown() {
+        scope.cancel()
+        runCatching { currentFront?.stop() }
+        currentFront = null
+        runCatching { engine.stop() }
+        lastTun = null
+    }
+
+    fun connect(tun: ParcelFileDescriptor? = null) {
+        val generation = ++connectionGeneration
+        scope.launch {
+            connectMutex.withLock {
+                if (connectionGeneration == generation) connectNow(tun)
+            }
+        }
+    }
+
+    fun disconnect() {
+        val generation = ++connectionGeneration
+        scope.launch {
+            connectMutex.withLock {
+                if (connectionGeneration == generation) disconnectNow(notify = true)
+            }
+        }
+    }
+
+    fun reconnect(tun: ParcelFileDescriptor) {
+        val generation = ++connectionGeneration
+        scope.launch {
+            connectMutex.withLock {
+                if (connectionGeneration != generation) return@withLock
+                beginRestart()
+                try {
+                    disconnectNow(notify = false)
+                    connectNow(tun)
+                } finally {
+                    endRestart()
+                }
+            }
+        }
+    }
+
+    fun toggle(tun: ParcelFileDescriptor? = null) {
+        val snapshot = _state.value
+        if (snapshot.connection.isConnected || snapshot.connection.isBusy) disconnect() else connect(tun)
+    }
+
+    private suspend fun connectNow(tun: ParcelFileDescriptor?) {
+        val snapshot = _state.value
+        if (snapshot.connection.isBusy || snapshot.connection.isConnected) return
+        val settings = snapshot.settings
+        if (wantsTun(settings) && tun == null) {
+            toast(ToastLevel.WARNING, "Start the VPN from the main switch")
+            return
+        }
+        val lane = settings.lane
+        val usingLane = !lane.kind.isOff
+        val profile = selectedProfile(snapshot.store)
+        if (!usingLane && profile == null) {
+            toast(ToastLevel.WARNING, "Add a profile first")
+            return
+        }
+        val foxy = if (usingLane && lane.kind == LaneKind.FOXY) Foxy.readAccount(repository) else null
+        if (lane.kind == LaneKind.FOXY && foxy?.email.isNullOrBlank()) {
+            toast(ToastLevel.WARNING, "Sign in to Foxy first")
+            return
+        }
+        _state.update { it.copy(connection = ConnectionState.Connecting) }
+        val target = if (usingLane) "lane `${lane.kind.label}`" else "profile `${profile?.name}`"
+        log(LogLevel.INFO, "client", "connecting to $target")
+        try {
+            currentFront?.stop()
+            currentFront = null
+            val launch = if (usingLane) {
+                engine.startLane(lane, settings, tun, foxy)
+            } else {
+                engine.start(profile!!, settings, tun)
+            }
+            val front = try {
+                Front.start(
+                    settings.localSocksPort,
+                    settings.localHttpPort,
+                    settings.allowLan,
+                    launch.socksPort,
+                    settings.proxyUsername,
+                    settings.proxyPassword,
+                )
+            } catch (error: Exception) {
+                engine.stop()
+                throw error
+            }
+            currentFront = front
+            lastTun = tun
+            connectedAt = nowMs()
+            engineBaseUp = 0
+            engineBaseDown = 0
+            _state.update {
+                it.copy(
+                    connection = ConnectionState.Connected,
+                    enginePid = launch.process.pid(),
+                    socksPort = front.socksPort,
+                    httpPort = front.httpPort,
+                    stats = Stats(startedMs = connectedAt),
+                )
+            }
+            profile?.let { markUsed(it.id) }
+            toast(ToastLevel.SUCCESS, "Connected")
+        } catch (error: Exception) {
+            engine.stop()
+            currentFront?.stop()
+            currentFront = null
+            lastTun = null
+            connectedAt = 0L
+            engineBaseUp = 0
+            engineBaseDown = 0
+            val message = error.message ?: "Connection failed"
+            _state.update {
+                it.copy(
+                    connection = ConnectionState.Failed(message),
+                    enginePid = 0,
+                    socksPort = 0,
+                    httpPort = 0,
+                    stats = Stats(),
+                )
+            }
+            log(LogLevel.ERROR, "client", message)
+            toast(ToastLevel.ERROR, message)
+        }
+    }
+
+    private fun disconnectNow(notify: Boolean) {
+        if (_state.value.connection is ConnectionState.Disconnected) return
+        _state.update { it.copy(connection = ConnectionState.Disconnecting) }
+        currentFront?.stop()
+        currentFront = null
+        engine.stop()
+        lastTun = null
+        connectedAt = 0L
+        engineBaseUp = 0
+        engineBaseDown = 0
+        _state.update {
+            it.copy(
+                connection = ConnectionState.Disconnected,
+                enginePid = 0,
+                socksPort = 0,
+                httpPort = 0,
+                stats = Stats(),
+            )
+        }
+        if (notify) toast(ToastLevel.INFO, "Disconnected")
+    }
+
+    private suspend fun restartIfConnected() {
+        if (!_state.value.connection.isConnected) return
+        connectMutex.withLock {
+            if (!_state.value.connection.isConnected) return@withLock
+            beginRestart()
+            try {
+                val tun = lastTun
+                disconnectNow(notify = false)
+                connectNow(tun)
+                _state.update {
+                    if (it.connection is ConnectionState.Disconnected) {
+                        it.copy(connection = ConnectionState.Failed("Not connected"))
+                    } else {
+                        it
+                    }
+                }
+            } finally {
+                endRestart()
+            }
+        }
+    }
+
+    private fun beginRestart() {
+        synchronized(restartLock) {
+            activeRestarts++
+            _state.update { it.copy(restarting = true) }
+        }
+    }
+
+    private fun endRestart() {
+        synchronized(restartLock) {
+            if (activeRestarts > 0) activeRestarts--
+            if (activeRestarts == 0) _state.update { it.copy(restarting = false) }
+        }
+    }
+
+    private fun rebuildTunnel() {
+        if (VpnService.prepare(appContext) != null) {
+            toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
+            return
+        }
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext,
+                Intent(appContext, FerroxVpnService::class.java)
+                    .setAction(FerroxVpnService.ACTION_RECONNECT),
+            )
+        }
+    }
+
+    private suspend fun ticker() {
+        var lastUp = 0L
+        var lastDown = 0L
+        var lastAt = nowMs()
+        var frontRef: Front? = null
+        var lastWidget = 0L
+        while (scope.isActive) {
+            delay(500)
+            val tick = nowMs()
+            if (tick - lastWidget >= 10_000L) {
+                lastWidget = tick
+                runCatching { FerroxWidgetProvider.refresh(appContext, _state.value) }
+            }
+            val front = currentFront
+            if (front == null) {
+                frontRef = null
+                lastUp = 0
+                lastDown = 0
+                lastAt = nowMs()
+                continue
+            }
+            if (front !== frontRef) {
+                frontRef = front
+                lastUp = 0
+                lastDown = 0
+                lastAt = nowMs()
+            }
+            val now = nowMs()
+            val traffic = engine.traffic()
+            if (traffic != null) {
+                if (traffic.up < lastUp && lastUp > 0) {
+                    engineBaseUp = 0
+                    engineBaseDown = 0
+                }
+                val elapsed = (now - lastAt).coerceAtLeast(1)
+                val upSpeed = (traffic.up - lastUp).coerceAtLeast(0) * 1000 / elapsed
+                val downSpeed = (traffic.down - lastDown).coerceAtLeast(0) * 1000 / elapsed
+                lastUp = traffic.up
+                lastDown = traffic.down
+                lastAt = now
+                val base = front.meter.snapshot(0, 0, _state.value.statsDetail)
+                val started = if (connectedAt > 0) connectedAt else base.startedMs
+                _state.update {
+                    it.copy(
+                        stats = base.copy(
+                            upBytes = (traffic.up - engineBaseUp).coerceAtLeast(0),
+                            downBytes = (traffic.down - engineBaseDown).coerceAtLeast(0),
+                            upSpeed = upSpeed,
+                            downSpeed = downSpeed,
+                            startedMs = started,
+                        ),
+                    )
+                }
+                continue
+            }
+            val totals = front.meter.totals()
+            val elapsed = (now - lastAt).coerceAtLeast(1)
+            val upSpeed = (totals.up - lastUp).coerceAtLeast(0) * 1000 / elapsed
+            val downSpeed = (totals.down - lastDown).coerceAtLeast(0) * 1000 / elapsed
+            lastUp = totals.up
+            lastDown = totals.down
+            lastAt = now
+            val snapshot = front.meter.snapshot(upSpeed, downSpeed, _state.value.statsDetail)
+            val stats = if (snapshot.startedMs == 0L) snapshot.copy(startedMs = connectedAt) else snapshot
+            _state.update { it.copy(stats = stats) }
+        }
+    }
+
+    private suspend fun autoUpdate() {
+        while (scope.isActive) {
+            delay(60_000)
+            refreshDueSubscriptions()
+        }
+    }
+
+    suspend fun refreshDueSubscriptions(): Boolean {
+        var ok = true
+        val store = _state.value.store
+        for (subscription in store.subscriptions) {
+            if (!subscription.enabled || subscription.url.isBlank()) continue
+            val minutes = if (subscription.autoUpdateMinutes > 0) {
+                subscription.autoUpdateMinutes
+            } else {
+                store.settings.autoUpdateMinutes
+            }
+            if (minutes <= 0) continue
+            val last = subscription.lastUpdated ?: 0L
+            if (last == 0L || nowMs() - last >= minutes * 60_000L) {
+                if (!refreshSubscriptionNow(subscription.id, silent = true)) ok = false
+            }
+        }
+        return ok
+    }
+
+    private suspend fun watchdog() {
+        while (scope.isActive) {
+            delay(1000)
+            val snapshot = _state.value
+            if (!snapshot.connection.isConnected) continue
+            if (engine.isRunning()) continue
+            currentFront?.stop()
+            currentFront = null
+            connectedAt = 0L
+            engineBaseUp = 0
+            engineBaseDown = 0
+            _state.update {
+                it.copy(
+                    connection = ConnectionState.Failed("the engine stopped"),
+                    enginePid = 0,
+                    socksPort = 0,
+                    httpPort = 0,
+                    stats = Stats(),
+                )
+            }
+            log(LogLevel.ERROR, "client", "the engine stopped")
+            toast(ToastLevel.ERROR, "The engine stopped")
+            if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings)) {
+                val generation = connectionGeneration
+                val failure = _state.value.connection
+                delay(2000)
+                val current = _state.value
+                if (connectionGeneration != generation) continue
+                if (current.connection !== failure) continue
+                connect()
+            }
+        }
+    }
+
+    private fun profileIdentity(profile: Profile): String {
+        val link = profile.link?.trim().orEmpty()
+        if (link.isNotEmpty()) return "link:$link"
+        val raw = profile.raw?.trim().orEmpty()
+        if (raw.isNotEmpty()) return "raw:$raw"
+        return "endpoint:${profile.protocol}:${profile.address}:${profile.port}"
+    }
+
+    private fun selectedProfile(store: Store): Profile? {
+        val enabled = store.profiles.filter { it.enabled }
+        val selected = store.settings.selectedProfile
+        if (selected != null) enabled.firstOrNull { it.id == selected }?.let { return it }
+        return enabled.firstOrNull { it.favorite } ?: enabled.firstOrNull()
+    }
+
+    private fun wantsTun(settings: Settings): Boolean =
+        settings.tun || settings.mode == ProxyMode.TUN
+
+    private suspend fun markUsed(id: Long) {
+        mutateStore { store ->
+            Unit to store.copy(
+                profiles = store.profiles.map {
+                    if (it.id == id) it.copy(lastUsed = nowMs()) else it
+                },
+            )
+        }
+    }
+
+    private fun persist(store: Store) {
+        repository.save(store)
+        _state.update { it.copy(store = store) }
+    }
+
+    private suspend fun <T> mutateStore(block: (Store) -> Pair<T, Store?>?): T? =
+        storeMutex.withLock {
+            val current = _state.value.store
+            val (result, next) = block(current) ?: return@withLock null
+            if (next != null && next != current) persist(next)
+            result
+        }
+
+    private fun log(level: LogLevel, source: String, message: String) {
+        val entry = LogEntry(atMs = nowMs(), level = level, source = source, message = message)
+        _state.update { current ->
+            val logs = if (current.logs.size >= LOG_CAPACITY) {
+                current.logs.subList(current.logs.size - LOG_CAPACITY + 1, current.logs.size) + entry
+            } else {
+                current.logs + entry
+            }
+            current.copy(logs = logs)
+        }
+    }
+
+    private fun onEngineLog(line: String) {
+        val level = when {
+            line.contains("ERROR", ignoreCase = true) -> LogLevel.ERROR
+            line.contains("WARN", ignoreCase = true) -> LogLevel.WARN
+            line.contains("DEBUG", ignoreCase = true) -> LogLevel.DEBUG
+            line.contains("TRACE", ignoreCase = true) -> LogLevel.TRACE
+            else -> LogLevel.INFO
+        }
+        log(level, "engine", line)
+    }
+
+    private fun toast(level: ToastLevel, message: String) {
+        _toasts.tryEmit(ToastMessage(level = level, message = message))
+    }
+
+    fun selectProfile(id: Long) {
+        scope.launch {
+            val changed = mutateStore { store ->
+                when {
+                    store.profiles.none { it.id == id } -> false to null
+                    store.settings.selectedProfile == id -> false to null
+                    else -> true to store.copy(
+                        settings = store.settings.copy(selectedProfile = id),
+                    )
+                }
+            } ?: false
+            if (changed) restartIfConnected()
+        }
+    }
+
+    fun selectFastestProfile() {
+        scope.launch {
+            val fastest = _state.value.profiles
+                .filter { it.enabled && it.latencyMs != null }
+                .minByOrNull { it.latencyMs ?: Int.MAX_VALUE }
+            if (fastest == null) {
+                toast(ToastLevel.INFO, "Test latency first to rank profiles")
+                return@launch
+            }
+            val changed = mutateStore { store ->
+                if (store.settings.selectedProfile == fastest.id) {
+                    false to null
+                } else {
+                    true to store.copy(
+                        settings = store.settings.copy(selectedProfile = fastest.id),
+                    )
+                }
+            } ?: false
+            if (changed) restartIfConnected()
+            toast(ToastLevel.SUCCESS, "Selected ${fastest.name} (${fastest.latencyMs} ms)")
+        }
+    }
+
+    fun saveProfile(profile: Profile) {
+        scope.launch {
+            var existing = false
+            val savedId = mutateStore { store ->
+                existing = profile.id != 0L && store.profiles.any { it.id == profile.id }
+                val id = if (existing) profile.id else newId()
+                val saved = profile.copy(id = id)
+                val profiles = if (existing) {
+                    store.profiles.map { if (it.id == id) saved else it }
+                } else {
+                    store.profiles + saved
+                }
+                val currentSelected = store.settings.selectedProfile
+                    ?.takeIf { selected -> profiles.any { it.id == selected } }
+                id to store.copy(
+                    profiles = profiles,
+                    settings = store.settings.copy(selectedProfile = currentSelected ?: id),
+                )
+            }
+            if (_state.value.connection.isConnected && _state.value.settings.selectedProfile == savedId) {
+                restartIfConnected()
+            }
+            toast(ToastLevel.SUCCESS, if (existing) "Profile saved" else "Profile added")
+        }
+    }
+
+    fun addProfiles(profiles: List<Profile>) {
+        if (profiles.isEmpty()) return
+        scope.launch { addProfilesNow(profiles) }
+    }
+
+    private suspend fun addProfilesNow(profiles: List<Profile>) {
+        if (profiles.isEmpty()) {
+            toast(ToastLevel.WARNING, "No profiles found")
+            return
+        }
+        val imported = profiles.map { it.copy(id = newId(), lastUsed = null) }
+        val changed = mutateStore { store ->
+            val currentSelected = store.settings.selectedProfile
+                ?.takeIf { selected -> store.profiles.any { it.id == selected } }
+            val selected = currentSelected ?: imported.first().id
+            (store.settings.selectedProfile != selected) to store.copy(
+                profiles = store.profiles + imported,
+                settings = store.settings.copy(selectedProfile = selected),
+            )
+        } ?: false
+        if (changed) restartIfConnected()
+        val suffix = if (imported.size == 1) "" else "s"
+        toast(ToastLevel.SUCCESS, "Imported ${imported.size} profile$suffix")
+    }
+
+    fun deleteProfile(id: Long) {
+        scope.launch {
+            var active: Long? = null
+            val removed = mutateStore { store ->
+                if (store.profiles.none { it.id == id }) return@mutateStore (false to null)
+                active = selectedProfile(store)?.id
+                val profiles = store.profiles.filter { it.id != id }
+                val selected = store.settings.selectedProfile
+                    ?.takeIf { current -> current != id && profiles.any { it.id == current } }
+                    ?: profiles.firstOrNull { it.favorite }?.id
+                    ?: profiles.firstOrNull()?.id
+                true to store.copy(
+                    profiles = profiles,
+                    settings = store.settings.copy(selectedProfile = selected),
+                )
+            } ?: false
+            if (!removed) return@launch
+            if (_state.value.connection.isConnected && active == id) {
+                restartIfConnected()
+            }
+            toast(ToastLevel.INFO, "Profile removed")
+        }
+    }
+
+    fun duplicateProfile(id: Long) {
+        scope.launch {
+            val copied = mutateStore { store ->
+                val profile = store.profiles.firstOrNull { it.id == id }
+                    ?: return@mutateStore (false to null)
+                val copy = profile.copy(
+                    id = newId(),
+                    name = "${profile.name} copy",
+                    favorite = false,
+                    lastUsed = null,
+                )
+                true to store.copy(profiles = store.profiles + copy)
+            }
+            if (copied == true) toast(ToastLevel.SUCCESS, "Profile duplicated")
+        }
+    }
+
+    fun moveProfile(id: Long, to: Int) {
+        scope.launch {
+            mutateStore { store ->
+                val from = store.profiles.indexOfFirst { it.id == id }
+                if (from < 0) return@mutateStore null
+                val target = to.coerceIn(0, store.profiles.lastIndex)
+                if (target == from) return@mutateStore null
+                val profiles = store.profiles.toMutableList()
+                val profile = profiles.removeAt(from)
+                profiles.add(target, profile)
+                Unit to store.copy(profiles = profiles)
+            }
+        }
+    }
+
+    fun toggleFavorite(id: Long) {
+        scope.launch {
+            val restart = mutateStore { store ->
+                val active = selectedProfile(store)?.id
+                val profiles = store.profiles.map {
+                    if (it.id == id) it.copy(favorite = !it.favorite) else it
+                }
+                val next = store.copy(profiles = profiles)
+                val changed = selectedProfile(next)?.id != active
+                changed to next
+            } ?: false
+            if (restart && _state.value.connection.isConnected) restartIfConnected()
+        }
+    }
+
+    fun updateSettings(settings: Settings) {
+        val current = _state.value.settings
+        val normalized = if (settings.mode == ProxyMode.MANUAL) {
+            settings.copy(mode = ProxyMode.SYSTEM)
+        } else {
+            settings
+        }
+        val next = normalized.copy(
+            lane = current.lane,
+            dns = current.dns,
+            routing = current.routing,
+            selectedProfile = current.selectedProfile,
+            window = current.window,
+            perAppMode = normalized.perAppMode.takeIf { it == "include" || it == "exclude" }
+                ?: "exclude",
+        )
+        if (next.allowLan && (next.proxyUsername.isBlank() || next.proxyPassword.isEmpty())) {
+            toast(ToastLevel.WARNING, "LAN mode requires both a proxy username and password")
+            return
+        }
+        scope.launch {
+            val previous = mutateStore { store ->
+                val before = store.settings
+                before to store.copy(settings = next)
+            } ?: return@launch
+            val changed = previous.tun != next.tun ||
+                previous.mode != next.mode ||
+                previous.localSocksPort != next.localSocksPort ||
+                previous.localHttpPort != next.localHttpPort ||
+                previous.engineSocksPort != next.engineSocksPort ||
+                previous.allowLan != next.allowLan ||
+                previous.proxyUsername != next.proxyUsername ||
+                previous.proxyPassword != next.proxyPassword ||
+                previous.perApp != next.perApp ||
+                previous.perAppMode != next.perAppMode ||
+                previous.perAppPackages != next.perAppPackages ||
+                previous.tunExclude != next.tunExclude ||
+                previous.tunMtu != next.tunMtu ||
+                previous.tunIpv6 != next.tunIpv6 ||
+                previous.logLevel != next.logLevel ||
+                previous.enginePath != next.enginePath
+            if (changed) {
+                if (wantsTun(previous) && !wantsTun(next)) {
+                    appContext.stopService(Intent(appContext, FerroxVpnService::class.java))
+                    connectMutex.withLock { disconnectNow(notify = false) }
+                } else if (wantsTun(next) && _state.value.connection.isConnected) {
+                    rebuildTunnel()
+                } else {
+                    restartIfConnected()
+                }
+            }
+        }
+    }
+
+    fun updateDns(dns: DnsSettings) {
+        scope.launch {
+            mutateStore { store ->
+                Unit to store.copy(settings = store.settings.copy(dns = dns))
+            }
+            if (wantsTun(_state.value.settings) && _state.value.connection.isConnected) {
+                rebuildTunnel()
+            } else {
+                restartIfConnected()
+            }
+        }
+    }
+
+    fun updateLane(lane: LaneSettings) {
+        scope.launch {
+            val snapshot = _state.value
+            val changed = mutateStore { store ->
+                val active = store.settings.lane != lane
+                if (active && snapshot.connection.isConnected &&
+                    lane.kind == LaneKind.FOXY && snapshot.foxyEmail.isBlank()
+                ) {
+                    toast(ToastLevel.WARNING, "Sign in to Foxy first")
+                    return@mutateStore null
+                }
+                active to store.copy(settings = store.settings.copy(lane = lane))
+            } ?: return@launch
+            if (changed) restartIfConnected()
+            if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
+        }
+    }
+
+    fun quickConnectLane(lane: LaneSettings) {
+        scope.launch {
+            connectMutex.withLock {
+                if (lane.kind.isOff) {
+                    toast(ToastLevel.WARNING, "choose a lane first")
+                    return@withLock
+                }
+                val snapshot = _state.value
+                if (snapshot.connection.isBusy) {
+                    toast(ToastLevel.INFO, "a connection is already in progress")
+                    return@withLock
+                }
+                if (snapshot.settings.lane == lane && snapshot.connection.isConnected) {
+                    toast(ToastLevel.INFO, "already connected through ${lane.kind.label}")
+                    return@withLock
+                }
+                if (lane.kind == LaneKind.FOXY && snapshot.foxyEmail.isBlank()) {
+                    toast(ToastLevel.WARNING, "Sign in to Foxy first")
+                    return@withLock
+                }
+                if (wantsTun(snapshot.settings)) {
+                    toast(ToastLevel.WARNING, "Connect from the main switch in TUN mode")
+                    return@withLock
+                }
+                mutateStore { store ->
+                    Unit to store.copy(settings = store.settings.copy(lane = lane))
+                }
+                if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
+                if (snapshot.connection.isConnected) disconnectNow(notify = false)
+                connectNow(null)
+            }
+        }
+    }
+
+    fun fetchLaneRegions(kind: LaneKind = _state.value.settings.lane.kind) {
+        if (!kind.needsRegion) {
+            _state.update { it.copy(laneRegions = emptyList(), laneRegionKind = kind) }
+            return
+        }
+        scope.launch {
+            val settings = _state.value.settings
+            try {
+                val regions = when (kind) {
+                    LaneKind.FOXY -> foxyRegions(settings)
+                    LaneKind.VEEPN -> veepnRegions()
+                    LaneKind.PSIPHON, LaneKind.PSIPHON_CDN -> psiphonRegions(settings)
+                    LaneKind.OFF, LaneKind.WARP -> emptyList()
+                }
+                _state.update { it.copy(laneRegions = regions, laneRegionKind = kind) }
+            } catch (error: Exception) {
+                log(LogLevel.ERROR, "lane", error.message ?: "region lookup failed")
+                toast(ToastLevel.ERROR, error.message ?: "Region lookup failed")
+            }
+        }
+    }
+
+    private fun foxyRegions(settings: Settings): List<LaneRegion> {
+        val output = engine.command(settings, listOf("edges"))
+        val seen = mutableSetOf<String>()
+        return output.lineSequence().mapNotNull { line ->
+            val value = runCatching { clientJson.parseToJsonElement(line) as? JsonObject }
+                .getOrNull() ?: return@mapNotNull null
+            val code = value.text("country").orEmpty().uppercase()
+            if (code.isEmpty() || !seen.add(code)) null else LaneRegion(code = code, name = code)
+        }.toList()
+    }
+
+    private fun veepnRegions(): List<LaneRegion> {
+        val text = fetch("https://antpeak.com/v3/location/extension/")
+        val document = clientJson.parseToJsonElement(text) as? JsonObject
+            ?: throw IOException("the VeePN list was not JSON")
+        val locations = document["locations"] as? JsonArray ?: return emptyList()
+        return locations.mapNotNull { item ->
+            val value = item as? JsonObject ?: return@mapNotNull null
+            val code = value.text("region").orEmpty()
+            if (code.isEmpty()) null else LaneRegion(
+                code = code,
+                name = value.text("name").orEmpty(),
+            )
+        }.distinctBy { it.code }.sortedBy { it.code }
+    }
+
+    private fun psiphonRegions(settings: Settings): List<LaneRegion> {
+        val file = repository.writeConfig(
+            "psiphon-regions-${System.currentTimeMillis()}.json",
+            psiphonRegionConfig(repository.laneDir),
+        )
+        try {
+            val output = engine.command(settings, listOf("psiphon-regions", "-c", file.absolutePath))
+            return output.lineSequence().mapNotNull { line ->
+                val code = line.substringBefore('\t').trim().uppercase()
+                if (code.isEmpty()) return@mapNotNull null
+                val count = line.substringAfter('\t', "0").trim()
+                LaneRegion(code = code, name = "$count entries")
+            }.toList()
+        } finally {
+            file.delete()
+        }
+    }
+
+    fun clearRoutingRules() {
+        scope.launch {
+            val cleared = mutateStore { store ->
+                if (store.settings.routing.isEmpty()) return@mutateStore (false to null)
+                true to store.copy(settings = store.settings.copy(routing = emptyList()))
+            } ?: false
+            if (!cleared) return@launch
+            restartIfConnected()
+            toast(ToastLevel.INFO, "Routing rules cleared")
+        }
+    }
+
+    fun addRoutingRule(rule: RoutingRule) {
+        scope.launch {
+            mutateStore { store ->
+                val saved = rule.copy(id = if (rule.id == 0L) newId() else rule.id)
+                Unit to store.copy(
+                    settings = store.settings.copy(routing = store.settings.routing + saved),
+                )
+            }
+            restartIfConnected()
+        }
+    }
+
+    fun addRoutingRules(presets: List<RoutingRule>) {
+        if (presets.isEmpty()) return
+        scope.launch {
+            val added = mutateStore { store ->
+                val rules = store.settings.routing.toMutableList()
+                var count = 0
+                for (preset in presets) {
+                    val duplicate = rules.any {
+                        it.kind == preset.kind &&
+                            it.value.equals(preset.value, ignoreCase = true) &&
+                            it.action == preset.action
+                    }
+                    if (duplicate) continue
+                    rules += preset.copy(id = if (preset.id == 0L) newId() else preset.id)
+                    count++
+                }
+                if (count == 0) return@mutateStore 0 to null
+                count to store.copy(settings = store.settings.copy(routing = rules))
+            } ?: 0
+            if (added == 0) {
+                toast(ToastLevel.INFO, "Every preset rule is already present")
+                return@launch
+            }
+            restartIfConnected()
+            toast(ToastLevel.SUCCESS, "Added $added routing rules")
+        }
+    }
+
+    fun updateRoutingRule(rule: RoutingRule) {
+        scope.launch {
+            mutateStore { store ->
+                Unit to store.copy(
+                    settings = store.settings.copy(
+                        routing = store.settings.routing.map {
+                            if (it.id == rule.id) rule else it
+                        },
+                    ),
+                )
+            }
+            restartIfConnected()
+        }
+    }
+
+    fun deleteRoutingRule(id: Long) {
+        scope.launch {
+            mutateStore { store ->
+                Unit to store.copy(
+                    settings = store.settings.copy(
+                        routing = store.settings.routing.filter { it.id != id },
+                    ),
+                )
+            }
+            restartIfConnected()
+        }
+    }
+
+    fun moveRoutingRule(id: Long, to: Int) {
+        scope.launch {
+            mutateStore { store ->
+                val from = store.settings.routing.indexOfFirst { it.id == id }
+                if (from < 0) return@mutateStore null
+                val target = to.coerceIn(0, store.settings.routing.lastIndex)
+                if (target == from) return@mutateStore null
+                val rules = store.settings.routing.toMutableList()
+                val rule = rules.removeAt(from)
+                rules.add(target, rule)
+                Unit to store.copy(settings = store.settings.copy(routing = rules))
+            }
+            restartIfConnected()
+        }
+    }
+
+    fun importFromText(text: String, hint: ImportHint = ImportHint.AUTO) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            toast(ToastLevel.WARNING, "Nothing to import")
+            return
+        }
+        scope.launch {
+            val foxyAttempt = runCatching { Foxy.parseAccount(trimmed, repository.laneDir) }
+            val foxy = foxyAttempt.getOrNull()
+            if (foxy != null) {
+                applyFoxyImport(foxy)
+                return@launch
+            }
+            val foxyLike = trimmed.startsWith("foxy://") ||
+                trimmed.contains("FOXY_EMAIL=") ||
+                trimmed.contains("FOXY_PASS=")
+            if (foxyLike) {
+                toast(
+                    ToastLevel.ERROR,
+                    foxyAttempt.exceptionOrNull()?.message ?: "Invalid Foxy account",
+                )
+                return@launch
+            }
+            when (val result = importText(trimmed, hint)) {
+                is ImportResult.Profiles -> {
+                    addProfilesNow(result.profiles)
+                    if (result.warnings.isNotEmpty()) {
+                        toast(ToastLevel.WARNING, result.warnings.take(3).joinToString("; "))
+                    }
+                }
+                is ImportResult.SubscriptionUrl -> addSubscriptionNow(result.url, "", SubscriptionFormat.V2RAY)
+                is ImportResult.Error -> toast(ToastLevel.ERROR, result.message)
+            }
+        }
+    }
+
+    private suspend fun applyFoxyImport(foxyImport: FoxyImport) {
+        val saved = runCatching {
+            Foxy.saveAccount(repository, foxyImport.account, foxyImport.token)
+        }
+        if (saved.isFailure) {
+            toast(ToastLevel.ERROR, saved.exceptionOrNull()?.message ?: "Cannot save the Foxy account")
+            return
+        }
+        val current = _state.value.settings.lane
+        val lane = foxyImport.lane
+            ?: current.takeIf { it.kind == LaneKind.FOXY }
+            ?: LaneSettings(kind = LaneKind.FOXY)
+        mutateStore { store ->
+            Unit to store.copy(settings = store.settings.copy(lane = lane))
+        }
+        _state.update { it.copy(foxyEmail = Foxy.email(repository)) }
+        if (_state.value.connection.isConnected) {
+            restartIfConnected()
+        }
+        toast(ToastLevel.SUCCESS, "Foxy account imported")
+    }
+
+    fun addSubscription(url: String, name: String, format: SubscriptionFormat = SubscriptionFormat.V2RAY) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            toast(ToastLevel.WARNING, "Enter a subscription URL")
+            return
+        }
+        scope.launch { addSubscriptionNow(trimmed, name.trim(), format) }
+    }
+
+    fun addSubscription(subscription: Subscription) {
+        val url = subscription.url.trim()
+        if (url.isEmpty()) {
+            toast(ToastLevel.WARNING, "Enter a subscription URL")
+            return
+        }
+        scope.launch {
+            val saved = subscription.copy(
+                id = newId(),
+                url = url,
+                name = subscription.name.ifBlank { url },
+            )
+            mutateStore { store ->
+                Unit to store.copy(subscriptions = store.subscriptions + saved)
+            }
+            refreshSubscriptionNow(saved.id, silent = false)
+        }
+    }
+
+    private suspend fun addSubscriptionNow(url: String, name: String, format: SubscriptionFormat) {
+        val subscription = Subscription(
+            id = newId(),
+            name = name.ifBlank { url },
+            url = url,
+            format = format,
+            autoUpdateMinutes = 0,
+        )
+        val saved = mutateStore { store ->
+            val value = subscription.copy(autoUpdateMinutes = store.settings.autoUpdateMinutes)
+            value to store.copy(subscriptions = store.subscriptions + value)
+        } ?: return
+        refreshSubscriptionNow(saved.id, silent = false)
+    }
+
+    fun refreshSubscription(id: Long, silent: Boolean = false) {
+        scope.launch { refreshSubscriptionNow(id, silent) }
+    }
+
+    private suspend fun refreshSubscriptionNow(id: Long, silent: Boolean): Boolean {
+        val store = _state.value.store
+        val subscription = store.subscriptions.firstOrNull { it.id == id } ?: return true
+        try {
+            val text = fetch(subscription.url)
+            val format = if (subscription.format == SubscriptionFormat.V2RAY) {
+                detectFormat(text)
+            } else {
+                subscription.format
+            }
+            val parsed = parseSubscription(text, format)
+            if (parsed.isEmpty()) throw IOException("the subscription returned no profiles")
+            val restart = mutateStore { current ->
+                val active = current.subscriptions.firstOrNull { it.id == id }
+                    ?: return@mutateStore null
+                val existing = current.profiles.filter { it.subscription == id }
+                val previous = existing.associateBy { profileIdentity(it) }
+                val usedIds = mutableSetOf<Long>()
+                val imported = parsed.map { fresh ->
+                    val old = previous[profileIdentity(fresh)]?.takeIf { usedIds.add(it.id) }
+                    fresh.copy(
+                        id = old?.id ?: newId(),
+                        subscription = id,
+                        latencyMs = old?.latencyMs,
+                        lastUsed = old?.lastUsed,
+                        favorite = old?.favorite ?: fresh.favorite,
+                        enabled = old?.enabled ?: fresh.enabled,
+                    )
+                }
+                val kept = current.profiles.filter { it.subscription != id }
+                val all = kept + imported
+                val updated = active.copy(
+                    format = format,
+                    lastUpdated = nowMs(),
+                    profileCount = imported.size,
+                    lastError = null,
+                )
+                val subscriptions = current.subscriptions.map { if (it.id == id) updated else it }
+                val selected = current.settings.selectedProfile
+                    ?.takeIf { selectedId -> all.any { it.id == selectedId } }
+                    ?: imported.firstOrNull()?.id
+                    ?: kept.firstOrNull()?.id
+                val before = current.profiles.firstOrNull { it.id == current.settings.selectedProfile }
+                val after = all.firstOrNull { it.id == selected }
+                val activeChanged = before != null && after != null &&
+                    (before.link != after.link ||
+                        before.raw != after.raw ||
+                        before.protocol != after.protocol ||
+                        before.address != after.address ||
+                        before.port != after.port)
+                (current.settings.selectedProfile != selected || activeChanged) to current.copy(
+                    profiles = all,
+                    subscriptions = subscriptions,
+                    settings = current.settings.copy(selectedProfile = selected),
+                )
+            } ?: return true
+            if (restart && _state.value.connection.isConnected) restartIfConnected()
+            if (!silent) toast(ToastLevel.SUCCESS, "Updated ${subscription.name}")
+            return true
+        } catch (error: Exception) {
+            val message = error.message ?: "subscription failed"
+            mutateStore { current ->
+                if (current.subscriptions.none { it.id == id }) return@mutateStore null
+                Unit to current.copy(
+                    subscriptions = current.subscriptions.map {
+                        if (it.id == id) it.copy(lastError = message) else it
+                    },
+                )
+            }
+            log(LogLevel.ERROR, "subscription", message)
+            if (!silent) toast(ToastLevel.ERROR, message)
+            return false
+        }
+    }
+
+    fun updateAllSubscriptions() {
+        scope.launch {
+            val subscriptions = _state.value.store.subscriptions
+                .filter { it.enabled && it.url.isNotBlank() }
+            if (subscriptions.isEmpty()) {
+                toast(ToastLevel.WARNING, "No enabled subscriptions")
+                return@launch
+            }
+            for (subscription in subscriptions) {
+                refreshSubscriptionNow(subscription.id, silent = true)
+            }
+            val ids = subscriptions.mapTo(mutableSetOf()) { it.id }
+            val failed = _state.value.store.subscriptions.count { it.id in ids && it.lastError != null }
+            if (failed == 0) {
+                toast(ToastLevel.SUCCESS, "Subscription update finished")
+            } else {
+                toast(ToastLevel.WARNING, "Updated ${subscriptions.size - failed}, $failed failed")
+            }
+        }
+    }
+
+    fun updateSubscription(subscription: Subscription) {
+        scope.launch {
+            val refresh = mutateStore { store ->
+                val existing = store.subscriptions.firstOrNull { it.id == subscription.id }
+                val changed = existing != null &&
+                    (existing.url != subscription.url || existing.format != subscription.format)
+                changed to store.copy(
+                    subscriptions = store.subscriptions.map {
+                        if (it.id == subscription.id) subscription else it
+                    },
+                )
+            } ?: false
+            if (refresh) refreshSubscriptionNow(subscription.id, silent = false)
+        }
+    }
+
+    fun deleteSubscription(id: Long) {
+        scope.launch {
+            val removed = mutateStore { store ->
+                val subscription = store.subscriptions.firstOrNull { it.id == id }
+                    ?: return@mutateStore null
+                val profiles = store.profiles.filter { it.subscription != id }
+                val activeSubscription = selectedProfile(store)?.subscription
+                val selected = selectedProfile(store.copy(profiles = profiles))?.id
+                (subscription.name to activeSubscription) to store.copy(
+                    subscriptions = store.subscriptions.filter { it.id != id },
+                    profiles = profiles,
+                    settings = store.settings.copy(selectedProfile = selected),
+                )
+            } ?: return@launch
+            if (_state.value.connection.isConnected && removed.second == id) {
+                restartIfConnected()
+            }
+            toast(ToastLevel.INFO, "Removed ${removed.first}")
+        }
+    }
+
+    fun testLatency(id: Long) {
+        scope.launch {
+            val store = _state.value.store
+            val profile = store.profiles.firstOrNull { it.id == id } ?: return@launch
+            val frontPort = if (_state.value.connection.isConnected &&
+                store.settings.selectedProfile == id
+            ) {
+                _state.value.socksPort
+            } else {
+                null
+            }
+            val latency = measure(profile, store.settings, frontPort)
+            mutateStore { current ->
+                Unit to current.copy(
+                    profiles = current.profiles.map {
+                        if (it.id == id) it.copy(latencyMs = latency) else it
+                    },
+                )
+            }
+            toast(
+                if (latency != null) ToastLevel.SUCCESS else ToastLevel.WARNING,
+                if (latency != null) "${profile.name}: $latency ms" else "${profile.name}: no answer",
+            )
+        }
+    }
+
+    fun testAllLatency() {
+        scope.launch {
+            val snapshot = _state.value
+            val settings = snapshot.settings
+            val profiles = snapshot.store.profiles.filter { it.enabled }
+            if (profiles.isEmpty()) {
+                toast(ToastLevel.INFO, "No enabled profiles to test")
+                return@launch
+            }
+            val selected = settings.selectedProfile
+            val frontPort = if (snapshot.connection.isConnected) snapshot.socksPort else null
+            val gate = Semaphore(8)
+            val results = coroutineScope {
+                profiles.map { profile ->
+                    async {
+                        gate.withPermit {
+                            profile.id to measure(
+                                profile,
+                                settings,
+                                frontPort?.takeIf { profile.id == selected },
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }.toMap()
+            mutateStore { current ->
+                Unit to current.copy(
+                    profiles = current.profiles.map { profile ->
+                        if (!results.containsKey(profile.id)) return@map profile
+                        val latency = results[profile.id]
+                        val disable = settings.autoDisableFailed && latency == null
+                        profile.copy(
+                            latencyMs = latency,
+                            enabled = profile.enabled && !disable,
+                        )
+                    },
+                )
+            }
+            val failed = results.values.count { it == null }
+            val disabled = if (settings.autoDisableFailed) {
+                " · $failed disabled"
+            } else {
+                ""
+            }
+            toast(
+                if (failed == 0) ToastLevel.SUCCESS else ToastLevel.WARNING,
+                "Tested ${profiles.size} profiles · $failed failed$disabled",
+            )
+        }
+    }
+
+    fun refreshStats() {
+        scope.launch {
+            val front = currentFront ?: return@launch
+            val snapshot = front.meter.snapshot(0, 0, _state.value.statsDetail)
+            val traffic = engine.traffic()
+            val started = if (connectedAt > 0) connectedAt else snapshot.startedMs
+            val stats = if (traffic != null) {
+                snapshot.copy(
+                    upBytes = (traffic.up - engineBaseUp).coerceAtLeast(0),
+                    downBytes = (traffic.down - engineBaseDown).coerceAtLeast(0),
+                    startedMs = started,
+                )
+            } else {
+                snapshot.copy(startedMs = started)
+            }
+            _state.update { it.copy(stats = stats) }
+        }
+    }
+
+    fun resetStats() {
+        scope.launch {
+            currentFront?.meter?.reset()
+            val traffic = engine.traffic()
+            if (traffic != null) {
+                engineBaseUp = traffic.up
+                engineBaseDown = traffic.down
+            }
+            _state.update { it.copy(stats = Stats(startedMs = connectedAt)) }
+        }
+    }
+
+    fun setStatsDetail(enabled: Boolean) {
+        _state.update { it.copy(statsDetail = enabled) }
+    }
+
+    fun clearLogs() {
+        _state.update { it.copy(logs = emptyList()) }
+    }
+
+    fun clearConfigValid() {
+        validationGeneration++
+        _state.update { it.copy(configValid = null) }
+    }
+
+    fun validateConfig(text: String) {
+        val generation = ++validationGeneration
+        val trimmed = text.trim()
+        val result = runCatching {
+            if (trimmed.isEmpty()) error("the config is empty")
+            when {
+                Foxy.parseAccount(trimmed, repository.laneDir) != null -> ConfigValid(true, "Valid Foxy account")
+                looksLikeClash(trimmed) -> when (val parsed = parseClash(trimmed)) {
+                    is ImportResult.Profiles -> ConfigValid(true, "${parsed.profiles.size} proxies")
+                    is ImportResult.Error -> ConfigValid(false, parsed.message)
+                    is ImportResult.SubscriptionUrl -> ConfigValid(false, "unexpected subscription URL")
+                }
+                looksLikeSingBox(trimmed) -> when (val parsed = parseSingBox(trimmed)) {
+                    is ImportResult.Profiles -> ConfigValid(true, "${parsed.profiles.size} outbounds")
+                    is ImportResult.Error -> ConfigValid(false, parsed.message)
+                    is ImportResult.SubscriptionUrl -> ConfigValid(false, "unexpected subscription URL")
+                }
+                !trimmed.startsWith("{") && !trimmed.startsWith("[") &&
+                    trimmed.contains("://") -> {
+                    val profile = parseLink(trimmed)
+                    if (profile != null) {
+                        ConfigValid(true, "Valid ${profile.protocol.label} link")
+                    } else {
+                        ConfigValid(false, "Unrecognised link")
+                    }
+                }
+                else -> {
+                    val element = clientJson.parseToJsonElement(trimmed)
+                    val obj = element as? JsonObject ?: error("the config is not a JSON object")
+                    if (obj.containsKey("outbounds") || obj.containsKey("protocol") || obj.containsKey("type")) {
+                        ConfigValid(true, "Valid outbound")
+                    } else {
+                        ConfigValid(false, "no outbounds")
+                    }
+                }
+            }
+        }.getOrElse { ConfigValid(false, it.message ?: "Invalid config") }
+        _state.update { it.copy(configValid = result) }
+        if (!result.ok || !isFerroxDocument(trimmed)) return
+        _state.update {
+            it.copy(configValid = ConfigValid(true, "Syntax is valid; checking with ferrox-app…"))
+        }
+        scope.launch {
+            val checked = runCatching {
+                val settings = _state.value.settings
+                engine.validate(settings, prepareForValidation(trimmed, settings))
+            }.fold(
+                onSuccess = { message ->
+                    ConfigValid(true, message.trim().ifBlank { "ferrox-app accepted the config" })
+                },
+                onFailure = { error ->
+                    ConfigValid(false, error.message ?: "ferrox-app rejected the config")
+                },
+            )
+            if (validationGeneration == generation) {
+                _state.update { it.copy(configValid = checked) }
+            }
+        }
+    }
+
+    private fun isFerroxDocument(text: String): Boolean {
+        val root = runCatching { clientJson.parseToJsonElement(text) as? JsonObject }
+            .getOrNull() ?: return false
+        if (root.containsKey("protocol")) return true
+        if (root.containsKey("type")) return true
+        val outbounds = root["outbounds"] as? JsonArray ?: return false
+        if (outbounds.isEmpty()) return false
+        return outbounds.all { outbound ->
+            val obj = outbound as? JsonObject ?: return@all false
+            obj.containsKey("protocol") && !obj.containsKey("type")
+        }
+    }
+
+    fun checkUpdate() {
+        scope.launch {
+            val url = _state.value.settings.updateUrl.trim()
+            if (url.isEmpty()) {
+                toast(ToastLevel.INFO, "No update URL configured")
+                return@launch
+            }
+            try {
+                val text = fetch(url).trim()
+                val obj = runCatching { clientJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                val latest = obj?.text("version")
+                    ?: obj?.text("tag_name")
+                    ?: text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
+                val link = obj?.text("url") ?: obj?.text("html_url") ?: url
+                if (latest.isBlank()) throw IOException("the update response has no version")
+                _state.update {
+                    it.copy(update = UpdateInfo(current = versionName, latest = latest, url = link))
+                }
+                if (latest.removePrefix("v") != versionName.removePrefix("v")) {
+                    toast(ToastLevel.INFO, "Update $latest is available")
+                } else {
+                    toast(ToastLevel.SUCCESS, "You are up to date")
+                }
+            } catch (error: Exception) {
+                toast(ToastLevel.ERROR, error.message ?: "Update check failed")
+            }
+        }
+    }
+
+    fun exportBackup(): String =
+        clientJson.encodeToString(Store.serializer(), _state.value.store)
+
+    fun exportProfiles(): String = buildString {
+        for (profile in _state.value.profiles) {
+            val value = profile.link ?: profile.raw ?: continue
+            appendLine(value)
+        }
+    }
+
+    fun previewConfig(profile: Profile): String = runCatching {
+        val settings = _state.value.settings
+        val port = settings.engineSocksPort.takeIf { it > 0 } ?: 1080
+        build(profile, settings, port, null).json
+    }.getOrElse { it.message ?: "Cannot build the config" }
+
+    fun restoreBackup(text: String) {
+        scope.launch {
+            val store = runCatching {
+                clientJson.decodeFromString(Store.serializer(), text)
+            }.getOrNull()
+            if (store == null) {
+                toast(ToastLevel.ERROR, "Invalid backup")
+                return@launch
+            }
+            val current = _state.value.store
+            val (safe, warning) = sanitizeRestoredStore(store, current)
+            connectMutex.withLock {
+                mutateStore { Unit to safe }
+                if (_state.value.connection !is ConnectionState.Disconnected) {
+                    disconnectNow(notify = false)
+                }
+            }
+            _state.update { it.copy(foxyEmail = Foxy.email(repository)) }
+            warning?.let { toast(ToastLevel.WARNING, it) }
+            toast(ToastLevel.SUCCESS, "Backup restored")
+        }
+    }
+
+    private fun sanitizeRestoredStore(store: Store, current: Store): Pair<Store, String?> {
+        var warning: String? = null
+        fun port(value: Int, fallback: Int): Int = value.takeIf { it in 1..65535 } ?: fallback
+        val usedProfiles = mutableSetOf<Long>()
+        val profiles = store.profiles.mapNotNull { profile ->
+            var id = profile.id
+            if (id == 0L || !usedProfiles.add(id)) {
+                id = newId()
+                usedProfiles += id
+            }
+            val valid = profile.port == 0 || profile.port in 1..65535
+            profile.copy(
+                id = id,
+                name = profile.name.ifBlank { profile.endpoint() },
+                port = if (valid) profile.port else 0,
+                latencyMs = profile.latencyMs?.coerceAtLeast(0),
+            ).takeIf {
+                it.address.isNotBlank() || it.link?.isNotBlank() == true || it.raw?.isNotBlank() == true
+            }
+        }
+        val usedSubscriptions = mutableSetOf<Long>()
+        val subscriptions = store.subscriptions.map { subscription ->
+            var id = subscription.id
+            if (id == 0L || !usedSubscriptions.add(id)) {
+                id = newId()
+                usedSubscriptions += id
+            }
+            subscription.copy(
+                id = id,
+                name = subscription.name.ifBlank { subscription.url },
+                autoUpdateMinutes = subscription.autoUpdateMinutes.coerceIn(0, 7 * 24 * 60),
+            )
+        }
+        val subscriptionIdSet = subscriptions.map { it.id }.toSet()
+        val cleanedProfiles = profiles.map { profile ->
+            val subscription = profile.subscription
+            if (subscription != null && subscription !in subscriptionIdSet) {
+                profile.copy(subscription = null)
+            } else {
+                profile
+            }
+        }
+        val socks = port(store.settings.localSocksPort, 10808)
+        var http = port(store.settings.localHttpPort, 10809)
+        if (http == socks) http = if (socks == 10809) 10810 else 10809
+        var engine = store.settings.engineSocksPort
+        if (engine !in 0..65535 || engine == socks || engine == http) engine = 0
+        val allowLan = store.settings.allowLan &&
+            store.settings.proxyUsername.isNotBlank() &&
+            store.settings.proxyPassword.isNotEmpty()
+        if (store.settings.allowLan && !allowLan) {
+            warning = "LAN proxy disabled: backup has no credentials"
+        }
+        val selected = store.settings.selectedProfile?.takeIf { id ->
+            cleanedProfiles.any { it.id == id && it.enabled }
+        }
+        val settings = store.settings.copy(
+            mode = if (store.settings.mode == ProxyMode.MANUAL) ProxyMode.SYSTEM else store.settings.mode,
+            localSocksPort = socks,
+            localHttpPort = http,
+            engineSocksPort = engine,
+            allowLan = allowLan,
+            proxyUsername = if (allowLan) store.settings.proxyUsername else "",
+            proxyPassword = if (allowLan) store.settings.proxyPassword else "",
+            tunMtu = store.settings.tunMtu.coerceIn(576, 9000),
+            tunExclude = store.settings.tunExclude.map { it.trim() }.filter { it.isNotEmpty() }
+                .distinct().take(256),
+            autoUpdateMinutes = store.settings.autoUpdateMinutes.coerceIn(0, 7 * 24 * 60),
+            enginePath = store.settings.enginePath?.takeIf { File(it).isFile },
+            singboxPath = store.settings.singboxPath?.takeIf { File(it).isFile },
+            dns = store.settings.dns.copy(
+                servers = store.settings.dns.servers.map { it.trim() }.filter { it.isNotEmpty() }
+                    .distinct().take(16),
+                dohServers = store.settings.dns.dohServers.map { it.trim() }
+                    .filter { it.isNotEmpty() }.distinct().take(16),
+                dotServers = store.settings.dns.dotServers.map { it.trim() }
+                    .filter { it.isNotEmpty() }.distinct().take(16),
+            ),
+            routing = store.settings.routing.take(256),
+            perAppMode = if (store.settings.perAppMode == "include") "include" else "exclude",
+            perAppPackages = store.settings.perAppPackages.map { it.trim() }
+                .filter { it.matches(Regex("^[A-Za-z0-9_.]+$")) }.distinct().take(512),
+            biometricLock = current.settings.biometricLock || store.settings.biometricLock,
+            selectedProfile = selected,
+        )
+        return Store(settings = settings, profiles = cleanedProfiles, subscriptions = subscriptions) to warning
+    }
+
+    fun foxyLogin(email: String, password: String, connect: Boolean = false) {
+        val clean = email.trim()
+        if (clean.isEmpty()) {
+            toast(ToastLevel.WARNING, "Enter the Foxy email")
+            return
+        }
+        scope.launch {
+            val saved = runCatching { Foxy.saveAccount(repository, clean, password) }
+            if (saved.isFailure) {
+                toast(ToastLevel.ERROR, saved.exceptionOrNull()?.message ?: "Cannot save the Foxy account")
+                return@launch
+            }
+            val lane = mutateStore { store ->
+                val next = if (connect) {
+                    store.settings.lane.copy(kind = LaneKind.FOXY)
+                } else {
+                    store.settings.lane
+                }
+                next to store.copy(settings = store.settings.copy(lane = next))
+            } ?: return@launch
+            _state.update { it.copy(foxyEmail = clean) }
+            if (_state.value.connection.isConnected && lane.kind == LaneKind.FOXY) {
+                restartIfConnected()
+            } else if (connect) {
+                quickConnectLane(lane)
+            }
+            toast(ToastLevel.SUCCESS, "Foxy account saved")
+        }
+    }
+
+    fun foxyLogout() {
+        scope.launch {
+            Foxy.clear(repository)
+            _state.update { it.copy(foxyEmail = "") }
+            if (_state.value.connection !is ConnectionState.Disconnected &&
+                _state.value.settings.lane.kind == LaneKind.FOXY
+            ) {
+                connectMutex.withLock { disconnectNow(notify = false) }
+            }
+            toast(ToastLevel.INFO, "Foxy account cleared")
+        }
+    }
+
+    private fun fetch(url: String): String {
+        val parsed = URL(url)
+        if (parsed.protocol != "http" && parsed.protocol != "https") {
+            throw IOException("Unsupported URL scheme")
+        }
+        val connection = parsed.openConnection() as HttpURLConnection
+        connection.connectTimeout = 20_000
+        connection.readTimeout = 20_000
+        connection.instanceFollowRedirects = true
+        connection.setRequestProperty("User-Agent", "ferrox-android/$versionName")
+        connection.setRequestProperty("Accept", "*/*")
+        return try {
+            val code = connection.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            connection.inputStream.use { readLimited(it) }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun readLimited(input: InputStream): String {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > MAX_RESPONSE_BYTES) throw IOException("Response is too large")
+            output.write(buffer, 0, read)
+        }
+        return output.toString(Charsets.UTF_8.name())
+    }
+
+    companion object {
+        @Volatile
+        private var instance: FerroxClient? = null
+
+        fun get(context: Context, start: Boolean = true): FerroxClient {
+            val client = instance ?: synchronized(this) {
+                instance ?: FerroxClient(context.applicationContext).also { instance = it }
+            }
+            if (start) client.start()
+            return client
+        }
+    }
+}

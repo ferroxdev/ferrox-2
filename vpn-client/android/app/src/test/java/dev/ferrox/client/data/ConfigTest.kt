@@ -1,0 +1,337 @@
+package dev.ferrox.client.data
+
+import dev.ferrox.client.model.Profile
+import dev.ferrox.client.model.Protocol
+import dev.ferrox.client.model.RouteAction
+import dev.ferrox.client.model.RouteKind
+import dev.ferrox.client.model.RoutingRule
+import dev.ferrox.client.model.Settings
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConfigTest {
+    private val parser = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    @Test
+    fun buildsSocksInboundAndVlessOutbound() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.VLESS,
+            link = "vless://11111111-1111-1111-1111-111111111111@example.com:443" +
+                "?security=tls&type=ws&path=%2Fws#test",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val inbounds = root["inbounds"]!!.jsonArray
+        assertEquals(1, inbounds.size)
+        assertEquals("socks", inbounds[0].jsonObject["protocol"]!!.jsonPrimitive.content)
+        assertEquals("1080", inbounds[0].jsonObject["port"]!!.jsonPrimitive.content)
+        val outbounds = root["outbounds"]!!.jsonArray
+        assertEquals("vless", outbounds[0].jsonObject["protocol"]!!.jsonPrimitive.content)
+        assertEquals("proxy", outbounds[0].jsonObject["tag"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun buildsVmessOutboundFromLink() {
+        val payload = """{"v":"2","ps":"Frankfurt","add":"example.com","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto","net":"ws","type":"none","host":"example.com","path":"/ws","tls":"tls","sni":"example.com"}"""
+        val link = "vmess://" + java.util.Base64.getEncoder().encodeToString(payload.toByteArray()) + "#Frankfurt"
+        val profile = Profile(name = "vmess", protocol = Protocol.VMESS, link = link)
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("vmess", outbound["protocol"]!!.jsonPrimitive.content)
+        val vnext = outbound["settings"]!!.jsonObject["vnext"]!!.jsonArray[0].jsonObject
+        assertEquals("example.com", vnext["address"]!!.jsonPrimitive.content)
+        assertEquals("443", vnext["port"]!!.jsonPrimitive.content)
+        val user = vnext["users"]!!.jsonArray[0].jsonObject
+        assertEquals("11111111-1111-1111-1111-111111111111", user["id"]!!.jsonPrimitive.content)
+        assertEquals("auto", user["security"]!!.jsonPrimitive.content)
+        val stream = outbound["streamSettings"]!!.jsonObject
+        assertEquals("ws", stream["network"]!!.jsonPrimitive.content)
+        assertEquals("tls", stream["security"]!!.jsonPrimitive.content)
+        assertEquals("/ws", stream["wsSettings"]!!.jsonObject["path"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun addsTunInboundWhenAFdIsHandedOver() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val config = build(profile, Settings(tun = true, allowLan = true), 1080, 42)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val inbounds = root["inbounds"]!!.jsonArray
+        assertEquals(2, inbounds.size)
+        val tun = inbounds[1].jsonObject
+        assertEquals("tun", tun["protocol"]!!.jsonPrimitive.content)
+        assertEquals("42", tun["settings"]!!.jsonObject["fd"]!!.jsonPrimitive.content)
+        assertEquals("127.0.0.1", inbounds[0].jsonObject["listen"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun translatesSingBoxOutbound() {
+        val profile = Profile(
+            name = "ss",
+            protocol = Protocol.SHADOWSOCKS,
+            raw = """{"type":"shadowsocks","tag":"ss","server":"example.com","server_port":8388,"method":"aes-256-gcm","password":"secret"}""",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("shadowsocks", outbound["protocol"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun keepsEncodedPasswordAndColonInTrojan() {
+        val profile = Profile(
+            name = "trojan",
+            protocol = Protocol.TROJAN,
+            link = "trojan://p%40ss%3Aword@example.com:443#trojan",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        val server = outbound["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals("p@ss:word", server["password"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun keepsColonInHysteriaAuth() {
+        val profile = Profile(
+            name = "hysteria",
+            protocol = Protocol.HYSTERIA2,
+            link = "hysteria2://user%3Apass@example.com:443#hysteria",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("user:pass", outbound["settings"]!!.jsonObject["auth"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun keepsVlessFlowAndNormalisesSingBoxTransportAliases() {
+        val profile = Profile(
+            name = "flow",
+            protocol = Protocol.VLESS,
+            raw = """{"type":"vless","tag":"flow","server":"example.com","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision","transport":{"type":"websocket","path":"/ws","headers":{"Host":"example.com"}}}""",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val outbound = root["outbounds"]!!.jsonArray[0].jsonObject
+        val user = outbound["settings"]!!.jsonObject["vnext"]!!.jsonArray[0]
+            .jsonObject["users"]!!.jsonArray[0].jsonObject
+        assertEquals("xtls-rprx-vision", user["flow"]!!.jsonPrimitive.content)
+        val stream = outbound["streamSettings"]!!.jsonObject
+        assertEquals("ws", stream["network"]!!.jsonPrimitive.content)
+        assertEquals("/ws", stream["wsSettings"]!!.jsonObject["path"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun acceptsTuicAliasesFromClash() {
+        val profile = Profile(
+            name = "tuic",
+            protocol = Protocol.TUIC,
+            raw = """{"type":"tuic","server":"example.com","port":443,"uuid":"11111111-1111-1111-1111-111111111111","password":"secret","udp-relay-mode":"native","congestion":"bbr","zero-rtt":true}""",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val settings = root["outbounds"]!!.jsonArray[0].jsonObject["settings"]!!.jsonObject
+        assertEquals("native", settings["udp_relay_mode"]!!.jsonPrimitive.content)
+        assertEquals("bbr", settings["congestion_control"]!!.jsonPrimitive.content)
+        assertEquals("true", settings["zero_rtt_handshake"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun defaultsAnHttpsLinkPortTo443() {
+        val profile = Profile(
+            name = "https",
+            protocol = Protocol.HTTP,
+            link = "https://example.com",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val server = root["outbounds"]!!.jsonArray[0]
+            .jsonObject["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals("443", server["port"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun skipsAnInvalidPortRoutingRule() {
+        val profile = Profile(
+            name = "trojan",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#trojan",
+        )
+        val settings = Settings(
+            routing = listOf(
+                RoutingRule(kind = RouteKind.PORT, value = "not-a-port", action = RouteAction.BLOCK),
+            ),
+        )
+        val config = build(profile, settings, 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(root["routing"]!!.jsonObject["rules"]!!.jsonArray.isEmpty())
+    }
+
+    @Test
+    fun skipsAnOutOfRangePortRoutingRule() {
+        val profile = Profile(
+            name = "trojan",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#trojan",
+        )
+        val settings = Settings(
+            routing = listOf(
+                RoutingRule(kind = RouteKind.PORT, value = "70000", action = RouteAction.BLOCK),
+            ),
+        )
+        val config = build(profile, settings, 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(root["routing"]!!.jsonObject["rules"]!!.jsonArray.isEmpty())
+    }
+
+    @Test
+    fun dropsProcessRoutingRulesTheEngineCannotApply() {
+        val profile = Profile(
+            name = "trojan",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#trojan",
+        )
+        val settings = Settings(
+            routing = listOf(
+                RoutingRule(kind = RouteKind.PROCESS, value = "com.example.app", action = RouteAction.DIRECT),
+                RoutingRule(kind = RouteKind.PORT, value = "443", action = RouteAction.BLOCK),
+            ),
+        )
+        val config = build(profile, settings, 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray
+        assertEquals(1, rules.size)
+        assertEquals("443", rules[0].jsonObject["port"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun addsMetricsForTunTraffic() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val config = build(profile, Settings(), 1080, 42, metricsPort = 9100)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertEquals(
+            "127.0.0.1:9100",
+            root["metrics"]!!.jsonObject["listen"]!!.jsonPrimitive.content,
+        )
+        val system = root["policy"]!!.jsonObject["system"]!!.jsonObject
+        assertEquals("true", system["statsInboundUplink"]!!.jsonPrimitive.content)
+        assertEquals("true", system["statsInboundDownlink"]!!.jsonPrimitive.content)
+        assertTrue(root["stats"]!!.jsonObject.isEmpty())
+    }
+
+    @Test
+    fun keepsEngineSocksOnLoopbackWithLanCredentials() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val settings = Settings(
+            allowLan = true,
+            proxyUsername = "alice",
+            proxyPassword = "s3cr3t",
+        )
+        val config = build(profile, settings, 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        val inbound = root["inbounds"]!!.jsonArray[0].jsonObject
+        assertEquals("127.0.0.1", inbound["listen"]!!.jsonPrimitive.content)
+        val socks = inbound["settings"]!!.jsonObject
+        assertEquals("noauth", socks["auth"]!!.jsonPrimitive.content)
+        assertTrue(socks["accounts"] == null)
+    }
+
+    @Test
+    fun buildsManualSocksProfileWithoutLink() {
+        val profile = Profile(
+            name = "manual",
+            protocol = Protocol.SOCKS,
+            address = "127.0.0.1",
+            port = 1080,
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertEquals("socks", root["outbounds"]!!.jsonArray[0].jsonObject["protocol"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun rejectsProfileWithoutLinkOrRaw() {
+        val profile = Profile(name = "empty", protocol = Protocol.UNKNOWN)
+        assertThrows(ConfigException::class.java) {
+            build(profile, Settings(), 1080, null)
+        }
+    }
+
+
+    @Test
+    fun keepsSingBoxShadowsocksPluginAndHysteriaObfs() {
+        val ss = Profile(
+            name = "ss",
+            protocol = Protocol.SHADOWSOCKS,
+            raw = """{"type":"shadowsocks","tag":"ss","server":"example.com","server_port":8388,"method":"aes-256-gcm","password":"secret","plugin":"obfs-local","plugin_opts":"obfs=http;obfs-host=example.com"}""",
+        )
+        val ssRoot = parser.parseToJsonElement(build(ss, Settings(), 1080, null).json).jsonObject
+        val ssServer = ssRoot["outbounds"]!!.jsonArray[0].jsonObject["settings"]!!.jsonObject["servers"]!!.jsonArray[0].jsonObject
+        assertEquals("obfs-local", ssServer["plugin"]!!.jsonPrimitive.content)
+        assertEquals("obfs=http;obfs-host=example.com", ssServer["plugin_opts"]!!.jsonPrimitive.content)
+
+        val hy = Profile(
+            name = "hy",
+            protocol = Protocol.HYSTERIA2,
+            raw = """{"type":"hysteria2","tag":"hy","server":"example.com","server_port":443,"password":"secret","obfs":{"type":"salamander","password":"obfs"}}""",
+        )
+        val hyRoot = parser.parseToJsonElement(build(hy, Settings(), 1080, null).json).jsonObject
+        val tls = hyRoot["outbounds"]!!.jsonArray[0].jsonObject["streamSettings"]!!.jsonObject["tlsSettings"]!!.jsonObject
+        assertEquals("salamander", tls["obfs"]!!.jsonPrimitive.content)
+        assertEquals("obfs", tls["obfs-password"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun keepsSingBoxWireGuardReservedAndTlsPin() {
+        val wg = Profile(
+            name = "wg",
+            protocol = Protocol.WIREGUARD,
+            raw = """{"type":"wireguard","tag":"wg","server":"example.com","server_port":51820,"private_key":"priv","peer_public_key":"pub","local_address":["10.0.0.2/32"],"reserved":[1,2,3]}""",
+        )
+        val wgRoot = parser.parseToJsonElement(build(wg, Settings(), 1080, null).json).jsonObject
+        val reserved = wgRoot["outbounds"]!!.jsonArray[0].jsonObject["settings"]!!.jsonObject["reserved"]!!.jsonArray
+        assertEquals(listOf("1", "2", "3"), reserved.map { it.jsonPrimitive.content })
+
+        val vless = Profile(
+            name = "pin",
+            protocol = Protocol.VLESS,
+            raw = """{"type":"vless","tag":"pin","server":"example.com","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":{"enabled":true,"certificate_sha256":["aa","bb"]}}""",
+        )
+        val vlessRoot = parser.parseToJsonElement(build(vless, Settings(), 1080, null).json).jsonObject
+        val pin = vlessRoot["outbounds"]!!.jsonArray[0].jsonObject["streamSettings"]!!.jsonObject["tlsSettings"]!!.jsonObject["pinnedPeerCertSha256"]!!.jsonPrimitive.content
+        assertEquals("aa,bb", pin)
+    }
+
+    @Test
+    fun keepsDefaultRoutingAndDns() {
+        val profile = Profile(
+            name = "test",
+            protocol = Protocol.TROJAN,
+            link = "trojan://secret@example.com:443#test",
+        )
+        val config = build(profile, Settings(), 1080, null)
+        val root = parser.parseToJsonElement(config.json).jsonObject
+        assertTrue(root["routing"]!!.jsonObject["rules"]!!.jsonArray.isNotEmpty())
+        assertTrue(root["dns"]!!.jsonObject["servers"]!!.jsonArray.isNotEmpty())
+    }
+}

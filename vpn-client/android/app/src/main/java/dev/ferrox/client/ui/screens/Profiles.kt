@@ -1,0 +1,774 @@
+package dev.ferrox.client.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import dev.ferrox.client.data.FerroxClient
+import dev.ferrox.client.data.I18n
+import dev.ferrox.client.data.ImportHint
+import dev.ferrox.client.data.qrBitmap
+import dev.ferrox.client.model.AppState
+import dev.ferrox.client.model.ConfigValid
+import dev.ferrox.client.model.Language
+import dev.ferrox.client.model.Profile
+import dev.ferrox.client.model.Protocol
+import dev.ferrox.client.ui.components.DropdownField
+import dev.ferrox.client.ui.components.EmptyState
+import dev.ferrox.client.ui.components.SearchField
+import dev.ferrox.client.ui.components.ToggleRow
+import dev.ferrox.client.ui.formatTime
+
+private enum class ProfileSort(val label: String) {
+    MANUAL("Manual"),
+    NAME("Name"),
+    LATENCY("Latency"),
+    PROTOCOL("Protocol"),
+    RECENT("Recently used"),
+    FAVORITE("Favorites first"),
+}
+
+@Composable
+fun ProfilesScreen(client: FerroxClient, state: AppState) {
+    val language = state.settings.language
+    val t: (String) -> String = { I18n.t(language, it) }
+    var query by remember { mutableStateOf("") }
+    var sort by remember { mutableStateOf(ProfileSort.MANUAL) }
+    var adding by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<Profile?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf<Profile?>(null) }
+    var previewing by remember { mutableStateOf<Profile?>(null) }
+    var deleting by remember { mutableStateOf<Profile?>(null) }
+    val scan = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let { client.importFromText(it) }
+    }
+    val filtered = state.profiles
+        .filter { profile ->
+            query.isBlank() ||
+                profile.name.contains(query, ignoreCase = true) ||
+                profile.address.contains(query, ignoreCase = true) ||
+                profile.protocol.label.contains(query, ignoreCase = true)
+        }
+        .let { list ->
+            when (sort) {
+                ProfileSort.MANUAL -> list
+                ProfileSort.NAME -> list.sortedBy { it.name.lowercase() }
+                ProfileSort.LATENCY -> list.sortedWith(
+                    compareBy({ it.latencyMs == null }, { it.latencyMs ?: Int.MAX_VALUE }, { it.name.lowercase() }),
+                )
+                ProfileSort.PROTOCOL -> list.sortedWith(
+                    compareBy({ it.protocol.label }, { it.name.lowercase() }),
+                )
+                ProfileSort.RECENT -> list.sortedWith(
+                    compareBy({ it.lastUsed == null }, { -(it.lastUsed ?: 0L) }, { it.name.lowercase() }),
+                )
+                ProfileSort.FAVORITE -> list.sortedWith(
+                    compareByDescending<Profile> { it.favorite }.thenBy { it.name.lowercase() },
+                )
+            }
+        }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        SearchField(query, { query = it }, t("search"))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { adding = true }, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Filled.Add, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text(t("add"))
+            }
+            OutlinedButton(onClick = { importing = true }, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Filled.FileUpload, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text(t("import"))
+            }
+            OutlinedButton(onClick = {
+                val options = ScanOptions().apply {
+                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    setPrompt("Scan a Ferrox profile")
+                    setBeepEnabled(false)
+                    setOrientationLocked(false)
+                }
+                scan.launch(options)
+            }) {
+                Icon(Icons.Filled.QrCode, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("QR")
+            }
+        }
+        DropdownField(
+            label = "Sort",
+            value = sort,
+            options = ProfileSort.entries.map { it.label to it },
+            onSelect = { sort = it },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { client.testAllLatency() },
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Filled.Speed, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Test all")
+            }
+            OutlinedButton(
+                onClick = { client.selectFastestProfile() },
+                modifier = Modifier.weight(1f),
+            ) { Text("Fastest") }
+        }
+        if (filtered.isEmpty()) {
+            EmptyState(Icons.Filled.List, t("no_profiles"), t("add_profile"))
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(filtered, key = { it.id }) { profile ->
+                    val index = state.profiles.indexOfFirst { it.id == profile.id }
+                    ProfileRow(
+                        profile = profile,
+                        selected = state.settings.selectedProfile == profile.id,
+                        language = language,
+                        canMoveUp = index > 0,
+                        canMoveDown = index >= 0 && index < state.profiles.lastIndex,
+                        onSelect = { client.selectProfile(profile.id) },
+                        onFavorite = { client.toggleFavorite(profile.id) },
+                        onToggleEnabled = {
+                            client.saveProfile(profile.copy(enabled = !profile.enabled))
+                        },
+                        onEdit = { editing = profile },
+                        onTest = { client.testLatency(profile.id) },
+                        onDuplicate = { client.duplicateProfile(profile.id) },
+                        onPreview = { previewing = profile },
+                        onShare = { sharing = profile },
+                        onMoveUp = { client.moveProfile(profile.id, index - 1) },
+                        onMoveDown = { client.moveProfile(profile.id, index + 1) },
+                        onDelete = { deleting = profile },
+                    )
+                }
+            }
+        }
+    }
+    if (adding) {
+        ProfileEditorDialog(
+            profile = null,
+            language = language,
+            onDismiss = { adding = false },
+            onSave = {
+                client.saveProfile(it)
+                adding = false
+            },
+        )
+    }
+    editing?.let { profile ->
+        ProfileEditorDialog(
+            profile = profile,
+            language = language,
+            onDismiss = { editing = null },
+            onSave = {
+                client.saveProfile(it)
+                editing = null
+            },
+        )
+    }
+    if (importing) {
+        ImportDialog(
+            language = language,
+            valid = state.configValid,
+            onValidate = client::validateConfig,
+            onClearValidate = client::clearConfigValid,
+            onDismiss = { importing = false },
+            onImport = { text, hint ->
+                client.importFromText(text, hint)
+                importing = false
+            },
+        )
+    }
+    sharing?.let { profile ->
+        QrDialog(profile = profile, onDismiss = { sharing = null })
+    }
+    previewing?.let { profile ->
+        ConfigPreviewDialog(
+            profile = profile,
+            config = client.previewConfig(profile),
+            onDismiss = { previewing = null },
+        )
+    }
+    deleting?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text(t("delete")) },
+            text = { Text("Remove `${profile.name}`?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    client.deleteProfile(profile.id)
+                    deleting = null
+                }) { Text(t("delete")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = null }) { Text(t("cancel")) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ProfileRow(
+    profile: Profile,
+    selected: Boolean,
+    language: Language,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onSelect: () -> Unit,
+    onFavorite: () -> Unit,
+    onToggleEnabled: () -> Unit,
+    onEdit: () -> Unit,
+    onTest: () -> Unit,
+    onDuplicate: () -> Unit,
+    onPreview: () -> Unit,
+    onShare: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val t: (String) -> String = { I18n.t(language, it) }
+    val context = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = selected, onClick = onSelect)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        profile.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (profile.favorite) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Filled.Star,
+                            contentDescription = null,
+                            tint = Color(0xFFFFC857),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                Text(
+                    "${profile.protocol.label} · ${profile.endpoint()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        profile.latencyMs?.let { "$it ms" } ?: "—",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (!profile.enabled) {
+                        Text(
+                            "disabled",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (profile.lastUsed != null) {
+                        Text(
+                            formatTime(profile.lastUsed),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            IconButton(onClick = onFavorite) {
+                Icon(
+                    if (profile.favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                    contentDescription = t("favorite"),
+                    tint = if (profile.favorite) Color(0xFFFFC857) else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = null)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (profile.enabled) "Disable" else "Enable") },
+                        onClick = {
+                            menu = false
+                            onToggleEnabled()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("edit")) },
+                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onEdit()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("test")) },
+                        leadingIcon = { Icon(Icons.Filled.Speed, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onTest()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Move up") },
+                        leadingIcon = { Icon(Icons.Filled.ArrowUpward, contentDescription = null) },
+                        enabled = canMoveUp,
+                        onClick = {
+                            menu = false
+                            onMoveUp()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Move down") },
+                        leadingIcon = { Icon(Icons.Filled.ArrowDownward, contentDescription = null) },
+                        enabled = canMoveDown,
+                        onClick = {
+                            menu = false
+                            onMoveDown()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Duplicate") },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onDuplicate()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Preview config") },
+                        leadingIcon = { Icon(Icons.Filled.List, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onPreview()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Copy link") },
+                        leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
+                        enabled = !profile.link.isNullOrBlank() || !profile.raw.isNullOrBlank(),
+                        onClick = {
+                            menu = false
+                            val text = profile.link ?: profile.raw.orEmpty()
+                            if (text.isNotBlank()) {
+                                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                                clipboard?.setPrimaryClip(
+                                    android.content.ClipData.newPlainText(profile.name, text),
+                                )
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Link copied",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share QR") },
+                        leadingIcon = { Icon(Icons.Filled.QrCode, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onShare()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(t("delete")) },
+                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
+                        onClick = {
+                            menu = false
+                            onDelete()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileEditorDialog(
+    profile: Profile?,
+    language: Language,
+    onDismiss: () -> Unit,
+    onSave: (Profile) -> Unit,
+) {
+    var name by remember(profile) { mutableStateOf(profile?.name.orEmpty()) }
+    var protocol by remember(profile) { mutableStateOf(profile?.protocol ?: Protocol.VLESS) }
+    var address by remember(profile) { mutableStateOf(profile?.address.orEmpty()) }
+    var port by remember(profile) {
+        mutableStateOf(profile?.port?.takeIf { it > 0 }?.toString().orEmpty())
+    }
+    var link by remember(profile) { mutableStateOf(profile?.link.orEmpty()) }
+    var raw by remember(profile) { mutableStateOf(profile?.raw.orEmpty()) }
+    var favorite by remember(profile) { mutableStateOf(profile?.favorite ?: false) }
+    var enabled by remember(profile) { mutableStateOf(profile?.enabled ?: true) }
+    val portValue = port.toIntOrNull()
+    val portValid = port.isBlank() || (portValue != null && portValue in 1..65535)
+    val manualEndpoint = protocol == Protocol.SOCKS || protocol == Protocol.HTTP
+    val sourceValid = link.isNotBlank() || raw.isNotBlank() ||
+        (manualEndpoint && address.isNotBlank() && portValue != null && portValue in 1..65535)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (profile == null) {
+                    I18n.t(language, "add_profile")
+                } else {
+                    I18n.t(language, "edit")
+                },
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(I18n.t(language, "name")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                DropdownField(
+                    label = I18n.t(language, "protocol"),
+                    value = protocol,
+                    options = Protocol.entries.map { it.label to it },
+                    onSelect = { protocol = it },
+                )
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = { address = it },
+                    label = { Text(I18n.t(language, "address")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = { port = it.filter(Char::isDigit) },
+                    label = { Text(I18n.t(language, "port")) },
+                    singleLine = true,
+                    isError = !portValid,
+                    supportingText = if (portValid) null else {
+                        { Text("Port must be 1-65535") }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = link,
+                    onValueChange = { link = it },
+                    label = { Text("Share link") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 4,
+                )
+                OutlinedTextField(
+                    value = raw,
+                    onValueChange = { raw = it },
+                    label = { Text(I18n.t(language, "raw_config")) },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 8,
+                )
+                ToggleRow(
+                    title = I18n.t(language, "favorite"),
+                    checked = favorite,
+                    onCheckedChange = { favorite = it },
+                )
+                ToggleRow(
+                    title = "Enabled",
+                    checked = enabled,
+                    onCheckedChange = { enabled = it },
+                )
+                if (!sourceValid) {
+                    Text(
+                        "Add a share link, raw config, or SOCKS/HTTP address and port",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val base = profile ?: Profile()
+                onSave(
+                    base.copy(
+                        name = name.trim().ifBlank { address.trim().ifBlank { "Profile" } },
+                        protocol = protocol,
+                        address = address.trim(),
+                        port = portValue ?: 0,
+                        link = link.trim().takeIf { it.isNotEmpty() },
+                        raw = raw.trim().takeIf { it.isNotEmpty() },
+                        favorite = favorite,
+                        enabled = enabled,
+                    ),
+                )
+            }, enabled = portValid && sourceValid) { Text(I18n.t(language, "save")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(I18n.t(language, "cancel")) }
+        },
+    )
+}
+
+@Composable
+private fun ImportDialog(
+    language: Language,
+    valid: ConfigValid?,
+    onValidate: (String) -> Unit,
+    onClearValidate: () -> Unit,
+    onDismiss: () -> Unit,
+    onImport: (String, ImportHint) -> Unit,
+) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    var hint by remember { mutableStateOf(ImportHint.AUTO) }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
+                text = it
+                onClearValidate()
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(I18n.t(language, "import")) },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        onClearValidate()
+                    },
+                    label = { Text("Share link, Clash, sing-box, or subscription URL") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 8,
+                )
+                DropdownField(
+                    label = "Format",
+                    value = hint,
+                    options = listOf(
+                        "Auto" to ImportHint.AUTO,
+                        "Link" to ImportHint.LINK,
+                        "Clash" to ImportHint.CLASH,
+                        "sing-box" to ImportHint.SINGBOX,
+                        "Xray" to ImportHint.XRAY,
+                        "WireGuard" to ImportHint.WIREGUARD,
+                    ),
+                    onSelect = { hint = it },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                        val pasted = clipboard?.primaryClip
+                            ?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)
+                            ?.coerceToText(context)
+                            ?.toString()
+                        if (!pasted.isNullOrBlank()) {
+                            text = pasted
+                            onClearValidate()
+                        }
+                    }) { Text(I18n.t(language, "import_clipboard")) }
+                    OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                        Text("Choose file")
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = { onValidate(text) }, enabled = text.isNotBlank()) {
+                        Text(I18n.t(language, "validate"))
+                    }
+                    valid?.let {
+                        Text(
+                            it.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (it.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onImport(text, hint) },
+                enabled = text.isNotBlank(),
+            ) { Text(I18n.t(language, "import")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(I18n.t(language, "cancel")) }
+        },
+    )
+}
+
+@Composable
+private fun ConfigPreviewDialog(profile: Profile, config: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${profile.name} config") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    "TUN descriptors are added when the VPN starts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    config,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(
+                    android.content.ClipData.newPlainText("${profile.name} config", config),
+                )
+                onDismiss()
+            }) { Text("Copy") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+@Composable
+private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val text = profile.link ?: profile.raw
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(profile.name, textAlign = TextAlign.Start) },
+        text = {
+            if (text.isNullOrBlank()) {
+                Text("This profile has no shareable link.")
+            } else {
+                val bitmap = remember(text) { runCatching { qrBitmap(text, 640) }.getOrNull() }
+                if (bitmap != null) {
+                    androidx.compose.foundation.Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "QR code",
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                        contentScale = ContentScale.Fit,
+                    )
+                } else {
+                    Text("Could not render the QR code.")
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!text.isNullOrBlank()) {
+                    TextButton(onClick = {
+                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(
+                            android.content.ClipData.newPlainText(profile.name, text),
+                        )
+                    }) { Text("Copy") }
+                    TextButton(onClick = {
+                        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(android.content.Intent.EXTRA_TEXT, text)
+                        }
+                        context.startActivity(
+                            android.content.Intent.createChooser(send, "Share profile"),
+                        )
+                    }) { Text("Share") }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+    )
+}

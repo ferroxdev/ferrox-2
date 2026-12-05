@@ -1,0 +1,153 @@
+package dev.ferrox.client.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import dev.ferrox.client.data.FerroxClient
+import dev.ferrox.client.data.I18n
+import dev.ferrox.client.model.AppState
+import dev.ferrox.client.model.LaneKind
+import dev.ferrox.client.ui.components.DropdownField
+import dev.ferrox.client.ui.components.SectionCard
+import dev.ferrox.client.ui.components.ToggleRow
+
+@Composable
+fun LanesScreen(client: FerroxClient, state: AppState) {
+    val language = state.settings.language
+    val t: (String) -> String = { I18n.t(language, it) }
+    var draft by remember(state.settings.lane) { mutableStateOf(state.settings.lane) }
+    LaunchedEffect(draft.kind) {
+        if (draft.kind.needsRegion) client.fetchLaneRegions(draft.kind)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        SectionCard(title = t("lanes")) {
+            Text(
+                "Lane connections are carried by ferrox-app. Save the lane, then connect from Home.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            DropdownField(
+                label = "Lane",
+                value = draft.kind,
+                options = LaneKind.ALL.map { it.label to it },
+                onSelect = { draft = draft.copy(kind = it) },
+            )
+            if (draft.kind.needsRegion) {
+                if (state.laneRegionKind == draft.kind && state.laneRegions.isNotEmpty()) {
+                    DropdownField(
+                        label = "Region",
+                        value = draft.region,
+                        options = listOf("Automatic" to "") + state.laneRegions.map {
+                            (if (it.name == it.code) it.code else "${it.name} (${it.code})") to it.code
+                        },
+                        onSelect = { draft = draft.copy(region = it) },
+                    )
+                }
+                OutlinedTextField(
+                    value = draft.region,
+                    onValueChange = { draft = draft.copy(region = it) },
+                    label = { Text("Region") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(onClick = { client.fetchLaneRegions(draft.kind) }) {
+                    Text("Refresh regions")
+                }
+                OutlinedTextField(
+                    value = draft.city,
+                    onValueChange = { draft = draft.copy(city = it) },
+                    label = { Text("City") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                DropdownField(
+                    label = "Carrier",
+                    value = draft.carrier,
+                    options = listOf(
+                        "Auto" to "auto",
+                        "HTTP/2" to "h2",
+                        "HTTP/1.1" to "h1",
+                        "HTTP/3" to "h3",
+                    ),
+                    onSelect = { draft = draft.copy(carrier = it) },
+                )
+            }
+            if (draft.kind == LaneKind.WARP) {
+                DropdownField(
+                    label = "WARP mode",
+                    value = draft.warpMode,
+                    options = listOf(
+                        "Auto" to "auto",
+                        "WireGuard" to "wireguard",
+                        "MASQUE" to "masque",
+                        "GOOL" to "gool",
+                        "GOOL classic" to "gool-classic",
+                        "MIM" to "mim",
+                    ),
+                    onSelect = { draft = draft.copy(warpMode = it) },
+                )
+                Text(
+                    "WARP is the connection itself; it cannot be chained through another lane.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (draft.kind != LaneKind.OFF && draft.kind != LaneKind.WARP) {
+                ToggleRow(
+                    title = "Chain WARP",
+                    checked = draft.chainWarp,
+                    onCheckedChange = { draft = draft.copy(chainWarp = it) },
+                    subtitle = "Route the lane through WARP first.",
+                )
+                DropdownField(
+                    label = "UDP via",
+                    value = draft.udpVia,
+                    options = listOf(
+                        "Lane default" to "",
+                        "direct" to "direct",
+                        "block" to "block",
+                        "warp" to "warp",
+                        "psiphon" to "psiphon",
+                        "psiphon-cdn" to "psiphon-cdn",
+                    ),
+                    onSelect = { draft = draft.copy(udpVia = it) },
+                )
+            }
+            Button(onClick = { client.updateLane(draft) }) { Text(t("save")) }
+        }
+        SectionCard(title = "Foxy") {
+            Text(
+                if (state.foxyEmail.isBlank()) "Not signed in" else state.foxyEmail,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "Sign in from Settings to keep the account ready for the Foxy lane.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}

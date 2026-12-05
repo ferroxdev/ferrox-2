@@ -1,0 +1,347 @@
+package dev.ferrox.client.data
+
+import android.content.Context
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import dev.ferrox.client.model.FoxyAccount
+import dev.ferrox.client.model.LaneSettings
+import dev.ferrox.client.model.Profile
+import dev.ferrox.client.model.Settings
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+
+class EngineException(message: String) : Exception(message)
+
+data class EngineLaunch(
+    val process: Process,
+    val socksPort: Int,
+    val configFile: File,
+    val stopFile: File,
+    val metricsPort: Int?,
+)
+
+data class EngineTraffic(val up: Long, val down: Long)
+
+class Engine(
+    private val context: Context,
+    private val store: StoreRepository,
+    private val onLog: (String) -> Unit,
+) {
+    @Volatile
+    private var current: EngineLaunch? = null
+
+    fun start(profile: Profile, settings: Settings, tun: ParcelFileDescriptor?): EngineLaunch {
+        stop()
+        val socksPort = enginePort(settings)
+        ensureFree(socksPort, settings)
+        val metricsPort = metricsPort(socksPort)
+        return launch(
+            build(profile, settings, socksPort, tun?.fd, metricsPort),
+            socksPort,
+            metricsPort,
+            settings,
+            tun,
+        )
+    }
+
+    fun startLane(
+        lane: LaneSettings,
+        settings: Settings,
+        tun: ParcelFileDescriptor?,
+        foxy: FoxyAccount?,
+    ): EngineLaunch {
+        stop()
+        val socksPort = enginePort(settings)
+        ensureFree(socksPort, settings)
+        val metricsPort = metricsPort(socksPort)
+        return launch(
+            buildLane(lane, settings, socksPort, tun?.fd, store.laneDir, foxy, metricsPort),
+            socksPort,
+            metricsPort,
+            settings,
+            tun,
+        )
+    }
+
+    private fun launch(
+        config: EngineConfig,
+        socksPort: Int,
+        metricsPort: Int,
+        settings: Settings,
+        tun: ParcelFileDescriptor?,
+    ): EngineLaunch {
+        val binaries = resolveBinaries(settings)
+        val configFile = store.writeConfig(
+            "ferrox-client-${System.currentTimeMillis()}.json",
+            config.json,
+        )
+        val stopFile = File(store.stateDir, "engine.stop")
+        stopFile.delete()
+        var running: Process? = null
+        var lastError: Exception? = null
+        val timeoutMs = if (tun != null) 120_000L else 8_000L
+        for (binary in binaries) {
+            val builder = ProcessBuilder(binary.absolutePath, "run", "-c", configFile.absolutePath)
+            builder.directory(store.root)
+            builder.redirectErrorStream(true)
+            builder.environment()["FERROX_CONF_DIR"] = store.configDir.absolutePath
+            builder.environment()["FERROX_STATE_DIR"] = store.stateDir.absolutePath
+            builder.environment()["FERROX_ASSET_DIR"] =
+                File(store.stateDir, "assets").apply { mkdirs() }.absolutePath
+            builder.environment()["FERROX_STOP_FILE"] = stopFile.absolutePath
+            builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+            if (tun != null) builder.environment()["FERROX_TUN_FD"] = tun.fd.toString()
+            val process = try {
+                startInheritingTunnel(builder, tun)
+            } catch (error: Exception) {
+                lastError = error
+                continue
+            }
+            startLogPump(process)
+            if (awaitReady(socksPort, process, timeoutMs)) {
+                running = process
+                break
+            }
+            lastError = EngineException(
+                "the engine did not answer on 127.0.0.1:$socksPort within ${timeoutMs / 1000} s",
+            )
+            stopProcess(process, stopFile)
+        }
+        val started = running
+        if (started == null) {
+            configFile.delete()
+            stopFile.delete()
+            throw EngineException(lastError?.message ?: "cannot start ferrox-app")
+        }
+        val launch = EngineLaunch(started, socksPort, configFile, stopFile, metricsPort)
+        current = launch
+        onLog("engine serving as pid ${started.pid()} on 127.0.0.1:$socksPort")
+        return launch
+    }
+
+    fun stop() {
+        val launch = current ?: return
+        current = null
+        stopProcess(launch.process, launch.stopFile)
+        launch.configFile.delete()
+    }
+
+    private fun stopProcess(process: Process, stopFile: File) {
+        runCatching { stopFile.writeText("stop") }
+        if (!process.waitFor(4, TimeUnit.SECONDS)) {
+            process.destroy()
+            if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
+        }
+        stopFile.delete()
+    }
+
+    fun isRunning(): Boolean = current?.process?.isAlive == true
+
+    fun pid(): Int = current?.process?.pid() ?: 0
+
+    fun traffic(): EngineTraffic? {
+        val port = current?.metricsPort ?: return null
+        val response = runCatching { readMetrics(port) }.getOrNull() ?: return null
+        val body = response.substringAfter("\r\n\r\n", response)
+        val root = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        val inbound = (root["stats"] as? JsonObject)?.get("inbound") as? JsonObject ?: return null
+        var up = 0L
+        var down = 0L
+        for ((tag, value) in inbound) {
+            if (tag != "ferrox-client-in" && tag != "tun-in") continue
+            val row = value as? JsonObject ?: continue
+            up += counter(row["uplink"])
+            down += counter(row["downlink"])
+        }
+        return EngineTraffic(up, down)
+    }
+
+    private fun counter(value: kotlinx.serialization.json.JsonElement?): Long =
+        ((value as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0L)
+
+    private fun readMetrics(port: Int): String {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 300)
+            socket.soTimeout = 800
+            socket.getOutputStream().apply {
+                write(
+                    "GET /debug/vars HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                        .toByteArray(Charsets.US_ASCII),
+                )
+                flush()
+            }
+            return socket.getInputStream().bufferedReader().readText()
+        }
+    }
+
+    fun validate(settings: Settings, document: String): String {
+        val configFile = store.writeConfig(
+            "validate-${System.currentTimeMillis()}.json",
+            document,
+        )
+        return try {
+            command(settings, listOf("-test", "-c", configFile.absolutePath), 20_000L)
+        } finally {
+            configFile.delete()
+        }
+    }
+
+    fun command(settings: Settings, args: List<String>, timeoutMs: Long = 20_000L): String {
+        var lastError: Exception? = null
+        for (binary in resolveBinaries(settings)) {
+            val builder = ProcessBuilder(listOf(binary.absolutePath) + args)
+            builder.directory(store.root)
+            builder.environment()["FERROX_CONF_DIR"] = store.configDir.absolutePath
+            builder.environment()["FERROX_STATE_DIR"] = store.stateDir.absolutePath
+            builder.environment()["FERROX_ASSET_DIR"] =
+                File(store.stateDir, "assets").apply { mkdirs() }.absolutePath
+            builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+            val process = try {
+                builder.start()
+            } catch (error: Exception) {
+                lastError = error
+                continue
+            }
+            var stdout = ""
+            var stderr = ""
+            val out = Thread { stdout = process.inputStream.bufferedReader().readText() }
+            val err = Thread { stderr = process.errorStream.bufferedReader().readText() }
+            out.isDaemon = true
+            err.isDaemon = true
+            out.start()
+            err.start()
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly()
+                lastError = EngineException("ferrox-app did not answer within ${timeoutMs / 1000} s")
+                continue
+            }
+            out.join(1_000)
+            err.join(1_000)
+            if (process.exitValue() != 0) {
+                lastError = EngineException(
+                    stderr.trim().ifEmpty { "ferrox-app exited with ${process.exitValue()}" },
+                )
+                continue
+            }
+            return stdout
+        }
+        throw EngineException("cannot start ferrox-app: ${lastError?.message}")
+    }
+
+    private fun startInheritingTunnel(
+        builder: ProcessBuilder,
+        tun: ParcelFileDescriptor?,
+    ): Process {
+        if (tun == null) return builder.start()
+        val fd = tun.fileDescriptor
+        val flags = try {
+            Os.fcntlInt(fd, OsConstants.F_GETFD, 0)
+        } catch (error: Exception) {
+            throw EngineException("cannot read the tunnel descriptor flags: ${error.message}")
+        }
+        try {
+            Os.fcntlInt(fd, OsConstants.F_SETFD, flags and OsConstants.FD_CLOEXEC.inv())
+            return builder.start()
+        } catch (error: Exception) {
+            throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
+        } finally {
+            runCatching { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
+        }
+    }
+
+    private fun ensureFree(port: Int, settings: Settings) {
+        if (settings.engineSocksPort !in 1..65535) return
+        try {
+            ServerSocket(port, 0, InetAddress.getByName("127.0.0.1")).close()
+        } catch (error: Exception) {
+            throw EngineException("engine SOCKS port $port is already in use")
+        }
+    }
+
+    private fun startLogPump(process: Process) {
+        val thread = Thread {
+            runCatching {
+                BufferedReader(InputStreamReader(process.inputStream)).useLines { lines ->
+                    for (line in lines) onLog(line)
+                }
+            }
+        }
+        thread.name = "ferrox-engine-log"
+        thread.isDaemon = true
+        thread.start()
+    }
+
+    private fun awaitReady(port: Int, process: Process, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!process.isAlive) return false
+            val connected = runCatching {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
+                }
+            }.isSuccess
+            if (connected) return true
+            Thread.sleep(40)
+        }
+        return false
+    }
+
+    private fun enginePort(settings: Settings): Int =
+        settings.engineSocksPort.takeIf { it in 1..65535 } ?: ephemeralPort()
+
+    private fun ephemeralPort(): Int =
+        ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+    private fun metricsPort(socksPort: Int): Int {
+        repeat(8) {
+            val port = ephemeralPort()
+            if (port != socksPort) return port
+        }
+        return ephemeralPort()
+    }
+
+    private fun resolveBinaries(settings: Settings): List<File> {
+        settings.enginePath?.let { path ->
+            val configured = File(path)
+            if (!configured.isFile) {
+                throw EngineException("configured engine path $path is not a file")
+            }
+            if (!configured.canExecute()) runCatching { configured.setExecutable(true, true) }
+            return listOf(configured)
+        }
+        val candidates = mutableListOf<File>()
+        val native = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
+        if (native.isFile) {
+            if (!native.canExecute()) runCatching { native.setExecutable(true, true) }
+            candidates += native
+            val target = File(context.filesDir, "engine/ferrox-app")
+            val stale = !target.isFile ||
+                target.length() != native.length() ||
+                target.lastModified() < native.lastModified()
+            if (stale) {
+                target.parentFile?.mkdirs()
+                runCatching { native.copyTo(target, overwrite = true) }
+                runCatching { target.setExecutable(true, true) }
+            }
+            if (target.isFile && target.canExecute()) candidates += target
+        }
+        if (candidates.isEmpty()) {
+            throw EngineException(
+                "ferrox-app is missing; run vpn-client/android/scripts/build-engine.sh first",
+            )
+        }
+        return candidates
+    }
+}
