@@ -62,6 +62,25 @@ enum Protocol {
     FakeDns,
 }
 
+fn protocol_named(name: &str) -> Option<Protocol> {
+    if name.eq_ignore_ascii_case("http") {
+        Some(Protocol::Http)
+    } else if name.eq_ignore_ascii_case("tls")
+        || name.eq_ignore_ascii_case("https")
+        || name.eq_ignore_ascii_case("ssl")
+    {
+        Some(Protocol::Tls)
+    } else if name.eq_ignore_ascii_case("quic") {
+        Some(Protocol::Quic)
+    } else if name.eq_ignore_ascii_case("bittorrent") {
+        Some(Protocol::Bittorrent)
+    } else if name.eq_ignore_ascii_case("fakedns") || name.eq_ignore_ascii_case("fakedns+others") {
+        Some(Protocol::FakeDns)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Sniffing {
     enabled: bool,
@@ -324,18 +343,13 @@ pub(crate) fn parse(value: Option<&Json>) -> Result<Option<Arc<Sniffing>>, Strin
                     continue;
                 };
                 for item in list {
-                    match item.to_ascii_lowercase().as_str() {
-                        "http" => protocols.push(Protocol::Http),
-                        "tls" | "https" | "ssl" => protocols.push(Protocol::Tls),
-                        "quic" => protocols.push(Protocol::Quic),
-                        "bittorrent" => protocols.push(Protocol::Bittorrent),
-                        "fakedns" | "fakedns+others" => protocols.push(Protocol::FakeDns),
-                        other => {
-                            return Err(format!(
-                                "sniffing destOverride `{other}` is not http, tls, quic, bittorrent, fakedns or fakedns+others"
-                            ));
-                        }
-                    }
+                    let Some(protocol) = protocol_named(item) else {
+                        return Err(format!(
+                            "sniffing destOverride `{}` is not http, tls, quic, bittorrent, fakedns or fakedns+others",
+                            item.to_ascii_lowercase()
+                        ));
+                    };
+                    protocols.push(protocol);
                 }
             }
             "domainsExcluded" => domains_value = Some(field),
@@ -415,8 +429,10 @@ fn sniff_http(
     if !known.iter().any(|name| method.eq_ignore_ascii_case(name)) {
         return None;
     }
-    let want_attrs = attrs.is_some();
-    let mut staged = Vec::new();
+    let mut attrs = attrs;
+    if let Some(attrs) = attrs.as_deref_mut() {
+        attrs.clear();
+    }
     let mut host = None;
     let mut complete = false;
     let mut at = end + 1;
@@ -434,24 +450,34 @@ fn sniff_http(
             let name = line[..colon].trim_ascii();
             let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
             if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
-                if want_attrs {
-                    set_attr(&mut staged, name, value);
+                if let Some(attrs) = attrs.as_deref_mut() {
+                    set_attr(attrs, name, value);
                 }
                 if name.eq_ignore_ascii_case("host") {
-                    host = Some(("http1", http_host(value)?.to_ascii_lowercase()));
+                    let Some(host_value) = http_host(value) else {
+                        if let Some(attrs) = attrs.as_deref_mut() {
+                            attrs.clear();
+                        }
+                        return None;
+                    };
+                    host = Some(("http1", host_value.to_ascii_lowercase()));
                 }
             } else if name.eq_ignore_ascii_case(b"host") {
+                if let Some(attrs) = attrs.as_deref_mut() {
+                    attrs.clear();
+                }
                 return None;
             }
         }
         at = line_end + 1;
     }
-    if want_attrs && !complete {
+    if attrs.is_some() && !complete {
+        if let Some(attrs) = attrs.as_deref_mut() {
+            attrs.clear();
+        }
         return None;
     }
-    if let Some(attrs) = attrs {
-        attrs.clear();
-        attrs.extend(staged);
+    if let Some(attrs) = attrs.as_deref_mut() {
         let mut parts = first.split(|byte| *byte == b' ');
         if let (Some(method), Some(path), Some(_), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -697,8 +723,8 @@ fn sniff_quic(mut bytes: &mut [u8]) -> Option<String> {
         let mut sample = [0u8; 16];
         sample.copy_from_slice(bytes.get(at + 4..at + 20)?);
         let (prk, _) = Hkdf::<Sha256>::extract(Some(&spec.salt), dcid);
-        let secret = hkdf_label(prk.as_slice(), "client in", 32)?;
-        let hp_key = hkdf_label(&secret, &format!("{} hp", spec.label), 16)?;
+        let secret = hkdf_label(prk.as_slice(), "client in", "", 32)?;
+        let hp_key = hkdf_label(&secret, spec.label, " hp", 16)?;
         let head = bytes.get_mut(..packet_end)?;
         let mut block = aes::Block::try_from(&sample[..]).expect("length");
         aes::Aes128::new_from_slice(&hp_key)
@@ -710,8 +736,8 @@ fn sniff_quic(mut bytes: &mut [u8]) -> Option<String> {
         for index in 0..packet_number_len {
             *head.get_mut(at + index)? ^= block[index + 1];
         }
-        let key = hkdf_label(&secret, &format!("{} key", spec.label), 16)?;
-        let iv = hkdf_label(&secret, &format!("{} iv", spec.label), 12)?;
+        let key = hkdf_label(&secret, spec.label, " key", 16)?;
+        let iv = hkdf_label(&secret, spec.label, " iv", 12)?;
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&iv);
         for (index, byte) in head.get(at..header)?.iter().enumerate() {
@@ -738,12 +764,14 @@ fn sniff_quic(mut bytes: &mut [u8]) -> Option<String> {
     None
 }
 
-fn hkdf_label(secret: &[u8], label: &str, length: usize) -> Option<Vec<u8>> {
-    let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1);
+fn hkdf_label(secret: &[u8], prefix: &str, suffix: &str, length: usize) -> Option<Vec<u8>> {
+    let label = prefix.len() + suffix.len();
+    let mut info = Vec::with_capacity(2 + 1 + 6 + label + 1);
     info.extend_from_slice(&u16::try_from(length).ok()?.to_be_bytes());
-    info.push(u8::try_from(6 + label.len()).ok()?);
+    info.push(u8::try_from(6 + label).ok()?);
     info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label.as_bytes());
+    info.extend_from_slice(prefix.as_bytes());
+    info.extend_from_slice(suffix.as_bytes());
     info.push(0);
     let mut out = vec![0u8; length];
     Hkdf::<Sha256>::from_prk(secret)
@@ -755,15 +783,32 @@ fn hkdf_label(secret: &[u8], label: &str, length: usize) -> Option<Vec<u8>> {
 
 fn quic_varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     let first = *bytes.get(at)?;
-    let length = 1usize << (first >> 6);
-    if at + length > bytes.len() {
-        return None;
+    match first >> 6 {
+        0 => Some((u64::from(first & 0x3f), 1)),
+        1 => {
+            let word = bytes.get(at..at + 2)?;
+            Some((
+                u64::from(u16::from_be_bytes([word[0], word[1]]) & 0x3fff),
+                2,
+            ))
+        }
+        2 => {
+            let word = bytes.get(at..at + 4)?;
+            Some((
+                u64::from(u32::from_be_bytes([word[0], word[1], word[2], word[3]]) & 0x3fff_ffff),
+                4,
+            ))
+        }
+        _ => {
+            let word = bytes.get(at..at + 8)?;
+            Some((
+                u64::from_be_bytes([
+                    word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+                ]) & 0x3fff_ffff_ffff_ffff,
+                8,
+            ))
+        }
     }
-    let mut value = u64::from(first & 0x3f);
-    for byte in &bytes[at + 1..at + length] {
-        value = (value << 8) | u64::from(*byte);
-    }
-    Some((value, length))
 }
 
 fn quic_crypto_domain(plain: &[u8]) -> Option<String> {
@@ -1182,5 +1227,324 @@ mod tests {
             !sniff_utp(&missing),
             "the announced extension header is short"
         );
+    }
+
+    fn sniff_http_staged(
+        bytes: &[u8],
+        attrs: Option<&mut Vec<(String, String)>>,
+    ) -> Option<(&'static str, String)> {
+        let end = ferrox_core::foxy::octet_in(bytes, 0, b'\n')?;
+        let first = &bytes[..end];
+        let method = first.split(|byte| *byte == b' ').next()?;
+        if ![
+            b"GET".as_slice(),
+            b"POST",
+            b"HEAD",
+            b"PUT",
+            b"DELETE",
+            b"OPTIONS",
+            b"CONNECT",
+        ]
+        .iter()
+        .any(|name| method.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        let want_attrs = attrs.is_some();
+        let mut staged = Vec::new();
+        let mut host = None;
+        let mut complete = false;
+        let mut at = end + 1;
+        while at < bytes.len() {
+            let Some(line_end) = ferrox_core::foxy::octet_in(bytes, at, b'\n') else {
+                break;
+            };
+            let line = &bytes[at..line_end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                complete = true;
+                break;
+            }
+            if let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') {
+                let name = line[..colon].trim_ascii();
+                let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
+                if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
+                    if want_attrs {
+                        set_attr(&mut staged, name, value);
+                    }
+                    if name.eq_ignore_ascii_case("host") {
+                        host = Some(("http1", http_host(value)?.to_ascii_lowercase()));
+                    }
+                } else if name.eq_ignore_ascii_case(b"host") {
+                    return None;
+                }
+            }
+            at = line_end + 1;
+        }
+        if want_attrs && !complete {
+            return None;
+        }
+        if let Some(attrs) = attrs {
+            attrs.clear();
+            attrs.extend(staged);
+            let mut parts = first.split(|byte| *byte == b' ');
+            if let (Some(method), Some(path), Some(_), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && let (Ok(method), Ok(path)) =
+                    (std::str::from_utf8(method), std::str::from_utf8(path))
+            {
+                attrs.push((":method".to_owned(), method.to_owned()));
+                attrs.push((":path".to_owned(), path.to_owned()));
+            }
+        }
+        host
+    }
+
+    fn http_head(width: usize) -> Vec<u8> {
+        let mut head = b"GET /asset HTTP/1.1\r\nHost: edge.test\r\n".to_vec();
+        for index in 0..width {
+            head.extend_from_slice(format!("X-Header-{index:02}: value-{index:02}\r\n").as_bytes());
+        }
+        head.extend_from_slice(b"\r\n");
+        head
+    }
+
+    #[inline(never)]
+    fn http_attrs_fast(head: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut attrs = Vec::new();
+            let host = sniff_http(std::hint::black_box(head), Some(&mut attrs));
+            total = total.wrapping_add(host.map_or(0, |(_, host)| host.len()) + attrs.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn http_attrs_staged(head: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut attrs = Vec::new();
+            let host = sniff_http_staged(std::hint::black_box(head), Some(&mut attrs));
+            total = total.wrapping_add(host.map_or(0, |(_, host)| host.len()) + attrs.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_http_head_fills_the_callers_attributes() {
+        let head = http_head(48);
+        let mut fast = Vec::new();
+        let mut staged = Vec::new();
+        assert_eq!(
+            sniff_http(&head, Some(&mut fast)),
+            sniff_http_staged(&head, Some(&mut staged))
+        );
+        assert_eq!(fast, staged);
+        assert_eq!(http_attrs_fast(&head, 4), http_attrs_staged(&head, 4));
+    }
+
+    #[inline(never)]
+    fn quic_varint_fast(bytes: &[u8], at: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                quic_varint(std::hint::black_box(bytes), std::hint::black_box(at))
+                    .map_or(0, |(value, used)| value as usize + used),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn quic_varint_old(bytes: &[u8], at: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let bytes = std::hint::black_box(bytes);
+            let at = std::hint::black_box(at);
+            let Some(first) = bytes.get(at) else {
+                continue;
+            };
+            let length = 1usize << (first >> 6);
+            if at + length > bytes.len() {
+                continue;
+            }
+            let mut value = u64::from(first & 0x3f);
+            for byte in &bytes[at + 1..at + length] {
+                value = (value << 8) | u64::from(*byte);
+            }
+            total = total.wrapping_add(value as usize + length);
+        }
+        total
+    }
+
+    #[test]
+    fn the_quic_varint_costs_one_read_per_width() {
+        for (bytes, want) in [
+            (vec![0x05], Some((5, 1))),
+            (vec![0x7f, 0xff], Some((0x3fff, 2))),
+            (vec![0xbf, 0xff, 0xff, 0xff], Some((0x3fff_ffff, 4))),
+            (
+                vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                Some((0x3fff_ffff_ffff_ffff, 8)),
+            ),
+            (vec![0x40], None),
+            (vec![0x7f], None),
+        ] {
+            assert_eq!(quic_varint(&bytes, 0), want, "{bytes:?}");
+            if let Some((_, used)) = want {
+                assert_eq!(
+                    quic_varint_old(&bytes, 0, 1),
+                    want.map_or(0, |(value, _)| value as usize + used)
+                );
+            }
+        }
+        let bytes = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(
+            quic_varint_fast(&bytes, 0, 8),
+            quic_varint_old(&bytes, 0, 8)
+        );
+        assert_eq!(quic_varint(&bytes, 8), None);
+    }
+    fn hkdf_label_old(secret: &[u8], label: &str, length: usize) -> Option<Vec<u8>> {
+        let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1);
+        info.extend_from_slice(&u16::try_from(length).ok()?.to_be_bytes());
+        info.push(u8::try_from(6 + label.len()).ok()?);
+        info.extend_from_slice(b"tls13 ");
+        info.extend_from_slice(label.as_bytes());
+        info.push(0);
+        let mut out = vec![0u8; length];
+        Hkdf::<Sha256>::from_prk(secret)
+            .ok()?
+            .expand(&info, &mut out)
+            .ok()?;
+        Some(out)
+    }
+
+    #[inline(never)]
+    fn hkdf_new(secret: &[u8], prefix: &str, suffix: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                hkdf_label(
+                    std::hint::black_box(secret),
+                    std::hint::black_box(prefix),
+                    std::hint::black_box(suffix),
+                    16,
+                )
+                .map_or(0, |label| label.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hkdf_old(secret: &[u8], prefix: &str, suffix: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let label = format!(
+                "{}{}",
+                std::hint::black_box(prefix),
+                std::hint::black_box(suffix)
+            );
+            total = total.wrapping_add(
+                hkdf_label_old(std::hint::black_box(secret), &label, 16)
+                    .map_or(0, |label| label.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_hkdf_label_costs_no_formatted_string() {
+        let secret = [7u8; 32];
+        for (prefix, suffix) in [("client in", ""), ("quic", " hp"), ("quic", " key")] {
+            assert_eq!(
+                hkdf_label(&secret, prefix, suffix, 16),
+                hkdf_label_old(&secret, &format!("{prefix}{suffix}"), 16)
+            );
+        }
+        assert_eq!(
+            hkdf_new(&secret, "quic", " hp", 8),
+            hkdf_old(&secret, "quic", " hp", 8)
+        );
+    }
+
+    fn protocol_old(name: &str) -> Option<&'static str> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "http" => "http",
+            "tls" | "https" | "ssl" => "tls",
+            "quic" => "quic",
+            "bittorrent" => "bittorrent",
+            "fakedns" | "fakedns+others" => "fakedns",
+            _ => return None,
+        })
+    }
+
+    fn protocol_fast(name: &str) -> Option<&'static str> {
+        protocol_named(name).map(|protocol| match protocol {
+            Protocol::Http => "http",
+            Protocol::Tls => "tls",
+            Protocol::Quic => "quic",
+            Protocol::Bittorrent => "bittorrent",
+            Protocol::FakeDns => "fakedns",
+        })
+    }
+
+    #[inline(never)]
+    fn protocol_fast_probe(rounds: usize) -> usize {
+        let names = [
+            "HTTP",
+            "Tls",
+            "https",
+            "SSL",
+            "Quic",
+            "BitTorrent",
+            "fakeDNS",
+        ];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for name in std::hint::black_box(names) {
+                total += protocol_fast(name).map_or(0, str::len);
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn protocol_old_probe(rounds: usize) -> usize {
+        let names = [
+            "HTTP",
+            "Tls",
+            "https",
+            "SSL",
+            "Quic",
+            "BitTorrent",
+            "fakeDNS",
+        ];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            for name in std::hint::black_box(names) {
+                total += protocol_old(name).map_or(0, str::len);
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_dest_override_costs_no_lowercase() {
+        for name in [
+            "HTTP",
+            "tLs",
+            "https",
+            "SSL",
+            "QUIC",
+            "BitTorrent",
+            "fakeDNS",
+            "nope",
+        ] {
+            assert_eq!(protocol_fast(name), protocol_old(name));
+        }
+        assert_eq!(protocol_fast_probe(8), protocol_old_probe(8));
     }
 }

@@ -33,6 +33,118 @@ const PAIRS: [u8; 512] = pairs();
 
 const VALUES: [u8; 256] = values();
 
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    #[allow(
+        clippy::wildcard_imports,
+        reason = "arch intrinsics: the module's whole API is register operations"
+    )]
+    use core::arch::x86_64::*;
+
+    /// Thirty-two ASCII octets become sixteen decoded octets, or the whole block is refused.
+    ///
+    /// # Safety
+    ///
+    /// The caller has checked `ssse3`, reads thirty-two octets and writes sixteen.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn decode_prefix(text: &[u8], out: *mut u8) -> (usize, usize) {
+        unsafe {
+            let weights = _mm_set1_epi16(0x0110);
+            let mut at = 0usize;
+            let mut out_at = 0usize;
+            while at + 32 <= text.len() {
+                let first = _mm_loadu_si128(text.as_ptr().add(at).cast());
+                let second = _mm_loadu_si128(text.as_ptr().add(at + 16).cast());
+                let (low, first_valid) = nibbles(first);
+                let (high, second_valid) = nibbles(second);
+                if (_mm_movemask_epi8(first_valid) & _mm_movemask_epi8(second_valid)) != -1 {
+                    break;
+                }
+                let low = _mm_packus_epi16(
+                    _mm_maddubs_epi16(low, weights),
+                    _mm_maddubs_epi16(high, weights),
+                );
+                _mm_storeu_si128(out.add(out_at).cast(), low);
+                at += 32;
+                out_at += 16;
+            }
+            (at, out_at)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn nibbles(raw: __m128i) -> (__m128i, __m128i) {
+        unsafe {
+            let zero = _mm_set1_epi8(b'0'.cast_signed());
+            let nine = _mm_set1_epi8(b'9'.cast_signed());
+            let upper_a = _mm_set1_epi8(b'A'.cast_signed());
+            let upper_f = _mm_set1_epi8(b'F'.cast_signed());
+            let lower_a = _mm_set1_epi8(b'a'.cast_signed());
+            let lower_f = _mm_set1_epi8(b'f'.cast_signed());
+            let digit = _mm_and_si128(
+                _mm_cmpgt_epi8(raw, _mm_sub_epi8(zero, _mm_set1_epi8(1))),
+                _mm_cmpgt_epi8(_mm_add_epi8(nine, _mm_set1_epi8(1)), raw),
+            );
+            let upper = _mm_and_si128(
+                _mm_cmpgt_epi8(raw, _mm_sub_epi8(upper_a, _mm_set1_epi8(1))),
+                _mm_cmpgt_epi8(_mm_add_epi8(upper_f, _mm_set1_epi8(1)), raw),
+            );
+            let lower = _mm_and_si128(
+                _mm_cmpgt_epi8(raw, _mm_sub_epi8(lower_a, _mm_set1_epi8(1))),
+                _mm_cmpgt_epi8(_mm_add_epi8(lower_f, _mm_set1_epi8(1)), raw),
+            );
+            let valid = _mm_or_si128(digit, _mm_or_si128(upper, lower));
+            let nine = _mm_and_si128(_mm_or_si128(upper, lower), _mm_set1_epi8(9));
+            (
+                _mm_add_epi8(_mm_and_si128(raw, _mm_set1_epi8(0x0f)), nine),
+                valid,
+            )
+        }
+    }
+
+    /// Thirty-two input octets become sixty-four lowercase hex octets.
+    ///
+    /// # Safety
+    ///
+    /// The caller has checked `avx2`, reads thirty-two octets and writes sixty-four.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn encode_prefix_avx2(bytes: &[u8], out: *mut u8) -> (usize, usize) {
+        unsafe {
+            let mut at = 0usize;
+            let mut out_at = 0usize;
+            while at + 32 <= bytes.len() {
+                let raw = _mm256_loadu_si256(bytes.as_ptr().add(at).cast());
+                let low = _mm256_and_si256(raw, _mm256_set1_epi8(0x0f));
+                let high = _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0f));
+                let first = nibbles_to_ascii(_mm256_unpacklo_epi8(high, low));
+                let second = nibbles_to_ascii(_mm256_unpackhi_epi8(high, low));
+                _mm256_storeu_si256(
+                    out.add(out_at).cast(),
+                    _mm256_permute2x128_si256(first, second, 0x20),
+                );
+                _mm256_storeu_si256(
+                    out.add(out_at + 32).cast(),
+                    _mm256_permute2x128_si256(first, second, 0x31),
+                );
+                at += 32;
+                out_at += 64;
+            }
+            (at, out_at)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn nibbles_to_ascii(nibbles: __m256i) -> __m256i {
+        unsafe {
+            let ascii = _mm256_add_epi8(nibbles, _mm256_set1_epi8(b'0'.cast_signed()));
+            let letters = _mm256_cmpgt_epi8(nibbles, _mm256_set1_epi8(9));
+            _mm256_add_epi8(ascii, _mm256_and_si256(letters, _mm256_set1_epi8(39)))
+        }
+    }
+}
+
 pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
     out.reserve(bytes.len() * 2);
     let len = out.len();
@@ -42,6 +154,11 @@ pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
         #[cfg(target_arch = "x86_64")]
         {
             let mut at = 0;
+            if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is present; each block reads 32 and writes 64.
+                let (done, _) = unsafe { x86::encode_prefix_avx2(bytes, dst) };
+                at = done;
+            }
             while at + 16 <= bytes.len() {
                 encode16_sse2(bytes.as_ptr().add(at), dst.add(at * 2));
                 at += 16;
@@ -117,14 +234,29 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_chunks::<2>().0 {
-        let hi = VALUES[usize::from(pair[0])];
-        let lo = VALUES[usize::from(pair[1])];
+    let ptr = out.as_mut_ptr();
+    #[cfg(target_arch = "x86_64")]
+    let (mut at, mut out_at) = if text.len() >= 32 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 is present; each block reads 32 and writes 16.
+        unsafe { x86::decode_prefix(text, ptr) }
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut at, mut out_at) = (0usize, 0usize);
+    while at < text.len() {
+        let hi = VALUES[usize::from(text[at])];
+        let lo = VALUES[usize::from(text[at + 1])];
         if (hi | lo) == 0xFF {
             return None;
         }
-        out.push((hi << 4) | lo);
+        // SAFETY: `out_at` stays below the capacity `text.len() / 2`.
+        unsafe { ptr.add(out_at).write((hi << 4) | lo) };
+        at += 2;
+        out_at += 1;
     }
+    // SAFETY: every octet up to `out_at` was written above.
+    unsafe { out.set_len(out_at) };
     Some(out)
 }
 
@@ -134,13 +266,26 @@ pub fn decode_into<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
-        let hi = VALUES[usize::from(pair[0])];
-        let lo = VALUES[usize::from(pair[1])];
+    let ptr = out.as_mut_ptr();
+    #[cfg(target_arch = "x86_64")]
+    let (mut at, mut out_at) = if N >= 16 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 is present; each block reads 32 and writes 16.
+        unsafe { x86::decode_prefix(text, ptr) }
+    } else {
+        (0, 0)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut at, mut out_at) = (0usize, 0usize);
+    while at < text.len() {
+        let hi = VALUES[usize::from(text[at])];
+        let lo = VALUES[usize::from(text[at + 1])];
         if (hi | lo) == 0xFF {
             return None;
         }
-        *slot = (hi << 4) | lo;
+        // SAFETY: `out_at` stays below `N`, the array's exact length.
+        unsafe { ptr.add(out_at).write((hi << 4) | lo) };
+        at += 2;
+        out_at += 1;
     }
     Some(out)
 }
@@ -366,5 +511,126 @@ mod tests {
             total = total.wrapping_add(std::hint::black_box(&out).len());
         }
         assert_eq!(total, 2048);
+    }
+
+    #[inline(never)]
+    fn decode_vec(text: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(decode(std::hint::black_box(text)).map_or(0, |bytes| bytes.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_vec_old(text: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::with_capacity(text.len() / 2);
+            for pair in std::hint::black_box(text).as_chunks::<2>().0 {
+                let hi = VALUES[usize::from(pair[0])];
+                let lo = VALUES[usize::from(pair[1])];
+                if (hi | lo) == 0xFF {
+                    continue;
+                }
+                out.push((hi << 4) | lo);
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_fixed(text: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            if let Some(bytes) = decode_into::<128>(std::hint::black_box(text)) {
+                total = total.wrapping_add(bytes.len());
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_fixed_old(text: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let text = std::hint::black_box(text);
+            if text.len() != 256 {
+                continue;
+            }
+            let mut out = [0u8; 128];
+            for (slot, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
+                let hi = VALUES[usize::from(pair[0])];
+                let lo = VALUES[usize::from(pair[1])];
+                if (hi | lo) == 0xFF {
+                    continue;
+                }
+                *slot = (hi << 4) | lo;
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_decode_block_costs_the_nibble_table() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        let text = encode(&bytes);
+        assert_eq!(
+            decode_vec(&text.as_bytes(), 8),
+            decode_vec_old(&text.as_bytes(), 8)
+        );
+        assert_eq!(
+            decode_fixed(&text.as_bytes(), 8),
+            decode_fixed_old(&text.as_bytes(), 8)
+        );
+        assert_eq!(decode(&text.as_bytes()), Some(bytes));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn encode_wide(bytes: &[u8], rounds: usize) -> usize {
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            encode_into(std::hint::black_box(bytes), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn encode_narrow(bytes: &[u8], rounds: usize) -> usize {
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            unsafe {
+                let dst = out.as_mut_ptr();
+                let mut at = 0usize;
+                while at + 16 <= bytes.len() {
+                    encode16_sse2(bytes.as_ptr().add(at), dst.add(at * 2));
+                    at += 16;
+                }
+                encode_tail(bytes, at, dst);
+                out.set_len(bytes.len() * 2);
+            }
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_wide_hex_block_costs_half_the_lanes() {
+        let bytes: Vec<u8> = (0..128u8).collect();
+        assert_eq!(
+            encode_wide(std::hint::black_box(&bytes), 8),
+            encode_narrow(std::hint::black_box(&bytes), 8)
+        );
     }
 }
