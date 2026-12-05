@@ -184,7 +184,9 @@ mod tests {
     fn fractional_refill_credit_is_kept() {
         let mut bucket = Bucket::new(2, 0);
         assert_eq!(bucket.account(2), Duration::ZERO);
-        bucket.last = Instant::now() - Duration::from_millis(250);
+        bucket.last = Instant::now()
+            .checked_sub(Duration::from_millis(250))
+            .expect("the clock is past 250 ms");
         let delay = bucket.account(1);
         assert!(
             delay >= Duration::from_millis(200) && delay < Duration::from_millis(400),
@@ -202,7 +204,7 @@ mod tests {
         assert!(first >= Duration::from_millis(999), "got {first:?}");
         assert!(second >= Duration::from_millis(999), "got {second:?}");
         assert!(
-            bucket.last >= first_last + second - Duration::from_millis(1),
+            bucket.last >= (first_last + second).saturating_sub(Duration::from_millis(1)),
             "the second reservation must start where the first ended"
         );
     }

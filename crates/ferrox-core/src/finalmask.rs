@@ -3058,7 +3058,7 @@ mod tests {
         impl Write for RefuseAfterFirst {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 if self.calls > 0 {
-                    return Err(io::ErrorKind::WouldBlock.into());
+                    return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 self.calls += 1;
                 self.bytes.extend_from_slice(buf);
