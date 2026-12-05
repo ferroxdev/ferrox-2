@@ -16,6 +16,14 @@ on:
         options:
           - ferrox
           - xray-core
+      client:
+        description: "Client engine to sample beside the server"
+        required: false
+        default: "ferrox"
+        type: choice
+        options:
+          - ferrox
+          - xray-core
       tier:
         description: "Matrix tier the cell lives in"
         required: true
@@ -34,7 +42,7 @@ on:
           - ubuntu-24.04-arm
 
 concurrency:
-  group: profile-${{ github.ref }}-${{ inputs.cell }}
+  group: profile-${{ github.ref }}-${{ inputs.cell }}-${{ inputs.engine }}-${{ inputs.client }}
   cancel-in-progress: true
 
 permissions:
@@ -90,6 +98,8 @@ jobs:
           CELL: ${{ inputs.cell }}
           TIER: ${{ inputs.tier }}
           PROFILE_SERVER: ${{ inputs.engine }}
+          PROFILE_CLIENT: ${{ inputs.client == 'xray-core' && 'xray-core' || 'ferrox-app' }}
+          PROFILE_CLIENT_CALLGRAPH: ${{ inputs.client == 'xray-core' && 'dwarf' || 'fp' }}
         run: |
           PROFILE_DIR="$PWD/profile" timeout --kill-after=30s 900 ./scripts/run-benchmark-matrix.sh \
             --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,aether \

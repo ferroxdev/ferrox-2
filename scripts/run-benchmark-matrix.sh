@@ -993,14 +993,16 @@ PY
       # The client engine is the child the bench spawns; sample it too, so the receive path is profiled beside the server.
       "${bench_cmd[@]}" >>"$celldir/stdout.log" 2>&1 &
       bench_pid=$!
+      client_proc="${PROFILE_CLIENT:-ferrox-app}"
+      client_callgraph="${PROFILE_CLIENT_CALLGRAPH:-fp}"
       client_pid=""
       for _ in $(seq 1 400); do
-        client_pid="$(pgrep -P "$bench_pid" -x ferrox-app 2>/dev/null | head -1 || true)"
+        client_pid="$(pgrep -P "$bench_pid" -x "$client_proc" 2>/dev/null | head -1 || true)"
         [[ -n "$client_pid" ]] && break
         sleep 0.05
       done
       if [[ -n "$client_pid" ]]; then
-        perf record -F 997 -g --call-graph fp -p "$client_pid" \
+        perf record -F 997 -g --call-graph "$client_callgraph" -p "$client_pid" \
           -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
         client_perf_pid=$!
       fi
