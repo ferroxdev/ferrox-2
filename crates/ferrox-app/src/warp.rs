@@ -726,6 +726,7 @@ impl WarpSpec {
     /// A saved identity's lifecycle, shared by the outer device and gool's inner one.
     fn identity_at_in(&self, path: &Path, inner: bool, test: bool) -> Result<Identity, String> {
         let enroll = !inner && !matches!(self.mode, Mode::WireGuard | Mode::GoolClassic);
+        reject_non_regular_identity(path)?;
         if path.is_file() {
             let saved = match Identity::load(path) {
                 Ok(saved) => saved,
@@ -1230,6 +1231,15 @@ where
     } else {
         registration_body(&public, &tos, &android_serial())
     };
+    let enrollment = if enroll {
+        let key = rcgen::KeyPair::generate()
+            .map_err(|error| RegisterError::fatal(format!("warp MASQUE key: {error}")))?;
+        let spki = decode_pem(&key.public_key_pem())
+            .ok_or_else(|| RegisterError::fatal("warp MASQUE key: no public key"))?;
+        Some((key, spki))
+    } else {
+        None
+    };
     let headers = registration_headers(None, jwt);
     let headers = borrow_headers(&headers);
     let reply = call("POST", "/reg", &headers, &body)?;
@@ -1253,11 +1263,7 @@ where
     require_tunnel_address(&registered).inspect_err(|_| discard())?;
     let mut masque = None;
 
-    if enroll {
-        let key = rcgen::KeyPair::generate()
-            .map_err(|error| RegisterError::fatal(format!("warp MASQUE key: {error}")))?;
-        let spki = decode_pem(&key.public_key_pem())
-            .ok_or_else(|| RegisterError::fatal("warp MASQUE key: no public key"))?;
+    if let Some((key, spki)) = enrollment {
         let headers = registration_headers(Some(&bearer), None);
         let headers = borrow_headers(&headers);
         let reply = match call("PATCH", &path, &headers, &enrollment_body(&spki)) {
@@ -2049,7 +2055,6 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
     let mut last = LastEdge::load(&cache_path);
     let mut cooldowns = Cooldowns::new(spec.cooldown);
     let mut scan = spec.scan;
-    let now = Instant::now();
     if spec.quick_reconnect {
         if wireguard.is_none()
             && want_wireguard
@@ -2066,7 +2071,7 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
                 wireguard = Some(edge);
                 println!("[+] selected WireGuard endpoint {edge}");
             } else {
-                cooldowns.hold(edge, now);
+                cooldowns.hold(edge, Instant::now());
                 scan.get_or_insert(ScanMode::Balanced);
                 eprintln!("[-] last WireGuard edge {edge} did not answer; scanning");
             }
@@ -2079,7 +2084,7 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
                 masque = Some(edge);
                 println!("[+] selected MASQUE gateway {edge}");
             } else {
-                cooldowns.hold(edge, now);
+                cooldowns.hold(edge, Instant::now());
                 scan.get_or_insert(ScanMode::Balanced);
                 eprintln!("[-] last MASQUE edge {edge} did not answer; scanning");
             }
@@ -2093,11 +2098,12 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             wireguard = Some(edge);
             println!("[+] selected API WireGuard endpoint {edge}");
         } else {
-            cooldowns.hold(edge, now);
+            cooldowns.hold(edge, Instant::now());
             scan.get_or_insert(ScanMode::Balanced);
             eprintln!("[-] API WireGuard edge {edge} did not answer; scanning");
         }
     }
+    let now = Instant::now();
     cooldowns.purge(now);
     let excluded = cooldowns.excluded(now);
     if let Some(mode) = scan {
@@ -2185,7 +2191,6 @@ fn resolve_classic_edges(
     let mut last = LastEdge::load(&cache_path);
     let mut cooldowns = Cooldowns::new(spec.cooldown);
     let mut scan = spec.scan;
-    let now = Instant::now();
     if spec.quick_reconnect {
         if outer_edge.is_none()
             && let Some((edge, _)) = last.get("classic-outer")
@@ -2194,7 +2199,7 @@ fn resolve_classic_edges(
                 outer_edge = Some(edge);
                 println!("[+] selected outer WireGuard endpoint {edge}");
             } else {
-                cooldowns.hold(edge, now);
+                cooldowns.hold(edge, Instant::now());
                 scan.get_or_insert(ScanMode::Balanced);
                 eprintln!("[-] last outer WireGuard edge {edge} did not answer; scanning");
             }
@@ -2206,12 +2211,13 @@ fn resolve_classic_edges(
                 inner_edge = Some(edge);
                 println!("[+] selected inner WireGuard endpoint {edge}");
             } else {
-                cooldowns.hold(edge, now);
+                cooldowns.hold(edge, Instant::now());
                 scan.get_or_insert(ScanMode::Balanced);
                 eprintln!("[-] last inner WireGuard edge {edge} did not answer; scanning");
             }
         }
     }
+    let now = Instant::now();
     cooldowns.purge(now);
     let excluded = cooldowns.excluded(now);
     if let Some(mode) = scan {
@@ -2485,11 +2491,10 @@ fn http_check(
             }
         }
     }
-    let line = response[..filled]
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or(&[]);
-    http_status_code(line) == Some(204)
+    let Some(end) = ferrox_core::foxy::line_end(&response[..filled]) else {
+        return false;
+    };
+    http_status_code(&response[..end]) == Some(204)
 }
 
 fn http_status_code(status_line: &[u8]) -> Option<u16> {
@@ -2907,7 +2912,26 @@ pub(crate) struct WarpOut {
     shard: AtomicUsize,
 }
 
+fn reject_non_regular_identity(path: &Path) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => Err(format!(
+            "warp: the identity path `{}` is not a regular file",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn configured_identity(spec: &WarpSpec, test: bool) -> Result<Option<Identity>, String> {
+    if let Some(path) = &spec.identity_file {
+        reject_non_regular_identity(path)?;
+    }
+    if let Some(path) = &spec.gool.identity_file {
+        reject_non_regular_identity(path)?;
+    }
+    if let Some(path) = &spec.mim.identity_file {
+        reject_non_regular_identity(path)?;
+    }
     if test
         && spec.inline.is_none()
         && !spec

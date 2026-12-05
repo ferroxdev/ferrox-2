@@ -425,6 +425,7 @@ where
         }
         drop(sender);
         let mut quiet_until: Option<Instant> = None;
+        let mut successful_ips = HashSet::new();
         loop {
             let until = quiet_until.map_or(deadline, |quiet| quiet.min(deadline));
             let left = until.saturating_duration_since(Instant::now());
@@ -438,7 +439,8 @@ where
                 continue;
             };
             found.push((edge, rtt));
-            if strategy.target > 0 && found.len() >= strategy.target {
+            successful_ips.insert(edge.ip());
+            if strategy.target > 0 && successful_ips.len() >= strategy.target {
                 if strategy.quiet.is_zero() {
                     done.store(true, Ordering::Relaxed);
                     break;
@@ -512,16 +514,35 @@ pub(crate) struct LastEdge {
 const RECENT_CAP: usize = 8;
 const LAST_EDGE_CAP: usize = 64 * 1024;
 
+fn open_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 impl LastEdge {
     pub(crate) fn load(path: &Path) -> Self {
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = open_cache(path) else {
             return Self::default();
         };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Self::default();
+        }
         let mut text = String::new();
         if file
-            .take(LAST_EDGE_CAP as u64)
+            .take(LAST_EDGE_CAP as u64 + 1)
             .read_to_string(&mut text)
             .is_err()
+            || text.len() > LAST_EDGE_CAP
         {
             return Self::default();
         }
@@ -926,6 +947,27 @@ mod tests {
             );
         }
         assert_eq!(recent.recent.len(), RECENT_CAP);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_a_cache_miss_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("ferrox-lastconn-fifo-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let path = dir.join("lastconn.json");
+        let name = CString::new(path.as_os_str().as_bytes()).expect("a path");
+        // SAFETY: `name` is a live NUL-terminated path and the mode is a valid permission mask.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a fifo");
+        let started = Instant::now();
+        assert_eq!(LastEdge::load(&path), LastEdge::default());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a fifo without a writer is not opened for a blocking read"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

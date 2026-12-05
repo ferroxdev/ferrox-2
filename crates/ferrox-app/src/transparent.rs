@@ -224,6 +224,12 @@ mod linux {
             if read < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if message.msg_flags & libc::MSG_TRUNC != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "datagram was truncated by the receive buffer",
+                ));
+            }
             let client = storage_address(&source).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
