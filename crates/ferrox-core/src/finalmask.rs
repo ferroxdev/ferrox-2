@@ -190,7 +190,7 @@ pub struct Fragment {
     /// The segment whose trailing delay failed after its record was accepted, retried on resume.
     piece_after: Option<usize>,
     /// The delay a lower stage's refused flush left pending, kept until that flush succeeds.
-    pending_delay: Option<u64>,
+    pending_delay: Option<i64>,
 }
 
 /// The part of a merged hello already built but not yet accepted by the sink, so a refused write
@@ -488,7 +488,7 @@ impl Fragment {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     // The octets that did land stay counted, so a retry resumes after them.
                     Err(_) if sent > 0 => return Ok(done + sent),
-                    Err(error) if done > 0 => return Ok(done),
+                    Err(_) if done > 0 => return Ok(done),
                     Err(error) => return Err(error),
                 }
             }
