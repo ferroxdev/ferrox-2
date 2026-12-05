@@ -477,7 +477,7 @@ fn sniff_http(
         }
         return None;
     }
-    if let Some(attrs) = attrs.as_deref_mut() {
+    if let Some(attrs) = attrs {
         let mut parts = first.split(|byte| *byte == b' ');
         if let (Some(method), Some(path), Some(_), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())

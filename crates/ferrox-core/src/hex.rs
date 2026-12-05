@@ -229,7 +229,7 @@ pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 2);
     let ptr = out.as_mut_ptr();
     #[cfg(target_arch = "x86_64")]
     let (mut at, mut out_at) = if text.len() >= 32 && std::is_x86_feature_detected!("ssse3") {
@@ -575,14 +575,14 @@ mod tests {
         let bytes: Vec<u8> = (0..128u8).collect();
         let text = encode(&bytes);
         assert_eq!(
-            decode_vec(&text.as_bytes(), 8),
-            decode_vec_old(&text.as_bytes(), 8)
+            decode_vec(text.as_bytes(), 8),
+            decode_vec_old(text.as_bytes(), 8)
         );
         assert_eq!(
-            decode_fixed(&text.as_bytes(), 8),
-            decode_fixed_old(&text.as_bytes(), 8)
+            decode_fixed(text.as_bytes(), 8),
+            decode_fixed_old(text.as_bytes(), 8)
         );
-        assert_eq!(decode(&text.as_bytes()), Some(bytes));
+        assert_eq!(decode(text.as_bytes()), Some(bytes));
     }
 
     #[cfg(target_arch = "x86_64")]
