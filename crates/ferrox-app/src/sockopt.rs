@@ -1632,12 +1632,13 @@ mod platform {
     use std::io;
     use std::net::SocketAddr;
     use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex;
     use windows_sys::Win32::Networking::WinSock::{
         IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET, setsockopt,
     };
 
     pub(super) const GOOS: &str = "windows";
-    pub(super) const APPLIES_INTERFACE: bool = false;
+    pub(super) const APPLIES_INTERFACE: bool = true;
 
     pub(super) fn bind_interface(
         socket: &Socket,
@@ -1665,18 +1666,30 @@ mod platform {
 
     pub(super) fn apply(
         options: &SocketOptions,
-        _socket: &Socket,
-        _addr: SocketAddr,
+        socket: &Socket,
+        addr: SocketAddr,
         _tcp: bool,
         _listen: bool,
     ) -> io::Result<()> {
-        if options.interface.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "interface names are not supported on windows",
-            ));
+        if let Some(interface) = &options.interface {
+            let index = interface_index(interface)?;
+            bind_interface(socket, interface, Some(index), addr)?;
         }
         Ok(())
+    }
+
+    fn interface_index(interface: &str) -> io::Result<u32> {
+        let name = std::ffi::CString::new(interface)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name"))?;
+        // SAFETY: `name` is a live NUL-terminated ANSI string.
+        let index = unsafe { if_nametoindex(name.as_ptr()) };
+        if index == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("interface `{interface}`"),
+            ));
+        }
+        Ok(index)
     }
 
     pub(super) fn set_int(socket: &Socket, level: i32, name: i32, value: i32) -> io::Result<()> {
@@ -1726,24 +1739,54 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_windows_interface_is_refused_not_ignored() {
+    fn a_windows_interface_is_bound_by_name() {
+        use std::ffi::CStr;
+        use windows_sys::Win32::NetworkManagement::IpHelper::if_indextoname;
+        use windows_sys::Win32::Networking::WinSock::{
+            IP_UNICAST_IF, IPPROTO_IP, SOCKET, getsockopt,
+        };
+
+        let mut name = [0u8; 256];
+        let index = (1..=64)
+            .find(|index| {
+                // SAFETY: `name` is a live 256-byte buffer for the returned ANSI string.
+                !unsafe { if_indextoname(*index, name.as_mut_ptr()) }.is_null()
+            })
+            .expect("an interface exists");
+        let interface = CStr::from_bytes_until_nul(&name)
+            .expect("a terminated name")
+            .to_string_lossy()
+            .into_owned();
         let mut options = SocketOptions::default();
-        options.interface = Some("Ethernet".to_owned());
+        options.interface = Some(interface);
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,
             socket2::Type::STREAM,
             Some(socket2::Protocol::TCP),
         )
         .expect("a socket");
-        let error = platform::apply(
+        platform::apply(
             &options,
             &socket,
             "192.0.2.1:443".parse().expect("address"),
             true,
             false,
         )
-        .expect_err("an interface name is refused");
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        .expect("an interface name is bound");
+        let mut value = 0i32;
+        let mut length = i32::try_from(std::mem::size_of_val(&value)).expect("size");
+        // SAFETY: the value and length outlive the call and the handle is the socket's own.
+        let rc = unsafe {
+            getsockopt(
+                socket.as_raw_socket() as SOCKET,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(rc, 0, "the option is readable");
+        assert_eq!(value, i32::from_ne_bytes(index.to_be_bytes()));
     }
 
     /// A DNS transport with a `dialerProxy` dials through that outbound, so a missing handler is

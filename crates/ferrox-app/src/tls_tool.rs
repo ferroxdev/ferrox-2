@@ -131,8 +131,8 @@ fn write_pem(path: &str, pem: &str, private: bool) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         if private {
             options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
         }
-        options.custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(not(unix))]
     let _ = private;
