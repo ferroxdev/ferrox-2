@@ -1682,7 +1682,7 @@ mod platform {
         let name = std::ffi::CString::new(interface)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name"))?;
         // SAFETY: `name` is a live NUL-terminated ANSI string.
-        let index = unsafe { if_nametoindex(name.as_ptr()) };
+        let index = unsafe { if_nametoindex(name.as_ptr().cast()) };
         if index == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
