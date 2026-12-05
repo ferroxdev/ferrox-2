@@ -554,12 +554,9 @@ fn exchange(
             }
             T_RST => return Err("dns doh stream reset".to_owned()),
             T_GOAWAY => {
-                let last = payload
-                    .get(..4)
-                    .map(|bytes| {
-                        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7fff_ffff
-                    })
-                    .unwrap_or(0);
+                let last = payload.get(..4).map_or(0, |bytes| {
+                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7fff_ffff
+                });
                 if last < 1 {
                     return Err("dns doh goaway excludes the query stream".to_owned());
                 }
