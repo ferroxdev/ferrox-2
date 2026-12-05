@@ -138,6 +138,9 @@ fn levels(value: &Json) -> Result<BTreeMap<u32, Level>, String> {
     };
     let mut levels = BTreeMap::new();
     for (name, row) in rows {
+        if let Json::Null = row {
+            continue;
+        }
         let level: u32 = name
             .parse()
             .map_err(|_| format!("policy level `{name}` is not a number"))?;
@@ -280,6 +283,14 @@ mod tests {
         assert!(config.system.inbound_uplink);
         assert!(config.system.outbound_downlink);
         assert!(!config.system.inbound_downlink);
+    }
+
+    #[test]
+    fn a_null_level_entry_is_skipped() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(r#"{"policy":{"levels":{"0":null}}}"#).expect("parses");
+        let config = parse(&root).expect("a null level is skipped");
+        assert!(!config.levels.contains_key(&0));
     }
 
     #[test]

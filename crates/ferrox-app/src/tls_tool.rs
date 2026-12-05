@@ -8,6 +8,7 @@
 use crate::cli_util::fail;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
+use std::io::Write as _;
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
@@ -113,11 +114,35 @@ fn cert_command<I: Iterator<Item = String>>(args: &mut I, usage: fn() -> !) {
         print!("{}", certificate_json(&cert_pem, &key_pem));
     }
     if let Some(base) = file.filter(|base| !base.is_empty()) {
-        for (suffix, pem) in [(".crt", &cert_pem), (".key", &key_pem)] {
-            std::fs::write(format!("{base}{suffix}"), pem.as_bytes())
+        for (suffix, pem, private) in [(".crt", &cert_pem, false), (".key", &key_pem, true)] {
+            write_pem(&format!("{base}{suffix}"), pem, private)
                 .unwrap_or_else(|error| fail("failed to save file", error));
         }
     }
+}
+
+/// Write one PEM beside the requested name, keeping a private key owner-only and never following
+/// a symlink at the path the caller named.
+fn write_pem(path: &str, pem: &str, private: bool) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if private {
+            options.mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(pem.as_bytes())
 }
 
 fn mint_certificate(
@@ -869,6 +894,11 @@ mod tests {
         26, 27, 28, 29, 30, 31, 32,
     ];
 
+    #[cfg(unix)]
+    fn usage() -> ! {
+        panic!("usage")
+    }
+
     fn standard(data: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(data)
     }
@@ -887,6 +917,25 @@ mod tests {
 
     fn now_seconds() -> i64 {
         time::OffsetDateTime::now_utc().unix_timestamp()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_generated_private_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("ferrox-tls-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("creates the output directory");
+        let base = dir.join("cert").to_string_lossy().into_owned();
+        let mut args = ["-file".to_owned(), base.clone()].into_iter();
+        cert_command(&mut args, usage);
+        let mode = std::fs::metadata(format!("{base}.key"))
+            .expect("the key is written")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the key is owner-only");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

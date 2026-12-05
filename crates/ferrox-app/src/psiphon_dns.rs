@@ -456,20 +456,23 @@ fn push(out: &mut Vec<u8>, byte: u8) -> Result<(), String> {
     Ok(())
 }
 
-/// Expand `$1`/`${name}` references in a generated replacement.
-fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(replacement.len());
+/// Expand `$1`/`${name}` references into `out`, refusing to grow past the replacement bound.
+fn expand_into(
+    out: &mut Vec<u8>,
+    replacement: &[u8],
+    captures: &regex::bytes::Captures<'_>,
+) -> io::Result<()> {
     let mut at = 0;
     while at < replacement.len() {
         let byte = replacement[at];
         if byte != b'$' {
-            out.push(byte);
+            append_bounded(out, &replacement[at..=at])?;
             at += 1;
             continue;
         }
         at += 1;
         if replacement.get(at) == Some(&b'$') {
-            out.push(b'$');
+            append_bounded(out, b"$")?;
             at += 1;
             continue;
         }
@@ -480,7 +483,7 @@ fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> 
                 .position(|byte| *byte == b'}')
                 .map(|index| start + index)
             else {
-                out.push(b'$');
+                append_bounded(out, b"$")?;
                 continue;
             };
             (&replacement[start..end], end + 1)
@@ -493,7 +496,7 @@ fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> 
                 at += 1;
             }
             if start == at {
-                out.push(b'$');
+                append_bounded(out, b"$")?;
                 continue;
             }
             (&replacement[start..at], at)
@@ -505,11 +508,19 @@ fn expand(replacement: &[u8], captures: &regex::bytes::Captures<'_>) -> Vec<u8> 
             .and_then(|index| captures.get(index))
             .or_else(|| captures.name(name));
         if let Some(found) = found {
-            out.extend_from_slice(found.as_bytes());
+            append_bounded(out, found.as_bytes())?;
         }
         at = next;
     }
-    out
+    Ok(())
+}
+
+fn append_bounded(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    if out.len().saturating_add(bytes.len()) > REPLACEMENT_MAX {
+        return Err(too_long());
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// Apply the configured transforms to a packet through its hex form.
@@ -548,16 +559,47 @@ fn run_transforms<'a>(
                 format!("psiphon transform: {why}"),
             )
         })?;
-        let replaced = transform
-            .find
-            .replace_all(value.as_ref(), |captures: &regex::bytes::Captures<'_>| {
-                expand(&replacement, captures)
-            });
-        if let std::borrow::Cow::Owned(replaced) = replaced {
-            value = std::borrow::Cow::Owned(replaced);
+        if !transform.find.is_match(value.as_ref()) {
+            continue;
         }
+        value = std::borrow::Cow::Owned(replace_bounded(
+            &transform.find,
+            &replacement,
+            value.as_ref(),
+        )?);
     }
     Ok(value)
+}
+
+/// Replace every match while holding the output inside the same bound the replacement itself
+/// obeys, so a remote transform cannot amplify a packet past it.
+fn replace_bounded(
+    find: &regex::bytes::Regex,
+    replacement: &[u8],
+    value: &[u8],
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut at = 0;
+    for captures in find.captures_iter(value) {
+        let found = captures
+            .get(0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "psiphon transform match"))?;
+        if found.start() < at {
+            continue;
+        }
+        append_bounded(&mut out, &value[at..found.start()])?;
+        expand_into(&mut out, replacement, &captures)?;
+        at = found.end();
+    }
+    append_bounded(&mut out, &value[at..])?;
+    Ok(out)
+}
+
+fn too_long() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("psiphon transform output exceeds {REPLACEMENT_MAX} bytes"),
+    )
 }
 
 /// Encode bytes as lowercase hex.
@@ -1383,6 +1425,12 @@ fn parse_reply(
     if reply.len() < 12 || reply[..2] != id[..] || reply[2] & 0x80 == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad DNS reply"));
     }
+    if reply[2] & 0x02 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated DNS reply",
+        ));
+    }
     if reply[3] & 0x0f != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "DNS error"));
     }
@@ -1564,6 +1612,28 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn a_truncated_dns_reply_is_refused() {
+        let reply = [0x12, 0x34, 0x82, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        let error = super::parse_reply([0x12, 0x34], &reply, 1, None, super::QuestionMatch::None)
+            .expect_err("a truncated reply is refused");
+        assert!(error.to_string().contains("truncated"), "{error}");
+    }
+
+    #[test]
+    fn a_transform_cannot_expand_past_the_replacement_bound() {
+        let transform = super::Transform {
+            find: regex::bytes::Regex::new("a").expect("regex"),
+            replacement: super::Node::Literal(b"$0$0".to_vec()),
+        };
+        let error = super::run_transforms(
+            &[transform],
+            std::borrow::Cow::Owned(vec![b'a'; super::REPLACEMENT_MAX]),
+        )
+        .expect_err("an expanding transform is refused");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
 
     #[test]
     fn a_literal_address_needs_no_query() {
