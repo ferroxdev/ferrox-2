@@ -472,7 +472,7 @@ mod tests {
                 .expect_err("an mtu past the packet path is refused");
             assert!(error.contains("mtu"), "{error}");
         }
-        let config = DeviceConfig::from_json(&json(&format!("{{{base},\"mtu\":65535}}}")))
+        let config = DeviceConfig::from_json(&json(&format!("{{{base},\"mtu\":65535}}")))
             .expect("the largest mtu");
         assert_eq!(config.mtu, 65_535);
     }
