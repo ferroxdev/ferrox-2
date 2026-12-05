@@ -587,7 +587,8 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     let status = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
     let mut content_length = 0usize;
     let mut chunked = false;
-    let mut line = String::new();
+    let mut line = head;
+    line.clear();
     loop {
         line.clear();
         if !read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)? {
