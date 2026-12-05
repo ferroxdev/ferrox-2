@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+caller_dir="$PWD"
+cd "$script_dir/.."
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "::error::live speedtest samples /proc, so it runs on Linux runners only" >&2
@@ -15,6 +17,9 @@ for tool in curl python3 sha256sum md5sum; do
 done
 
 configs_file=""
+configs_set=0
+out_set=0
+bench_set=0
 target_url=""
 target_sha256=""
 target_md5=""
@@ -28,14 +33,14 @@ stall_bytes=10240
 socks_base=11801
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --configs-file) configs_file="$2"; shift 2 ;;
+    --configs-file) configs_file="$2"; configs_set=1; shift 2 ;;
     --target-url) target_url="$2"; shift 2 ;;
     --target-sha256) target_sha256="$2"; shift 2 ;;
     --target-md5) target_md5="$2"; shift 2 ;;
     --repeats) repeats="$2"; shift 2 ;;
     --cores) cores_list="$2"; shift 2 ;;
-    --out) out="$2"; shift 2 ;;
-    --bench-bin) bench_bin="$2"; shift 2 ;;
+    --out) out="$2"; out_set=1; shift 2 ;;
+    --bench-bin) bench_bin="$2"; bench_set=1; shift 2 ;;
     --curl-max-time) curl_max_time="$2"; shift 2 ;;
     --stall-time) stall_time="$2"; shift 2 ;;
     --stall-bytes) stall_bytes="$2"; shift 2 ;;
@@ -43,6 +48,9 @@ while [[ $# -gt 0 ]]; do
     *) echo "::error::unknown argument $1" >&2; exit 2 ;;
   esac
 done
+[[ $configs_set == 0 || "$configs_file" == /* ]] || configs_file="$caller_dir/$configs_file"
+[[ $out_set == 0 || "$out" == /* ]] || out="$caller_dir/$out"
+[[ $bench_set == 0 || "$bench_bin" == /* ]] || bench_bin="$caller_dir/$bench_bin"
 [[ -n "$configs_file" && -f "$configs_file" ]] || {
   echo "::error::--configs-file needs a file with one vless:// per line" >&2
   exit 2
@@ -58,7 +66,7 @@ fi
 
 pins_file="upstream/pins.toml"
 engine_dir="target/live-engines"
-source "$(dirname "$0")/lib-engines.sh"
+source "$script_dir/lib-engines.sh"
 
 ALL_CORES="ferrox xray-core sing-box xray-rust"
 
@@ -223,6 +231,7 @@ attempt() {
   local cpu_start cpu_end rss_kib
   cpu_start="$(jiffies "$pid")"
   local file="$out/dl/cfg${index}-${core}-r${repeat}.bin"
+  trap "rm -f '$file'" RETURN
   local curl_json="$adir/curl.json"
   local curl_code=0
   curl -sS --noproxy "" --socks5-hostname "127.0.0.1:$port" \

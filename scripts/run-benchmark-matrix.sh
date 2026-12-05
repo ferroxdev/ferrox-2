@@ -937,7 +937,7 @@ PY
       cells_run=$((cells_run + 1))
       {
         echo "# $cell: $traffic $connections flows, $iterations x $payload B, $repeats repeats (probe only)"
-        echo "# server: cells/$cell/server.json ; client: cells/$cell/client.json"
+        echo "# server: ${server_config#"$out/"} ; client: cells/$cell/client.json"
       } >>"$out/commands.sh"
       continue
     fi
@@ -1033,7 +1033,7 @@ PY
     matrix_stop_server
     {
       echo "# $cell: $traffic $connections flows, $iterations x $payload B, $repeats repeats"
-      echo "# server: $server at $celldir/server.json ; client: $celldir/client.json"
+      echo "# server: $server at ${server_config#"$out/"} ; client: $celldir/client.json"
       echo "# server port: $srvport, ready port: $readyport (allocated per cell; see lib-matrix.sh)"
       echo "# report: cells/$cell/cell.json"
     } >>"$out/commands.sh"

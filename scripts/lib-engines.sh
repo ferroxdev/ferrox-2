@@ -52,7 +52,8 @@ verify_checkout() {
     fail "upstream/$name is missing; run scripts/fetch-upstream.sh"
   fi
   local have
-  have="$(GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" rev-parse HEAD 2>/dev/null)" || \
+  have="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    GIT_CEILING_DIRECTORIES="$PWD" git -C "upstream/$name" rev-parse HEAD 2>/dev/null)" || \
     fail "upstream/$name has no readable HEAD; re-run scripts/fetch-upstream.sh"
   [[ "$have" == "$rev" ]] || fail "upstream/$name is at $have, not the pinned $rev"
 }
@@ -74,7 +75,7 @@ built() {
     if [[ -f "$path" ]]; then
       chmod +x "$path" 2>/dev/null || true
     fi
-    if [[ -x "$path" ]]; then
+    if [[ -f "$path" && -x "$path" ]]; then
       printf '%s\n' "$path"
       return 0
     fi
@@ -88,7 +89,8 @@ build() {
   # dependencies trip `-D warnings` in ways their own maintainers accept.
   rev="$(pin_of "$name")"
   binary="$engine_dir/$name$(exe_suffix)"
-  if cached="$(built "$binary")"; then
+  if cached="$(built "$binary")" &&
+    { [[ "$name" != aether ]] || built "$engine_dir/aether-bin" >/dev/null; }; then
     # A cache hit carries another lane's adapter beside its runtime: the one
     # script this tree edits is copied over it, or the cell runs the stale one.
     [[ "$name" != aether ]] || cp scripts/run-aether.py "$binary" || return 1

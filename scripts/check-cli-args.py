@@ -197,7 +197,7 @@ def main() -> int:
         print(f"check-cli-args: {label} refused")
     accepted = [
         ("a printable fxa user agent", ["version", "--foxy", "--fxa-user-agent", "Firefox/1.0"]),
-        ("a blank fxa user agent resetting the pin", ["version", "--foxy", "--fxa-user-agent", "   "]),
+        ("a blank fxa user agent passes option parsing", ["version", "--foxy", "--fxa-user-agent", "   "]),
     ]
     for label, args in accepted:
         run = subprocess.run(

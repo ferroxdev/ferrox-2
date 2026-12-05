@@ -12,6 +12,7 @@ cell. A shared runner can move 5-10% without a code change, so a delta needs a
 threshold; the default is the top of that noise band, 10%.
 """
 
+import math
 import statistics
 from itertools import pairwise
 
@@ -56,6 +57,13 @@ def verdict_for(interval, _direction):
     return "within-noise"
 
 
+def checked_threshold(threshold):
+    """A change threshold that can classify every move: finite and non-negative."""
+    if not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold < 0:
+        raise ValueError(f"change threshold must be finite and non-negative, got {threshold!r}")
+    return threshold
+
+
 def change_for(metric, before, after, threshold=CHANGE_THRESHOLD):
     """Classify one metric's move against the previous run.
 
@@ -67,6 +75,7 @@ def change_for(metric, before, after, threshold=CHANGE_THRESHOLD):
     """
     if metric not in COMPARE_METRICS:
         raise ValueError(f"unknown metric {metric}")
+    threshold = checked_threshold(threshold)
     _, _, direction = COMPARE_METRICS[metric]
     if before is None and after is None:
         return None
@@ -169,6 +178,7 @@ def compare_results(after, before, threshold=CHANGE_THRESHOLD):
 
 def changes_markdown(changes, before_date="previous run", threshold=CHANGE_THRESHOLD):
     """A table of meaningful moves, or one line saying there were none."""
+    threshold = checked_threshold(threshold)
     if not changes:
         return (
             f"No cell moved by more than {threshold:.0%} against "
@@ -278,6 +288,20 @@ def selftest():
     }
     changed = [change["metric"] for change in compare_results(after, before)]
     assert changed == ["latency_us"]
+    for bad in (float("nan"), float("inf"), -0.1):
+        try:
+            change_for("latency_us", 100, 200, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"change_for accepted a threshold of {bad!r}")
+        try:
+            changes_markdown([], threshold=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"changes_markdown accepted a threshold of {bad!r}")
+    assert change_for("latency_us", 100, 100, 0.0) is None
     print("benchstats: selftest ok")
     return 0
 

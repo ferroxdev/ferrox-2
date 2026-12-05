@@ -164,6 +164,18 @@ fn gate(id: u16, master: &[u8], c2s: &[u8], s2c: &[u8]) {
         );
     }
 
+    for record in sealed(&c2s).iter().skip(2) {
+        let record = *record;
+        let mut body = record[5..].to_vec();
+        let (start, len) = record::open12(&mut keys.client, record[0], &mut body)
+            .expect("opens the trailing alert");
+        assert_eq!(
+            &body[start..start + len],
+            &[1, 0],
+            "Go's client close alert decrypts and authenticates"
+        );
+    }
+
     reseal(
         suite,
         master,

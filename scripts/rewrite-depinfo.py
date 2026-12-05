@@ -20,7 +20,9 @@ never stale.
 
 from __future__ import annotations
 
+import contextlib
 import glob
+import io
 import os
 import struct
 import sys
@@ -56,6 +58,16 @@ def parse(blob: bytes, header: int) -> tuple[list[tuple[bytes, bytes]], bytes] |
     return records, blob[offset:]
 
 
+def replace_root(value: bytes, old: bytes, new: bytes) -> bytes:
+    """Replace the root only as a whole path or a path prefix."""
+    if value == old:
+        return new
+    prefix = old + b"/"
+    if value.startswith(prefix):
+        return new + value[len(old):]
+    return value
+
+
 def rewrite_fingerprint(path: str, old: bytes, new: bytes) -> bool:
     blob = open(path, "rb").read()
     if old not in blob:
@@ -66,9 +78,13 @@ def rewrite_fingerprint(path: str, old: bytes, new: bytes) -> bool:
             continue
         records, trailer = parsed
         out = bytearray(blob[:header])
+        changed = False
         for record, tail in records:
-            record = record.replace(old, new)
-            out += struct.pack("<I", len(record)) + record + tail
+            replaced = replace_root(record, old, new)
+            changed = changed or replaced != record
+            out += struct.pack("<I", len(replaced)) + replaced + tail
+        if not changed:
+            return False
         out += trailer
         with open(path, "wb") as handle:
             handle.write(out)
@@ -79,10 +95,11 @@ def rewrite_fingerprint(path: str, old: bytes, new: bytes) -> bool:
 
 def rewrite_text(path: str, old: bytes, new: bytes) -> bool:
     blob = open(path, "rb").read()
-    if old not in blob:
+    replaced = blob.replace(old + b"/", new + b"/")
+    if replaced == blob:
         return False
     with open(path, "wb") as handle:
-        handle.write(blob.replace(old, new))
+        handle.write(replaced)
     return True
 
 
@@ -121,6 +138,33 @@ def selftest() -> int:
         if open(path, "rb").read() != b"not a fingerprint":
             print("selftest: unknown stream changed", file=sys.stderr)
             return 1
+        sibling = header + b"".join(
+            struct.pack("<I", len(name)) + name + b"\x00\x00"
+            for name in (b"/seed-fixtures/input", b"/seed/crates/x")
+        ) + trailer
+        with open(path, "wb") as handle:
+            handle.write(sibling)
+        if not rewrite_fingerprint(path, b"/seed", b"/work"):
+            print("selftest: rewrite declined the sibling stream", file=sys.stderr)
+            return 1
+        parsed = parse(open(path, "rb").read(), 11)
+        if parsed is None or [p for p, _ in parsed[0]] != [
+            b"/seed-fixtures/input", b"/work/crates/x"
+        ]:
+            print("selftest: a similarly prefixed sibling was rewritten", file=sys.stderr)
+            return 1
+        bracket = os.path.join(tmp, "ferrox[1]", "target")
+        dep = os.path.join(bracket, "debug", ".fingerprint", "unit", "dep-lib")
+        os.makedirs(os.path.dirname(dep))
+        with open(dep, "wb") as handle:
+            handle.write(blob)
+        with contextlib.redirect_stdout(io.StringIO()):
+            if main([sys.argv[0], "/seed", "/work", bracket]) != 0:
+                print("selftest: literal target run failed", file=sys.stderr)
+                return 1
+        if b"/work/crates/ferrox-core/src/lib.rs" not in open(dep, "rb").read():
+            print("selftest: a bracketed target was not rewritten", file=sys.stderr)
+            return 1
     print("rewrite-depinfo: ok")
     return 0
 
@@ -135,15 +179,15 @@ def main(argv: list[str]) -> int:
     if old == new:
         return 0
     rewritten = 0
-    for path in glob.glob(os.path.join(os.fsdecode(target), "debug", ".fingerprint", "*", "dep-*")):
+    root = glob.escape(os.fsdecode(target))
+    for path in glob.glob(os.path.join(root, "debug", ".fingerprint", "*", "dep-*")):
         rewritten += rewrite_fingerprint(path, old, new)
-    text = [os.path.join(os.fsdecode(target), "debug", "*.d")]
-    text += glob.glob(os.path.join(os.fsdecode(target), "debug", "deps", "*.d"))
-    text += glob.glob(os.path.join(os.fsdecode(target), "debug", "build", "*", "output"))
-    text += glob.glob(os.path.join(os.fsdecode(target), "debug", "build", "*", "root-output"))
-    for path in text:
-        for candidate in glob.glob(path):
-            rewritten += rewrite_text(candidate, old, new)
+    text = glob.glob(os.path.join(root, "debug", "*.d"))
+    text += glob.glob(os.path.join(root, "debug", "deps", "*.d"))
+    text += glob.glob(os.path.join(root, "debug", "build", "*", "output"))
+    text += glob.glob(os.path.join(root, "debug", "build", "*", "root-output"))
+    for candidate in text:
+        rewritten += rewrite_text(candidate, old, new)
     print(rewritten)
     return 0
 

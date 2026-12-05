@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	gnet "net"
 	"os"
 	"strconv"
@@ -117,6 +118,24 @@ type fakeDialer struct {
 func (d *fakeDialer) Dial(ctx context.Context, dest vnet.Destination) (stat.Connection, error) {
 	client, server := gnet.Pipe()
 	go func() {
+		if dest.Network == vnet.Network_TCP {
+			head := make([]byte, 2)
+			if _, err := io.ReadFull(server, head); err != nil {
+				_ = server.Close()
+				return
+			}
+			body := make([]byte, int(binary.BigEndian.Uint16(head)))
+			if _, err := io.ReadFull(server, body); err != nil {
+				_ = server.Close()
+				return
+			}
+		} else {
+			body := make([]byte, 65_507)
+			if _, err := server.Read(body); err != nil {
+				_ = server.Close()
+				return
+			}
+		}
 		<-d.gate
 		if dest.Network == vnet.Network_TCP {
 			head := make([]byte, 2)
@@ -403,7 +422,9 @@ func drive(fields []string) []byte {
 		}
 	}
 	writeQuery()
-	_ = w1.Close()
+	if kind != "direct" {
+		_ = w1.Close()
+	}
 
 	var out []byte
 	for i := 0; i < 16; i++ {
@@ -415,6 +436,7 @@ func drive(fields []string) []byte {
 		mb.Copy(got)
 		out = append(out, got...)
 	}
+	_ = w1.Close()
 	return out
 }
 

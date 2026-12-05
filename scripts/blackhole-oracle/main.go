@@ -16,14 +16,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/session"
@@ -31,10 +30,6 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
-
-// How long a case waits for the answer. The reference sleeps a second after
-// writing it, so a case that waits less than that would race the handler.
-const wait = 5 * time.Second
 
 func main() {
 	if len(os.Args) != 2 {
@@ -75,6 +70,24 @@ func main() {
 	}
 }
 
+// capture stores each write synchronously, so a later interrupt cannot discard it.
+type capture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *capture) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, b := range mb {
+		c.buf.Write(b.Bytes())
+	}
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+func (c *capture) Interrupt() {}
+
 // The bytes the reference writes to the client for this configuration.
 func answer(config *blackhole.Config) []byte {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
@@ -82,26 +95,19 @@ func answer(config *blackhole.Config) []byte {
 	if err != nil {
 		panic(err)
 	}
-	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	reader, _ := pipe.New(pipe.WithoutSizeLimit())
+	writer := &capture{}
 	link := transport.Link{Reader: reader, Writer: writer}
 	ended := make(chan error, 1)
 	go func() {
 		// The reference's own test drives it the same way: the handler owns the
-		// link and the reader takes what it wrote.
+		// link and the writer captures what it wrote.
 		ended <- handler.Process(ctx, &link, nil)
 	}()
-	mb, err := reader.ReadMultiBufferTimeout(wait)
-	var out []byte
-	if err == nil {
-		out = make([]byte, mb.Len())
-		mb.Copy(out)
-	} else if !errors.Is(err, buf.ErrReadTimeout) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, io.EOF) {
-		// `none` and an empty `custom` answer write nothing and end the link;
-		// every other read error is a failed reference run, not an answer.
-		panic(err)
-	}
 	if err := <-ended; err != nil {
 		panic(err)
 	}
-	return out
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	return append([]byte(nil), writer.buf.Bytes()...)
 }

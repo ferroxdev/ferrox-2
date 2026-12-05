@@ -69,7 +69,10 @@ def precreate_owner_only(path):
 def openssl_der(pem_path, der_path):
     """Convert a PEM private key to PKCS #8 DER, the envelope ferrox reads."""
     precreate_owner_only(der_path)
-    run(["openssl", "pkey", "-in", str(pem_path), "-outform", "DER", "-out", str(der_path)])
+    run([
+        "openssl", "pkcs8", "-topk8", "-nocrypt",
+        "-in", str(pem_path), "-outform", "DER", "-out", str(der_path),
+    ])
 
 
 def openssl_pem(der_path, pem_path):
@@ -507,65 +510,67 @@ def measure_engine(name, binary, adapter, config, socks_port, url, out_dir, repe
     stderr = (log_dir / f"{name}-{repeat}.stderr.log").open("w")
     start = time.monotonic()
     proc = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
-    started = wait_socks(socks_port, proc)
-    if started is None:
+    try:
+        started = wait_socks(socks_port, proc)
+        if started is None:
+            stop_process(proc, stdout)
+            stderr.close()
+            tail = (log_dir / f"{name}-{repeat}.stderr.log").read_text()[-400:]
+            return {"ok": False, "note": f"the SOCKS front never listened: {tail.strip()}"}
+        status_file = pathlib.Path(f"/proc/{proc.pid}/status")
+        stat_file = pathlib.Path(f"/proc/{proc.pid}/stat")
+        startup_rss = None
+        startup_cpu = None
+        try:
+            startup_rss = int(next(
+                line.split()[1] for line in status_file.read_text().splitlines()
+                if line.startswith("VmHWM:")
+            )) / 1024.0
+            fields = stat_file.read_text().split()
+            startup_cpu = int(fields[13]) + int(fields[14])
+        except (OSError, StopIteration, IndexError, ValueError):
+            pass
+        setup_ms = None
+        setup_error = ""
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            try:
+                setup_ms = socks_connect(socks_port, url[0], url[1])
+                break
+            except OSError as error:
+                setup_error = str(error)
+                time.sleep(0.25)
+        record = {
+            "ok": False,
+            "startup_ms": round(started * 1000.0, 1),
+            "startup_rss_mib": round(startup_rss, 2) if startup_rss else None,
+            "setup_ms": round(setup_ms, 1) if setup_ms is not None else None,
+            "note": setup_error,
+        }
+        if setup_ms is not None:
+            try:
+                download = curl_download(socks_port, url[2], out_dir / f"{name}-{repeat}.bin", 300)
+                record.update(download)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, KeyError) as error:
+                record["note"] = f"download: {error}"
+        peak_rss = startup_rss
+        cpu_end = startup_cpu
+        try:
+            peak_rss = max(peak_rss or 0, int(next(
+                line.split()[1] for line in status_file.read_text().splitlines()
+                if line.startswith("VmHWM:")
+            )) / 1024.0)
+            fields = stat_file.read_text().split()
+            cpu_end = int(fields[13]) + int(fields[14])
+        except (OSError, StopIteration, IndexError, ValueError):
+            pass
+        record["rss_mib"] = round(peak_rss, 2) if peak_rss else record.get("startup_rss_mib")
+        if startup_cpu is not None and cpu_end is not None:
+            record["cpu_millis"] = round((cpu_end - startup_cpu) * CPU_TICK_MS)
+        return record
+    finally:
         stop_process(proc, stdout)
         stderr.close()
-        tail = (log_dir / f"{name}-{repeat}.stderr.log").read_text()[-400:]
-        return {"ok": False, "note": f"the SOCKS front never listened: {tail.strip()}"}
-    status_file = pathlib.Path(f"/proc/{proc.pid}/status")
-    stat_file = pathlib.Path(f"/proc/{proc.pid}/stat")
-    startup_rss = None
-    startup_cpu = None
-    try:
-        startup_rss = int(next(
-            line.split()[1] for line in status_file.read_text().splitlines()
-            if line.startswith("VmHWM:")
-        )) / 1024.0
-        fields = stat_file.read_text().split()
-        startup_cpu = int(fields[13]) + int(fields[14])
-    except (OSError, StopIteration, IndexError, ValueError):
-        pass
-    setup_ms = None
-    setup_error = ""
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
-        try:
-            setup_ms = socks_connect(socks_port, url[0], url[1])
-            break
-        except OSError as error:
-            setup_error = str(error)
-            time.sleep(0.25)
-    record = {
-        "ok": False,
-        "startup_ms": round(started * 1000.0, 1),
-        "startup_rss_mib": round(startup_rss, 2) if startup_rss else None,
-        "setup_ms": round(setup_ms, 1) if setup_ms is not None else None,
-        "note": setup_error,
-    }
-    if setup_ms is not None:
-        try:
-            download = curl_download(socks_port, url[2], out_dir / f"{name}-{repeat}.bin", 300)
-            record.update(download)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, KeyError) as error:
-            record["note"] = f"download: {error}"
-    peak_rss = startup_rss
-    cpu_end = startup_cpu
-    try:
-        peak_rss = max(peak_rss or 0, int(next(
-            line.split()[1] for line in status_file.read_text().splitlines()
-            if line.startswith("VmHWM:")
-        )) / 1024.0)
-        fields = stat_file.read_text().split()
-        cpu_end = int(fields[13]) + int(fields[14])
-    except (OSError, StopIteration, IndexError, ValueError):
-        pass
-    record["rss_mib"] = round(peak_rss, 2) if peak_rss else record.get("startup_rss_mib")
-    if startup_cpu is not None and cpu_end is not None:
-        record["cpu_millis"] = round((cpu_end - startup_cpu) * CPU_TICK_MS)
-    stop_process(proc, stdout)
-    stderr.close()
-    return record
 
 
 def main():

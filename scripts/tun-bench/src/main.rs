@@ -625,7 +625,10 @@ fn monitor(args: &Args) {
     let mut max_rss: u64 = 0;
     let mut max_pss: u64 = 0;
     let mut samples: u64 = 0;
-    let mut last_cpu = cpu_ticks(pid).unwrap_or(0);
+    let Some(mut last_cpu) = cpu_ticks(pid) else {
+        eprintln!("cannot sample process {pid}");
+        exit(2);
+    };
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(interval.min(1000).max(50)));
         let Some(ticks) = cpu_ticks(pid) else { break };
@@ -635,13 +638,13 @@ fn monitor(args: &Args) {
         max_pss = max_pss.max(pss_kb(pid).unwrap_or(0));
         samples += 1;
     }
+    if samples == 0 {
+        eprintln!("no completed samples for process {pid}");
+        exit(2);
+    }
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     let hz = clock_ticks().max(1) as f64;
-    let average = if samples == 0 {
-        0.0
-    } else {
-        cpu as f64 / hz / elapsed * 100.0
-    };
+    let average = cpu as f64 / hz / elapsed * 100.0;
     json(
         args.value("--json"),
         format!(

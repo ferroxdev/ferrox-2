@@ -306,6 +306,15 @@ def fake_curl(state: pathlib.Path) -> pathlib.Path:
         """#!/usr/bin/env python3
 import json, os, socket, sys
 
+def recv_exact(conn, size):
+    data = b""
+    while len(data) < size:
+        part = conn.recv(size - len(data))
+        if not part:
+            raise OSError("the peer closed before a field was complete")
+        data += part
+    return data
+
 def redact(value):
     head, sep, tail = value.partition("://")
     rest = tail if sep else value
@@ -379,7 +388,7 @@ if ride:
         with socket.create_connection((host, int(port)), timeout=10) as hop:
             if scheme.startswith("socks"):
                 hop.sendall(b"\\x05\\x01\\x00")
-                if hop.recv(2) != b"\\x05\\x00":
+                if recv_exact(hop, 2) != b"\\x05\\x00":
                     raise OSError("the proxy refused SOCKS5")
                 hop.sendall(
                     b"\\x05\\x01\\x00\\x03"
@@ -387,15 +396,15 @@ if ride:
                     + name.encode()
                     + connect_port.to_bytes(2, "big")
                 )
-                head = hop.recv(4)
+                head = recv_exact(hop, 4)
                 if head[:2] != b"\\x05\\x00":
                     raise OSError(f"the proxy refused the CONNECT: {head.hex()}")
                 if head[3:4] == b"\\x01":
-                    hop.recv(6)
+                    recv_exact(hop, 6)
                 elif head[3:4] == b"\\x03":
-                    hop.recv(1 + hop.recv(1)[0])
+                    recv_exact(hop, 1 + recv_exact(hop, 1)[0])
                 elif head[3:4] == b"\\x04":
-                    hop.recv(22)
+                    recv_exact(hop, 22)
             else:
                 hop.sendall(f"CONNECT {authority} HTTP/1.1\\r\\nHost: {authority}\\r\\n\\r\\n".encode())
                 if b" 200 " not in hop.recv(512):
@@ -484,6 +493,7 @@ def reset_fake_net(state: pathlib.Path) -> None:
         "system-proxy.supervisor.pid",
         "fake-vpn-lane.pids",
         "fake-exiting-lane.pids",
+        "release-exiting-lane",
         "lane.pid",
         "lane.json",
     ):
@@ -664,7 +674,7 @@ def check_status(state: pathlib.Path) -> int:
             "a lane with no allowance to report stays quiet",
             vless,
             "",
-            (),
+            ("up for",),
             ("quota",),
         ),
     ]
@@ -1244,6 +1254,16 @@ def warp_ladder_binary(state: pathlib.Path) -> pathlib.Path:
     binary.write_text(
         """#!/usr/bin/env python3
 import json, os, socket, sys, threading
+
+def recv_exact(conn, size):
+    data = b""
+    while len(data) < size:
+        part = conn.recv(size - len(data))
+        if not part:
+            raise OSError("the peer closed before a field was complete")
+        data += part
+    return data
+
 config = sys.argv[sys.argv.index("-c") + 1]
 with open(config, encoding="utf-8") as handle:
     document = json.load(handle)
@@ -1263,21 +1283,21 @@ hidden_port = next(
 
 
 def socks5_exchange(conn, chained, hidden):
-    if conn.recv(1)[:1] != b"\\x05":
+    if recv_exact(conn, 1)[:1] != b"\\x05":
         raise OSError("not a SOCKS5 greeting")
-    conn.recv(conn.recv(1)[0])
+    recv_exact(conn, recv_exact(conn, 1)[0])
     conn.sendall(b"\\x05\\x00")
-    request = conn.recv(4)
+    request = recv_exact(conn, 4)
     if request[:1] != b"\\x05" or request[1:2] != b"\\x01":
         raise OSError("not a SOCKS5 CONNECT")
     atyp = request[3:4]
     if atyp == b"\\x01":
-        name = socket.inet_ntoa(conn.recv(4))
+        name = socket.inet_ntoa(recv_exact(conn, 4))
     elif atyp == b"\\x03":
-        name = conn.recv(conn.recv(1)[0]).decode()
+        name = recv_exact(conn, recv_exact(conn, 1)[0]).decode()
     else:
         raise OSError("the client named no name the lane reads")
-    far_port = int.from_bytes(conn.recv(2), "big")
+    far_port = int.from_bytes(recv_exact(conn, 2), "big")
     forwarded = None
     if hidden:
         conn.sendall(b"\\x05\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00")
@@ -1287,7 +1307,7 @@ def socks5_exchange(conn, chained, hidden):
         hop_host, _, hop_port = hop.rpartition(":")
         with socket.create_connection((hop_host, int(hop_port)), timeout=10) as up:
             up.sendall(b"\\x05\\x01\\x00")
-            if up.recv(2) != b"\\x05\\x00":
+            if recv_exact(up, 2) != b"\\x05\\x00":
                 raise OSError("the hop refused SOCKS5")
             up.sendall(
                 b"\\x05\\x01\\x00\\x03"
@@ -1295,15 +1315,15 @@ def socks5_exchange(conn, chained, hidden):
                 + name.encode()
                 + far_port.to_bytes(2, "big")
             )
-            answer = up.recv(4)
+            answer = recv_exact(up, 4)
             if answer[:2] != b"\\x05\\x00":
                 raise OSError("the hop refused the CONNECT")
             if answer[3:4] == b"\\x01":
-                up.recv(6)
+                recv_exact(up, 6)
             elif answer[3:4] == b"\\x03":
-                up.recv(1 + up.recv(1)[0])
+                recv_exact(up, 1 + recv_exact(up, 1)[0])
             elif answer[3:4] == b"\\x04":
-                up.recv(22)
+                recv_exact(up, 22)
             forwarded = int(hop_port)
             conn.sendall(b"\\x05\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00")
             conn.sendall(b"HTTP/1.0 200 carried\\r\\n\\r\\nExample Domain\\n")
@@ -2141,7 +2161,15 @@ def check_vpn_pac(state: pathlib.Path) -> int:
     print("check-cli-lane: a service with PAC off is unchanged by down")
 
     seed_proxy_state(state, pac_url=pac_url, pac_enabled=True)
-    run = arm("ProxyAutoConfigEnable : 1\nSOCKSEnable : 1\n")
+    run = arm(
+        "<dictionary> {\n"
+        "  ProxyAutoConfigEnable : 1\n"
+        "  ProxyAutoDiscoveryEnable : 0\n"
+        "  SOCKSEnable : 1\n"
+        "  SOCKSProxy : 127.0.0.1\n"
+        f"  SOCKSPort : {port}\n"
+        "}\n"
+    )
     output = run.stdout + run.stderr
     if run.returncode == 0:
         print(
@@ -3248,7 +3276,10 @@ for inbound in document.get("inbounds", []):
     server.bind(("127.0.0.1", inbound["port"]))
     server.listen(16)
     bound.append(server)
-time.sleep(1.5)
+release = os.path.join(state, "release-exiting-lane")
+deadline = time.monotonic() + 30
+while not os.path.exists(release) and time.monotonic() < deadline:
+    time.sleep(0.05)
 """,
         encoding="utf-8",
     )
@@ -3312,6 +3343,7 @@ def check_vpn_lane_exit_clears_proxy(state: pathlib.Path) -> int:
     if not (state / "system-proxy.ports").exists():
         print(f"check-cli-lane: --vpn did not arm the proxy:\n{output}", file=sys.stderr)
         return 1
+    (state / "release-exiting-lane").write_text("", encoding="utf-8")
     if not wait_for_proxy_clear(state):
         print(
             "check-cli-lane: the system proxy outlived its lane; the marker is still"

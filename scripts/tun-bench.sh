@@ -583,12 +583,14 @@ lines = [
     "|---|---|---:|---:|---:|---:|---:|",
 ]
 for (engine, scenario), group in groups.items():
-    best = sorted(group, key=lambda row: first_number(row["value"]))[len(group) // 2]
+    ordered = sorted(group, key=lambda row: first_number(row["value"]))
+    best = ordered[len(ordered) // 2]
+    median = statistics.median(first_number(row["value"]) for row in group)
     cpu = statistics.median(row["cpu_pct"] for row in group)
     rss = max(row["rss_kb"] for row in group) / 1024
     after = max(row.get("rss_after_kb", 0) for row in group) / 1024
     above = max(row.get("rss_sum_kb", row["rss_kb"]) - row.get("rss_start_kb", 0) for row in group) / 1024
-    lines.append(f"| {engine} | {scenario} | {best['value']} {best['unit']} | {cpu:.0f} | {rss:.1f} | {after:.1f} | {above:.1f} |")
+    lines.append(f"| {engine} | {scenario} | {median:g} {best['unit']} | {cpu:.0f} | {rss:.1f} | {after:.1f} | {above:.1f} |")
 open(sys.argv[2], "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
 PY

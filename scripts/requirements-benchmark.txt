@@ -1,4 +1,4 @@
 # The matrix runner itself is stdlib-only. This is the one dependency, and it
 # is only needed for the charts; a run without it produces every number and
-# no images.
+# no images. Pass --no-images to render the complete text-only bundle without it.
 matplotlib>=3.7
