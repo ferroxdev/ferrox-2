@@ -62,9 +62,11 @@ pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
 #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 unsafe fn encode_tail(bytes: &[u8], at: usize, dst: *mut u8) {
     for (index, &byte) in bytes[at..].iter().enumerate() {
-        let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
-        // SAFETY: the caller reserved two octets per byte.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst.add((at + index) * 2), 2) };
+        // SAFETY: the caller reserved two octets per byte, and PAIRS holds 512.
+        unsafe {
+            let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
+            std::ptr::copy_nonoverlapping(src, dst.add((at + index) * 2), 2);
+        }
     }
 }
 
@@ -96,12 +98,9 @@ unsafe fn encode16_sse2(src: *const u8, dst: *mut u8) {
 #[target_feature(enable = "sse2")]
 unsafe fn nibbles_to_ascii(nibbles: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
     use std::arch::x86_64::{_mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_set1_epi8};
-    // SAFETY: sse2 is enabled for this function and the intrinsics are register-only.
-    unsafe {
-        let ascii = _mm_add_epi8(nibbles, _mm_set1_epi8(b'0' as i8));
-        let letters = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
-        _mm_add_epi8(ascii, _mm_and_si128(letters, _mm_set1_epi8(39)))
-    }
+    let ascii = _mm_add_epi8(nibbles, _mm_set1_epi8(b'0'.cast_signed()));
+    let letters = _mm_cmpgt_epi8(nibbles, _mm_set1_epi8(9));
+    _mm_add_epi8(ascii, _mm_and_si128(letters, _mm_set1_epi8(39)))
 }
 
 #[must_use]
