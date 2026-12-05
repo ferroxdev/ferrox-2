@@ -17,7 +17,7 @@ pub const BULK_PATTERN_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 const PRE_SLEEP: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(500);
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
