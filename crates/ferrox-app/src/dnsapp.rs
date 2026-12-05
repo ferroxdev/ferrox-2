@@ -777,7 +777,11 @@ impl Resolver {
                 Some(HostAnswer::Rcode(0)) => return Lookup::Empty,
                 Some(HostAnswer::Rcode(code)) => return Lookup::Rcode(code),
                 Some(HostAnswer::Alias(next)) if followed < 5 && !next.is_empty() => {
-                    name = Cow::Owned(next);
+                    let next = next.trim_end_matches('.');
+                    if next.is_empty() {
+                        break;
+                    }
+                    name = Cow::Owned(next.to_owned());
                     followed += 1;
                     lower = if self.hosts.is_empty() {
                         String::new()
@@ -3029,6 +3033,20 @@ mod resolver_tests {
         let resolver = Arc::new(
             Resolver::from_root(&root(
             r#"{"dns":{"servers":["localhost"],"hosts":{"alias.test":"target.test","target.test":["10.0.0.9"]}}}"#,
+        ))
+                .expect("resolver")
+                .expect("configured"),
+        );
+        let (ips, ttl) = resolver.lookup("alias.test").expect("alias");
+        assert_eq!(ttl, 10);
+        assert_eq!(ips, vec!["10.0.0.9".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn an_alias_target_with_a_trailing_dot_still_reaches_hosts() {
+        let resolver = Arc::new(
+            Resolver::from_root(&root(
+            r#"{"dns":{"servers":["localhost"],"hosts":{"alias.test":"target.test.","target.test":["10.0.0.9"]}}}"#,
         ))
                 .expect("resolver")
                 .expect("configured"),

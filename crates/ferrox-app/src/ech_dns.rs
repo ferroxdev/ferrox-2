@@ -345,7 +345,7 @@ fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, St
             {
                 continue;
             }
-            if names.len() >= MAX_ALIASES {
+            if names.len() > MAX_ALIASES {
                 return Err("ech: alias chain too long".to_owned());
             }
             alias_ttl = alias_ttl.min(*ttl);
@@ -515,6 +515,37 @@ mod tests {
         let (ech, ttl) = parse_response(&packet, Some(0), "example.com").unwrap();
         assert_eq!(ech, [1, 2, 3, 4]);
         assert_eq!(ttl, 300);
+    }
+
+    fn cname(packet: &mut Vec<u8>, target: &str) {
+        packet.extend_from_slice(&[0xc0, 0x0c]);
+        packet.extend_from_slice(&DNS_CNAME.to_be_bytes());
+        packet.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        packet.extend_from_slice(&300u32.to_be_bytes());
+        let mut rdata = Vec::new();
+        name(&mut rdata, target);
+        packet.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&rdata);
+    }
+
+    #[test]
+    fn eight_aliases_still_reach_the_ech_parameter() {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&0x8180u16.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&9u16.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        name(&mut packet, "example.com");
+        packet.extend_from_slice(&DNS_HTTPS.to_be_bytes());
+        packet.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        for index in 0..MAX_ALIASES {
+            cname(&mut packet, &format!("alias{index}.test"));
+        }
+        record(&mut packet, 1, "", Some(&[9, 8, 7, 6]));
+        let answer = parse_answer(&packet, Some(0), "example.com").expect("eight aliases fit");
+        assert!(matches!(answer, Answer::Found(_, _, 8)));
     }
 
     fn name(packet: &mut Vec<u8>, value: &str) {
