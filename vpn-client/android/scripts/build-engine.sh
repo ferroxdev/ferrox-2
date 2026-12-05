@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+script=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+client=$(CDPATH= cd -- "$script/.." && pwd)
+root=$(CDPATH= cd -- "$client/../.." && pwd)
+jni="$client/app/src/main/jniLibs"
+
+ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}
+if [ -z "$ndk" ]; then
+    echo "set ANDROID_NDK_HOME or ANDROID_NDK_LATEST_HOME" >&2
+    exit 2
+fi
+prebuilt=$(find "$ndk/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+if [ -z "$prebuilt" ] || [ ! -x "$prebuilt/bin/llvm-ar" ]; then
+    echo "no LLVM toolchain under $ndk/toolchains/llvm/prebuilt" >&2
+    exit 2
+fi
+
+profile=release
+cargo_profile=release
+case "${1:-release}" in
+    debug) profile=debug; cargo_profile=dev ;;
+    release) ;;
+    *)
+        echo "usage: $0 [debug|release]" >&2
+        exit 2
+        ;;
+esac
+
+api=26
+build() {
+    target=$1
+    abi=$2
+    clang="$prebuilt/bin/${target}${api}-clang"
+    if [ ! -x "$clang" ]; then
+        echo "missing $clang" >&2
+        exit 2
+    fi
+    upper=$(echo "$target" | tr '[:lower:]-' '[:upper:]_')
+    env_target=$(echo "$target" | tr '-' '_')
+    export ANDROID_NDK_HOME="$ndk"
+    export "CARGO_TARGET_${upper}_LINKER=$clang"
+    export "CC_$env_target=$clang"
+    export "CXX_$env_target=${clang%clang}clang++"
+    export "AR_$env_target=$prebuilt/bin/llvm-ar"
+    export CLANG_PATH="$clang"
+    export "BINDGEN_EXTRA_CLANG_ARGS_$env_target=--target=$target$api"
+
+    cargo build --manifest-path "$root/Cargo.toml" -p ferrox-app \
+        --profile "$cargo_profile" --target "$target" --locked
+    mkdir -p "$jni/$abi"
+    cp "$root/target/$target/$profile/ferrox-app" "$jni/$abi/libferrox_app.so"
+    libcxx="$prebuilt/sysroot/usr/lib/$target/libc++_shared.so"
+    if [ ! -f "$libcxx" ]; then
+        libcxx="$prebuilt/sysroot/usr/lib/$target/$api/libc++_shared.so"
+    fi
+    if [ -f "$libcxx" ]; then
+        cp "$libcxx" "$jni/$abi/libc++_shared.so"
+    else
+        echo "warning: libc++_shared.so not found for $target" >&2
+    fi
+    echo "$abi: $jni/$abi/libferrox_app.so"
+}
+
+build aarch64-linux-android arm64-v8a
+build x86_64-linux-android x86_64

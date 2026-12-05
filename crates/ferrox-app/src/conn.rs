@@ -1585,11 +1585,11 @@ fn sendmsg_ready<S: std::os::fd::AsRawFd>(stream: &S, parts: &[&[u8]]) -> io::Re
     // SAFETY: a zeroed `msghdr` names no address, control or segment, and the caller's slices outlive the call.
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = made.as_mut_ptr();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         message.msg_iovlen = count;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         message.msg_iovlen = i32::try_from(count).unwrap_or(i32::MAX);
     }

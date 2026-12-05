@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ferrox</string>
+    <string name="notification_channel">Connection</string>
+    <string name="notification_channel_description">VPN connection status</string>
+    <string name="notification_title">Ferrox</string>
+    <string name="notification_connected">Protected</string>
+    <string name="notification_disconnected">Not protected</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="tile_label">Ferrox</string>
+    <string name="widget_description">Connect or disconnect Ferrox</string>
+</resources>

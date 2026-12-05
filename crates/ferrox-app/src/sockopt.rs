@@ -1565,7 +1565,7 @@ mod platform {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (options, addr, tcp, listen);
+            let _ = (options, socket, addr, tcp, listen);
         }
         Ok(())
     }

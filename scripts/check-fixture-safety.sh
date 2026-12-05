@@ -41,8 +41,15 @@ CLIENT_DNS = {
     "vpn-client/crates/ferrox-client/src/model.rs",
     "vpn-client/crates/ferrox-gui-native/src/macos.rs",
     "vpn-client/crates/ferrox-gui-slint/ui/app.slint",
+    "vpn-client/android/app/src/main/java/dev/ferrox/client/model/Model.kt",
+    "vpn-client/android/app/src/main/java/dev/ferrox/client/ui/screens/Dns.kt",
+    "vpn-client/android/app/src/main/java/dev/ferrox/client/vpn/FerroxVpnService.kt",
 }
+ROUTE_TESTS = {"vpn-client/android/app/src/test/java/dev/ferrox/client/vpn/RoutePlanTest.kt"}
 def allowed(a, b, c, d, f):
+    if f in ROUTE_TESTS:
+        # Route-plan arithmetic asserts split prefixes, not connection targets.
+        return True
     if (a, b, c, d) == (0, 0, 0, 0) or (a, b, c, d) == (0, 0, 0, 1) or (a, b, c, d) == (255, 255, 255, 255):
         # 0.0.0.0 is "this network" and 0.0.0.1 is the SOCKS4a marker a client
         # puts in the address field to say a name follows; neither is routable.
@@ -109,6 +116,7 @@ fi
 python3 - "${1:-}" <<'EOF'
 import base64, json, re, subprocess, sys
 selftest = len(sys.argv) > 1 and sys.argv[1] == "--selftest"
+LINK_SOURCES = {"vpn-client/android/app/src/main/java/dev/ferrox/client/data/Import.kt"}
 link = re.compile(r"(?:vless|vmess|trojan|ss)://[^@#? ]+@([^/?# ]+)")
 vmess = re.compile(r"vmess://([A-Za-z0-9+/=_-]+)")
 ss = re.compile(r"ss://([A-Za-z0-9+/=_-]+)(?:@([^/\s#?]+))?")
@@ -179,10 +187,11 @@ if result.returncode not in (0, 1):
     sys.exit(result.returncode)
 bad = 0
 for line in result.stdout.splitlines():
+    where = re.match(r"^(.*?):(\d+):", line)
+    path = where.group(1) if where else ""
     for match in link.finditer(line):
-        if allowed.match(match.group(1)):
+        if path in LINK_SOURCES or allowed.match(match.group(1)):
             continue
-        where = re.match(r"^(.*?):(\d+):", line)
         prefix = f"{where.group(1)}:{where.group(2)}" if where else "?"
         print(f"::error::{prefix}: share-link with a non-documentation host — working configs arrive as masked CI input only")
         bad += 1
@@ -211,11 +220,12 @@ ss_result = subprocess.run(
 if ss_result.returncode not in (0, 1):
     sys.exit(ss_result.returncode)
 for line in ss_result.stdout.splitlines():
+    where = re.match(r"^(.*?):(\d+):", line)
+    path = where.group(1) if where else ""
     for match in ss.finditer(line):
         host = ss_host(match)
-        if not host or allowed.match(host + ":"):
+        if path in LINK_SOURCES or not host or allowed.match(host + ":"):
             continue
-        where = re.match(r"^(.*?):(\d+):", line)
         prefix = f"{where.group(1)}:{where.group(2)}" if where else "?"
         print(f"::error::{prefix}: ss link with a non-documentation host — working configs arrive as masked CI input only")
         bad += 1

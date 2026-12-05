@@ -1,0 +1,409 @@
+package dev.ferrox.client.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AltRoute
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.ferrox.client.data.FerroxClient
+import dev.ferrox.client.data.I18n
+import dev.ferrox.client.model.AppState
+import dev.ferrox.client.model.Language
+import dev.ferrox.client.model.RouteAction
+import dev.ferrox.client.model.RouteKind
+import dev.ferrox.client.model.RoutingRule
+import dev.ferrox.client.ui.components.DropdownField
+import dev.ferrox.client.ui.components.EmptyState
+import dev.ferrox.client.ui.components.ToggleRow
+
+private val ROUTING_PRESETS = listOf(
+    "Block ads and trackers" to listOf(
+        RoutingRule.create(RouteKind.GEOSITE, "category-ads-all", RouteAction.BLOCK),
+    ),
+    "Bypass private networks" to listOf(
+        RoutingRule.create(RouteKind.GEOSITE, "private", RouteAction.DIRECT),
+        RoutingRule.create(RouteKind.GEO_IP, "private", RouteAction.DIRECT),
+    ),
+    "Bypass local hostnames" to listOf(
+        RoutingRule.create(RouteKind.DOMAIN_SUFFIX, "local", RouteAction.DIRECT),
+        RoutingRule.create(RouteKind.DOMAIN_SUFFIX, "lan", RouteAction.DIRECT),
+    ),
+    "Block common ad domains" to listOf(
+        RoutingRule.create(RouteKind.DOMAIN_KEYWORD, "doubleclick", RouteAction.BLOCK),
+        RoutingRule.create(RouteKind.DOMAIN_KEYWORD, "googlesyndication", RouteAction.BLOCK),
+        RoutingRule.create(RouteKind.DOMAIN_KEYWORD, "adservice", RouteAction.BLOCK),
+    ),
+)
+
+@Composable
+fun RoutingScreen(client: FerroxClient, state: AppState) {
+    val language = state.settings.language
+    val t: (String) -> String = { I18n.t(language, it) }
+    var adding by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<RoutingRule?>(null) }
+    var deleting by remember { mutableStateOf<RoutingRule?>(null) }
+    var confirmingClear by remember { mutableStateOf(false) }
+    var showPresets by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                t("routing"),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Button(onClick = { adding = true }) {
+                Icon(Icons.Filled.Add, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text(t("add_rule"))
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { showPresets = true },
+                modifier = Modifier.weight(1f),
+            ) { Text("Presets") }
+            OutlinedButton(
+                onClick = { confirmingClear = true },
+                enabled = state.settings.routing.isNotEmpty(),
+                modifier = Modifier.weight(1f),
+            ) { Text("Clear") }
+        }
+        if (state.settings.routing.any { it.kind == RouteKind.PROCESS }) {
+            Text(
+                "Process rules are not applied in TUN mode. Use per-app split tunnel instead.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (state.settings.routing.isEmpty()) {
+            EmptyState(
+                icon = Icons.Filled.AltRoute,
+                title = "No rules",
+                body = "Add a rule to route domains, addresses, or ports.",
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(state.settings.routing, key = { _, rule -> rule.id }) { index, rule ->
+                    RuleCard(
+                        rule = rule,
+                        language = language,
+                        canMoveUp = index > 0,
+                        canMoveDown = index < state.settings.routing.lastIndex,
+                        onMoveUp = { client.moveRoutingRule(rule.id, index - 1) },
+                        onMoveDown = { client.moveRoutingRule(rule.id, index + 1) },
+                        onEdit = { editing = rule },
+                        onDelete = { deleting = rule },
+                        onEnabled = { enabled ->
+                            client.updateRoutingRule(rule.copy(enabled = enabled))
+                        },
+                    )
+                }
+            }
+        }
+    }
+    if (adding) {
+        RuleDialog(
+            rule = null,
+            language = language,
+            onDismiss = { adding = false },
+            onSave = {
+                client.addRoutingRule(it)
+                adding = false
+            },
+        )
+    }
+    editing?.let { rule ->
+        RuleDialog(
+            rule = rule,
+            language = language,
+            onDismiss = { editing = null },
+            onSave = {
+                client.updateRoutingRule(it)
+                editing = null
+            },
+        )
+    }
+    if (showPresets) {
+        AlertDialog(
+            onDismissRequest = { showPresets = false },
+            title = { Text("Routing presets") },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ROUTING_PRESETS.forEach { (name, rules) ->
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    rules.joinToString(" · ") { rule ->
+                                        "${kindLabel(rule.kind)}: ${rule.value} → ${actionLabel(rule.action)}"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = {
+                                    client.addRoutingRules(rules)
+                                    showPresets = false
+                                }) { Text("Add preset") }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPresets = false }) { Text("Close") }
+            },
+        )
+    }
+    if (confirmingClear) {
+        AlertDialog(
+            onDismissRequest = { confirmingClear = false },
+            title = { Text("Clear routing rules") },
+            text = { Text("Remove all routing rules?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    client.clearRoutingRules()
+                    confirmingClear = false
+                }) { Text("Clear") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingClear = false }) { Text(t("cancel")) }
+            },
+        )
+    }
+    deleting?.let { rule ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text(t("delete")) },
+            text = { Text("Remove the `${kindLabel(rule.kind)}` rule?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    client.deleteRoutingRule(rule.id)
+                    deleting = null
+                }) { Text(t("delete")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = null }) { Text(t("cancel")) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RuleCard(
+    rule: RoutingRule,
+    language: Language,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onEnabled: (Boolean) -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    kindLabel(rule.kind),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    rule.value.ifBlank { "—" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    actionLabel(rule.action),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (rule.action) {
+                        RouteAction.PROXY -> MaterialTheme.colorScheme.primary
+                        RouteAction.DIRECT -> MaterialTheme.colorScheme.secondary
+                        RouteAction.BLOCK -> MaterialTheme.colorScheme.error
+                    },
+                )
+            }
+            Switch(checked = rule.enabled, onCheckedChange = onEnabled)
+            IconButton(onClick = onMoveUp, enabled = canMoveUp) {
+                Icon(Icons.Filled.ArrowUpward, contentDescription = "Move rule up")
+            }
+            IconButton(onClick = onMoveDown, enabled = canMoveDown) {
+                Icon(Icons.Filled.ArrowDownward, contentDescription = "Move rule down")
+            }
+            IconButton(onClick = onEdit) {
+                Icon(Icons.Filled.Edit, contentDescription = I18n.t(language, "edit"))
+            }
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Filled.Delete, contentDescription = I18n.t(language, "delete"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuleDialog(
+    rule: RoutingRule?,
+    language: Language,
+    onDismiss: () -> Unit,
+    onSave: (RoutingRule) -> Unit,
+) {
+    var kind by remember(rule) { mutableStateOf(rule?.kind ?: RouteKind.DOMAIN_SUFFIX) }
+    var value by remember(rule) { mutableStateOf(rule?.value.orEmpty()) }
+    var action by remember(rule) { mutableStateOf(rule?.action ?: RouteAction.PROXY) }
+    var enabled by remember(rule) { mutableStateOf(rule?.enabled ?: true) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (rule == null) {
+                    I18n.t(language, "add_rule")
+                } else {
+                    I18n.t(language, "edit")
+                },
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                DropdownField(
+                    label = "Kind",
+                    value = kind,
+                    options = RouteKind.entries
+                        .filter { it != RouteKind.PROCESS }
+                        .map { kindLabel(it) to it },
+                    onSelect = { kind = it },
+                )
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    label = { Text(valueHint(kind)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                DropdownField(
+                    label = I18n.t(language, "action"),
+                    value = action,
+                    options = RouteAction.entries.map { actionLabel(it) to it },
+                    onSelect = { action = it },
+                )
+                ToggleRow(
+                    title = "Enabled",
+                    checked = enabled,
+                    onCheckedChange = { enabled = it },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val base = rule ?: RoutingRule()
+                    onSave(
+                        base.copy(
+                            kind = kind,
+                            value = value.trim(),
+                            action = action,
+                            enabled = enabled,
+                        ),
+                    )
+                },
+                enabled = value.isNotBlank(),
+            ) { Text(I18n.t(language, "save")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(I18n.t(language, "cancel")) }
+        },
+    )
+}
+
+private fun kindLabel(kind: RouteKind): String = when (kind) {
+    RouteKind.DOMAIN -> "Domain"
+    RouteKind.DOMAIN_SUFFIX -> "Domain suffix"
+    RouteKind.DOMAIN_KEYWORD -> "Domain keyword"
+    RouteKind.IP -> "IP"
+    RouteKind.GEO_IP -> "GeoIP"
+    RouteKind.GEOSITE -> "Geosite"
+    RouteKind.PORT -> "Port"
+    RouteKind.PROCESS -> "Process"
+    RouteKind.NETWORK -> "Network"
+}
+
+private fun actionLabel(action: RouteAction): String = when (action) {
+    RouteAction.PROXY -> "Proxy"
+    RouteAction.DIRECT -> "Direct"
+    RouteAction.BLOCK -> "Block"
+}
+
+private fun valueHint(kind: RouteKind): String = when (kind) {
+    RouteKind.DOMAIN -> "example.com"
+    RouteKind.DOMAIN_SUFFIX -> "example.com"
+    RouteKind.DOMAIN_KEYWORD -> "ads"
+    RouteKind.IP -> "203.0.113.0/24"
+    RouteKind.GEO_IP -> "ir"
+    RouteKind.GEOSITE -> "category-ads-all"
+    RouteKind.PORT -> "443"
+    RouteKind.PROCESS -> "com.example.app"
+    RouteKind.NETWORK -> "tcp"
+}
