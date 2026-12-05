@@ -1,11 +1,13 @@
 use super::hop::HopSpec;
 use super::mask::Mask;
+use super::noise::NoiseStage;
 use super::segment::DATA_SEGMENT_OVERHEAD;
+use std::sync::Arc;
 
 /// The sessions one listener admits before it drops a new conversation.
 pub const DEFAULT_MAX_SESSIONS: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Config {
     pub mtu: u32,
     pub tti: u32,
@@ -15,6 +17,8 @@ pub struct Config {
     pub max_sending_window: u32,
     /// The mkcp legacy mask stacked under the framing, empty for raw KCP.
     pub mask: Mask,
+    /// The finalmask noise wrappers above the byte masks, outermost first.
+    pub noise: Option<Arc<NoiseStage>>,
     /// The source-address allow/deny lists applied to received datagrams.
     pub filters: Vec<crate::finalmask::SourceFilter>,
     /// The `udphop` schedule a client dial moves its socket and/or destination
@@ -34,12 +38,35 @@ impl Default for Config {
             cwnd_multiplier: 1,
             max_sending_window: 2 * 1024 * 1024,
             mask: Mask::default(),
+            noise: None,
             filters: Vec::new(),
             hop: None,
             max_sessions: DEFAULT_MAX_SESSIONS,
         }
     }
 }
+
+impl PartialEq for Config {
+    fn eq(&self, other: &Self) -> bool {
+        self.mtu == other.mtu
+            && self.tti == other.tti
+            && self.uplink_capacity == other.uplink_capacity
+            && self.downlink_capacity == other.downlink_capacity
+            && self.cwnd_multiplier == other.cwnd_multiplier
+            && self.max_sending_window == other.max_sending_window
+            && self.mask == other.mask
+            && self.filters == other.filters
+            && self.hop == other.hop
+            && self.max_sessions == other.max_sessions
+            && match (&self.noise, &other.noise) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Config {}
 
 impl Config {
     #[must_use]

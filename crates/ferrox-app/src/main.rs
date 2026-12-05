@@ -53,6 +53,7 @@ mod masque_h2;
 mod metrics;
 mod muxpool;
 mod naive;
+mod noise;
 mod noize;
 mod observatory;
 mod ownership;
