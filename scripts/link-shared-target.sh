@@ -30,6 +30,7 @@ here="$(cd "$top" && pwd -P)"
 # written by hand before this script landed is invisible otherwise.
 drift=0
 unclaimed=0
+target_bad=0
 while IFS= read -r path; do
   [[ -d $path ]] || continue
   path="$(cd "$path" && pwd -P)"
@@ -47,13 +48,21 @@ while IFS= read -r path; do
     target_state="seed"
   elif [[ ! -e "$path/target" ]]; then
     target_state="missing"
+  elif ! ferrox_target_is_own "$path"; then
+    target_state="other"
+  fi
+  target_ok=0
+  if [[ $target_state == "own" ]] || [[ $is_main == 1 && $target_state == "seed" ]]; then
+    target_ok=1
   fi
   upstream_missing=()
   for checkout in "$top"/upstream/*/; do
     checkout="${checkout%/}"
     [[ -d "$checkout/.git" ]] || continue
     base_name="$(basename "$checkout")"
-    [[ "$path/upstream/$base_name" -ef "$checkout" ]] || upstream_missing+=("$base_name")
+    local_upstream="$path/upstream/$base_name"
+    [[ -d "$local_upstream/.git" ]] && continue
+    [[ "$local_upstream" -ef "$checkout" ]] || upstream_missing+=("$base_name")
   done
 
   worktree_drift=0
@@ -65,11 +74,12 @@ while IFS= read -r path; do
   fi
 
   if [[ $check_only == 1 ]]; then
-    if [[ $worktree_drift == 0 && $target_state == "own" ]] || [[ $is_main == 1 && $worktree_drift == 0 ]]; then
+    if [[ $worktree_drift == 0 && $target_ok == 1 ]]; then
       echo "ok: $path (target=$target_state)"
     else
       echo "drift: $path (config=$([[ $config_ok == 1 ]] && echo shared || echo elsewhere), target=$target_state, upstream missing=${upstream_missing[*]:-none})"
     fi
+    [[ $target_ok == 1 ]] || target_bad=$((target_bad + 1))
     continue
   fi
 
@@ -92,9 +102,10 @@ while IFS= read -r path; do
 done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
 
 if [[ $check_only == 1 ]]; then
-  if [[ $drift != 0 || $unclaimed != 0 ]]; then
+  if [[ $drift != 0 || $unclaimed != 0 || $target_bad != 0 ]]; then
     [[ $drift == 0 ]] || echo "::error::$drift worktree(s) drifted; run ./scripts/link-shared-target.sh" >&2
     [[ $unclaimed == 0 ]] || echo "::error::$unclaimed worktree(s) still build on the seed; run ./scripts/link-shared-target.sh --all" >&2
+    [[ $target_bad == 0 ]] || echo "::error::$target_bad worktree(s) have a target that is neither the seed nor their own" >&2
     exit 1
   fi
   echo "every worktree shares the config and upstream links and owns its target; seed is $shared"

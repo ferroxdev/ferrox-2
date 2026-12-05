@@ -450,6 +450,19 @@ def check_readme(readme_path, charts_dir, results):
         )
     engines = [name for name in THROUGHPUT_ENGINES if name in seen]
     engines += sorted(seen - set(engines))
+    header = None
+    for line in block.splitlines():
+        if line.startswith("| scenario | server |") and "leader" in line:
+            header = [cell.strip() for cell in line.split("|")[1:-1]]
+            break
+    if header is None:
+        fail("README has no throughput table header")
+        return
+    header_engines = header[2:2 + len(engines)]
+    check(
+        header_engines == engines,
+        f"README throughput header {header_engines} does not match {engines}",
+    )
     measured = {
         scenario.get("base", scenario["id"])
         for scenario in results.get("scenarios", [])

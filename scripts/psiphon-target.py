@@ -99,6 +99,8 @@ def entry(state, host, selected_port, protocol):
             server = json.loads(payload)
         except (ValueError, IndexError, json.JSONDecodeError):
             continue
+        if not isinstance(server, dict):
+            continue
         if server.get("ipAddress") != host:
             continue
         capability = MEEK_PROTOCOLS.get(protocol)

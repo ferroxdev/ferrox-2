@@ -212,6 +212,8 @@ func capture(suite uint16, cert tls.Certificate) error {
 		return fmt.Errorf("client saw %q", back)
 	}
 	_ = client.Close()
+	var alert [1]byte
+	_, _ = server.Read(alert[:])
 	_ = server.Close()
 
 	master := keyLog.master()

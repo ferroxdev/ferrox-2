@@ -7,6 +7,7 @@ reads every row with the same shape and a zero would read as "free".
 """
 
 import json
+import math
 import sys
 
 KEYS = (
@@ -49,10 +50,24 @@ def main(argv):
         if arg == "":
             values.append(None)
         elif key in NUMERIC:
-            values.append(float(arg))
+            try:
+                number = float(arg)
+            except ValueError:
+                print(
+                    f"record-live-attempt: {key} is not a number: {arg!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            if not math.isfinite(number):
+                print(
+                    f"record-live-attempt: {key} is not finite: {arg!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            values.append(number)
         else:
             values.append(arg)
-    print(json.dumps(dict(zip(KEYS, values))))
+    print(json.dumps(dict(zip(KEYS, values)), allow_nan=False))
     return 0
 
 

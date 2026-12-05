@@ -167,6 +167,10 @@ def deficits(cells_dir):
                 continue
             if not deficit:
                 continue
+            if isinstance(ratio, float) and not math.isfinite(ratio):
+                raise SystemExit(
+                    f"::error::{scenario}: a deficit row has a non-finite ratio: {label!r}"
+                )
             if isinstance(ratio, (int, float)) and ratio >= THRESHOLD:
                 continue
             if not isinstance(ratio, (int, float)):
@@ -191,7 +195,7 @@ def deficits(cells_dir):
 
 def worse_than_filed(ratio, filed):
     """A measured deficit worse than its filed one by more than the tolerance."""
-    return ratio < filed - TOLERANCE
+    return ratio < filed - TOLERANCE - 1e-9
 
 
 def report(found, observed, baseline, vendor, stream=sys.stderr):
@@ -455,6 +459,17 @@ def selftest():
         proc = run_self(cells, baseline)
         if proc.returncode == 0 or "between 0 and 1" not in proc.stderr:
             return f"a non-finite baseline ratio was accepted: {proc.stderr}"
+
+        nonfinite = Path(temp) / "nonfinite"
+        write_fixture(nonfinite, "vless-raw-down-8--srv-ferrox", "zeronet", float("nan"))
+        proc = run_self(nonfinite, None)
+        if proc.returncode == 0 or "non-finite ratio" not in proc.stderr:
+            return f"a non-finite cell ratio was accepted: {proc.stderr}"
+
+        if worse_than_filed(0.30, 0.40):
+            return "a deterioration of exactly the tolerance was rejected"
+        if not worse_than_filed(0.29, 0.40):
+            return "a genuine deterioration was accepted as within tolerance"
 
         blank = Path(temp) / "blank"
         (blank / "vless-raw-down-8--srv-ferrox").mkdir(parents=True)

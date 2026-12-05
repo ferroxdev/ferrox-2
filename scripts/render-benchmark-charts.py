@@ -31,6 +31,7 @@ import argparse
 import csv
 import io
 import json
+import os
 import random
 import statistics
 import sys
@@ -239,17 +240,17 @@ def fail_reason(cell, engine):
 
 
 def bootstrap_interval(values, seed=0):
-    """95% bootstrap interval of the mean, mirroring stats::bootstrap_ci."""
+    """95% bootstrap interval of the median the bar draws."""
     if len(values) < 2:
         return None
     rng = random.Random(seed)
     count = len(values)
-    means = []
+    medians = []
     for _ in range(1000):
-        total = sum(values[rng.randrange(count)] for _ in range(count))
-        means.append(total / count)
-    means.sort()
-    return (means[25], means[974])
+        sample = [values[rng.randrange(count)] for _ in range(count)]
+        medians.append(benchstats.median(sample))
+    medians.sort()
+    return (medians[25], medians[974])
 
 
 def footer(meta):
@@ -677,11 +678,14 @@ def scenario_family_chart(base, group, path, foot, setup_index):
             edges = []
             for i in positions:
                 engine, _, cell = rows[i]
-                verdict = (
-                    gated_verdict(cell, engine, "throughput")
-                    if key == "throughput_mib_s" and cell
-                    else None
-                )
+                verdict = None
+                if key == "throughput_mib_s" and cell:
+                    judged, aggregate = result_verdict(cell)
+                    verdict = (
+                        aggregate
+                        if engine == judged
+                        else gated_verdict(cell, engine, "throughput")
+                    )
                 edges.append(
                     {"better": "#2CA02C", "worse": "#D62728"}.get(verdict, "#444444")
                 )
@@ -1821,10 +1825,14 @@ def matrix_markdown(results, image_prefix, made=None):
     return "\n".join(lines)
 
 
-def write_bundle_markdown(input_dir, results, made=None):
+def write_bundle_markdown(input_dir, results, made=None, charts_dir=None):
     """Put the complete document in the bundle, beside the plots it embeds."""
     path = Path(input_dir) / "README.md"
-    path.write_text(matrix_markdown(results, "charts", made))
+    prefix = os.path.relpath(
+        Path(charts_dir) if charts_dir is not None else Path(input_dir) / "charts",
+        Path(input_dir),
+    )
+    path.write_text(matrix_markdown(results, prefix, made))
     print(f"bundle document written to {path}")
 
 
@@ -1986,7 +1994,7 @@ def main(argv=None):
     print(f"charts: {len(made)} PNGs in {charts_dir}")
     for path in made:
         print(f"  {path}")
-    write_bundle_markdown(input_dir, results, made_names)
+    write_bundle_markdown(input_dir, results, made_names, charts_dir)
     if args.readme:
         update_readme(args.readme, results, str(charts_dir), runner, made_names)
     return 0

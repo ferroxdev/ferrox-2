@@ -171,14 +171,17 @@ def upstream_fields(root):
         depth += delta
         if not top or not line:
             continue
-        match = re.match(r"^([A-Z]\w*)\s+[^`]*(?:`([^`]*)`)?", line)
+        match = re.match(
+            r"^([A-Z]\w*(?:\s*,\s*[A-Z]\w*)*)\s+[^`]*(?:`([^`]*)`)?", line
+        )
         if not match:
             continue
         tag = re.search(r'json:"([^"]*)"', match.group(2) or "")
         if tag and tag.group(1) == "-":
             continue
-        name = tag.group(1).split(",")[0] if tag else ""
-        fields.append(name or match.group(1))
+        tag_name = tag.group(1).split(",")[0] if tag else ""
+        for name in match.group(1).split(","):
+            fields.append(tag_name or name.strip())
     return fields
 
 
@@ -195,7 +198,10 @@ def known_settings(root):
     end = text.find("];", start)
     if end < 0:
         return None
-    return re.findall(r'"([^"]+)"', text[start:end])
+    body = text[start + len(marker):end]
+    body = re.sub(r"//[^\n]*", "", body)
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    return re.findall(r'"([^"]+)"', body)
 
 
 def git_run(*args, check=False, **kwargs):
@@ -511,7 +517,47 @@ def selftest():
         if any("inner" in line for line in fails):
             print("check-psiphon-parity: self-test nested field is listed")
             return 1
-        print("check-psiphon-parity: self-test passed (ten mutations refused)")
+        with open(doc, "w", encoding="utf-8") as f:
+            f.write(good)
+        with open(config, "w", encoding="utf-8") as f:
+            f.write(
+                "package psiphon\n\n"
+                "type Config struct {\n"
+                "\tA string `json:\",omitempty\"`\n"
+                "\tB string `json:\",omitempty\"`\n"
+                "\tC string `json:\",omitempty\"`\n"
+                "\tNewA, NewB string `json:\",omitempty\"`\n"
+                "}\n"
+            )
+        fails, _ = run_check(root)
+        if not any(re.fullmatch(r"unclassified upstream field\(s\): NewA, NewB",
+                                line) for line in fails):
+            print("check-psiphon-parity: self-test grouped field is not fully listed")
+            for line in fails:
+                print("  " + line)
+            return 1
+        with open(config, "w", encoding="utf-8") as f:
+            f.write(
+                "package psiphon\n\n"
+                "type Config struct {\n"
+                "\tA string `json:\",omitempty\"`\n"
+                "\tB string `json:\",omitempty\"`\n"
+                "\tC string `json:\",omitempty\"`\n"
+                "}\n"
+            )
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(
+                "const KNOWN_SETTINGS: &[&str] = &[\n"
+                '    // "A",\n    "alias",\n];\n'
+            )
+        fails, _ = run_check(root)
+        if not any(re.fullmatch(r"unclassified upstream field\(s\): A", line)
+                   for line in fails):
+            print("check-psiphon-parity: self-test commented setting is still accepted")
+            for line in fails:
+                print("  " + line)
+            return 1
+        print("check-psiphon-parity: self-test passed (twelve mutations refused)")
         return 0
     finally:
         shutil.rmtree(root, ignore_errors=True)

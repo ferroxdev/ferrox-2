@@ -189,6 +189,8 @@ def load_baseline(path, strict=False):
     try:
         lines = Path(path).read_text().splitlines()
     except OSError:
+        if strict:
+            raise
         return known
     for number, line in enumerate(lines, 1):
         line = line.strip()
@@ -242,7 +244,7 @@ def filed_gap_bases(path):
     """The unique scenario bases the baseline files, sorted for a stable replay."""
     try:
         known = load_baseline(path, strict=True)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return None
     return sorted({base for base, _leg, _vendor in known})
@@ -265,8 +267,8 @@ def within_baseline(leg, ratio, filed):
     multiples where higher is worse, so the same subtraction cannot read both.
     """
     if leg in ("server-cpu", "server-threads"):
-        return ratio <= filed + 0.10
-    return ratio >= filed - 0.10
+        return ratio <= filed + 0.10 + 1e-9
+    return ratio >= filed - 0.10 - 1e-9
 
 
 def check_grouped(grouped, threshold, cpu_threshold, threads_threshold):
@@ -671,9 +673,13 @@ def selftest():
     for leg, ratio, filed, want in (
         ("client", 0.50, 0.56, True),
         ("client", 0.40, 0.56, False),
+        ("client", 0.30, 0.40, True),
+        ("client", 0.29, 0.40, False),
         ("server-threads", 1.29, 1.54, True),
         ("server-threads", 1.70, 1.54, False),
         ("server-cpu", 0.90, 1.00, True),
+        ("server-cpu", 0.80, 0.70, True),
+        ("server-cpu", 0.81, 0.70, False),
         ("server-cpu", 1.20, 1.00, False),
     ):
         if within_baseline(leg, ratio, filed) != want:
@@ -681,6 +687,16 @@ def selftest():
                 f"{leg} at {ratio:.2f}x against a filed {filed:.2f}x was "
                 f"read as {not want}: the wrong direction is worse"
             )
+    with tempfile.TemporaryDirectory() as missing_dir:
+        missing = Path(missing_dir) / "missing.txt"
+        try:
+            load_baseline(missing, strict=True)
+        except OSError:
+            pass
+        else:
+            return "a missing strict baseline was read as an empty one"
+        if load_baseline(missing) != {}:
+            return "a missing optional baseline was not read as empty"
     print("check-matrix-legs selftest: passed")
     return None
 
@@ -796,7 +812,7 @@ def main():
         return 1
     try:
         baseline = {} if args.no_baseline else load_baseline(args.baseline, strict=True)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
 

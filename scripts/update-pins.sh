@@ -66,7 +66,10 @@ entries=()
 while IFS= read -r line; do
   [[ -n "$line" ]] && entries+=("$line")
 done < <(awk '
-  /^\[sources\./ { name = $0; sub(/^\[sources\./, "", name); sub(/\]$/, "", name); repo=""; branch=""; next }
+  /^\[sources\./ {
+    if (name != "") print name "\t" repo "\t" branch
+    name = $0; sub(/^\[sources\./, "", name); sub(/\]$/, "", name); repo=""; branch=""; next
+  }
   /^repo[[:space:]]*=/ { repo = $0; sub(/^[^=]*=[[:space:]]*"/, "", repo); sub(/"[[:space:]]*$/, "", repo); next }
   /^default_branch[[:space:]]*=/ { branch = $0; sub(/^[^=]*=[[:space:]]*"/, "", branch); sub(/"[[:space:]]*$/, "", branch); next }
   /^$/ { if (name != "") print name "\t" repo "\t" branch; name = "" }

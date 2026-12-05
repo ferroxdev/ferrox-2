@@ -53,7 +53,6 @@ parse_pins() {
     /^rev[[:space:]]*=/ {
       rev = $0; sub(/^[^=]*=[[:space:]]*"/, "", rev); sub(/"[[:space:]]*$/, "", rev); next
     }
-    /^$/ { emit() }
     END { emit() }
   ' "$1"
 }
@@ -201,7 +200,8 @@ link_one() {
           echo BAD >"$verdict"
           return 1
         fi
-        if [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]]; then
+        if [[ "$replace" == "0" ]] &&
+          [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]]; then
           echo "::error::$name holds uncommitted reading notes; sharing it would discard them"
           echo BAD >"$verdict"
           return 1

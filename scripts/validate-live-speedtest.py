@@ -70,11 +70,9 @@ def check_medians(run_dir):
                 failures.append(
                     f"{label}/{core}: summary claims {values.get('n')} "
                     f"ok attempts, records hold {counts.get(key, 0)}")
-            if key not in by_cell:
-                continue
             for field in ("throughput_mib_s", "cpu_millis_per_gib",
                           "rss_mib", "ttfb_s"):
-                samples = by_cell[key].get(field, [])
+                samples = by_cell.get(key, {}).get(field, [])
                 reported_value = values.get(field)
                 if not samples:
                     if reported_value is not None:
