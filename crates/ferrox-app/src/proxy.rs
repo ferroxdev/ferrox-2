@@ -8835,7 +8835,7 @@ fn finish_vless_httpupgrade(
         return;
     }
     reader.set_poll(Some(RELAY_POLL));
-    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
+    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink, false);
 }
 
 fn serve_vless_grpc(
@@ -18392,7 +18392,7 @@ fn dial_vless_rung(
             note_success(ladder, rung, Stage::FirstByte, attempt.explicit);
             reader.set_poll(Some(RELAY_POLL));
             if vless.splice {
-                crate::proxy::relay_upgraded(&reader, client, client, &write);
+                crate::proxy::relay_upgraded(&reader, client, client, &write, false);
             } else {
                 crate::proxy::relay_carried(reader, &write, client);
             }
@@ -26886,7 +26886,7 @@ fn dial_trojan_rung(
             };
             note_success(ladder, rung, Stage::RequestSent, attempt.explicit);
             reader.set_poll(Some(RELAY_POLL));
-            crate::proxy::relay_upgraded(&reader, client, client, &write);
+            crate::proxy::relay_upgraded(&reader, client, client, &write, false);
             true
         }
         Rung::Grpc => {
@@ -31240,7 +31240,7 @@ fn serve_trojan_httpupgrade(
         return;
     };
     reader.set_poll(Some(RELAY_POLL));
-    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
+    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink, true);
 }
 
 fn serve_trojan_grpc(
@@ -38917,7 +38917,7 @@ fn relay(client: &Connection, target: &Connection) {
 /// with the flow once its socket descriptors belong to the workers, which is what keeps the
 /// thread count a property of the machine rather than of the flow count.
 pub(crate) fn relay_handoff(client: &Connection, target: &Connection) {
-    relay_handoff_with(client, target, None, true);
+    relay_handoff_with(client, target, None, true, false);
 }
 
 /// The success and refusal a lazy VLESS answer reports: the rung counts useful only when the header validates.
@@ -38941,6 +38941,7 @@ fn relay_handoff_answering(
         target,
         Some(AnswerHooks { success, refused }),
         splice,
+        false,
     );
 }
 
@@ -38951,6 +38952,7 @@ pub(crate) fn relay_upgraded(
     sink: &Connection,
     client: &Connection,
     target: &Connection,
+    copy_download: bool,
 ) {
     let riding = reader.riding();
     if !riding.is_empty() {
@@ -38961,7 +38963,7 @@ pub(crate) fn relay_upgraded(
     }
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
-    relay_handoff(client, target);
+    relay_handoff_with(client, target, None, true, copy_download);
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
@@ -38998,6 +39000,7 @@ fn relay_handoff_with(
     target: &Connection,
     answer: Option<AnswerHooks>,
     splice: bool,
+    copy_download: bool,
 ) {
     let Ok(client_read) = client.try_clone() else {
         return;
@@ -39011,6 +39014,8 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = copy_download;
     // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
     #[cfg(windows)]
     if answer.is_none()
@@ -39041,7 +39046,11 @@ fn relay_handoff_with(
         && poll_available();
     if fast {
         #[cfg(target_os = "linux")]
-        let _ends = poll_handoff(client_read, target_write, target_read, client_write, answer);
+        let _ends = if copy_download {
+            poll_handoff_copy_reply(target_read, client_write, client_read, target_write, answer)
+        } else {
+            poll_handoff(client_read, target_write, target_read, client_write, answer)
+        };
         #[cfg(not(target_os = "linux"))]
         let _ends = poll_handoff(client_read, target_write, target_read, client_write);
         return;
