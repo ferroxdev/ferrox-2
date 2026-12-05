@@ -75,32 +75,30 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "ssse3")]
     unsafe fn nibbles(raw: __m128i) -> (__m128i, __m128i) {
-        unsafe {
-            let zero = _mm_set1_epi8(b'0'.cast_signed());
-            let nine = _mm_set1_epi8(b'9'.cast_signed());
-            let upper_a = _mm_set1_epi8(b'A'.cast_signed());
-            let upper_f = _mm_set1_epi8(b'F'.cast_signed());
-            let lower_a = _mm_set1_epi8(b'a'.cast_signed());
-            let lower_f = _mm_set1_epi8(b'f'.cast_signed());
-            let digit = _mm_and_si128(
-                _mm_cmpgt_epi8(raw, _mm_sub_epi8(zero, _mm_set1_epi8(1))),
-                _mm_cmpgt_epi8(_mm_add_epi8(nine, _mm_set1_epi8(1)), raw),
-            );
-            let upper = _mm_and_si128(
-                _mm_cmpgt_epi8(raw, _mm_sub_epi8(upper_a, _mm_set1_epi8(1))),
-                _mm_cmpgt_epi8(_mm_add_epi8(upper_f, _mm_set1_epi8(1)), raw),
-            );
-            let lower = _mm_and_si128(
-                _mm_cmpgt_epi8(raw, _mm_sub_epi8(lower_a, _mm_set1_epi8(1))),
-                _mm_cmpgt_epi8(_mm_add_epi8(lower_f, _mm_set1_epi8(1)), raw),
-            );
-            let valid = _mm_or_si128(digit, _mm_or_si128(upper, lower));
-            let nine = _mm_and_si128(_mm_or_si128(upper, lower), _mm_set1_epi8(9));
-            (
-                _mm_add_epi8(_mm_and_si128(raw, _mm_set1_epi8(0x0f)), nine),
-                valid,
-            )
-        }
+        let zero = _mm_set1_epi8(b'0'.cast_signed());
+        let nine = _mm_set1_epi8(b'9'.cast_signed());
+        let upper_a = _mm_set1_epi8(b'A'.cast_signed());
+        let upper_f = _mm_set1_epi8(b'F'.cast_signed());
+        let lower_a = _mm_set1_epi8(b'a'.cast_signed());
+        let lower_f = _mm_set1_epi8(b'f'.cast_signed());
+        let digit = _mm_and_si128(
+            _mm_cmpgt_epi8(raw, _mm_sub_epi8(zero, _mm_set1_epi8(1))),
+            _mm_cmpgt_epi8(_mm_add_epi8(nine, _mm_set1_epi8(1)), raw),
+        );
+        let upper = _mm_and_si128(
+            _mm_cmpgt_epi8(raw, _mm_sub_epi8(upper_a, _mm_set1_epi8(1))),
+            _mm_cmpgt_epi8(_mm_add_epi8(upper_f, _mm_set1_epi8(1)), raw),
+        );
+        let lower = _mm_and_si128(
+            _mm_cmpgt_epi8(raw, _mm_sub_epi8(lower_a, _mm_set1_epi8(1))),
+            _mm_cmpgt_epi8(_mm_add_epi8(lower_f, _mm_set1_epi8(1)), raw),
+        );
+        let valid = _mm_or_si128(digit, _mm_or_si128(upper, lower));
+        let nine = _mm_and_si128(_mm_or_si128(upper, lower), _mm_set1_epi8(9));
+        (
+            _mm_add_epi8(_mm_and_si128(raw, _mm_set1_epi8(0x0f)), nine),
+            valid,
+        )
     }
 
     /// Thirty-two input octets become sixty-four lowercase hex octets.
@@ -137,11 +135,9 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn nibbles_to_ascii(nibbles: __m256i) -> __m256i {
-        unsafe {
-            let ascii = _mm256_add_epi8(nibbles, _mm256_set1_epi8(b'0'.cast_signed()));
-            let letters = _mm256_cmpgt_epi8(nibbles, _mm256_set1_epi8(9));
-            _mm256_add_epi8(ascii, _mm256_and_si256(letters, _mm256_set1_epi8(39)))
-        }
+        let ascii = _mm256_add_epi8(nibbles, _mm256_set1_epi8(b'0'.cast_signed()));
+        let letters = _mm256_cmpgt_epi8(nibbles, _mm256_set1_epi8(9));
+        _mm256_add_epi8(ascii, _mm256_and_si256(letters, _mm256_set1_epi8(39)))
     }
 }
 
@@ -156,7 +152,7 @@ pub fn encode_into(bytes: &[u8], out: &mut Vec<u8>) {
             let mut at = 0;
             if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 is present; each block reads 32 and writes 64.
-                let (done, _) = unsafe { x86::encode_prefix_avx2(bytes, dst) };
+                let (done, _) = x86::encode_prefix_avx2(bytes, dst);
                 at = done;
             }
             while at + 16 <= bytes.len() {
