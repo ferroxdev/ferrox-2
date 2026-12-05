@@ -31240,7 +31240,7 @@ fn serve_trojan_httpupgrade(
         return;
     };
     reader.set_poll(Some(RELAY_POLL));
-    crate::proxy::relay_upgraded(&reader, &uplink, &write, &uplink);
+    crate::proxy::relay_upgraded_copy8(&reader, &uplink, &write, &uplink);
 }
 
 fn serve_trojan_grpc(
@@ -38962,6 +38962,63 @@ pub(crate) fn relay_upgraded(
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
     relay_handoff(client, target);
+}
+
+/// EXPERIMENT: the comparator's copy shape, 8 KiB blocking read then write in each direction.
+fn relay_upgraded_copy8(
+    reader: &crate::httpupgrade::UpReader,
+    sink: &Connection,
+    client: &Connection,
+    target: &Connection,
+) {
+    let riding = reader.riding();
+    if !riding.is_empty() {
+        let mut out = sink;
+        if out.write_all(riding).is_err() {
+            return;
+        }
+    }
+    relay_copy8(client, target);
+}
+
+fn relay_copy8(client: &Connection, target: &Connection) {
+    let Ok(mut client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut target_write) = target.try_clone() else {
+        return;
+    };
+    let Ok(mut target_read) = target.try_clone() else {
+        return;
+    };
+    let Ok(mut client_write) = client.try_clone() else {
+        return;
+    };
+    for connection in [&client_read, &target_read, &target_write, &client_write] {
+        let _ = connection.set_read_timeout(None);
+        let _ = connection.set_write_timeout(None);
+    }
+    let up = std::thread::spawn(move || copy8(&mut client_read, &mut target_write));
+    copy8(&mut target_read, &mut client_write);
+    let _ = up.join();
+}
+
+fn copy8(src: &mut Connection, dst: &mut Connection) {
+    use std::io::{Read, Write};
+    let mut buf = [0u8; 8192];
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if dst.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = dst.shutdown(Shutdown::Write);
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
