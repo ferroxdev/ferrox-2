@@ -889,6 +889,28 @@ mod tests {
         time::OffsetDateTime::now_utc().unix_timestamp()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_generated_private_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("ferrox-tls-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("creates the output directory");
+        let base = dir.join("cert").to_string_lossy().into_owned();
+        fn usage() -> ! {
+            panic!("usage")
+        }
+        let mut args = ["-file".to_owned(), base.clone()].into_iter();
+        cert_command(&mut args, usage);
+        let mode = std::fs::metadata(format!("{base}.key"))
+            .expect("the key is written")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the key is owner-only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn go_durations_parse_like_the_reference() {
         assert_eq!(parse_go_duration("2160h"), Some(time::Duration::days(90)));

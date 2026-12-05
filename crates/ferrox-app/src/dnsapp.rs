@@ -3039,6 +3039,20 @@ mod resolver_tests {
     }
 
     #[test]
+    fn an_alias_target_with_a_trailing_dot_still_reaches_hosts() {
+        let resolver = Arc::new(
+            Resolver::from_root(&root(
+            r#"{"dns":{"servers":["localhost"],"hosts":{"alias.test":"target.test.","target.test":["10.0.0.9"]}}}"#,
+        ))
+                .expect("resolver")
+                .expect("configured"),
+        );
+        let (ips, ttl) = resolver.lookup("alias.test").expect("alias");
+        assert_eq!(ttl, 10);
+        assert_eq!(ips, vec!["10.0.0.9".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
     fn expected_ips_filter_an_answer_and_fall_to_the_next_server() {
         let first = std::net::UdpSocket::bind("127.0.0.1:0").expect("first bind");
         let second = std::net::UdpSocket::bind("127.0.0.1:0").expect("second bind");

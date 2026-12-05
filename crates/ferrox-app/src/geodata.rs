@@ -1853,6 +1853,15 @@ mod tests {
         assert!(error.contains("128"), "{error}");
     }
 
+    #[test]
+    fn a_geodata_response_with_a_malformed_header_is_refused() {
+        let mut cursor = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nnot a header\r\nContent-Length: 3\r\n\r\nabc".to_vec(),
+        );
+        let error = read_response(&mut cursor).expect_err("a malformed header is refused");
+        assert!(error.contains("header line"), "{error}");
+    }
+
     /// A small well-formed response still reads: the caps only bite the runs above them.
     #[test]
     fn a_geodata_response_within_the_caps_still_reads() {
@@ -2320,6 +2329,27 @@ mod tests {
         let body = fetch_remote(&format!("http://127.0.0.1:{port}/rules")).expect("fetches");
         server.join().expect("server");
         assert_eq!(body, b"ok");
+    }
+
+    #[test]
+    fn a_partial_remote_response_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut request = Vec::new();
+            stream
+                .read_to_end(&mut request)
+                .expect("the request arrives whole");
+            stream
+                .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok")
+                .expect("replies");
+        });
+        let error = fetch_remote(&format!("http://127.0.0.1:{port}/rules"))
+            .expect_err("partial content is refused");
+        server.join().expect("server");
+        assert!(error.contains("partial"), "{error}");
     }
 
     #[test]
