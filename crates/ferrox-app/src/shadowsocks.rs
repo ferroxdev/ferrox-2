@@ -933,6 +933,11 @@ pub(crate) struct SsMuxWriter<W> {
     send: Uplink,
     writer: W,
     buf: Vec<u8>,
+    pending: [(usize, usize); CHUNKS_PER_BATCH],
+    pending_chunks: usize,
+    pending_at: usize,
+    pending_off: usize,
+    failed: Option<std::io::ErrorKind>,
 }
 
 impl<W: Write> SsMuxWriter<W> {
@@ -941,42 +946,152 @@ impl<W: Write> SsMuxWriter<W> {
             send,
             writer,
             buf: crate::proxy::unfilled(BATCH),
+            pending: [(0, 0); CHUNKS_PER_BATCH],
+            pending_chunks: 0,
+            pending_at: 0,
+            pending_off: 0,
+            failed: None,
         }
+    }
+
+    fn set_pending(&mut self, ranges: &[(usize, usize)]) {
+        self.pending[..ranges.len()].copy_from_slice(ranges);
+        self.pending_chunks = ranges.len();
+        self.pending_at = 0;
+        self.pending_off = 0;
+    }
+
+    fn seal_at(&mut self, head: usize, take: usize) -> std::io::Result<(usize, usize)> {
+        match &mut self.send {
+            Uplink::Aead(cipher) => match seal_chunk(cipher, &mut self.buf, head, take) {
+                Some(range) => Ok(range),
+                None => {
+                    self.failed = Some(std::io::ErrorKind::InvalidData);
+                    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
+                }
+            },
+            Uplink::Stream(rc4) => {
+                let payload = &mut self.buf[head + SEAL_HEAD..head + SEAL_HEAD + take];
+                rc4.crypt(payload);
+                Ok((head + SEAL_HEAD, take))
+            }
+        }
+    }
+
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        while self.pending_at < self.pending_chunks {
+            let mut made: [IoSlice<'_>; CHUNKS_PER_BATCH] =
+                std::array::from_fn(|_| IoSlice::new(&[]));
+            let mut pieces = 0usize;
+            for i in self.pending_at..self.pending_chunks {
+                let (start, len) = self.pending[i];
+                let skip = if i == self.pending_at {
+                    self.pending_off
+                } else {
+                    0
+                };
+                if skip < len {
+                    made[pieces] = IoSlice::new(&self.buf[start + skip..start + len]);
+                    pieces += 1;
+                }
+            }
+            if pieces == 0 {
+                self.pending_at = self.pending_chunks;
+                return Ok(());
+            }
+            let wrote = match self.writer.write_vectored(&made[..pieces]) {
+                Ok(0) => {
+                    self.failed = Some(std::io::ErrorKind::WriteZero);
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                }
+                Ok(wrote) => wrote,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::WouldBlock {
+                        self.failed = Some(error.kind());
+                    }
+                    return Err(error);
+                }
+            };
+            let mut left = wrote;
+            while left > 0 && self.pending_at < self.pending_chunks {
+                let (_, len) = self.pending[self.pending_at];
+                let remaining = len - self.pending_off;
+                if left < remaining {
+                    self.pending_off += left;
+                    left = 0;
+                } else {
+                    left -= remaining;
+                    self.pending_at += 1;
+                    self.pending_off = 0;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl<W: Write> Write for SsMuxWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut offset = 0;
-        while offset < buf.len() {
-            let take = (buf.len() - offset).min(MAX_CHUNK);
-            self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[offset..offset + take]);
-            seal_all(&mut self.send, &mut self.buf, take, &mut self.writer)?;
-            offset += take;
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::from(kind));
         }
-        Ok(buf.len())
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.flush_pending()?;
+        let mut accepted = 0usize;
+        while accepted < buf.len() {
+            let take = (buf.len() - accepted).min(MAX_CHUNK);
+            self.buf[SEAL_HEAD..SEAL_HEAD + take].copy_from_slice(&buf[accepted..accepted + take]);
+            let range = match self.seal_at(0, take) {
+                Ok(range) => range,
+                Err(error) => {
+                    return if accepted > 0 {
+                        Ok(accepted)
+                    } else {
+                        Err(error)
+                    };
+                }
+            };
+            self.set_pending(&[range]);
+            accepted += take;
+            if self.flush_pending().is_err() {
+                return Ok(accepted);
+            }
+        }
+        Ok(accepted)
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::from(kind));
+        }
         if matches!(&self.send, Uplink::Stream(_)) {
-            let mut total = 0;
+            let mut total = 0usize;
             for buf in bufs.iter().filter(|buf| !buf.is_empty()) {
-                self.write(buf)?;
-                total += buf.len();
+                match self.write(buf) {
+                    Ok(wrote) => {
+                        total += wrote;
+                        if wrote < buf.len() {
+                            return Ok(total);
+                        }
+                    }
+                    Err(error) => {
+                        return if total > 0 { Ok(total) } else { Err(error) };
+                    }
+                }
             }
             return Ok(total);
         }
-        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-        let cipher = match &mut self.send {
-            Uplink::Aead(cipher) => cipher,
-            Uplink::Stream(_) => return Err(invalid()),
-        };
+        self.flush_pending()?;
         let mut at = 0usize;
         let mut offset = 0usize;
         let mut total = 0usize;
         loop {
             let mut sealed = [(0usize, 0usize); CHUNKS_PER_BATCH];
             let mut chunks = 0usize;
+            let mut batch_plain = 0usize;
             while chunks < CHUNKS_PER_BATCH {
                 while at < bufs.len() && offset >= bufs[at].len() {
                     at += 1;
@@ -989,16 +1104,24 @@ impl<W: Write> Write for SsMuxWriter<W> {
                 let head = chunks * SLOT;
                 self.buf[head + SEAL_HEAD..head + SEAL_HEAD + take]
                     .copy_from_slice(&part[offset..offset + take]);
-                sealed[chunks] =
-                    seal_chunk(cipher, &mut self.buf, head, take).ok_or_else(invalid)?;
+                sealed[chunks] = match self.seal_at(head, take) {
+                    Ok(range) => range,
+                    Err(error) => {
+                        return if total > 0 { Ok(total) } else { Err(error) };
+                    }
+                };
                 chunks += 1;
                 offset += take;
-                total += take;
+                batch_plain += take;
             }
             if chunks == 0 {
                 return Ok(total);
             }
-            write_all_runs::<CHUNKS_PER_BATCH>(&mut self.writer, &self.buf, &sealed[..chunks])?;
+            self.set_pending(&sealed[..chunks]);
+            total += batch_plain;
+            if self.flush_pending().is_err() {
+                return Ok(total);
+            }
             if at == bufs.len() {
                 return Ok(total);
             }
@@ -1006,7 +1129,19 @@ impl<W: Write> Write for SsMuxWriter<W> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+        if let Some(kind) = self.failed {
+            return Err(std::io::Error::from(kind));
+        }
+        self.flush_pending()?;
+        match self.writer.flush() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    self.failed = Some(error.kind());
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3496,6 +3631,86 @@ mod tests {
         assert_eq!(
             sealed, expected,
             "each part is still its own chunk, sealed exactly as the old per-part writes sealed it"
+        );
+    }
+
+    /// A carrier that accepts one complete chunk and then refuses the next has consumed the first
+    /// plaintext even though the write cannot finish: report it, keep the sealed remainder, and let
+    /// the next call drain that remainder before sealing anything new.
+    #[test]
+    fn a_carrier_that_stops_between_chunks_keeps_the_prefix_and_resumes() {
+        struct Throttled<'a> {
+            seen: &'a mut Vec<u8>,
+            room: usize,
+        }
+        impl Write for Throttled<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.room == 0 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                let take = self.room.min(buf.len());
+                self.seen.extend_from_slice(&buf[..take]);
+                self.room -= take;
+                Ok(take)
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                let mut taken = 0usize;
+                for piece in bufs {
+                    if self.room == 0 {
+                        break;
+                    }
+                    let take = self.room.min(piece.len());
+                    self.seen.extend_from_slice(&piece[..take]);
+                    self.room -= take;
+                    taken += take;
+                }
+                if taken == 0 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                Ok(taken)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let salt = [7u8; SALT_LEN];
+        let method = Method::Aes256Gcm;
+        let password = "an-example-shared-password";
+        let plain: Vec<u8> = (0..MAX_CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        let tail = b"tail";
+        let first_chunk = SEAL_HEAD + MAX_CHUNK + TAG_LEN;
+        let mut seen = Vec::new();
+        let mut writer = SsMuxWriter::new(
+            Throttled {
+                seen: &mut seen,
+                room: first_chunk,
+            },
+            Uplink::Aead(Cipher::new(method, password, &salt).expect("derives")),
+        );
+        assert_eq!(
+            writer.write(&plain).expect("progress is not an error"),
+            plain.len(),
+            "every plaintext byte is sealed and consumed, even the one still pending"
+        );
+        writer.writer.room = usize::MAX;
+        assert_eq!(
+            writer
+                .write(tail)
+                .expect("the pending chunk drains before the tail seals"),
+            tail.len()
+        );
+        let Throttled { seen, .. } = writer.writer;
+        let sealed = seen.clone();
+        let mut expected = Vec::new();
+        let mut again = Uplink::Aead(Cipher::new(method, password, &salt).expect("derives"));
+        for chunk in plain.chunks(MAX_CHUNK).chain(std::iter::once(&tail[..])) {
+            let mut slot = vec![0u8; SLOT];
+            slot[SEAL_HEAD..SEAL_HEAD + chunk.len()].copy_from_slice(chunk);
+            seal_all(&mut again, &mut slot, chunk.len(), &mut expected).expect("seals");
+        }
+        assert_eq!(
+            sealed, expected,
+            "the suspended chunk crosses once, in order, and is never re-sealed"
         );
     }
 
