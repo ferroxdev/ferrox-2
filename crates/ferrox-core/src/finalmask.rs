@@ -2181,8 +2181,7 @@ mod tests {
         );
         assert_eq!(wire.bytes, whole, "the peer reads the identical hello");
         assert_eq!(
-            &wire.bytes[name.start..name.start + 1],
-            &whole[name.start..name.start + 1],
+            wire.bytes[name.start], whole[name.start],
             "one segment is the name's first octet"
         );
     }

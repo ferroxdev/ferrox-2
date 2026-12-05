@@ -133,7 +133,7 @@ pub(crate) struct FoxyDial {
     pub(crate) roots: ferrox_core::tls::Anchors,
     pub(crate) pins: foxy::pin::Pins,
     pub(crate) pass: Pass,
-    /// The ClientHello cut armed on the rustls carriers; the h3 handshake is quiche's own.
+    /// The `ClientHello` cut armed on the rustls carriers; the h3 handshake is quiche's own.
     pub(crate) fragment: Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>,
 }
 

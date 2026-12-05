@@ -6701,7 +6701,7 @@ pub(crate) struct FoxyOut {
     roots: ferrox_core::tls::Anchors,
     pins: ferrox_core::foxy::pin::Pins,
     pass: ferrox_core::foxy::Pass,
-    /// The ClientHello cut armed on the rustls carriers; the h3 handshake is quiche's own.
+    /// The `ClientHello` cut armed on the rustls carriers; the h3 handshake is quiche's own.
     fragment: Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>,
     edge_address: Option<SocketAddr>,
     /// Each ladder edge's first address, taken before the capture: after it, a hijack resolver
@@ -49025,7 +49025,7 @@ fn foxy_carrier(
     crate::foxy::carrier(&named)
 }
 
-/// The ClientHello cut the Foxy lane arms on its rustls carriers. The names are the references':
+/// The `ClientHello` cut the Foxy lane arms on its rustls carriers. The names are the references':
 /// `tlsFragmentMode` from v2.0.5 (`record`, `packet`, `combined`) and v1.0.7's `tlsSplitMode`
 /// (`first_byte`, `sni`), with a bare `tlsFragment: true` meaning the one-byte split. A mode this
 /// tree cannot drive refuses the outbound rather than dialing with a cut silently dropped.
@@ -49046,7 +49046,7 @@ fn foxy_tls_fragment(
             .and_then(Json::as_bool)
             == Some(true)
     {
-        named = "firstbyte".to_owned();
+        named.push_str("firstbyte");
     }
     let named: String = named.chars().filter(char::is_ascii_alphanumeric).collect();
     if named.is_empty() || matches!(named.as_str(), "off" | "none" | "disabled" | "false") {
@@ -87652,18 +87652,18 @@ mod tests {
                 .raw(),
             RawCut::Labels
         );
-        assert!(
+        assert_eq!(
             armed(r#""tlsFragmentMode":"record""#)
                 .expect("record arms")
-                .raw()
-                == RawCut::None,
+                .raw(),
+            RawCut::None,
             "record re-frames the hello instead of cutting its segments"
         );
-        assert!(
+        assert_eq!(
             armed(r#""tlsFragment":true""#)
                 .expect("a bare tlsFragment arms")
-                .raw()
-                == RawCut::FirstByte
+                .raw(),
+            RawCut::FirstByte
         );
         assert!(
             armed(r#""tlsFragmentMode":"off""#).is_none(),
