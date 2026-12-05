@@ -501,6 +501,17 @@ fn set_attr(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
+#[cfg(test)]
+fn set_attr_linear(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
+    match attrs
+        .iter_mut()
+        .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
+    {
+        Some(entry) => value.clone_into(&mut entry.1),
+        None => attrs.push((name.to_owned(), value.to_owned())),
+    }
+}
+
 fn http_host(value: &str) -> Option<&str> {
     if value.is_empty() || value.starts_with('/') {
         return None;
