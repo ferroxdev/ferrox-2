@@ -1575,7 +1575,8 @@ fn outbound_tls_fragment(
     Ok(Some(if records { stage.sni() } else { stage }))
 }
 
-/// A wait in milliseconds: a bare number is milliseconds, a string may carry `ms`, `s`, `m` or `h`.
+/// A wait in milliseconds: a bare number is milliseconds, a string may carry `ms`, `s`, `m` or `h`
+/// or spell the number alone.
 pub(crate) fn duration_ms(node: &Json) -> Option<u64> {
     match node {
         Json::Num(value) if *value >= 0.0 && value.is_finite() => Some(*value as u64),
@@ -1597,7 +1598,8 @@ fn parse_duration_ms(text: &str) -> Option<u64> {
             return (value >= 0.0 && value.is_finite()).then_some((value * scale) as u64);
         }
     }
-    None
+    let value: f64 = text.parse().ok()?;
+    (value >= 0.0 && value.is_finite()).then_some(value as u64)
 }
 
 /// The outbound's `evasion.sniSpoof`: how the first hello keeps its server name from a filter that

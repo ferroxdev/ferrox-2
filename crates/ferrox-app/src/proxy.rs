@@ -49026,53 +49026,79 @@ fn foxy_carrier(
 }
 
 /// The `ClientHello` cut the Foxy lane arms on its rustls carriers. The names are the references':
-/// `tlsFragmentMode` from v2.0.5 (`record`, `packet`, `combined`) and v1.0.7's `tlsSplitMode`
-/// (`first_byte`, `sni`), with a bare `tlsFragment: true` meaning the one-byte split. A mode this
-/// tree cannot drive refuses the outbound rather than dialing with a cut silently dropped.
+/// `tlsFragmentMode` from v2.0.5 (`record`, `packet`, `combined`), v1.0.7's `tlsSplitMode`
+/// (`first_byte`, `sni`), and sing-box's `fragment`/`record_fragment` flags; a bare `tlsFragment`
+/// means the one-byte split. A mode this tree cannot drive refuses the outbound rather than dialing
+/// with a cut silently dropped.
 fn foxy_tls_fragment(
     link: &ferrox_core::foxy::link::FoxyLink,
     settings: Option<&Json>,
 ) -> Result<Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>, String> {
     use ferrox_core::finalmask::{Fragment, Range, RawCut};
-    let mut named = ["tlsFragmentMode", "tlsSplitMode", "tlsFragment"]
-        .into_iter()
-        .map(|key| foxy_text_or(link, settings, key))
-        .find(|value| !value.is_empty())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if named.is_empty()
-        && settings
-            .and_then(|s| s.get("tlsFragment"))
-            .and_then(Json::as_bool)
-            == Some(true)
-    {
-        named.push_str("firstbyte");
+    let mut named = [
+        "tlsFragmentMode",
+        "tls_fragment_mode",
+        "tlsSplitMode",
+        "tls_split_mode",
+        "tlsFragment",
+        "tls_fragment",
+    ]
+    .into_iter()
+    .map(|key| foxy_text_or(link, settings, key))
+    .find(|value| !value.is_empty())
+    .unwrap_or_default()
+    .to_ascii_lowercase();
+    if named.is_empty() {
+        let record = foxy_flag(link, settings, &["recordFragment", "record_fragment"]);
+        let packet = foxy_flag(link, settings, &["fragment"]);
+        named = match (record, packet) {
+            (true, true) => "combined".to_owned(),
+            (true, false) => "record".to_owned(),
+            (false, true) => "packet".to_owned(),
+            (false, false) if foxy_flag(link, settings, &["tlsFragment", "tls_fragment"]) => {
+                "firstbyte".to_owned()
+            }
+            (false, false) => String::new(),
+        };
     }
     let named: String = named.chars().filter(char::is_ascii_alphanumeric).collect();
     if named.is_empty() || matches!(named.as_str(), "off" | "none" | "disabled" | "false") {
         return Ok(None);
     }
-    let wait = match settings.and_then(|s| {
-        s.get("fragmentFallbackDelay")
-            .or_else(|| s.get("fragment_fallback_delay"))
-    }) {
-        None | Some(Json::Null) => {
-            if matches!(named.as_str(), "packet" | "combined") {
-                300
-            } else {
-                0
-            }
-        }
-        Some(node) => crate::config::duration_ms(node)
-            .ok_or("fragmentFallbackDelay must be a non-negative duration")?,
+    if !matches!(
+        named.as_str(),
+        "firstbyte"
+            | "first"
+            | "true"
+            | "1"
+            | "on"
+            | "yes"
+            | "enabled"
+            | "sni"
+            | "tlssni"
+            | "packet"
+            | "record"
+            | "recordfragment"
+            | "combined"
+    ) {
+        return Err(format!(
+            "tlsFragmentMode must be off, first-byte, sni, record, packet or combined, not {named:?}"
+        ));
+    }
+    let delay = if matches!(named.as_str(), "record" | "recordfragment") {
+        None
+    } else {
+        foxy_fragment_delay(link, settings)?
     };
-    let wait = i64::try_from(wait).unwrap_or(i64::MAX);
+    let wait = foxy_fragment_wait(&named, delay);
     let widths = || vec![Range::ordered(1, 64)];
     let delays = || vec![Range::ordered(wait, wait)];
     let stage = match named.as_str() {
-        "firstbyte" | "first" => Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
-            .ok_or("tlsFragmentMode is not a stage this tree can drive")?
-            .raw_cut(RawCut::FirstByte),
+        "firstbyte" | "first" | "true" | "1" | "on" | "yes" | "enabled" => {
+            Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
+                .ok_or("tlsFragmentMode is not a stage this tree can drive")?
+                .raw_cut(RawCut::FirstByte)
+        }
         "sni" | "tlssni" => Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
             .ok_or("tlsFragmentMode is not a stage this tree can drive")?
             .raw_cut(RawCut::Sni),
@@ -49091,6 +49117,75 @@ fn foxy_tls_fragment(
         }
     };
     Ok(Some(std::sync::Arc::new(stage)))
+}
+
+/// The reference's clamp: v2.0.5 stores `fragmentFallbackDelay` in `50..=2000`, defaulting to 300,
+/// and a record-only cut ignores it because it leaves as one burst.
+fn foxy_fragment_wait(mode: &str, delay: Option<u64>) -> i64 {
+    match mode {
+        "record" | "recordfragment" => 0,
+        "packet" | "combined" => {
+            i64::try_from(delay.unwrap_or(300).clamp(50, 2000)).unwrap_or(2000)
+        }
+        _ => i64::try_from(delay.unwrap_or(0)).unwrap_or(i64::MAX),
+    }
+}
+
+/// The delay in the settings, then the link, in either spelling; a bare number string is milliseconds.
+fn foxy_fragment_delay(
+    link: &ferrox_core::foxy::link::FoxyLink,
+    settings: Option<&Json>,
+) -> Result<Option<u64>, String> {
+    let keys = ["fragmentFallbackDelay", "fragment_fallback_delay"];
+    for key in keys {
+        if let Some(node) = settings.and_then(|settings| settings.get(key))
+            && !matches!(node, Json::Null)
+        {
+            return crate::config::duration_ms(node)
+                .map(Some)
+                .ok_or_else(|| format!("{key} must be a non-negative duration"));
+        }
+    }
+    for key in keys {
+        let text = link.param(key);
+        if !text.is_empty() {
+            return crate::config::duration_ms(&Json::Str(text.to_owned()))
+                .map(Some)
+                .ok_or_else(|| format!("{key} must be a non-negative duration"));
+        }
+    }
+    Ok(None)
+}
+
+/// One boolean flag as the settings then the link spell it; a numeric one is truthy when non-zero.
+fn foxy_flag(
+    link: &ferrox_core::foxy::link::FoxyLink,
+    settings: Option<&Json>,
+    keys: &[&str],
+) -> bool {
+    for key in keys {
+        match settings.and_then(|settings| settings.get(key)) {
+            Some(Json::Null) | None => {}
+            Some(value) => {
+                return match value {
+                    Json::Bool(on) => *on,
+                    Json::Num(number) => *number != 0.0,
+                    Json::Str(text) => foxy_truthy(text),
+                    Json::Null | Json::Arr(_) | Json::Obj(_) => false,
+                };
+            }
+        }
+    }
+    keys.iter().any(|key| foxy_truthy(link.param(key)))
+}
+
+fn foxy_truthy(text: &str) -> bool {
+    let text = text.trim();
+    text == "1"
+        || text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("on")
+        || text.eq_ignore_ascii_case("yes")
+        || text.eq_ignore_ascii_case("enabled")
 }
 
 /// One field, two spellings: a config array or a comma-separated link, since a link has no arrays.
@@ -87665,10 +87760,57 @@ mod tests {
                 .raw(),
             RawCut::FirstByte
         );
+        assert_eq!(
+            armed(r#""tlsSplitMode":"FIRST_BYTE""#)
+                .expect("the v1.0.7 name arms")
+                .raw(),
+            RawCut::FirstByte
+        );
+        assert_eq!(
+            armed(r#""tls_fragment_mode":"sni""#)
+                .expect("the snake spelling arms")
+                .raw(),
+            RawCut::Sni
+        );
+        assert_eq!(
+            armed(r#""tlsFragment":"true""#)
+                .expect("a string truth arms")
+                .raw(),
+            RawCut::FirstByte
+        );
+        assert_eq!(
+            armed(r#""record_fragment":true"#)
+                .expect("the sing-box record flag arms")
+                .raw(),
+            RawCut::None
+        );
+        assert_eq!(
+            armed(r#""fragment":true"#)
+                .expect("the sing-box packet flag arms")
+                .raw(),
+            RawCut::Labels
+        );
+        assert_eq!(
+            armed(r#""record_fragment":true,"fragment":true"#)
+                .expect("both flags arm")
+                .raw(),
+            RawCut::None,
+            "the two flags together re-frame the hello"
+        );
         assert!(
             armed(r#""tlsFragmentMode":"off""#).is_none(),
             "off leaves the hello whole"
         );
+    }
+
+    #[test]
+    fn the_fragment_wait_follows_the_foxy_clamp() {
+        assert_eq!(foxy_fragment_wait("record", Some(300)), 0);
+        assert_eq!(foxy_fragment_wait("packet", None), 300);
+        assert_eq!(foxy_fragment_wait("packet", Some(0)), 50);
+        assert_eq!(foxy_fragment_wait("combined", Some(5_000)), 2_000);
+        assert_eq!(foxy_fragment_wait("sni", None), 0);
+        assert_eq!(foxy_fragment_wait("sni", Some(42)), 42);
     }
 
     #[test]
