@@ -155,6 +155,65 @@ fn mint() -> Result<rcgen::CertifiedKey<rcgen::KeyPair>, String> {
 mod tests {
     use super::*;
 
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ferrox-matrix-tls-{tag}-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_certificate_and_key_from_different_mints_are_not_reused() {
+        let dir = temp_dir("mismatch");
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let cert = mint().expect("a certificate");
+        let key = mint().expect("a key");
+        std::fs::write(dir.join("cert.pem"), cert.cert.pem()).expect("writes the certificate");
+        std::fs::write(dir.join("key.pem"), key.signing_key.serialize_pem())
+            .expect("writes the key");
+        assert!(!ready(&dir), "a mismatched pair must be regenerated");
+        std::fs::remove_dir_all(&dir).expect("the fixture is cleaned up");
+    }
+
+    #[test]
+    fn a_failed_publication_restores_the_previous_pair() {
+        let dir = temp_dir("publish");
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let old = mint().expect("an old pair");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        std::fs::write(&cert, old.cert.pem()).expect("writes the old certificate");
+        std::fs::write(&key, old.signing_key.serialize_pem()).expect("writes the old key");
+        let old_cert = std::fs::read_to_string(&cert).expect("the old certificate");
+        let old_key = std::fs::read_to_string(&key).expect("the old key");
+
+        let new = mint().expect("a replacement pair");
+        let key_tmp = write_temp(
+            &dir,
+            ".key.pem",
+            new.signing_key.serialize_pem().as_bytes(),
+            true,
+        )
+        .expect("stages the new key");
+        let missing_cert = dir.join("missing.cert");
+        let error = publish(&cert, &key, &missing_cert, &key_tmp).expect_err("publish fails");
+        assert!(error.contains("missing.cert"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&cert).expect("the certificate is restored"),
+            old_cert
+        );
+        assert_eq!(
+            std::fs::read_to_string(&key).expect("the key is restored"),
+            old_key
+        );
+        let _ = std::fs::remove_file(key_tmp);
+        std::fs::remove_dir_all(&dir).expect("the fixture is cleaned up");
+    }
+
     /// The arm's checker: the pair lands as PEM the references read, and the certificate that
     /// came with it names `carrier.test` as a DNS alternative name.
     #[test]

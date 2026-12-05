@@ -237,6 +237,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_report_names_the_selected_control_backend() {
+        let text = report(&[], &[]);
+        assert!(
+            text.contains("control backend"),
+            "the control's backend is a property of the runner: {text}"
+        );
+        assert!(
+            !text.contains("the `aes-256-gcm` reference runs `aes-gcm`"),
+            "the control is not unconditionally the crate: {text}"
+        );
+    }
+
+    #[test]
     fn every_cipher_row_agrees_and_allocates_nothing() {
         assert_eq!(payloads(), vec![64, 512, 1400, 8171, MAX_CHUNK]);
         for len in payloads() {

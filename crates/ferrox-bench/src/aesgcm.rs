@@ -442,3 +442,14 @@ pub(crate) fn report(rows: &[Row], windows: &[Window], engine_backend: &str) -> 
     }
     out
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_says_source_seal_rows_are_reported_only() {
+        let text = report(&[], &[], "native");
+        assert!(text.contains("in-place rows"));
+        assert!(text.contains("source-seal rows are reported only"));
+    }
+}

@@ -1201,6 +1201,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_reported_length_count_is_the_set_gate_two_checks() {
+        let key = [0u8; 32];
+        let nonce = [0u8; 12];
+        let expected = lengths().iter().filter(|&&len| len > 0).count();
+        assert_eq!(gate_deterministic(&key, &nonce), expected);
+    }
+
+    #[test]
     fn an_engine_label_may_not_walk_out_of_the_output_directory() {
         assert!(engine_label_is_safe("ferrox"));
         assert!(engine_label_is_safe("xray-core"));

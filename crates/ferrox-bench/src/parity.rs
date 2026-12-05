@@ -3483,6 +3483,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_non_object_engine_config_is_refused() {
+        let error = inject_inbound(
+            "[]",
+            Ipv4Addr::LOCALHOST,
+            1080,
+            Dialect::Xray,
+            false,
+        )
+        .expect_err("a non-object root cannot accept an inbound");
+        assert!(
+            error.to_string().contains("object"),
+            "the refusal names the required shape: {error}"
+        );
+    }
+
+    #[test]
     fn the_ceiling_is_the_aggregate_not_the_fastest_flow() {
         let block = 16 * 1024 * 1024u64;
         // The first flow reads a block the sink had already queued (4 GiB/s); the other two take 100 ms.

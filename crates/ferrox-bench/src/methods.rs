@@ -126,6 +126,27 @@ mod tests {
     }
 
     #[test]
+    fn row_nine_separates_implemented_wireguard_and_masque() {
+        let table = super::table();
+        let row = table
+            .lines()
+            .find(|line| line.starts_with("| 9 |"))
+            .expect("row 9");
+        assert!(
+            row.contains("WireGuard") && row.contains("implemented"),
+            "the pinned matrix already runs Ferrox WireGuard: {row}"
+        );
+        assert!(
+            row.contains("MASQUE") && row.contains("implemented"),
+            "the pinned matrix already runs WARP MASQUE: {row}"
+        );
+        assert!(
+            !row.contains("planned: after `XHTTP`"),
+            "implemented paths are not planned: {row}"
+        );
+    }
+
+    #[test]
     fn the_table_has_twelve_rows() {
         let rows = super::table()
             .lines()
