@@ -66,6 +66,7 @@ export struct SettingsForm {
     system-proxy: bool,
     tun: bool,
     tun-exclude: string,
+    tun-mtu: int,
     socks-port: int,
     http-port: int,
     engine-port: int,
@@ -649,6 +650,7 @@ export component AppWindow inherits Window {
     in-out property <bool> system-proxy: false;
     in-out property <bool> tun: false;
     in-out property <string> tun-exclude: "";
+    in-out property <int> tun-mtu: 0;
     in-out property <int> socks-port: 10808;
     in-out property <int> http-port: 10809;
     in-out property <int> engine-port: 0;
@@ -1585,6 +1587,7 @@ export component AppWindow inherits Window {
                                 system-proxy: root.system-proxy,
                                 tun: root.tun,
                                 tun-exclude: root.tun-exclude,
+                                tun-mtu: root.tun-mtu,
                                 socks-port: root.socks-port,
                                 http-port: root.http-port,
                                 engine-port: root.engine-port,
@@ -1676,10 +1679,19 @@ export component AppWindow inherits Window {
                             Toggle { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
-                        VerticalLayout {
-                            spacing: 5px;
-                            FieldLabel { text: "TUN BYPASS (CIDR, COMMA SEPARATED)"; }
-                            LineEdit { height: 38px; vertical-stretch: 0; text <=> root.tun-exclude; placeholder-text: "192.168.0.0/16, 10.0.0.0/8"; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                spacing: 5px;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "TUN BYPASS (CIDR, COMMA SEPARATED)"; }
+                                LineEdit { height: 38px; vertical-stretch: 0; text <=> root.tun-exclude; placeholder-text: "192.168.0.0/16, 10.0.0.0/8"; }
+                            }
+                            VerticalLayout {
+                                spacing: 5px;
+                                FieldLabel { text: "TUN MTU (0 = AUTO)"; }
+                                SpinBox { width: 140px; value <=> root.tun-mtu; minimum: 0; maximum: 9000; }
+                            }
                         }
                         GridLayout {
                             spacing: 12px;
