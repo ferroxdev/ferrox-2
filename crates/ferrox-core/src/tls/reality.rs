@@ -4043,6 +4043,10 @@ mod tests {
         server.join().expect("joins");
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "reaches ring's C and assembly, which Miri cannot interpret"
+    )]
     #[test]
     fn mldsa65_binding_matches_the_pinned_go_oracle() {
         use ml_dsa::Keypair as _;
