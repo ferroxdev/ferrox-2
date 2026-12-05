@@ -1576,7 +1576,7 @@ fn outbound_tls_fragment(
 }
 
 /// A wait in milliseconds: a bare number is milliseconds, a string may carry `ms`, `s`, `m` or `h`.
-fn duration_ms(node: &Json) -> Option<u64> {
+pub(crate) fn duration_ms(node: &Json) -> Option<u64> {
     match node {
         Json::Num(value) if *value >= 0.0 && value.is_finite() => Some(*value as u64),
         Json::Str(text) => parse_duration_ms(text),

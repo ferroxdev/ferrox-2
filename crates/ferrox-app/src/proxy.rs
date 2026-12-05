@@ -6701,6 +6701,8 @@ pub(crate) struct FoxyOut {
     roots: ferrox_core::tls::Anchors,
     pins: ferrox_core::foxy::pin::Pins,
     pass: ferrox_core::foxy::Pass,
+    /// The ClientHello cut armed on the rustls carriers; the h3 handshake is quiche's own.
+    fragment: Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>,
     edge_address: Option<SocketAddr>,
     /// Each ladder edge's first address, taken before the capture: after it, a hijack resolver
     /// the underlay cannot reach would otherwise strand every dial of a name already known.
@@ -34193,6 +34195,7 @@ fn probe_edge_exit(
             roots: foxy.roots.clone(),
             pins: foxy.pins.clone(),
             pass,
+            fragment: foxy.fragment.clone(),
         };
         let budget = budgets::carrier_probe();
         let mut tunnel = crate::foxy::Tunnel::open(&dial, authority, None).ok()?;
@@ -34210,6 +34213,7 @@ fn probe_edge_exit(
         roots: foxy.roots.clone(),
         pins: foxy.pins.clone(),
         pass,
+        fragment: foxy.fragment.clone(),
     };
     let quic_dial = foxy_quic_dial(foxy, edge);
     let budget = budgets::carrier_probe();
@@ -34360,6 +34364,7 @@ fn foxy_open(foxy: &FoxyOut, asked: &Destination) -> FoxyOpen {
                 roots: foxy.roots.clone(),
                 pins: foxy.pins.clone(),
                 pass: pass.clone(),
+                fragment: foxy.fragment.clone(),
             };
             // A named carrier gets the full budget; an `auto` walk is a probe and gets the probe's.
             let lane_at = crate::foxy::debug_on().then(Instant::now);
@@ -37520,6 +37525,7 @@ fn open_foxy_ip_tunnel(foxy: &FoxyOut, tunnel: &mut Option<crate::foxy::Ip>) -> 
                 roots: foxy.roots.clone(),
                 pins: foxy.pins.clone(),
                 pass: pass.clone(),
+                fragment: foxy.fragment.clone(),
             };
             let quic = match carrier {
                 crate::foxy::Carrier::H3 => crate::quic::pooled_stream_within(
@@ -37609,6 +37615,7 @@ fn foxy_udp_dial(foxy: &FoxyOut, dest: &SocketAddr) -> Option<crate::foxy::Datag
                 roots: foxy.roots.clone(),
                 pins: foxy.pins.clone(),
                 pass: pass.clone(),
+                fragment: foxy.fragment.clone(),
             };
             let host = dest.ip().to_string();
             let failure = match carrier {
@@ -49018,6 +49025,74 @@ fn foxy_carrier(
     crate::foxy::carrier(&named)
 }
 
+/// The ClientHello cut the Foxy lane arms on its rustls carriers. The names are the references':
+/// `tlsFragmentMode` from v2.0.5 (`record`, `packet`, `combined`) and v1.0.7's `tlsSplitMode`
+/// (`first_byte`, `sni`), with a bare `tlsFragment: true` meaning the one-byte split. A mode this
+/// tree cannot drive refuses the outbound rather than dialing with a cut silently dropped.
+fn foxy_tls_fragment(
+    link: &ferrox_core::foxy::link::FoxyLink,
+    settings: Option<&Json>,
+) -> Result<Option<std::sync::Arc<ferrox_core::finalmask::Fragment>>, String> {
+    use ferrox_core::finalmask::{Fragment, Range, RawCut};
+    let mut named = ["tlsFragmentMode", "tlsSplitMode", "tlsFragment"]
+        .into_iter()
+        .map(|key| foxy_text_or(link, settings, key))
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if named.is_empty()
+        && settings
+            .and_then(|s| s.get("tlsFragment"))
+            .and_then(Json::as_bool)
+            == Some(true)
+    {
+        named = "firstbyte".to_owned();
+    }
+    let named: String = named.chars().filter(char::is_ascii_alphanumeric).collect();
+    if named.is_empty() || matches!(named.as_str(), "off" | "none" | "disabled" | "false") {
+        return Ok(None);
+    }
+    let wait = match settings.and_then(|s| {
+        s.get("fragmentFallbackDelay")
+            .or_else(|| s.get("fragment_fallback_delay"))
+    }) {
+        None | Some(Json::Null) => {
+            if matches!(named.as_str(), "packet" | "combined") {
+                300
+            } else {
+                0
+            }
+        }
+        Some(node) => crate::config::duration_ms(node)
+            .ok_or("fragmentFallbackDelay must be a non-negative duration")?,
+    };
+    let wait = i64::try_from(wait).unwrap_or(i64::MAX);
+    let widths = || vec![Range::ordered(1, 64)];
+    let delays = || vec![Range::ordered(wait, wait)];
+    let stage = match named.as_str() {
+        "firstbyte" | "first" => Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
+            .ok_or("tlsFragmentMode is not a stage this tree can drive")?
+            .raw_cut(RawCut::FirstByte),
+        "sni" | "tlssni" => Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
+            .ok_or("tlsFragmentMode is not a stage this tree can drive")?
+            .raw_cut(RawCut::Sni),
+        "packet" => Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
+            .ok_or("tlsFragmentMode is not a stage this tree can drive")?
+            .raw_cut(RawCut::Labels),
+        "record" | "recordfragment" | "combined" => {
+            Fragment::new(0, 1, widths(), delays(), Range::ordered(0, 0))
+                .ok_or("tlsFragmentMode is not a stage this tree can drive")?
+                .sni()
+        }
+        other => {
+            return Err(format!(
+                "tlsFragmentMode must be off, first-byte, sni, record, packet or combined, not {other:?}"
+            ));
+        }
+    };
+    Ok(Some(std::sync::Arc::new(stage)))
+}
+
 /// One field, two spellings: a config array or a comma-separated link, since a link has no arrays.
 fn foxy_list_or(
     link: &ferrox_core::foxy::link::FoxyLink,
@@ -49452,6 +49527,13 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             upstream.as_ref(),
         );
         let carrier = foxy_carrier(settings, &link);
+        let fragment = match foxy_tls_fragment(&link, settings) {
+            Ok(fragment) => fragment,
+            Err(reason) => {
+                eprintln!("foxy: {reason}: serves nothing");
+                continue;
+            }
+        };
         // An HTTP hop carries streams not datagrams, so this is a refusal, not a silent carrier switch.
         if foxy_h3_over_http(upstream.as_ref(), carrier) {
             eprintln!(
@@ -49517,6 +49599,7 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             roots,
             pins,
             pass,
+            fragment,
             edge_address,
             resolved,
             account_edges,
@@ -71156,6 +71239,7 @@ mod tests {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
             edge_address: None,
             resolved: Vec::new(),
             account_edges: Vec::new(),
@@ -71432,6 +71516,7 @@ mod tests {
                         roots: foxy.roots.clone(),
                         pins: foxy.pins.clone(),
                         pass: foxy.pass.clone(),
+                        fragment: foxy.fragment.clone(),
                     };
                     std::hint::black_box(dial.port);
                 }
@@ -87539,6 +87624,62 @@ mod tests {
         assert!(foxy.upstream.is_some(), "the hop is dialed, not bypassed");
     }
 
+    /// The Foxy lane reads both references' fragment vocabularies: v2.0.5's record/packet/combined
+    /// modes and v1.0.7's first-byte/sni split, with a bare `tlsFragment` selecting the byte cut.
+    #[test]
+    fn a_foxy_outbound_arms_the_hello_cut_its_settings_name() {
+        use ferrox_core::finalmask::RawCut;
+        let armed = |settings: &str| {
+            let root = crate::json::parse(&format!(
+                r#"{{"outbounds":[{{"protocol":"foxy","settings":{{"pass":"a.eyJleHAiOjQwMDAwMDAwMDB9.b","link":"foxy://edge.example:443",{settings}}}}}]}}"#
+            ))
+            .expect("parses");
+            find_foxy_outbound(&root).expect("serves").fragment
+        };
+        assert_eq!(
+            armed(r#""tlsFragmentMode":"first-byte""#)
+                .expect("first-byte arms")
+                .raw(),
+            RawCut::FirstByte
+        );
+        assert_eq!(
+            armed(r#""tlsSplitMode":"sni""#).expect("sni arms").raw(),
+            RawCut::Sni
+        );
+        assert_eq!(
+            armed(r#""tlsFragmentMode":"packet""#)
+                .expect("packet arms")
+                .raw(),
+            RawCut::Labels
+        );
+        assert!(
+            armed(r#""tlsFragmentMode":"record""#)
+                .expect("record arms")
+                .raw()
+                == RawCut::None,
+            "record re-frames the hello instead of cutting its segments"
+        );
+        assert!(
+            armed(r#""tlsFragment":true""#)
+                .expect("a bare tlsFragment arms")
+                .raw()
+                == RawCut::FirstByte
+        );
+        assert!(
+            armed(r#""tlsFragmentMode":"off""#).is_none(),
+            "off leaves the hello whole"
+        );
+    }
+
+    #[test]
+    fn a_fragment_mode_this_tree_cannot_drive_refuses_its_outbound() {
+        let root = crate::json::parse(
+            r#"{"outbounds":[{"protocol":"foxy","settings":{"pass":"a.eyJleHAiOjQwMDAwMDAwMDB9.b","link":"foxy://edge.example:443","tlsFragmentMode":"sideways"}}]}"#,
+        )
+        .expect("parses");
+        assert!(find_foxy_outbound(&root).is_none());
+    }
+
     #[test]
     fn a_bad_upstream_proxy_refuses_its_outbound_before_any_dial() {
         let root = crate::json::parse(
@@ -88265,6 +88406,7 @@ mod tests {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
             edge_address: Some(edge),
             resolved: Vec::new(),
             account_edges: Vec::new(),
@@ -88367,6 +88509,7 @@ mod tests {
                 quota_reset: None,
                 quota_limit: None,
             },
+            fragment: None,
             edge_address: Some(edge),
             resolved: Vec::new(),
             account_edges: Vec::new(),
