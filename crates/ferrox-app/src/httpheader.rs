@@ -236,6 +236,7 @@ fn response_body(head: &[u8], status: u16) -> Option<Body> {
         return Some(Body::None);
     }
     let mut length = None;
+    let mut transfer_encoding = false;
     let mut chunked = false;
     for line in head.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -254,11 +255,18 @@ fn response_body(head: &[u8], status: u16) -> Option<Body> {
             }
             length = Some(parsed);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if transfer_encoding {
+                return None;
+            }
+            transfer_encoding = true;
             chunked = value
                 .rsplit(|byte| *byte == b',')
                 .next()
                 .is_some_and(|token| trim_ows(token).eq_ignore_ascii_case(b"chunked"));
         }
+    }
+    if transfer_encoding && length.is_some() {
+        return None;
     }
     if chunked {
         Some(Body::Chunked)
@@ -683,6 +691,15 @@ mod tests {
     fn a_reset_content_response_has_no_body() {
         let head = b"HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n\r\n";
         assert!(matches!(response_body(head, 205), Some(Body::None)));
+    }
+
+    #[test]
+    fn a_response_that_frames_its_body_twice_is_refused() {
+        let both = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(response_body(both, 200).is_none());
+        let twice =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n";
+        assert!(response_body(twice, 200).is_none());
     }
 
     #[test]

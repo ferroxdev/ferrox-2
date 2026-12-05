@@ -1058,6 +1058,16 @@ fn find<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
         .map(|(_, value)| value.as_slice())
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
+        == 0
+}
+
 #[must_use]
 pub fn verify_auth_request(block: &[u8], expected_auth: &str) -> bool {
     if expected_auth.is_empty() {
@@ -1069,7 +1079,8 @@ pub fn verify_auth_request(block: &[u8], expected_auth: &str) -> bool {
     find(&fields, ":method") == Some(b"POST".as_slice())
         && find(&fields, ":authority") == Some(AUTH_AUTHORITY.as_bytes())
         && find(&fields, ":path") == Some(AUTH_PATH.as_bytes())
-        && find(&fields, AUTH_HEADER) == Some(expected_auth.as_bytes())
+        && find(&fields, AUTH_HEADER)
+            .is_some_and(|value| constant_time_eq(value, expected_auth.as_bytes()))
 }
 
 /// Whether a request block carries the shape of a hysteria handshake — a `POST` to the auth path — whatever credential it names. The masquerade server uses it to keep a right-shape, wrong-password attempt refusing exactly as a plain hysteria server would, while any other request (`GET /`, a browser) is answered as the cover site instead.
@@ -1499,6 +1510,15 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_constant_time_compare_separates_equal_and_unequal_secrets() {
+        assert!(constant_time_eq(b"same", b"same"));
+        assert!(!constant_time_eq(b"same", b"diff"));
+        assert!(!constant_time_eq(b"same", b"same "));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
+    }
 
     /// A field that is already UTF-8 is moved into its header string: the string reuses the run's own buffer, where `from_utf8_lossy(..).into_owned()` copied it even when nothing needed replacing.
     #[test]

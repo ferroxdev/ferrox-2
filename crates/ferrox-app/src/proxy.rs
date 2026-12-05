@@ -3258,9 +3258,15 @@ impl SocksAccounts {
 
     /// The account the credential names, if this front knows it.
     fn account(&self, user: &[u8], pass: &[u8]) -> Option<&SocksAccount> {
-        self.pairs
-            .iter()
-            .find(|account| account.user.as_bytes() == user && account.pass.as_bytes() == pass)
+        let mut found = None;
+        for account in &self.pairs {
+            let user_ok = constant_time_eq(account.user.as_bytes(), user);
+            let pass_ok = constant_time_eq(account.pass.as_bytes(), pass);
+            if user_ok & pass_ok {
+                found = Some(account);
+            }
+        }
+        found
     }
 
     /// Whether the front has an account at all, which is what xray's HTTP side gates its 407 on.
@@ -34641,6 +34647,27 @@ fn origin_head(head: &mut Vec<u8>, line_end: Option<usize>, line: &RequestLine) 
     head.truncate(want + tail);
 }
 
+/// Whether a name can be spelled in an authority, a CONNECT line or a URL path without changing its shape: no control byte or space, and none of the delimiters those forms read.
+pub(crate) fn wire_name_ok(host: &str) -> bool {
+    !host.is_empty()
+        && host.bytes().all(|byte| {
+            byte > b' '
+                && byte != 0x7f
+                && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b'[' | b']' | b':')
+        })
+}
+
+/// Whether two secrets are equal without an early exit on the first differing byte, so a credential check does not reveal the matching prefix.
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
+        == 0
+}
+
 /// An authority as a target: a literal address stays one, a name rides the tunnel untouched, no port means 80.
 pub(crate) fn authority_target(authority: &[u8]) -> Option<Destination> {
     let authority = std::str::from_utf8(authority).ok()?;
@@ -34655,7 +34682,7 @@ pub(crate) fn authority_target(authority: &[u8]) -> Option<Destination> {
         None => (authority, 80),
     };
     // A name has no longer than a length byte to be carried by, and a truncated destination is a wrong one.
-    if host.is_empty() || host.len() > ferrox_core::addr::MAX_DOMAIN {
+    if !wire_name_ok(host) || host.len() > ferrox_core::addr::MAX_DOMAIN {
         return None;
     }
     Some(Destination::Name(host.to_owned(), port))
@@ -46228,11 +46255,12 @@ fn parse_socks_udp_parts(packet: &[u8]) -> Option<(Destination, usize)> {
             let len = usize::from(*body.first()?);
             let name = body.get(1..1 + len)?;
             let port: [u8; 2] = body.get(1 + len..3 + len)?.try_into().ok()?;
+            let host = std::str::from_utf8(name).ok()?;
+            if !wire_name_ok(host) {
+                return None;
+            }
             (
-                Destination::Name(
-                    std::str::from_utf8(name).ok()?.to_owned(),
-                    u16::from_be_bytes(port),
-                ),
+                Destination::Name(host.to_owned(), u16::from_be_bytes(port)),
                 3 + len,
             )
         }
@@ -46404,6 +46432,9 @@ fn socks4_request(
         // SOCKS4a: the name follows the user id.
         let len = read_socks4_name(client, until, &mut name)?;
         let text = std::str::from_utf8(&name[..len]).ok()?;
+        if !wire_name_ok(text) {
+            return None;
+        }
         Destination::Name(text.to_owned(), port)
     } else {
         Destination::Address(SocketAddr::from((
@@ -46547,10 +46578,11 @@ pub(crate) fn read_socks_named(stream: &mut dyn Read, atyp: u8) -> Option<Destin
             read_exact(stream, &mut name).ok()?;
             let mut port = [0u8; 2];
             read_exact(stream, &mut port).ok()?;
-            Some(Destination::Name(
-                String::from_utf8(name).ok()?,
-                u16::from_be_bytes(port),
-            ))
+            let host = String::from_utf8(name).ok()?;
+            if !wire_name_ok(&host) {
+                return None;
+            }
+            Some(Destination::Name(host, u16::from_be_bytes(port)))
         }
         _ => Some(Destination::Address(read_socks_addr_rest(stream, atyp)?)),
     }
@@ -51178,6 +51210,15 @@ fn b64url(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_constant_time_compare_separates_equal_and_unequal_secrets() {
+        assert!(constant_time_eq(b"same", b"same"));
+        assert!(!constant_time_eq(b"same", b"diff"));
+        assert!(!constant_time_eq(b"same", b"same "));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
+    }
 
     /// A bridge datagram borrows the configured outbound and its tag; the clone belongs to the
     /// lane spawn, not to every datagram.
@@ -87534,6 +87575,35 @@ mod tests {
             req, b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: www.example.com:443\r\n\r\n",
             "a name reaches the hop as a name, so no resolver of ours sees it"
         );
+    }
+
+    #[test]
+    fn a_name_with_a_head_delimiter_is_refused_at_every_front() {
+        let bad = b"evil\r\nX-Injected: 1";
+        let mut authority = bad.to_vec();
+        authority.extend_from_slice(b":443");
+        assert!(
+            authority_target(&authority).is_none(),
+            "the HTTP front accepted a name that splits a CONNECT head"
+        );
+        let mut socks = vec![bad.len() as u8];
+        socks.extend_from_slice(bad);
+        socks.extend_from_slice(&443u16.to_be_bytes());
+        assert!(
+            read_socks_named(&mut std::io::Cursor::new(socks), 3).is_none(),
+            "the SOCKS front accepted a name that splits a CONNECT head"
+        );
+        let mut udp = vec![0, 0, 0, 3, bad.len() as u8];
+        udp.extend_from_slice(bad);
+        udp.extend_from_slice(&443u16.to_be_bytes());
+        assert!(
+            parse_socks_udp_parts(&udp).is_none(),
+            "the SOCKS datagram front accepted a name that splits a request path"
+        );
+        assert!(wire_name_ok("example.com"));
+        assert!(!wire_name_ok("evil name"));
+        assert!(!wire_name_ok("evil/path"));
+        assert!(!wire_name_ok("evil:80"));
     }
 
     /// The builder never moves the caller's buffer: the only witness that the request is one allocation.

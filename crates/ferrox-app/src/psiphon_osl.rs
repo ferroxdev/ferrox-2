@@ -98,24 +98,7 @@ impl SlokStore {
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(format!(".{}.tmp", std::process::id()));
         let temporary = PathBuf::from(temporary);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| format!("create temporary state file: {error}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(format!("restrict temporary state file: {error}"));
-            }
-        }
+        let mut file = create_temp(&temporary)?;
         if let Err(error) = file.write_all(text.as_bytes()) {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("write state file: {error}"));
@@ -144,6 +127,58 @@ impl SlokStore {
         self.dirty.store(false, Ordering::Release);
         Ok(())
     }
+}
+
+fn create_temp(temporary: &std::path::Path) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut opened = None;
+    for _ in 0..8 {
+        match options.open(temporary) {
+            Ok(file) => {
+                opened = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::symlink_metadata(temporary) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err("create temporary state file: the path is a symlink".to_owned());
+                    }
+                    Ok(meta) if meta.file_type().is_file() => {
+                        if std::fs::remove_file(temporary).is_err() {
+                            return Err(
+                                "create temporary state file: cannot clear a stale file".to_owned()
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        return Err(
+                            "create temporary state file: the path is not a file".to_owned()
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(error) => return Err(format!("create temporary state file: {error}")),
+        }
+    }
+    let Some(file) = opened else {
+        return Err("create temporary state file: the path stayed occupied".to_owned());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(temporary);
+            return Err(format!("restrict temporary state file: {error}"));
+        }
+    }
+    Ok(file)
 }
 
 fn load(text: &str) -> HashMap<Vec<u8>, Vec<u8>> {
@@ -603,6 +638,26 @@ mod tests {
         let victim_after = std::fs::read(&victim).expect("victim after");
         let _ = std::fs::remove_dir_all(&directory);
         assert!(saved.is_err(), "a symlink at the temporary path is refused");
+        assert_eq!(victim_after, b"do not touch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hardlinked_temporary_file_does_not_truncate_its_target() {
+        let directory =
+            std::env::temp_dir().join(format!("ferrox-osl-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("osl-sloks");
+        let victim = directory.join("victim");
+        std::fs::write(&victim, b"do not touch").expect("victim");
+        let temporary = directory.join(format!("osl-sloks.{}.tmp", std::process::id()));
+        std::fs::hard_link(&victim, &temporary).expect("hard link");
+        let store = SlokStore::open(Some(path));
+        store.seed(b"id".to_vec(), vec![7u8; KEY_LEN]);
+        store.save().expect("save");
+        let victim_after = std::fs::read(&victim).expect("victim after");
+        let _ = std::fs::remove_dir_all(&directory);
         assert_eq!(victim_after, b"do not touch");
     }
 

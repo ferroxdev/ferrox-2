@@ -3426,8 +3426,12 @@ impl ServerSpec {
             return false;
         };
         if scheme.eq_ignore_ascii_case("bearer") {
-            let token = token.trim();
-            self.users.iter().any(|(_, secret)| secret == token)
+            let token = token.trim().as_bytes();
+            let mut ok = false;
+            for (_, secret) in &self.users {
+                ok |= crate::proxy::constant_time_eq(secret.as_bytes(), token);
+            }
+            ok
         } else if scheme.eq_ignore_ascii_case("basic") {
             self.authenticates(header)
         } else {
@@ -3454,9 +3458,13 @@ impl ServerSpec {
         let Some((name, password)) = credentials.split_once(':') else {
             return false;
         };
-        self.users
-            .iter()
-            .any(|(email, secret)| email.eq_ignore_ascii_case(name) && secret == password)
+        let mut ok = false;
+        for (email, secret) in &self.users {
+            let email_ok = email.eq_ignore_ascii_case(name);
+            let pass_ok = crate::proxy::constant_time_eq(secret.as_bytes(), password.as_bytes());
+            ok |= email_ok & pass_ok;
+        }
+        ok
     }
 }
 

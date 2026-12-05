@@ -489,6 +489,9 @@ fn parse_uot_addr_buf(buf: &[u8]) -> std::io::Result<Option<(Destination, usize)
             }
             let host = std::str::from_utf8(&buf[2..2 + len])
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            if !proxy::wire_name_ok(host) {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
             (Destination::Name(host.to_owned(), 0), 2 + len)
         }
         _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
@@ -1649,7 +1652,7 @@ fn connect_target(authority: &[u8]) -> Option<Destination> {
     }
     let (host, port) = text.rsplit_once(':')?;
     let port = port.parse::<u16>().ok()?;
-    if host.is_empty() || host.contains(':') || host.len() > ferrox_core::addr::MAX_DOMAIN {
+    if !proxy::wire_name_ok(host) || host.len() > ferrox_core::addr::MAX_DOMAIN {
         return None;
     }
     Some(Destination::Name(host.to_owned(), port))
