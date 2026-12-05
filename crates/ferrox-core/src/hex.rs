@@ -509,126 +509,95 @@ mod tests {
         assert_eq!(total, 2048);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     fn sample(bytes: &[u8]) -> usize {
         let bytes = std::hint::black_box(bytes);
         bytes[0] as usize ^ bytes[bytes.len() - 1] as usize ^ bytes.len()
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn decode_vec(text: &[u8], rounds: usize) -> usize {
+    fn decode_kernel(text: &[u8], rounds: usize) -> usize {
+        let mut out = vec![0u8; text.len() / 2];
         let mut total = 0usize;
         for _ in 0..rounds {
-            if let Some(bytes) = decode(std::hint::black_box(text)) {
-                total = total.wrapping_add(sample(&bytes));
-            }
+            let written = unsafe {
+                // SAFETY: the buffer holds `text.len() / 2` octets.
+                x86::decode_prefix(std::hint::black_box(text), out.as_mut_ptr()).1
+            };
+            // SAFETY: the kernel wrote `written` octets.
+            let out = unsafe { std::slice::from_raw_parts(out.as_ptr(), written) };
+            total = total.wrapping_add(sample(out));
         }
         total
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn decode_vec_old(text: &[u8], rounds: usize) -> usize {
+    fn decode_scalar(text: &[u8], out: *mut u8) -> usize {
+        let mut out_at = 0usize;
+        for pair in text.as_chunks::<2>().0 {
+            let hi = VALUES[usize::from(pair[0])];
+            let lo = VALUES[usize::from(pair[1])];
+            if (hi | lo) == 0xFF {
+                return 0;
+            }
+            // SAFETY: the caller reserved `text.len() / 2` octets.
+            unsafe { out.add(out_at).write((hi << 4) | lo) };
+            out_at += 1;
+        }
+        out_at
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn decode_scalar_probe(text: &[u8], rounds: usize) -> usize {
+        let mut out = vec![0u8; text.len() / 2];
         let mut total = 0usize;
         for _ in 0..rounds {
-            let mut out = Vec::with_capacity(text.len() / 2);
-            let mut bad = false;
-            for pair in std::hint::black_box(text).as_chunks::<2>().0 {
-                let hi = VALUES[usize::from(pair[0])];
-                let lo = VALUES[usize::from(pair[1])];
-                if (hi | lo) == 0xFF {
-                    bad = true;
-                    break;
-                }
-                out.push((hi << 4) | lo);
-            }
-            if !bad {
-                total = total.wrapping_add(sample(&out));
-            }
+            let written = decode_scalar(std::hint::black_box(text), out.as_mut_ptr());
+            // SAFETY: the kernel wrote `written` octets.
+            let out = unsafe { std::slice::from_raw_parts(out.as_ptr(), written) };
+            total = total.wrapping_add(sample(out));
         }
         total
     }
 
-    #[inline(never)]
-    fn decode_fixed(text: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            if let Some(bytes) = decode_into::<128>(std::hint::black_box(text)) {
-                total = total.wrapping_add(sample(&bytes));
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn decode_fixed_old(text: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let text = std::hint::black_box(text);
-            if text.len() != 256 {
-                continue;
-            }
-            let mut out = [0u8; 128];
-            let mut bad = false;
-            for (slot, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
-                let hi = VALUES[usize::from(pair[0])];
-                let lo = VALUES[usize::from(pair[1])];
-                if (hi | lo) == 0xFF {
-                    bad = true;
-                    break;
-                }
-                *slot = (hi << 4) | lo;
-            }
-            if !bad {
-                total = total.wrapping_add(sample(&out));
-            }
-        }
-        total
-    }
-
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn the_decode_block_costs_the_nibble_table() {
+    fn the_decode_kernel_costs_the_nibble_table() {
         let bytes: Vec<u8> = (0..128u8).collect();
         let text = encode(&bytes);
-        assert_eq!(
-            decode_vec(text.as_bytes(), 8),
-            decode_vec_old(text.as_bytes(), 8)
-        );
-        assert_eq!(
-            decode_fixed(text.as_bytes(), 8),
-            decode_fixed_old(text.as_bytes(), 8)
-        );
         assert_eq!(decode(text.as_bytes()), Some(bytes));
+        assert_eq!(
+            decode_kernel(text.as_bytes(), 8),
+            decode_scalar_probe(text.as_bytes(), 8)
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
-    fn encode_wide(bytes: &[u8], rounds: usize) -> usize {
-        let mut out = Vec::with_capacity(bytes.len() * 2);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            encode_into(std::hint::black_box(bytes), &mut out);
-            total = total.wrapping_add(sample(&out));
-        }
-        total
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(never)]
-    fn encode_narrow(bytes: &[u8], rounds: usize) -> usize {
-        let mut out: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            out.clear();
+    fn encode_scalar(bytes: &[u8], out: *mut u8) -> usize {
+        for (index, &byte) in bytes.iter().enumerate() {
+            // SAFETY: the caller reserved two octets per byte, and PAIRS holds 512.
             unsafe {
-                let dst = out.as_mut_ptr();
-                let mut at = 0usize;
-                while at + 16 <= bytes.len() {
-                    encode16_sse2(bytes.as_ptr().add(at), dst.add(at * 2));
-                    at += 16;
-                }
-                encode_tail(bytes, at, dst);
-                out.set_len(bytes.len() * 2);
+                let src = PAIRS.as_ptr().add(usize::from(byte) * 2);
+                std::ptr::copy_nonoverlapping(src, out.add(index * 2), 2);
+            }
+        }
+        bytes.len() * 2
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn encode_kernel(bytes: &[u8], rounds: usize) -> usize {
+        let mut out = vec![0u8; bytes.len() * 2];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            unsafe {
+                // SAFETY: the buffer holds two octets per input.
+                x86::encode_prefix_avx2(std::hint::black_box(bytes), out.as_mut_ptr());
             }
             total = total.wrapping_add(sample(&out));
         }
@@ -636,12 +605,24 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn encode_scalar_probe(bytes: &[u8], rounds: usize) -> usize {
+        let mut out = vec![0u8; bytes.len() * 2];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let written = encode_scalar(std::hint::black_box(bytes), out.as_mut_ptr());
+            // SAFETY: the kernel wrote `written` octets.
+            let out = unsafe { std::slice::from_raw_parts(out.as_ptr(), written) };
+            total = total.wrapping_add(sample(out));
+        }
+        total
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn the_wide_hex_block_costs_half_the_lanes() {
+    fn the_wide_hex_kernel_costs_the_table() {
         let bytes: Vec<u8> = (0..128u8).collect();
-        assert_eq!(
-            encode_wide(std::hint::black_box(&bytes), 8),
-            encode_narrow(std::hint::black_box(&bytes), 8)
-        );
+        assert_eq!(encode_kernel(&bytes, 1), encode_scalar_probe(&bytes, 1));
+        assert_eq!(encode_kernel(&bytes, 8), encode_scalar_probe(&bytes, 8));
     }
 }

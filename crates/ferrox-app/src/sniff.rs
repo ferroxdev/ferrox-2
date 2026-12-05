@@ -1360,7 +1360,7 @@ mod tests {
 
     #[test]
     fn the_http_head_fills_the_callers_attributes() {
-        let head = http_head(48);
+        let head = http_head(512);
         let mut fast = Vec::new();
         let mut staged = Vec::new();
         assert_eq!(

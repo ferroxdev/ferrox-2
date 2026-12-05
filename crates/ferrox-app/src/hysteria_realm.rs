@@ -614,12 +614,14 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     reader.get_mut().deadline = Some(deadline);
     let body = if chunked {
-        let mut out = String::new();
+        // One buffer and one `String` venue for every chunk: the old body allocated a line, a chunk and its `str` copy per piece.
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
         loop {
             if Instant::now() >= deadline {
                 return None;
             }
-            let mut line = String::new();
+            line.clear();
             read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)?;
             let size_text = line.trim().split(';').next()?.trim();
             let size = usize::from_str_radix(size_text, 16).ok()?;
@@ -630,13 +632,13 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
             if size > MAX_BODY - out.len() {
                 return None;
             }
-            let mut buf = vec![0u8; size];
+            buf.resize(size, 0);
             reader.read_exact(&mut buf).ok()?;
-            out.push_str(std::str::from_utf8(&buf).ok()?);
+            out.extend_from_slice(&buf);
             let mut tail = [0u8; 2];
             reader.read_exact(&mut tail).ok()?;
         }
-        out
+        String::from_utf8(out).ok()?
     } else {
         if content_length > MAX_BODY {
             return None;
@@ -2005,6 +2007,49 @@ mod http_body_cost {
                 .wrapping_add(old_read_http_body(&mut stream, false).map_or(0, |body| body.len()));
         }
         total
+    }
+
+    fn chunked(chunks: usize) -> Vec<u8> {
+        let mut out = Vec::from(&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..]);
+        for index in 0..chunks {
+            out.extend_from_slice(format!("{:x}\r\n", 64).as_bytes());
+            out.extend(std::iter::repeat_n(b'a' + (index % 26) as u8, 64));
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[inline(never)]
+    fn chunked_fast(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut stream = std::io::Cursor::new(std::hint::black_box(raw).to_vec());
+            total =
+                total.wrapping_add(read_http_body(&mut stream, false).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunked_old(raw: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut stream = std::io::Cursor::new(std::hint::black_box(raw).to_vec());
+            total = total
+                .wrapping_add(old_read_http_body(&mut stream, false).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[test]
+    fn the_chunked_body_reuses_its_buffers() {
+        let raw = chunked(64);
+        assert_eq!(
+            read_http_body(&mut std::io::Cursor::new(raw.clone()), false),
+            old_read_http_body(&mut std::io::Cursor::new(raw.clone()), false)
+        );
+        assert_eq!(chunked_fast(&raw, 16), chunked_old(&raw, 16));
     }
 
     #[test]

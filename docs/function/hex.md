@@ -26,7 +26,7 @@ graph TD
 
 ## Time
 
-Not measured yet. `scripts/method-ops.txt` carries the probe pairs this page reads: `hex::tests::the_hex_tables_cost_one_load_a_byte` prices `encode_into` against a per-nibble char push, `hex::tests::the_decode_block_costs_the_nibble_table` prices both decode entry points against the scalar pair loop, and `hex::tests::the_wide_hex_block_costs_half_the_lanes` prices the AVX2 block against the SSE2 block. The `ops.yml` artefact turns those rows from `UNBLESSED` into numbers. The behavioural gate is `hex::tests::the_tables_agree_with_the_range_match_at_every_octet`, which walks every octet for encode and every two-octet pair for decode.
+Not measured yet. `scripts/method-ops.txt` carries the probe pairs this page reads: `hex::tests::the_hex_tables_cost_one_load_a_byte` prices `encode_into` against a per-nibble char push, `hex::tests::the_decode_kernel_costs_the_nibble_table` prices the SSSE3 block against the scalar pair loop, and `hex::tests::the_wide_hex_kernel_costs_the_table` prices the AVX2 block against the scalar table loop. The `ops.yml` artefact turns those rows from `UNBLESSED` into numbers. The behavioural gate is `hex::tests::the_tables_agree_with_the_range_match_at_every_octet`, which walks every octet for encode and every two-octet pair for decode.
 
 <!-- scope:begin -->
 - paths: crates/ferrox-core/src/hex.rs
