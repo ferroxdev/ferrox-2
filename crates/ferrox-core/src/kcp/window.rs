@@ -165,7 +165,7 @@ impl SendingWindow {
         max_in_flight: u32,
         conv: u16,
         sending_next: u32,
-        remote_next_number: u32,
+        remote_boundary: Option<u32>,
         option: SegmentOption,
         write: &mut dyn FnMut(&[u8]),
     ) -> Option<u32> {
@@ -173,7 +173,8 @@ impl SendingWindow {
         let mut in_flight = 0u32;
         // `self.cache` and `self.arena` are disjoint fields, so a segment's header is written into the arena and the whole range handed out while the entry it came from is still borrowed from the cache.
         for seg in &mut self.cache {
-            if !wrapping_after(remote_next_number, seg.header.number) {
+            if remote_boundary.is_some_and(|boundary| !wrapping_after(boundary, seg.header.number))
+            {
                 continue;
             }
             if seg.transmit > 0 && wrapping_after(seg.timeout, current) {
@@ -463,14 +464,32 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"hello");
         let mut emitted = Vec::new();
-        w.flush(0, 100, 16, 0, 0, u32::MAX, SegmentOption::NONE, &mut |s| {
-            emitted.push(s.to_vec());
-        });
+        w.flush(
+            0,
+            100,
+            16,
+            0,
+            0,
+            Some(u32::MAX),
+            SegmentOption::NONE,
+            &mut |s| {
+                emitted.push(s.to_vec());
+            },
+        );
         assert_eq!(emitted.len(), 1);
         emitted.clear();
-        w.flush(50, 100, 16, 0, 0, u32::MAX, SegmentOption::NONE, &mut |s| {
-            emitted.push(s.to_vec());
-        });
+        w.flush(
+            50,
+            100,
+            16,
+            0,
+            0,
+            Some(u32::MAX),
+            SegmentOption::NONE,
+            &mut |s| {
+                emitted.push(s.to_vec());
+            },
+        );
         assert_eq!(emitted.len(), 0);
         w.flush(
             100,
@@ -478,7 +497,7 @@ mod tests {
             16,
             0,
             0,
-            u32::MAX,
+            Some(u32::MAX),
             SegmentOption::NONE,
             &mut |s| {
                 emitted.push(s.to_vec());
@@ -502,9 +521,18 @@ mod tests {
         w.push(0, b"a");
         w.push(2, b"b");
         let mut sent = Vec::new();
-        w.flush(0, 100, 2, 0, 0, 2, SegmentOption::NONE, &mut |segment| {
-            sent.push(seg_number(segment));
-        });
+        w.flush(
+            0,
+            100,
+            2,
+            0,
+            0,
+            Some(2),
+            SegmentOption::NONE,
+            &mut |segment| {
+                sent.push(seg_number(segment));
+            },
+        );
         assert_eq!(sent, vec![0], "segment 2 is at the exclusive boundary");
     }
 
@@ -521,7 +549,7 @@ mod tests {
                 16,
                 0,
                 0,
-                u32::MAX,
+                Some(u32::MAX),
                 SegmentOption::NONE,
                 &mut |segment| {
                     out.push(seg_number(segment));
@@ -553,7 +581,7 @@ mod tests {
                 64,
                 0,
                 0,
-                u32::MAX,
+                Some(u32::MAX),
                 SegmentOption::NONE,
                 &mut |_| {},
             );
@@ -582,7 +610,7 @@ mod tests {
                 64,
                 0,
                 0,
-                u32::MAX,
+                Some(u32::MAX),
                 SegmentOption::NONE,
                 &mut |_| {},
             );
@@ -615,7 +643,7 @@ mod tests {
                 64,
                 0,
                 0,
-                u32::MAX,
+                Some(u32::MAX),
                 SegmentOption::NONE,
                 &mut |segment| {
                     live.push((seg_number(segment), seg_payload(segment).to_vec()));
@@ -644,9 +672,18 @@ mod tests {
         w.push(0, &[0xBB; 16]);
         w.clear(u32::MAX);
         let mut live = Vec::new();
-        w.flush(10, 20, 8, 0, 0, 1, SegmentOption::NONE, &mut |segment| {
-            live.push((seg_number(segment), seg_payload(segment)[0]));
-        });
+        w.flush(
+            10,
+            20,
+            8,
+            0,
+            0,
+            Some(1),
+            SegmentOption::NONE,
+            &mut |segment| {
+                live.push((seg_number(segment), seg_payload(segment)[0]));
+            },
+        );
         assert_eq!(live, vec![(u32::MAX, 0xAA), (0, 0xBB)]);
     }
 
@@ -696,7 +733,7 @@ mod tests {
             16,
             0x0102,
             9,
-            u32::MAX,
+            Some(u32::MAX),
             SegmentOption::NONE,
             &mut |s| {
                 seen.push((s.as_ptr() as usize, s.as_ptr() as usize + s.len(), s.len()));
@@ -784,7 +821,7 @@ mod tests {
             16,
             0,
             1,
-            u32::MAX,
+            Some(u32::MAX),
             SegmentOption::NONE,
             &mut |_| {
                 emitted += 1;
@@ -801,7 +838,16 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"one");
         w.push(2, b"two");
-        w.flush(0, 100, 1, 0, 0, u32::MAX, SegmentOption::NONE, &mut |_| {});
+        w.flush(
+            0,
+            100,
+            1,
+            0,
+            0,
+            Some(u32::MAX),
+            SegmentOption::NONE,
+            &mut |_| {},
+        );
         assert_eq!(w.total_in_flight, 1);
         w.clear(2);
         assert_eq!(w.len(), 1);
@@ -816,7 +862,16 @@ mod tests {
         let mut w = SendingWindow::new();
         w.push(1, b"one");
         w.push(2, b"two");
-        w.flush(0, 100, 1, 0, 0, u32::MAX, SegmentOption::NONE, &mut |_| {});
+        w.flush(
+            0,
+            100,
+            1,
+            0,
+            0,
+            Some(u32::MAX),
+            SegmentOption::NONE,
+            &mut |_| {},
+        );
         assert_eq!(w.total_in_flight, 1);
         assert!(w.remove(2));
         assert_eq!(

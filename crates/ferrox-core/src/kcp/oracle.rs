@@ -124,6 +124,7 @@ fn the_scripted_core_matches_the_pinned_go() {
                     max,
                     0,
                     0,
+                    None,
                     SegmentOption::default(),
                     &mut |segment| {
                         emit_data(&mut lines, segment);
