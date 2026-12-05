@@ -2163,7 +2163,7 @@ mod tests {
             .expect("negotiates");
         let local: SocketAddr = "127.0.0.1:0".parse().expect("addr");
         let peer: SocketAddr = "127.0.0.1:1".parse().expect("addr");
-        let inbound = |seed: u8, client: Vec<u8>, initial: Vec<u8>| {
+        let mut make_inbound = |seed: u8, client: Vec<u8>, initial: Vec<u8>| {
             let scid = [seed; SCID_LEN];
             let cid = quiche::ConnectionId::from_ref(&scid);
             let conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
@@ -2190,14 +2190,20 @@ mod tests {
         let first_key = vec![1u8; SCID_LEN];
         let second_key = vec![2u8; SCID_LEN];
         let mut routes = HashMap::new();
-        routes.insert(first_key.clone(), inbound(1, vec![3u8; 8], vec![4u8; 8]));
-        routes.insert(second_key.clone(), inbound(2, vec![5u8; 8], vec![6u8; 8]));
-        let mut by_client_cid = HashMap::new();
-        by_client_cid.insert(vec![3u8; 8], first_key.clone());
-        by_client_cid.insert(vec![5u8; 8], second_key.clone());
-        let mut by_initial_dcid = HashMap::new();
-        by_initial_dcid.insert(vec![4u8; 8], first_key.clone());
-        by_initial_dcid.insert(vec![6u8; 8], second_key.clone());
+        routes.insert(
+            first_key.clone(),
+            make_inbound(1, vec![3u8; 8], vec![4u8; 8]),
+        );
+        routes.insert(
+            second_key.clone(),
+            make_inbound(2, vec![5u8; 8], vec![6u8; 8]),
+        );
+        let mut by_source = HashMap::new();
+        by_source.insert(vec![3u8; 8], first_key.clone());
+        by_source.insert(vec![5u8; 8], second_key.clone());
+        let mut by_original = HashMap::new();
+        by_original.insert(vec![4u8; 8], first_key.clone());
+        by_original.insert(vec![6u8; 8], second_key.clone());
         let auths: Vec<String> = Vec::new();
         let handler: Serve = Arc::new(|_, _, _| {});
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -2208,8 +2214,8 @@ mod tests {
             serve: &handler,
             udp_idle: Duration::from_secs(60),
             routes,
-            by_client_cid,
-            by_initial_dcid,
+            by_client_cid: by_source,
+            by_initial_dcid: by_original,
         };
         assert_eq!(
             router.initial_route(&[9u8; 8], &[3u8; 8]),

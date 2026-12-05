@@ -2717,9 +2717,10 @@ mod tests {
             b'A'..=b'F' => Some(byte - b'A' + 10),
             _ => None,
         };
-        text.as_bytes()
-            .chunks_exact(2)
-            .map(|pair| (digits(pair[0]).expect("hex") << 4) | digits(pair[1]).expect("hex"))
+        let bytes = text.as_bytes();
+        (0..bytes.len())
+            .step_by(2)
+            .map(|at| (digits(bytes[at]).expect("hex") << 4) | digits(bytes[at + 1]).expect("hex"))
             .collect()
     }
 

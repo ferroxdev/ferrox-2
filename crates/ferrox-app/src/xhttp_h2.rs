@@ -8206,9 +8206,14 @@ mod tests {
     fn a_request_header_block_fragments_at_the_peer_frame_limit() {
         let (conn, written, _) = bare_conn();
         conn.max_frame.store(8, Ordering::SeqCst);
+        let client = H2Client {
+            conn: Arc::clone(&conn),
+            next: AtomicU32::new(1),
+            open_order: Mutex::new(()),
+        };
         let block = b"a request head that is wider than eight bytes";
         assert!(
-            conn.open_headers(block, None, true).is_some(),
+            client.open_headers(block, None, true).is_some(),
             "the request opens"
         );
         let bytes = written

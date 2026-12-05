@@ -1849,13 +1849,13 @@ assert(#seen == 2 and seen[1] == "1:192.0.2.1" and seen[2] == "2:198.51.100.2")
             .expect("matcher global");
         lua.globals().set("ips", ips).expect("ips global");
         lua.load(
-            r#"
+            r"
 local array = { ips[1], ips[2] }
 assert(matcher:AnyMatch(array) == true)
 assert(matcher:Matches({ ips[1] }) == true)
 local kept, rest = matcher:FilterIPs(array)
 assert(kept ~= nil and rest ~= nil)
-"#,
+",
         )
         .exec()
         .expect("accepts an array of IP userdata");
