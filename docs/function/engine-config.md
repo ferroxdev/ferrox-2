@@ -1,7 +1,7 @@
 # Config formats and lint
 
 <!-- scope:begin -->
-- paths: -
+- paths: crates/ferrox-app/src/sockopt.rs
 - symbols: strip_jsonc, order_by_priority, source_format, config_text, strict_json, fakedns
 <!-- scope:end -->
 
