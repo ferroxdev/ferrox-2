@@ -88,7 +88,7 @@ pub fn build_lane(
         "settings": {"auth": "noauth", "udp": true}
     })];
     if settings.tun {
-        inbounds.push(tun_inbound(&settings.tun_exclude));
+        inbounds.push(tun_inbound(&settings.tun_exclude, tun_mtu(settings)));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
     if let Some(port) = hidden_port {
@@ -862,7 +862,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
         "settings": {"auth": "noauth", "udp": true}
     })];
     if settings.tun {
-        inbounds.push(tun_inbound(&settings.tun_exclude));
+        inbounds.push(tun_inbound(&settings.tun_exclude, tun_mtu(settings)));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
     let mut document = json!({
@@ -977,10 +977,22 @@ fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
     out
 }
 
-fn tun_inbound(exclude: &[String]) -> Value {
+const DEFAULT_TUN_MTU: u16 = 1500;
+const MIN_TUN_MTU: u16 = 576;
+const MAX_TUN_MTU: u16 = 9000;
+
+fn tun_mtu(settings: &Settings) -> u16 {
+    if settings.tun_mtu == 0 {
+        DEFAULT_TUN_MTU
+    } else {
+        settings.tun_mtu.clamp(MIN_TUN_MTU, MAX_TUN_MTU)
+    }
+}
+
+fn tun_inbound(exclude: &[String], mtu: u16) -> Value {
     let mut settings = json!({
         "name": "",
-        "mtu": 1500,
+        "mtu": mtu,
         "address": ["10.0.0.1/24", "fc00::1/64"],
         "auto_route": true,
         "stack": "gvisor"
@@ -1116,7 +1128,7 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
             "address": ["10.0.0.1/24", "fc00::1/64"],
             "auto_route": true,
             "stack": "gvisor",
-            "mtu": 1500,
+            "mtu": tun_mtu(settings),
             "route_exclude_address": settings.tun_exclude
         }));
     }
@@ -1585,6 +1597,50 @@ mod tests {
         assert_eq!(
             value["inbounds"][1]["settings"]["route_exclude_address"][0],
             "192.168.1.0/24"
+        );
+    }
+
+    #[test]
+    fn the_tun_mtu_is_clamped_to_the_reference_range() {
+        let mut settings = settings();
+        settings.tun = true;
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let inbound_mtu = |settings: &Settings| -> u64 {
+            let config = build_lane(&lane, settings, 1000).expect("lane config");
+            let value: Value = serde_json::from_str(&config.json).expect("json");
+            value["inbounds"][1]["settings"]["mtu"]
+                .as_u64()
+                .expect("mtu")
+        };
+        assert_eq!(inbound_mtu(&settings), u64::from(DEFAULT_TUN_MTU));
+        settings.tun_mtu = 575;
+        assert_eq!(inbound_mtu(&settings), u64::from(MIN_TUN_MTU));
+        settings.tun_mtu = 576;
+        assert_eq!(inbound_mtu(&settings), 576);
+        settings.tun_mtu = 9000;
+        assert_eq!(inbound_mtu(&settings), 9000);
+        settings.tun_mtu = 9001;
+        assert_eq!(inbound_mtu(&settings), u64::from(MAX_TUN_MTU));
+    }
+
+    #[test]
+    fn the_singbox_tun_inbound_carries_the_named_mtu() {
+        let mut settings = settings();
+        settings.tun = true;
+        settings.tun_mtu = 1280;
+        let outbound =
+            serde_json::json!({"type": "socks", "server": "192.0.2.1", "server_port": 1080});
+        assert_eq!(
+            singbox_document(&outbound, &settings, 1000)["inbounds"][1]["mtu"].as_u64(),
+            Some(1280)
+        );
+        settings.tun_mtu = 9001;
+        assert_eq!(
+            singbox_document(&outbound, &settings, 1000)["inbounds"][1]["mtu"].as_u64(),
+            Some(MAX_TUN_MTU.into())
         );
     }
 

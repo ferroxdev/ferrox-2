@@ -133,6 +133,9 @@ const ICMPV6_ECHO_REQUEST: u8 = 128;
 /// A path-MTU report carries no usable MTU below the version's smallest link, and no TCP segment is worth less than this.
 const IPV4_SMALLEST_MTU: u32 = 576;
 const IPV6_SMALLEST_MTU: u32 = 1280;
+/// The reference's named-MTU window; an automatic value keeps `DEFAULT_MTU`.
+const MIN_MTU: usize = 576;
+const MAX_MTU: usize = 9000;
 const SMALLEST_MSS: u32 = 48;
 #[cfg(all(test, unix))]
 const ICMP_ECHO_REPLY: u8 = 0;
@@ -227,7 +230,9 @@ impl Spec {
         );
         Self {
             name,
-            mtu: mtu.filter(|m| *m > 0).unwrap_or(DEFAULT_MTU),
+            mtu: mtu
+                .filter(|m| *m > 0)
+                .map_or(DEFAULT_MTU, |m| m.clamp(MIN_MTU, MAX_MTU)),
             addresses: vec![(address, prefix)],
             queues: queues.unwrap_or_else(default_queues),
             udp_idle: budgets::udp_idle(),
@@ -371,12 +376,6 @@ impl Spec {
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
-        if self.mtu > usize::from(u16::MAX) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("tun mtu {} exceeds 65535", self.mtu),
-            ));
-        }
         for (address, prefix) in &self.addresses {
             let max_prefix = if address.is_ipv6() { 128 } else { 32 };
             if *prefix > max_prefix {
@@ -3899,11 +3898,6 @@ mod tests {
         let spec = Spec::with(None, None, Some("2001:db8::1".parse().unwrap()), None, None);
         assert_eq!(spec.prefix(), 64);
         assert!(
-            Spec::with(None, Some(65_536), None, None, None)
-                .validate()
-                .is_err()
-        );
-        assert!(
             Spec::with(None, None, None, Some(33), None)
                 .validate()
                 .is_err()
@@ -3923,6 +3917,18 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_named_mtu_is_clamped_to_the_reference_range() {
+        assert_eq!(Spec::new(None, None).mtu(), DEFAULT_MTU);
+        assert_eq!(Spec::new(None, Some(0)).mtu(), DEFAULT_MTU);
+        assert_eq!(Spec::new(None, Some(575)).mtu(), MIN_MTU);
+        assert_eq!(Spec::new(None, Some(576)).mtu(), MIN_MTU);
+        assert_eq!(Spec::new(None, Some(9000)).mtu(), MAX_MTU);
+        assert_eq!(Spec::new(None, Some(9001)).mtu(), MAX_MTU);
+        assert_eq!(Spec::new(None, Some(65_536)).mtu(), MAX_MTU);
+        assert!(Spec::new(None, Some(65_536)).validate().is_ok());
     }
 
     #[cfg(unix)]
