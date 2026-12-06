@@ -625,19 +625,17 @@ impl Tunnel {
     /// Run the timers: retry a handshake, abandon one that outlived the
     /// attempt budget, expire a session, or send a keepalive.
     pub fn poll(&mut self, now: u64, out: &mut Vec<Event>) {
-        if self.handshake.is_some() {
-            if now.saturating_sub(self.handshake_sent) >= REKEY_TIMEOUT {
-                if now.saturating_sub(self.handshake_started) >= HANDSHAKE_ATTEMPT {
-                    self.handshake = None;
-                    self.pending_mac1 = None;
-                    self.queue.clear();
-                    self.queued_bytes = 0;
-                } else {
-                    let started = self.handshake_started;
-                    self.handshake = None;
-                    if self.initiate(now, out) {
-                        self.handshake_started = started;
-                    }
+        if self.handshake.is_some() && now.saturating_sub(self.handshake_sent) >= REKEY_TIMEOUT {
+            if now.saturating_sub(self.handshake_started) >= HANDSHAKE_ATTEMPT {
+                self.handshake = None;
+                self.pending_mac1 = None;
+                self.queue.clear();
+                self.queued_bytes = 0;
+            } else {
+                let started = self.handshake_started;
+                self.handshake = None;
+                if self.initiate(now, out) {
+                    self.handshake_started = started;
                 }
             }
         }
@@ -898,7 +896,7 @@ mod tests {
         let (mut alice, mut bob) = establish(0);
         let mut out = Vec::new();
         alice.send(NOW + 3, b"payload", &mut out);
-        let record = packet(&out);
+        let mut record = packet(&out);
         let encrypted = record.clone();
         let mut first = Vec::new();
         bob.receive(NOW + 4, ALICE.parse().unwrap(), &mut record, &mut first);
@@ -1055,7 +1053,7 @@ mod tests {
         assert!(matches!(&received[0], Event::Data(payload) if payload == b"before"));
         let mut after = Vec::new();
         alice.send(NOW + 6 + REKEY_AFTER, b"after", &mut after);
-        let record = packet(&after);
+        let mut record = packet(&after);
         let encrypted = record.clone();
         let mut made = Vec::new();
         bob.receive(
