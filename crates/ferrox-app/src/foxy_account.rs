@@ -589,6 +589,7 @@ fn chunk_size(line: &str) -> Result<usize, Failure> {
     if size.is_empty() {
         return Err(Failure::Frame);
     }
+    let fast = size.len() <= usize::BITS as usize / 4;
     let mut value = 0usize;
     for byte in size.bytes() {
         let digit = match byte {
@@ -597,7 +598,7 @@ fn chunk_size(line: &str) -> Result<usize, Failure> {
             b'A'..=b'F' => usize::from(byte - b'A') + 10,
             _ => return usize::from_str_radix(size, 16).map_err(|_| Failure::Frame),
         };
-        if size.len() <= usize::BITS as usize / 4 {
+        if fast {
             value = (value << 4) | digit;
         } else {
             value = value
@@ -1824,14 +1825,36 @@ fn is_padding(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}')
 }
 
+const fn identity_table() -> [u8; 256] {
+    let mut table = [0xff; 256];
+    let mut byte = 0u8;
+    loop {
+        if !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            table[byte as usize] = if matches!(byte, b'A'..=b'Z') {
+                byte + 32
+            } else {
+                byte
+            };
+        }
+        if byte == u8::MAX {
+            break;
+        }
+        byte += 1;
+    }
+    table
+}
+
+static IDENTITY_TABLE: [u8; 256] = identity_table();
+
 /// The identity as `FxA` accepts it: padding removed wherever it sits, then lower-cased to the form the stretch salt and the login body must agree on.
 #[must_use]
 fn normalize_identity(email: &str) -> String {
     if email.is_ascii() {
         let mut out = String::with_capacity(email.len());
         for byte in email.bytes() {
-            if !byte.is_ascii_whitespace() {
-                out.push(char::from(byte.to_ascii_lowercase()));
+            let mapped = IDENTITY_TABLE[usize::from(byte)];
+            if mapped != 0xff {
+                out.push(char::from(mapped));
             }
         }
         return out;
@@ -5475,7 +5498,8 @@ mod math_order_cost {
     #[inline(never)]
     fn url_fast(rounds: usize) -> usize {
         let endpoint = endpoint();
-        let path = url_path();
+        let mut path = url_path();
+        path.replace_range(..1, "!");
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(black_box(endpoint.url(black_box(path.as_str())).len()));

@@ -5865,6 +5865,7 @@ fn chunk_length(line: &str) -> Option<usize> {
     if size.is_empty() {
         return None;
     }
+    let fast = size.len() <= usize::BITS as usize / 4;
     let mut value = 0usize;
     for byte in size.bytes() {
         let digit = match byte {
@@ -5873,7 +5874,7 @@ fn chunk_length(line: &str) -> Option<usize> {
             b'A'..=b'F' => usize::from(byte - b'A') + 10,
             _ => return usize::from_str_radix(size, 16).ok(),
         };
-        if size.len() <= usize::BITS as usize / 4 {
+        if fast {
             value = (value << 4) | digit;
         } else {
             value = value.checked_mul(16)?.checked_add(digit)?;
