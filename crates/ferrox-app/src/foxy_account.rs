@@ -5177,6 +5177,7 @@ mod reply_fields {
 #[cfg(test)]
 mod math_order_cost {
     use super::*;
+    use std::fmt::Write as _;
     use std::hint::black_box;
 
     fn old_field(reply: &Reply, name: &str) -> Option<String> {
@@ -5244,7 +5245,7 @@ mod math_order_cost {
     fn body() -> Vec<u8> {
         let mut body = String::from("{\"a\":1,\"ca\":true,\"expires_at\":1700000000");
         for index in 0..64 {
-            body.push_str(&format!(",\"k{index}\":\"value{index}\""));
+            write!(body, ",\"k{index}\":\"value{index}\"").expect("body");
         }
         body.push_str(",\"access_token\":\"granted\"}");
         body.into_bytes()
