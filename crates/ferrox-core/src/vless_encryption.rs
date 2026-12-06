@@ -1506,8 +1506,7 @@ impl ReadSide {
             self.in_mask.apply(&mut buf[..n], false);
             return Ok(n);
         }
-        // Fill the caller's window across records: one record per read handed a relay a
-        // window of 8 KiB pieces, eight reads and writes per 64 KiB batch the writer sealed.
+        // Fill across records: one record per read fed a relay 8 KiB pieces.
         let mut filled = 0;
         while filled < buf.len() {
             if self.plain_from >= self.plain_to {
@@ -2648,10 +2647,12 @@ mod tests {
         let mut got = Vec::new();
         let mut buf = [0u8; 13];
         for &size in SIZES {
-            while got.len() < size {
-                let n = stream.read(&mut buf).unwrap();
-                assert!(n > 0, "a record of {size} ended {} octets in", got.len());
-                got.extend_from_slice(&buf[..n]);
+            let mut left = size;
+            while left > 0 {
+                let take = left.min(buf.len());
+                stream.read_exact(&mut buf[..take]).unwrap();
+                got.extend_from_slice(&buf[..take]);
+                left -= take;
             }
             assert_eq!(got.as_slice(), body(size).as_slice(), "a record of {size}");
             got.clear();
