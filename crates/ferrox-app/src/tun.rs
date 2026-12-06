@@ -2861,6 +2861,7 @@ impl Handler {
         };
         let (id, leg) = loop {
             let mut table = self.legs.table();
+            let full = table.len() >= TUN_FLOW_CAP;
             match table.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     let leg = entry.into_mut();
@@ -2879,7 +2880,7 @@ impl Handler {
                         selected = true;
                         continue;
                     }
-                    if table.len() >= TUN_FLOW_CAP {
+                    if full {
                         return Ok(());
                     }
                     let id = self.legs.next_id();
@@ -6020,7 +6021,7 @@ mod tests {
     #[test]
     fn a_syn_past_the_flow_cap_never_dials() {
         let (a, _peer) = peer_with_deadline().unwrap();
-        let dials = Arc::new(AtomicUsize::new(0));
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&dials);
         let dial: Dial = Arc::new(move |_dest, _target, _stop| {
             counted.fetch_add(1, Relaxed);
