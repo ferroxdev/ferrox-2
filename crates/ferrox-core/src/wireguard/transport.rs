@@ -240,8 +240,7 @@ impl ReplayWindow {
                 self.seen = (self.seen << delta) | 1;
             }
             Action::Mark(offset) if offset < WINDOW_BITS => self.seen |= 1u128 << offset,
-            Action::Mark(_) => {}
-            Action::Reject => {}
+            Action::Mark(_) | Action::Reject => {}
         }
     }
 }
