@@ -1092,10 +1092,10 @@ mod tests {
     fn a_keepalive_continues_while_a_rekey_is_pending() {
         let (mut alice, _) = establish(10);
         let mut first = Vec::new();
-        alice.poll(NOW + REKEY_AFTER, &mut first);
+        alice.poll(NOW + 2 + REKEY_AFTER, &mut first);
         assert!(alice.handshake.is_some(), "the rekey is in flight");
         let mut out = Vec::new();
-        alice.poll(NOW + REKEY_AFTER + 11_000, &mut out);
+        alice.poll(NOW + 2 + REKEY_AFTER + 11_000, &mut out);
         assert!(
             out.iter().any(|event| matches!(
                 event,

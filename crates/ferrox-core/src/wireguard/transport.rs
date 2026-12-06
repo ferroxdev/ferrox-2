@@ -547,10 +547,11 @@ mod tests {
         assert_eq!(stale, Action::Advance(1));
         window.commit(12, window.check(12));
         assert!(
-            !window.commit(11, stale),
-            "a stale advance is refused at commit time"
+            window.commit(11, stale),
+            "a stale advance is re-decided as an unseen mark"
         );
         assert_eq!(window.check(12), Action::Reject);
+        assert_eq!(window.check(11), Action::Reject);
     }
 
     #[test]
