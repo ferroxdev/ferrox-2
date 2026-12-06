@@ -28,6 +28,8 @@ const VERSION: u32 = 2;
 const HEADER: usize = 7;
 const MAX_FRAME: usize = 0xffff;
 const PADDING_LIMIT: usize = 1 << 20;
+const WASTE_BATCH: usize = 16;
+static ZEROS: [u8; MAX_FRAME] = [0; MAX_FRAME];
 const PASSWORD_LEN: usize = 32;
 const POLL: Duration = Duration::from_millis(100);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -473,9 +475,28 @@ impl Shared {
             self.send_padding.store(false, Ordering::Relaxed);
             return packet;
         }
+        let mut steps = padding.steps(count).peekable();
+        let mut pending = None;
+        if let Some(PaddingSize::Bytes(size)) = steps.peek()
+            && packet.len() <= *size
+        {
+            let size = *size;
+            steps.next();
+            if steps.peek().is_none() {
+                let mut out = packet;
+                let mut remaining = size - out.len();
+                while remaining > HEADER {
+                    let waste = (remaining - HEADER).min(MAX_FRAME);
+                    push_waste(&mut out, waste);
+                    remaining -= HEADER + waste;
+                }
+                return out;
+            }
+            pending = Some(PaddingSize::Bytes(size));
+        }
         let mut out = Vec::new();
         let mut data = packet.as_slice();
-        for size in padding.steps(count) {
+        for size in pending.into_iter().chain(steps) {
             let size = match size {
                 PaddingSize::Check => {
                     if data.is_empty() {
@@ -491,31 +512,30 @@ impl Shared {
                 continue;
             }
             let payload = data;
-            let records = size.div_ceil(MAX_FRAME);
-            let mut record = Vec::with_capacity(size + records * HEADER);
+            let start = out.len();
             if payload.is_empty() {
                 let mut remaining = size;
                 while remaining > 0 {
                     let waste = remaining.min(MAX_FRAME);
-                    push_waste(&mut record, waste);
+                    push_waste(&mut out, waste);
                     remaining -= waste;
                 }
             } else {
-                record.extend_from_slice(payload);
-                let mut remaining = size.saturating_sub(record.len());
+                out.extend_from_slice(payload);
+                let mut remaining = size.saturating_sub(out.len() - start);
                 while remaining > HEADER {
                     let waste = (remaining - HEADER).min(MAX_FRAME);
-                    push_waste(&mut record, waste);
+                    push_waste(&mut out, waste);
                     remaining -= HEADER + waste;
                 }
             }
             // A peer controls the step list, so one packet's retained padding is capped; the payload that follows is never dropped.
-            if out.len().saturating_add(record.len()) > PADDING_LIMIT {
+            if out.len() > PADDING_LIMIT {
+                out.truncate(start);
                 out.extend_from_slice(payload);
                 data = &[];
                 break;
             }
-            out.extend_from_slice(&record);
             if !payload.is_empty() {
                 data = &[];
             }
@@ -586,26 +606,13 @@ impl Shared {
                 data = &data[size..];
                 continue;
             }
-            let records = size.div_ceil(MAX_FRAME);
-            let mut record = Vec::with_capacity(size + records * HEADER);
             if data.is_empty() {
-                let mut remaining = size;
-                while remaining > 0 {
-                    let waste = remaining.min(MAX_FRAME);
-                    push_waste(&mut record, waste);
-                    remaining -= waste;
-                }
+                write_padded(&mut **writer, &[], size, true)?;
             } else {
-                record.extend_from_slice(data);
+                let remaining = size - data.len();
+                write_padded(&mut **writer, data, remaining, false)?;
                 data = &[];
-                let mut remaining = size.saturating_sub(record.len());
-                while remaining > HEADER {
-                    let waste = (remaining - HEADER).min(MAX_FRAME);
-                    push_waste(&mut record, waste);
-                    remaining -= HEADER + waste;
-                }
             }
-            writer.write_all(&record)?;
         }
         if !data.is_empty() {
             writer.write_all(data)?;
@@ -1680,12 +1687,17 @@ fn frame_bytes(command: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
-    let length = payload.len();
+fn frame_header(command: u8, stream: u32, length: usize) -> [u8; HEADER] {
     let mut head = [0u8; HEADER];
     head[0] = command;
     head[1..5].copy_from_slice(&stream.to_be_bytes());
     head[5..7].copy_from_slice(&(length as u16).to_be_bytes());
+    head
+}
+
+fn push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
+    let length = payload.len();
+    let head = frame_header(command, stream, length);
     out.reserve(HEADER + length);
     let at = out.len();
     // SAFETY: the reservation leaves room for the header and payload, and both copies stay inside it.
@@ -1703,11 +1715,60 @@ fn push_waste(out: &mut Vec<u8>, len: usize) {
 }
 
 fn push_header(out: &mut Vec<u8>, command: u8, stream: u32, length: usize) {
-    let mut head = [0u8; HEADER];
-    head[0] = command;
-    head[1..5].copy_from_slice(&stream.to_be_bytes());
-    head[5..7].copy_from_slice(&(length as u16).to_be_bytes());
-    out.extend_from_slice(&head);
+    out.extend_from_slice(&frame_header(command, stream, length));
+}
+
+fn write_padded(
+    writer: &mut dyn crate::proxy::FrameWrite,
+    payload: &[u8],
+    mut remaining: usize,
+    empty: bool,
+) -> std::io::Result<()> {
+    let mut payload = payload;
+    loop {
+        let mut heads = [[0u8; HEADER]; WASTE_BATCH];
+        let mut wastes = [0usize; WASTE_BATCH];
+        let mut count = 0;
+        if empty {
+            while remaining > 0 && count < WASTE_BATCH {
+                let waste = remaining.min(MAX_FRAME);
+                heads[count] = frame_header(WASTE, 0, waste);
+                wastes[count] = waste;
+                remaining -= waste;
+                count += 1;
+            }
+        } else {
+            while remaining > HEADER && count < WASTE_BATCH {
+                let waste = (remaining - HEADER).min(MAX_FRAME);
+                heads[count] = frame_header(WASTE, 0, waste);
+                wastes[count] = waste;
+                remaining -= HEADER + waste;
+                count += 1;
+            }
+        }
+        let mut parts: [&[u8]; 1 + 2 * WASTE_BATCH] = [&[]; 1 + 2 * WASTE_BATCH];
+        let mut at = 0;
+        if !payload.is_empty() {
+            parts[0] = payload;
+            at = 1;
+            payload = &[];
+        }
+        for index in 0..count {
+            parts[at] = &heads[index];
+            parts[at + 1] = &ZEROS[..wastes[index]];
+            at += 2;
+        }
+        if at == 0 {
+            break;
+        }
+        if !writer.write_slices(&parts[..at]) {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        if (empty && remaining == 0) || (!empty && remaining <= HEADER) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn read_frame(reader: &mut dyn Read, alive: &AtomicBool) -> std::io::Result<Option<Frame>> {
@@ -2242,6 +2303,199 @@ mod tests {
         assert_eq!(bytes[10], WASTE);
         assert_eq!(u16::from_be_bytes([bytes[15], bytes[16]]), 83);
         assert!(bytes[17..].iter().all(|byte| *byte == 0));
+    }
+
+    #[inline(never)]
+    fn padded_old(shared: &Shared, packet: Vec<u8>) -> Vec<u8> {
+        if !shared.send_padding.load(Ordering::Relaxed) {
+            return packet;
+        }
+        let count = shared.packet_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let padding = {
+            let held = shared
+                .padding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(&held)
+        };
+        if count >= padding.stop {
+            shared.send_padding.store(false, Ordering::Relaxed);
+            return packet;
+        }
+        let mut out = Vec::new();
+        let mut data = packet.as_slice();
+        for size in padding.steps(count) {
+            let size = match size {
+                PaddingSize::Check => {
+                    if data.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                PaddingSize::Bytes(size) => size,
+            };
+            if data.len() > size {
+                out.extend_from_slice(&data[..size]);
+                data = &data[size..];
+                continue;
+            }
+            let payload = data;
+            let start = out.len();
+            if payload.is_empty() {
+                let mut remaining = size;
+                while remaining > 0 {
+                    let waste = remaining.min(MAX_FRAME);
+                    push_waste(&mut out, waste);
+                    remaining -= waste;
+                }
+            } else {
+                out.extend_from_slice(payload);
+                let mut remaining = size.saturating_sub(out.len() - start);
+                while remaining > HEADER {
+                    let waste = (remaining - HEADER).min(MAX_FRAME);
+                    push_waste(&mut out, waste);
+                    remaining -= HEADER + waste;
+                }
+            }
+            if out.len() > PADDING_LIMIT {
+                out.truncate(start);
+                out.extend_from_slice(payload);
+                data = &[];
+                break;
+            }
+            if !payload.is_empty() {
+                data = &[];
+            }
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[inline(never)]
+    fn padded_fast(shared: &Shared, packet: Vec<u8>) -> Vec<u8> {
+        shared.encode_packet(packet)
+    }
+
+    fn padding_cost(rounds: usize, old: bool) -> usize {
+        let shared = Shared::new(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=2\n1=2048-2048").expect("parses"),
+            false,
+        );
+        let mut packet = vec![0xA5; 1024];
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            shared.packet_count.store(0, Ordering::Relaxed);
+            let out = if old {
+                padded_old(&shared, packet)
+            } else {
+                padded_fast(&shared, packet)
+            };
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+            packet = out;
+            packet.truncate(1024);
+        }
+        spent
+    }
+
+    #[test]
+    fn a_padded_packet_stays_where_it_lies() {
+        assert_eq!(padding_cost(64, true), padding_cost(64, false));
+        let old = Shared::new(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=2\n1=2048-2048").expect("parses"),
+            false,
+        );
+        let fast = Shared::new(
+            Box::new(Sink(Arc::new(Mutex::new(Vec::new())))),
+            Padding::new(b"stop=2\n1=2048-2048").expect("parses"),
+            false,
+        );
+        old.packet_count.store(0, Ordering::Relaxed);
+        fast.packet_count.store(0, Ordering::Relaxed);
+        let packet = vec![0xA5; 1024];
+        assert_eq!(
+            padded_old(&old, packet.clone()),
+            padded_fast(&fast, packet),
+            "the appended record is the same bytes"
+        );
+    }
+
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::hint::black_box(buf);
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::proxy::FrameWrite for Count {
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            std::hint::black_box(parts);
+            self.0 += parts.iter().map(|part| part.len()).sum::<usize>();
+            true
+        }
+    }
+
+    #[inline(never)]
+    fn write_record_old(
+        writer: &mut dyn crate::proxy::FrameWrite,
+        payload: &[u8],
+        mut remaining: usize,
+    ) -> std::io::Result<()> {
+        let mut record = Vec::with_capacity(payload.len() + remaining + 64);
+        record.extend_from_slice(payload);
+        while remaining > HEADER {
+            let waste = (remaining - HEADER).min(MAX_FRAME);
+            push_waste(&mut record, waste);
+            remaining -= HEADER + waste;
+        }
+        writer.write_all(&record)
+    }
+
+    #[inline(never)]
+    fn write_record_fast(rounds: usize) -> usize {
+        let payload = vec![0xA5; 1400];
+        let mut sink = Count::default();
+        for _ in 0..rounds {
+            super::write_padded(&mut sink, &payload, 648, false).expect("writes");
+        }
+        sink.0
+    }
+
+    #[inline(never)]
+    fn write_record_slow(rounds: usize) -> usize {
+        let payload = vec![0xA5; 1400];
+        let mut sink = Count::default();
+        for _ in 0..rounds {
+            write_record_old(&mut sink, &payload, 648).expect("writes");
+        }
+        sink.0
+    }
+
+    #[test]
+    fn a_padded_write_does_not_stage_the_payload() {
+        assert_eq!(write_record_fast(64), write_record_slow(64));
+        let payload = vec![0xA5; 1400];
+        let mut sink = Count::default();
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            super::write_padded(&mut sink, &payload, 648, false).expect("writes");
+        });
+        assert_eq!(
+            counts.allocs, 0,
+            "the waste frames are written where they lie"
+        );
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            write_record_old(&mut sink, &payload, 648).expect("writes");
+        });
+        assert_eq!(counts.allocs, 1, "the old record staged the payload");
     }
 
     #[test]

@@ -2552,6 +2552,9 @@ pub(crate) fn parse_target(address: &str) -> io::Result<Target> {
         }
         return Ok(Target::Unix(PathBuf::from(rest)));
     }
+    if let Ok(address) = address.parse::<SocketAddr>() {
+        return Ok(Target::Ip(address));
+    }
     let mut addrs = address.to_socket_addrs()?;
     addrs
         .next()
@@ -7071,5 +7074,44 @@ mod userinfo_cost {
             read_proxy(proxy_v2(0x20, 0x12, &[])).expect("a local header"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod parse_target_cost {
+    use super::Target;
+    use std::net::ToSocketAddrs as _;
+
+    #[inline(never)]
+    fn fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            if let Ok(Target::Ip(address)) = super::parse_target(std::hint::black_box(text)) {
+                total = total.wrapping_add(usize::from(address.port()));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            if let Some(address) = std::hint::black_box(text)
+                .to_socket_addrs()
+                .expect("resolves")
+                .next()
+            {
+                total = total.wrapping_add(usize::from(address.port()));
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_numeric_address_costs_the_parse() {
+        for text in ["127.0.0.1:443", "[2001:db8::1]:443"] {
+            assert_eq!(fast(text, 4), old(text, 4));
+        }
     }
 }

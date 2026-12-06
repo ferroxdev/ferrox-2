@@ -512,11 +512,18 @@ fn parse_uot_addr_buf(buf: &[u8]) -> std::io::Result<Option<(Destination, usize)
     )))
 }
 
+struct ParsedUot {
+    target: Destination,
+    start: usize,
+    end: usize,
+    used: usize,
+}
+
 fn parse_uot_packet(
     buf: &[u8],
     connect: bool,
     fixed: Option<&Destination>,
-) -> std::io::Result<Option<(Destination, Vec<u8>, usize)>> {
+) -> std::io::Result<Option<ParsedUot>> {
     let (target, used) = if connect {
         let target = fixed
             .cloned()
@@ -536,7 +543,12 @@ fn parse_uot_packet(
     if buf.len() < end {
         return Ok(None);
     }
-    Ok(Some((target, buf[used + 2..end].to_vec(), end)))
+    Ok(Some(ParsedUot {
+        target,
+        start: used + 2,
+        end,
+        used: end,
+    }))
 }
 
 /// A `UoT` reader that keeps the bytes it has already taken: a non-blocking stream may return
@@ -548,17 +560,15 @@ struct UotPacketReader {
 }
 
 impl UotPacketReader {
-    fn next<R: Read + ?Sized>(
+    fn poll<R: Read + ?Sized>(
         &mut self,
         stream: &mut R,
         connect: bool,
         fixed: Option<&Destination>,
-    ) -> std::io::Result<Option<(Destination, Vec<u8>)>> {
+    ) -> std::io::Result<Option<ParsedUot>> {
         loop {
-            if let Some((target, payload, used)) = parse_uot_packet(&self.buf, connect, fixed)? {
-                self.buf.drain(..used);
-                self.init = self.init.saturating_sub(used);
-                return Ok(Some((target, payload)));
+            if let Some(packet) = parse_uot_packet(&self.buf, connect, fixed)? {
+                return Ok(Some(packet));
             }
             if self.buf.len() > 70_000 {
                 return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
@@ -591,9 +601,64 @@ impl UotPacketReader {
             }
         }
     }
+
+    fn consume(&mut self, used: usize) {
+        self.buf.drain(..used);
+        self.init = self.init.saturating_sub(used);
+    }
+
+    #[cfg(test)]
+    fn next<R: Read + ?Sized>(
+        &mut self,
+        stream: &mut R,
+        connect: bool,
+        fixed: Option<&Destination>,
+    ) -> std::io::Result<Option<(Destination, Vec<u8>)>> {
+        let Some(packet) = self.poll(stream, connect, fixed)? else {
+            return Ok(None);
+        };
+        let payload = self.buf[packet.start..packet.end].to_vec();
+        self.consume(packet.used);
+        Ok(Some((packet.target, payload)))
+    }
+
+    fn next_with<R: Read + ?Sized>(
+        &mut self,
+        stream: &mut R,
+        connect: bool,
+        fixed: Option<&Destination>,
+        mut take: impl FnMut(&Destination, &[u8]),
+    ) -> std::io::Result<Option<Destination>> {
+        let Some(packet) = self.poll(stream, connect, fixed)? else {
+            return Ok(None);
+        };
+        take(&packet.target, &self.buf[packet.start..packet.end]);
+        self.consume(packet.used);
+        Ok(Some(packet.target))
+    }
+
+    fn next_frame_into<R: Read + ?Sized>(
+        &mut self,
+        stream: &mut R,
+        connect: bool,
+        fixed: Option<&Destination>,
+        frame: &mut Vec<u8>,
+    ) -> std::io::Result<Option<Destination>> {
+        let Some(packet) = self.poll(stream, connect, fixed)? else {
+            return Ok(None);
+        };
+        frame.clear();
+        frame.extend_from_slice(&[0, 0, 0]);
+        packet.target.push_addr(frame, 4, 3);
+        frame.extend_from_slice(&packet.target.port().to_be_bytes());
+        frame.extend_from_slice(&self.buf[packet.start..packet.end]);
+        self.consume(packet.used);
+        Ok(Some(packet.target))
+    }
 }
 
 /// A `UoT` datagram as the SOCKS5 UDP frame a client on this side expects, address kept as the name it was.
+#[cfg(test)]
 fn uot_socks_frame(target: &Destination, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(5 + target.addr_len() + payload.len());
     frame.extend_from_slice(&[0, 0, 0]);
@@ -788,32 +853,33 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8) {
                 if reader_done.load(Ordering::SeqCst) {
                     break;
                 }
-                let packet = match packets.next(&mut reader, connect, fixed.as_ref()) {
-                    Ok(Some(packet)) => packet,
+                let read =
+                    packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
+                        let Some(target) = fixed_peer.or_else(|| match target {
+                            Destination::Address(address) => Some(*address),
+                            Destination::Name(host, port) => proxy::resolve_outbound(host, *port),
+                        }) else {
+                            return;
+                        };
+                        let socket = if target.is_ipv4() {
+                            send4.as_ref()
+                        } else {
+                            send6.as_ref()
+                        };
+                        if let Some(socket) = socket {
+                            send_uot_udp(socket, payload, target, send_connected);
+                        }
+                    });
+                match read {
+                    Ok(Some(_)) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(crate::budgets::RELAY_POLL);
-                        continue;
                     }
                     Ok(None) => break,
                     Err(_) => {
                         reader_failed.store(true, Ordering::SeqCst);
                         break;
                     }
-                };
-                let (target, payload) = packet;
-                let Some(target) = fixed_peer.or_else(|| match &target {
-                    Destination::Address(address) => Some(*address),
-                    Destination::Name(host, port) => proxy::resolve_outbound(host, *port),
-                }) else {
-                    continue;
-                };
-                let socket = if target.is_ipv4() {
-                    send4.as_ref()
-                } else {
-                    send6.as_ref()
-                };
-                if let Some(socket) = socket {
-                    send_uot_udp(socket, &payload, target, send_connected);
                 }
             }
             reader_done.store(true, Ordering::SeqCst);
@@ -879,18 +945,16 @@ fn uot_out_reader(
     done: Arc<AtomicBool>,
 ) {
     let mut packets = UotPacketReader::default();
+    let mut frame = Vec::new();
     while !done.load(Ordering::Relaxed) {
-        let packet = match packets.next(&mut stream, connect, Some(&target)) {
-            Ok(Some(packet)) => packet,
+        match packets.next_frame_into(&mut stream, connect, Some(&target), &mut frame) {
+            Ok(Some(_)) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(crate::budgets::RELAY_POLL);
                 continue;
             }
             Ok(None) | Err(_) => break,
-        };
-        let (from, payload) = packet;
-        let destination = if connect { target.clone() } else { from };
-        let frame = uot_socks_frame(&destination, &payload);
+        }
         if let Err(error) = relay.send_to(&frame, client)
             && !crate::tun_stack::refused(&error)
         {
@@ -4203,6 +4267,174 @@ mod tests {
             before.allocs >= 2,
             "the old capacity left the length one byte over"
         );
+    }
+
+    struct Again {
+        bytes: Vec<u8>,
+        at: usize,
+    }
+
+    impl std::io::Read for Again {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut wrote = 0;
+            while wrote < buf.len() {
+                let take = (self.bytes.len() - self.at).min(buf.len() - wrote);
+                buf[wrote..wrote + take].copy_from_slice(&self.bytes[self.at..self.at + take]);
+                wrote += take;
+                self.at += take;
+                if self.at == self.bytes.len() {
+                    self.at = 0;
+                }
+            }
+            Ok(wrote)
+        }
+    }
+
+    fn uot_wire(payload: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8, 192, 0, 2, 1, 0, 53];
+        bytes.extend_from_slice(&u16::try_from(payload).expect("payload").to_be_bytes());
+        bytes.resize(bytes.len() + payload, 0xAB);
+        bytes
+    }
+
+    #[inline(never)]
+    fn uot_frame_old(rounds: usize) -> usize {
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            let (target, payload) = packets
+                .next(&mut stream, false, None)
+                .expect("read")
+                .expect("packet");
+            let frame = uot_socks_frame(&target, &payload);
+            spent = spent.wrapping_add(std::hint::black_box(frame.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn uot_frame_fast(rounds: usize) -> usize {
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        let mut frame = Vec::new();
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            packets
+                .next_frame_into(&mut stream, false, None, &mut frame)
+                .expect("read")
+                .expect("packet");
+            spent = spent.wrapping_add(std::hint::black_box(frame.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn uot_borrow_old(rounds: usize) -> usize {
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            let (target, payload) = packets
+                .next(&mut stream, false, None)
+                .expect("read")
+                .expect("packet");
+            spent = spent.wrapping_add(std::hint::black_box(target.addr_len() + payload.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
+    fn uot_borrow_fast(rounds: usize) -> usize {
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            packets
+                .next_with(&mut stream, false, None, |target, payload| {
+                    spent =
+                        spent.wrapping_add(std::hint::black_box(target.addr_len() + payload.len()));
+                })
+                .expect("read")
+                .expect("packet");
+        }
+        spent
+    }
+
+    #[test]
+    fn a_uot_frame_lands_in_the_reused_buffer() {
+        assert_eq!(uot_frame_old(64), uot_frame_fast(64));
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        let mut frame = Vec::new();
+        for _ in 0..4 {
+            packets
+                .next_frame_into(&mut stream, false, None, &mut frame)
+                .expect("read")
+                .expect("packet");
+        }
+        let base = frame.as_ptr();
+        let capacity = frame.capacity();
+        for _ in 0..64 {
+            packets
+                .next_frame_into(&mut stream, false, None, &mut frame)
+                .expect("read")
+                .expect("packet");
+        }
+        assert_eq!(frame.as_ptr(), base, "the frame did not move");
+        assert_eq!(frame.capacity(), capacity, "and did not grow");
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            packets
+                .next_frame_into(&mut stream, false, None, &mut frame)
+                .expect("read")
+                .expect("packet");
+        });
+        assert_eq!(counts.allocs, 0, "a framed datagram allocates nothing");
+    }
+
+    #[test]
+    fn a_uot_payload_is_sent_where_it_lies() {
+        assert_eq!(uot_borrow_old(64), uot_borrow_fast(64));
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        for _ in 0..4 {
+            packets
+                .next_with(&mut stream, false, None, |_, payload| {
+                    std::hint::black_box(payload.len());
+                })
+                .expect("read")
+                .expect("packet");
+        }
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            packets
+                .next_with(&mut stream, false, None, |_, payload| {
+                    std::hint::black_box(payload.len());
+                })
+                .expect("read")
+                .expect("packet");
+        });
+        assert_eq!(counts.allocs, 0, "a borrowed datagram allocates nothing");
     }
 
     #[test]
