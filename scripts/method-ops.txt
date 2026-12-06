@@ -635,8 +635,6 @@ dns-outbound  dns::action_cost::the_action_name_costs_its_comparison  ferrox_cor
 dns-outbound  dns::action_cost::the_action_name_costs_its_comparison  ferrox_core::dns::action_cost::old
 http-proxy  proxy::request_path_cost::the_get_path_costs_the_line_walk  ferrox_app::proxy::request_path_cost::fast
 http-proxy  proxy::request_path_cost::the_get_path_costs_the_line_walk  ferrox_app::proxy::request_path_cost::old
-naive  naive::padding_header_cost::the_padding_header_costs_the_string_it_builds  ferrox_app::naive::padding_header_cost::fast
-naive  naive::padding_header_cost::the_padding_header_costs_the_string_it_builds  ferrox_app::naive::padding_header_cost::old
 anytls  anytls::tests::a_padded_packet_stays_where_it_lies  ferrox_app::anytls::tests::padded_fast
 anytls  anytls::tests::a_padded_packet_stays_where_it_lies  ferrox_app::anytls::tests::padded_old
 anytls  anytls::tests::a_padded_write_does_not_stage_the_payload  ferrox_app::anytls::tests::write_record_fast

@@ -2426,6 +2426,7 @@ mod tests {
 
     impl Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::hint::black_box(buf);
             self.0 += buf.len();
             Ok(buf.len())
         }
@@ -2437,6 +2438,7 @@ mod tests {
 
     impl crate::proxy::FrameWrite for Count {
         fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            std::hint::black_box(parts);
             self.0 += parts.iter().map(|part| part.len()).sum::<usize>();
             true
         }
