@@ -403,6 +403,9 @@ impl WebRtc {
                         }
                         let padding = usize::from(payload[0]);
                         if padding == 255 {
+                            if Instant::now() >= deadline {
+                                return Ok(None);
+                            }
                             continue;
                         }
                         if payload.len() < 1 + padding {
@@ -560,14 +563,16 @@ impl WebRtc {
             .map_err(|error| format!("psiphon webrtc timeout: {error}"))?;
         match self.socket.recv_from(&mut self.buffer) {
             Ok((length, source)) => {
-                self.peer = Some(source.ip());
                 let destination = self.local;
-                let input =
-                    Receive::new(Protocol::Udp, source, destination, &self.buffer[..length])
-                        .map_or_else(
-                            |_| Input::Timeout(Instant::now()),
-                            |receive| Input::Receive(Instant::now(), receive),
-                        );
+                let received =
+                    Receive::new(Protocol::Udp, source, destination, &self.buffer[..length]);
+                if received.is_ok() {
+                    self.peer = Some(source.ip());
+                }
+                let input = received.map_or_else(
+                    |_| Input::Timeout(Instant::now()),
+                    |receive| Input::Receive(Instant::now(), receive),
+                );
                 self.rtc
                     .handle_input(input)
                     .map_err(|error| format!("psiphon webrtc receive: {error}"))

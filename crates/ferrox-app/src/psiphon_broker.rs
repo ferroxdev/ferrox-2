@@ -1539,7 +1539,7 @@ fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
             if length > remaining {
                 return None;
             }
-            let mut items = Vec::with_capacity(length);
+            let mut items = Vec::new();
             for _ in 0..length {
                 let (item, consumed) = decode_depth(bytes.get(used..)?, depth + 1)?;
                 items.push(item);
@@ -1553,7 +1553,7 @@ fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
             if length > remaining / 2 {
                 return None;
             }
-            let mut entries = Vec::with_capacity(length);
+            let mut entries = Vec::new();
             for _ in 0..length {
                 let (key, key_len) = decode_depth(bytes.get(used..)?, depth + 1)?;
                 used += key_len;

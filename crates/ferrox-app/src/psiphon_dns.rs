@@ -791,13 +791,13 @@ impl Config {
             host.to_owned(),
             CacheEntry {
                 addresses,
-                expires: Instant::now() + ttl,
+                expires: Instant::now().checked_add(ttl).unwrap_or_else(Instant::now),
             },
         );
     }
 
-    /// Extend a live cached answer after a successful dial proves the address.
-    pub(crate) fn verify_cache_extension(&self, host: &str) {
+    /// Extend a live cached answer after a successful dial proves the address: only when the verified address is one the entry actually carries.
+    pub(crate) fn verify_cache_extension(&self, host: &str, verified: IpAddr) {
         if self.cache_extension_verified.is_zero() || host.parse::<IpAddr>().is_ok() {
             return;
         }
@@ -808,12 +808,17 @@ impl Config {
         let Some(entry) = cache.get_mut(name.as_ref()) else {
             return;
         };
+        if !entry.addresses.contains(&verified) {
+            return;
+        }
         let now = Instant::now();
         if entry.expires <= now {
             cache.remove(name.as_ref());
             return;
         }
-        let extended = now + self.cache_extension_verified;
+        let Some(extended) = now.checked_add(self.cache_extension_verified) else {
+            return;
+        };
         if entry.expires < extended {
             entry.expires = extended;
         }
@@ -2312,7 +2317,16 @@ mod tests {
             .get("psiphon.test")
             .expect("entry")
             .expires;
-        config.verify_cache_extension("psiphon.test");
+        config.verify_cache_extension("psiphon.test", IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        let unverified = config
+            .cache
+            .lock()
+            .expect("cache")
+            .get("psiphon.test")
+            .expect("entry")
+            .expires;
+        assert_eq!(unverified, before, "an unverified address does not extend");
+        config.verify_cache_extension("psiphon.test", IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
         let after = config
             .cache
             .lock()
@@ -2321,7 +2335,7 @@ mod tests {
             .expect("entry")
             .expires;
         assert!(after > before);
-        config.verify_cache_extension("203.0.113.7");
+        config.verify_cache_extension("203.0.113.7", IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
     }
 }
 

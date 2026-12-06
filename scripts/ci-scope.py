@@ -189,7 +189,8 @@ def hunk_pages(root: str, base: str, path: str,
     blobs: dict[str, str] = {}
     for side, rev in (("old", base), ("new", "HEAD")):
         out = subprocess.run(["git", "show", f"{rev}:{path}"],
-                             capture_output=True, text=True, cwd=root)
+                             capture_output=True, text=True, cwd=root,
+                             stdin=subprocess.DEVNULL, timeout=60)
         blobs[side] = out.stdout if out.returncode == 0 else ""
     for old_start, old_count, new_start, new_count in hunks:
         resolved: list[tuple[str, list[str]]] = []
@@ -252,7 +253,8 @@ def parse_diff(text: str) -> tuple[dict[str, list], dict[str, list[str]]]:
 def repo_root() -> str:
     """Return the working tree's top-level directory."""
     out = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                         capture_output=True, text=True, check=True)
+                         capture_output=True, text=True, check=True,
+                         stdin=subprocess.DEVNULL, timeout=60)
     return out.stdout.strip()
 
 
@@ -518,7 +520,8 @@ def shared_paths(changed: list[str], scopes: dict) -> list[str]:
 
 def merge_base(root: str, base: str) -> str:
     out = subprocess.run(["git", "merge-base", base, "HEAD"],
-                         capture_output=True, text=True, cwd=root)
+                         capture_output=True, text=True, cwd=root,
+                         stdin=subprocess.DEVNULL, timeout=60)
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else base
 
 
@@ -541,13 +544,15 @@ def changed_from(root: str, base: str) -> tuple[list[str], dict, dict]:
     """The changed paths, hunks and changed lines between one base and HEAD."""
     out = subprocess.run(["git", "-c", "core.quotePath=false", "diff",
                           "--name-only", f"{base}...HEAD"],
-                         capture_output=True, text=True, cwd=root)
+                         capture_output=True, text=True, cwd=root,
+                         stdin=subprocess.DEVNULL, timeout=60)
     if out.returncode != 0:
         sys.exit(f"ci-scope: git diff against {base} failed: {out.stderr.strip()}")
     paths = [line for line in out.stdout.splitlines() if line.strip()]
     detail = subprocess.run(["git", "-c", "core.quotePath=false", "diff",
                              "-U0", "--no-color", f"{base}...HEAD"],
-                            capture_output=True, text=True, cwd=root)
+                            capture_output=True, text=True, cwd=root,
+                            stdin=subprocess.DEVNULL, timeout=60)
     if detail.returncode != 0:
         sys.exit(f"ci-scope: git diff -U0 against {base} failed: "
                  f"{detail.stderr.strip()}")

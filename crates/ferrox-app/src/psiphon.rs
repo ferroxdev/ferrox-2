@@ -1956,6 +1956,7 @@ impl Inner {
                     &parameters,
                     &get[at..at + count],
                     &self.settings.conduit_protocols,
+                    &self.settings.signature_key,
                 ) {
                     Ok(entries) => {
                         for (tag, server) in get[at..at + count].iter().zip(entries) {
@@ -2061,8 +2062,12 @@ impl Inner {
         let mut entries = lock(&self.entries);
         let list = Arc::make_mut(&mut *entries);
         for encoded in &state.encoded_server_list {
-            let Some(server) = decode_entry_with(encoded, true, &self.settings.conduit_protocols)
-            else {
+            let Some(server) = decode_entry_inner(
+                encoded,
+                true,
+                &self.settings.conduit_protocols,
+                Some(&self.settings.signature_key),
+            ) else {
                 continue;
             };
             let region_available = entries_match_region(list.as_slice(), &self.settings);
@@ -9874,12 +9879,26 @@ fn decode_entry_with(
     include_inproxy: bool,
     conduit_protocols: &[String],
 ) -> Option<Server> {
+    decode_entry_inner(line, include_inproxy, conduit_protocols, None)
+}
+
+fn decode_entry_inner(
+    line: &str,
+    include_inproxy: bool,
+    conduit_protocols: &[String],
+    verify_key: Option<&str>,
+) -> Option<Server> {
     let decoded = hex_decode(line)?;
     let parts: Vec<&[u8]> = decoded.splitn(5, |byte| *byte == b' ').collect();
     if parts.len() != 5 {
         return None;
     }
-    let entry = json::parse(&String::from_utf8_lossy(parts[4])).ok()?;
+    let entry = json::parse_expanded(&String::from_utf8_lossy(parts[4]), false).ok()?;
+    if let Some(key) = verify_key.filter(|key| !key.is_empty())
+        && verify_entry_signature(&entry, key).is_err()
+    {
+        return None;
+    }
     server_from_entry_json(&entry, include_inproxy, conduit_protocols)
 }
 
@@ -11166,7 +11185,7 @@ pub(crate) fn exchange_import(settings: Option<&Json>, payload: &str) -> Result<
             &boxed[24..],
         )
         .map_err(|_| "psiphon: exchange payload did not open".to_owned())?;
-    let document = json::parse(&String::from_utf8_lossy(&plaintext))
+    let document = json::parse_expanded(&String::from_utf8_lossy(&plaintext), false)
         .map_err(|_| "psiphon: exchange payload is not JSON".to_owned())?;
     let mut entry = document
         .get("ServerEntryFields")
@@ -11264,14 +11283,14 @@ fn raw_entries(settings: &Settings) -> Vec<Json> {
 fn entry_line_json(line: &str) -> Option<Json> {
     let line = line.trim();
     if line.starts_with('{') {
-        return json::parse(line).ok();
+        return json::parse_expanded(line, false).ok();
     }
     let decoded = hex_decode(line)?;
     let parts: Vec<&[u8]> = decoded.splitn(5, |byte| *byte == b' ').collect();
     if parts.len() != 5 {
         return None;
     }
-    json::parse(&String::from_utf8_lossy(parts[4])).ok()
+    json::parse_expanded(&String::from_utf8_lossy(parts[4]), false).ok()
 }
 
 fn remove_unsigned_fields(entry: &mut Json) {
@@ -11335,7 +11354,7 @@ fn dial_parameters(settings: &Settings) -> HashMap<String, String> {
     let Ok(text) = std::fs::read_to_string(dial_parameters_path(settings)) else {
         return HashMap::new();
     };
-    let Ok(Json::Obj(entries)) = json::parse(&text) else {
+    let Ok(Json::Obj(entries)) = json::parse_expanded(&text, false) else {
         return HashMap::new();
     };
     entries
@@ -11388,7 +11407,7 @@ fn save_exchanged(settings: &Settings, entry: &Json) -> Result<(), String> {
     let mut entries = Vec::new();
     if let Ok(text) = std::fs::read_to_string(&path) {
         for line in text.lines() {
-            if let Ok(entry) = json::parse(line) {
+            if let Ok(entry) = json::parse_expanded(line, false) {
                 entries.push(entry);
             }
         }
@@ -11623,10 +11642,13 @@ pub(crate) fn unpack(body: &[u8], public_key: &str) -> Result<String, String> {
         .is_err()
         || decompressed.len() > MAX_LIST_BYTES;
     if too_large {
+        if body.len() > MAX_LIST_BYTES {
+            return Err("psiphon: server list is too large".to_owned());
+        }
         decompressed = body.to_vec();
     }
     let text = String::from_utf8_lossy(&decompressed);
-    let package = json::parse(&text)
+    let package = json::parse_expanded(&text, false)
         .map_err(|_| "psiphon: server list is not a signed package".to_owned())?;
     let data = package.get("data").and_then(Json::as_str);
     let digest = package
@@ -11961,6 +11983,7 @@ fn dsl_get(
     parameters: &Cbor,
     tags: &[DslTag],
     conduit_protocols: &[String],
+    signature_key: &str,
 ) -> Result<Vec<Option<Server>>, String> {
     let request = dsl_relayed(
         DSL_GET,
@@ -11989,8 +12012,14 @@ fn dsl_get(
     Ok(entries
         .iter()
         .map(|entry| {
-            dsl_entry_json(entry)
-                .and_then(|entry| server_from_entry_json(&entry, true, conduit_protocols))
+            dsl_entry_json(entry).and_then(|entry| {
+                if !signature_key.is_empty()
+                    && verify_entry_signature(&entry, signature_key).is_err()
+                {
+                    return None;
+                }
+                server_from_entry_json(&entry, true, conduit_protocols)
+            })
         })
         .collect())
 }

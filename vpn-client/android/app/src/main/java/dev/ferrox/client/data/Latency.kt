@@ -143,7 +143,8 @@ private fun parseHttp(url: String): HttpTarget? {
         }
     }
     if (host.isEmpty() || port !in 1..65535) return null
-    if (host.any { it.isWhitespace() || it == '/' || it == '?' || it == '#' }) return null
+    if (host.any { it.isWhitespace() || it < ' ' || it == '/' || it == '?' || it == '#' }) return null
+    if (path.any { it.isWhitespace() || it < ' ' || it == '\u007f' }) return null
     if (host.contains(':') && authority.startsWith("[") == false) return null
     return HttpTarget(host, port, path, url.startsWith("https://", true))
 }

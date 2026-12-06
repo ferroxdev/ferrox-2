@@ -17,7 +17,7 @@ thread_local! {
 }
 
 /// The source and account a front's flows are logged with until the session ends.
-pub(crate) struct FlowGuard;
+pub(crate) struct FlowGuard(Flow);
 
 /// The flow a thread is serving, carried to a thread that continues the same session.
 #[derive(Clone, Default)]
@@ -28,8 +28,13 @@ pub(crate) fn snapshot() -> Snapshot {
 }
 
 pub(crate) fn install_snapshot(snapshot: Snapshot) -> FlowGuard {
-    FLOW.with(|flow| *flow.borrow_mut() = snapshot.0);
-    FlowGuard
+    let previous = FLOW.with(|flow| {
+        let mut flow = flow.borrow_mut();
+        let previous = flow.clone();
+        *flow = snapshot.0;
+        previous
+    });
+    FlowGuard(previous)
 }
 
 pub(crate) fn flow(source: Option<SocketAddr>, email: &str, level: u32) -> FlowGuard {
@@ -42,7 +47,8 @@ pub(crate) fn flow(source: Option<SocketAddr>, email: &str, level: u32) -> FlowG
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
-        FLOW.with(|flow| *flow.borrow_mut() = Flow::default());
+        let previous = self.0.clone();
+        FLOW.with(|flow| *flow.borrow_mut() = previous);
     }
 }
 
@@ -233,10 +239,9 @@ pub(crate) fn record(
     let Some((mask4, mask6)) = masks() else {
         return;
     };
-    let mut sink = sink();
-    let Some(writer) = sink.as_mut() else {
+    if sink().is_none() {
         return;
-    };
+    }
     let source = source.map_or_else(
         || "unknown".to_owned(),
         |source| address(source, mask4, mask6),
@@ -277,8 +282,11 @@ pub(crate) fn record(
         push_escaped(&mut line, email);
     }
     line.push('\n');
-    let _ = writer.write_all(line.as_bytes());
-    let _ = writer.flush();
+    let mut sink = sink();
+    if let Some(writer) = sink.as_mut() {
+        let _ = writer.write_all(line.as_bytes());
+        let _ = writer.flush();
+    }
 }
 
 const ONES: u64 = 0x0101_0101_0101_0101;

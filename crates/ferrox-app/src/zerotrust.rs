@@ -526,22 +526,25 @@ fn form_encode(form: &[(&str, &str)]) -> String {
     out
 }
 
-pub(crate) fn generate_install_id() -> String {
+pub(crate) fn generate_install_id() -> Result<String, String> {
     random_alphanumeric(INSTALL_ID_LEN)
 }
 
-pub(crate) fn generate_fcm_token(install_id: &str) -> String {
-    format!("{install_id}:APA91b{}", random_alphanumeric(FCM_SUFFIX_LEN))
+pub(crate) fn generate_fcm_token(install_id: &str) -> Result<String, String> {
+    Ok(format!(
+        "{install_id}:APA91b{}",
+        random_alphanumeric(FCM_SUFFIX_LEN)?
+    ))
 }
 
-fn random_alphanumeric(len: usize) -> String {
+fn random_alphanumeric(len: usize) -> Result<String, String> {
     const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut bytes = vec![0u8; len];
-    getrandom::fill(&mut bytes).expect("the OS entropy");
-    bytes
+    getrandom::fill(&mut bytes).map_err(|error| format!("entropy: {error}"))?;
+    Ok(bytes
         .into_iter()
         .map(|byte| char::from(ALPHANUM[usize::from(byte) % ALPHANUM.len()]))
-        .collect()
+        .collect())
 }
 
 fn is_redirect(status: u16) -> bool {
@@ -2882,15 +2885,15 @@ mod tests {
 
     #[test]
     fn an_install_id_is_twenty_two_alphanumerics() {
-        let id = generate_install_id();
+        let id = generate_install_id().expect("entropy");
         assert_eq!(id.len(), 22);
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 
     #[test]
     fn an_fcm_token_carries_the_install_id_and_the_apns_prefix() {
-        let id = generate_install_id();
-        let token = generate_fcm_token(&id);
+        let id = generate_install_id().expect("entropy");
+        let token = generate_fcm_token(&id).expect("entropy");
         assert!(token.starts_with(&format!("{id}:APA91b")));
         assert_eq!(
             token.len(),

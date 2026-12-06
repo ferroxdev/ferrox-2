@@ -605,7 +605,19 @@ private fun ImportDialog(
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                    val buffer = CharArray(8192)
+                    val out = StringBuilder()
+                    var total = 0
+                    while (true) {
+                        val read = reader.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > 10 * 1024 * 1024) return@use null
+                        out.append(buffer, 0, read)
+                    }
+                    out.toString()
+                }
             }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
                 text = it
                 onClearValidate()

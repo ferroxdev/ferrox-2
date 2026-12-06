@@ -268,6 +268,80 @@ fn parse_shadowsocks(link: &str) -> Result<Profile, ImportError> {
     Ok(profile)
 }
 
+const MAX_SUBSCRIPTION_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PROFILES: usize = 4096;
+const MAX_RAW_PROFILE_BYTES: usize = 64 * 1024;
+const MAX_YAML_FLOW_DEPTH: usize = 64;
+
+/// Shapes the YAML deserializer cannot be trusted with: aliases used before their anchor (or as a mapping key) and flow nesting past the depth a Clash document needs. Detected without parsing, so the guard itself never recurses.
+fn yaml_unsafe_shape(text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if let Some(open) = quote {
+            if byte == open {
+                if open == b'\'' && bytes.get(at + 1) == Some(&b'\'') {
+                    at += 1;
+                } else {
+                    quote = None;
+                }
+            }
+        } else {
+            match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'[' | b'{' => {
+                    depth += 1;
+                    if depth > MAX_YAML_FLOW_DEPTH {
+                        return true;
+                    }
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    let mut anchors: Vec<String> = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut previous = ' ';
+    while let Some(ch) = chars.next() {
+        if ch != '&' && ch != '*' {
+            previous = ch;
+            continue;
+        }
+        if previous.is_ascii_alphanumeric() {
+            previous = ch;
+            continue;
+        }
+        let mut name = String::new();
+        while let Some(&next) = chars.peek() {
+            if next.is_ascii_alphanumeric() || next == '_' || next == '-' {
+                name.push(chars.next().unwrap_or_default());
+            } else {
+                break;
+            }
+        }
+        if ch == '&' {
+            if !name.is_empty() {
+                anchors.push(name);
+            }
+        } else if !name.is_empty() && !anchors.iter().any(|anchor| anchor == &name) {
+            return true;
+        }
+        previous = ' ';
+    }
+    for line in text.lines() {
+        let key = line.split(':').next().unwrap_or("");
+        if key.trim_start_matches("- ").trim_start().starts_with('*') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects the subscription body shape. A body that parses as YAML with a
 /// `proxies:` key is Clash; one that parses as JSON with `outbounds` is
 /// sing-box; anything else is the v2rayN link list.
@@ -279,7 +353,8 @@ pub fn detect_format(text: &str) -> SubscriptionFormat {
     {
         return SubscriptionFormat::SingBox;
     }
-    if let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed)
+    if !yaml_unsafe_shape(trimmed)
+        && let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed)
         && let Some(mapping) = value.as_mapping()
         && mapping.contains_key(serde_yaml_ng::Value::String("proxies".to_owned()))
     {
@@ -293,6 +368,9 @@ pub fn parse_subscription(
     text: &str,
     format: SubscriptionFormat,
 ) -> Result<Vec<Profile>, ImportError> {
+    if text.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err(ImportError("subscription is too large".to_owned()));
+    }
     match format {
         SubscriptionFormat::V2ray => parse_v2ray_list(text),
         SubscriptionFormat::Clash => parse_clash(text),
@@ -311,8 +389,17 @@ fn parse_v2ray_list(text: &str) -> Result<Vec<Profile>, ImportError> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
+        if line.len() > 8192 {
+            errors.push("share link is too long".to_owned());
+            continue;
+        }
         match parse_link(line) {
-            Ok(profile) => profiles.push(profile),
+            Ok(profile) => {
+                if profiles.len() >= MAX_PROFILES {
+                    return Err(ImportError("subscription has too many profiles".to_owned()));
+                }
+                profiles.push(profile);
+            }
             Err(error) => errors.push(error.0),
         }
     }
@@ -334,6 +421,11 @@ fn yaml_u16(value: &serde_yaml_ng::Value, key: &str) -> Option<u16> {
 }
 
 fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
+    if yaml_unsafe_shape(text) {
+        return Err(ImportError(
+            "clash: unsupported YAML alias or nesting".to_owned(),
+        ));
+    }
     let value: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(text).map_err(|error| ImportError(format!("clash: {error}")))?;
     let proxies = value
@@ -366,7 +458,12 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             .unwrap_or_default()
             .clone_into(&mut profile.address);
         profile.port = yaml_u16(proxy, "port").unwrap_or(0);
-        profile.raw = serde_json::to_string(proxy).ok();
+        profile.raw = serde_json::to_string(proxy)
+            .ok()
+            .filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
+        if profiles.len() >= MAX_PROFILES {
+            return Err(ImportError("clash: too many proxies".to_owned()));
+        }
         profiles.push(profile);
     }
     Ok(profiles)
@@ -418,7 +515,10 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             .and_then(Value::as_u64)
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(0);
-        profile.raw = Some(outbound.to_string());
+        profile.raw = Some(outbound.to_string()).filter(|raw| raw.len() <= MAX_RAW_PROFILE_BYTES);
+        if profiles.len() >= MAX_PROFILES {
+            return Err(ImportError("sing-box: too many outbounds".to_owned()));
+        }
         profiles.push(profile);
     }
     Ok(profiles)
@@ -490,6 +590,18 @@ mod tests {
         let profiles = parse_subscription(json, SubscriptionFormat::SingBox).expect("sing-box");
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].protocol, Protocol::Vless);
+    }
+
+    #[test]
+    fn subscription_profile_count_is_capped() {
+        let many = "ss://a@b.example:1\n".repeat(MAX_PROFILES + 1);
+        assert!(parse_subscription(&many, SubscriptionFormat::V2ray).is_err());
+        let deep = format!("proxies: [{}]", "[".repeat(200));
+        assert!(parse_subscription(&deep, SubscriptionFormat::Clash).is_err());
+        assert!(yaml_unsafe_shape("proxies:\n  - *missing\n"));
+        assert!(!yaml_unsafe_shape(
+            "proxies:\n  - &a\n    name: x\n  - *a\n"
+        ));
     }
 
     #[test]

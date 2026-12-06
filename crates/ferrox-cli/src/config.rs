@@ -114,6 +114,14 @@ fn split_host_port(value: &str, flag: &str) -> Result<(String, u64), String> {
     Ok((host.to_owned(), port))
 }
 
+fn valid_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -761,7 +769,7 @@ fn psiphon_outbound(options: &Options, paths: &Paths, udp: bool) -> Result<Value
 fn vless_outbound(link: &str) -> Result<Value, String> {
     if !link.starts_with("vless://") {
         return Err(format!(
-            "--vless wants a vless:// share link, got '{link}'; nothing was started.\n  example: ferrox-cli up --vless 'vless://uuid@host:443?type=ws&security=tls&sni=host&path=/ws'"
+            "--vless wants a vless:// share link, got '{link}'; nothing was started.\n  example: ferrox-cli up --vless 'vless://11111111-1111-1111-1111-111111111111@host:443?type=ws&security=tls&sni=host&path=/ws'"
         ));
     }
     let body = &link["vless://".len()..];
@@ -773,7 +781,26 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
     if uuid.is_empty() || hostport.is_empty() {
         return Err("a vless link is vless://{uuid}@{host}:{port}?{query}".to_owned());
     }
+    if !valid_uuid(uuid) {
+        return Err(format!(
+            "a vless link uuid is not a UUID, got '{uuid}'; nothing was started."
+        ));
+    }
     let (host, port) = split_host_port(hostport, "vless")?;
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host.as_str());
+    if bare_host.is_empty()
+        || bare_host
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '[' || ch == ']')
+        || host.starts_with('[') != host.ends_with(']')
+    {
+        return Err(format!(
+            "--vless wants HOST:PORT with a plain host, got '{hostport}'"
+        ));
+    }
 
     let mut params: Map<String, Value> = Map::new();
     for pair in query.split('&') {
@@ -819,6 +846,18 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
     let flow = get("flow");
     let header_type = get("headerType").to_lowercase();
     let relay = get("relay").to_lowercase();
+    let encryption = get("encryption");
+    if !encryption.is_empty() && encryption != "none" {
+        return Err(format!(
+            "`encryption={encryption}` needs --config: this converter writes plaintext vless only; nothing was started."
+        ));
+    }
+    if get("fp").starts_with("unsafe-") || get("allowUnsafeFp") == "1" {
+        return Err(
+            "an unsafe fingerprint needs --config: this converter writes no fingerprint opt-in; nothing was started."
+                .to_owned(),
+        );
+    }
 
     let network = match kind.as_str() {
         "raw" => "tcp",
@@ -1408,13 +1447,16 @@ mod tests {
     #[test]
     fn vless_ws_tls_matches_the_reference_shape() {
         let outbound = vless_outbound(
-            "vless://uuid@host.test:443?type=ws&security=tls&sni=edge.example&host=cdn.example&path=%2Fws#name",
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=ws&security=tls&sni=edge.example&host=cdn.example&path=%2Fws#name",
         )
         .unwrap();
         assert_eq!(outbound["protocol"], "vless");
         assert_eq!(outbound["settings"]["vnext"][0]["address"], "host.test");
         assert_eq!(outbound["settings"]["vnext"][0]["port"], 443);
-        assert_eq!(outbound["settings"]["vnext"][0]["users"][0]["id"], "uuid");
+        assert_eq!(
+            outbound["settings"]["vnext"][0]["users"][0]["id"],
+            "11111111-1111-1111-1111-111111111111"
+        );
         assert_eq!(outbound["streamSettings"]["network"], "ws");
         assert_eq!(outbound["streamSettings"]["security"], "tls");
         assert_eq!(
@@ -1430,14 +1472,22 @@ mod tests {
 
     #[test]
     fn vless_link_carries_the_relay_mode() {
-        let copy = vless_outbound("vless://uuid@host.test:443?type=tcp").unwrap();
+        let copy =
+            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp")
+                .unwrap();
         assert!(
             copy.get("relay").is_none(),
             "copy is the default and emits no key"
         );
-        let splice = vless_outbound("vless://uuid@host.test:443?type=tcp&relay=splice").unwrap();
+        let splice = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&relay=splice",
+        )
+        .unwrap();
         assert_eq!(splice["relay"], "splice");
-        let unknown = vless_outbound("vless://uuid@host.test:443?type=tcp&relay=bogus").unwrap();
+        let unknown = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&relay=bogus",
+        )
+        .unwrap();
         assert!(
             unknown.get("relay").is_none(),
             "an unknown mode falls back to copy"
@@ -1460,26 +1510,29 @@ mod tests {
     #[test]
     fn vless_tls_reads_allow_insecure_from_either_spelling() {
         let permissive =
-            vless_outbound("vless://uuid@host.test:443?type=tcp&security=tls&allowInsecure=1")
+            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&allowInsecure=1")
                 .unwrap();
         assert_eq!(
             permissive["streamSettings"]["tlsSettings"]["allowInsecure"],
             true
         );
         let legacy =
-            vless_outbound("vless://uuid@host.test:443?type=tcp&security=tls&insecure=true")
+            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&insecure=true")
                 .unwrap();
         assert_eq!(
             legacy["streamSettings"]["tlsSettings"]["allowInsecure"],
             true
         );
-        let strict = vless_outbound("vless://uuid@host.test:443?type=tcp&security=tls").unwrap();
+        let strict = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls",
+        )
+        .unwrap();
         assert_eq!(
             strict["streamSettings"]["tlsSettings"]["allowInsecure"],
             false
         );
         assert!(
-            vless_outbound("vless://uuid@host.test:443?type=tcp&security=tls&allowInsecure=maybe")
+            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&allowInsecure=maybe")
                 .is_err()
         );
     }
@@ -1487,14 +1540,14 @@ mod tests {
     #[test]
     fn vless_tcp_carries_the_http_header_type() {
         let outbound = vless_outbound(
-            "vless://uuid@host.test:443?type=tcp&headerType=http&host=cdn.example&path=%2Fa",
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&headerType=http&host=cdn.example&path=%2Fa",
         )
         .unwrap();
         let header = &outbound["streamSettings"]["tcpSettings"]["header"];
         assert_eq!(header["type"], "http");
         assert_eq!(header["request"]["path"][0], "/a");
         assert_eq!(header["request"]["headers"]["Host"][0], "cdn.example");
-        assert!(vless_outbound("vless://uuid@host.test:443?type=tcp&headerType=srtp").is_err());
+        assert!(vless_outbound("vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&headerType=srtp").is_err());
     }
 
     #[test]
@@ -1511,14 +1564,34 @@ mod tests {
     }
 
     #[test]
+    fn vless_link_refuses_a_non_uuid_encryption_and_unsafe_fingerprint() {
+        assert!(vless_outbound("vless://not-a-uuid@host.test:443?type=tcp").is_err());
+        let encrypted = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&encryption=mlkem768x25519plus.native.0rtt.key",
+        )
+        .unwrap_err();
+        assert!(encrypted.contains("--config"), "{encrypted}");
+        let unsafe_fp = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&fp=unsafe-chrome",
+        )
+        .unwrap_err();
+        assert!(unsafe_fp.contains("--config"), "{unsafe_fp}");
+    }
+
+    #[test]
     fn vless_reality_without_a_key_is_refused() {
-        let error = vless_outbound("vless://uuid@host:443?security=reality").unwrap_err();
+        let error = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host:443?security=reality",
+        )
+        .unwrap_err();
         assert!(error.contains("pbk"));
     }
 
     #[test]
     fn vless_unknown_carrier_needs_a_config() {
-        let error = vless_outbound("vless://uuid@host:443?type=kcp").unwrap_err();
+        let error =
+            vless_outbound("vless://11111111-1111-1111-1111-111111111111@host:443?type=kcp")
+                .unwrap_err();
         assert!(error.contains("--config"));
     }
 

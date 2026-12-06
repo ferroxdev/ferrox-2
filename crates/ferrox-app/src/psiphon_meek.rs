@@ -1295,7 +1295,8 @@ impl MeekHttp {
                 match self.open_once(address, deadline) {
                     Ok(()) => {
                         if self.meek.fronted {
-                            self.dns.verify_cache_extension(&self.meek.dial);
+                            self.dns
+                                .verify_cache_extension(&self.meek.dial, address.ip());
                         }
                         return Ok(());
                     }

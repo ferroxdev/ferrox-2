@@ -207,6 +207,8 @@ def known_settings(root):
 def git_run(*args, check=False, **kwargs):
     if GIT is None:
         raise RuntimeError("git is not on PATH")
+    kwargs.setdefault("timeout", 120)
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.run([GIT, *args], check=check, **kwargs)
 
 

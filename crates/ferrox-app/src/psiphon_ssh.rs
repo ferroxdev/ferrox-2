@@ -5486,8 +5486,8 @@ fn packed_authorizations(authorizations: &[String]) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "psiphon authorization is not base64".to_owned())?;
         let text = std::str::from_utf8(&decoded)
             .map_err(|_| "psiphon authorization is not utf-8".to_owned())?;
-        let json =
-            crate::json::parse(text).map_err(|_| "psiphon authorization is not json".to_owned())?;
+        let json = crate::json::parse_expanded(text, false)
+            .map_err(|_| "psiphon authorization is not json".to_owned())?;
         let signed = json
             .get("Authorization")
             .ok_or_else(|| "psiphon authorization has no payload".to_owned())?;
@@ -5651,7 +5651,8 @@ fn cbor_value_json(value: &crate::psiphon_broker::Value) -> Option<crate::json::
     match value {
         crate::psiphon_broker::Value::Text(text) => Some(crate::json::Json::Str(text.clone())),
         crate::psiphon_broker::Value::Bytes(bytes) => std::str::from_utf8(bytes).ok().map(|text| {
-            crate::json::parse(text).unwrap_or_else(|_| crate::json::Json::Str(text.to_owned()))
+            crate::json::parse_expanded(text, false)
+                .unwrap_or_else(|_| crate::json::Json::Str(text.to_owned()))
         }),
         crate::psiphon_broker::Value::Array(items) => Some(crate::json::Json::Arr(
             items.iter().filter_map(cbor_value_json).collect(),
@@ -5988,7 +5989,7 @@ fn parse_handshake(body: &[u8]) -> HandshakeState {
     {
         std::str::from_utf8(body)
             .ok()
-            .and_then(|text| crate::json::parse(text).ok())
+            .and_then(|text| crate::json::parse_expanded(text, false).ok())
     } else {
         cbor_handshake_json(body)
     };
@@ -6206,6 +6207,12 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
             if std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some() {
                 eprintln!("psiphon: ssh channel confirmed local {local} remote {remote}");
             }
+            if packet_size == 0 {
+                lock(&inner.channels).remove(&local);
+                state.fail("psiphon ssh: zero packet size in channel confirmation");
+                let _ = inner.send(&channel_close(remote));
+                return Dispatch::Recycle(packet.buffer);
+            }
             state.remote.store(remote, Ordering::Release);
             state.remote_packet.store(packet_size, Ordering::Release);
             if let Some(tx) = lock(&state.open).take() {
@@ -6243,8 +6250,9 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 return Dispatch::Stop;
             };
             if let Some(state) = by_local(inner, local) {
-                let mut credit = lock(&state.remote_window);
-                *credit += u64::from(add);
+                let mut window = lock(&state.remote_window);
+                *window = window.saturating_add(u64::from(add));
+                drop(window);
                 state.window_cond.notify_all();
             }
             Dispatch::Recycle(packet.buffer)

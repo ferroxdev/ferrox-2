@@ -16,6 +16,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import dev.ferrox.client.MainActivity
@@ -314,7 +315,11 @@ class FerroxVpnService : VpnService() {
             var allowed = 0
             for (pkg in settings.perAppPackages) {
                 if (pkg == packageName) continue
-                if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) allowed++
+                if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
+                    allowed++
+                } else {
+                    Log.w("ferrox-vpn", "per-app package not applied (include): $pkg")
+                }
             }
             return allowed > 0
         }
@@ -322,7 +327,9 @@ class FerroxVpnService : VpnService() {
         if (settings.perApp) {
             for (pkg in settings.perAppPackages) {
                 if (pkg == packageName) continue
-                runCatching { builder.addDisallowedApplication(pkg) }
+                if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
+                    Log.w("ferrox-vpn", "per-app package not applied (exclude): $pkg")
+                }
             }
         }
         return true
@@ -558,7 +565,12 @@ class FerroxVpnService : VpnService() {
             Intent(this, FerroxVpnService::class.java).setAction(ACTION_RECONNECT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val locked = runCatching { client.state.value.settings.biometricLock }.getOrDefault(false)
         return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setVisibility(
+                if (locked) NotificationCompat.VISIBILITY_SECRET
+                else NotificationCompat.VISIBILITY_PUBLIC,
+            )
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(text)
