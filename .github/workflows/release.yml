@@ -172,9 +172,84 @@ jobs:
           path: ferrox-*
           if-no-files-found: error
 
+  android:
+    name: android apk
+    needs: [plan, start]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: install the SDK and NDK
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platforms;android-37.2" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: client-android
+          cache-on-failure: true
+          cache-targets: false
+      - name: build the engine for both ABIs
+        run: ./vpn-client/android/scripts/build-engine.sh release
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.3"
+      - name: release signing key, when the secret is set
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+      - name: build the release APKs
+        working-directory: vpn-client/android
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: name the APKs for the release
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          for apk in vpn-client/android/app/build/outputs/apk/release/app-*-release.apk; do
+            abi="$(basename "$apk" | sed -e 's/^app-//' -e 's/-release\.apk$//')"
+            cp "$apk" "ferrox-${VERSION#v}-android-${abi}.apk"
+          done
+          ls -l ferrox-*.apk
+          test -f "ferrox-${VERSION#v}-android-arm64-v8a.apk"
+          test -f "ferrox-${VERSION#v}-android-x86_64.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-android
+          path: ferrox-*.apk
+          if-no-files-found: error
+
   publish:
     name: attach ${{ needs.plan.outputs.version }}
-    needs: [plan, start, build]
+    needs: [plan, start, build, android]
     if: always() && needs.start.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -336,6 +411,8 @@ jobs:
             | `ferrox-VERSION_PLACEHOLDER-aarch64-linux-gnu.tar.gz` | Linux on aarch64 |
             | `ferrox-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz` | Linux on x86_64 |
             | `ferrox-VERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip` | Windows x86_64: native launcher, `ferrox-cli.cmd`, and Git Bash fallback |
+            | `ferrox-VERSION_PLACEHOLDER-android-arm64-v8a.apk` | Android APK for phones (arm64-v8a) |
+            | `ferrox-VERSION_PLACEHOLDER-android-x86_64.apk` | Android APK for x86_64 emulators |
 
             ### Verify the download
 
@@ -480,7 +557,7 @@ jobs:
           gh release download "$VERSION" --dir packages --clobber
           cd packages
           shopt -s nullglob
-          assets=(./*.tar.gz ./*.zip ./*.mmdb)
+          assets=(./*.tar.gz ./*.zip ./*.mmdb ./*.apk)
           [ "${#assets[@]}" -gt 0 ] || { echo "no packages to checksum"; exit 0; }
           rm -f SHA256SUMS
           sha256sum "${assets[@]}" >SHA256SUMS

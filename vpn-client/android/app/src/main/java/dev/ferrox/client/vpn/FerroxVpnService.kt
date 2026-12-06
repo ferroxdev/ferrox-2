@@ -122,7 +122,7 @@ class FerroxVpnService : VpnService() {
     }
 
     private fun onUnderlying(network: Network) {
-        runCatching { setUnderlyingNetworks(arrayOf(network)) }
+        if (tunnel != null) runCatching { setUnderlyingNetworks(arrayOf(network)) }
         if (!underlyingLost || stopping || starting || tunnel == null) return
         underlyingLost = false
         if (!client.state.value.connection.isConnected) return

@@ -4,3 +4,6 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
 -keep,includedescriptorclasses class dev.ferrox.client.**$$serializer { *; }
 -keepclassmembers class dev.ferrox.client.** { *** Companion; }
+-keep class dev.ferrox.client.model.** { *; }
+-keep class dev.ferrox.client.data.SubscriptionWorker { *; }
+-keep class com.journeyapps.barcodescanner.** { *; }
