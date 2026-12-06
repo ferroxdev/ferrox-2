@@ -655,13 +655,21 @@ impl Session {
                 if self.end || wire.closed {
                     break;
                 }
-                let Some(packet) = (if let Some(udp) = &self.udp {
-                    udp.try_recv()
+                let packet = if let Some(udp) = &self.udp {
+                    match udp.try_recv() {
+                        Ok(packet) => Some(packet),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            self.end = true;
+                            break;
+                        }
+                    }
                 } else {
                     self.outgoing
                         .as_ref()
                         .and_then(|outgoing| outgoing.try_recv().ok())
-                }) else {
+                };
+                let Some(packet) = packet else {
                     break;
                 };
                 capsule.clear();
@@ -933,5 +941,30 @@ mod tests {
             "a body framing header is not an upgrade: {}",
             String::from_utf8_lossy(&written[..])
         );
+    }
+
+    /// A UDP lane whose worker exited must end the session, not let the loop keep polling an
+    /// empty channel and never answer the peer.
+    #[test]
+    fn a_disconnected_udp_lane_ends_the_session() {
+        let mut session = Session {
+            shared: masque::test_shared(),
+            spec: Arc::new(masque::test_spec()),
+            stop: Some(Arc::new(AtomicBool::new(false))),
+            addrs: Vec::new(),
+            outgoing: None,
+            udp: Some(masque::UdpLane::disconnected()),
+            capsules: Vec::new(),
+            capsule_at: 0,
+            end: false,
+        };
+        let mut wire = Wire {
+            stream: Box::new(std::io::Cursor::new(Vec::new())),
+            pending: Vec::new(),
+            scanned: 0,
+            closed: false,
+        };
+        session.run(&mut wire);
+        assert!(session.end, "the closed lane left the session running");
     }
 }

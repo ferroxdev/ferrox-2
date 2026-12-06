@@ -509,6 +509,7 @@ impl MasqueOut {
         dial: &mut impl FnMut() -> Result<Inner, String>,
         reservation: &mut Dial<'_>,
     ) -> Result<PoolLane, String> {
+        let began = Instant::now();
         match dial() {
             Ok(inner) => Ok(Self::lane(&self.spec.xmux, now, inner)),
             Err(reason) => {
@@ -516,7 +517,7 @@ impl MasqueOut {
                     .inner
                     .lock()
                     .map_err(|_| "masque: the lane lock is poisoned".to_owned())?;
-                slot.reconnect.advance(now);
+                slot.reconnect.advance(now + began.elapsed());
                 reservation.release();
                 Err(reason)
             }
@@ -4478,8 +4479,19 @@ impl UdpLane {
         let _ = self.socket.send(payload);
     }
 
-    pub(crate) fn try_recv(&self) -> Option<Vec<u8>> {
-        self.outgoing.try_recv().ok()
+    pub(crate) fn try_recv(&self) -> Result<Vec<u8>, mpsc::TryRecvError> {
+        self.outgoing.try_recv()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (sender, outgoing) = mpsc::sync_channel(1);
+        drop(sender);
+        Self {
+            socket: crate::quic::bind_datagram_plain("127.0.0.1:0").expect("a lane socket"),
+            outgoing,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
@@ -4773,8 +4785,13 @@ fn drain_udp(conn: &mut QuicheConnection, tunnel: &mut Tunnel) {
         if tunnel.udp_at >= tunnel.udp_frame.len() {
             tunnel.udp_frame.clear();
             tunnel.udp_at = 0;
-            let Some(payload) = udp.try_recv() else {
-                return;
+            let payload = match udp.try_recv() {
+                Ok(payload) => payload,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    cancel(conn, tunnel);
+                    return;
+                }
             };
             let total = udp_capsule::datagram_len(payload.len());
             let mut head = [0u8; 9];
@@ -5640,7 +5657,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(dials, 1, "the second dial ran before its second");
-        let due = start + Duration::from_secs(1);
+        let due = start + Duration::from_millis(1_010);
         masque
             .ensure_at(due, || {
                 dials += 1;
@@ -8042,5 +8059,36 @@ mod tests {
             (9, 6, 128)
         );
         assert_eq!(assigned[1].address, [0u8; 16]);
+    }
+
+    /// A failed dial advances the backoff from the failure, not from the instant the caller asked
+    /// for a lane: otherwise a slow refusal leaves the next attempt due before it starts.
+    #[test]
+    fn a_failed_dial_backs_off_from_the_failure() {
+        let out = MasqueOut::new(&outbound(443)).expect("the outbound");
+        let started = Instant::now();
+        let mut reservation = out.reserve_dial();
+        let mut dial = || {
+            std::thread::sleep(Duration::from_millis(30));
+            Err::<Inner, String>("down".to_owned())
+        };
+        out.dial_lane(started, &mut dial, &mut reservation)
+            .expect_err("the dial fails");
+        let next = out.inner.lock().expect("slot").reconnect.next_dial;
+        assert!(
+            next >= started + Duration::from_millis(30) + RECONNECT_INITIAL,
+            "the backoff was measured from the stale dial start"
+        );
+    }
+
+    /// A lane whose worker has exited reports `Disconnected`, so a session can end instead of
+    /// reading `Empty` forever.
+    #[test]
+    fn a_closed_udp_lane_reports_disconnected() {
+        let lane = UdpLane::disconnected();
+        assert!(matches!(
+            lane.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

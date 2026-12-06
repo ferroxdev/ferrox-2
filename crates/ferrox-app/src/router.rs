@@ -5229,6 +5229,22 @@ fn add_ip_rule(
         value = rest;
         reverse = !reverse;
     }
+    if let Some(name) = value.strip_prefix("env:") {
+        let resolved = std::env::var(name).unwrap_or_default();
+        for item in resolved.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let item = if reverse {
+                format!("!{item}")
+            } else {
+                item.to_owned()
+            };
+            add_ip_rule(positive, negative, &item, assets)?;
+        }
+        return Ok(());
+    }
     if let Some(rest) = value.strip_prefix("geoip:") {
         if rest.eq_ignore_ascii_case("private") {
             return add_private(positive, negative, reverse);

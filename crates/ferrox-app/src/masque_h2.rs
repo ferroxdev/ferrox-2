@@ -1900,7 +1900,16 @@ impl Session {
                 break;
             }
             let packet = if let Some(udp) = &self.udp {
-                udp.try_recv()
+                match udp.try_recv() {
+                    Ok(packet) => Some(packet),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = wire.send(h2::T_DATA, h2::F_END, id, &[]);
+                        self.end = true;
+                        origin_closed = true;
+                        break;
+                    }
+                }
             } else if let Some(rx) = self.outgoing.as_ref() {
                 match rx.try_recv() {
                     Ok(packet) => Some(packet),
@@ -3952,5 +3961,25 @@ mod tests {
             "{client} → 192.0.2.1:{}",
             echo_address.port()
         );
+    }
+
+    /// When the UDP lane's worker exits, the h2 session must send END and stop rather than treat
+    /// the closed channel as a quiet lane and relay forever.
+    #[test]
+    fn a_disconnected_udp_lane_ends_the_h2_session() {
+        let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+        session.request = Some(1);
+        session.udp = Some(masque::UdpLane::disconnected());
+        let mut wire = Wire {
+            stream: Box::new(std::io::Cursor::new(Vec::new())),
+            pending: Vec::new(),
+            init: 0,
+            at: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        let mut frame = Vec::new();
+        assert!(session.gather(&mut wire, &mut frame));
+        assert!(session.end, "the closed lane left the session running");
     }
 }
