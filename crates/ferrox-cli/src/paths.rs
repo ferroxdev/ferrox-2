@@ -400,9 +400,10 @@ mod tests {
     fn only_absolute_environment_directories_count() {
         assert_eq!(absolute_dir(Some("".into())), None);
         assert_eq!(absolute_dir(Some("relative/dir".into())), None);
+        let absolute = std::env::temp_dir();
         assert_eq!(
-            absolute_dir(Some("/abs/dir".into())),
-            Some(PathBuf::from("/abs/dir"))
+            absolute_dir(Some(absolute.as_os_str().to_owned())),
+            Some(absolute)
         );
     }
 

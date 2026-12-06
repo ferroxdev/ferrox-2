@@ -3095,19 +3095,39 @@ pub(crate) struct Local {
 
 static TEMP_MARK: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a symlink at `link` sits in a parent another account (or this one, against a root store) could have planted it in: the parent is ours to write or anyone's to write.
+#[cfg(unix)]
+fn symlink_parent_is_plantable(link: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let Some(parent) = link.parent() else {
+        return true;
+    };
+    let Ok(meta) = std::fs::metadata(parent) else {
+        return true;
+    };
+    meta.uid() == unsafe { libc::geteuid() } || meta.mode() & 0o002 != 0
+}
+
+#[cfg(not(unix))]
+fn symlink_parent_is_plantable(_link: &Path) -> bool {
+    true
+}
+
 impl Local {
     pub(crate) fn new(root: &str) -> io::Result<Self> {
         let path = PathBuf::from(root);
-        // Refuse before creating anything: a planted symlink in any existing component would materialise the store at its target.
+        // Refuse before creating anything: a planted symlink in any existing component would materialise the store at its target. System links (`/var` on macOS) stay allowed: only a link whose parent this account owns or anyone may write is plantable by the account the store must distrust.
         let mut prefix = PathBuf::new();
         for component in path.components() {
             prefix.push(component);
             match std::fs::symlink_metadata(&prefix) {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(io::Error::new(
-                        ErrorKind::PermissionDenied,
-                        format!("the store root path crosses a symlink: {root}"),
-                    ));
+                    if symlink_parent_is_plantable(&prefix) {
+                        return Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!("the store root path crosses a symlink: {root}"),
+                        ));
+                    }
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => break,
