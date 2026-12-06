@@ -2,6 +2,8 @@
 //! destination without an SSH tunnel, framed by a CBOR header and initial
 //! padding so the first records look like ordinary browser traffic.
 
+use std::fmt::Write as _;
+
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -590,23 +592,57 @@ fn normalize_configured_address(text: &str) -> Option<String> {
 /// Normalize a runtime destination to lowercase host and decimal port.
 fn normalize_destination(host: &str, port: u16) -> Result<String, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port).to_string());
+        return Ok(format_socket(ip, port));
     }
     let host = host.trim_end_matches('.');
     if host.is_empty() {
         return Err("psiphon light: destination host is empty".to_owned());
     }
-    let bytes = host.as_bytes();
-    let mut target = Vec::with_capacity(bytes.len() + 6);
-    target.extend_from_slice(bytes);
+    let mut target = String::with_capacity(host.len() + 6);
+    target.push_str(host);
     target.make_ascii_lowercase();
-    target.push(b':');
+    target.push(':');
     push_port(&mut target, port);
-    // SAFETY: `host` is UTF-8 and the appended bytes are ASCII, so the result is still UTF-8.
-    Ok(unsafe { String::from_utf8_unchecked(target) })
+    Ok(target)
 }
 
-fn push_port(out: &mut Vec<u8>, port: u16) {
+fn format_socket(ip: IpAddr, port: u16) -> String {
+    let mut out = String::with_capacity(48);
+    match ip {
+        IpAddr::V4(ip) => {
+            for (at, octet) in ip.octets().iter().enumerate() {
+                if at > 0 {
+                    out.push('.');
+                }
+                push_octet(&mut out, *octet);
+            }
+        }
+        IpAddr::V6(ip) => {
+            out.push('[');
+            let _ = write!(out, "{ip}");
+            out.push(']');
+        }
+    }
+    out.push(':');
+    push_port(&mut out, port);
+    out
+}
+
+fn push_octet(out: &mut String, octet: u8) {
+    if octet >= 100 {
+        let rest = octet % 100;
+        out.push(char::from(b'0' + octet / 100));
+        out.push(char::from(b'0' + rest / 10));
+        out.push(char::from(b'0' + rest % 10));
+    } else if octet >= 10 {
+        out.push(char::from(b'0' + octet / 10));
+        out.push(char::from(b'0' + octet % 10));
+    } else {
+        out.push(char::from(b'0' + octet));
+    }
+}
+
+fn push_port(out: &mut String, port: u16) {
     let mut digits = [0u8; 5];
     let mut at = digits.len();
     let mut value = port;
@@ -618,7 +654,9 @@ fn push_port(out: &mut Vec<u8>, port: u16) {
             break;
         }
     }
-    out.extend_from_slice(&digits[at..]);
+    for &digit in &digits[at..] {
+        out.push(char::from(digit));
+    }
 }
 
 /// Map the reference platform name to its header code.
@@ -1220,7 +1258,6 @@ impl<T: Write> LightStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fmt::Write as _;
 
     #[test]
     fn credentialed_plaintext_proxy_is_refused_off_loopback() {
@@ -1315,21 +1352,6 @@ mod tests {
     }
 
     #[inline(never)]
-    fn normalize_previous_probe() -> usize {
-        let mut sum = 0;
-        for _ in 0..4096 {
-            let host = std::hint::black_box("Example.COM.").trim_end_matches('.');
-            let mut target = String::with_capacity(host.len() + 6);
-            target.push_str(host);
-            target.make_ascii_lowercase();
-            target.push(':');
-            write!(target, "{}", 443).expect("a String write cannot fail");
-            sum += std::hint::black_box(&target).len();
-        }
-        sum
-    }
-
-    #[inline(never)]
     fn normalize_one_probe() -> usize {
         let mut sum = 0;
         for _ in 0..4096 {
@@ -1352,10 +1374,41 @@ mod tests {
         sum
     }
 
+    #[inline(never)]
+    fn normalize_ip_previous_probe() -> usize {
+        let mut sum = 0;
+        for _ in 0..4096 {
+            let host = std::hint::black_box("192.0.2.123");
+            let ip = host.parse::<IpAddr>().expect("an address");
+            sum += std::hint::black_box(SocketAddr::new(ip, 443).to_string()).len();
+        }
+        sum
+    }
+
+    #[inline(never)]
+    fn normalize_ip_new_probe() -> usize {
+        let mut sum = 0;
+        for _ in 0..4096 {
+            let host = std::hint::black_box("192.0.2.123");
+            sum += std::hint::black_box(normalize_destination(host, 443).expect("a destination"))
+                .len();
+        }
+        sum
+    }
+
+    /// A literal destination is written into the target, where the old shape formatted a socket into a second string.
+    #[test]
+    fn a_literal_destination_costs_the_octets() {
+        assert_eq!(normalize_ip_previous_probe(), normalize_ip_new_probe());
+        assert_eq!(
+            normalize_destination("2001:db8::1", 443).expect("a destination"),
+            "[2001:db8::1]:443"
+        );
+    }
+
     /// The normalized destination is one allocation, where the old shape paid for the lowercased host and the formatted target.
     #[test]
     fn the_one_allocation_destination_costs_less_than_the_two_allocation_one() {
-        assert_eq!(normalize_one_probe(), normalize_previous_probe());
         assert_eq!(normalize_one_probe(), normalize_two_probe());
     }
 

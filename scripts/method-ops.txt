@@ -133,6 +133,8 @@ engine-api  accesslog::address_cost::an_address_is_written_without_the_format  f
 engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_masked_new
 engine-api  accesslog::address_cost::the_access_line_costs_no_config_clone  ferrox_app::accesslog::address_cost::snapshot_old
 engine-api  accesslog::address_cost::the_access_line_costs_no_config_clone  ferrox_app::accesslog::address_cost::snapshot_new
+engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_v6_full_old
+engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_v6_full_new
 engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_v6_masked_old
 engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_v6_masked_new
 engine-api  accesslog::tests::the_ascii_scan_over_a_bulk_field  accesslog::tests::the_ascii_scan_over_a_bulk_field
@@ -281,7 +283,8 @@ carrier-psiphon  psiphon_shadowsocks::tests::the_direct_write_costs_the_seal_and
 carrier-psiphon  psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy  ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe
 carrier-psiphon  psiphon_light::tests::the_direct_write_costs_no_stage_where_the_staged_one_does  ferrox_app::psiphon_light::tests::write_direct_probe
 carrier-psiphon  psiphon_light::tests::the_direct_write_costs_no_stage_where_the_staged_one_does  ferrox_app::psiphon_light::tests::write_staged_probe
-carrier-psiphon  psiphon_light::tests::the_one_allocation_destination_costs_less_than_the_two_allocation_one  ferrox_app::psiphon_light::tests::normalize_previous_probe
+carrier-psiphon  psiphon_light::tests::a_literal_destination_costs_the_octets  ferrox_app::psiphon_light::tests::normalize_ip_previous_probe
+carrier-psiphon  psiphon_light::tests::a_literal_destination_costs_the_octets  ferrox_app::psiphon_light::tests::normalize_ip_new_probe
 carrier-psiphon  psiphon_light::tests::the_platform_and_network_codes_cost_no_case_copy  ferrox_app::psiphon_light::tests::platform_previous_probe
 carrier-psiphon  psiphon_light::tests::the_platform_and_network_codes_cost_no_case_copy  ferrox_app::psiphon_light::tests::platform_new_probe
 carrier-psiphon  psiphon_light::tests::the_platform_and_network_codes_cost_no_case_copy  ferrox_app::psiphon_light::tests::network_previous_probe
@@ -410,8 +413,6 @@ warp  warp::crlf_cost::the_crlf_probe_costs_one_mask_a_word  ferrox_app::warp::c
 
 # The math-35 probes: the CNAME chain, the no-escape paths, the stack seed
 # decode, and the webhook strings each against the walk they replaced.
-carrier-psiphon  psiphon_dns::decode_cost::a_name_is_decoded_into_one_reserved_buffer  ferrox_app::psiphon_dns::decode_cost::decode_old
-carrier-psiphon  psiphon_dns::decode_cost::a_name_is_decoded_into_one_reserved_buffer  ferrox_app::psiphon_dns::decode_cost::decode_new
 carrier-psiphon  psiphon_dns::cname_cost::the_cname_chain_costs_the_edges  ferrox_app::psiphon_dns::cname_cost::cname_word
 carrier-psiphon  psiphon_dns::cname_cost::the_cname_chain_costs_the_edges  ferrox_app::psiphon_dns::cname_cost::cname_byte
 vless  vless::percent_cost::the_no_escape_path_costs_the_copy  ferrox_core::vless::percent_cost::percent_fast

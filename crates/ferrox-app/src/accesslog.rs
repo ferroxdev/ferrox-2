@@ -678,6 +678,28 @@ mod address_cost {
     }
 
     #[inline(never)]
+    fn address_v6_full_old(rounds: usize) -> usize {
+        let source: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address(std::hint::black_box(source), 32, 128).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_v6_full_new(rounds: usize) -> usize {
+        let source: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(45);
+            push_address(&mut out, std::hint::black_box(source), 32, 128);
+            total += out.len();
+        }
+        total
+    }
+
+    #[inline(never)]
     fn snapshot_old(rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
@@ -743,6 +765,7 @@ mod address_cost {
         }
         assert_eq!(address_masked_old(4096), address_masked_new(4096));
         assert_eq!(address_v6_masked_old(4096), address_v6_masked_new(4096));
+        assert_eq!(address_v6_full_old(4096), address_v6_full_new(4096));
     }
 }
 
