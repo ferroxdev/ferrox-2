@@ -394,6 +394,9 @@ impl Tunnel {
         if u32::from_le_bytes(packet[8..12].try_into().unwrap_or([0; 4])) != local_index {
             return;
         }
+        if !handshake::check_mac1(message, &self.public) {
+            return;
+        }
         if !state.consume_response(&self.private, message) {
             return;
         }
@@ -637,7 +640,6 @@ impl Tunnel {
                     }
                 }
             }
-            return;
         }
         if self
             .next
@@ -864,6 +866,24 @@ mod tests {
         assert_eq!(payload, b"first packet");
     }
 
+    #[test]
+    fn a_response_with_a_bad_mac1_does_not_install_a_session() {
+        let (mut alice, mut bob) = pair();
+        let mut out = Vec::new();
+        alice.send(NOW, b"first packet", &mut out);
+        let initiation = packet(&out);
+        let response = answer(&mut bob, &initiation, NOW + 1);
+        let mut response = packet(&response);
+        let mac1 = response.len() - 2 * handshake::MAC_SIZE;
+        response[mac1] ^= 1;
+        let mut flushed = Vec::new();
+        alice.receive(NOW + 2, BOB.parse().unwrap(), &mut response, &mut flushed);
+        assert!(
+            !alice.established(NOW + 2),
+            "mac1 is checked before the Noise tag"
+        );
+    }
+
     /// The message sizes match the `WireGuard` reference constants.
     #[test]
     fn the_reference_message_sizes() {
@@ -878,12 +898,18 @@ mod tests {
         let (mut alice, mut bob) = establish(0);
         let mut out = Vec::new();
         alice.send(NOW + 3, b"payload", &mut out);
-        let mut record = packet(&out);
+        let record = packet(&out);
+        let encrypted = record.clone();
         let mut first = Vec::new();
         bob.receive(NOW + 4, ALICE.parse().unwrap(), &mut record, &mut first);
         assert!(matches!(&first[0], Event::Data(payload) if payload == b"payload"));
         let mut again = Vec::new();
-        bob.receive(NOW + 5, ALICE.parse().unwrap(), &mut record, &mut again);
+        bob.receive(
+            NOW + 5,
+            ALICE.parse().unwrap(),
+            &mut encrypted.clone(),
+            &mut again,
+        );
         assert!(again.is_empty(), "the same counter is a replay");
     }
 
@@ -1029,7 +1055,8 @@ mod tests {
         assert!(matches!(&received[0], Event::Data(payload) if payload == b"before"));
         let mut after = Vec::new();
         alice.send(NOW + 6 + REKEY_AFTER, b"after", &mut after);
-        let mut record = packet(&after);
+        let record = packet(&after);
+        let encrypted = record.clone();
         let mut made = Vec::new();
         bob.receive(
             NOW + 7 + REKEY_AFTER,
@@ -1042,7 +1069,7 @@ mod tests {
         bob.receive(
             NOW + 8 + REKEY_AFTER,
             ALICE.parse().unwrap(),
-            &mut record,
+            &mut encrypted.clone(),
             &mut replay,
         );
         assert!(
@@ -1061,6 +1088,24 @@ mod tests {
         let initiation = packet(&out);
         assert_eq!(&initiation[0..4], &handshake::TYPE_INITIATION.to_le_bytes());
         assert!(alice.handshake.is_some());
+    }
+
+    #[test]
+    fn a_keepalive_continues_while_a_rekey_is_pending() {
+        let (mut alice, _) = establish(10);
+        let mut first = Vec::new();
+        alice.poll(NOW + REKEY_AFTER, &mut first);
+        assert!(alice.handshake.is_some(), "the rekey is in flight");
+        let mut out = Vec::new();
+        alice.poll(NOW + REKEY_AFTER + 11_000, &mut out);
+        assert!(
+            out.iter().any(|event| matches!(
+                event,
+                Event::Send { packet, .. }
+                    if packet.first().copied() == Some(transport::TYPE_TRANSPORT as u8)
+            )),
+            "the usable old session still sends its idle keepalive"
+        );
     }
 
     #[test]

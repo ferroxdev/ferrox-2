@@ -296,6 +296,9 @@ impl AckSegment {
     }
 
     pub(crate) fn serialize(&self, out: &mut Vec<u8>) {
+        if self.numbers.len() > usize::from(u8::MAX) {
+            return;
+        }
         // Written straight into `out`, the way `serialize_data` does it: the header bytes land where they go on the wire, not in a stack array that is then copied across.
         out.reserve(ACK_HEADER + self.numbers.len() * 4);
         out.extend_from_slice(&self.conv.to_be_bytes());
@@ -527,6 +530,15 @@ mod tests {
     }
 
     #[test]
+    fn an_ack_with_more_than_255_numbers_is_not_written() {
+        let mut seg = AckSegment::new(ACK_NUMBER_LIMIT);
+        seg.numbers = (0..256).collect();
+        let mut buf = Vec::new();
+        Segment::Ack(seg).serialize(&mut buf);
+        assert!(buf.is_empty(), "an unrepresentable count writes no bytes");
+    }
+
+    #[test]
     fn an_ack_segment_round_trips() {
         let mut seg = AckSegment::new(128);
         seg.conv = 7;
@@ -616,8 +628,8 @@ mod tests {
                     };
                     let mut from_owned = Vec::new();
                     Segment::Data(owned.clone()).serialize(&mut from_owned);
-                    let mut from_slice = Vec::new();
-                    serialize_data(
+                    let mut from_slice = vec![0; DATA_SEGMENT_OVERHEAD as usize + len];
+                    write_data_header(
                         OutgoingHeader {
                             conv: owned.conv,
                             option: owned.option,
@@ -625,9 +637,10 @@ mod tests {
                             number: owned.number,
                             sending_next: owned.sending_next,
                         },
-                        &owned.payload,
-                        &mut from_slice,
+                        u16::try_from(len).expect("the sweep fits"),
+                        &mut from_slice[..DATA_SEGMENT_OVERHEAD as usize],
                     );
+                    from_slice[DATA_SEGMENT_OVERHEAD as usize..].copy_from_slice(&owned.payload);
                     assert_eq!(from_owned, from_slice, "len {len} {option:?}");
                     assert_eq!(
                         from_owned.len(),
