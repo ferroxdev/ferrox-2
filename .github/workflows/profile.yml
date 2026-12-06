@@ -113,10 +113,14 @@ jobs:
           shopt -s nullglob
           for data in profile/*.perf.data; do
             base="${data%.perf.data}"
+            limit=0.2
+            case "$data" in
+              *.cli.perf.data) limit=0 ;;
+            esac
             perf report --stdio --no-children -i "$data" \
-              --sort comm,dso,symbol --percent-limit 0.2 > "$base.report.txt" 2>&1 || true
+              --sort comm,dso,symbol --percent-limit "$limit" > "$base.report.txt" 2>&1 || true
             perf report --stdio --no-children -g none -i "$data" \
-              --sort symbol --percent-limit 0.5 > "$base.symbols.txt" 2>&1 || true
+              --sort symbol --percent-limit "$limit" > "$base.symbols.txt" 2>&1 || true
             perf report --stdio --no-children -g caller -i "$data" \
               --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
           done
