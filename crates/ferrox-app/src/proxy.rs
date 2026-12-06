@@ -74198,7 +74198,7 @@ mod tests {
             (&second, b"bravo".as_slice()),
         ] {
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
+            let (n, _) = recv_echo_until(udp, &mut back, Duration::from_secs(60));
             let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(source.port(), target.port());
             assert_eq!(payload, word);
@@ -85812,7 +85812,7 @@ mod tests {
         }
         for (client, expected) in [(&first, &b"one"[..]), (&second, &b"two"[..])] {
             let mut back = [0u8; 2048];
-            let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
+            let (n, _) = recv_echo_until(client, &mut back, Duration::from_secs(60));
             assert_eq!(&back[..n], expected, "each client gets its own answer");
         }
     }
