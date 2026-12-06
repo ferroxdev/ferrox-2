@@ -673,10 +673,8 @@ impl NoiseSource for ScriptNoise {
             self.plan.reset();
             Vec::new()
         };
-        if fresh {
-            if let Ok(fresh) = self.fresh() {
-                *lua = fresh;
-            }
+        if fresh && let Ok(fresh) = self.fresh() {
+            *lua = fresh;
         }
         drop(lua);
         for packet in packets {
@@ -984,10 +982,11 @@ end
         for kind in ["str", "hex", "base64"] {
             let text = format!(r#"{{"noise":[{{"type":"{kind}","packet":null}}]}}"#);
             let config = parse(Some(&json(&text))).expect(kind);
-            assert!(
+            assert_eq!(
                 source_packets(config.source.as_ref(), "peer")[0]
                     .bytes
-                    .is_empty(),
+                    .len(),
+                0,
                 "{kind}"
             );
         }
@@ -996,17 +995,18 @@ end
     #[test]
     fn malformed_settings_and_items_are_refused_but_a_null_item_is_zero() {
         for text in [
-            r#"[]"#,
+            r"[]",
             r#"{"noise":[1]}"#,
             r#"{"noise":[{"type":"str","packet":"x"},1]}"#,
         ] {
             assert!(parse(Some(&json(text))).is_none(), "{text}");
         }
         let config = parse(Some(&json(r#"{"noise":[null]}"#))).expect("null item");
-        assert!(
+        assert_eq!(
             source_packets(config.source.as_ref(), "peer")[0]
                 .bytes
-                .is_empty()
+                .len(),
+            0
         );
     }
 
