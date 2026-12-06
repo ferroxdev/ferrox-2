@@ -667,16 +667,17 @@ impl Resolver {
 
     /// The hosts-table answer for `name` alone, with no server query: `Some` only when a pin (or an alias chain to one) names the host.
     pub(crate) fn hosts_ips(self: &Arc<Self>, name: &str) -> Option<Vec<IpAddr>> {
-        let mut name = name.trim_end_matches('.');
+        let mut name = std::borrow::Cow::Borrowed(name.trim_end_matches('.'));
         for _ in 0..=5 {
             let lower = name.to_ascii_lowercase();
-            match self.host_lookup(name, &lower, true, true) {
+            match self.host_lookup(&name, &lower, true, true) {
                 Some(HostAnswer::Ips(ips)) => return Some(ips),
                 Some(HostAnswer::Alias(next)) => {
-                    name = next.trim_end_matches('.');
-                    if name.is_empty() {
+                    let next = next.trim_end_matches('.');
+                    if next.is_empty() {
                         return None;
                     }
+                    name = std::borrow::Cow::Owned(next.to_owned());
                 }
                 _ => return None,
             }
