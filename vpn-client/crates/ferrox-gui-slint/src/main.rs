@@ -982,7 +982,8 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
         Event::ExitInfo { ip, country, warp } => {
             let mut label = ip.clone();
             if !country.is_empty() {
-                label.push_str(&format!(" · {country}"));
+                label.push_str(" · ");
+                label.push_str(&country);
             }
             if warp {
                 label.push_str(" · WARP");

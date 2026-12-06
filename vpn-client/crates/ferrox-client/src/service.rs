@@ -399,7 +399,11 @@ impl Service {
             let since = *self.stall_since.get_or_insert(now);
             if since.elapsed() >= Duration::from_secs(180) {
                 self.stall_since = Some(now);
-                self.log(LogLevel::Warn, "client", "connection stalled; restarting");
+                self.log(
+                    LogLevel::Warn,
+                    "client",
+                    "connection stalled; restarting".to_string(),
+                );
                 self.toast(ToastLevel::Warning, "Connection stalled; restarting");
                 self.disconnect();
                 self.connect();
@@ -1252,7 +1256,7 @@ impl Service {
         }
     }
 
-    fn generate_tool(&self, args: &[&str], title: &str) {
+    fn generate_tool(&mut self, args: &[&str], title: &str) {
         match crate::engine::run_tool(args, &self.store.settings) {
             Ok(text) => {
                 let text = text.trim().to_owned();
@@ -1516,7 +1520,7 @@ fn fetch_exit(
     let (mut ip, mut country, mut warp) = (String::new(), String::new(), false);
     for line in body.lines() {
         if let Some(value) = line.strip_prefix("ip=") {
-            ip = value.trim().to_owned();
+            value.trim().clone_into(&mut ip);
         } else if let Some(value) = line.strip_prefix("loc=") {
             country = value.trim().to_uppercase();
         } else if let Some(value) = line.strip_prefix("warp=") {
