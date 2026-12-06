@@ -221,26 +221,27 @@ impl ReplayWindow {
         }
     }
 
-    /// Apply an accepting [`Action`] for `counter`, marking it seen. A `Reject`
-    /// is a no-op, so a caller that commits unconditionally is still correct.
-    pub fn commit(&mut self, counter: u64, action: Action) {
-        match action {
+    /// Recompute the decision against the current window and apply it, so a
+    /// stale [`Action`] cannot move the top backwards. Returns whether the
+    /// counter was accepted.
+    pub fn commit(&mut self, counter: u64, _action: Action) -> bool {
+        match self.check(counter) {
             Action::Roll => {
                 self.top = counter;
                 self.seen = 1;
                 self.started = true;
-            }
-            Action::Advance(delta) if delta >= WINDOW_BITS => {
-                self.top = counter;
-                self.seen = 1;
-                self.started = true;
+                true
             }
             Action::Advance(delta) => {
                 self.top = counter;
                 self.seen = (self.seen << delta) | 1;
+                true
             }
-            Action::Mark(offset) if offset < WINDOW_BITS => self.seen |= 1u128 << offset,
-            Action::Mark(_) | Action::Reject => {}
+            Action::Mark(offset) => {
+                self.seen |= 1u128 << offset;
+                true
+            }
+            Action::Reject => false,
         }
     }
 }
@@ -536,6 +537,20 @@ mod tests {
         assert_eq!(window.check(99), Action::Mark(2));
         window.commit(99, Action::Mark(2));
         assert_eq!(window.check(99), Action::Reject, "now it is a replay");
+    }
+
+    #[test]
+    fn a_stale_advance_cannot_move_the_top_backwards() {
+        let mut window = ReplayWindow::new();
+        window.commit(10, window.check(10));
+        let stale = window.check(11);
+        assert_eq!(stale, Action::Advance(1));
+        window.commit(12, window.check(12));
+        assert!(
+            !window.commit(11, stale),
+            "a stale advance is refused at commit time"
+        );
+        assert_eq!(window.check(12), Action::Reject);
     }
 
     #[test]

@@ -51,6 +51,7 @@ enum State {
     InitiationConsumed,
     ResponseCreated,
     ResponseConsumed,
+    Finished,
 }
 
 /// The per-peer handshake state machine. An initiator calls [`Handshake::initiate`],
@@ -431,7 +432,7 @@ impl Handshake {
         self.hash.zeroize();
         self.local_ephemeral.zeroize();
         self.local_index = 0;
-        self.state = State::Zeroed;
+        self.state = State::Finished;
         Some((first, second))
     }
 
@@ -504,6 +505,24 @@ mod tests {
         assert_eq!(a_send, b_recv);
         assert_eq!(a_recv, b_send);
         assert_ne!(a_send, a_recv);
+    }
+
+    #[test]
+    fn a_finished_handshake_cannot_start_again() {
+        let psk = [0x99; 32];
+        let (alice_priv, alice_pub) = identity(0x11);
+        let (mut alice, mut bob, _, _) = initiated(&psk);
+        let mut response = bob.create_response([0x44; 32], 0xB0B, &psk).unwrap();
+        set_mac1(&mut response, &alice_pub);
+        assert!(alice.consume_response(&alice_priv, &response));
+        assert!(alice.session_keys().is_some());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                alice.create_initiation(&alice_pub, [0x55; 32], 1, STAMP);
+            }))
+            .is_err(),
+            "a consumed handshake is terminal"
+        );
     }
 
     #[test]

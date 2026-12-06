@@ -688,6 +688,9 @@ impl Connection {
     }
 
     pub fn read(&self, b: &mut [u8]) -> Result<usize, ConnError> {
+        if b.is_empty() {
+            return Ok(0);
+        }
         loop {
             if self.state() == State::ReadyToClose
                 || self.state() == State::Terminating
@@ -1224,6 +1227,16 @@ mod tests {
         let queued = conn.write(&data).expect("the queued prefix");
         assert_eq!(queued, conn.mss as usize);
         assert!(queued < data.len());
+    }
+
+    #[test]
+    fn an_empty_read_returns_without_consuming_buffered_data() {
+        let conn = echoing_connection();
+        conn.input(&mut vec![data(0, 0, b"kept")]);
+        assert_eq!(read_once(&conn, &mut []), Ok(0));
+        let mut buf = [0u8; 8];
+        assert_eq!(read_once(&conn, &mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"kept");
     }
 
     #[test]

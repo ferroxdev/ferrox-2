@@ -69,6 +69,23 @@ impl PartialEq for Config {
 impl Eq for Config {}
 
 impl Config {
+    /// Refuse an MTU that cannot carry one ACK number with the configured mask,
+    /// or one whose masked datagram exceeds UDP's payload limit.
+    ///
+    /// # Errors
+    ///
+    /// The MTU is below the mask overhead plus one ACK, or above 65 535 bytes.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let minimum = 21u32.saturating_add(self.mask_overhead());
+        if self.mtu < minimum {
+            return Err("kcp mtu cannot carry one ack");
+        }
+        if self.mtu > 65_535 {
+            return Err("kcp mtu exceeds the datagram limit");
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn sending_in_flight_size(&self) -> u32 {
         let size = self.uplink_capacity.wrapping_mul(1024 * 1024)
@@ -147,6 +164,60 @@ mod tests {
         };
         assert_eq!(c.payload_size(), 1350 - 18 - mask.overhead() as u32);
         assert!(c.payload_size() + 18 + mask.overhead() as u32 <= c.mtu);
+    }
+
+    #[test]
+    fn the_mtu_must_carry_one_ack_and_fit_the_datagram_limit() {
+        assert!(Config::default().validate().is_ok());
+        assert!(
+            Config {
+                mtu: 20,
+                ..Config::default()
+            }
+            .validate()
+            .is_err(),
+            "an unmasked MTU below 21 cannot carry a one-number ACK"
+        );
+        assert!(
+            Config {
+                mtu: 21,
+                ..Config::default()
+            }
+            .validate()
+            .is_ok(),
+            "21 remains valid for an unmasked session"
+        );
+        let mask = Mask::from_spec(&[super::super::mask::Spec::Aes {
+            password: "mask".to_owned(),
+        }])
+        .expect("mask builds");
+        let minimum = 21 + u32::try_from(mask.overhead()).expect("overhead fits");
+        assert!(
+            Config {
+                mtu: minimum - 1,
+                mask: mask.clone(),
+                ..Config::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                mtu: minimum,
+                mask,
+                ..Config::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Config {
+                mtu: 65_536,
+                ..Config::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
