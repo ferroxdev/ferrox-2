@@ -476,6 +476,9 @@ fn packet_io(
 /// Mint a batch of client-made obfuscated tickets when this server's pool runs dry.
 fn ensure_obfuscated_psk(name: &str, shared: [u8; 32]) -> Result<(), String> {
     let mut counts = lock(psk_tickets());
+    if !counts.contains_key(name) && counts.len() >= 256 {
+        counts.clear();
+    }
     let remaining = counts.entry(name.to_owned()).or_insert(0);
     if *remaining == 0 {
         mint_obfuscated_sessions(name, shared, session_store(), PSK_TICKETS_PER_MINT)?;
@@ -1588,7 +1591,11 @@ impl Engine {
             return;
         }
         let (data, stream, bidi) = self.initial_limits;
-        lock(sessions()).insert(self.session_name.clone(), Remembered { data, stream, bidi });
+        let mut map = lock(sessions());
+        if !map.contains_key(&self.session_name) && map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(self.session_name.clone(), Remembered { data, stream, bidi });
         self.session_saved = true;
     }
 

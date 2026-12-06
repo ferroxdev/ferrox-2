@@ -935,6 +935,7 @@ where
                 !done
             });
             if (usable_count == 0 || connections / usable_count as u32 > 16)
+                && workers.len() < 32
                 && let Some(handle) = start(&spawned)
             {
                 attached = true;

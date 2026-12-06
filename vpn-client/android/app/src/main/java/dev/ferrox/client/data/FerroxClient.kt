@@ -36,6 +36,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
@@ -1876,6 +1877,7 @@ class FerroxClient(context: Context) {
             if (parsed.protocol != "http" && parsed.protocol != "https") {
                 throw IOException("Unsupported URL scheme")
             }
+            requirePublicHost(parsed.host.orEmpty())
             val connection = parsed.openConnection() as HttpURLConnection
             connection.connectTimeout = 20_000
             connection.readTimeout = 20_000
@@ -1907,6 +1909,22 @@ class FerroxClient(context: Context) {
             }
         }
         throw IOException("Too many redirects")
+    }
+
+    /// Refuse a subscription hop whose host is, or resolves to, a local address: an auto-polled cleartext-capable fetch must never probe the LAN or loopback services by URL.
+    private fun requirePublicHost(host: String) {
+        val bare = host.trim('[', ']')
+        if (bare.equals("localhost", ignoreCase = true) || bare.endsWith(".localhost")) {
+            throw IOException("Refusing a subscription URL on a local address")
+        }
+        val addresses = try {
+            InetAddress.getAllByName(bare)
+        } catch (error: Exception) {
+            throw IOException("Cannot resolve subscription host: ${error.message}")
+        }
+        if (addresses.any { it.isLoopbackAddress || it.isSiteLocalAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }) {
+            throw IOException("Refusing a subscription URL on a local address")
+        }
     }
 
     private fun readLimited(input: InputStream): String {

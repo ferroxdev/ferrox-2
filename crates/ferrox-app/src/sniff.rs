@@ -518,13 +518,21 @@ fn http_host(value: &str) -> Option<&str> {
     if value.is_empty() || value.starts_with('/') {
         return None;
     }
-    if let Some(rest) = value.strip_prefix('[') {
-        return Some(&rest[..rest.find(']')?]);
-    }
-    let Some((host, port)) = value.rsplit_once(':') else {
-        return Some(value);
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        &rest[..rest.find(']')?]
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        if host.contains(':') || (!port.is_empty() && port.parse::<u16>().is_err()) {
+            return None;
+        }
+        host
+    } else {
+        value
     };
-    if host.contains(':') || (!port.is_empty() && port.parse::<u16>().is_err()) {
+    // The sniffed name becomes a dial target and, on the HTTP outbound lane, request-line bytes: whitespace, controls and authority delimiters have no place in it.
+    if host
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == 0x7f || byte == b'@' || byte == b'/' || byte == b'\\')
+    {
         return None;
     }
     Some(host)
@@ -1426,6 +1434,24 @@ mod tests {
             total = total.wrapping_add(host.map_or(0, |(_, host)| host.len()) + attrs.len());
         }
         total
+    }
+
+    #[test]
+    fn a_host_with_request_line_bytes_is_not_a_sniffed_name() {
+        for head in [
+            "GET / HTTP/1.1\r\nHost: a b:443\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: user@evil.test:443\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\tb:443\r\n\r\n",
+        ] {
+            assert!(
+                sniff_http(head.as_bytes(), None).is_none(),
+                "host in {head:?} must not become a dial name"
+            );
+        }
+        assert_eq!(
+            sniff_http(b"GET / HTTP/1.1\r\nHost: edge.test:443\r\n\r\n", None),
+            Some(("http1", "edge.test".to_owned()))
+        );
     }
 
     #[test]

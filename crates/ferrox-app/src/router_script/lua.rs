@@ -22,6 +22,39 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(6);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_IDLE_STATES: usize = 16;
+const MAX_LIVE_STATES: usize = 32;
+const SCRIPT_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+
+static LIVE_STATES: AtomicUsize = AtomicUsize::new(0);
+
+struct LiveGuard;
+
+impl LiveGuard {
+    fn claim() -> Option<Self> {
+        let mut current = LIVE_STATES.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_LIVE_STATES {
+                return None;
+            }
+            match LIVE_STATES.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(seen) => current = seen,
+            }
+        }
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE_STATES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 const NETWORK_UNKNOWN: i64 = 0;
 const NETWORK_TCP: i64 = 2;
 const NETWORK_UDP: i64 = 3;
@@ -117,6 +150,7 @@ impl CallHooks {
 struct State {
     lua: Lua,
     hooks: Arc<CallHooks>,
+    _live: LiveGuard,
 }
 
 /// The compiled routing script and the states it runs in. A state is lent to one flow at a time and
@@ -170,8 +204,23 @@ impl ScriptRouter {
         dirs: Vec<PathBuf>,
     ) -> Result<Self, String> {
         let _assets = super::read_assets();
-        let source = std::fs::read(name)
-            .map_err(|error| format!("routing script `{}`: {error}", name.display()))?;
+        let mut source = Vec::new();
+        {
+            use std::io::Read as _;
+            std::fs::File::open(name)
+                .and_then(|mut file| {
+                    file.by_ref()
+                        .take(MAX_SCRIPT_BYTES as u64 + 1)
+                        .read_to_end(&mut source)
+                })
+                .map_err(|error| format!("routing script `{}`: {error}", name.display()))?;
+        }
+        if source.len() > MAX_SCRIPT_BYTES {
+            return Err(format!(
+                "routing script `{}`: larger than {MAX_SCRIPT_BYTES} bytes",
+                name.display()
+            ));
+        }
         let router = Self {
             source,
             name: name.display().to_string(),
@@ -216,11 +265,15 @@ impl ScriptRouter {
     }
 
     fn new_state(&self, deadline: Instant) -> Result<State, String> {
+        let live = LiveGuard::claim()
+            .ok_or_else(|| "routing script: too many concurrent evaluations".to_owned())?;
         let lua = Lua::new_with(
             StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS,
             LuaOptions::default(),
         )
         .map_err(|error| format!("routing script `{}`: {error}", self.name))?;
+        lua.set_memory_limit(SCRIPT_MEMORY_LIMIT)
+            .map_err(|error| format!("routing script `{}`: {error}", self.name))?;
         let hooks = Arc::new(CallHooks::default());
         let expired = Arc::new(AtomicBool::new(false));
         hooks.set_initial(deadline, Arc::clone(&expired));
@@ -258,7 +311,11 @@ impl ScriptRouter {
         if !matches!(handle, Value::Function(_)) {
             return Err("routing script must define HandleRoute(...)".into());
         }
-        Ok(State { lua, hooks })
+        Ok(State {
+            lua,
+            hooks,
+            _live: live,
+        })
     }
 
     /// Xray lowercases each code point on its own, so a Greek capital sigma at the end of a
@@ -1469,6 +1526,35 @@ end
         assert_eq!(
             router.route(&flow(), &callbacks(), false).expect("routes"),
             Some("picked-proxy".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_script_that_allocates_without_bound_is_refused_by_the_memory_limit() {
+        let dir = dir();
+        std::fs::write(
+            dir.join("route.lua"),
+            r#"
+function HandleRoute(ctx, inbound, sourcePort, targetPort, localPort, targetDomain, network, protocol, user)
+  local t = {}
+  while true do t[#t + 1] = string.rep("A", 1000000) end
+end
+"#,
+        )
+        .expect("write");
+        let router =
+            ScriptRouter::parse_in(&dir.join("route.lua").display().to_string(), vec![dir])
+                .expect("parses");
+        let started = Instant::now();
+        let result = router.route(&flow(), &callbacks(), false);
+        assert!(
+            result.is_err(),
+            "the allocating script is refused: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the memory limit refused it fast, not at the wall-clock timeout: {:?}",
+            started.elapsed()
         );
     }
 

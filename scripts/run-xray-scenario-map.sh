@@ -242,7 +242,11 @@ workspace="$PWD"
 # first run's checkout. Without flock, a unique per-run tree is the safe fallback.
 if command -v flock >/dev/null 2>&1; then
   dir="${TMPDIR:-/tmp}/ferrox-xray-scenario-map-src"
-  exec 9>"$dir.lock"
+  if [ -L "$dir" ] || [ -L "$dir.lock" ]; then
+    echo "::error::$self: refusing symlinked checkout path $dir" >&2
+    exit 1
+  fi
+  exec 9>>"$dir.lock"
   flock 9
 else
   dir="$(mktemp -d "${TMPDIR:-/tmp}/ferrox-xray-scenario-map-src.XXXXXX")"

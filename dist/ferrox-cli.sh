@@ -630,10 +630,23 @@ read_credentials() {
   if [ -f "$CREDS" ]; then
     credentials_inside_repo &&
       die "$CREDS resolves inside the repository; move it outside"
-    # shellcheck disable=SC1090
-    . "$CREDS"
-    file_email="${FOXY_EMAIL:-}"
-    file_pass="${FOXY_PASS:-}"
+    file_email="$env_email"; file_pass="$env_pass"
+    while IFS="$(printf '\t')" read -r cred_key cred_val; do
+      case "$cred_key" in
+        FOXY_EMAIL) file_email="$cred_val" ;;
+        FOXY_PASS) file_pass="$cred_val" ;;
+      esac
+    done < <(awk -v sq="'" '
+      function unq(v) {
+        if (length(v) >= 2 && substr(v, 1, 1) == sq && substr(v, length(v), 1) == sq) {
+          v = substr(v, 2, length(v) - 2)
+          gsub(sq "\\\\" sq sq, sq, v)
+        }
+        return v
+      }
+      /^FOXY_EMAIL=/ { print "FOXY_EMAIL\t" unq(substr($0, length("FOXY_EMAIL=") + 1)) }
+      /^FOXY_PASS=/ { print "FOXY_PASS\t" unq(substr($0, length("FOXY_PASS=") + 1)) }
+    ' "$CREDS")
   fi
   # A named flag beats the environment, which beats a stored file.
   EMAIL="${EMAIL:-${env_email:-$file_email}}"
@@ -2569,23 +2582,31 @@ stale_proxy_endpoint() {
   return 1
 }
 
+pid_exe_is() {
+  local pid="$1" want="$2" exe first
+  case "$want" in /*) ;; *) return 1 ;; esac
+  if [ -e "/proc/$pid/exe" ]; then
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
+    [ "$exe" = "$want" ]
+    return
+  fi
+  first="$(ps -p "$pid" -ww -o command= 2>/dev/null | awk '{print $1}')"
+  [ "$first" = "$want" ]
+}
+
 lane_pid_runs() {
   local pid="$1" cfg="$2" command
+  pid_exe_is "$pid" "$BIN" || return 1
   command="$(ps -p "$pid" -ww -o command= 2>/dev/null)" || return 1
   case "$command" in
-    *"${BIN##*/}"*"${cfg##*/}"*) return 0 ;;
+    *"$cfg"*) return 0 ;;
   esac
   return 1
 }
 
 lane_pid_is_ferrox() {
-  local command
   [ -n "$BIN" ] || return 1
-  command="$(ps -p "$1" -ww -o command= 2>/dev/null)" || return 1
-  case "$command" in
-    *"${BIN##*/}"*) return 0 ;;
-  esac
-  return 1
+  pid_exe_is "$1" "$BIN"
 }
 
 # A root lane's signal needs sudo; an expired timestamp is not a refusal, so ask once on a terminal.
@@ -2600,13 +2621,11 @@ sudo_retry() {
 # A root lane is unreadable without sudo; confirm the command still names this
 # lane's binary and config before an elevated kill can reach it.
 privileged_lane_pid() {
-  local command
+  local first
   [ -n "$BIN" ] || return 1
-  command="$(sudo_retry ps -p "$1" -ww -o command= 2>/dev/null)" || return 1
-  case "$command" in
-    *"${BIN##*/}"*"${CFG##*/}"*) return 0 ;;
-  esac
-  return 1
+  case "$BIN" in /*) ;; *) return 1 ;; esac
+  first="$(sudo_retry ps -p "$1" -ww -o command= 2>/dev/null | awk '{print $1}')"
+  [ "$first" = "$BIN" ]
 }
 
 # `kill -0` answers EPERM for a root-owned lane; `ps` still sees the pid. A
@@ -3121,7 +3140,7 @@ stop_lane() {
             waited=$((waited + 1))
           done
           waited=0
-          if pid_alive "$pid"; then
+          if pid_alive "$pid" && privileged_lane_pid "$pid"; then
             sudo_retry kill -9 "$pid" 2>/dev/null || true
             while pid_alive "$pid" && [ "$waited" -lt 10 ]; do
               sleep 0.1

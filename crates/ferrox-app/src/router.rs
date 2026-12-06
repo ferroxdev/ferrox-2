@@ -1360,9 +1360,10 @@ struct Names<'a> {
 impl Names<'_> {
     fn lower(&self) -> &str {
         if !self.needs_lower {
-            return self.raw;
+            return self.raw.trim_end_matches('.');
         }
-        self.lower.get_or_init(|| self.raw.to_ascii_lowercase())
+        self.lower
+            .get_or_init(|| self.raw.trim_end_matches('.').to_ascii_lowercase())
     }
 }
 
@@ -4312,6 +4313,9 @@ impl SuccinctSet {
     }
 
     fn matches_adguard(&self, domain: &str) -> bool {
+        if domain.len() > 255 {
+            return false;
+        }
         let key: Vec<u8> = reverse_domain(domain).into_bytes();
         if self.has_adguard(&key, 0, 0, 0) {
             return true;
@@ -4558,6 +4562,7 @@ impl DomainMatcher {
     pub(crate) fn matches(&self, host: &str, lower: &str) -> bool {
         #[cfg(test)]
         DOMAIN_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+        let lower = lower.trim_end_matches('.');
         let bytes = lower.as_bytes();
         let mut hash = 0u64;
         for at in (0..bytes.len()).rev() {
@@ -5058,14 +5063,18 @@ pub(crate) fn add_domain(
         if rest.is_empty() {
             return Err(format!("domain rule `{value}` is empty"));
         }
-        matcher.domains.insert(DOMAIN_SUFFIX, lower_arc(rest));
+        matcher
+            .domains
+            .insert(DOMAIN_SUFFIX, lower_arc(rest.trim_end_matches('.')));
         return Ok(());
     }
     if let Some(rest) = value.strip_prefix("full:") {
         if rest.is_empty() {
             return Err(format!("domain rule `{value}` is empty"));
         }
-        matcher.domains.insert(DOMAIN_FULL, lower_arc(rest));
+        matcher
+            .domains
+            .insert(DOMAIN_FULL, lower_arc(rest.trim_end_matches('.')));
         return Ok(());
     }
     if let Some(rest) = value.strip_prefix("keyword:") {
@@ -6534,6 +6543,21 @@ mod tests {
         ] {
             assert_eq!(matcher.matches(name, name), matched, "{name}");
         }
+    }
+
+    #[test]
+    fn a_trailing_dot_is_the_same_name() {
+        let mut matcher = DomainMatcher::new();
+        matcher
+            .add(DomainKind::Full, lower_arc("full.test"))
+            .expect("a full name");
+        matcher
+            .add(DomainKind::Domain, lower_arc("both.test"))
+            .expect("a domain");
+        matcher.finish().expect("a finished table");
+        assert!(matcher.matches("full.test.", "full.test."));
+        assert!(matcher.matches("www.both.test.", "www.both.test."));
+        assert!(!matcher.matches("a.full.test.", "a.full.test."));
     }
 
     #[test]

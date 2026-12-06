@@ -2845,6 +2845,12 @@ fn read_connect_head(
     let mut grown: Option<Vec<u8>> = None;
     let mut buf = [0u8; 512];
     loop {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the gateway did not finish its CONNECT head in time",
+            ));
+        }
         let parsed = {
             let bytes = grown.as_deref().unwrap_or(&head[..filled]);
             match connect_head_end(bytes) {
