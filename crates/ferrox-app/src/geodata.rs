@@ -17,6 +17,8 @@ const IDLE: Duration = Duration::from_secs(30);
 /// below the idle timeout cannot hold startup open.
 const FETCH_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
+/// Chunk framing and trailers may add this much to the wire without letting a peer spend it without bound.
+const MAX_WIRE: u64 = MAX_DOWNLOAD + 16 * 1024 * 1024;
 /// One decompressed asset is written in chunks of this size, never as one buffer.
 const COPY_BUFFER: usize = 64 * 1024;
 const MAX_HEAD_LINE: usize = 8192;
@@ -1891,6 +1893,7 @@ fn body_reader<'a>(
             reader,
             left: 0,
             total: 0,
+            wire: 0,
             done: false,
         }));
     }
@@ -1954,7 +1957,21 @@ struct Chunked<'a> {
     reader: &'a mut dyn BufRead,
     left: u64,
     total: u64,
+    wire: u64,
     done: bool,
+}
+
+impl Chunked<'_> {
+    fn charge(&mut self, bytes: usize) -> io::Result<()> {
+        self.wire = self.wire.saturating_add(bytes as u64);
+        if self.wire > MAX_WIRE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "geodata download exceeds the wire limit",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Read for Chunked<'_> {
@@ -1965,6 +1982,7 @@ impl Read for Chunked<'_> {
         while self.left == 0 {
             let line = capped_line(&mut *self.reader, "chunk size line")
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            self.charge(line.len())?;
             let size = line
                 .trim()
                 .split(';')
@@ -1987,6 +2005,7 @@ impl Read for Chunked<'_> {
                             "geodata chunk trailer is truncated",
                         ));
                     };
+                    self.charge(trailer.len())?;
                     if trailer.trim().is_empty() {
                         break;
                     }
@@ -2020,10 +2039,12 @@ impl Read for Chunked<'_> {
                 "geodata chunk is truncated",
             ));
         }
+        self.charge(read)?;
         self.left -= read as u64;
         if self.left == 0 {
             let mut terminator = [0u8; 2];
             self.reader.read_exact(&mut terminator)?;
+            self.charge(terminator.len())?;
             if terminator != *b"\r\n" {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2415,6 +2436,22 @@ mod tests {
         let mut decoded = Vec::new();
         write_body(&parsed, &mut decoded).expect("decodes");
         assert_eq!(decoded, b"geosite");
+    }
+
+    #[test]
+    fn a_chunked_body_past_the_wire_limit_is_refused() {
+        let mut wire = std::io::Cursor::new(b"1\r\nx\r\n".to_vec());
+        let mut body = Chunked {
+            reader: &mut wire,
+            left: 0,
+            total: 0,
+            wire: MAX_WIRE,
+            done: false,
+        };
+        let error = body
+            .read(&mut [0u8; 1])
+            .expect_err("the framing cannot spend past the wire limit");
+        assert!(error.to_string().contains("wire"), "{error}");
     }
 
     struct Recording {
