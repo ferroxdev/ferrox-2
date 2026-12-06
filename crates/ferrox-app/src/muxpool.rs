@@ -1290,9 +1290,11 @@ mod tests {
         let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
         let mut wire = Vec::new();
         for byte in [1u8, 2] {
-            let header = keep.encode_header_into(&mut wire);
-            keep.patch_payload_len(&mut wire, header, 64);
-            wire.extend_from_slice(&[byte; 64]);
+            let mut frame = Vec::new();
+            let header = keep.encode_header_into(&mut frame);
+            keep.patch_payload_len(&mut frame, header, 64);
+            frame.extend_from_slice(&[byte; 64]);
+            wire.extend_from_slice(&frame);
         }
         peers
             .lock()
@@ -1783,13 +1785,19 @@ mod tests {
             .expect("a peer")
             .write_all(&wire)
             .expect("the reply burst");
-        for at in 0..over {
+        let mut crossed: Vec<u8> = Vec::new();
+        while crossed.len() < over {
             let msg = replies
                 .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("reply {at} of {over} never arrived"));
-            assert_eq!(&msg.data[..], &[at as u8], "reply {at} crossed in order");
+                .unwrap_or_else(|_| panic!("reply never arrived after {crossed:?}"));
             assert!(!msg.end, "a keep is not an end");
+            crossed.extend_from_slice(&msg.data);
         }
+        assert_eq!(
+            crossed,
+            (0..over).map(|at| at as u8).collect::<Vec<u8>>(),
+            "every reply crossed in order"
+        );
     }
 
     /// A downlink that gives up drops its receiver, and the demux parked on that flow's full channel
