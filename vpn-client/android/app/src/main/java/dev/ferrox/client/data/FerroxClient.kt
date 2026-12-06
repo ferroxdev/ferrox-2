@@ -1765,13 +1765,19 @@ class FerroxClient(context: Context) {
     private fun sanitizeRestoredStore(store: Store, current: Store): Pair<Store, String?> {
         var warning: String? = null
         fun port(value: Int, fallback: Int): Int = value.takeIf { it in 1..65535 } ?: fallback
-        fun httpUrl(value: String, fallback: String): String {
+        fun httpUrl(value: String, fallback: String, requireHttps: Boolean = false): String {
             val trimmed = value.trim()
-            return if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-                trimmed
+            val schemeOk = if (requireHttps) {
+                trimmed.startsWith("https://", true)
             } else {
-                fallback
+                trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)
             }
+            val authority = trimmed.substringAfter("://", "")
+                .substringBefore('/').substringBefore('?').substringBefore('#')
+            val ok = trimmed.length in 1..2048 &&
+                trimmed.none { it.isWhitespace() || it.isISOControl() } &&
+                schemeOk && authority.isNotEmpty()
+            return if (ok) trimmed else fallback
         }
         val usedProfiles = mutableSetOf<Long>()
         val profiles = store.profiles.mapNotNull { profile ->
@@ -1783,13 +1789,16 @@ class FerroxClient(context: Context) {
             val valid = profile.port == 0 || profile.port in 1..65535
             profile.copy(
                 id = id,
-                name = profile.name.ifBlank { profile.endpoint() },
+                name = profile.name.ifBlank { profile.endpoint() }.take(256),
+                address = profile.address.take(512),
+                link = profile.link?.take(65536),
+                raw = profile.raw?.take(65536),
                 port = if (valid) profile.port else 0,
                 latencyMs = profile.latencyMs?.coerceAtLeast(0),
             ).takeIf {
                 it.address.isNotBlank() || it.link?.isNotBlank() == true || it.raw?.isNotBlank() == true
             }
-        }
+        }.take(4096)
         val usedSubscriptions = mutableSetOf<Long>()
         val subscriptions = store.subscriptions.map { subscription ->
             var id = subscription.id
@@ -1799,10 +1808,13 @@ class FerroxClient(context: Context) {
             }
             subscription.copy(
                 id = id,
-                name = subscription.name.ifBlank { subscription.url },
+                name = subscription.name.ifBlank { subscription.url }.take(256),
+                url = subscription.url.take(2048),
                 autoUpdateMinutes = subscription.autoUpdateMinutes.coerceIn(0, 7 * 24 * 60),
+                lastUpdated = subscription.lastUpdated ?: nowMs(),
+                lastError = subscription.lastError?.take(512),
             )
-        }
+        }.take(4096)
         val subscriptionIdSet = subscriptions.map { it.id }.toSet()
         val cleanedProfiles = profiles.map { profile ->
             val subscription = profile.subscription
@@ -1834,7 +1846,7 @@ class FerroxClient(context: Context) {
             allowLan = allowLan,
             proxyUsername = if (allowLan) store.settings.proxyUsername else "",
             proxyPassword = if (allowLan) store.settings.proxyPassword else "",
-            updateUrl = httpUrl(store.settings.updateUrl, current.settings.updateUrl),
+            updateUrl = httpUrl(store.settings.updateUrl, current.settings.updateUrl, requireHttps = true),
             latencyUrl = httpUrl(store.settings.latencyUrl, current.settings.latencyUrl),
             tunMtu = store.settings.tunMtu.coerceIn(576, 9000),
             tunExclude = store.settings.tunExclude.map { it.trim() }.filter { it.isNotEmpty() }
@@ -1975,8 +1987,12 @@ class FerroxClient(context: Context) {
 
     private fun httpUrlOrNull(value: String?): String? {
         val trimmed = value?.trim().orEmpty()
+        val authority = trimmed.substringAfter("://", "")
+            .substringBefore('/').substringBefore('?').substringBefore('#')
         return trimmed.takeIf {
-            it.startsWith("http://", true) || it.startsWith("https://", true)
+            it.length in 1..2048 &&
+                it.none { ch -> ch.isWhitespace() || ch.isISOControl() } &&
+                it.startsWith("https://", true) && authority.isNotEmpty()
         }
     }
 

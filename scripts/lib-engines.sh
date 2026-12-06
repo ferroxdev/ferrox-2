@@ -151,7 +151,7 @@ build() {
       [[ -n "$digest" ]] || { note "no pinned digest for $name $asset"; return 1; }
       note "downloading xray-core-rust $release ($asset)"
       part="$(mktemp "$binary.part.XXXXXX")" || return 1
-      curl -fsSL --retry 3 -o "$part" \
+      curl -fsSL --retry 3 --connect-timeout 20 --max-time 600 -o "$part" \
         "https://github.com/Be90nia/xray-core-rust/releases/download/$release/$asset" || {
         rm -f "$part"
         return 1

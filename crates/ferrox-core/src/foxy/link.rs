@@ -18,12 +18,14 @@ pub struct FoxyLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoxyLinkError {
     Scheme,
+    Port,
 }
 
 impl fmt::Display for FoxyLinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Scheme => f.write_str("link must start with foxy://"),
+            Self::Port => f.write_str("link port must be a non-zero port number"),
         }
     }
 }
@@ -48,6 +50,11 @@ impl FoxyLink {
                 None => (pair, ""),
             };
             params.insert(percent_decode(key), percent_decode(value));
+        }
+        if let Some(port) = params.get("port")
+            && port.parse::<u16>().map_or(true, |port| port == 0)
+        {
+            return Err(FoxyLinkError::Port);
         }
         Ok(Self {
             authority: percent_decode(authority),

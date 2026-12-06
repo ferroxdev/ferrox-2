@@ -693,6 +693,10 @@ impl Service {
 
     fn import_text(&mut self, text: &str, subscription: Option<u64>) {
         let text = text.trim();
+        if text.len() > 10 * 1024 * 1024 {
+            self.toast(ToastLevel::Error, "import failed: text is too large");
+            return;
+        }
         if text.is_empty() {
             self.toast(ToastLevel::Warning, "nothing to import");
             return;
@@ -746,7 +750,20 @@ impl Service {
     }
 
     fn import_file(&mut self, path: &str) {
-        match std::fs::read_to_string(path) {
+        let read = std::fs::File::open(path).and_then(|mut file| {
+            let mut text = String::new();
+            std::io::Read::by_ref(&mut file)
+                .take(10 * 1024 * 1024 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > 10 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file is too large",
+                ));
+            }
+            Ok(text)
+        });
+        match read {
             Ok(text) => self.import_text(&text, None),
             Err(error) => self.toast(ToastLevel::Error, format!("{path}: {error}")),
         }

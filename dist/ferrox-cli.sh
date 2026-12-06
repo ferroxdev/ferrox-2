@@ -2031,10 +2031,26 @@ proxy_service_snapshot() {
   [ -n "$x_server" ] || x_server=-
   [ -n "$x_port" ] || x_port=-
   printf '0\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$svc" "$s_on" "$s_server" "$s_port" "$s_auth" \
+    "$(proxy_snapshot_escape "$svc")" "$s_on" "$s_server" "$s_port" "$s_auth" \
     "$w_on" "$w_server" "$w_port" "$w_auth" \
     "$x_on" "$x_server" "$x_port" "$x_auth" \
     "$p_on" "$p_url" "$a_on" "$bypass"
+}
+
+proxy_snapshot_escape() {
+  local value="$1"
+  value="${value//\%/\%25}"
+  value="${value//$'\t'/%09}"
+  value="${value//$'\n'/%0A}"
+  printf '%s' "$value"
+}
+
+proxy_snapshot_unescape() {
+  local value="$1"
+  value="${value//\%09/$'\t'}"
+  value="${value//\%0A/$'\n'}"
+  value="${value//\%25/\%}"
+  printf '%s' "$value"
 }
 
 proxy_snapshot_write() {
@@ -2051,6 +2067,7 @@ proxy_snapshot_write() {
 
 proxy_mark_armed() {
   local svc="$1" tmp
+  svc="$(proxy_snapshot_escape "$svc")"
   tmp="$(mktemp "$STATE_DIR/.system-proxy.state.XXXXXX")" || return 1
   awk -F '\t' -v OFS='\t' -v svc="$svc" 'NR==1{print; next} $2==svc{$1="1"} {print}' "$PROXY_STATE" > "$tmp" || { rm -f "$tmp"; return 1; }
   mv "$tmp" "$PROXY_STATE" || { rm -f "$tmp"; return 1; }
@@ -2067,7 +2084,7 @@ proxy_pac_restore() {
 
 proxy_service_exists() {
   networksetup -listallnetworkservices 2>/dev/null | tail -n +2 |
-    sed 's/^\*//; s/^[[:space:]]*//' | grep -Fxq "$1"
+    sed 's/^\*//; s/^[[:space:]]*//' | grep -Fxqe "$1"
 }
 
 proxy_restore_one() {
@@ -2092,6 +2109,7 @@ proxy_restore_service() {
   local x_on x_server x_port x_auth p_on p_url a_on bypass rc=0
   IFS=$'\t' read -r armed svc s_on s_server s_port s_auth w_on w_server w_port w_auth \
     x_on x_server x_port x_auth p_on p_url a_on bypass <<< "$line"
+  svc="$(proxy_snapshot_unescape "$svc")"
   [ "$armed" = 1 ] || return 0
   proxy_service_exists "$svc" || return 0
   proxy_restore_one "$svc" socks "$s_on" "$s_server" "$s_port" "$s_auth" ||
@@ -2635,7 +2653,7 @@ privileged_lane_pid() {
 # zombie has already exited even though its pid is still visible.
 pid_alive() {
   local pid="$1" state
-  [ -n "$pid" ] || return 1
+  case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
   if kill -0 "$pid" 2>/dev/null; then
     state="$(ps -p "$pid" -o stat= 2>/dev/null || true)"
     case "$state" in
@@ -2738,7 +2756,7 @@ supervise_terminate() {
 
 action_supervise() {
   local watched="$SUPERVISE_PID"
-  [ -n "$watched" ] || exit 0
+  case "$watched" in ''|*[!0-9]*|0|1) exit 0 ;; esac
   trap 'supervise_terminate "$watched"; exit 0' HUP INT TERM
   printf '%s\n' "$$" > "$SUPERVISOR_FILE" 2>/dev/null || true
   while pid_alive "$watched"; do sleep 1; done
@@ -3111,6 +3129,14 @@ start_lane() {
 supervise_lane() {
   local pid; pid="$(lane_pid)"
   [ -n "$pid" ] || return 0
+  local existing
+  existing="$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || true)"
+  [ -n "$existing" ] || existing="$(cat "$SUPERVISOR_FILE" 2>/dev/null || true)"
+  if [ -n "$existing" ] && pid_alive "$existing"; then
+    case "$(ps -p "$existing" -ww -o command= 2>/dev/null)" in
+      *"__supervise $pid"*) return 0 ;;
+    esac
+  fi
   local -a sup=("${BASH:-/bin/bash}" "$SELF" __supervise "$pid")
   [ -n "$INSTANCE" ] && sup+=(--instance "$INSTANCE")
   "${sup[@]}" </dev/null >/dev/null 2>&1 &
@@ -3176,6 +3202,18 @@ stop_lane() {
         sleep 0.05
         waited=$((waited + 1))
       done
+      waited=0
+      if pid_alive "$supervisor" &&
+        ps -p "$supervisor" -ww -o command= 2>/dev/null | grep -q "__supervise"; then
+        kill "$supervisor" 2>/dev/null || true
+        while pid_alive "$supervisor" && [ "$waited" -lt 20 ]; do
+          sleep 0.1
+          waited=$((waited + 1))
+        done
+        if pid_alive "$supervisor"; then
+          kill -9 "$supervisor" 2>/dev/null || true
+        fi
+      fi
       rm -f "$SUPERVISOR_FILE" "$SUPERVISOR_PID_FILE"
     fi
   fi
@@ -3346,9 +3384,9 @@ other_lanes() {
 probe_front() {
   local front="$1" port="$2" wait="${3:-$PROBE_TIMEOUT}"
   if [ "$front" = socks ]; then
-    curl -s --noproxy '' --max-time "$wait" --socks5-hostname "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
+    curl -q -s --noproxy '' --max-time "$wait" --socks5-hostname "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
   else
-    curl -s --noproxy '' --max-time "$wait" -x "http://127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
+    curl -q -s --noproxy '' --max-time "$wait" -x "http://127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
   fi
 }
 
@@ -3357,9 +3395,9 @@ probe_front() {
 probe_plain() {
   local front="$1" port="$2" wait="${3:-$PROBE_TIMEOUT}"
   if [ "$front" = socks ]; then
-    curl -s --noproxy '' --max-time "$wait" --socks5-hostname "127.0.0.1:$port" http://example.com/ 2>/dev/null
+    curl -q -s --noproxy '' --max-time "$wait" --socks5-hostname "127.0.0.1:$port" http://example.com/ 2>/dev/null
   else
-    curl -s --noproxy '' --max-time "$wait" -x "http://127.0.0.1:$port" http://example.com/ 2>/dev/null
+    curl -q -s --noproxy '' --max-time "$wait" -x "http://127.0.0.1:$port" http://example.com/ 2>/dev/null
   fi
 }
 
@@ -3696,9 +3734,9 @@ action_status() {
   esac
   say "exit through $front ($port):"
   if [ "$mode" = socks ]; then
-    answer="$(curl -s --noproxy '' --max-time 30 --socks5-hostname "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
+    answer="$(curl -q -s --noproxy '' --max-time 30 --socks5-hostname "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
   else
-    answer="$(curl -s --noproxy '' --max-time 30 -x "http://127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
+    answer="$(curl -q -s --noproxy '' --max-time 30 -x "http://127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
   fi
   printf '%s\n' "$answer" | grep -E '^(ip|loc)=' || say "no answer through the front; see $LOG"
 }
@@ -3898,7 +3936,13 @@ while [ $# -gt 0 ]; do
       need_value --fxa-user-agent "a printable ASCII User-Agent" "$#" "${2:-}"
       printable_ascii "$2" || die "--fxa-user-agent wants printable ASCII only; nothing was started."
       FXA_USER_AGENT="$2"; shift 2 ;;
-    --upstream) need_value --upstream "an http:// or socks5:// URL" "$#" "${2:-}"; UPSTREAM="$2"; shift 2 ;;
+    --upstream) need_value --upstream "an http:// or socks5:// URL" "$#" "${2:-}"
+      case "$2" in
+        *:///*) die "--upstream wants an http://, https:// or socks5(h):// URL with a host, got '$2'; nothing was started." ;;
+        http://?*|https://?*|socks5://?*|socks5h://?*) UPSTREAM="$2" ;;
+        *) die "--upstream wants an http://, https:// or socks5(h):// URL, got '$2'; nothing was started." ;;
+      esac
+      shift 2 ;;
     --warp) WANT_WARP=1; shift ;;
     --warp-mode)
       need_value --warp-mode "auto, wireguard, masque, gool, gool-classic or mim" "$#" "${2:-}"

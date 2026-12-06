@@ -70,6 +70,8 @@ class Engine(
 
     private external fun nativeRunCommand(args: Array<String>): String?
 
+    private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
+
     fun start(profile: Profile, settings: Settings, tun: ParcelFileDescriptor?): EngineLaunch {
         stop()
         val socksPort = enginePort(settings)
@@ -110,6 +112,7 @@ class Engine(
         settings: Settings,
         tun: ParcelFileDescriptor?,
     ): EngineLaunch {
+        val generation = startGeneration.get()
         val configFile = store.writeConfig(
             "ferrox-client-${System.currentTimeMillis()}.json",
             config.json,
@@ -136,6 +139,11 @@ class Engine(
             if (pid > 0) {
                 startNativeLogPump()
                 if (awaitReady(socksPort, null, pid, timeoutMs)) {
+                    if (generation != startGeneration.get()) {
+                        runCatching { nativeStop(pid) }
+                        configFile.delete()
+                        throw EngineException("engine start was cancelled")
+                    }
                     val launch = EngineLaunch(null, pid, socksPort, configFile, stopFile, metricsPort)
                     current = launch
                     onLog("engine serving as pid $pid on 127.0.0.1:$socksPort")
@@ -170,6 +178,11 @@ class Engine(
             }
             startLogPump(process)
             if (awaitReady(socksPort, process, process.pid().toInt(), timeoutMs)) {
+                if (generation != startGeneration.get()) {
+                    stopProcess(process, stopFile)
+                    configFile.delete()
+                    throw EngineException("engine start was cancelled")
+                }
                 running = process
                 break
             }
@@ -194,6 +207,7 @@ class Engine(
     }
 
     fun stop() {
+        startGeneration.incrementAndGet()
         val launch = current ?: return
         current = null
         val process = launch.process
@@ -229,6 +243,7 @@ class Engine(
             process.destroy()
             if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
         }
+        runCatching { process.waitFor(1, TimeUnit.SECONDS) }
         stopFile.delete()
     }
 

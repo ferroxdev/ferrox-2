@@ -28,6 +28,8 @@ struct OnlineIp {
     last_seen: i64,
 }
 
+const MAX_ONLINE_IPS_PER_USER: usize = 256;
+
 #[derive(Debug, Default)]
 struct Registry {
     counters: HashMap<String, Arc<Counter>>,
@@ -45,6 +47,15 @@ impl Registry {
 
     fn online_add(&mut self, name: &str, ip: &str, now: i64) {
         let entries = self.online.entry(name.to_owned()).or_default();
+        if !entries.contains_key(ip)
+            && entries.len() >= MAX_ONLINE_IPS_PER_USER
+            && let Some(evict) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .map(|(oldest, _)| oldest.clone())
+        {
+            entries.remove(&evict);
+        }
         let entry = entries.entry(ip.to_owned()).or_insert(OnlineIp {
             refs: 0,
             last_seen: now,
@@ -475,13 +486,15 @@ pub(crate) fn online_count(name: &str) -> Option<u64> {
 
 /// The IP list an online map names, without the empty key a source-less flow keeps.
 pub(crate) fn online_ips(name: &str) -> Option<Vec<(String, i64)>> {
-    let registry = registry();
-    let entries = registry.online.get(name)?;
-    let mut ips: Vec<(String, i64)> = entries
-        .iter()
-        .filter(|(ip, _)| !ip.is_empty())
-        .map(|(ip, entry)| (ip.clone(), entry.last_seen))
-        .collect();
+    let mut ips: Vec<(String, i64)> = {
+        let registry = registry();
+        let entries = registry.online.get(name)?;
+        entries
+            .iter()
+            .filter(|(ip, _)| !ip.is_empty())
+            .map(|(ip, entry)| (ip.clone(), entry.last_seen))
+            .collect()
+    };
     ips.sort_by(|left, right| left.0.cmp(&right.0));
     Some(ips)
 }
@@ -501,27 +514,31 @@ pub(crate) fn online_users() -> Vec<String> {
 
 /// The online users that name at least one IP, in email order.
 pub(crate) fn online_user_stats() -> Vec<OnlineUser> {
-    let registry = registry();
-    let mut users: Vec<OnlineUser> = registry
-        .online
-        .iter()
-        .filter_map(|(name, ips)| {
-            let email = name.strip_prefix("user>>>")?.strip_suffix(">>>online")?;
-            let mut rows: Vec<(String, i64)> = ips
-                .iter()
-                .filter(|(ip, _)| !ip.is_empty())
-                .map(|(ip, entry)| (ip.clone(), entry.last_seen))
-                .collect();
-            if rows.is_empty() {
-                return None;
-            }
-            rows.sort_by(|left, right| left.0.cmp(&right.0));
-            Some(OnlineUser {
-                email: email.to_owned(),
-                ips: rows,
+    let mut users: Vec<OnlineUser> = {
+        let registry = registry();
+        registry
+            .online
+            .iter()
+            .filter_map(|(name, ips)| {
+                let email = name.strip_prefix("user>>>")?.strip_suffix(">>>online")?;
+                let rows: Vec<(String, i64)> = ips
+                    .iter()
+                    .filter(|(ip, _)| !ip.is_empty())
+                    .map(|(ip, entry)| (ip.clone(), entry.last_seen))
+                    .collect();
+                if rows.is_empty() {
+                    return None;
+                }
+                Some(OnlineUser {
+                    email: email.to_owned(),
+                    ips: rows,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
+    for user in &mut users {
+        user.ips.sort_by(|left, right| left.0.cmp(&right.0));
+    }
     users.sort_by(|left, right| left.email.cmp(&right.email));
     users
 }

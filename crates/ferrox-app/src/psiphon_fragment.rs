@@ -563,8 +563,11 @@ fn client_hello_sni_start(record: &[u8]) -> Option<usize> {
             return None;
         }
         if kind == 0 {
+            if len < 5 {
+                return None;
+            }
             let list = usize::from(u16::from_be_bytes([payload[at], payload[at + 1]]));
-            if len < 5 || list + 2 != len {
+            if list + 2 != len {
                 return None;
             }
             if payload[at + 2] != 0 {

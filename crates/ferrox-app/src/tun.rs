@@ -2027,9 +2027,9 @@ fn render_tcp_packet(
 /// flips the type, swaps the addresses and recomputes both checksums into the caller's reused
 /// `out`, so a ping storm allocates nothing per reply. `src` and `dst` are the reply's, the
 /// request's the other way round.
-fn render_icmp_reply_ip(src: IpAddr, dst: IpAddr, request: &[u8], out: &mut Vec<u8>) {
+fn render_icmp_reply_ip(src: IpAddr, dst: IpAddr, request: &[u8], out: &mut Vec<u8>) -> bool {
     out.clear();
-    let _ = icmp_echo_reply(dst, src, request, out);
+    icmp_echo_reply(dst, src, request, out)
 }
 
 #[cfg(test)]
@@ -3628,7 +3628,10 @@ impl Handler {
     fn handle_icmp(&mut self, ip: &IpHead, body: &[u8]) -> io::Result<()> {
         if is_echo_request(ip.protocol, body) {
             let mut emit = std::mem::take(&mut self.emit);
-            render_icmp_reply_ip(ip.destination, ip.source, body, &mut emit);
+            if !render_icmp_reply_ip(ip.destination, ip.source, body, &mut emit) {
+                self.emit = emit;
+                return Ok(());
+            }
             let wrote = self
                 .device
                 .write_packet_stopping(&emit, self.stopping.as_deref());

@@ -1447,6 +1447,9 @@ impl Api {
             .lock()
             .map_err(|_| (13, "commander state is unavailable".to_owned()))?;
         let tag = request_str(request, 1).unwrap_or_default();
+        if tag.is_empty() {
+            return Err((2, "empty handler tag".to_owned()));
+        }
         let operation = request_typed(request, 2)
             .ok_or_else(|| (3, "AlterInbound carries no operation".to_owned()))?;
         let add = match operation.0.as_str() {
@@ -1484,7 +1487,11 @@ impl Api {
                 .and_then(|id| crate::config::uuid_bytes(&id))
                 .ok_or_else(|| (3, "vmess account id is not a uuid".to_owned()))?;
             let email = request_str(user, 2).unwrap_or_default();
-            let level = request_varint(user, 1).unwrap_or(0) as u32;
+            if email.is_empty() {
+                return Err((3, "user carries no email".to_owned()));
+            }
+            let level = u32::try_from(request_varint(user, 1).unwrap_or(0))
+                .map_err(|_| (2, "user level out of range".to_owned()))?;
             let no_termination =
                 request_str(account.1, 4).is_some_and(|text| text.contains("NoTerminationSignal"));
             if !users.add(vmess::User {
@@ -1507,6 +1514,9 @@ impl Api {
 
     fn get_users(&self, request: &[u8], count: bool) -> Result<Vec<u8>, (u32, String)> {
         let tag = request_str(request, 1).unwrap_or_default();
+        if tag.is_empty() {
+            return Err((2, "empty handler tag".to_owned()));
+        }
         let state = self
             .state
             .lock()

@@ -78,6 +78,7 @@ const GATEWAY_PORTS: [u16; 2] = [80, 443];
 const GATEWAY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a gateway may send before its head ends, so a peer that never sends one cannot grow a buffer.
 const GATEWAY_MAX_HEAD: usize = 16 * 1024;
+const MAX_IDENTITY_BYTES: u64 = 16 * 1024 * 1024;
 /// The API reply holds the `WireGuard` half's private key only on this side; the
 /// peer key, endpoint, reserved bytes and tunnel addresses come back over the
 /// wire, and the MASQUE key is the one enrolled after the device exists.
@@ -1071,10 +1072,11 @@ fn serial_hex(bytes: &[u8]) -> String {
 }
 
 /// A serial of eight random bytes in hex, the shape the API's POST reads.
-fn android_serial() -> String {
+fn android_serial() -> Result<String, RegisterError> {
     let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("the OS entropy");
-    serial_hex(&bytes)
+    getrandom::fill(&mut bytes)
+        .map_err(|error| RegisterError::retryable(format!("warp entropy: {error}")))?;
+    Ok(serial_hex(&bytes))
 }
 
 /// The body that enrolls the P-256 key the MASQUE half presents.
@@ -1204,6 +1206,23 @@ fn require_tunnel_address(registered: &Registered) -> Result<(), RegisterError> 
     Ok(())
 }
 
+fn registration_request_body(
+    spec: &WarpSpec,
+    public: &[u8; 32],
+    tos: &str,
+) -> Result<Vec<u8>, RegisterError> {
+    if spec.team.is_some() {
+        let install_id =
+            crate::zerotrust::generate_install_id().map_err(RegisterError::retryable)?;
+        let fcm =
+            crate::zerotrust::generate_fcm_token(&install_id).map_err(RegisterError::retryable)?;
+        Ok(team_registration_body(public, &install_id, &fcm, tos))
+    } else {
+        let serial = android_serial()?;
+        Ok(registration_body(public, tos, &serial))
+    }
+}
+
 /// The calls, with the transport injected so a test records them and a real run
 /// sends them over TLS. A device is saved only once WARP is enabled on it.
 fn register_with<F>(
@@ -1221,13 +1240,7 @@ where
     clamp(&mut private);
     let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
     let tos = tos_now();
-    let body = if spec.team.is_some() {
-        let install_id = crate::zerotrust::generate_install_id();
-        let fcm = crate::zerotrust::generate_fcm_token(&install_id);
-        team_registration_body(&public, &install_id, &fcm, &tos)
-    } else {
-        registration_body(&public, &tos, &android_serial())
-    };
+    let body = registration_request_body(spec, &public, &tos)?;
     let enrollment = if enroll {
         Some(enrollment_key()?)
     } else {
@@ -1485,12 +1498,28 @@ fn replace_identity(
 
 fn backup_corrupt(path: &Path) -> Result<(), String> {
     let target = corrupt_target(path);
-    let bytes = std::fs::read(path).map_err(|error| {
+    let mut file = std::fs::File::open(path).map_err(|error| {
         format!(
             "warp: cannot read the damaged identity `{}`: {error}",
             path.display()
         )
     })?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_IDENTITY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            format!(
+                "warp: cannot read the damaged identity `{}`: {error}",
+                path.display()
+            )
+        })?;
+    if bytes.len() as u64 > MAX_IDENTITY_BYTES {
+        return Err(format!(
+            "warp: damaged identity `{}` is too large to preserve",
+            path.display()
+        ));
+    }
     let mut created = false;
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
@@ -1936,9 +1965,22 @@ impl Identity {
     }
 
     fn load(path: &Path) -> Result<Self, LoadError> {
-        let text = std::fs::read_to_string(path).map_err(|error| {
+        let mut file = std::fs::File::open(path).map_err(|error| {
             LoadError::Read(format!("warp: cannot read `{}`: {error}", path.display()))
         })?;
+        let mut text = String::new();
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_IDENTITY_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| {
+                LoadError::Read(format!("warp: cannot read `{}`: {error}", path.display()))
+            })?;
+        if text.len() as u64 > MAX_IDENTITY_BYTES {
+            return Err(LoadError::Corrupt(format!(
+                "warp: `{}` is too large",
+                path.display()
+            )));
+        }
         let value = crate::json::parse(&text).map_err(|error| {
             LoadError::Corrupt(format!("warp: `{}` is not JSON: {error}", path.display()))
         })?;

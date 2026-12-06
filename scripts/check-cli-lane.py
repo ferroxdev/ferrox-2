@@ -2863,7 +2863,10 @@ def check_proxy_transaction(state: pathlib.Path) -> int:
         output, _ = run_interrupted.communicate(timeout=WATCH)
     except subprocess.TimeoutExpired:
         run_interrupted.kill()
-        output, _ = run_interrupted.communicate()
+        try:
+            output, _ = run_interrupted.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            output = ""
         print(f"check-cli-lane: an interrupted arm kept running:\n{output}", file=sys.stderr)
         return 1
     calls = state / "networksetup.calls"
@@ -3405,8 +3408,14 @@ def check_vpn_hangup_clears_proxy(state: pathlib.Path) -> int:
     try:
         output, _ = run.communicate(timeout=WATCH)
     except subprocess.TimeoutExpired:
-        run.kill()
-        output, _ = run.communicate()
+        try:
+            os.killpg(run.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            run.kill()
+        try:
+            output, _ = run.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            output = ""
         print(f"check-cli-lane: a --vpn lane kept running:\n{output}", file=sys.stderr)
         return 1
     if run.returncode != 0:

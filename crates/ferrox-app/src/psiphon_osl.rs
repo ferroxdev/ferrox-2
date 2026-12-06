@@ -24,7 +24,20 @@ impl SlokStore {
     pub(crate) fn open(path: Option<PathBuf>) -> Arc<Self> {
         let (keys, blocked) = match path.as_deref() {
             None => (HashMap::new(), false),
-            Some(path) => match std::fs::read_to_string(path) {
+            Some(path) => match std::fs::File::open(path).and_then(|mut file| {
+                use std::io::Read as _;
+                let mut text = String::new();
+                std::io::Read::by_ref(&mut file)
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_to_string(&mut text)?;
+                if text.len() > 16 * 1024 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "slok store is too large",
+                    ));
+                }
+                Ok(text)
+            }) {
                 Ok(text) => (load(&text), false),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     (HashMap::new(), false)
@@ -45,11 +58,14 @@ impl SlokStore {
     }
 
     fn seed(&self, id: Vec<u8>, key: Vec<u8>) -> bool {
-        if id.is_empty() || key.len() != KEY_LEN {
+        if id.is_empty() || id.len() > 512 || key.len() != KEY_LEN {
             return true;
         }
         match self.keys.lock() {
             Ok(mut keys) => {
+                if keys.len() >= 4096 && !keys.contains_key(&id) {
+                    return true;
+                }
                 let duplicate = keys.get(&id).is_some_and(|existing| existing == &key);
                 if !duplicate {
                     self.dirty.store(true, Ordering::Release);
@@ -193,7 +209,7 @@ fn load(text: &str) -> HashMap<Vec<u8>, Vec<u8>> {
         let Some(key) = ferrox_core::b64::decode(key.as_bytes()) else {
             continue;
         };
-        if !id.is_empty() && key.len() == KEY_LEN {
+        if !id.is_empty() && id.len() <= 512 && key.len() == KEY_LEN && keys.len() < 4096 {
             keys.insert(id, key);
         }
     }
@@ -229,8 +245,8 @@ impl ServerEvents {
     fn osl(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let text = std::str::from_utf8(payload)
             .map_err(|_| "psiphon osl: request is not UTF-8".to_owned())?;
-        let request =
-            json::parse(text).map_err(|_| "psiphon osl: request is not JSON".to_owned())?;
+        let request = json::parse_expanded(text, false)
+            .map_err(|_| "psiphon osl: request is not JSON".to_owned())?;
         if let Some(seed) = request.get("seed_payload")
             && !matches!(seed, Json::Obj(_))
         {
@@ -288,8 +304,8 @@ impl ServerEvents {
     fn alert(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let text = std::str::from_utf8(payload)
             .map_err(|_| "psiphon alert: request is not UTF-8".to_owned())?;
-        let alert =
-            json::parse(text).map_err(|_| "psiphon alert: request is not JSON".to_owned())?;
+        let alert = json::parse_expanded(text, false)
+            .map_err(|_| "psiphon alert: request is not JSON".to_owned())?;
         if self.emit_alerts {
             let reason = alert.get("reason").and_then(Json::as_str).unwrap_or("");
             let subject = alert.get("subject").and_then(Json::as_str).unwrap_or("");
@@ -392,7 +408,7 @@ pub(crate) fn parse_registry(package: &[u8], public_key: &str) -> Result<Vec<Fil
     let data = crate::psiphon::unpack(package, public_key)?;
     let decoded = ferrox_core::b64::decode(data.as_bytes())
         .ok_or_else(|| "psiphon osl: registry payload is not base64".to_owned())?;
-    let registry = json::parse(&String::from_utf8_lossy(&decoded))
+    let registry = json::parse_expanded(&String::from_utf8_lossy(&decoded), false)
         .map_err(|_| "psiphon osl: registry is not JSON".to_owned())?;
     let Some(specs) = registry.get("FileSpecs").and_then(Json::as_arr) else {
         return Ok(Vec::new());
