@@ -956,8 +956,16 @@ fn cdn_override(
     }
 }
 
-fn static_regex(pattern: &str) -> Vec<regex::Regex> {
-    vec![regex::Regex::new(pattern).expect("static fronting regex")]
+fn static_regex(pattern: &'static str) -> Vec<regex::Regex> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, regex::Regex>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let regex = cache
+        .entry(pattern)
+        .or_insert_with(|| regex::Regex::new(pattern).expect("static fronting regex"));
+    vec![regex.clone()]
 }
 
 /// One `FrontingSpec`: the edge a transfer dials and the origin its `Host` header names.
@@ -19885,5 +19893,42 @@ mod hex_encode_cost {
         let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
         assert_eq!(hex_fast(&bytes, 4), hex_old(&bytes, 4));
         assert_eq!(super::hex(&bytes), old_hex(&bytes));
+    }
+}
+
+#[cfg(test)]
+mod math_more_cost {
+    use super::static_regex;
+
+    const PATTERN: &str = "(?i)(fastly|pypi|python|github)";
+
+    #[inline(never)]
+    fn fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(static_regex(PATTERN)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    #[allow(clippy::regex_creation_in_loops)]
+    fn old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(vec![
+                    regex::Regex::new(PATTERN).expect("static fronting regex"),
+                ])
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_static_fronting_regex_costs_one_build() {
+        assert_eq!(fast(4), old(4));
+        assert!(static_regex(PATTERN)[0].is_match("Fastly"));
     }
 }
