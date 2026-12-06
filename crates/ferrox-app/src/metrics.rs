@@ -525,6 +525,10 @@ mod tests {
         crate::stats::inbound(Some("in")).read(12);
         let body = prometheus();
         assert!(body.contains(r#"ferrox_inbound_traffic_uplink{tag="in"} 12"#));
+        assert!(
+            !body.contains("ferrox_inbound_traffic_downlink"),
+            "an unregistered direction is absent: {body}"
+        );
         crate::stats::clear();
     }
 
@@ -553,9 +557,7 @@ mod tests {
         crate::stats::inbound(Some("in")).read(12);
         let body = expvar();
         assert!(
-            body.contains(
-                r#""stats":{"inbound":{"in":{"uplink":12,"downlink":0}},"outbound":{},"user":{}}"#
-            ),
+            body.contains(r#""stats":{"inbound":{"in":{"uplink":12}},"outbound":{},"user":{}}"#),
             "{body}"
         );
         assert!(body.ends_with(r#""observatory":null}"#), "{body}");

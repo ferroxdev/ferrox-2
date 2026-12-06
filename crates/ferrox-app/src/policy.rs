@@ -286,6 +286,21 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_zero_timeout_is_preserved() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(
+            r#"{"policy":{"levels":{"0":{"handshake":0,"connIdle":0,"uplinkOnly":0,"downlinkOnly":0}}}}"#,
+        )
+        .expect("parses");
+        let config = parse(&root).expect("policy parses");
+        let level = config.levels.get(&0).expect("level zero");
+        assert_eq!(level.handshake, Some(Duration::ZERO));
+        assert_eq!(level.conn_idle, Some(Duration::ZERO));
+        assert_eq!(level.uplink_only, Some(Duration::ZERO));
+        assert_eq!(level.downlink_only, Some(Duration::ZERO));
+    }
+
+    #[test]
     fn a_null_level_entry_is_skipped() {
         let _guard = crate::stats::test_lock();
         let root = crate::json::parse(r#"{"policy":{"levels":{"0":null}}}"#).expect("parses");

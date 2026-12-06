@@ -371,6 +371,17 @@ mod tests {
         assert_eq!(handshake(), full);
     }
 
+    /// A longer inner cap cannot loosen the shorter outer one.
+    #[test]
+    fn a_nested_cap_keeps_the_earlier_deadline() {
+        let outer = cap_handshake(Duration::from_millis(50));
+        let inner = cap_handshake(Duration::from_secs(5));
+        assert!(handshake() <= Duration::from_millis(50));
+        drop(inner);
+        assert!(handshake() <= Duration::from_millis(50));
+        drop(outer);
+    }
+
     /// A thread a test starts reads the table it armed, so a flow that runs off the test's own thread is still measured against the named wait.
     #[test]
     fn a_spawned_thread_reads_the_table_its_starter_armed() {

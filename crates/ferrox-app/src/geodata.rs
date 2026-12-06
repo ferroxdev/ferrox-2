@@ -1901,6 +1901,21 @@ mod tests {
         assert!(error.contains("128"), "{error}");
     }
 
+    /// CWE-400: continuation lines were exempt from the field-count cap, so one field could carry an unbounded run of lines.
+    #[test]
+    fn a_geodata_response_over_a_header_line_run_including_continuations_is_refused() {
+        let heads: Vec<String> = (0..126)
+            .map(|index| format!("X-Head-{index}: v\r\n"))
+            .collect();
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\n{}X-Test: one\r\n two\r\n two\r\n two\r\n two\r\n two\r\nContent-Length: 3\r\n\r\nabc",
+            heads.join("")
+        );
+        let mut cursor = std::io::Cursor::new(wire.into_bytes());
+        let error = read_response(&mut cursor).expect_err("the continuation is counted");
+        assert!(error.contains("128"), "{error}");
+    }
+
     #[test]
     fn a_geodata_response_with_a_malformed_header_is_refused() {
         let mut cursor = std::io::Cursor::new(
@@ -2164,6 +2179,27 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_asset_is_written_in_bounded_chunks() {
+        let payload = vec![0x41u8; COPY_BUFFER * 2 + 7];
+        let response = Response {
+            status: 200,
+            headers: Vec::new(),
+            body: payload.clone(),
+        };
+        let mut sink = Recording {
+            bytes: Vec::new(),
+            largest: 0,
+        };
+        write_body(&response, &mut sink).expect("streams");
+        assert_eq!(sink.bytes, payload);
+        assert!(
+            sink.largest <= COPY_BUFFER,
+            "the plain asset was written whole: a {} byte write",
+            sink.largest
+        );
+    }
+
+    #[test]
     fn every_member_of_a_concatenated_gzip_asset_is_decoded() {
         let mut body = Vec::new();
         for part in [b"geosite".as_slice(), b"geoip".as_slice()] {
@@ -2411,16 +2447,16 @@ mod tests {
             b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok",
         )
         .expect_err("partial content is refused");
-        assert_eq!(error, "partial content is not the full body: bytes 1-2/3");
+        assert_eq!(error, "partial content is not the full body");
     }
 
     #[test]
-    fn a_full_body_206_still_reads() {
-        let body = remote_response(
+    fn a_full_body_206_is_still_refused() {
+        let error = remote_response(
             b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\n\r\nok",
         )
-        .expect("a full-body 206 reads");
-        assert_eq!(body, b"ok");
+        .expect_err("a 206 is refused even when the range covers the whole body");
+        assert_eq!(error, "partial content is not the full body");
     }
 
     #[test]

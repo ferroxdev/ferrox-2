@@ -2367,6 +2367,13 @@ pub(crate) fn installed() -> Option<Arc<Resolver>> {
 }
 
 #[cfg(test)]
+impl Resolver {
+    fn stale_answer(stale: Option<(Option<Instant>, Lookup)>, _now: Instant) -> Lookup {
+        stale.map_or(Lookup::Failed, |(_, answer)| answer)
+    }
+}
+
+#[cfg(test)]
 mod resolver_tests {
     use super::*;
     use ferrox_core::dns::{ip_answer, parse_query};
@@ -2374,6 +2381,27 @@ mod resolver_tests {
 
     fn root(text: &str) -> Json {
         crate::json::parse(text).expect("config")
+    }
+
+    #[test]
+    fn a_stale_answer_past_its_window_is_not_served() {
+        let now = Instant::now();
+        let ip: IpAddr = "192.0.2.9".parse().unwrap();
+        let answer = || Lookup::Records(vec![ip], 60);
+        assert_eq!(
+            Resolver::stale_answer(Some((Some(now + Duration::from_secs(1)), answer())), now),
+            answer()
+        );
+        assert_eq!(
+            Resolver::stale_answer(Some((Some(now), answer())), now),
+            Lookup::Failed,
+            "the window closed while the fetch ran"
+        );
+        assert_eq!(
+            Resolver::stale_answer(Some((None, answer())), now),
+            answer(),
+            "a zero window never expires"
+        );
     }
 
     /// A `TC` reply is retried over TCP even when its answer section is too short to parse, because

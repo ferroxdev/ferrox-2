@@ -1154,6 +1154,44 @@ mod tests {
     }
 
     #[test]
+    fn a_head_under_the_cap_ignores_body_bytes_in_the_same_read() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        answer.resize(65_526, b'a');
+        answer.extend_from_slice(b"\r\n\r\n");
+        let end = answer.len();
+        answer.extend_from_slice(&[b'b'; 100]);
+        let mut head = Vec::new();
+        let at = read_head(
+            &mut Trickle {
+                bytes: &answer,
+                window: answer.len(),
+            },
+            &mut head,
+            0,
+        )
+        .expect("the head ends under the cap");
+        assert_eq!(at, end);
+    }
+
+    #[test]
+    fn a_head_past_the_cap_is_refused_even_with_a_terminator() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        answer.resize(65_540, b'a');
+        answer.extend_from_slice(b"\r\n\r\n");
+        let mut head = Vec::new();
+        let error = read_head(
+            &mut Trickle {
+                bytes: &answer,
+                window: answer.len(),
+            },
+            &mut head,
+            0,
+        )
+        .expect_err("the head is over the cap");
+        assert!(error.contains("64 KiB"), "{error}");
+    }
+
+    #[test]
     fn an_informational_head_is_skipped_until_the_final_response() {
         let chunks: &[&[u8]] = &[
             b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
@@ -1318,7 +1356,8 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].1.stats().all, 1);
+        let stats = results[0].1.stats();
+        assert_eq!((stats.all, stats.fail), (1, 0));
     }
 
     #[test]

@@ -606,11 +606,20 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 }
 
 #[cfg(test)]
+fn doh_authority(host: &str, port: u16, default_port: u16) -> String {
+    if port == default_port {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{exchange, read_frame};
+    use super::{doh_authority, exchange, read_frame};
     use crate::h2::{
-        F_END, F_END_HEADERS, F_PADDED, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS, block_encode,
-        frame_head,
+        F_END, F_END_HEADERS, F_PADDED, T_CONT, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS,
+        block_encode, frame_head,
     };
     use std::io::{Cursor, Read, Write};
 
@@ -825,6 +834,39 @@ mod tests {
             (3, expected_zeroed),
             "each frame body is zeroed once: {counts:?}"
         );
+    }
+
+    #[test]
+    fn an_ipv6_authority_is_bracketed() {
+        assert_eq!(doh_authority("::1", 443, 443), "[::1]");
+        assert_eq!(doh_authority("::1", 8443, 443), "[::1]:8443");
+        assert_eq!(doh_authority("dns.example", 8443, 443), "dns.example:8443");
+        assert_eq!(doh_authority("[::1]", 443, 443), "[::1]");
+    }
+
+    #[test]
+    fn an_end_stream_waits_for_trailing_headers_to_decode() {
+        let status = block_encode(&[(":status", "200")]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(4, T_DATA, 0, 1));
+        wire.extend_from_slice(b"body");
+        wire.extend_from_slice(&frame_head(0, T_HEADERS, F_END, 1));
+        wire.extend_from_slice(&frame_head(1, T_CONT, F_END_HEADERS, 1));
+        wire.extend_from_slice(&[0xff]);
+        let error = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .expect_err("the trailing block is decoded before the answer returns");
+        assert!(error.contains("headers"), "{error}");
     }
 
     #[test]
