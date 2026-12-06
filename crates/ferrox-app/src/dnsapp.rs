@@ -2089,14 +2089,15 @@ fn random_u16() -> Option<u16> {
 
 /// A transaction id an off-path sender cannot predict: the sequential counter was knowable after one triggered lookup, leaving the source port as the only spoofing barrier. Zero is avoided because the answer check treats it as unset.
 fn next_req_id(server: &Server) -> u16 {
-    random_u16()
-        .map(|id| if id == 0 { 1 } else { id })
-        .unwrap_or_else(|| {
+    random_u16().map_or_else(
+        || {
             server
                 .req_id
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1)
-        })
+        },
+        |id| if id == 0 { 1 } else { id },
+    )
 }
 
 fn random_padding() -> usize {

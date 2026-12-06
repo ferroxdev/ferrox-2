@@ -13057,10 +13057,7 @@ mod varint_cost {
 
     #[test]
     fn the_two_byte_varint_costs_one_branch() {
-        let buf: Vec<u8> = std::iter::repeat([0x80, 0x01])
-            .take(2048)
-            .flatten()
-            .collect();
+        let buf: Vec<u8> = std::iter::repeat_n([0x80, 0x01], 2048).flatten().collect();
         assert_eq!(two_fast(&buf, 4), two_old(&buf, 4));
     }
 }

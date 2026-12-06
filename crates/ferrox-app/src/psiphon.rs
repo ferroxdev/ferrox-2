@@ -19912,6 +19912,7 @@ mod math_more_cost {
     }
 
     #[inline(never)]
+    #[allow(clippy::regex_creation_in_loops)]
     fn old(rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
