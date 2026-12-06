@@ -48,6 +48,8 @@ const HTTP_PROBE_HOST: &str = "www.gstatic.com";
 const HTTP_PROBE_REQUEST: &[u8] = b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\nUser-Agent: ferrox-ironclad\r\n\r\n";
 /// How long an ironclad edge waits for that response.
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long a lane start waits on the best-effort identity refresh before keeping the saved one.
+const REFRESH_BUDGET: Duration = Duration::from_secs(10);
 /// The port an ironclad scan asks, unless `ironcladPort` or the environment moves it.
 const IRONCLAD_PORT: u16 = 80;
 /// How long a failed edge is left out of a rescan.
@@ -1399,7 +1401,23 @@ fn reply_root(reply: &Reply) -> Result<crate::json::Json, RegisterError> {
         .map_err(|_| RegisterError::retryable("the WARP reply is not JSON"))
 }
 
+// Best-effort refresh (saved identity kept on error) under the lane-start budget.
 fn refresh_saved(spec: &WarpSpec, identity: &Identity) -> Result<Identity, RegisterError> {
+    let (sender, receiver) = mpsc::channel();
+    let spec = spec.clone();
+    let identity = identity.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(refresh_bases(&spec, &identity));
+    });
+    match receiver.recv_timeout(REFRESH_BUDGET) {
+        Ok(result) => result,
+        Err(_) => Err(RegisterError::retryable(
+            "the WARP API refresh passed its budget",
+        )),
+    }
+}
+
+fn refresh_bases(spec: &WarpSpec, identity: &Identity) -> Result<Identity, RegisterError> {
     let mut last = String::new();
     for base in spec.api_url() {
         let endpoint = match api_endpoint(spec, &base) {
@@ -5317,6 +5335,32 @@ mod tests {
                 .profile()
                 .is_some_and(|profile| !profile.ciphers.contains(&0x0a0a))
         }));
+    }
+
+    #[test]
+    fn a_silent_api_does_not_hold_the_lane_start() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let _stream = listener.accept().expect("accepts");
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let mut spec = sample_spec();
+        spec.api = Some(format!("https://127.0.0.1:{port}/v0a4471"));
+        let identity = sample_identity();
+        let start = Instant::now();
+        let Err(error) = refresh_saved(&spec, &identity) else {
+            panic!("a silent API cannot refresh");
+        };
+        assert!(
+            !error.fatal,
+            "a budget expiry keeps the saved identity: {error:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "refresh held the lane start for {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
