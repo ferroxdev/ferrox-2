@@ -90,12 +90,15 @@ fn replay_key(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> [u8; 32] {
     key
 }
 
+fn replay_window() -> &'static Mutex<crate::proxy::Replay> {
+    static WINDOW: OnceLock<Mutex<crate::proxy::Replay>> = OnceLock::new();
+    WINDOW.get_or_init(|| Mutex::new(crate::proxy::Replay::new(REPLAY_SPAN)))
+}
+
 /// Whether this user's auth id was already consumed inside the window, without consuming it: a bare prefix presentation must not burn the id before the header proves possession.
 fn replay_peek(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> bool {
-    static WINDOW: OnceLock<Mutex<crate::proxy::Replay>> = OnceLock::new();
     let key = replay_key(user, id);
-    let mut guard = WINDOW
-        .get_or_init(|| Mutex::new(crate::proxy::Replay::new(REPLAY_SPAN)))
+    let mut guard = replay_window()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.peek(&key, now_secs())
@@ -103,10 +106,8 @@ fn replay_peek(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> bool {
 
 /// Consume this user's auth id now that the header behind it opened; true when it was already consumed (or this user's generation is full).
 fn replay_seen(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> bool {
-    static WINDOW: OnceLock<Mutex<crate::proxy::Replay>> = OnceLock::new();
     let key = replay_key(user, id);
-    let mut guard = WINDOW
-        .get_or_init(|| Mutex::new(crate::proxy::Replay::new(REPLAY_SPAN)))
+    let mut guard = replay_window()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.record(&key, now_secs())

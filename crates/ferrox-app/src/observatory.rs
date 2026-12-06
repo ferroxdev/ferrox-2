@@ -485,6 +485,41 @@ fn spawn_burst(
     });
 }
 
+type BurstJob = (
+    String,
+    ProbeTarget,
+    String,
+    String,
+    String,
+    bool,
+    Duration,
+    u64,
+);
+
+fn burst_probe_once(job: &BurstJob) -> i64 {
+    let (_, outbound, destination, connectivity, method, reads_body, timeout, delay) = job;
+    std::thread::sleep(Duration::from_nanos(*delay));
+    match probe(outbound, destination, method, *timeout, *reads_body) {
+        Ok(delay) => delay.as_nanos() as i64,
+        Err(_) if !connectivity.is_empty() => {
+            if probe(
+                &ProbeTarget::plain(Outbound::Freedom(Arc::default())),
+                connectivity,
+                method,
+                *timeout,
+                *reads_body,
+            )
+            .is_ok()
+            {
+                FAILED
+            } else {
+                0
+            }
+        }
+        Err(_) => FAILED,
+    }
+}
+
 fn burst_check(
     observatory: &Observatory,
     targets: &[(String, ProbeTarget)],
@@ -499,16 +534,6 @@ fn burst_check(
     }
     let (send, receive) = std::sync::mpsc::channel();
     let window_nanos = u64::try_from(window.as_nanos()).unwrap_or(0);
-    type BurstJob = (
-        String,
-        ProbeTarget,
-        String,
-        String,
-        String,
-        bool,
-        Duration,
-        u64,
-    );
     let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<BurstJob>();
     let jobs_rx = Arc::new(Mutex::new(jobs_rx));
     std::thread::scope(|scope| {
@@ -523,40 +548,11 @@ fn burst_check(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         rx.recv()
                     };
-                    let Ok((
-                        tag,
-                        outbound,
-                        destination,
-                        connectivity,
-                        method,
-                        reads_body,
-                        timeout,
-                        delay,
-                    )) = job
-                    else {
+                    let Ok(job) = job else {
                         return;
                     };
-                    std::thread::sleep(Duration::from_nanos(delay));
-                    let value = match probe(&outbound, &destination, &method, timeout, reads_body) {
-                        Ok(delay) => delay.as_nanos() as i64,
-                        Err(_) if !connectivity.is_empty() => {
-                            if probe(
-                                &ProbeTarget::plain(Outbound::Freedom(Arc::default())),
-                                &connectivity,
-                                &method,
-                                timeout,
-                                reads_body,
-                            )
-                            .is_ok()
-                            {
-                                FAILED
-                            } else {
-                                0
-                            }
-                        }
-                        Err(_) => FAILED,
-                    };
-                    let _ = send.send((tag, value));
+                    let value = burst_probe_once(&job);
+                    let _ = send.send((job.0, value));
                 }
             });
         }
