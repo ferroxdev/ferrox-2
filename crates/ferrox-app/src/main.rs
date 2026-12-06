@@ -903,7 +903,7 @@ fn serve_from_flags(args: &[String]) -> ! {
     let label = redact_source(&source).into_owned();
     let bytes = read_source(&source)
         .unwrap_or_else(|error| proxy::exit(&format!("cannot read {label}: {error}")));
-    serve_source(&label, &bytes, format)
+    serve_source(&label, &bytes, format, remote_source(&source).is_none())
 }
 
 /// xray's `readConfDir`: every file the `-format` regex names, in `os.ReadDir`'s sorted order,
@@ -963,7 +963,7 @@ fn serve_files(files: &[String], format: Option<&str>) -> ! {
             .unwrap_or_else(|error| proxy::exit(&format!("cannot read {label}: {error}")));
         let body = config_text(&bytes, format)
             .unwrap_or_else(|error| proxy::exit(&format!("bad config {label}: {error}")));
-        let root = crate::json::parse(&body)
+        let root = crate::json::parse_expanded(&body, remote_source(file).is_none())
             .unwrap_or_else(|error| proxy::exit(&format!("bad config {label}: {error}")));
         let root = require_object(root)
             .unwrap_or_else(|error| proxy::exit(&format!("bad config {label}: {error}")));
@@ -980,7 +980,12 @@ fn serve_files(files: &[String], format: Option<&str>) -> ! {
         .map(|file| redact_source(file).into_owned())
         .collect::<Vec<_>>()
         .join(", ");
-    proxy::serve_json(&label, &text, test_only());
+    proxy::serve_json(
+        &label,
+        &text,
+        test_only(),
+        files.iter().all(|file| remote_source(file).is_none()),
+    );
 }
 
 /// xray's `-dump`: the merged config on stdout, without building or serving it. A file format the
@@ -1004,7 +1009,7 @@ fn dump_config(configs: &[String], named: Option<&str>) -> ! {
             .unwrap_or_else(|error| dump_fail(&format!("cannot read {label}: {error}")));
         let body = config_text(&bytes, format)
             .unwrap_or_else(|error| dump_fail(&format!("bad config {label}: {error}")));
-        let root = crate::json::parse(&body)
+        let root = crate::json::parse_expanded(&body, remote_source(file).is_none())
             .unwrap_or_else(|error| dump_fail(&format!("bad config {label}: {error}")));
         let root = require_object(root)
             .unwrap_or_else(|error| dump_fail(&format!("bad config {label}: {error}")));
@@ -1358,14 +1363,29 @@ impl<S: DeadlineIo> std::io::Write for Timed<S> {
 fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u8>, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut url = url.to_owned();
+    let mut redirected = false;
+    let mut initial_authority: Option<String> = None;
     for remaining in (0..=redirects).rev() {
         let shown = redact_source(&url).into_owned();
         let parsed = crate::conn::HttpUrl::parse(&url)
             .map_err(|error| format!("invalid URL: {shown}: {error}"))?;
+        let initial = initial_authority.get_or_insert_with(|| parsed.authority.clone());
         let left = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|left| !left.is_zero())
             .ok_or_else(|| format!("failed to dial to {shown}: request timed out"))?;
+        if redirected
+            && socket.is_none()
+            && !parsed.authority.eq_ignore_ascii_case(initial)
+            && resolve_addresses(&parsed.host, parsed.port, left)
+                .map_err(|error| format!("failed to dial to {shown}: {error}"))?
+                .iter()
+                .any(|addr| crate::conn::host_is_local_literal(&addr.ip().to_string()))
+        {
+            return Err(format!(
+                "failed to dial to {shown}: redirect to a local address"
+            ));
+        }
         let transport: Box<dyn ReadWrite> = if let Some(path) = socket {
             Box::new(
                 Timed::new(
@@ -1429,6 +1449,7 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
                 ));
             }
             url = redirect_location(&parsed, location)?;
+            redirected = true;
             continue;
         }
         return Err(format!("unexpected HTTP status code: {status}"));
@@ -1998,13 +2019,13 @@ fn toml_json(value: &toml::Value) -> Result<crate::json::Json, String> {
     })
 }
 
-fn serve_source(label: &str, bytes: &[u8], format: SourceFormat) -> ! {
+fn serve_source(label: &str, bytes: &[u8], format: SourceFormat, expand_env: bool) -> ! {
     if let SourceFormat::Protobuf = format {
         proxy::serve_protobuf(label, bytes, test_only());
     }
     let body = config_text(bytes, format)
         .unwrap_or_else(|error| proxy::exit(&format!("bad config {label}: {error}")));
-    proxy::serve_json(label, &body, test_only())
+    proxy::serve_json(label, &body, test_only(), expand_env)
 }
 
 #[cfg(test)]

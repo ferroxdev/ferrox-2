@@ -1207,7 +1207,14 @@ impl Resolver {
                 && let Ok(mut held) = self.cache[index].lock()
             {
                 if held.len() >= RESOLVE_CACHE_CAP {
-                    held.clear();
+                    let now = Instant::now();
+                    held.retain(|_, entry| {
+                        entry.a.as_ref().is_some_and(|r| r.expires > now)
+                            || entry.aaaa.as_ref().is_some_and(|r| r.expires > now)
+                    });
+                    if held.len() >= RESOLVE_CACHE_CAP {
+                        held.clear();
+                    }
                 }
                 let entry = held.entry(name.to_owned()).or_default();
                 family.store(
@@ -2129,6 +2136,13 @@ struct FakePool {
 
 impl FakePool {
     fn allocate(&mut self, name: &str) -> Option<IpAddr> {
+        let lowered;
+        let name = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lowered = name.to_ascii_lowercase();
+            &lowered
+        } else {
+            name
+        };
         if let Some(&at) = self.by_name.get(name) {
             let ip = self.slots[at].as_ref()?.ip;
             self.recency(at);
@@ -2872,6 +2886,20 @@ mod resolver_tests {
             .lookup_families("example.com", true, true, true)
             .expect("stable");
         assert_eq!(again.0, ips);
+    }
+
+    #[test]
+    fn case_variants_of_one_name_share_one_fake_slot() {
+        let mut pool = a_pool(64);
+        let first = pool.allocate("Example.COM").expect("allocates");
+        for variant in ["example.com", "EXAMPLE.COM", "eXaMpLe.CoM"] {
+            assert_eq!(
+                pool.allocate(variant),
+                Some(first),
+                "{variant} reuses the one slot"
+            );
+        }
+        assert_eq!(pool.by_name.len(), 1, "one slot, not one per case variant");
     }
 
     #[test]

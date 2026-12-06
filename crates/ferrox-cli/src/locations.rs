@@ -274,7 +274,10 @@ fn veepn_regions(paths: &Paths, filter: &str) -> Result<(), String> {
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
     let wanted = filter.to_uppercase();
-    let output = Command::new("curl")
+    let Some(curl) = crate::probe::curl_binary() else {
+        return Err("curl was not found in a system location".to_owned());
+    };
+    let output = Command::new(curl)
         .args([
             "-q",
             "-sS",

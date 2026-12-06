@@ -4311,6 +4311,9 @@ impl Http {
             return;
         }
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if !lanes.contains_key(key) && lanes.len() >= 256 {
+            return;
+        }
         let queue = lanes.entry(key.to_owned()).or_default();
         if queue.len() >= self.xmux.lane_limit() {
             return;
@@ -4347,10 +4350,16 @@ impl Http {
             cfg.alpn = vec![b"http/1.1".to_vec()].into();
         }
         let cfg = Arc::new(cfg);
-        self.tls_by_origin
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, Arc::clone(&cfg));
+        {
+            let mut origins = self
+                .tls_by_origin
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !origins.contains_key(&key) && origins.len() >= 256 {
+                origins.clear();
+            }
+            origins.insert(key, Arc::clone(&cfg));
+        }
         Ok(cfg)
     }
 
@@ -4442,10 +4451,13 @@ impl Http {
         if pinned {
             return Ok(client);
         }
-        self.h3
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.to_owned(), Arc::clone(&client));
+        {
+            let mut clients = self.h3.lock().unwrap_or_else(PoisonError::into_inner);
+            if !clients.contains_key(key) && clients.len() >= 256 {
+                clients.clear();
+            }
+            clients.insert(key.to_owned(), Arc::clone(&client));
+        }
         Ok(client)
     }
 

@@ -337,7 +337,12 @@ pub(crate) fn serve_ws(stream: Connection, users: &[SsUser], path: &str, freedom
     let Some((mut reader, mut writer)) = crate::ws::accept(stream, path) else {
         return;
     };
-    let Some((accepted, meter)) = accept_on(&mut reader, &mut writer, users, freedom) else {
+    reader.set_handshake_budget(Some(
+        std::time::Instant::now() + crate::budgets::handshake(),
+    ));
+    let decoded = accept_on(&mut reader, &mut writer, users, freedom);
+    reader.set_handshake_budget(None);
+    let Some((accepted, meter)) = decoded else {
         return;
     };
     let closer = writer.clone();
@@ -352,6 +357,7 @@ pub(crate) fn serve_httpupgrade(
     host: &str,
     freedom: bool,
 ) {
+    let _ = stream.set_read_timeout(Some(crate::budgets::handshake()));
     let Some((mut reader, mut writer)) = crate::httpupgrade::accept(stream, path, host) else {
         return;
     };
@@ -485,6 +491,7 @@ pub(crate) fn serve_httpheader_with(
     freedom: bool,
     response: Option<&[u8]>,
 ) {
+    let _ = stream.set_read_timeout(Some(crate::budgets::handshake()));
     let Some((mut reader, mut writer)) = crate::httpheader::accept(stream, paths, response) else {
         return;
     };
@@ -622,6 +629,22 @@ fn accept_stream(
 }
 
 fn accept_on(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    users: &[SsUser],
+    freedom: bool,
+) -> Option<(Accepted, crate::stats::Meter)> {
+    if !freedom {
+        return None;
+    }
+    let mut bounded = crate::proxy::HandshakeDeadline {
+        inner: reader,
+        until: std::time::Instant::now() + crate::budgets::handshake(),
+    };
+    accept_on_inner(&mut bounded, writer, users, freedom)
+}
+
+fn accept_on_inner(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
     users: &[SsUser],

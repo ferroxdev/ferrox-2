@@ -16,8 +16,6 @@ fn candidates() -> Vec<PathBuf> {
             paths.push(PathBuf::from(root).join("System32").join("curl.exe"));
         }
         paths.push(PathBuf::from(r"C:\Windows\System32\curl.exe"));
-        paths.push(PathBuf::from("curl.exe"));
-        paths.push(PathBuf::from("curl"));
         paths
     }
     #[cfg(not(windows))]
@@ -44,6 +42,13 @@ fn curl_command(binary: &std::path::Path, args: &[String], timeout: u64) -> Comm
     ]);
     command.stdin(Stdio::null()).stderr(Stdio::null());
     command
+}
+
+/// The first curl candidate that exists: absolute locations only on Windows, where a bare name would search the working directory.
+pub(crate) fn curl_binary() -> Option<PathBuf> {
+    candidates()
+        .into_iter()
+        .find(|binary| !binary.is_absolute() || binary.is_file())
 }
 
 fn curl(args: &[String], timeout: u64) -> String {

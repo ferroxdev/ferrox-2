@@ -133,8 +133,9 @@ lane_meta_file() { printf '%s/lane.meta' "$CONF_DIR"; }
 write_lane_meta() {
   local meta
   meta="$(lane_meta_file)"
-  printf 'mode=%s\nsocks_port=%s\nhttp_port=%s\nmixed_port=%s\ncountry=%s\ncity=%s\ncarrier=%s\nupstream=%s\nbin=%s\n' \
-    "$MODE" "$SOCKS_PORT" "$HTTP_PORT" "$MIXED_PORT" "$COUNTRY" "$CITY" "$CARRIER" "$UPSTREAM" "$BIN" >"$meta" ||
+  rm -f "$meta"
+  ( set -C; printf 'mode=%s\nsocks_port=%s\nhttp_port=%s\nmixed_port=%s\ncountry=%s\ncity=%s\ncarrier=%s\nupstream=%s\nbin=%s\n' \
+    "$MODE" "$SOCKS_PORT" "$HTTP_PORT" "$MIXED_PORT" "$COUNTRY" "$CITY" "$CARRIER" "$UPSTREAM" "$BIN" >"$meta" ) ||
     die "could not write $meta; the lane was not started."
   chmod 600 "$meta" 2>/dev/null || true
 }
@@ -189,18 +190,27 @@ lane_recorded_bin() {
   meta="$(lane_meta_file)"
   [ -r "$meta" ] || return 1
   while IFS='=' read -r key value; do
+    case "$value" in /*) ;; *) continue ;; esac
     if [ "$key" = bin ] && [ -n "$value" ]; then printf '%s\n' "$value"; return 0; fi
   done <"$meta"
   return 1
 }
 
 lane_pid_matches() {
-  local pid="$1" command
-  command="$(ps -p "$pid" -ww -o command= 2>/dev/null)" || return 1
-  case "$command" in
-    *"${BIN##*/}"*"$CONF_DIR"/foxy-*.json*) return 0 ;;
-  esac
-  return 1
+  local pid="$1" want exe first
+  want="$(lane_recorded_bin 2>/dev/null || true)"
+  [ -n "$want" ] || want="$BIN"
+  case "$want" in /*) ;; *) return 1 ;; esac
+  if [ -e "/proc/$pid/exe" ]; then
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
+    [ "$exe" = "$want" ] && return 0
+    # A script-form binary runs under its interpreter, with itself as argv[1].
+    set -- $(ps -p "$pid" -ww -o command= 2>/dev/null)
+    [ "$2" = "$want" ]
+    return
+  fi
+  first="$(ps -p "$pid" -ww -o command= 2>/dev/null | awk '{print $1}')"
+  [ "$first" = "$want" ]
 }
 
 lane_running() {
@@ -226,7 +236,7 @@ stop_lane() {
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
       done
-      if kill -0 "$pid" 2>/dev/null; then
+      if kill -0 "$pid" 2>/dev/null && lane_pid_matches "$pid"; then
         kill -9 "$pid" 2>/dev/null || true
         for i in $(seq 1 20); do
           kill -0 "$pid" 2>/dev/null || break
@@ -646,10 +656,25 @@ if [ -n "$CREDENTIALS" ] && [ -f "$CREDENTIALS" ]; then
       die "$CREDENTIALS resolves inside the repository; move it to $HOME/.ferrox/credentials (0600)" ;;
   esac
   explicit_email="$EMAIL"; explicit_pass="$PASS"
-  # shellcheck disable=SC1090
-  . "$CREDENTIALS"
-  EMAIL="${explicit_email:-${FOXY_EMAIL:-$EMAIL}}"
-  PASS="${explicit_pass:-${FOXY_PASS:-$PASS}}"
+  file_email="${FOXY_EMAIL:-}"; file_pass="${FOXY_PASS:-}"
+  while IFS="$(printf '\t')" read -r cred_key cred_val; do
+    case "$cred_key" in
+      FOXY_EMAIL) file_email="$cred_val" ;;
+      FOXY_PASS) file_pass="$cred_val" ;;
+    esac
+  done < <(awk -v sq="'" '
+    function unq(v) {
+      if (length(v) >= 2 && substr(v, 1, 1) == sq && substr(v, length(v), 1) == sq) {
+        v = substr(v, 2, length(v) - 2)
+        gsub(sq "\\\\" sq sq, sq, v)
+      }
+      return v
+    }
+    /^FOXY_EMAIL=/ { print "FOXY_EMAIL\t" unq(substr($0, length("FOXY_EMAIL=") + 1)) }
+    /^FOXY_PASS=/ { print "FOXY_PASS\t" unq(substr($0, length("FOXY_PASS=") + 1)) }
+  ' "$CREDENTIALS")
+  EMAIL="${explicit_email:-${file_email:-$EMAIL}}"
+  PASS="${explicit_pass:-${file_pass:-$PASS}}"
 fi
 if [ -n "$EMAIL" ] && [ -z "$PASS" ] && [ -t 0 ]; then
   printf 'Firefox password for %s: ' "$EMAIL" >&2

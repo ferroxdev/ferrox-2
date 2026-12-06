@@ -90,8 +90,8 @@ fn foxy_edge_json(edge: &ferrox_core::foxy::Candidate, reading: FoxyReading) -> 
     out
 }
 
-pub(crate) fn serve_json(label: &str, body: &str, test: bool) -> ! {
-    let mut root = crate::json::parse(body)
+pub(crate) fn serve_json(label: &str, body: &str, test: bool, expand_env: bool) -> ! {
+    let mut root = crate::json::parse_expanded(body, expand_env)
         .unwrap_or_else(|error| exit(&format!("bad config {label}: {error}")));
     crate::json::order_by_priority(&mut root);
     crate::lint::run(&mut root)
@@ -4898,6 +4898,21 @@ impl RoutePlan {
         inbound_name: Option<String>,
         source_known: bool,
     ) -> Self {
+        if !source_known
+            && shared
+                .routing
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .wants_process()
+        {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "warning: process rules cannot match flows on inbounds without a client socket (tun/wireguard/masque); they are ignored there"
+                );
+            }
+        }
         Self {
             shared,
             inbound_tag,
@@ -5212,6 +5227,15 @@ impl RoutePlan {
         let (domain, ip) = match asked {
             Destination::Name(host, _) => (Some(host.as_str()), None),
             Destination::Address(address) => (None, Some(address.ip())),
+        };
+        // A routeOnly sniffer routes by the sniffed name but dials the original address, so ip/geoip rules must still see that address.
+        let ip = if ip.is_none() && facts.route.is_some() {
+            match facts.original {
+                Some(Destination::Address(address)) => Some(address.ip()),
+                _ => ip,
+            }
+        } else {
+            ip
         };
         let (source, local) = if self.source_known {
             (
@@ -11323,11 +11347,21 @@ fn remember_lookup(host: &str, port: u16, addrs: &[SocketAddr]) -> Arc<[SocketAd
     };
     let entries = cache.get_or_insert_with(HashMap::new);
     if entries.len() >= RESOLVE_CACHE_CAP {
-        entries.clear();
+        entries.retain(|_, per_port| {
+            per_port
+                .values()
+                .any(|entry| entry.at.elapsed() < RESOLVE_TTL)
+        });
+        if entries.len() >= RESOLVE_CACHE_CAP {
+            entries.clear();
+        }
     }
     let per_port = entries.entry(port).or_default();
     if per_port.len() >= RESOLVE_CACHE_CAP {
-        per_port.clear();
+        per_port.retain(|_, entry| entry.at.elapsed() < RESOLVE_TTL);
+        if per_port.len() >= RESOLVE_CACHE_CAP {
+            per_port.clear();
+        }
     }
     per_port.insert(
         host.to_owned(),
@@ -31182,7 +31216,10 @@ fn serve_trojan_ws(stream: Connection, key: &[[u8; 56]], path: &str, freedom: bo
     let Some((mut reader, writer)) = crate::ws::accept(stream, path) else {
         return;
     };
-    let Some((cmd, target)) = decode_trojan_request(&mut reader, key) else {
+    reader.set_handshake_budget(Some(Instant::now() + budgets::handshake()));
+    let decoded = decode_trojan_request(&mut reader, key);
+    reader.set_handshake_budget(None);
+    let Some((cmd, target)) = decoded else {
         return;
     };
     if !freedom {
@@ -31224,10 +31261,18 @@ fn serve_trojan_httpupgrade(
     host: &str,
     freedom: bool,
 ) {
+    let _ = stream.set_read_timeout(Some(budgets::handshake()));
     let Some((mut reader, write)) = crate::httpupgrade::accept(stream, path, host) else {
         return;
     };
-    let Some((cmd, target)) = decode_trojan_request(&mut reader, key) else {
+    let decoded = {
+        let mut bounded = HandshakeDeadline {
+            inner: &mut reader,
+            until: Instant::now() + budgets::handshake(),
+        };
+        decode_trojan_request(&mut bounded, key)
+    };
+    let Some((cmd, target)) = decoded else {
         return;
     };
     if !freedom {
@@ -31377,10 +31422,18 @@ fn serve_trojan_httpheader_with(
     freedom: bool,
     response: Option<&[u8]>,
 ) {
+    let _ = stream.set_read_timeout(Some(budgets::handshake()));
     let Some((mut reader, write)) = crate::httpheader::accept(stream, paths, response) else {
         return;
     };
-    let Some((cmd, target)) = decode_trojan_request(&mut reader, key) else {
+    let decoded = {
+        let mut bounded = HandshakeDeadline {
+            inner: &mut reader,
+            until: Instant::now() + budgets::handshake(),
+        };
+        decode_trojan_request(&mut bounded, key)
+    };
+    let Some((cmd, target)) = decoded else {
         return;
     };
     if !freedom {
@@ -33619,7 +33672,10 @@ fn serve_connect_at(
     }
     // The rules dropped this flow: the front has granted it, so the sink answers and ends it.
     if let Outbound::Api(api) = out {
-        api.serve_routed(client);
+        // The management surface is for the local operator (the dokodemo door), never for a remote authenticated front user a rule happened to route here.
+        if client.peer_addr().is_ok_and(|addr| addr.ip().is_loopback()) {
+            api.serve_routed(client);
+        }
         return;
     }
     if let Outbound::Block(answer) = out {
@@ -43989,7 +44045,12 @@ fn peek_head_rounds(stream: &mut Connection, limit: usize, budget: Duration) -> 
         }
         // `peek` cannot consume: prove the head, then re-read it, leaving pipelined bytes for the caller.
         let want = match find_across(&head, &probe[..n], b"\r\n\r\n") {
-            Some(at) => at + 4 - head.len(),
+            Some(at) => {
+                if at + 4 > limit {
+                    return None;
+                }
+                at + 4 - head.len()
+            }
             None => n.min(limit - head.len()),
         };
         let base = head.len();
@@ -46275,10 +46336,7 @@ fn parse_socks_addr_rest(buf: &[u8], atyp: u8) -> Option<(SocketAddr, usize)> {
             let port: [u8; 2] = buf.get(1 + len..3 + len)?.try_into().ok()?;
             let host = std::str::from_utf8(name).ok()?;
             // The name and the port go to the resolver as they are: the authority the datagram named is never spelled out.
-            let addr = (host, u16::from_be_bytes(port))
-                .to_socket_addrs()
-                .ok()?
-                .next()?;
+            let addr = resolve_endpoint(host, u16::from_be_bytes(port))?;
             Some((addr, 3 + len))
         }
         4 => {
@@ -46508,7 +46566,7 @@ fn socks4_request(
     .ok()?;
     let port = u16::from_be_bytes([head[0], head[1]]);
     let address = [head[2], head[3], head[4], head[5]];
-    let mut name = [0u8; ferrox_core::socks::NAME4_MAX];
+    let mut name = [0u8; ferrox_core::socks::NAME4_MAX + 1];
     // The user id: a NUL-terminated name no front here reads, so it is stepped over.
     read_socks4_name(client, until, &mut name)?;
     let asked = if address[0] == 0 {
@@ -46850,10 +46908,7 @@ fn read_socks_addr_rest(stream: &mut dyn Read, atyp: u8) -> Option<SocketAddr> {
             let mut port = [0u8; 2];
             read_exact(stream, &mut port).ok()?;
             let host = String::from_utf8(name).ok()?;
-            format!("{host}:{}", u16::from_be_bytes(port))
-                .to_socket_addrs()
-                .ok()?
-                .next()
+            resolve_endpoint(&host, u16::from_be_bytes(port))
         }
         4 => {
             let mut ip = [0u8; 16];
@@ -85079,6 +85134,31 @@ mod tests {
         assert_eq!(&back, b"ping");
     }
 
+    /// A `SOCKS4a` name at the wire maximum (255 bytes plus its NUL) reaches the front instead of dying at the reader's buffer edge.
+    #[test]
+    fn a_socks4a_name_at_the_wire_maximum_reaches_the_front() {
+        let echo = echo_loop();
+        let dead = unbound_port();
+        let out = freedom_out(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","settings":{{"redirect":"127.0.0.1:{echo}"}}}}]}}"#
+        ));
+        let front = socks_front_with(out);
+        let name = "aaaa.".repeat(51);
+        assert_eq!(name.len(), 255);
+        let mut client = socks4_ask(
+            front,
+            format!("127.0.0.1:{dead}").parse().expect("an address"),
+            Some(&name),
+        );
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).expect("the reply");
+        assert_eq!(reply, [0, 90, 0, 0, 0, 0, 0, 0], "the grant");
+        client.write_all(b"ping").expect("writes");
+        let mut back = [0u8; 4];
+        client.read_exact(&mut back).expect("echoes");
+        assert_eq!(&back, b"ping");
+    }
+
     fn freedom_out(root: &str) -> Outbound {
         let root = crate::json::parse(root).expect("parses");
         find_outbound(&root)
@@ -88650,6 +88730,45 @@ mod tests {
             back,
             head.as_bytes(),
             "the domain rule routes while the original address is dialled"
+        );
+    }
+
+    /// A routeOnly sniffer still routes ip rules by the original address it dials, not by nothing.
+    #[test]
+    fn a_route_only_sniffer_still_routes_ip_rules_by_the_dialed_address() {
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let echo = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let echo_port = echo.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            let (mut stream, _) = echo.accept().expect("accepts");
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok(read) = stream.read(&mut buf) else {
+                    return;
+                };
+                if read == 0 || stream.write_all(&buf[..read]).is_err() {
+                    return;
+                }
+            }
+        });
+        let out = route_outbound(
+            &format!(
+                r#"{{"inbounds":[{{"tag":"tunnel-in","protocol":"vless","listen":"127.0.0.1","port":1,"settings":{{"clients":[{{"id":"{id}"}}]}}}}],"outbounds":[{{"tag":"again","protocol":"loopback","settings":{{"inboundTag":"tunnel-in","sniffing":{{"enabled":true,"routeOnly":true,"destOverride":["http"]}}}}}},{{"tag":"direct","protocol":"freedom"}},{{"tag":"block","protocol":"blackhole"}}],"routing":{{"rules":[{{"type":"field","ip":["127.0.0.0/8"],"outboundTag":"block"}},{{"type":"field","domain":["sniffed.example"],"outboundTag":"direct"}}]}}}}"#,
+            ),
+            Some("front"),
+            true,
+        );
+        let front_port = socks_front_with(out);
+        let mut client = socks_tcp_client(front_port, echo_port);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let head = "GET / HTTP/1.1\r\nHost: sniffed.example\r\nConnection: close\r\n\r\n";
+        client.write_all(head.as_bytes()).expect("writes the head");
+        let mut back = vec![0u8; head.len()];
+        assert!(
+            client.read_exact(&mut back).is_err(),
+            "the ip rule blocks the dialed loopback address despite the sniffed name"
         );
     }
 

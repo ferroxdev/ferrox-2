@@ -979,6 +979,11 @@ fn priority(item: &Json) -> Option<f64> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Json, String> {
+    parse_expanded(text, true)
+}
+
+/// Parse with `env:` expansion only when `expand` holds: a remotely fetched config must not resolve the serving process's environment into addresses (or print it under `-dump`).
+pub(crate) fn parse_expanded(text: &str, expand: bool) -> Result<Json, String> {
     let mut cursor = Cursor {
         bytes: text.as_bytes(),
         pos: 0,
@@ -988,7 +993,9 @@ pub(crate) fn parse(text: &str) -> Result<Json, String> {
     if cursor.pos != cursor.bytes.len() {
         return Err(format!("trailing bytes at offset {}", cursor.pos));
     }
-    expand_env(&mut value);
+    if expand {
+        expand_env(&mut value);
+    }
     Ok(value)
 }
 
@@ -1316,6 +1323,31 @@ mod tests {
 
     fn item_port(item: &Json) -> u32 {
         item.get("port").and_then(Json::as_u32).expect("port")
+    }
+
+    #[test]
+    fn a_remote_parse_never_expands_the_process_environment() {
+        let _env = crate::router::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe {
+            std::env::set_var("FERROX_REMOTE_SECRET", "s3cr3t-value");
+        }
+        let body = r#"{"listen":"env:FERROX_REMOTE_SECRET"}"#;
+        let remote = parse_expanded(body, false).expect("parses");
+        assert_eq!(
+            remote.get("listen").and_then(Json::as_str),
+            Some("env:FERROX_REMOTE_SECRET"),
+            "an unexpanded parse keeps the placeholder, never the secret"
+        );
+        let local = parse_expanded(body, true).expect("parses");
+        assert_eq!(
+            local.get("listen").and_then(Json::as_str),
+            Some("s3cr3t-value")
+        );
+        unsafe {
+            std::env::remove_var("FERROX_REMOTE_SECRET");
+        }
     }
 
     #[test]

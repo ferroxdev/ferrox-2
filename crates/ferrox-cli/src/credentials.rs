@@ -201,6 +201,9 @@ fn save(email: &str, password: &str, paths: &Paths) -> Result<(), String> {
 }
 
 fn save_email(email: &str, paths: &Paths) -> Result<(), String> {
+    if email.contains(['\n', '\r']) {
+        return Err("the account email cannot contain a line break; nothing was saved.".to_owned());
+    }
     let body = format!("FOXY_EMAIL={}\n", quote(email));
     write_private(&paths.creds, &body)
         .map_err(|error| format!("cannot save the account: {error}"))?;
@@ -254,7 +257,7 @@ pub fn login(options: &Options, paths: &Paths) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote, read, same_account, save, unquote};
+    use super::{quote, read, same_account, save, save_email, unquote};
     use crate::paths::Paths;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -286,6 +289,18 @@ mod tests {
         let mut paths = paths;
         paths.creds = dir.join("credentials");
         let result = save("user@example.com", "first\nsecond", &paths);
+        assert!(result.is_err(), "{result:?}");
+        assert!(!paths.creds.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_email_with_a_line_break_cannot_inject_a_password_line() {
+        let dir = scratch("email-newline");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut paths = paths;
+        paths.creds = dir.join("credentials");
+        let result = save_email("user@example.com\nFOXY_PASS='pwned'", &paths);
         assert!(result.is_err(), "{result:?}");
         assert!(!paths.creds.exists());
         let _ = std::fs::remove_dir_all(dir);

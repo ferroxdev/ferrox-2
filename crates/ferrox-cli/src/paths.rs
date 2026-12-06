@@ -232,9 +232,17 @@ impl Paths {
 }
 
 #[cfg(windows)]
+fn icacls_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("icacls.exe")
+}
+
+#[cfg(windows)]
 fn icacls(path: &Path, grant: &str) -> std::io::Result<()> {
     for args in [vec!["/reset"], vec!["/inheritance:r", "/grant:r", grant]] {
-        let output = std::process::Command::new("icacls")
+        let output = std::process::Command::new(icacls_exe())
             .arg(path)
             .args(&args)
             .output()?;
