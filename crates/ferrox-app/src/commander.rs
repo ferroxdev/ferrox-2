@@ -175,7 +175,7 @@ impl std::fmt::Debug for Api {
 
 /// The management API answers from a fixed worker count; a peer that opens more sockets than this is refused rather than given a thread.
 const API_WORKERS: usize = 8;
-const API_STACK: usize = 256 * 1024;
+const API_STACK: usize = 2 * 1024 * 1024;
 const API_IDLE: Duration = Duration::from_secs(30);
 /// What one admitted connection may pin: the open-call cap is advertised in its SETTINGS, the header
 /// cap is the tree's own, and the message cap is the reference's gRPC receive limit.

@@ -35,7 +35,7 @@ const DEFAULT_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_CONCURRENCY: usize = 8;
 const MAX_CONCURRENCY: usize = 256;
 const MAX_COALESCED_TICKS: usize = 8;
-const WORKER_STACK: usize = 256 * 1024;
+const WORKER_STACK: usize = 2 * 1024 * 1024;
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 const DRAIN_TRIES: u32 = 120;
 

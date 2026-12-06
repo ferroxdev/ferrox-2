@@ -69,6 +69,10 @@ export struct SettingsForm {
     tun-mtu: int,
     socks-port: int,
     http-port: int,
+    mixed-port: int,
+    socks-enabled: bool,
+    http-enabled: bool,
+    mixed-enabled: bool,
     engine-port: int,
     allow-lan: bool,
     proxy-username: string,
@@ -589,6 +593,8 @@ export component AppWindow inherits Window {
     in-out property <bool> connected: false;
     in-out property <bool> connecting: false;
     in-out property <string> failed-message: "";
+    in-out property <string> diagnostics-message: "";
+    in-out property <string> export-path-value: "";
     in-out property <string> selected-id: "";
     in-out property <string> selected-name: "No profile selected";
     in-out property <string> selected-endpoint: "";
@@ -655,6 +661,10 @@ export component AppWindow inherits Window {
     in-out property <int> tun-mtu: 0;
     in-out property <int> socks-port: 10808;
     in-out property <int> http-port: 10809;
+    in-out property <int> mixed-port: 10810;
+    in-out property <bool> socks-enabled: true;
+    in-out property <bool> http-enabled: true;
+    in-out property <bool> mixed-enabled: true;
     in-out property <int> engine-port: 0;
     in-out property <bool> allow-lan: false;
     in-out property <string> proxy-username: "";
@@ -739,6 +749,7 @@ export component AppWindow inherits Window {
     callback restore(string);
     callback clear-logs();
     callback copy-logs();
+    callback copy-diagnostics();
     callback set-language(string);
     callback set-theme(string);
     callback set-mode(string);
@@ -1003,6 +1014,21 @@ export component AppWindow inherits Window {
                             Text {
                                 text: root.uptime == "0s" ? "Ready to connect" : "Session uptime " + root.uptime;
                                 color: Theme.muted; font-size: 11px;
+                            }
+                            if root.failed-message != "": Text {
+                                text: root.failed-message;
+                                color: Theme.danger; font-size: 12px; wrap: word-wrap;
+                                overflow: elide;
+                            }
+                            if root.diagnostics-message != "": HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.diagnostics-message;
+                                    color: Theme.muted; font-size: 11px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                GhostButton { text: "Copy"; icon: Icons.copy; height: 26px; tooltip: "Copy the mode, listeners, lane, and last error"; clicked => { root.copy-diagnostics(); } }
                             }
                         }
 
@@ -1452,6 +1478,13 @@ export component AppWindow inherits Window {
                     FieldLabel { text: "ACTION"; }
                     ComboBox { vertical-stretch: 0; model: ["Proxy", "Direct", "Block"]; current-index <=> root.route-action; }
                     PrimaryButton { text: "Add rule"; icon: Icons.plus; clicked => { root.add-route({ kind: root.route-kind, value: root.route-value, action: root.route-action }); root.route-value = ""; } }
+                    FieldLabel { text: "PRESETS"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        GhostButton { text: "Block ads"; height: 28px; tooltip: "Block the geosite ads category"; clicked => { root.add-route({ kind: 5, value: "category-ads-all", action: 2 }); } }
+                        GhostButton { text: "Private"; height: 28px; tooltip: "Send private addresses direct"; clicked => { root.add-route({ kind: 4, value: "private", action: 1 }); } }
+                        GhostButton { text: "CN direct"; height: 28px; tooltip: "Send the CN geosite direct"; clicked => { root.add-route({ kind: 5, value: "cn", action: 1 }); } }
+                    }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                 }
             }
@@ -1594,6 +1627,10 @@ export component AppWindow inherits Window {
                                 tun-mtu: root.tun-mtu,
                                 socks-port: root.socks-port,
                                 http-port: root.http-port,
+                                mixed-port: root.mixed-port,
+                                socks-enabled: root.socks-enabled,
+                                http-enabled: root.http-enabled,
+                                mixed-enabled: root.mixed-enabled,
                                 engine-port: root.engine-port,
                                 allow-lan: root.allow-lan,
                                 proxy-username: root.proxy-username,
@@ -1673,6 +1710,11 @@ export component AppWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     spacing: 5px;
+                                    FieldLabel { text: "MIXED PORT"; }
+                                    SpinBox { width: 100%; value <=> root.mixed-port; minimum: 0; maximum: 65535; }
+                                }
+                                VerticalLayout {
+                                    spacing: 5px;
                                     FieldLabel { text: "ENGINE PORT (0 = AUTO)"; }
                                     SpinBox { width: 100%; value <=> root.engine-port; minimum: 0; maximum: 65535; }
                                 }
@@ -1683,6 +1725,9 @@ export component AppWindow inherits Window {
                             Toggle { text: "Allow LAN"; checked <=> root.allow-lan; }
                             Toggle { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
                             Toggle { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
+                            Toggle { text: "SOCKS listener"; checked <=> root.socks-enabled; }
+                            Toggle { text: "HTTP listener"; checked <=> root.http-enabled; }
+                            Toggle { text: "Mixed listener"; checked <=> root.mixed-enabled; }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                         HorizontalLayout {
@@ -1870,7 +1915,8 @@ export component AppWindow inherits Window {
                     GhostButton { text: "Check updates"; icon: Icons.refresh; tooltip: "Check for client updates"; clicked => { root.check-update(); } }
                     GhostButton { text: "Backup"; tooltip: "Write a backup file"; clicked => { root.backup(); } }
                     GhostButton { text: "Restore"; tooltip: "Restore from a backup file"; clicked => { root.show-restore = true; } }
-                    GhostButton { text: "Export profiles"; tooltip: "Export profiles to a file"; clicked => { root.export-profiles(root.import-path-value); } }
+                    LineEdit { height: 38px; width: 260px; vertical-stretch: 0; text <=> root.export-path-value; placeholder-text: "/path/to/export.txt"; }
+                    GhostButton { text: "Export profiles"; tooltip: "Export profiles to a file"; clicked => { root.export-profiles(root.export-path-value); } }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
                     Text { text: "Settings apply to new connections."; color: Theme.muted; font-size: 11px; vertical-alignment: center; }
                 }

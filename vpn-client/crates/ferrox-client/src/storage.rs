@@ -66,12 +66,17 @@ impl Store {
     pub fn load() -> io::Result<Self> {
         let path = store_path();
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {error}", path.display()),
-                )
-            }),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(|mut store: Self| {
+                    store.settings.normalize_ports();
+                    store
+                })
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: {error}", path.display()),
+                    )
+                }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
@@ -100,6 +105,10 @@ impl Store {
     pub fn import(path: &Path) -> io::Result<Self> {
         let bytes = fs::read(path)?;
         serde_json::from_slice(&bytes)
+            .map(|mut store: Self| {
+                store.settings.normalize_ports();
+                store
+            })
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 

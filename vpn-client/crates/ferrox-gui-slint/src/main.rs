@@ -433,7 +433,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                     show_toast(&ui, format!("qr: {error}"), 2, &s.toast_seq);
                     return;
                 }
-                match slint::Image::load_from_path(&path) {
+                let loaded = slint::Image::load_from_path(&path);
+                let _ = std::fs::remove_file(&path);
+                match loaded {
                     Ok(image) => {
                         ui.set_qr_name(profile.name.into());
                         ui.set_qr_image(image);
@@ -620,6 +622,10 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.tun_mtu = normalize_tun_mtu(u16::try_from(form.tun_mtu).unwrap_or(0));
         settings.local_socks_port = u16::try_from(form.socks_port).unwrap_or(10808);
         settings.local_http_port = u16::try_from(form.http_port).unwrap_or(10809);
+        settings.local_mixed_port = u16::try_from(form.mixed_port).unwrap_or(10810);
+        settings.local_socks_enabled = form.socks_enabled;
+        settings.local_http_enabled = form.http_enabled;
+        settings.local_mixed_enabled = form.mixed_enabled;
         settings.engine_socks_port = u16::try_from(form.engine_port).unwrap_or(0);
         settings.allow_lan = form.allow_lan;
         settings.proxy_username = form.proxy_username.to_string();
@@ -851,6 +857,22 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         }
     });
 
+    let s = state.clone();
+    let weak = ui.as_weak();
+    ui.on_copy_diagnostics(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let text = format!(
+            "{}\n{} · {}",
+            ui.get_diagnostics_message(),
+            ui.get_status(),
+            ui.get_engine()
+        );
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+            Ok(()) => show_toast(&ui, "diagnostics copied".to_owned(), 1, &s.toast_seq),
+            Err(error) => show_toast(&ui, format!("clipboard: {error}"), 2, &s.toast_seq),
+        }
+    });
+
     let h = handle.clone();
     ui.on_set_language(move |value| h.post(Command::SetLanguage(language_from_label(&value))));
     let h = handle.clone();
@@ -959,6 +981,9 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
         Event::EngineReady { pid, socks_port } => {
             ui.set_engine(format!("pid {pid} · socks {socks_port}").into());
             ui.set_status(format!("Engine ready on 127.0.0.1:{socks_port}").into());
+        }
+        Event::Diagnostics(text) => {
+            ui.set_diagnostics_message(text.into());
         }
         Event::ConfigValid { ok, message } => {
             ui.set_config_status(if ok { "valid".to_owned() } else { message }.into());
@@ -1123,6 +1148,10 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_tun_mtu(i32::from(settings.tun_mtu));
     ui.set_socks_port(i32::from(settings.local_socks_port));
     ui.set_http_port(i32::from(settings.local_http_port));
+    ui.set_mixed_port(i32::from(settings.local_mixed_port));
+    ui.set_socks_enabled(settings.local_socks_enabled);
+    ui.set_http_enabled(settings.local_http_enabled);
+    ui.set_mixed_enabled(settings.local_mixed_enabled);
     ui.set_engine_port(i32::from(settings.engine_socks_port));
     ui.set_allow_lan(settings.allow_lan);
     ui.set_proxy_username(settings.proxy_username.clone().into());

@@ -64,3 +64,17 @@ build() {
 
 build aarch64-linux-android arm64-v8a
 build x86_64-linux-android x86_64
+
+# APK assets land in the directory Engine.kt points FERROX_ASSET_DIR at.
+assets="$client/app/src/main/assets"
+for asset in geosite.dat geoip.dat; do
+    if [ -f "$root/$asset" ]; then
+        mkdir -p "$assets"
+        cp "$root/$asset" "$assets/$asset"
+    elif [ -n "${FERROX_ASSET_DIR:-}" ] && [ -f "$FERROX_ASSET_DIR/$asset" ]; then
+        mkdir -p "$assets"
+        cp "$FERROX_ASSET_DIR/$asset" "$assets/$asset"
+    else
+        echo "warning: $asset not found; geosite/geoip rules will fail on Android until it is bundled" >&2
+    fi
+done

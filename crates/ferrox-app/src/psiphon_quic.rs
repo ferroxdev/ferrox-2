@@ -863,8 +863,7 @@ impl QuicStream {
             writable: Condvar::new(),
         });
         let driver = Arc::clone(&shared);
-        thread::Builder::new()
-            .name("psiphon-quic".to_owned())
+        crate::psiphon::dial_thread("psiphon-quic")
             .spawn(move || drive(&driver, udp, engine))
             .map_err(|error| format!("psiphon quic thread: {error}"))?;
         Ok(Self { shared })

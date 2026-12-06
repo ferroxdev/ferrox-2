@@ -3862,6 +3862,13 @@ impl Outbound {
                     }
                 }
             }
+            Self::Warp(warp) => {
+                for edge in warp.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
             Self::Psiphon(lane) => lane.edges(&mut edges),
             Self::Foxy(foxy) => {
                 for address in foxy
@@ -5004,6 +5011,13 @@ impl RoutePlan {
         let mut push = |outbound: &Outbound| match outbound {
             Outbound::WireGuard(wireguard) => {
                 for edge in wireguard.edges() {
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            Outbound::Warp(warp) => {
+                for edge in warp.edges() {
                     if !edges.contains(&edge) {
                         edges.push(edge);
                     }
@@ -11361,7 +11375,7 @@ enum SubmitError {
 
 const RESOLVE_WORKERS: usize = 8;
 const RESOLVE_QUEUE: usize = 512;
-const RESOLVE_STACK: usize = 256 * 1024;
+const RESOLVE_STACK: usize = 2 * 1024 * 1024;
 static RESOLVE_POOL: Mutex<Option<ResolvePool>> = Mutex::new(None);
 /// Latency probes resolve here, so their fan-out cannot take the workers a flow's dial waits on.
 static PROBE_POOL: Mutex<Option<ResolvePool>> = Mutex::new(None);
@@ -23044,6 +23058,7 @@ fn tun_routes(
     spec: &crate::tun::Spec,
     interface: &str,
     out: &Outbound,
+    attached: Option<&[std::net::IpAddr]>,
 ) -> Result<Option<Arc<crate::tun_route::Guard>>, std::io::Error> {
     if !spec.auto_route() {
         if !spec.route_address().is_empty() || !spec.route_exclude().is_empty() {
@@ -23055,14 +23070,20 @@ fn tun_routes(
         eprintln!("tun inbound: `auto_route` needs a device the platform named");
         return Ok(None);
     }
-    let v4 = spec
-        .addresses()
-        .iter()
-        .any(|(address, _)| address.is_ipv4());
-    let v6 = spec
-        .addresses()
-        .iter()
-        .any(|(address, _)| address.is_ipv6());
+    let (v4, v6) = match attached {
+        Some(attached) => (
+            attached.iter().any(std::net::IpAddr::is_ipv4),
+            attached.iter().any(std::net::IpAddr::is_ipv6),
+        ),
+        None => (
+            spec.addresses()
+                .iter()
+                .any(|(address, _)| address.is_ipv4()),
+            spec.addresses()
+                .iter()
+                .any(|(address, _)| address.is_ipv6()),
+        ),
+    };
     // The proxy's own edge must not enter the device it just captured: pin each one where it already routes, the way the reference keeps its outbound off the tunnel. A direct lane has no edge to pin, so it is named here instead.
     let keep = spec.route_exclude();
     let edges = out.edges();
@@ -23128,7 +23149,7 @@ fn serve_tun_inbound(
     let interface = devices
         .first()
         .map_or_default(|device| device.name().to_owned());
-    let route_guard = match tun_routes(spec, &interface, out) {
+    let route_guard = match tun_routes(spec, &interface, out, None) {
         Ok(guard) => guard,
         Err(error) => {
             eprintln!("tun inbound: could not install the routes: {error}");
@@ -23241,7 +23262,7 @@ fn serve_tun_non_native(
     let owned_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = stop.map_or_else(|| Arc::clone(&owned_stop), |stop| stop.shared());
     match crate::tun_stack::serve(spec, out, tun_mode(stack), Some(&stopping)) {
-        Ok((interface, workers)) => {
+        Ok((interface, workers, attached)) => {
             let route_guard = if interface.is_empty() {
                 if spec.auto_route() {
                     eprintln!(
@@ -23250,7 +23271,7 @@ fn serve_tun_non_native(
                 }
                 None
             } else {
-                match tun_routes(spec, &interface, out) {
+                match tun_routes(spec, &interface, out, Some(&attached)) {
                     Ok(guard) => guard,
                     Err(error) => {
                         eprintln!("tun inbound: could not install the routes: {error}");
@@ -23293,6 +23314,11 @@ fn serve_tun_non_native(
         }
         Err(error) => {
             eprintln!("tun inbound: {error}");
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!(
+                    "tun inbound: opening a TUN and installing routes needs root (Unix) or Administrator (Windows)"
+                );
+            }
             None
         }
     }
@@ -32706,6 +32732,7 @@ pub(crate) fn device_dial(out: &Outbound) -> crate::tun::Dial {
                         &socks.credential,
                         socks.version,
                         &socks_destination(target),
+                        budgets::handshake(),
                     ) {
                         Some(tunnel) => crate::tun::DialOutcome::Direct(tunnel),
                         None => crate::tun::DialOutcome::Refused,
@@ -33843,6 +33870,7 @@ fn dial_socks_outbound(
                     &socks.credential,
                     socks.version,
                     &destination,
+                    budgets::handshake(),
                 );
             } else {
                 dial_socks_tls_client(client, server, socks, &destination);
@@ -33851,7 +33879,14 @@ fn dial_socks_outbound(
         Outbound::Psiphon(lane) => {
             let destination = socks_destination(target);
             let (version, credential) = lane.session(&destination);
-            dial_socks_client(client, server, credential, version, &destination);
+            dial_socks_client(
+                client,
+                server,
+                credential,
+                version,
+                &destination,
+                budgets::PSIPHON_DIAL,
+            );
         }
         Outbound::Foxy(_)
         | Outbound::Veepn(_)
@@ -33895,13 +33930,14 @@ fn connect_socks(
     credential: &crate::socks::Credential,
     version: crate::socks::Version,
     destination: &crate::socks::Destination<'_>,
+    wait: Duration,
 ) -> Option<Connection> {
     let upstream = dial_or_report(server)?;
     let read = upstream.read_timeout().ok().flatten();
     let _ = upstream.set_read_timeout(Some(budgets::SESSION_POLL));
-    let _ = upstream.set_write_timeout(Some(budgets::handshake()));
+    let _ = upstream.set_write_timeout(Some(wait));
     let cancel = watch_dial_cancel(&upstream);
-    let tunnel = crate::socks::connect(upstream, credential, destination, version)?;
+    let tunnel = crate::socks::connect_for(upstream, credential, destination, version, wait)?;
     drop(cancel);
     if dial_cancelled() {
         let _ = tunnel.shutdown(Shutdown::Both);
@@ -33918,8 +33954,9 @@ fn dial_socks_client(
     credential: &crate::socks::Credential,
     version: crate::socks::Version,
     destination: &crate::socks::Destination<'_>,
+    wait: Duration,
 ) {
-    let Some(tunnel) = connect_socks(server, credential, version, destination) else {
+    let Some(tunnel) = connect_socks(server, credential, version, destination, wait) else {
         return;
     };
     relay_handoff(client, &tunnel);

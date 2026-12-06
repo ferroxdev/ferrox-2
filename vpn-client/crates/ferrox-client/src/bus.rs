@@ -94,6 +94,7 @@ pub enum Event {
         pid: u32,
         socks_port: u16,
     },
+    Diagnostics(String),
     ConfigValid {
         ok: bool,
         message: String,

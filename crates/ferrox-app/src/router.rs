@@ -5687,12 +5687,22 @@ impl Assets {
                     .contains_key(path)
             })
         };
-        let path = self
+        let found = self
             .dirs
             .iter()
             .map(|dir| dir.join(file))
-            .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path))
-            .ok_or_else(|| format!("asset `{file}` was not found under the asset directories"))?;
+            .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path));
+        let path = if let Some(path) = found {
+            path
+        } else {
+            #[cfg(not(test))]
+            let staged = crate::geodata::ensure_asset(file, &self.dirs);
+            #[cfg(test)]
+            let staged = Err::<PathBuf, String>("unit tests do not download assets".to_owned());
+            staged.map_err(|error| {
+                format!("asset `{file}` was not found under the asset directories: {error}")
+            })?
+        };
         if let Some(staged) = candidate_asset(&path) {
             // The candidate reads the staged bytes but keys them by the public entry publication will install, so a later pool miss reuses this snapshot.
             if let Some(bytes) = self.files.get(&path) {
@@ -5812,6 +5822,7 @@ pub(crate) fn is_local_asset(file: &str) -> bool {
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn asset_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push = |dir: PathBuf| {
@@ -5827,8 +5838,13 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
     {
         push(parent.clone());
+        push(parent.join("assets"));
         #[cfg(target_os = "macos")]
-        push(parent.join("../Resources"));
+        {
+            // A GUI bundle keeps its payload beside the binary or in Contents/Resources.
+            push(parent.join("../Resources"));
+            push(parent.join("../Resources/assets"));
+        }
     }
     if let Some(dir) =
         std::env::var_os("xray.location.asset").or_else(|| std::env::var_os("XRAY_LOCATION_ASSET"))
@@ -5847,6 +5863,19 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
                 .join(".local")
                 .join("share")
                 .join("xray"),
+        );
+        push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("ferrox"),
+        );
+        push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("ferrox")
+                .join("assets"),
         );
         #[cfg(target_os = "macos")]
         {
@@ -5887,9 +5916,15 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
         push(PathBuf::from(dir).join("ferrox"));
     }
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        push(PathBuf::from(dir).join("xray"));
+        let dir = PathBuf::from(dir);
+        push(dir.join("xray"));
+        push(dir.join("ferrox"));
+        push(dir.join("ferrox").join("assets"));
     }
     push(PathBuf::from("."));
+    push(PathBuf::from("assets"));
+    push(PathBuf::from("share").join("ferrox"));
+    push(PathBuf::from("dist"));
     for fallback in [
         "/opt/homebrew/share/xray/",
         "/opt/homebrew/etc/xray/",
@@ -6473,6 +6508,66 @@ mod tests {
         let (bytes, writes, _) = with_candidate_assets(candidate, || assets.file("geosite.dat"));
         assert_eq!(&**bytes.expect("reads"), b"first");
         assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn a_missing_geo_asset_is_staged_from_the_named_base() {
+        use std::io::{Read as _, Write as _};
+        let root = dir();
+        let payload = vec![7u8; 4096];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&payload).expect("gzips");
+        let gz = encoder.finish().expect("finishes");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut head = [0u8; 1024];
+                        let _ = stream.read(&mut head);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            gz.len()
+                        );
+                        let _ = stream.write_all(&gz);
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        let _env = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unsafe {
+            std::env::set_var(
+                "FERROX_GEO_BASE_URL_PREFIX",
+                format!("http://127.0.0.1:{port}"),
+            );
+            std::env::remove_var("FERROX_GEO_NO_FETCH");
+        }
+        let staged_path = crate::geodata::ensure_asset("geosite.dat", std::slice::from_ref(&root));
+        let mut assets = Assets::new(vec![root.clone()]);
+        let staged = assets.file("geosite.dat");
+        assert_eq!(staged_path.expect("staged path"), root.join("geosite.dat"));
+        unsafe {
+            std::env::remove_var("FERROX_GEO_BASE_URL_PREFIX");
+        }
+        let _ = server.join();
+        let bytes = staged.expect("a missing geo asset is staged and read");
+        assert_eq!(&**bytes, payload.as_slice());
+        assert_eq!(
+            std::fs::read(root.join("geosite.dat")).expect("staged file"),
+            payload
+        );
     }
 
     #[test]

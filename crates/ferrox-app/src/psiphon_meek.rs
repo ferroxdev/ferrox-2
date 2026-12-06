@@ -23,11 +23,13 @@ const MAX_COOKIE_PADDING: usize = 256;
 const POLL: Duration = Duration::from_millis(100);
 const MAX_POLL: Duration = Duration::from_secs(5);
 /// One stalled connect is a dead candidate, not the whole rotation's budget.
-const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(10);
+const MAX_CONNECT_ATTEMPT: Duration = Duration::from_secs(3);
 /// A UDP front that drops datagrams without an ICMP report is also a dead
 /// candidate; a full QUIC handshake fits in this budget on a slow link.
 const MAX_HANDSHAKE_ATTEMPT: Duration = Duration::from_secs(10);
 const POLL_GROWTH: f64 = 1.5;
+/// Retries for a request the front rejected or never received; the body is safe to resend.
+const MAX_REQUEST_RETRIES: u8 = 4;
 static RELAY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 
@@ -311,6 +313,34 @@ pub(crate) struct Meek {
     pub(crate) shape: TlsShape,
 }
 
+impl Meek {
+    /// The name the TLS front is verified against: the first valid DNS name among the decoded
+    /// SNI, the dial and the cover host, then any IP literal, then the dialled address.
+    /// A disabled SNI names the dialled IP so the hello carries no SNI extension at all.
+    fn tls_name(&self, address: Option<IpAddr>) -> String {
+        if self.disable_sni {
+            return address.map_or_else(|| "0.0.0.0".to_owned(), |ip| ip.to_string());
+        }
+        let mut literal: Option<&str> = None;
+        for name in [&self.sni, &self.dial, &self.host] {
+            if name.is_empty() {
+                continue;
+            }
+            if name.parse::<IpAddr>().is_ok() {
+                literal.get_or_insert(name.as_str());
+                continue;
+            }
+            if rustls::pki_types::ServerName::try_from(name.as_str()).is_ok() {
+                return name.to_owned();
+            }
+        }
+        literal.map_or_else(
+            || address.map_or_else(|| "0.0.0.0".to_owned(), |ip| ip.to_string()),
+            str::to_owned,
+        )
+    }
+}
+
 /// Start the loopback relay and return the socket the SSH handshake rides.
 pub(crate) fn connect(
     meek: &Meek,
@@ -335,8 +365,7 @@ pub(crate) fn connect(
     let proxy = proxy.cloned();
     let dns = dns.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -372,7 +401,7 @@ pub(crate) fn connect_inproxy(
         let server_name = if meek.disable_sni {
             String::new()
         } else {
-            meek.sni.clone()
+            meek.tls_name(None)
         };
         MeekStream::H3(Box::new(crate::psiphon_h3::H3::connect_over(
             stream,
@@ -382,11 +411,7 @@ pub(crate) fn connect_inproxy(
         )?))
     } else if meek.https {
         stream.set_timeout(Some(timeout));
-        let server_name = if meek.disable_sni {
-            "0.0.0.0".to_owned()
-        } else {
-            meek.sni.clone()
-        };
+        let server_name = meek.tls_name(None);
         let fragment = server_name.parse::<IpAddr>().is_err()
             && meek.shape.fragment_client_hello(meek.protocol);
         let verify = !meek.verify_server_names.is_empty() || !meek.verify_pins.is_empty();
@@ -405,6 +430,7 @@ pub(crate) fn connect_inproxy(
             .shape
             .fingerprint(meek.fronted, meek.provider_id.as_deref());
         let config = TlsConfig {
+            omit_sni: meek.disable_sni,
             server_name,
             alpn: vec![b"http/1.1".to_vec()].into(),
             roots,
@@ -452,7 +478,7 @@ pub(crate) fn connect_inproxy_quic(
         let server_name = if meek.disable_sni {
             String::new()
         } else {
-            meek.sni.clone()
+            meek.tls_name(None)
         };
         MeekStream::H3(Box::new(crate::psiphon_h3::H3::connect_reliable(
             stream,
@@ -462,11 +488,7 @@ pub(crate) fn connect_inproxy_quic(
         )?))
     } else if meek.https {
         stream.set_timeout(Some(timeout));
-        let server_name = if meek.disable_sni {
-            "0.0.0.0".to_owned()
-        } else {
-            meek.sni.clone()
-        };
+        let server_name = meek.tls_name(None);
         let fragment = server_name.parse::<IpAddr>().is_err()
             && meek.shape.fragment_client_hello(meek.protocol);
         let verify = !meek.verify_server_names.is_empty() || !meek.verify_pins.is_empty();
@@ -485,6 +507,7 @@ pub(crate) fn connect_inproxy_quic(
             .shape
             .fingerprint(meek.fronted, meek.provider_id.as_deref());
         let config = TlsConfig {
+            omit_sni: meek.disable_sni,
             server_name,
             alpn: vec![b"http/1.1".to_vec()].into(),
             roots,
@@ -555,8 +578,7 @@ fn start_relay(
         .map_err(|error| format!("psiphon meek loopback: {error}"))?;
     let config = meek.clone();
     let seed = current_dial_seed();
-    std::thread::Builder::new()
-        .name("psiphon-meek".to_owned())
+    crate::psiphon::dial_thread("psiphon-meek")
         .spawn(move || {
             let _scope = seed.map(dial_seed_scope);
             match listener.accept() {
@@ -594,12 +616,16 @@ fn relay(
     let trace = std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some();
     let id = RELAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut polls = 0u32;
+    let mut poll_failures = 0u32;
+    let mut immediate = false;
     if trace {
         eprintln!("psiphon: relay {id} start");
     }
     loop {
+        let wait = if immediate { Duration::ZERO } else { interval };
+        immediate = false;
         local
-            .set_read_timeout(Some(interval))
+            .set_read_timeout(Some(wait))
             .map_err(|error| format!("psiphon meek socket: {error}"))?;
         let body = match local.read(&mut buffer) {
             Ok(0) => break,
@@ -614,7 +640,20 @@ fn relay(
             }
             Err(error) => return Err(format!("psiphon meek read: {error}")),
         };
-        let reply = http.round_trip_to(body, &mut local)?;
+        let reply = match http.round_trip_to(body, &mut local) {
+            Ok(reply) => {
+                poll_failures = 0;
+                reply
+            }
+            // An empty poll carries no payload; a front that reset between polls must not kill the session.
+            Err(_) if body.is_empty() && poll_failures < 30 => {
+                poll_failures += 1;
+                interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
+                std::thread::sleep(interval.min(Duration::from_secs(1)));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if trace && (!body.is_empty() || reply > 0) {
             eprintln!("psiphon: relay {id} in {} out {reply}", body.len());
         } else if trace {
@@ -627,6 +666,7 @@ fn relay(
             interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
         } else {
             interval = POLL;
+            immediate = true;
         }
     }
     if trace {
@@ -650,9 +690,13 @@ fn relay_stream(
         .with_limit_buffer_sizes(limit_buffer_sizes);
     let mut buffer = vec![0u8; http.request_limit()];
     let mut interval = POLL;
+    let mut poll_failures = 0u32;
+    let mut immediate = false;
     loop {
+        let wait = if immediate { Duration::ZERO } else { interval };
+        immediate = false;
         local
-            .set_read_timeout(Some(interval))
+            .set_read_timeout(Some(wait))
             .map_err(|error| format!("psiphon meek socket: {error}"))?;
         let body = match local.read(&mut buffer) {
             Ok(0) => break,
@@ -667,11 +711,25 @@ fn relay_stream(
             }
             Err(error) => return Err(format!("psiphon meek read: {error}")),
         };
-        let reply = http.round_trip_to(body, &mut local)?;
+        let reply = match http.round_trip_to(body, &mut local) {
+            Ok(reply) => {
+                poll_failures = 0;
+                reply
+            }
+            // An empty poll carries no payload; a front that reset between polls must not kill the session.
+            Err(_) if body.is_empty() && poll_failures < 30 => {
+                poll_failures += 1;
+                interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
+                std::thread::sleep(interval.min(Duration::from_secs(1)));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if body.is_empty() && reply == 0 {
             interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
         } else {
             interval = POLL;
+            immediate = true;
         }
     }
     Ok(())
@@ -814,7 +872,14 @@ impl MeekStream {
             return false;
         }
         let mut byte = [0u8; 1];
-        let closed = matches!(stream.peek(&mut byte), Ok(0));
+        let closed = match stream.peek(&mut byte) {
+            Ok(0) => true,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        };
         let _ = stream.set_nonblocking(false);
         closed
     }
@@ -922,6 +987,7 @@ impl<W: Write + ?Sized> Write for CountingWriter<'_, W> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct MeekHttp {
     meek: Meek,
     proxy: Option<Proxy>,
@@ -938,6 +1004,8 @@ pub(crate) struct MeekHttp {
     front_index: usize,
     alpn_warned: bool,
     preconnected: bool,
+    write_failed: bool,
+    rejected: bool,
     limit_buffer_sizes: bool,
     dns: crate::psiphon_dns::Config,
     /// Candidate addresses named by a test instead of a live resolver.
@@ -999,6 +1067,8 @@ impl MeekHttp {
             front_index: 0,
             alpn_warned: false,
             preconnected: false,
+            write_failed: false,
+            rejected: false,
             limit_buffer_sizes: false,
             dns,
             #[cfg(test)]
@@ -1061,6 +1131,8 @@ impl MeekHttp {
             front_index: 0,
             alpn_warned: false,
             preconnected: false,
+            write_failed: false,
+            rejected: false,
             limit_buffer_sizes: false,
             dns,
             #[cfg(test)]
@@ -1119,6 +1191,8 @@ impl MeekHttp {
             front_index: 0,
             alpn_warned: false,
             preconnected: true,
+            write_failed: false,
+            rejected: false,
             limit_buffer_sizes: false,
             dns,
             #[cfg(test)]
@@ -1156,10 +1230,6 @@ impl MeekHttp {
     }
 
     /// Whether a retry cannot resend a request that may already have reached the server.
-    fn retry_safe(&self) -> bool {
-        self.stream.is_none()
-    }
-
     /// Send one request body and return the response body.
     pub(crate) fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
         let mut reply = Vec::new();
@@ -1198,17 +1268,24 @@ impl MeekHttp {
             inner: sink,
             written: 0,
         };
-        match self.exchange_into(body, &mut sink, max_body) {
-            Ok(()) => {}
-            Err(why) if !self.preconnected && sink.written == 0 && (poll || self.retry_safe()) => {
-                self.stream = None;
-                self.open()?;
-                self.exchange_into(body, &mut sink, max_body)
-                    .map_err(|_| why)?;
-            }
-            Err(why) => {
-                self.stream = None;
-                return Err(why);
+        let mut attempts = 0u8;
+        loop {
+            match self.exchange_into(body, &mut sink, max_body) {
+                Ok(()) => break,
+                Err(why) => {
+                    // A poll, a failed write, or a front rejection never delivered this body to the tunnel server.
+                    let retry = !self.preconnected
+                        && sink.written == 0
+                        && attempts < MAX_REQUEST_RETRIES
+                        && (poll || self.write_failed || self.rejected);
+                    self.stream = None;
+                    if !retry {
+                        return Err(why);
+                    }
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(50 * u64::from(attempts)));
+                    self.open()?;
+                }
             }
         }
         if coin_probability(self.profile.redial_tls) && !self.preconnected {
@@ -1334,11 +1411,7 @@ impl MeekHttp {
             FragmentOrTcp::Tcp(stream)
         };
         // The SSH host key authenticates the payload; the fronting certificate is only cover.
-        let server_name = if self.meek.disable_sni {
-            address.ip().to_string()
-        } else {
-            self.meek.sni.clone()
-        };
+        let server_name = self.meek.tls_name(Some(address.ip()));
         let alpn =
             if self.meek.alpn.is_empty() || self.meek.alpn.iter().any(|name| name == b"http/1.1") {
                 vec![b"http/1.1".to_vec()]
@@ -1368,6 +1441,7 @@ impl MeekHttp {
             .shape
             .fingerprint(self.meek.fronted, self.meek.provider_id.as_deref());
         let config = TlsConfig {
+            omit_sni: self.meek.disable_sni,
             server_name,
             alpn: alpn.into(),
             roots,
@@ -1435,7 +1509,8 @@ impl MeekHttp {
     /// Both socket timeouts on the TCP stream under any meek wrapper.
     fn set_timeouts(stream: &TcpStream, timeout: Duration) -> Result<(), String> {
         stream
-            .set_read_timeout(Some(timeout))
+            .set_nodelay(true)
+            .and_then(|()| stream.set_read_timeout(Some(timeout)))
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
             .map_err(|error| format!("psiphon meek socket: {error}"))
     }
@@ -1453,6 +1528,14 @@ impl MeekHttp {
         if let Some((dial, port)) = self.meek.fronts.get(index % self.meek.fronts.len().max(1)) {
             self.meek.dial.clone_from(dial);
             self.meek.port = *port;
+            // A domain front names its own certificate; an IP front keeps the decoded SNI.
+            if self.meek.fronted
+                && self.meek.https
+                && !self.meek.disable_sni
+                && dial.parse::<IpAddr>().is_err()
+            {
+                self.meek.sni.clone_from(dial);
+            }
         }
         if let Some(host) = self.meek.hosts.get(index % self.meek.hosts.len().max(1)) {
             self.meek.host.clone_from(host);
@@ -1478,6 +1561,8 @@ impl MeekHttp {
             self.stream = None;
             self.open()?;
         }
+        self.write_failed = false;
+        self.rejected = false;
         let cookie = self.cookie_header.as_deref();
         let mut host = self.meek.host.as_str();
         let mut headers = Vec::with_capacity(self.meek.headers.len() + 5);
@@ -1529,6 +1614,7 @@ impl MeekHttp {
                 h3_read_chunk(self.limit_buffer_sizes),
             )?;
             if reply.status != 200 {
+                self.rejected = true;
                 return Err(format!("psiphon meek status {}", reply.status));
             }
             self.absorb_cookie(&reply.headers);
@@ -1558,14 +1644,19 @@ impl MeekHttp {
                 .as_mut()
                 .ok_or_else(|| "psiphon meek has no connection".to_owned())?;
             let mut stream = DeadlineStream { stream, deadline };
-            stream
+            self.write_failed = false;
+            if let Err(error) = stream
                 .write_parts(&[head.as_ref(), body])
                 .and_then(|()| stream.flush())
-                .map_err(|error| format!("psiphon meek request: {error}"))?;
+            {
+                self.write_failed = true;
+                return Err(format!("psiphon meek request: {error}"));
+            }
             let mut reader = BufReader::with_capacity(1024, &mut stream);
             reply = crate::foxy_account::read_head(&mut reader)
                 .map_err(|_| "psiphon meek response".to_owned())?;
             if reply.status != 200 {
+                self.rejected = true;
                 return Err(format!("psiphon meek status {}", reply.status));
             }
             connection_close = crate::foxy_account::connection_closes(&reply.headers);
@@ -1702,6 +1793,32 @@ fn make_cookie(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Front sockets disable Nagle, like the reference dialer: a POST must not wait on delayed ACKs.
+    #[cfg(unix)]
+    #[test]
+    fn a_front_socket_has_nodelay() {
+        use std::os::unix::io::AsRawFd as _;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).expect("connects");
+        let (server, _) = listener.accept().expect("accepts");
+        drop(server);
+        MeekHttp::set_timeouts(&client, Duration::from_secs(1)).expect("timeouts");
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                client.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt TCP_NODELAY");
+        assert_ne!(value, 0, "front sockets must disable Nagle");
+    }
 
     /// One deterministic fronted-meek entry for the unit tests.
     fn entry() -> Meek {

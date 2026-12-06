@@ -82,21 +82,23 @@ pub(crate) enum Mode {
     Hybrid,
 }
 
+type ServeOutcome = (String, Option<Vec<thread::JoinHandle<()>>>, Vec<IpAddr>);
+
 /// Open the device and start the configured TCP stack, returning the interface the platform gave it so a route can name it and the workers a removable inbound must join.
 pub(crate) fn serve(
     spec: &Spec,
     out: &Outbound,
     mode: Mode,
     stopping: Option<&Arc<AtomicBool>>,
-) -> io::Result<(String, Option<Vec<thread::JoinHandle<()>>>)> {
+) -> io::Result<ServeOutcome> {
     match mode {
         Mode::Userspace => serve_userspace(spec, out, stopping),
         #[cfg(target_os = "linux")]
         Mode::System => crate::tun_system::serve(spec, out, false, stopping)
-            .map(|(name, workers)| (name, Some(workers))),
+            .map(|(name, workers, attached)| (name, Some(workers), attached)),
         #[cfg(target_os = "linux")]
         Mode::Hybrid => match crate::tun_system::serve(spec, out, true, stopping) {
-            Ok((name, workers)) => Ok((name, Some(workers))),
+            Ok((name, workers, attached)) => Ok((name, Some(workers), attached)),
             Err(error) => {
                 eprintln!(
                     "tun inbound: the hybrid stack is unavailable ({error}), using the userspace stack"
@@ -121,8 +123,8 @@ fn serve_userspace(
     spec: &Spec,
     out: &Outbound,
     stopping: Option<&Arc<AtomicBool>>,
-) -> io::Result<(String, Option<Vec<thread::JoinHandle<()>>>)> {
-    let (first, offload, queues) = open(spec)?;
+) -> io::Result<ServeOutcome> {
+    let (first, offload, queues, attached) = open(spec)?;
     #[cfg(not(any(
         target_os = "android",
         target_os = "ios",
@@ -164,9 +166,9 @@ fn serve_userspace(
             offload,
             out.clone(),
             stopping.cloned(),
-        ));
+        )?);
     }
-    Ok((name, Some(workers)))
+    Ok((name, Some(workers), attached))
 }
 
 #[cfg(target_os = "macos")]
@@ -186,23 +188,32 @@ fn feth_peer(device: &str) -> io::Result<String> {
         .ok_or_else(|| io::Error::other(format!("the TAP device {device} names no peer")))
 }
 
-fn open(spec: &Spec) -> io::Result<(SyncDevice, bool, usize)> {
+fn open(spec: &Spec) -> io::Result<(SyncDevice, bool, usize, Vec<IpAddr>)> {
     #[cfg(target_os = "linux")]
     {
         let multi = spec.queues() > 1;
         match build(spec, multi, spec.gso()) {
-            Ok((device, offload, multi)) => {
-                Ok((device, offload, if multi { spec.queues() } else { 1 }))
-            }
+            Ok((device, offload, multi, attached)) => Ok((
+                device,
+                offload,
+                if multi { spec.queues() } else { 1 },
+                attached,
+            )),
             Err(error) => {
-                if let Ok((device, offload, multi)) = build(spec, multi, false) {
-                    return Ok((device, offload, if multi { spec.queues() } else { 1 }));
+                if let Ok((device, offload, multi, attached)) = build(spec, multi, false) {
+                    return Ok((
+                        device,
+                        offload,
+                        if multi { spec.queues() } else { 1 },
+                        attached,
+                    ));
                 }
-                if multi && let Ok((device, offload, _)) = build(spec, false, spec.gso()) {
-                    return Ok((device, offload, 1));
+                if multi && let Ok((device, offload, _, attached)) = build(spec, false, spec.gso())
+                {
+                    return Ok((device, offload, 1, attached));
                 }
-                if let Ok((device, offload, _)) = build(spec, false, false) {
-                    return Ok((device, offload, 1));
+                if let Ok((device, offload, _, attached)) = build(spec, false, false) {
+                    return Ok((device, offload, 1, attached));
                 }
                 Err(error)
             }
@@ -210,8 +221,8 @@ fn open(spec: &Spec) -> io::Result<(SyncDevice, bool, usize)> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let (device, _, _) = build(spec, false, false)?;
-        Ok((device, false, 1))
+        let (device, _, _, attached) = build(spec, false, false)?;
+        Ok((device, false, 1, attached))
     }
 }
 
@@ -222,11 +233,12 @@ fn open(spec: &Spec) -> io::Result<(SyncDevice, bool, usize)> {
     target_os = "watchos",
     target_os = "visionos",
 )))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
 pub(crate) fn build(
     spec: &Spec,
     multi: bool,
     offload: bool,
-) -> io::Result<(SyncDevice, bool, bool)> {
+) -> io::Result<(SyncDevice, bool, bool, Vec<IpAddr>)> {
     spec.validate()?;
     let mtu = u16::try_from(spec.mtu()).map_err(|_| {
         io::Error::new(
@@ -236,17 +248,35 @@ pub(crate) fn build(
     })?;
     // An empty name lets the platform pick (`utunN` on macOS); a named device keeps the same interface across restarts.
     let mut builder = DeviceBuilder::new().mtu(mtu);
-    if !spec.name().is_empty() {
+    let mut named = !spec.name().is_empty();
+    #[cfg(target_os = "macos")]
+    if named {
+        // tun-rs on macOS accepts only `utunN`; any other name falls back to a system-picked device.
+        let valid = spec
+            .name()
+            .strip_prefix("utun")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if !valid {
+            eprintln!(
+                "tun inbound: device name `{}` is not a macOS utun name; letting the system pick one",
+                spec.name()
+            );
+            named = false;
+        }
+    }
+    if named {
         builder = builder.name(spec.name());
     }
     // The builder carries the first IPv4 and nothing else; `attach_addresses` fails the open when no configured address reached the device.
     let mut extra = Vec::new();
     let mut primary = false;
+    let mut primary_address = None;
     for (address, prefix) in spec.addresses() {
         match address {
             IpAddr::V4(address) if !primary => {
                 builder = builder.ipv4(*address, *prefix, None);
                 primary = true;
+                primary_address = Some(*address);
             }
             IpAddr::V4(address) => extra.push((IpAddr::V4(*address), *prefix)),
             IpAddr::V6(address) => extra.push((IpAddr::V6(*address), *prefix)),
@@ -300,12 +330,15 @@ pub(crate) fn build(
             )));
         }
     }
-    attach_addresses(&device, &extra, primary)?;
+    let mut attached = attach_addresses(&device, &extra, primary)?;
+    if let Some(address) = primary_address {
+        attached.insert(0, IpAddr::V4(address));
+    }
     #[cfg(target_os = "linux")]
     let offload = device.tcp_gso();
     #[cfg(not(target_os = "linux"))]
     let _ = (multi, offload);
-    Ok((device, offload, multi))
+    Ok((device, offload, multi, attached))
 }
 
 /// A mobile host already owns the device its VpnService or utun opened, so the userspace stack adopts that descriptor instead of opening one by name.
@@ -320,7 +353,7 @@ pub(crate) fn build(
     spec: &Spec,
     _multi: bool,
     _offload: bool,
-) -> io::Result<(SyncDevice, bool, bool)> {
+) -> io::Result<(SyncDevice, bool, bool, Vec<IpAddr>)> {
     spec.validate()?;
     let fd = spec.fd().ok_or_else(|| {
         io::Error::new(
@@ -336,12 +369,16 @@ pub(crate) fn build(
     unsafe { libc::fcntl(duplicated, libc::F_SETFD, libc::FD_CLOEXEC) };
     // SAFETY: the duplicate is an owned TUN descriptor and closes with the device.
     let device = unsafe { SyncDevice::from_fd(duplicated)? };
-    Ok((device, false, false))
+    Ok((device, false, false, Vec::new()))
 }
 
 /// Attach the addresses the builder's single IPv4 slot cannot carry: a refusal is a warning once any configured address is installed, and a startup error when none is.
 #[cfg_attr(target_os = "android", allow(dead_code))]
-fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) -> io::Result<()> {
+fn attach_addresses(
+    device: &SyncDevice,
+    extra: &[(IpAddr, u8)],
+    primary: bool,
+) -> io::Result<Vec<IpAddr>> {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -351,14 +388,14 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
         target_os = "openbsd"
     ))]
     let attached = {
-        let mut attached = 0;
+        let mut attached = Vec::new();
         for (address, prefix) in extra {
             let ok = match address {
                 IpAddr::V4(address) => device.add_address_v4(*address, *prefix).is_ok(),
                 IpAddr::V6(address) => device.add_address_v6(*address, *prefix).is_ok(),
             };
             if ok {
-                attached += 1;
+                attached.push(*address);
             } else {
                 eprintln!("tun inbound: the device refused the address {address}/{prefix}");
             }
@@ -381,9 +418,10 @@ fn attach_addresses(device: &SyncDevice, extra: &[(IpAddr, u8)], primary: bool) 
                 extra.len()
             );
         }
-        0
+        Vec::new()
     };
-    installed(primary, attached)
+    installed(primary, attached.len())?;
+    Ok(attached)
 }
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -413,7 +451,7 @@ fn spawn_queue(
     offload: bool,
     out: Outbound,
     stopping: Option<Arc<AtomicBool>>,
-) -> Vec<thread::JoinHandle<()>> {
+) -> io::Result<Vec<thread::JoinHandle<()>>> {
     #[cfg(target_os = "linux")]
     let headroom = VIRTIO_NET_HDR_LEN;
     #[cfg(not(target_os = "linux"))]
@@ -422,7 +460,7 @@ fn spawn_queue(
     let (outgoing, writes) = mpsc::sync_channel(TX_QUEUE);
     let (recycle, reused) = mpsc::sync_channel(RX_QUEUE);
     #[cfg(unix)]
-    let (wake_read, wake_write) = std::os::unix::net::UnixStream::pair().expect("tun wake pair");
+    let (wake_read, wake_write) = std::os::unix::net::UnixStream::pair()?;
     #[cfg(unix)]
     let _ = wake_write.set_nonblocking(true);
     #[cfg(not(unix))]
@@ -433,73 +471,79 @@ fn spawn_queue(
     let failed = Arc::new(AtomicBool::new(false));
     let stack_failed = Arc::clone(&failed);
     let stack_stopping = stopping.clone();
-    let stack = thread::spawn(move || {
-        #[cfg(unix)]
-        crate::wg_stack::serve_tun_device(
-            config,
-            incoming,
-            outgoing,
-            stack_out,
-            Some(recycle),
-            headroom,
-            dns_hijack,
-            wake_read,
-            stack_failed,
-        );
-        #[cfg(not(unix))]
-        crate::wg_stack::serve_tun_device(
-            config,
-            incoming,
-            outgoing,
-            stack_out,
-            Some(recycle),
-            headroom,
-            dns_hijack,
-            stack_failed,
-        );
-        if let Some(flag) = &stack_stopping {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
+    let stack = thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            #[cfg(unix)]
+            crate::wg_stack::serve_tun_device(
+                config,
+                incoming,
+                outgoing,
+                stack_out,
+                Some(recycle),
+                headroom,
+                dns_hijack,
+                wake_read,
+                stack_failed,
+            );
+            #[cfg(not(unix))]
+            crate::wg_stack::serve_tun_device(
+                config,
+                incoming,
+                outgoing,
+                stack_out,
+                Some(recycle),
+                headroom,
+                dns_hijack,
+                stack_failed,
+            );
+            if let Some(flag) = &stack_stopping {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })?;
     let send_device = Arc::clone(&device);
     let send_stopping = stopping.clone();
     let recv_failed = Arc::clone(&failed);
-    let send = thread::spawn(move || {
-        send_loop(
-            send_device,
-            writes,
-            offload,
-            headroom,
-            &failed,
-            send_stopping.as_deref(),
-        );
-        if failed.load(std::sync::atomic::Ordering::Relaxed)
-            && let Some(flag) = &send_stopping
-        {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
+    let send = thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            send_loop(
+                send_device,
+                writes,
+                offload,
+                headroom,
+                &failed,
+                send_stopping.as_deref(),
+            );
+            if failed.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(flag) = &send_stopping
+            {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })?;
     let mtu = spec.mtu();
     let recv_stopping = stopping.clone();
-    let recv = thread::spawn(move || {
-        recv_loop(
-            device,
-            packets,
-            reused,
-            mtu,
-            headroom,
-            wake_write,
-            stopping,
-            None,
-            &recv_failed,
-        );
-        if recv_failed.load(std::sync::atomic::Ordering::Relaxed)
-            && let Some(flag) = &recv_stopping
-        {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
-    vec![stack, send, recv]
+    let recv = thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            recv_loop(
+                device,
+                packets,
+                reused,
+                mtu,
+                headroom,
+                wake_write,
+                stopping,
+                None,
+                &recv_failed,
+            );
+            if recv_failed.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(flag) = &recv_stopping
+            {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })?;
+    Ok(vec![stack, send, recv])
 }
 
 pub(crate) fn device_config(spec: &Spec) -> DeviceConfig {

@@ -3371,24 +3371,60 @@ pub(crate) fn test_bind(addr: impl std::net::ToSocketAddrs) -> io::Result<Listen
 }
 
 /// A census or a budget the suite arms is process-wide state a parallel test can move under a
-/// reader: run the test in a child that carries only it, so the number is the test's.
+/// reader: run the test in a child that carries only it, so the number is the test's. A child the
+/// loaded suite starves past the budget is killed and the body runs here, so one stalled spawn
+/// cannot hold the whole run silent until the watchdog kills it.
 #[cfg(test)]
 pub(crate) fn in_a_quiet_process(name: &str) -> bool {
+    use std::io::Read as _;
+    const BUDGET: Duration = Duration::from_secs(120);
     if std::env::var_os("FERROX_QUIET_PROCESS").is_some() {
         return true;
     }
     let exe = std::env::current_exe().expect("the test binary");
-    let output = std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .args(["--exact", name, "--test-threads=1", "--nocapture"])
         .env("FERROX_QUIET_PROCESS", "1")
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("re-runs the test in a quiet process");
-    let ran = String::from_utf8_lossy(&output.stdout);
+    let mut stdout = child.stdout.take().expect("the quiet stdout");
+    let mut stderr = child.stderr.take().expect("the quiet stderr");
+    let (sender, answers) = std::sync::mpsc::channel();
+    let out_sender = sender.clone();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = out_sender.send((true, bytes));
+    });
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        let _ = sender.send((false, bytes));
+    });
+    let deadline = Instant::now() + BUDGET;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answers.recv_timeout(left) {
+            Ok((true, bytes)) => out = bytes,
+            Ok((false, bytes)) => err = bytes,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return true;
+            }
+        }
+    }
+    let status = child.wait().expect("the quiet process exited");
+    let ran = String::from_utf8_lossy(&out);
     assert!(
-        output.status.success(),
+        status.success(),
         "{name} failed in its quiet process:\n{}\n{}",
         ran,
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&err)
     );
     assert!(
         ran.contains("1 passed"),

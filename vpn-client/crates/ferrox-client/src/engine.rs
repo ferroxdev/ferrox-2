@@ -32,6 +32,7 @@ pub struct Engine {
     pid: u32,
     socks_port: u16,
     kind: EngineKind,
+    binary_path: PathBuf,
     config_path: PathBuf,
     stop_path: PathBuf,
     stopped: AtomicBool,
@@ -49,6 +50,14 @@ impl Engine {
 
     pub fn kind(&self) -> EngineKind {
         self.kind
+    }
+
+    pub fn binary_path(&self) -> &Path {
+        &self.binary_path
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -118,6 +127,29 @@ fn terminate(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// The engine's tun-ready line: the device is open and its routes are in.
+fn tun_ready(recent: &Arc<Mutex<Vec<String>>>) -> bool {
+    recent.lock().is_ok_and(|lines| {
+        lines
+            .iter()
+            .any(|line| line.starts_with("tun inbound: interface ") && line.contains(" up (stack "))
+    })
+}
+
+fn recent_tail(recent: &Arc<Mutex<Vec<String>>>) -> String {
+    recent
+        .lock()
+        .map_or_else(|_| String::new(), |lines| lines.join("\n"))
+}
+
+fn cleanup_run_files(stop_path: &Path, config_path: &Path, helper: Option<&PathBuf>) {
+    let _ = fs::remove_file(stop_path);
+    let _ = fs::remove_file(config_path);
+    if let Some(helper) = helper {
+        let _ = fs::remove_file(helper);
+    }
+}
+
 /// Spawns the engine and waits until its loopback inbound answers.
 pub fn start(
     kind: EngineKind,
@@ -148,11 +180,7 @@ pub fn start(
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|error| {
-        let _ = fs::remove_file(&stop_path);
-        let _ = fs::remove_file(&config_path);
-        if let Some(helper) = &helper {
-            let _ = fs::remove_file(helper);
-        }
+        cleanup_run_files(&stop_path, &config_path, helper.as_ref());
         format!("cannot start {}: {error}", binary.display())
     })?;
     let pid = child.id();
@@ -170,36 +198,42 @@ pub fn start(
         READY_TIMEOUT
     };
     let deadline = Instant::now() + ready_timeout;
+    let mut tun_seen = false;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
-            let tail = recent
-                .lock()
-                .map_or_else(|_| String::new(), |lines| lines.join("\n"));
-            let _ = fs::remove_file(&stop_path);
-            let _ = fs::remove_file(&config_path);
-            if let Some(helper) = &helper {
-                let _ = fs::remove_file(helper);
-            }
+            let tail = recent_tail(&recent);
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
             return Err(format!(
                 "the engine exited before serving ({status}){}{tail}",
                 if tail.is_empty() { "" } else { ":\n" }
             ));
         }
+        // Latch the ready line: the recent-log ring can evict it before the probe lands.
+        tun_seen |= settings.tun && tun_ready(&recent);
         let probe = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
-        if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok() {
+        if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
+            && (!settings.tun || tun_seen)
+        {
             break;
         }
         if Instant::now() >= deadline {
             terminate(&mut child);
             let _ = child.wait();
-            let _ = fs::remove_file(&stop_path);
-            let _ = fs::remove_file(&config_path);
-            if let Some(helper) = &helper {
-                let _ = fs::remove_file(helper);
-            }
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            let tail = recent_tail(&recent);
             return Err(format!(
-                "the engine did not answer on 127.0.0.1:{socks_port} within {} s",
-                ready_timeout.as_secs()
+                "the engine did not answer on 127.0.0.1:{socks_port} within {} s{}{}",
+                ready_timeout.as_secs(),
+                if settings.tun {
+                    " and the TUN device never came up"
+                } else {
+                    ""
+                },
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                }
             ));
         }
         thread::sleep(Duration::from_millis(40));
@@ -218,6 +252,7 @@ pub fn start(
         pid,
         socks_port,
         kind,
+        binary_path: binary,
         config_path,
         stop_path,
         stopped: AtomicBool::new(false),
@@ -244,14 +279,23 @@ fn engine_command(
     }
     #[cfg(unix)]
     {
-        let askpass = write_askpass()?;
+        // Without a graphical prompt, sudo falls back to the controlling terminal.
+        let use_askpass = graphical_askpass_available();
+        let askpass = if use_askpass {
+            Some(write_askpass()?)
+        } else {
+            None
+        };
         let sudo = ["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"]
             .into_iter()
             .map(PathBuf::from)
             .find(|path| path.is_file())
             .unwrap_or_else(|| PathBuf::from("sudo"));
         let mut command = Command::new(sudo);
-        command.arg("-A").arg("--").arg("/usr/bin/env");
+        if use_askpass {
+            command.arg("-A");
+        }
+        command.arg("--").arg("/usr/bin/env");
         for key in [
             "HOME",
             "XDG_CONFIG_HOME",
@@ -270,8 +314,10 @@ fn engine_command(
         }
         push_env(&mut command, "FERROX_STOP_FILE", stop_path.as_os_str());
         command.arg(binary).arg("run").arg("-c").arg(config_path);
-        command.env("SUDO_ASKPASS", &askpass);
-        Ok((command, Some(askpass)))
+        if let Some(askpass) = &askpass {
+            command.env("SUDO_ASKPASS", askpass);
+        }
+        Ok((command, askpass))
     }
     #[cfg(not(unix))]
     {
@@ -307,6 +353,19 @@ fn already_root() -> bool {
 #[cfg(not(any(unix, windows)))]
 fn already_root() -> bool {
     false
+}
+
+/// Whether a graphical `sudo -A` prompt exists on this host (osascript on macOS, zenity/kdialog elsewhere).
+#[cfg(unix)]
+fn graphical_askpass_available() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path)
+        .any(|dir| dir.join("zenity").is_file() || dir.join("kdialog").is_file())
 }
 
 /// The graphical password prompt `sudo -A` runs. A headless Unix host has no askpass, so that

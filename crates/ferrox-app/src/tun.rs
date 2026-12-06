@@ -1135,7 +1135,7 @@ impl Device {
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::io::IntoRawFd;
-            let (device, _, _) = crate::tun_stack::build(spec, false, true)?;
+            let (device, _, _, _) = crate::tun_stack::build(spec, false, true)?;
             let name = device.name().unwrap_or_default();
             if spec.tap() {
                 let addresses = spec
@@ -1188,7 +1188,7 @@ impl Device {
         #[cfg(windows)]
         {
             // Wintun loads `wintun.dll` from the search path; the session carries whole packets with no framing.
-            let (device, _, _) = crate::tun_stack::build(spec, false, false)?;
+            let (device, _, _, _) = crate::tun_stack::build(spec, false, false)?;
             let name = device.name().unwrap_or_default();
             Ok(vec![Self {
                 handle: Handle::Session(std::sync::Arc::new(device)),
@@ -1795,19 +1795,19 @@ fn open_linux(spec: &Spec, queues: usize) -> io::Result<(Vec<tun_rs::SyncDevice>
 fn build_queues(spec: &Spec, queues: usize) -> io::Result<(Vec<tun_rs::SyncDevice>, bool)> {
     let multi = queues > 1;
     let (device, offload) = match crate::tun_stack::build(spec, multi, spec.gso()) {
-        Ok((device, true, _)) => {
+        Ok((device, true, _, _)) => {
             // The kernel enabled UDP segment offload with the TCP ones; the handler does not split an aggregate, so the device is narrowed before its name is released for the plain rebuild.
             if crate::tun_stack::tcp_only_offload(&device) {
                 (device, true)
             } else {
                 drop(device);
-                let (device, _, _) = crate::tun_stack::build(spec, multi, false)?;
+                let (device, _, _, _) = crate::tun_stack::build(spec, multi, false)?;
                 (device, false)
             }
         }
-        Ok((device, false, _)) => (device, false),
+        Ok((device, false, _, _)) => (device, false),
         Err(error) if offload_refused(&error) => {
-            let (device, _, _) = crate::tun_stack::build(spec, multi, false)?;
+            let (device, _, _, _) = crate::tun_stack::build(spec, multi, false)?;
             (device, false)
         }
         Err(error) => return Err(error),
@@ -3990,7 +3990,7 @@ mod tests {
         let name = format!("fxt{}", std::process::id() % 10000);
         let spec = Spec::new(Some(&name), Some(1500))
             .with_addresses(vec![("192.0.2.1".parse().unwrap(), 24)]);
-        let (device, _, _) =
+        let (device, _, _, _) =
             crate::tun_stack::build(&spec, false, false).expect("create a real TUN device");
         assert_eq!(device.name().expect("the kernel names the device"), name);
         device.set_nonblocking(true).expect("poll the device");
