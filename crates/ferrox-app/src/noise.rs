@@ -1079,8 +1079,8 @@ end
         }
         for source in [
             "function HandleNoise(plan, address) plan:AddRandom(\"4\", 0) end",
-            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").Random(\"4\") end",
-            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").RandomBetween(\"1\", \"2\") end",
+            "function HandleNoise(plan, address) plan:Add(require(\"xray.finalmask.noise\").Random(\"4\")) end",
+            "function HandleNoise(plan, address) plan:Add(require(\"xray.finalmask.noise\").RandomBetween(\"1\", \"2\")) end",
         ] {
             assert_ne!(script_packets("strings", source).len(), 0, "{source}");
         }
