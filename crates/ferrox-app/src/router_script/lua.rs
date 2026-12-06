@@ -1534,13 +1534,13 @@ end
         let dir = dir();
         std::fs::write(
             dir.join("route.lua"),
-            r#"
+            r"
 function HandleRoute(ctx, inbound, sourcePort, targetPort, localPort, targetDomain, network, protocol, user)
   local t = {}
   for i = 1, 1000000 do t[i] = i end
   return nil
 end
-"#,
+",
         )
         .expect("write");
         let router =

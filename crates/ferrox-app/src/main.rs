@@ -1364,16 +1364,19 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut url = url.to_owned();
     let mut redirected = false;
+    let mut initial_authority: Option<String> = None;
     for remaining in (0..=redirects).rev() {
         let shown = redact_source(&url).into_owned();
         let parsed = crate::conn::HttpUrl::parse(&url)
             .map_err(|error| format!("invalid URL: {shown}: {error}"))?;
+        let initial = initial_authority.get_or_insert_with(|| parsed.authority.clone());
         let left = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|left| !left.is_zero())
             .ok_or_else(|| format!("failed to dial to {shown}: request timed out"))?;
         if redirected
             && socket.is_none()
+            && !parsed.authority.eq_ignore_ascii_case(initial)
             && resolve_addresses(&parsed.host, parsed.port, left)
                 .map_err(|error| format!("failed to dial to {shown}: {error}"))?
                 .iter()
