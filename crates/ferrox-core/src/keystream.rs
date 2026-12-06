@@ -4,21 +4,18 @@ const WIDTH: usize = 32;
 const STEP: usize = 16;
 
 /// The 16-byte little-endian word at `at`.
-#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline]
 fn wide(bytes: &[u8], at: usize) -> u128 {
     u128::from_le_bytes(bytes[at..at + STEP].try_into().unwrap())
 }
 
 /// Write `value` as the 16-byte little-endian word at `at`.
-#[cfg(any(not(target_arch = "x86_64"), test))]
 #[inline]
 fn store(bytes: &mut [u8], at: usize, value: u128) {
     bytes[at..at + STEP].copy_from_slice(&value.to_le_bytes());
 }
 
 /// The key's two 16-byte words, loaded once per call.
-#[cfg(any(not(target_arch = "x86_64"), test))]
 fn key_words(key: &[u8; WIDTH]) -> [u128; 2] {
     [wide(key, 0), wide(key, STEP)]
 }
@@ -55,15 +52,9 @@ fn encrypt_scalar(dst: &mut [u8], src: &[u8], key: &[u8; WIDTH]) {
 
 /// In-place `bytes ^= keystream`.
 pub(crate) fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        x86::apply(bytes, key);
-    };
-    #[cfg(not(target_arch = "x86_64"))]
     apply_scalar(bytes, key);
 }
 
-#[cfg(any(not(target_arch = "x86_64"), test))]
 fn apply_scalar(bytes: &mut [u8], key: &[u8; WIDTH]) {
     let words = key_words(key);
     let mut at = 0usize;
@@ -149,36 +140,6 @@ mod x86 {
         }
         while at < src.len() {
             dst[at] = src[at] ^ key[at & (WIDTH - 1)];
-            at += 1;
-        }
-    }
-
-    #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn apply(bytes: &mut [u8], key: &[u8; WIDTH]) {
-        let key0 = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
-        let key1 = unsafe { _mm_loadu_si128(key.as_ptr().add(STEP).cast()) };
-        let mut at = 0usize;
-        while at + WIDTH <= bytes.len() {
-            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
-            let high = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at + STEP).cast()) };
-            unsafe {
-                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
-                _mm_storeu_si128(
-                    bytes.as_mut_ptr().add(at + STEP).cast(),
-                    _mm_xor_si128(high, key1),
-                );
-            }
-            at += WIDTH;
-        }
-        if at + STEP <= bytes.len() {
-            let low = unsafe { _mm_loadu_si128(bytes.as_ptr().add(at).cast()) };
-            unsafe {
-                _mm_storeu_si128(bytes.as_mut_ptr().add(at).cast(), _mm_xor_si128(low, key0));
-            }
-            at += STEP;
-        }
-        while at < bytes.len() {
-            bytes[at] ^= key[at & (WIDTH - 1)];
             at += 1;
         }
     }
@@ -283,26 +244,6 @@ mod tests {
     }
 
     #[inline(never)]
-    fn apply_fast(bytes: &mut [u8], key: &[u8; WIDTH], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            super::apply(bytes, std::hint::black_box(key));
-            total = total.wrapping_add(usize::from(std::hint::black_box(bytes[0])));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn apply_old(bytes: &mut [u8], key: &[u8; WIDTH], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            super::apply_scalar(bytes, std::hint::black_box(key));
-            total = total.wrapping_add(usize::from(std::hint::black_box(bytes[0])));
-        }
-        total
-    }
-
-    #[inline(never)]
     fn unshift_fast(datagram: &mut [u8], shift: usize, key: &[u8; WIDTH], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
@@ -340,12 +281,6 @@ mod tests {
             encrypt_fast(&mut fast, &src, &key, 4),
             encrypt_old(&mut old, &src, &key, 4)
         );
-        assert_eq!(fast, old);
-        let mut fast = (0..32 * 1024)
-            .map(|i| (i as u8).wrapping_mul(11))
-            .collect::<Vec<u8>>();
-        let mut old = fast.clone();
-        assert_eq!(apply_fast(&mut fast, &key, 4), apply_old(&mut old, &key, 4));
         assert_eq!(fast, old);
         for shift in [8usize, 16] {
             let mut fast: Vec<u8> = (0..32 * 1024 + shift)
