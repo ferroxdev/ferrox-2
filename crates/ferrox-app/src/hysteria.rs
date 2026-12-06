@@ -200,13 +200,6 @@ impl Driver {
         }
     }
 
-    /// Drop streams nobody holds any more, so stream churn on a long-lived session cannot grow the wake map without bound.
-    pub(crate) fn prune_finished(&self) {
-        if let Ok(mut streams) = self.streams.lock() {
-            streams.retain(|_, wake| Arc::strong_count(wake) > 1);
-        }
-    }
-
     /// Binds this reader to a session and starts it: the session, its flows and its writers all hold one driver.
     pub(crate) fn attach(self: &Arc<Self>, session: &mut Session) {
         session.driver = Some(Arc::clone(self));
@@ -4577,11 +4570,17 @@ mod tests {
     fn a_finished_stream_leaves_the_wake_map() {
         let driver = Driver::new();
         let live = driver.register(4);
-        drop(driver.register(8));
-        driver.prune_finished();
+        for id in 8..8 + 1100 {
+            drop(driver.register(id));
+        }
+        let _trigger = driver.register(999_999);
         let streams = driver.streams.lock().expect("locks");
         assert!(streams.contains_key(&4), "a held wake stays registered");
-        assert!(!streams.contains_key(&8), "a finished stream is pruned");
+        assert!(
+            !streams.contains_key(&8),
+            "finished streams are pruned once the map passes its bound"
+        );
+        assert!(streams.len() <= 2, "the prune left only live streams");
         drop(streams);
         assert!(
             Arc::ptr_eq(&live, &driver.register(4)),

@@ -1542,6 +1542,9 @@ fn direct_stream(
     use std::net::ToSocketAddrs as _;
     let budget = fetch_budget(deadline)?;
     let addresses = crate::proxy::resolve_bounded(&url.host, url.port, budget, |host, port| {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
         if let Some(resolver) = crate::dnsapp::installed()
             .filter(|resolver| !resolver.is_tun_hijack() || crate::tun_route::live_capture())
         {
