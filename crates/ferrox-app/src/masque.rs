@@ -6347,7 +6347,7 @@ mod tests {
     #[test]
     fn an_h1_connect_udp_tunnel_refuses_a_wrong_bearer_with_a_proxy_challenge() {
         let (_, head) = connect_udp_h1("127.0.0.1", 9, "wrong");
-        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+        assert!(head.starts_with("HTTP/1.1 407"), "{head}");
         assert!(head.contains("Proxy-Authenticate: Basic"), "{head}");
     }
 
