@@ -990,10 +990,10 @@ PY
       --json-report "$celldir/cell.json")
     # `panic = "abort"` turns a panic into a bare `exit 134`; the backtrace names the frame the fault left behind.
     if [[ -n "$profiling" ]]; then
-      # The client engine is the child the bench spawns per repeat; sampling the bench pid with fork inheritance catches every repeat, where pidof the first child stopped at its exit.
+      # The client engine is a fresh child per repeat, so a pid attach misses all but one; a system-wide window for the cell catches whichever repeat is live, filtered by comm at report time.
       "${bench_cmd[@]}" >>"$celldir/stdout.log" 2>&1 &
       bench_pid=$!
-      perf record -F 997 -g --call-graph fp -p "$bench_pid" \
+      perf record -F 997 -g --call-graph fp -a \
         -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
       client_perf_pid=$!
       if wait "$bench_pid"; then code=0; else code=$?; fi
