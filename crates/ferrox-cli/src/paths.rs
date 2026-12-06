@@ -110,7 +110,7 @@ pub fn hand_back(path: &Path) {
         return;
     };
     let _ = unsafe {
-        libc::chown(
+        libc::lchown(
             path.as_ptr(),
             uid as libc::uid_t,
             gid.map_or(libc::gid_t::MAX, |gid| gid as libc::gid_t),
@@ -121,6 +121,13 @@ pub fn hand_back(path: &Path) {
 #[cfg(not(unix))]
 pub fn hand_back(_path: &Path) {}
 
+/// An environment directory only counts when it is absolute: an empty or relative value must not relocate config and credentials into the working directory.
+fn absolute_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value
+        .filter(|value| Path::new(value).is_absolute())
+        .map(PathBuf::from)
+}
+
 fn home() -> PathBuf {
     #[cfg(unix)]
     if unsafe { libc::geteuid() } == 0
@@ -128,9 +135,16 @@ fn home() -> PathBuf {
     {
         return home;
     }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+    if let Some(home) = absolute_dir(std::env::var_os("HOME"))
+        .or_else(|| absolute_dir(std::env::var_os("USERPROFILE")))
+    {
+        return home;
+    }
+    #[cfg(unix)]
+    if let Some(home) = passwd_home(Some(unsafe { libc::geteuid() }), None) {
+        return home;
+    }
+    PathBuf::from(".")
 }
 
 fn absolute_root(dir: PathBuf) -> PathBuf {
@@ -145,12 +159,12 @@ fn conf_root() -> PathBuf {
         return absolute_root(PathBuf::from(dir));
     }
     if cfg!(windows)
-        && let Some(base) = std::env::var_os("APPDATA")
+        && let Some(base) = absolute_dir(std::env::var_os("APPDATA"))
     {
-        return PathBuf::from(base).join("ferrox");
+        return base.join("ferrox");
     }
-    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(base).join("ferrox");
+    if let Some(base) = absolute_dir(std::env::var_os("XDG_CONFIG_HOME")) {
+        return base.join("ferrox");
     }
     home().join(".config").join("ferrox")
 }
@@ -160,9 +174,9 @@ fn state_root() -> PathBuf {
         return absolute_root(PathBuf::from(dir));
     }
     if cfg!(windows)
-        && let Some(base) = std::env::var_os("LOCALAPPDATA")
+        && let Some(base) = absolute_dir(std::env::var_os("LOCALAPPDATA"))
     {
-        return PathBuf::from(base).join("ferrox");
+        return base.join("ferrox");
     }
     if cfg!(target_os = "macos") {
         return home()
@@ -170,8 +184,8 @@ fn state_root() -> PathBuf {
             .join("Application Support")
             .join("ferrox");
     }
-    if let Some(base) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(base).join("ferrox");
+    if let Some(base) = absolute_dir(std::env::var_os("XDG_STATE_HOME")) {
+        return base.join("ferrox");
     }
     home().join(".local").join("state").join("ferrox")
 }
@@ -240,8 +254,25 @@ fn icacls(path: &Path, grant: &str) -> std::io::Result<()> {
 }
 
 pub fn secure_dir(path: &Path) -> std::io::Result<()> {
-    if path.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symlink; refusing it as a private directory",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a directory", path.display()),
+            ));
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        Err(_) => {}
     }
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -363,6 +394,34 @@ mod tests {
             assert_eq!(resolved, expected);
         }
         assert!(!resolved.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn only_absolute_environment_directories_count() {
+        assert_eq!(absolute_dir(Some("".into())), None);
+        assert_eq!(absolute_dir(Some("relative/dir".into())), None);
+        assert_eq!(
+            absolute_dir(Some("/abs/dir".into())),
+            Some(PathBuf::from("/abs/dir"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_private_dir_is_refused() {
+        let serial = TEMP.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("ferrox-secure-{}-{serial}", std::process::id()));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("target dir");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(secure_dir(&link).is_err(), "a symlinked dir is refused");
+        assert!(secure_dir(&target).is_ok(), "a real dir is accepted");
+        let file = base.join("afile");
+        std::fs::write(&file, b"x").expect("file");
+        assert!(secure_dir(&file).is_err(), "a plain file is refused");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

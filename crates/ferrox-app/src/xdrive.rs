@@ -3098,6 +3098,22 @@ static TEMP_MARK: AtomicU64 = AtomicU64::new(0);
 impl Local {
     pub(crate) fn new(root: &str) -> io::Result<Self> {
         let path = PathBuf::from(root);
+        // Refuse before creating anything: a planted symlink in any existing component would materialise the store at its target.
+        let mut prefix = PathBuf::new();
+        for component in path.components() {
+            prefix.push(component);
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("the store root path crosses a symlink: {root}"),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+        }
         create_dir(&path)?;
         let meta = std::fs::symlink_metadata(&path)?;
         if !meta.file_type().is_dir() {
@@ -3203,6 +3219,7 @@ impl Local {
             .parent()
             .map_or_else(|| self.root.clone(), Path::to_path_buf);
         create_dir(&dir)?;
+        let full = self.resolve(name)?;
         let temp = dir.join(format!(
             "{TEMP_PREFIX}{}-{}",
             std::process::id(),
@@ -7374,6 +7391,26 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_root_under_a_symlinked_parent_is_refused() {
+        let base = scratch("rootlink");
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        let store_path = link.join("newstore");
+        assert!(
+            Local::new(store_path.to_str().expect("utf-8")).is_err(),
+            "a root reached through a symlink is refused before anything is created"
+        );
+        assert!(
+            !target.join("newstore").exists(),
+            "no directory materialised at the symlink target"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

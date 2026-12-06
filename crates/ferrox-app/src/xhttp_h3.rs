@@ -687,6 +687,12 @@ impl Write for H3Writer {
         if !self.headed {
             self.head.extend_from_slice(buf);
             let Some(at) = ferrox_core::foxy::head_end_grown(&self.head, &mut self.scanned) else {
+                if self.head.len() > 64 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "xhttp h3: response head above the cap",
+                    ));
+                }
                 return Ok(buf.len());
             };
             let mut head = std::mem::take(&mut self.head);
@@ -755,6 +761,9 @@ impl crate::proxy::LaneWrite for H3Writer {
         if !self.headed {
             self.head.extend_from_slice(data);
             let Some(at) = ferrox_core::foxy::head_end_grown(&self.head, &mut self.scanned) else {
+                if self.head.len() > 64 * 1024 {
+                    return crate::proxy::Push::Lost;
+                }
                 return crate::proxy::Push::Took(data.len());
             };
             let mut head = std::mem::take(&mut self.head);
@@ -1996,7 +2005,10 @@ fn drain_stream(conn: &mut QuicheConnection, id: u64) {
 /// instruction waits.
 fn check_decoder_stream(conn: &mut QuicheConnection, control: &mut ControlState, id: u64) -> bool {
     let mut chunk = [0u8; 1024];
-    while let Ok((n, _)) = conn.stream_recv(id, &mut chunk) {
+    while control.decoder_prefix.len() < 64 * 1024 {
+        let Ok((n, _)) = conn.stream_recv(id, &mut chunk) else {
+            break;
+        };
         if n == 0 {
             break;
         }

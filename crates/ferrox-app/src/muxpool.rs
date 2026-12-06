@@ -14,6 +14,9 @@ use ferrox_core::mux::{self, NewTail};
 /// dialed for the sessions that follow, while the flows it already carries drain.
 pub(crate) const LIFETIME: usize = 1024;
 
+/// Carriers one manager holds at once: past this, a pick refuses instead of dialing another connection.
+pub(crate) const MAX_CARRIERS: usize = 64;
+
 /// The reference's worker monitor: a carrier with no sessions whose last pick or close is older
 /// than this is retired, so an idle pool does not hold its underlayer open.
 const IDLE: Duration = Duration::from_secs(16);
@@ -948,6 +951,9 @@ impl Manager {
                 return Some(Arc::clone(carrier));
             }
         }
+        if carriers.len() >= MAX_CARRIERS {
+            return None;
+        }
         let uplink = (self.open)()?;
         let carrier = Carrier::new(uplink, self.cap, self.lifetime, self.idle);
         carriers.push(Arc::clone(&carrier));
@@ -1426,6 +1432,28 @@ mod tests {
         assert!(
             manager.udp(&datagram(), None, b"next", &deliver).is_some(),
             "the id came back"
+        );
+    }
+
+    #[test]
+    fn the_pool_refuses_a_carrier_past_its_bound() {
+        let (manager, peers) = pooled(1, LIFETIME);
+        let mut flows = Vec::new();
+        for _ in 0..MAX_CARRIERS {
+            flows.push(
+                manager
+                    .dial(&target())
+                    .expect("a flow within the carrier bound"),
+            );
+        }
+        assert!(
+            manager.dial(&target()).is_none(),
+            "past the carrier bound no new connection is dialed"
+        );
+        assert_eq!(
+            peers.lock().expect("peers").len(),
+            MAX_CARRIERS,
+            "exactly the bound of carriers was opened"
         );
     }
 

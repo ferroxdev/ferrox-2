@@ -1805,7 +1805,15 @@ fn resolve_location(base: &str, location: &str) -> Result<String, String> {
 }
 
 fn resolve_remote_location(base: &str, location: &str) -> Result<String, String> {
-    resolve_location_any(base, location, true)
+    let resolved = resolve_location_any(base, location, true)?;
+    let from = HttpUrl::parse(base)?;
+    let to = HttpUrl::parse(&resolved)?;
+    if !to.authority.eq_ignore_ascii_case(&from.authority)
+        && crate::conn::host_is_local_literal(&to.host)
+    {
+        return Err("redirected to a local address".to_owned());
+    }
+    Ok(resolved)
 }
 
 fn resolve_location_any(base: &str, location: &str, allow_http: bool) -> Result<String, String> {
@@ -2314,6 +2322,12 @@ mod tests {
         let error = resolve_remote_location("https://example.test/a", "http://cdn.test/b")
             .expect_err("an https source cannot downgrade");
         assert!(error.contains("non-https"), "{error}");
+        let local = resolve_remote_location("https://example.test/a", "https://127.0.0.1:2379/x")
+            .expect_err("a redirect landing on a local address is refused");
+        assert!(local.contains("local address"), "{local}");
+        let metadata = resolve_remote_location("http://example.test/a", "//169.254.170.170/x")
+            .expect_err("a scheme-relative local target is refused");
+        assert!(metadata.contains("local address"), "{metadata}");
     }
 
     #[test]

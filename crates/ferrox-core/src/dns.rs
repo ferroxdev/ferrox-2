@@ -973,6 +973,8 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
 /// carried; filtering to A and AAAA is the resolver's own choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerRecord {
+    /// The record's owner name, lowercased and without a trailing dot.
+    pub owner: String,
     pub kind: u16,
     pub class: u16,
     pub ttl: u32,
@@ -1008,7 +1010,7 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
     }
     let mut records = Vec::new();
     for _ in 0..answers {
-        skip_wire_name(msg, &mut at)?;
+        let owner = read_wire_name(msg, &mut at)?.to_ascii_lowercase();
         let kind = read_u16(msg, at)?;
         let class = read_u16(msg, at.checked_add(2)?)?;
         let ttl = read_u32(msg, at.checked_add(4)?)?;
@@ -1016,6 +1018,7 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
         let start = at.checked_add(10)?;
         let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
         records.push(AnswerRecord {
+            owner,
             kind,
             class,
             ttl,
@@ -1067,6 +1070,89 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
             return None;
         }
         cursor = end;
+    }
+}
+
+/// The name at `*at`, following compression pointers the way `skip_wire_name` validates them, joined with dots and without a trailing dot.
+fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut cursor = *at;
+    let mut after = None;
+    let mut pointers = 0u32;
+    loop {
+        let start = *msg.get(cursor)?;
+        if start & POINTER_HIGH == POINTER_HIGH {
+            let low = *msg.get(cursor.checked_add(1)?)?;
+            pointers += 1;
+            if pointers > POINTERS_MAX {
+                return None;
+            }
+            after.get_or_insert(cursor + 2);
+            let target = (((start & 0x3F) as usize) << 8) | usize::from(low);
+            if target >= msg.len() {
+                return None;
+            }
+            cursor = target;
+            continue;
+        }
+        if start & 0x3F != start {
+            return None;
+        }
+        let span = usize::from(start);
+        if span == 0 {
+            *at = after.unwrap_or(cursor + 1);
+            return Some(labels.join("."));
+        }
+        let end = cursor.checked_add(span + 1)?;
+        if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(&msg[cursor + 1..end]).into_owned());
+        cursor = end;
+    }
+}
+
+/// The owner names a response proves for `queried`: the queried name itself, plus every CNAME target reachable from it through the answer section's own records. A record owned by any other name proves nothing for the query.
+pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::HashSet<String>> {
+    if msg.len() < HEADER {
+        return None;
+    }
+    let questions = usize::from(u16::from_be_bytes([msg[4], msg[5]]));
+    let answers = usize::from(u16::from_be_bytes([msg[6], msg[7]]));
+    let mut at = HEADER;
+    for _ in 0..questions {
+        skip_wire_name(msg, &mut at)?;
+        at = at.checked_add(4).filter(|end| *end <= msg.len())?;
+    }
+    let mut records: Vec<(String, u16, usize)> = Vec::new();
+    for _ in 0..answers {
+        let owner = read_wire_name(msg, &mut at)?.to_ascii_lowercase();
+        let kind = read_u16(msg, at)?;
+        let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
+        let start = at.checked_add(10)?;
+        let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
+        records.push((owner, kind, start));
+        at = end;
+    }
+    let queried = String::from_utf8_lossy(queried)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let mut reachable: std::collections::HashSet<String> = std::iter::once(queried).collect();
+    loop {
+        let mut grown = false;
+        for (owner, kind, start) in &records {
+            if *kind != 5 || !reachable.contains(owner) {
+                continue;
+            }
+            let mut cursor = *start;
+            let target = read_wire_name(msg, &mut cursor)?.to_ascii_lowercase();
+            if reachable.insert(target) {
+                grown = true;
+            }
+        }
+        if !grown {
+            return Some(reachable);
+        }
     }
 }
 
@@ -1175,6 +1261,52 @@ mod resolver_wire_tests {
         assert_eq!(parsed.records[0].rdata, vec![192, 0, 2, 1]);
         assert_eq!(parsed.records[1].kind, 28);
         assert_eq!(parsed.records[1].ttl, 60);
+    }
+
+    #[test]
+    fn answers_carry_their_owners_and_reachability_follows_cnames() {
+        let mut msg = vec![0u8, 1, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0];
+        msg.push(6);
+        msg.extend_from_slice(b"victim");
+        msg.push(4);
+        msg.extend_from_slice(b"test");
+        msg.push(0);
+        msg.extend_from_slice(&[0, 1, 0, 1]);
+        // victim.test CNAME target.test (owner by compression pointer).
+        msg.extend_from_slice(&[0xc0, 0x0c]);
+        msg.extend_from_slice(&[0, 5, 0, 1]);
+        msg.extend_from_slice(&60u32.to_be_bytes());
+        msg.extend_from_slice(&13u16.to_be_bytes());
+        msg.push(6);
+        msg.extend_from_slice(b"target");
+        msg.push(4);
+        msg.extend_from_slice(b"test");
+        msg.push(0);
+        // target.test A 203.0.113.9.
+        msg.push(6);
+        msg.extend_from_slice(b"target");
+        msg.push(4);
+        msg.extend_from_slice(b"test");
+        msg.push(0);
+        msg.extend_from_slice(&[0, 1, 0, 1]);
+        msg.extend_from_slice(&60u32.to_be_bytes());
+        msg.extend_from_slice(&4u16.to_be_bytes());
+        msg.extend_from_slice(&[203, 0, 113, 9]);
+
+        let parsed = parse_answer(&msg).expect("the packet parses");
+        assert_eq!(parsed.records[0].owner, "victim.test");
+        assert_eq!(parsed.records[1].owner, "target.test");
+
+        let reach = reachable_owners(&msg, b"victim.test").expect("reachable");
+        assert!(
+            reach.contains("target.test"),
+            "the CNAME target is reachable"
+        );
+        let other = reachable_owners(&msg, b"other.test").expect("reachable");
+        assert!(
+            !other.contains("target.test") && !other.contains("victim.test"),
+            "an unrelated query proves neither owner"
+        );
     }
 
     #[test]

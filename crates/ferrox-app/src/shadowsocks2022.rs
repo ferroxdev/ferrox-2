@@ -4844,6 +4844,25 @@ mod tests {
     }
 
     #[test]
+    fn a_flood_cannot_rotate_a_live_replay_key_out_of_the_window() {
+        let mut replay = crate::proxy::Replay::new(61);
+        let victim = [7u8; 32];
+        assert!(!replay.seen(&victim, 1_000));
+        for round in 0..2u32 {
+            for at in 0..crate::proxy::REPLAY_KEYS as u32 {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&(round * 1_000_000 + at).to_be_bytes());
+                key[4] = 0xA5;
+                replay.seen(&key, 1_000);
+            }
+            assert!(
+                replay.seen(&victim, 1_000),
+                "a flood round {round} evicted a still-valid key"
+            );
+        }
+    }
+
+    #[test]
     fn a_mux_write_returns_the_chunks_it_accepted() {
         struct Flaky {
             calls: usize,

@@ -375,6 +375,9 @@ impl Webhook {
                     return Err("refuses an HTTPS-to-HTTP redirect".to_owned());
                 }
                 let same = same_origin(&url, &next);
+                if !same && crate::conn::host_is_local_literal(&next.host) {
+                    return Err("refuses a redirect to a local address".to_owned());
+                }
                 if self.socket.is_some() && !same {
                     return Err("refuses a Unix-socket redirect to another origin".to_owned());
                 }
@@ -1272,6 +1275,38 @@ mod tests {
             .expect("the second request arrives");
         assert!(first.starts_with("POST /hook HTTP/1.1\r\n"), "{first}");
         assert!(second.starts_with("GET /next HTTP/1.1\r\n"), "{second}");
+    }
+
+    #[test]
+    fn a_cross_origin_redirect_to_a_local_address_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("receiver");
+        let port = listener.local_addr().expect("address").port();
+        let internal = std::net::TcpListener::bind("127.0.0.1:0").expect("internal");
+        let internal_port = internal.local_addr().expect("address").port();
+        let (hit, received) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if internal.accept().is_ok() {
+                let _ = hit.send(());
+            }
+        });
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{internal_port}/probe\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(answer.as_bytes());
+        });
+        let webhook = notifier(&format!("http://127.0.0.1:{port}/hook"));
+        let error = webhook
+            .send("{}")
+            .expect_err("the local redirect is refused");
+        assert!(error.contains("local address"), "{error}");
+        assert!(
+            received.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the internal listener was contacted"
+        );
     }
 
     /// A receiver that answers one byte per second cannot buy a fresh budget for every read.

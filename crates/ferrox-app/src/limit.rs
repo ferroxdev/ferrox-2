@@ -19,10 +19,21 @@ impl Slots {
     }
 
     pub(crate) fn acquire(&self) -> Option<Slot<'_>> {
+        self.try_acquire().then_some(Slot(self))
+    }
+
+    /// A slot a spawned thread can own: the `Arc` keeps the counter alive past the join.
+    pub(crate) fn acquire_owned(self: &std::sync::Arc<Self>) -> Option<OwnedSlot> {
+        self.try_acquire().then(|| OwnedSlot {
+            slots: std::sync::Arc::clone(self),
+        })
+    }
+
+    fn try_acquire(&self) -> bool {
         let mut active = self.active.load(Ordering::Relaxed);
         loop {
             if active >= self.max {
-                return None;
+                return false;
             }
             match self.active.compare_exchange_weak(
                 active,
@@ -30,10 +41,20 @@ impl Slots {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Some(Slot(self)),
+                Ok(_) => return true,
                 Err(current) => active = current,
             }
         }
+    }
+}
+
+pub(crate) struct OwnedSlot {
+    slots: std::sync::Arc<Slots>,
+}
+
+impl Drop for OwnedSlot {
+    fn drop(&mut self) {
+        self.slots.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -46,6 +67,18 @@ impl Drop for Slot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_owned_slot_is_returned_when_its_thread_guard_drops() {
+        let slots = std::sync::Arc::new(Slots::new(1));
+        let held = slots.acquire_owned().expect("first");
+        assert!(slots.acquire_owned().is_none(), "the bound is the cap");
+        drop(held);
+        assert!(
+            slots.acquire_owned().is_some(),
+            "a dropped guard returns its slot"
+        );
+    }
 
     #[test]
     fn a_slot_is_refused_past_its_bound_and_returned_on_drop() {

@@ -450,7 +450,9 @@ fn sniff_http(
             let name = line[..colon].trim_ascii();
             let value = std::str::from_utf8(&line[colon + 1..]).ok().map(str::trim);
             if let (Ok(name), Some(value)) = (std::str::from_utf8(name), value) {
-                if let Some(attrs) = attrs.as_deref_mut() {
+                if let Some(attrs) = attrs.as_deref_mut()
+                    && attrs.len() < 128
+                {
                     set_attr(attrs, name, value);
                 }
                 if name.eq_ignore_ascii_case("host") {
@@ -1345,6 +1347,19 @@ mod tests {
             total = total.wrapping_add(host.map_or(0, |(_, host)| host.len()) + attrs.len());
         }
         total
+    }
+
+    #[test]
+    fn a_head_with_thousands_of_headers_collects_a_bounded_attribute_set() {
+        let head = http_head(6000);
+        let mut attrs = Vec::new();
+        let host = sniff_http(&head, Some(&mut attrs));
+        assert_eq!(host, Some(("http1", "edge.test".to_owned())));
+        assert!(
+            attrs.len() <= 130,
+            "attribute collection is capped, {} entries collected",
+            attrs.len()
+        );
     }
 
     #[test]

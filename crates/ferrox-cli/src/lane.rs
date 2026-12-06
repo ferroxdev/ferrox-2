@@ -259,6 +259,9 @@ pub fn kill(paths: &Paths, pid: u32) -> Result<(), String> {
         if wait_exit(pid, 30) {
             return Ok(());
         }
+        if !is_ferrox(paths, pid) {
+            return Err(not_ferrox(paths, pid));
+        }
         if unsafe { libc::kill(process, libc::SIGKILL) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -492,8 +495,7 @@ pub fn start(bin: &Path, paths: &Paths, debug: bool, vpn: bool) -> Result<u32, S
     };
     if sudo {
         authenticate_sudo()?;
-        write_private(&paths.pid_file, "")
-            .map_err(|error| format!("cannot prepare {}: {error}", paths.pid_file.display()))?;
+        let _ = std::fs::remove_file(&paths.pid_file);
     }
     let mut command = if sudo {
         sudo_command(&bin, paths, debug)
@@ -581,7 +583,7 @@ fn sudo_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
     command
         .arg("/bin/sh")
         .arg("-c")
-        .arg("echo $$ > \"$1\"; shift; exec \"$@\"")
+        .arg("set -C; echo $$ > \"$1\" || exit 1; shift; exec \"$@\"")
         .arg("ferrox-sudo")
         .arg(&paths.pid_file)
         .arg(bin)
@@ -600,8 +602,23 @@ fn sudo_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
 fn wait_pid_file(paths: &Paths, child: &mut std::process::Child) -> Result<u32, String> {
     for _ in 0..1200 {
         if let Some(pid) = pid(paths) {
+            if std::fs::symlink_metadata(&paths.pid_file)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(format!(
+                    "{} is a symlink; refusing to trust the pid it names",
+                    paths.pid_file.display()
+                ));
+            }
             if alive(pid) {
-                return Ok(pid);
+                match process_exe(pid) {
+                    Some(actual)
+                        if !recognises(&actual, &recorded_bin(paths), env_bin().as_deref()) =>
+                    {
+                        return Err(not_ferrox(paths, pid));
+                    }
+                    _ => return Ok(pid),
+                }
             }
             return Err(format!(
                 "the privileged app exited before it served (pid {pid}); the TUN device may be unavailable"
@@ -765,6 +782,15 @@ pub fn stop(paths: &Paths) -> Result<(), String> {
                 }
                 let _ = privileged_kill(pid, "-TERM");
                 if !wait_exit(pid, 30) {
+                    match privileged_is_ferrox(paths, pid) {
+                        Some(true) => {}
+                        Some(false) => return Err(not_ferrox(paths, pid)),
+                        None => {
+                            return Err(format!(
+                                "process {pid} cannot be confirmed as ferrox-app for SIGKILL; it was terminated but not killed. Run 'sudo kill -9 {pid}' if it still runs."
+                            ));
+                        }
+                    }
                     let _ = privileged_kill(pid, "-KILL");
                     if !wait_exit(pid, 10) {
                         return Err(format!(

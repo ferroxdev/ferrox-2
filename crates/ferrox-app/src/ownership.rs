@@ -31,7 +31,7 @@ pub(crate) fn hand_back(path: &std::path::Path) {
         return;
     };
     let _ = unsafe {
-        libc::chown(
+        libc::lchown(
             path.as_ptr(),
             uid as libc::uid_t,
             gid.map_or(libc::gid_t::MAX, |gid| gid as libc::gid_t),
