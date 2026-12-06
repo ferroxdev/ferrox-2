@@ -12,7 +12,6 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -49,26 +48,12 @@ class FerroxVpnService : VpnService() {
     private var retryAttempts = 0
     private var startId = 0
     private var wakeLock: PowerManager.WakeLock? = null
-    private var underlyingLost = false
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var unlockReceiver: BroadcastReceiver? = null
-
-    private val underlyingCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            onUnderlying(network)
-        }
-
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-            }
-        }
-
-        override fun onLost(network: Network) {
-            underlyingLost = true
-            runCatching { setUnderlyingNetworks(null) }
-        }
-    }
+    private var connectivity: ConnectivityManager? = null
+    private var networkWatch: ConnectivityManager.NetworkCallback? = null
+    private var anchor: Network? = null
+    private var reported: Network? = null
+    private var handover: Job? = null
 
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -92,19 +77,7 @@ class FerroxVpnService : VpnService() {
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
-        registerNetworkTracking()
         registerUnlockReceiver()
-    }
-
-    private fun registerNetworkTracking() {
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        runCatching {
-            getSystemService(ConnectivityManager::class.java)
-                ?.registerNetworkCallback(request, underlyingCallback)
-        }.onSuccess { networkCallback = underlyingCallback }
     }
 
     private fun registerUnlockReceiver() {
@@ -119,20 +92,6 @@ class FerroxVpnService : VpnService() {
                 androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
             )
         }.onSuccess { unlockReceiver = screenOnReceiver }
-    }
-
-    private fun onUnderlying(network: Network) {
-        if (tunnel != null) runCatching { setUnderlyingNetworks(arrayOf(network)) }
-        if (!underlyingLost || stopping || starting || tunnel == null) return
-        underlyingLost = false
-        if (!client.state.value.connection.isConnected) return
-        retryJob?.cancel()
-        retryJob = scope.launch {
-            delay(1_000)
-            if (!stopping && client.state.value.connection.isConnected) {
-                startVpn(replace = true)
-            }
-        }
     }
 
     private fun acquireWakeLock() {
@@ -206,12 +165,7 @@ class FerroxVpnService : VpnService() {
             closeTunnel()
         }
         releaseWakeLock()
-        networkCallback?.let {
-            runCatching {
-                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
-            }
-        }
-        networkCallback = null
+        unwatchNetworks()
         unlockReceiver?.let { runCatching { unregisterReceiver(it) } }
         unlockReceiver = null
         scope.cancel()
@@ -281,6 +235,9 @@ class FerroxVpnService : VpnService() {
             tunnel = descriptor
             client.reconnect(descriptor)
             observe()
+            watchNetworks()
+            reported?.let { runCatching { setUnderlyingNetworks(arrayOf(it)) } }
+            anchor = reported ?: connectivity?.activeNetwork
             startWatchdog?.cancel()
             startWatchdog = scope.launch {
                 var disconnectedPolls = 0
@@ -434,6 +391,92 @@ class FerroxVpnService : VpnService() {
         }
     }
 
+    private fun watchNetworks() {
+        if (networkWatch != null) return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scope.launch { consider(network) }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    scope.launch { consider(network) }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                scope.launch { lost(network) }
+            }
+        }
+        if (runCatching { manager.registerDefaultNetworkCallback(callback) }.isSuccess) {
+            connectivity = manager
+            networkWatch = callback
+            // The tunnel is already on the default network: report it without treating the start as a handover.
+            consider(manager.activeNetwork, restart = false)
+        }
+    }
+
+    /// Folds the validated default network into the tunnel, on Main where the service's own state lives: it becomes the underlying network, and a move off the network the tunnel was established on rebinds it once the new default has settled.
+    private fun consider(network: Network?, restart: Boolean = true) {
+        val manager = connectivity ?: return
+        if (network == null || manager.activeNetwork != network) return
+        val capabilities = manager.getNetworkCapabilities(network) ?: return
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+        if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+        if (reported != network) {
+            reported = network
+            if (tunnel != null) runCatching { setUnderlyingNetworks(arrayOf(network)) }
+        }
+        if (!restart || stopping || tunnel == null) return
+        if (client.state.value.connection !is ConnectionState.Connected) return
+        if (anchor == network) return
+        rebind()
+    }
+
+    /// The default network went away: drop it as the underlying one, and clear the anchor if it was the network the tunnel rode so a validated replacement rebinds.
+    private fun lost(network: Network) {
+        val manager = connectivity ?: return
+        if (reported == network) {
+            reported = null
+            if (tunnel != null) runCatching { setUnderlyingNetworks(null) }
+        }
+        if (anchor == network) {
+            anchor = null
+            handover?.cancel()
+            handover = null
+        }
+        val active = manager.activeNetwork
+        if (active != null && active != network) consider(active)
+    }
+
+    /// Settles the new default before rebuilding: a handover reports the network first, and the engine is restarted on it only once no further move arrives.
+    private fun rebind() {
+        handover?.cancel()
+        handover = scope.launch {
+            delay(HANDOVER_SETTLE_MS)
+            val manager = connectivity ?: return@launch
+            if (stopping || tunnel == null) return@launch
+            if (reported == null || manager.activeNetwork != reported) return@launch
+            if (anchor == reported) return@launch
+            if (client.state.value.connection !is ConnectionState.Connected) return@launch
+            startVpn(replace = true)
+        }
+    }
+
+    private fun unwatchNetworks() {
+        handover?.cancel()
+        handover = null
+        val manager = connectivity
+        if (manager != null) {
+            networkWatch?.let { runCatching { manager.unregisterNetworkCallback(it) } }
+        }
+        connectivity = null
+        networkWatch = null
+        anchor = null
+        reported = null
+    }
+
     private fun stopVpn() {
         if (stopping) return
         stopping = true
@@ -445,6 +488,7 @@ class FerroxVpnService : VpnService() {
         startWatchdog = null
         observing?.cancel()
         observing = null
+        unwatchNetworks()
         client.disconnect()
         closeTunnel()
         releaseWakeLock()
@@ -525,5 +569,6 @@ class FerroxVpnService : VpnService() {
         private const val CHANNEL_ID = "ferrox_vpn"
         private const val NOTIFICATION_ID = 7
         private const val MAX_RESTARTS = 3
+        private const val HANDOVER_SETTLE_MS = 500L
     }
 }

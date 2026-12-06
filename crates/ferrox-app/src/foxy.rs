@@ -16,6 +16,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const EDGE_ATTEMPTS: usize = 8;
 const EDGE_BACKOFF_MS: u64 = 250;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long an h2 session may carry no frame before the client proves the peer still reaches it: `FoxyVPN`'s 15 s keep-alive period.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+/// How long a PING may go unanswered before the session is retired: above the probe period so one lost frame is not fatal, and below the 30 s `FoxyVPN` lets a lane idle, so a connection a handover took away is not lent again.
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_FRAME: usize = frames::MAX_FRAME as usize;
 const MAX_HEAD: usize = 8_192;
 /// The head walk's window, the size the byte walk pre-sized its buffer to: one read of it takes a status line and its empty line, and a wider window would only divert more of the tunnel's first bytes into the tail they are carried in.
@@ -899,6 +903,7 @@ fn open_session(dial: &FoxyDial) -> Result<Arc<Session>, Failure> {
             next_stream: 1,
             streams: std::collections::HashMap::new(),
             frame: FrameState::default(),
+            keepalive: Keepalive::new(),
             out: Vec::new(),
             scratch: Vec::new(),
             gone: false,
@@ -1338,6 +1343,8 @@ struct SessionInner {
     streams: std::collections::HashMap<u32, Stream>,
     /// The frame in flight off the wire, and the stream it belongs to.
     frame: FrameState,
+    /// The connection's idle probe: a quiet session PINGs the edge and retires itself when the ACK never comes.
+    keepalive: Keepalive,
     /// The body of a frame off the wire: a frame that cannot go straight into its caller's buffer stages here, and a read that stops mid-body leaves the arrived bytes here for the next read to resume.
     out: Vec<u8>,
     /// The frames this session writes outside a read — a CONNECT request and a credit grant — reused so a relay allocates nothing per frame, and kept apart from `out` so a write cannot overwrite a payload a paused read is still holding.
@@ -1354,11 +1361,12 @@ struct SessionInner {
     quantum: Duration,
 }
 
-/// Why a session stopped: a frame the lane could not read, or the edge's `GOAWAY`.
+/// Why a session stopped: a frame the lane could not read, the edge's `GOAWAY`, or an idle probe the edge never answered.
 #[derive(Clone, Copy)]
 enum Terminal {
     Malformed,
     GoAway,
+    Keepalive,
 }
 
 impl Terminal {
@@ -1367,7 +1375,9 @@ impl Terminal {
             Self::Malformed => {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed h2 frame")
             }
-            Self::GoAway => std::io::Error::from(std::io::ErrorKind::ConnectionAborted),
+            Self::GoAway | Self::Keepalive => {
+                std::io::Error::from(std::io::ErrorKind::ConnectionAborted)
+            }
         }
     }
 }
@@ -1377,6 +1387,42 @@ impl SessionInner {
     fn fail(&mut self, why: Terminal) {
         self.gone = true;
         self.terminal.get_or_insert(why);
+    }
+
+    /// Spends an idle read timeout on the connection's own clock: folds the frames that arrived since the last sample into `last_rx`, clears a PING an answer caught, and sends a fresh PING or retires the session. A lane with traffic never reads the clock for this, and any other read error is ignored.
+    fn keepalive_tick(&mut self, error: &std::io::Error) {
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            return;
+        }
+        let now = Instant::now();
+        if self.keepalive.saw_frame {
+            self.keepalive.saw_frame = false;
+            self.keepalive.last_rx = now;
+        }
+        if let Some(at) = self.keepalive.ping_at {
+            // A frame that arrived after the PING proves the peer alive even if its ACK is still in flight. Strict: the tick that sends the PING also samples the clock, and equality is not a frame.
+            if self.keepalive.last_rx > at {
+                self.keepalive.ping_at = None;
+            } else if now.duration_since(at) >= self.keepalive.timeout {
+                self.fail(Terminal::Keepalive);
+                return;
+            }
+        }
+        if self.keepalive.ping_at.is_none()
+            && now.duration_since(self.keepalive.last_rx) >= self.keepalive.idle
+        {
+            let ping = [0u8; 8];
+            let written = write_scratch(self, |out| h2_frame(frames::PING, 0, 0, &ping, out))
+                .and_then(|()| self.tls.flush());
+            if written.is_err() {
+                self.fail(Terminal::Keepalive);
+                return;
+            }
+            self.keepalive.ping_at = Some(now);
+        }
     }
 }
 
@@ -1471,6 +1517,27 @@ struct FrameState {
     delivered: u32,
     /// The stream the frame in flight belongs to: a session's socket carries many streams, and the bytes on it belong to the frame that named one.
     stream: u32,
+}
+
+/// What a quiet session owes the peer and itself: the last time a frame arrived, the PING that is waiting for its ACK, and whether a frame has arrived since the last clock sample. The sample is taken only on a read timeout, so a busy lane never reads the clock.
+struct Keepalive {
+    last_rx: Instant,
+    ping_at: Option<Instant>,
+    saw_frame: bool,
+    idle: Duration,
+    timeout: Duration,
+}
+
+impl Keepalive {
+    fn new() -> Self {
+        Self {
+            last_rx: Instant::now(),
+            ping_at: None,
+            saw_frame: false,
+            idle: KEEPALIVE_IDLE,
+            timeout: KEEPALIVE_TIMEOUT,
+        }
+    }
 }
 
 /// Fills `buf` from `at` on, leaving `at` where the wire stopped: a timeout mid-buffer is a pause the next call resumes, and only a closed stream ends it.
@@ -1788,11 +1855,13 @@ impl Tls2 {
             match read_frame(tls, frame, &mut payload, dst, stream) {
                 Ok(read) => read,
                 Err(error) => {
+                    inner.keepalive_tick(&error);
                     inner.out = payload;
                     return Err(error);
                 }
             }
         };
+        inner.keepalive.saw_frame = true;
         // A SETTINGS is applied and answered, a PING is echoed, and a push is refused, on whichever stream's read took the frame: all belong to the connection, not to the flow that happened to read them.
         match frames::h2_routed(frame, &payload) {
             // A status for a stream that is still opening belongs to that stream, wherever the read that took it was: a lane that dropped it would leave the flow that owns it waiting for a frame it already saw.
@@ -1856,6 +1925,10 @@ impl Tls2 {
                 let _ = write_scratch(inner, |out| {
                     h2_frame(frames::PING, 0x1, 0, ping, out);
                 });
+            }
+            // The edge answered our idle probe: the session is alive without a PING outstanding.
+            frames::H2Routed::Ping { ack: true, .. } => {
+                inner.keepalive.ping_at = None;
             }
             // HTTP/2 8.2: a push is refused on the stream it promises, with `REFUSED_STREAM` — the only stream the lane answers that is not the one it opened.
             frames::H2Routed::Push { promised } => {
@@ -6548,6 +6621,79 @@ pub(crate) mod loopback {
         assert_eq!(back, sent);
     }
 
+    /// What a quiet edge answers a probe with: an ACK keeps the session, silence retires it, and a connection-level frame proves the peer alive just as an ACK does.
+    enum ProbeReply {
+        Ack,
+        Silent,
+        Settings,
+    }
+
+    /// An edge that answers the CONNECT and then goes quiet, counting the PINGs the lane sends and replying as `reply` says, so the lane's retirement of a dead session and its survival of a live one are both reachable.
+    fn quiet_h2_edge(
+        listener: Listener,
+        server: ferrox_core::tls::TlsServerConfig,
+        reply: ProbeReply,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let pings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&pings);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                let Ok(mut tls) =
+                    ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
+                else {
+                    continue;
+                };
+                if tls.handshake().is_err() {
+                    continue;
+                }
+                let mut preface = vec![0u8; frames::PREFACE.len()];
+                if !read_exact_poll(&mut tls, &mut preface) || preface != frames::PREFACE {
+                    continue;
+                }
+                let mut settings = Vec::new();
+                h2_frame(frames::SETTINGS, 0x1, 0, &[], &mut settings);
+                tls.write_all(&settings).ok();
+                loop {
+                    let mut header = [0u8; frames::H2_HEADER];
+                    if !read_exact_poll(&mut tls, &mut header) {
+                        break;
+                    }
+                    let Some(frame) = frames::H2Frame::parse(&header) else {
+                        break;
+                    };
+                    let mut payload = vec![0u8; frame.length as usize];
+                    if !read_exact_poll(&mut tls, &mut payload) {
+                        break;
+                    }
+                    let mut out = Vec::new();
+                    match frame.kind {
+                        frames::HEADERS => {
+                            h2_frame(frames::HEADERS, 0x4, frame.stream, &[0x88], &mut out);
+                        }
+                        frames::PING if frame.flags & 0x1 == 0 => {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            match reply {
+                                ProbeReply::Ack => {
+                                    h2_frame(frames::PING, 0x1, 0, &payload, &mut out);
+                                }
+                                ProbeReply::Settings => {
+                                    h2_frame(frames::SETTINGS, 0, 0, &[], &mut out);
+                                }
+                                ProbeReply::Silent => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !out.is_empty() && tls.write_all(&out).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        pings
+    }
+
     /// The edge side of a session that outlives its streams: a status on every CONNECT, an echo on the stream it arrived on, and an end for a stream the lane ends.
     fn h2_session_edge(
         listener: Listener,
@@ -6688,6 +6834,138 @@ pub(crate) mod loopback {
         second.read_exact(&mut back_two).expect("reads the second");
         assert_eq!(back_one, one, "the first flow got its own bytes");
         assert_eq!(back_two, two, "the second flow got its own bytes");
+    }
+
+    /// A quiet lane proves the edge is still on the far side instead of sitting silent until a write fails: the idle clock sends a PING, and the answer keeps the session.
+    #[test]
+    fn a_quiet_lane_pings_the_edge() {
+        use std::sync::atomic::Ordering;
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let pings = quiet_h2_edge(listener, server, ProbeReply::Ack);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "quiet.test:80", None).expect("opens");
+        let Tunnel::H2(lane) = &mut tunnel else {
+            panic!("an h2 lane");
+        };
+        lane.set_read_quantum(Duration::from_millis(10))
+            .expect("bounds one read");
+        {
+            let mut inner = lane.test_inner();
+            inner.keepalive.idle = Duration::ZERO;
+            inner.keepalive.timeout = Duration::from_millis(500);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 1];
+        while pings.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lane never pinged the quiet edge"
+            );
+            match lane.read(&mut buf) {
+                Ok(_) => panic!("the edge sent bytes it never had"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("the lane broke before it pinged: {error}"),
+            }
+        }
+        assert!(
+            !lane.test_inner().gone,
+            "an answered ping keeps the session in the pool"
+        );
+    }
+
+    /// An unanswered PING is a connection a handover took away: the lane retires it instead of lending a dead session to the next flow.
+    #[test]
+    fn an_unanswered_ping_retires_the_session() {
+        use std::sync::atomic::Ordering;
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let pings = quiet_h2_edge(listener, server, ProbeReply::Silent);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "dead.test:80", None).expect("opens");
+        let Tunnel::H2(lane) = &mut tunnel else {
+            panic!("an h2 lane");
+        };
+        lane.set_read_quantum(Duration::from_millis(10))
+            .expect("bounds one read");
+        {
+            let mut inner = lane.test_inner();
+            inner.keepalive.idle = Duration::ZERO;
+            inner.keepalive.timeout = Duration::from_millis(40);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 1];
+        let error = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lane never retired a session the edge stopped answering"
+            );
+            match lane.read(&mut buf) {
+                Ok(_) => panic!("the edge sent bytes it never had"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert_eq!(
+            pings.load(Ordering::SeqCst),
+            1,
+            "one probe is outstanding when the answer never comes"
+        );
+        assert!(lane.test_inner().gone, "the dead session left the pool");
+    }
+
+    /// A connection-level frame that arrives after the probe proves the peer alive even when no ACK does: any later frame clears the outstanding PING, so the session is not retired while the edge still talks on it.
+    #[test]
+    fn a_frame_after_the_ping_keeps_the_session() {
+        use std::sync::atomic::Ordering;
+        let (roots, server) = minted(b"h2");
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let pings = quiet_h2_edge(listener, server, ProbeReply::Settings);
+        let dial = dial_for(roots, port, Carrier::H2, foxy::pin::Pins::default());
+        let mut tunnel = Tunnel::open(&dial, "settings.test:80", None).expect("opens");
+        let Tunnel::H2(lane) = &mut tunnel else {
+            panic!("an h2 lane");
+        };
+        lane.set_read_quantum(Duration::from_millis(10))
+            .expect("bounds one read");
+        {
+            let mut inner = lane.test_inner();
+            inner.keepalive.idle = Duration::ZERO;
+            inner.keepalive.timeout = Duration::from_millis(500);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut buf = [0u8; 1];
+        while pings.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lane stopped probing a session that kept answering"
+            );
+            match lane.read(&mut buf) {
+                Ok(_) => panic!("the edge sent bytes it never had"),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("the lane broke while frames kept arriving: {error}"),
+            }
+        }
+        assert!(
+            !lane.test_inner().gone,
+            "a frame after the probe keeps the session in the pool"
+        );
     }
 
     /// A session that broke is an error, not a clean end: a lane that already got its last bytes still finishes cleanly, and a lane that did not gets the reason.
