@@ -104,16 +104,12 @@ fn parse_item(item: &Json) -> Option<Item> {
         None | Some(Json::Null) => Range::ordered(0, 0),
         Some(value) => int32_range(value)?,
     };
-    let kind = item
-        .get("type")
-        .and_then(Json::as_str)
-        .unwrap_or("")
-        .to_lowercase();
+    let kind = item.get("type").and_then(Json::as_str).unwrap_or("");
     let packet = item.get("packet");
     if packet.is_some() && rand.high > 0 {
         return None;
     }
-    if kind == "exp" {
+    if kind.eq_ignore_ascii_case("exp") {
         let exp = packet.and_then(Json::as_str)?;
         return Some(Item {
             segments: parse_exp(exp)?,
@@ -132,7 +128,7 @@ fn parse_item(item: &Json) -> Option<Item> {
     }
     Some(Item {
         segments: Vec::new(),
-        packet: parse_bytes(packet, &kind)?,
+        packet: parse_bytes(packet, kind)?,
         rand,
         rand_range,
         delay,
@@ -140,8 +136,8 @@ fn parse_item(item: &Json) -> Option<Item> {
 }
 
 fn parse_bytes(packet: Option<&Json>, kind: &str) -> Option<Vec<u8>> {
-    match kind {
-        "" | "array" => match packet {
+    if kind.is_empty() || kind.eq_ignore_ascii_case("array") {
+        return match packet {
             None | Some(Json::Null) => Some(Vec::new()),
             Some(Json::Str(text)) => decode_base64(text),
             Some(Json::Arr(items)) => items
@@ -152,26 +148,39 @@ fn parse_bytes(packet: Option<&Json>, kind: &str) -> Option<Vec<u8>> {
                 })
                 .collect(),
             Some(_) => None,
-        },
-        "str" => match packet {
+        };
+    }
+    if kind.eq_ignore_ascii_case("str") {
+        return match packet {
             Some(Json::Null) => Some(Vec::new()),
             packet => packet
                 .and_then(Json::as_str)
                 .map(|text| text.as_bytes().to_vec()),
-        },
-        "hex" => match packet {
+        };
+    }
+    if kind.eq_ignore_ascii_case("hex") {
+        return match packet {
             Some(Json::Null) => Some(Vec::new()),
             packet => packet.and_then(Json::as_str).and_then(decode_hex),
-        },
-        "base64" => match packet {
+        };
+    }
+    if kind.eq_ignore_ascii_case("base64") {
+        return match packet {
             Some(Json::Null) => Some(Vec::new()),
             packet => packet.and_then(Json::as_str).and_then(decode_base64),
-        },
-        _ => None,
+        };
     }
+    None
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.as_bytes().contains(&b'+') {
+        return ferrox_core::hex::decode(text.as_bytes());
+    }
+    decode_hex_with_plus(text)
+}
+
+fn decode_hex_with_plus(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
@@ -222,10 +231,21 @@ fn range_bounds(text: &str) -> Option<(i64, i64)> {
     Some((i64::from(range.0 as i32), i64::from(range.1 as i32)))
 }
 
+fn exp_pattern() -> Option<&'static regex::Regex> {
+    static PATTERN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            regex::Regex::new(r"<[ \t\n\x0c\r]*([a-z]+)(?:[ \t\n\x0c\r]+([^>]*?))?[ \t\n\x0c\r]*>")
+                .ok()
+        })
+        .as_ref()
+}
+
 fn parse_exp(exp: &str) -> Option<Vec<NoiseSegment>> {
-    let pattern =
-        regex::Regex::new(r"<[ \t\n\x0c\r]*([a-z]+)(?:[ \t\n\x0c\r]+([^>]*?))?[ \t\n\x0c\r]*>")
-            .ok()?;
+    parse_exp_with(exp_pattern()?, exp)
+}
+
+fn parse_exp_with(pattern: &regex::Regex, exp: &str) -> Option<Vec<NoiseSegment>> {
     let mut segments = Vec::new();
     let mut last = 0;
     for found in pattern.find_iter(exp) {
@@ -262,15 +282,20 @@ fn segment(key: &str, arg: &str) -> Option<NoiseSegment> {
     };
     match key {
         "b" => {
-            let hex = arg.split_whitespace().collect::<String>();
-            let hex = hex.strip_prefix("0x").map(str::to_owned).unwrap_or(hex);
-            let hex = hex.strip_prefix("0X").map(str::to_owned).unwrap_or(hex);
+            let mut hex = String::with_capacity(arg.len());
+            for character in arg.chars() {
+                if !character.is_whitespace() {
+                    hex.push(character);
+                }
+            }
+            let hex = hex.strip_prefix("0x").unwrap_or(&hex);
+            let hex = hex.strip_prefix("0X").unwrap_or(hex);
             if hex.is_empty() {
                 return None;
             }
             Some(NoiseSegment {
                 kind: SegmentKind::Bytes,
-                bytes: decode_hex(&hex)?,
+                bytes: decode_hex(hex)?,
                 size: Range::ordered(0, 0),
             })
         }
@@ -1155,5 +1180,160 @@ end
     #[test]
     fn an_unknown_item_type_is_refused() {
         assert!(parse(Some(&json(r#"{"noise":[{"type":"nope"}]}"#))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod math_more_cost {
+    use super::*;
+
+    #[inline(never)]
+    fn hex_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(decode_hex(std::hint::black_box(text)))
+                    .map_or(0, |bytes| bytes.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hex_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(decode_hex_with_plus(std::hint::black_box(text)))
+                    .map_or(0, |bytes| bytes.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_hex_packet_costs_the_table() {
+        let text = "0d0a".repeat(256);
+        assert_eq!(hex_fast(&text, 8), hex_old(&text, 8));
+        assert_eq!(decode_hex(&text), decode_hex_with_plus(&text));
+        assert_eq!(decode_hex("+1"), decode_hex_with_plus("+1"));
+    }
+
+    const PATTERN: &str = r"<[ \t\n\x0c\r]*([a-z]+)(?:[ \t\n\x0c\r]+([^>]*?))?[ \t\n\x0c\r]*>";
+
+    #[inline(never)]
+    fn expression_fast(exp: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(parse_exp(std::hint::black_box(exp)))
+                    .map_or(0, |segments| segments.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    #[allow(clippy::regex_creation_in_loops)]
+    fn expression_old(exp: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let pattern = regex::Regex::new(PATTERN).expect("pattern");
+            total = total.wrapping_add(
+                std::hint::black_box(parse_exp_with(&pattern, std::hint::black_box(exp)))
+                    .map_or(0, |segments| segments.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_expression_costs_one_pattern_build() {
+        let exp = "<b 0d0a><r 4-4><t><c><rc 2-3>";
+        assert_eq!(expression_fast(exp, 8), expression_old(exp, 8));
+        assert_eq!(parse_exp(exp), parse_exp_with(exp_pattern().unwrap(), exp));
+    }
+
+    #[inline(never)]
+    fn type_fast(kind: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let kind = std::hint::black_box(kind);
+            total += usize::from(kind.eq_ignore_ascii_case("exp"))
+                + usize::from(kind.eq_ignore_ascii_case("array"))
+                + usize::from(kind.eq_ignore_ascii_case("str"))
+                + usize::from(kind.eq_ignore_ascii_case("hex"))
+                + usize::from(kind.eq_ignore_ascii_case("base64"));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn type_old(kind: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let kind = std::hint::black_box(kind).to_lowercase();
+            total += usize::from(kind == "exp")
+                + usize::from(kind == "array")
+                + usize::from(kind == "str")
+                + usize::from(kind == "hex")
+                + usize::from(kind == "base64");
+        }
+        total
+    }
+
+    #[test]
+    fn the_item_type_costs_no_fold() {
+        for kind in ["EXP", "Array", "STR", "Hex", "BASE64", "other"] {
+            assert_eq!(type_fast(kind, 8), type_old(kind, 8));
+        }
+    }
+
+    fn segment_old(arg: &str) -> Option<NoiseSegment> {
+        let hex = arg.split_whitespace().collect::<String>();
+        let hex = hex.strip_prefix("0x").map(str::to_owned).unwrap_or(hex);
+        let hex = hex.strip_prefix("0X").map(str::to_owned).unwrap_or(hex);
+        if hex.is_empty() {
+            return None;
+        }
+        Some(NoiseSegment {
+            kind: SegmentKind::Bytes,
+            bytes: decode_hex_with_plus(&hex)?,
+            size: Range::ordered(0, 0),
+        })
+    }
+
+    #[inline(never)]
+    fn segment_fast(arg: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(segment("b", std::hint::black_box(arg)))
+                    .map_or(0, |segment| segment.bytes.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn segment_slow(arg: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(segment_old(std::hint::black_box(arg)))
+                    .map_or(0, |segment| segment.bytes.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_hex_segment_costs_one_filtered_string() {
+        let mut arg = String::from("0x");
+        for _ in 0..128 {
+            arg.push_str("0d 0a ");
+        }
+        assert_eq!(segment_fast(&arg, 8), segment_slow(&arg, 8));
+        assert_eq!(segment("b", &arg), segment_old(&arg));
     }
 }

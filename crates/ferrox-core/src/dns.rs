@@ -1016,7 +1016,8 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
     }
     let mut records = Vec::new();
     for _ in 0..answers {
-        let owner = read_wire_name(msg, &mut at)?.to_ascii_lowercase();
+        let mut owner = read_wire_name(msg, &mut at)?;
+        owner.make_ascii_lowercase();
         let kind = read_u16(msg, at)?;
         let class = read_u16(msg, at.checked_add(2)?)?;
         let ttl = read_u32(msg, at.checked_add(4)?)?;
@@ -1081,7 +1082,7 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
 
 /// The name at `*at`, following compression pointers the way `skip_wire_name` validates them, joined with dots and without a trailing dot.
 fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
-    let mut labels: Vec<String> = Vec::new();
+    let mut name = String::new();
     let mut cursor = *at;
     let mut after = None;
     let mut pointers = 0u32;
@@ -1107,13 +1108,16 @@ fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
         let span = usize::from(start);
         if span == 0 {
             *at = after.unwrap_or(cursor + 1);
-            return Some(labels.join("."));
+            return Some(name);
         }
         let end = cursor.checked_add(span + 1)?;
         if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
             return None;
         }
-        labels.push(String::from_utf8_lossy(&msg[cursor + 1..end]).into_owned());
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&String::from_utf8_lossy(&msg[cursor + 1..end]));
         cursor = end;
     }
 }
@@ -1132,7 +1136,8 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
     }
     let mut records: Vec<(String, u16, usize)> = Vec::new();
     for _ in 0..answers {
-        let owner = read_wire_name(msg, &mut at)?.to_ascii_lowercase();
+        let mut owner = read_wire_name(msg, &mut at)?;
+        owner.make_ascii_lowercase();
         let kind = read_u16(msg, at)?;
         let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
         let start = at.checked_add(10)?;
@@ -1140,26 +1145,33 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
         records.push((owner, kind, start));
         at = end;
     }
+    let mut cnames: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (index, (owner, kind, _)) in records.iter().enumerate() {
+        if *kind == 5 {
+            cnames.entry(owner.as_str()).or_default().push(index);
+        }
+    }
     let queried = String::from_utf8_lossy(queried)
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let mut reachable: std::collections::HashSet<String> = std::iter::once(queried).collect();
-    loop {
-        let mut grown = false;
-        for (owner, kind, start) in &records {
-            if *kind != 5 || !reachable.contains(owner) {
-                continue;
-            }
-            let mut cursor = *start;
-            let target = read_wire_name(msg, &mut cursor)?.to_ascii_lowercase();
-            if reachable.insert(target) {
-                grown = true;
-            }
+    let mut reachable = std::collections::HashSet::new();
+    let mut pending = vec![queried];
+    while let Some(owner) = pending.pop() {
+        if !reachable.insert(owner.clone()) {
+            continue;
         }
-        if !grown {
-            return Some(reachable);
+        if let Some(indices) = cnames.get(owner.as_str()) {
+            for &index in indices {
+                let mut cursor = records[index].2;
+                let mut target = read_wire_name(msg, &mut cursor)?;
+                target.make_ascii_lowercase();
+                if !reachable.contains(target.as_str()) {
+                    pending.push(target);
+                }
+            }
         }
     }
+    Some(reachable)
 }
 
 #[cfg(test)]
@@ -1374,5 +1386,209 @@ mod action_cost {
         for name in ["direct", "DROP", "Return", "hijack", "other"] {
             assert_eq!(fast(name, 4), old(name, 4));
         }
+    }
+}
+
+#[cfg(test)]
+mod math_more_cost {
+    use super::*;
+
+    fn read_wire_name_old(msg: &[u8], at: &mut usize) -> Option<String> {
+        let mut labels: Vec<String> = Vec::new();
+        let mut cursor = *at;
+        let mut after = None;
+        let mut pointers = 0u32;
+        loop {
+            let start = *msg.get(cursor)?;
+            if start & POINTER_HIGH == POINTER_HIGH {
+                let low = *msg.get(cursor.checked_add(1)?)?;
+                pointers += 1;
+                if pointers > POINTERS_MAX {
+                    return None;
+                }
+                after.get_or_insert(cursor + 2);
+                let target = (((start & 0x3F) as usize) << 8) | usize::from(low);
+                if target >= msg.len() {
+                    return None;
+                }
+                cursor = target;
+                continue;
+            }
+            if start & 0x3F != start {
+                return None;
+            }
+            let span = usize::from(start);
+            if span == 0 {
+                *at = after.unwrap_or(cursor + 1);
+                return Some(labels.join("."));
+            }
+            let end = cursor.checked_add(span + 1)?;
+            if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
+                return None;
+            }
+            labels.push(String::from_utf8_lossy(&msg[cursor + 1..end]).into_owned());
+            cursor = end;
+        }
+    }
+
+    fn push_name(out: &mut Vec<u8>, label: &str) {
+        out.push(u8::try_from(label.len()).expect("label"));
+        out.extend_from_slice(label.as_bytes());
+        out.push(4);
+        out.extend_from_slice(b"test");
+        out.push(0);
+    }
+
+    fn labelled_name() -> Vec<u8> {
+        let mut msg = Vec::new();
+        for _ in 0..16 {
+            msg.push(6);
+            msg.extend_from_slice(b"labels");
+        }
+        msg.push(0);
+        msg
+    }
+
+    #[inline(never)]
+    fn name_fast(msg: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut at = 0;
+            total = total.wrapping_add(
+                std::hint::black_box(read_wire_name(std::hint::black_box(msg), &mut at))
+                    .map_or(0, |name| name.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn name_old(msg: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut at = 0;
+            total = total.wrapping_add(
+                std::hint::black_box(read_wire_name_old(std::hint::black_box(msg), &mut at))
+                    .map_or(0, |name| name.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_wire_name_costs_one_string() {
+        let msg = labelled_name();
+        assert_eq!(name_fast(&msg, 8), name_old(&msg, 8));
+        let mut fast_at = 0;
+        let mut old_at = 0;
+        assert_eq!(
+            read_wire_name(&msg, &mut fast_at),
+            read_wire_name_old(&msg, &mut old_at)
+        );
+        assert_eq!(fast_at, old_at);
+    }
+
+    fn fanout(answers: usize) -> Vec<u8> {
+        let mut msg = vec![0u8, 1, 0x81, 0x80, 0, 1];
+        msg.extend_from_slice(&(answers as u16).to_be_bytes());
+        msg.extend_from_slice(&[0, 0, 0, 0]);
+        push_name(&mut msg, "n0");
+        msg.extend_from_slice(&[0, 1, 0, 1]);
+        for index in 0..answers {
+            push_name(&mut msg, "n0");
+            msg.extend_from_slice(&[0, 5, 0, 1]);
+            msg.extend_from_slice(&60u32.to_be_bytes());
+            let mut rdata = Vec::new();
+            push_name(&mut rdata, &format!("t{index}"));
+            msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            msg.extend_from_slice(&rdata);
+        }
+        msg
+    }
+
+    fn reachable_old(msg: &[u8], queried: &[u8]) -> Option<std::collections::HashSet<String>> {
+        if msg.len() < HEADER {
+            return None;
+        }
+        let questions = usize::from(u16::from_be_bytes([msg[4], msg[5]]));
+        let answers = usize::from(u16::from_be_bytes([msg[6], msg[7]]));
+        let mut at = HEADER;
+        for _ in 0..questions {
+            skip_wire_name(msg, &mut at)?;
+            at = at.checked_add(4).filter(|end| *end <= msg.len())?;
+        }
+        let mut records: Vec<(String, u16, usize)> = Vec::new();
+        for _ in 0..answers {
+            let owner = read_wire_name(msg, &mut at)?.to_ascii_lowercase();
+            let kind = read_u16(msg, at)?;
+            let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
+            let start = at.checked_add(10)?;
+            let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
+            records.push((owner, kind, start));
+            at = end;
+        }
+        let queried = String::from_utf8_lossy(queried)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let mut reachable: std::collections::HashSet<String> = std::iter::once(queried).collect();
+        loop {
+            let mut grown = false;
+            for (owner, kind, start) in &records {
+                if *kind != 5 || !reachable.contains(owner) {
+                    continue;
+                }
+                let mut cursor = *start;
+                let target = read_wire_name(msg, &mut cursor)?.to_ascii_lowercase();
+                if reachable.insert(target) {
+                    grown = true;
+                }
+            }
+            if !grown {
+                return Some(reachable);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn reachable_fast(msg: &[u8], queried: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(reachable_owners(
+                    std::hint::black_box(msg),
+                    std::hint::black_box(queried),
+                ))
+                .map_or(0, |names| names.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn reachable_slow(msg: &[u8], queried: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                std::hint::black_box(reachable_old(
+                    std::hint::black_box(msg),
+                    std::hint::black_box(queried),
+                ))
+                .map_or(0, |names| names.len()),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_reachable_fanout_costs_one_pass() {
+        let msg = fanout(64);
+        assert_eq!(
+            reachable_fast(&msg, b"n0.test", 4),
+            reachable_slow(&msg, b"n0.test", 4)
+        );
+        assert_eq!(
+            reachable_owners(&msg, b"n0.test"),
+            reachable_old(&msg, b"n0.test")
+        );
     }
 }

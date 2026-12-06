@@ -637,3 +637,25 @@ naive  naive::tests::a_uot_frame_lands_in_the_reused_buffer  ferrox_app::naive::
 naive  naive::tests::a_uot_frame_lands_in_the_reused_buffer  ferrox_app::naive::tests::uot_frame_old
 naive  naive::tests::a_uot_payload_is_sent_where_it_lies  ferrox_app::naive::tests::uot_borrow_fast
 naive  naive::tests::a_uot_payload_is_sent_where_it_lies  ferrox_app::naive::tests::uot_borrow_old
+
+# math-more: finalmask parsing, DNS wire names, protobuf varints, fronting regexes, and resolver entropy.
+obfs-evasion  noise::math_more_cost::the_hex_packet_costs_the_table  ferrox_app::noise::math_more_cost::hex_fast
+obfs-evasion  noise::math_more_cost::the_hex_packet_costs_the_table  ferrox_app::noise::math_more_cost::hex_old
+obfs-evasion  noise::math_more_cost::the_expression_costs_one_pattern_build  ferrox_app::noise::math_more_cost::expression_fast
+obfs-evasion  noise::math_more_cost::the_expression_costs_one_pattern_build  ferrox_app::noise::math_more_cost::expression_old
+obfs-evasion  noise::math_more_cost::the_item_type_costs_no_fold  ferrox_app::noise::math_more_cost::type_fast
+obfs-evasion  noise::math_more_cost::the_item_type_costs_no_fold  ferrox_app::noise::math_more_cost::type_old
+obfs-evasion  noise::math_more_cost::the_hex_segment_costs_one_filtered_string  ferrox_app::noise::math_more_cost::segment_fast
+obfs-evasion  noise::math_more_cost::the_hex_segment_costs_one_filtered_string  ferrox_app::noise::math_more_cost::segment_slow
+dns-outbound  dns::math_more_cost::the_wire_name_costs_one_string  ferrox_core::dns::math_more_cost::name_fast
+dns-outbound  dns::math_more_cost::the_wire_name_costs_one_string  ferrox_core::dns::math_more_cost::name_old
+dns-outbound  dns::math_more_cost::the_reachable_fanout_costs_one_pass  ferrox_core::dns::math_more_cost::reachable_fast
+dns-outbound  dns::math_more_cost::the_reachable_fanout_costs_one_pass  ferrox_core::dns::math_more_cost::reachable_slow
+engine-config  xray_pb::varint_cost::the_two_byte_varint_costs_one_branch  ferrox_app::xray_pb::varint_cost::two_fast
+engine-config  xray_pb::varint_cost::the_two_byte_varint_costs_one_branch  ferrox_app::xray_pb::varint_cost::two_old
+carrier-psiphon  psiphon::math_more_cost::the_static_fronting_regex_costs_one_build  ferrox_app::psiphon::math_more_cost::fast
+carrier-psiphon  psiphon::math_more_cost::the_static_fronting_regex_costs_one_build  ferrox_app::psiphon::math_more_cost::old
+engine-dns  dnsapp::math_more_cost::the_request_ids_draw_once_per_buffer  ferrox_app::dnsapp::math_more_cost::ids_fast
+engine-dns  dnsapp::math_more_cost::the_request_ids_draw_once_per_buffer  ferrox_app::dnsapp::math_more_cost::ids_old
+engine-dns  dnsapp::math_more_cost::the_doh_padding_draws_once_per_buffer  ferrox_app::dnsapp::math_more_cost::padding_fast
+engine-dns  dnsapp::math_more_cost::the_doh_padding_draws_once_per_buffer  ferrox_app::dnsapp::math_more_cost::padding_old

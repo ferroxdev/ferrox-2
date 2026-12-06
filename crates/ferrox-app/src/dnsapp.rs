@@ -2056,22 +2056,52 @@ fn system_hosts() -> Result<Vec<HostRule>, String> {
     Ok(rules)
 }
 
+struct RequestIds {
+    bytes: [u8; 512],
+    next: usize,
+}
+
+impl RequestIds {
+    const fn new() -> Self {
+        Self {
+            bytes: [0u8; 512],
+            next: 512,
+        }
+    }
+}
+
+thread_local! {
+    static REQUEST_IDS: std::cell::RefCell<RequestIds> = const { std::cell::RefCell::new(RequestIds::new()) };
+}
+
+fn random_u16() -> Option<u16> {
+    REQUEST_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        if ids.next == ids.bytes.len() {
+            getrandom::fill(&mut ids.bytes).ok()?;
+            ids.next = 0;
+        }
+        let at = ids.next;
+        ids.next += 2;
+        Some(u16::from_be_bytes([ids.bytes[at], ids.bytes[at + 1]]))
+    })
+}
+
 /// A transaction id an off-path sender cannot predict: the sequential counter was knowable after one triggered lookup, leaving the source port as the only spoofing barrier. Zero is avoided because the answer check treats it as unset.
 fn next_req_id(server: &Server) -> u16 {
-    let mut raw = [0u8; 2];
-    if getrandom::fill(&mut raw).is_ok() {
-        let id = u16::from_be_bytes(raw);
-        return if id == 0 { 1 } else { id };
-    }
-    server
-        .req_id
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(1)
+    random_u16().map_or_else(
+        || {
+            server
+                .req_id
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1)
+        },
+        |id| if id == 0 { 1 } else { id },
+    )
 }
 
 fn random_padding() -> usize {
-    let mut raw = [0u8; 2];
-    getrandom::fill(&mut raw).map_or(0, |()| (usize::from(u16::from_be_bytes(raw)) % 201) + 100)
+    random_u16().map_or(0, |raw| (usize::from(raw) % 201) + 100)
 }
 
 #[derive(Debug)]
@@ -3573,5 +3603,63 @@ mod resolver_tests {
             let (_, _, _, _, local) = parse_address(address, None).expect("address");
             assert!(local, "{address} is the reference's direct DoQ dial");
         }
+    }
+}
+
+#[cfg(test)]
+mod math_more_cost {
+    use super::{random_padding, random_u16};
+
+    #[inline(never)]
+    fn ids_fast(rounds: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..rounds {
+            total = total.wrapping_add(u64::from(std::hint::black_box(random_u16()).unwrap_or(0)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn ids_old(rounds: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..rounds {
+            let mut raw = [0u8; 2];
+            getrandom::fill(&mut raw).expect("entropy");
+            total = total.wrapping_add(u64::from(std::hint::black_box(u16::from_be_bytes(raw))));
+        }
+        total
+    }
+
+    #[test]
+    fn the_request_ids_draw_once_per_buffer() {
+        let _ = ids_fast(64);
+        let _ = ids_old(64);
+    }
+
+    #[inline(never)]
+    fn padding_fast(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(random_padding()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn padding_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut raw = [0u8; 2];
+            getrandom::fill(&mut raw).expect("entropy");
+            let padding = (usize::from(u16::from_be_bytes(raw)) % 201) + 100;
+            total = total.wrapping_add(std::hint::black_box(padding));
+        }
+        total
+    }
+
+    #[test]
+    fn the_doh_padding_draws_once_per_buffer() {
+        assert!(padding_fast(64) >= 6400);
+        assert!(padding_old(64) >= 6400);
     }
 }
