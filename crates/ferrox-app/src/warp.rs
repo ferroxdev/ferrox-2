@@ -2137,7 +2137,7 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             // One sweep's edge is enough to start: the tunnel race probes both halves again.
             let mut probes: Vec<Box<dyn FnOnce() -> Option<ScanFound> + Send + 'static>> =
                 Vec::new();
-            if wireguard.is_none() && want_wireguard {
+            if wireguard.is_none() && want_wireguard && masque.is_none() {
                 let identity = identity.clone();
                 let candidate = spec.clone();
                 let excluded = excluded.clone();
@@ -2146,7 +2146,7 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
                         .map(|(edge, profile)| ScanFound::WireGuard(edge, profile))
                 }));
             }
-            if masque.is_none() && want_masque {
+            if masque.is_none() && want_masque && wireguard.is_none() {
                 let identity = identity.clone();
                 let candidate = spec.clone();
                 let excluded = excluded.clone();
