@@ -471,8 +471,10 @@ class FerroxClient(context: Context) {
         var lastAt = nowMs()
         var frontRef: Front? = null
         var lastWidget = 0L
+        var pollCount = 0L
         while (scope.isActive) {
             delay(500)
+            pollCount++
             val tick = nowMs()
             if (!_state.value.connection.isConnected && _state.value.exitInfo != null) {
                 _state.update { it.copy(exitInfo = null) }
@@ -496,7 +498,9 @@ class FerroxClient(context: Context) {
                 lastAt = nowMs()
             }
             val now = nowMs()
-            val traffic = engine.traffic()
+            val totalsNow = front.meter.totals()
+            val moved = totalsNow.up != lastUp || totalsNow.down != lastDown
+            val traffic = if (moved || pollCount % 4L == 0L) engine.traffic() else null
             if (traffic != null) {
                 if (traffic.up < lastUp && lastUp > 0) {
                     engineBaseUp = 0
