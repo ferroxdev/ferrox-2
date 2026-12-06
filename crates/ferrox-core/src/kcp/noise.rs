@@ -591,8 +591,12 @@ mod tests {
             delay: Range::ordered(1100, 1101),
             ..item(&[])
         };
+        let second = Item {
+            delay: Range::ordered(0, 0),
+            ..timestamp.clone()
+        };
         let stage = NoiseStage::new(
-            Arc::new(Items::new(vec![timestamp, item(&[])])),
+            Arc::new(Items::new(vec![timestamp, second])),
             Range::ordered(0, 0),
             Mask::default(),
             None,
