@@ -10,6 +10,9 @@ description = "ZeroNet-compatible application built on the released ferrox-core 
 [lints]
 workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [features]
 # Opt-in: the Mux.Cool demux hands each reply a range into one shared read window instead of
 # copying every payload out. Lower client CPU, but a little more peak RSS, so it stays off.
@@ -26,6 +29,7 @@ hkdf = "0.13"
 quiche = { version = "0.30", features = ["internal"] }
 rustls = { workspace = true, features = ["ring"] }
 chacha20 = "0.10"
+jni = "0.21"
 libc = "0.2"
 md5 = "0.8"
 regex = "1"

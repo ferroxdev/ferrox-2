@@ -348,7 +348,7 @@ class FerroxClient(context: Context) {
             _state.update {
                 it.copy(
                     connection = ConnectionState.Connected,
-                    enginePid = launch.process.pid().toInt(),
+                    enginePid = launch.pidValue,
                     socksPort = front.socksPort,
                     httpPort = front.httpPort,
                     stats = Stats(startedMs = connectedAt),
