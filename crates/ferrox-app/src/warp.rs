@@ -1206,6 +1206,23 @@ fn require_tunnel_address(registered: &Registered) -> Result<(), RegisterError> 
     Ok(())
 }
 
+fn registration_request_body(
+    spec: &WarpSpec,
+    public: &[u8; 32],
+    tos: &str,
+) -> Result<Vec<u8>, RegisterError> {
+    if spec.team.is_some() {
+        let install_id =
+            crate::zerotrust::generate_install_id().map_err(RegisterError::retryable)?;
+        let fcm =
+            crate::zerotrust::generate_fcm_token(&install_id).map_err(RegisterError::retryable)?;
+        Ok(team_registration_body(public, &install_id, &fcm, tos))
+    } else {
+        let serial = android_serial()?;
+        Ok(registration_body(public, tos, &serial))
+    }
+}
+
 /// The calls, with the transport injected so a test records them and a real run
 /// sends them over TLS. A device is saved only once WARP is enabled on it.
 fn register_with<F>(
@@ -1223,16 +1240,7 @@ where
     clamp(&mut private);
     let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
     let tos = tos_now();
-    let body = if spec.team.is_some() {
-        let install_id = crate::zerotrust::generate_install_id()
-            .map_err(|error| RegisterError::retryable(error))?;
-        let fcm = crate::zerotrust::generate_fcm_token(&install_id)
-            .map_err(|error| RegisterError::retryable(error))?;
-        team_registration_body(&public, &install_id, &fcm, &tos)
-    } else {
-        let serial = android_serial()?;
-        registration_body(&public, &tos, &serial)
-    };
+    let body = registration_request_body(spec, &public, &tos)?;
     let enrollment = if enroll {
         Some(enrollment_key()?)
     } else {

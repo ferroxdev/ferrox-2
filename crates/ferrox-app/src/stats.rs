@@ -47,14 +47,14 @@ impl Registry {
 
     fn online_add(&mut self, name: &str, ip: &str, now: i64) {
         let entries = self.online.entry(name.to_owned()).or_default();
-        if !entries.contains_key(ip) && entries.len() >= MAX_ONLINE_IPS_PER_USER {
-            if let Some(evict) = entries
+        if !entries.contains_key(ip)
+            && entries.len() >= MAX_ONLINE_IPS_PER_USER
+            && let Some(evict) = entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_seen)
                 .map(|(oldest, _)| oldest.clone())
-            {
-                entries.remove(&evict);
-            }
+        {
+            entries.remove(&evict);
         }
         let entry = entries.entry(ip.to_owned()).or_insert(OnlineIp {
             refs: 0,

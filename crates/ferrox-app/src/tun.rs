@@ -2028,6 +2028,7 @@ fn render_tcp_packet(
 /// `out`, so a ping storm allocates nothing per reply. `src` and `dst` are the reply's, the
 /// request's the other way round.
 fn render_icmp_reply_ip(src: IpAddr, dst: IpAddr, request: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
     icmp_echo_reply(dst, src, request, out)
 }
 
