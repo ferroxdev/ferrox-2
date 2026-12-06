@@ -130,6 +130,17 @@ jobs:
           if [ "$WINDOWS" = 1 ]; then bash dist/ferrox-cli.sh --help >/dev/null; fi
           PKG="ferrox-${VERSION#v}-${NAME}"
           rm -rf "$PKG" && mkdir -p "$PKG"
+          # GeoIP/GeoSite data assets ship beside the binary: the engine
+          # searches its own directory first, so a geosite rule works from
+          # the extracted kit with no setup.
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
+            -o geosite.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geosite.dat.gz
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
+            -o geoip.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geoip.dat.gz
+          gzip -dc geosite.dat.gz > "$PKG/geosite.dat"
+          gzip -dc geoip.dat.gz > "$PKG/geoip.dat"
+          rm -f geosite.dat.gz geoip.dat.gz
+          [ -s "$PKG/geosite.dat" ] && [ -s "$PKG/geoip.dat" ] || { echo "::error::downloaded geo assets are empty"; exit 1; }
           if [ "$WINDOWS" = 1 ]; then
             # The TUN front loads wintun.dll dynamically; ship the signed DLL
             # beside the binary so `--vpn` works without a separate install.
@@ -162,6 +173,8 @@ jobs:
                 7z l "$PKG.zip" | grep -q 'ferrox-cli.cmd' || { echo "::error::$PKG.zip has no ferrox-cli.cmd"; exit 1; }
                 7z l "$PKG.zip" | grep -q 'ferrox-cli.sh' || { echo "::error::$PKG.zip has no ferrox-cli.sh"; exit 1; }
                 7z l "$PKG.zip" | grep -q 'wintun.dll' || { echo "::error::$PKG.zip has no wintun.dll"; exit 1; }
+                7z l "$PKG.zip" | grep -q 'geosite.dat' || { echo "::error::$PKG.zip has no geosite.dat"; exit 1; }
+                7z l "$PKG.zip" | grep -q 'geoip.dat' || { echo "::error::$PKG.zip has no geoip.dat"; exit 1; }
               fi ;;
           esac
           rm -rf "$PKG"

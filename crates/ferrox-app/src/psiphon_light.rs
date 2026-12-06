@@ -216,18 +216,16 @@ impl Client {
                 let done = Arc::clone(&done);
                 let proxy = proxy.cloned();
                 let timeout = self.config.dial_timeout;
-                let _ = std::thread::Builder::new()
-                    .name("psiphon-light-dial".to_owned())
-                    .spawn(move || {
-                        let result = connect_one(address, proxy.as_ref(), timeout);
-                        if done.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if result.is_ok() {
-                            done.store(true, Ordering::Release);
-                        }
-                        let _ = sender.send((result, is_ipv6));
-                    });
+                let _ = crate::psiphon::dial_thread("psiphon-light-dial").spawn(move || {
+                    let result = connect_one(address, proxy.as_ref(), timeout);
+                    if done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if result.is_ok() {
+                        done.store(true, Ordering::Release);
+                    }
+                    let _ = sender.send((result, is_ipv6));
+                });
             }
             drop(sender);
             let mut last = "psiphon light: no address answered".to_owned();
@@ -740,8 +738,7 @@ fn loopback<T: Read + Write + Queued + HalfClose + Send + 'static>(
     let local_address = local
         .local_addr()
         .map_err(|error| format!("psiphon light loopback local address: {error}"))?;
-    std::thread::Builder::new()
-        .name("psiphon-light-relay".to_owned())
+    crate::psiphon::dial_thread("psiphon-light-relay")
         .spawn(move || {
             loop {
                 let Ok((peer, _)) = listener.accept() else {

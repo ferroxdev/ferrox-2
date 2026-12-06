@@ -402,7 +402,7 @@ pub(crate) fn connect_inproxy(
         let server_name = if meek.disable_sni {
             String::new()
         } else {
-            meek.sni.clone()
+            meek.tls_name(None)
         };
         MeekStream::H3(Box::new(crate::psiphon_h3::H3::connect_over(
             stream,
@@ -431,6 +431,7 @@ pub(crate) fn connect_inproxy(
             .shape
             .fingerprint(meek.fronted, meek.provider_id.as_deref());
         let config = TlsConfig {
+            omit_sni: meek.disable_sni,
             server_name,
             alpn: vec![b"http/1.1".to_vec()].into(),
             roots,
@@ -478,7 +479,7 @@ pub(crate) fn connect_inproxy_quic(
         let server_name = if meek.disable_sni {
             String::new()
         } else {
-            meek.sni.clone()
+            meek.tls_name(None)
         };
         MeekStream::H3(Box::new(crate::psiphon_h3::H3::connect_reliable(
             stream,
@@ -507,6 +508,7 @@ pub(crate) fn connect_inproxy_quic(
             .shape
             .fingerprint(meek.fronted, meek.provider_id.as_deref());
         let config = TlsConfig {
+            omit_sni: meek.disable_sni,
             server_name,
             alpn: vec![b"http/1.1".to_vec()].into(),
             roots,
@@ -615,12 +617,20 @@ fn relay(
     let trace = std::env::var_os("AETHER_PSIPHON_TRACE_FLOWS").is_some();
     let id = RELAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut polls = 0u32;
+    let mut immediate = false;
     if trace {
         eprintln!("psiphon: relay {id} start");
     }
     loop {
+        // After data flowed, poll again at once instead of waiting out the poll interval.
+        let wait = if immediate {
+            Duration::from_millis(1)
+        } else {
+            interval
+        };
+        immediate = false;
         local
-            .set_read_timeout(Some(interval))
+            .set_read_timeout(Some(wait))
             .map_err(|error| format!("psiphon meek socket: {error}"))?;
         let body = match local.read(&mut buffer) {
             Ok(0) => break,
@@ -648,6 +658,7 @@ fn relay(
             interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
         } else {
             interval = POLL;
+            immediate = true;
         }
     }
     if trace {
@@ -671,9 +682,16 @@ fn relay_stream(
         .with_limit_buffer_sizes(limit_buffer_sizes);
     let mut buffer = vec![0u8; http.request_limit()];
     let mut interval = POLL;
+    let mut immediate = false;
     loop {
+        let wait = if immediate {
+            Duration::from_millis(1)
+        } else {
+            interval
+        };
+        immediate = false;
         local
-            .set_read_timeout(Some(interval))
+            .set_read_timeout(Some(wait))
             .map_err(|error| format!("psiphon meek socket: {error}"))?;
         let body = match local.read(&mut buffer) {
             Ok(0) => break,
@@ -693,6 +711,7 @@ fn relay_stream(
             interval = interval.mul_f64(POLL_GROWTH).min(MAX_POLL);
         } else {
             interval = POLL;
+            immediate = true;
         }
     }
     Ok(())
@@ -835,7 +854,14 @@ impl MeekStream {
             return false;
         }
         let mut byte = [0u8; 1];
-        let closed = matches!(stream.peek(&mut byte), Ok(0));
+        let closed = match stream.peek(&mut byte) {
+            Ok(0) => true,
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        };
         let _ = stream.set_nonblocking(false);
         closed
     }
@@ -943,6 +969,7 @@ impl<W: Write + ?Sized> Write for CountingWriter<'_, W> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct MeekHttp {
     meek: Meek,
     proxy: Option<Proxy>,
@@ -1411,6 +1438,7 @@ impl MeekHttp {
             .shape
             .fingerprint(self.meek.fronted, self.meek.provider_id.as_deref());
         let config = TlsConfig {
+            omit_sni: self.meek.disable_sni,
             server_name,
             alpn: alpn.into(),
             roots,
@@ -1478,7 +1506,8 @@ impl MeekHttp {
     /// Both socket timeouts on the TCP stream under any meek wrapper.
     fn set_timeouts(stream: &TcpStream, timeout: Duration) -> Result<(), String> {
         stream
-            .set_read_timeout(Some(timeout))
+            .set_nodelay(true)
+            .and_then(|()| stream.set_read_timeout(Some(timeout)))
             .and_then(|()| stream.set_write_timeout(Some(timeout)))
             .map_err(|error| format!("psiphon meek socket: {error}"))
     }
@@ -1609,10 +1638,12 @@ impl MeekHttp {
                 .as_mut()
                 .ok_or_else(|| "psiphon meek has no connection".to_owned())?;
             let mut stream = DeadlineStream { stream, deadline };
-            stream
+            if let Err(error) = stream
                 .write_parts(&[head.as_ref(), body])
                 .and_then(|()| stream.flush())
-                .map_err(|error| format!("psiphon meek request: {error}"))?;
+            {
+                return Err(format!("psiphon meek request: {error}").into());
+            }
             let mut reader = BufReader::with_capacity(1024, &mut stream);
             reply = crate::foxy_account::read_head(&mut reader)
                 .map_err(|_| "psiphon meek response".to_owned())?;
@@ -1753,6 +1784,32 @@ fn make_cookie(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Front sockets disable Nagle, like the reference dialer: a POST must not wait on delayed ACKs.
+    #[cfg(unix)]
+    #[test]
+    fn a_front_socket_has_nodelay() {
+        use std::os::unix::io::AsRawFd as _;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+        let address = listener.local_addr().expect("address");
+        let client = TcpStream::connect(address).expect("connects");
+        let (server, _) = listener.accept().expect("accepts");
+        drop(server);
+        MeekHttp::set_timeouts(&client, Duration::from_secs(1)).expect("timeouts");
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                client.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt TCP_NODELAY");
+        assert_ne!(value, 0, "front sockets must disable Nagle");
+    }
 
     /// One deterministic fronted-meek entry for the unit tests.
     fn entry() -> Meek {

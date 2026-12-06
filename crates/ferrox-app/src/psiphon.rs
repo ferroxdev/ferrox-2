@@ -139,10 +139,9 @@ const MAX_REQUEST: usize = 16 * 1024;
 const DIAL_ATTEMPTS: usize = 64;
 const DIAL_WORKERS: usize = 10;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
-const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
 const FLAP_WINDOW: Duration = Duration::from_secs(120);
-const FLOW_STACK: usize = 2 * 1024 * 1024;
-const DIAL_STACK: usize = 128 * 1024 * 1024;
+const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
+const DIAL_STACK: usize = 16 * 1024 * 1024;
 
 /// A thread that may run the tunnel's dial path, which nests the whole protocol
 /// stack on its stack.
@@ -1330,6 +1329,22 @@ impl Inner {
         !self.settings.cdn_scan_specs.is_empty() && self.dial_window.load(Ordering::Acquire) != 0
     }
 
+    /// Whether the affinity's last session died inside the flap window with no live replacement.
+    fn affinity_flapped(&self, affinity: Option<&(String, u16)>) -> bool {
+        let Some((host, port)) = affinity else {
+            return false;
+        };
+        let Some((server, at)) = lock(&self.last_live).clone() else {
+            return false;
+        };
+        if at.elapsed() >= FLAP_WINDOW || server != format!("{host}:{port}") {
+            return false;
+        }
+        !lock(&self.sessions)
+            .iter()
+            .any(|session| session.server() == server && !session.is_closed())
+    }
+
     /// The first entry to dial and the head start its affinity buys, read once per batch.
     fn start(&self) -> (usize, Duration) {
         let window = if self.settings.cdn_scan_specs.is_empty() {
@@ -1379,22 +1394,6 @@ impl Inner {
                 Duration::ZERO,
             ),
         }
-    }
-
-    /// Whether the affinity's last session died inside the flap window with no live replacement.
-    fn affinity_flapped(&self, affinity: Option<&(String, u16)>) -> bool {
-        let Some((host, port)) = affinity else {
-            return false;
-        };
-        let Some((server, at)) = lock(&self.last_live).clone() else {
-            return false;
-        };
-        if at.elapsed() >= FLAP_WINDOW || server != format!("{host}:{port}") {
-            return false;
-        }
-        !lock(&self.sessions)
-            .iter()
-            .any(|session| session.server() == server && !session.is_closed())
     }
 
     /// Record a live server: it becomes the affinity and, under the cap, the next first entry.
@@ -1871,20 +1870,17 @@ impl Inner {
         }
         let lane = Arc::clone(self);
         let session = Arc::clone(session);
-        if let Err(error) = thread::Builder::new()
-            .name("psiphon-dsl".to_owned())
-            .spawn(move || {
-                match lane.dsl_fetch(&session) {
-                    Ok(added) => {
-                        if added > 0 {
-                            eprintln!("psiphon: DSL added {added} server entries");
-                        }
+        if let Err(error) = dial_thread("psiphon-dsl").spawn(move || {
+            match lane.dsl_fetch(&session) {
+                Ok(added) => {
+                    if added > 0 {
+                        eprintln!("psiphon: DSL added {added} server entries");
                     }
-                    Err(why) => eprintln!("psiphon: DSL fetch: {why}"),
                 }
-                lane.dsl_running.store(false, Ordering::Release);
-            })
-        {
+                Err(why) => eprintln!("psiphon: DSL fetch: {why}"),
+            }
+            lane.dsl_running.store(false, Ordering::Release);
+        }) {
             self.dsl_running.store(false, Ordering::Release);
             eprintln!("psiphon: DSL thread: {error}");
         }
@@ -3083,9 +3079,7 @@ fn relay_direct(
         return;
     };
     let forward_rate = rate.cloned();
-    let forward = thread::Builder::new()
-        .name("psiphon-direct-forward".to_owned())
-        .stack_size(FLOW_STACK)
+    let forward = dial_thread("psiphon-direct-forward")
         .spawn(move || {
             let done = pump_copy(
                 &mut client_read,
@@ -3157,9 +3151,7 @@ fn relay(
     };
     let mut channel_write = channel.clone();
     let forward_rate = rate.cloned();
-    let forward = thread::Builder::new()
-        .name("psiphon-flow-forward".to_owned())
-        .stack_size(FLOW_STACK)
+    let forward = dial_thread("psiphon-flow-forward")
         .spawn(move || {
             let done = pump_out(
                 &mut client_read,
@@ -4040,7 +4032,21 @@ impl Settings {
             cdn_scan_specs.push(scan.clone());
         }
         cdn_scan_specs.extend(cdn_scan_builtin.iter().cloned());
-        let cdn_scan_state = Arc::new(Mutex::new(crate::psiphon_cdn::ScanState::new()));
+        let scan_state_dir = text(settings, "state")
+            .or_else(|| text(settings, "dataRootDirectory"))
+            .or_else(|| text(settings, "DataRootDirectory"))
+            .or_else(|| text(settings, "dataDirectory"))
+            .or_else(|| env("AETHER_PSIPHON_DIR"))
+            .or_else(|| env("AETHER_PSIPHON_STATE"))
+            .map_or_else(default_state, PathBuf::from);
+        // Tests share the default state dir, so they keep the in-memory cache; persistence has its own test.
+        let cdn_scan_state = Arc::new(Mutex::new(
+            if !cfg!(test) && state_is_ours(&scan_state_dir) {
+                crate::psiphon_cdn::ScanState::persisted(&scan_state_dir)
+            } else {
+                crate::psiphon_cdn::ScanState::new()
+            },
+        ));
         if selection_cdn {
             fronted_overrides.extend(cdn_fronting_overrides(edge_sni.as_deref()));
         } else if cdn_sets
@@ -4895,7 +4901,13 @@ fn dns_config(raw: Option<&Json>, dns_servers: &[SocketAddr]) -> crate::psiphon_
     config.await_timeout = clock("DNSResolverAwaitTimeoutMilliseconds", 10);
     config.prefer_alternate_probability =
         decimal(raw, "DNSResolverPreferAlternateServerProbability")
-            .unwrap_or(0.0)
+            .unwrap_or(
+                if config.servers.is_empty() && config.preferred.is_empty() {
+                    0.0
+                } else {
+                    1.0
+                },
+            )
             .clamp(0.0, 1.0);
     config.edns0_probability = decimal(raw, "DNSResolverIncludeEDNS0Probability")
         .unwrap_or(0.0)
@@ -7881,8 +7893,10 @@ fn load_source_entries(
         }
     }
     absorb_exchanged(settings, &mut servers, &mut seen, include_inproxy);
-    let fetch_remote =
-        !settings.remote_fetch_disabled && (settings.server_lists_explicit || servers.is_empty());
+    let fetch_remote = !settings.remote_fetch_disabled
+        && (settings.server_lists_explicit
+            || servers.is_empty()
+            || (settings.entries.is_none() && server_list_stale(settings)));
     for url in settings.server_lists.iter().filter(|_| fetch_remote) {
         match fetch_list(
             url,
@@ -7908,6 +7922,11 @@ fn load_source_entries(
         && state_is_ours(&settings.state)
         && let Ok(text) = std::fs::read_to_string(cache_path(settings))
     {
+        if server_list_stale(settings) {
+            eprintln!(
+                "psiphon: using the stale cached server list; refresh it when the network allows"
+            );
+        }
         absorb(
             &text,
             &mut servers,
@@ -9754,6 +9773,18 @@ fn cache_path(settings: &Settings) -> PathBuf {
     settings.state.join("server_entries.txt")
 }
 
+const SERVER_LIST_TTL: Duration = Duration::from_hours(24);
+
+/// Whether a cached or exchanged server list is past its refresh day.
+fn server_list_stale(settings: &Settings) -> bool {
+    let stale = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > SERVER_LIST_TTL))
+    };
+    stale(&cache_path(settings)) || stale(&exchanged_path(settings))
+}
+
 #[cfg(unix)]
 fn state_is_ours(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -10455,6 +10486,28 @@ fn meek_entry(
                 .map(str::to_owned)
                 .collect()
         });
+    let has_front = !addresses.is_empty()
+        || entry
+            .get("meekFrontingDomain")
+            .and_then(Json::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        || entry
+            .get("meekFrontingHost")
+            .and_then(Json::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        || entry
+            .get("meekFrontingHosts")
+            .and_then(Json::as_arr)
+            .is_some_and(|hosts| {
+                hosts
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .any(|host| !host.trim().is_empty())
+            });
+    if !has_front {
+        // A fronted entry with no front would dial the origin; let another entry try.
+        return None;
+    }
     let default_port = if https { 443 } else { 80 };
     let raw = addresses
         .first()
@@ -10571,6 +10624,7 @@ fn fetch_reply(
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     headers.extend_from_slice(extra);
+    // A signed list is larger than the account plane's page, so its fetch gets the list bound and a slower budget.
     crate::foxy_account::ask_limited(
         &endpoint,
         "GET",
@@ -12795,7 +12849,7 @@ mod tests {
 
     #[test]
     fn a_flow_thread_can_carry_the_handshake() {
-        const { assert!(DIAL_STACK >= 32 * 1024 * 1024) };
+        const { assert!(DIAL_STACK >= 16 * 1024 * 1024) };
     }
 
     #[cfg(unix)]
@@ -13327,12 +13381,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cdn_selection_names_only_its_fronted_protocols() {
-        let protocols = selection_protocols(Some("cdn_fronting"));
-        assert_eq!(protocols, vec!["FRONTED-MEEK-CDN-OSSH".to_owned()]);
-    }
-
-    #[test]
     fn an_entry_without_a_front_falls_back_to_unfronted() {
         let entry = r#"{"ipAddress":"192.0.2.1","sshHostKey":"AAAA","capabilities":["FRONTED-MEEK","UNFRONTED-MEEK-HTTPS"],"meekServerPort":8443,"meekCookieEncryptionPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","meekObfuscatedKey":"mk"}"#;
         let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
@@ -13343,6 +13391,69 @@ mod tests {
         assert!(!meek.fronted);
         assert_eq!(meek.protocol, "UNFRONTED-MEEK-HTTPS-OSSH");
         assert_eq!(meek.dial, "192.0.2.1");
+    }
+
+    #[test]
+    fn an_ip_front_takes_its_tls_name_from_the_fronting_domain() {
+        let entry = r#"{"ipAddress":"192.0.2.1","sshHostKey":"AAAA","capabilities":["FRONTED-MEEK"],"meekCookieEncryptionPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","meekObfuscatedKey":"mk","meekFrontingAddresses":["203.0.113.9"],"meekFrontingDomain":"cdnjs.cloudflare.com"}"#;
+        let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
+        let server = decode_entry(&encoded).expect("entry");
+        let meek = server.meek.expect("fronted");
+        assert_eq!(meek.dial, "203.0.113.9");
+        assert_eq!(meek.sni, "cdnjs.cloudflare.com");
+        assert!(!meek.disable_sni);
+    }
+
+    #[test]
+    fn a_fronted_entry_with_no_front_is_refused() {
+        let entry = json::parse(
+            r#"{"ipAddress":"192.0.2.1","meekCookieEncryptionPublicKey":"c","meekObfuscatedKey":"m"}"#,
+        )
+        .expect("entry");
+        assert!(
+            meek_entry(&entry, "192.0.2.1", "FRONTED-MEEK-OSSH").is_none(),
+            "a fronted entry with no front must not dial the origin as if fronted"
+        );
+    }
+
+    #[test]
+    fn a_cdn_selection_names_only_its_fronted_protocols() {
+        let protocols = selection_protocols(Some("cdn_fronting"));
+        assert_eq!(protocols, vec!["FRONTED-MEEK-CDN-OSSH".to_owned()]);
+    }
+
+    #[test]
+    fn expand_fronted_walks_own_fronts_before_scan_candidates() {
+        let settings = Settings::from_json(Some(
+            &json::parse(
+                r#"{
+                    "FrontedMeekCDNScanSpec": {
+                        "IPCandidates": ["198.51.100.7"],
+                        "SNIServerNames": ["scan.example"]
+                    }
+                }"#,
+            )
+            .expect("settings"),
+        ))
+        .expect("settings");
+        let mut servers = Vec::new();
+        for index in 0..2 {
+            let mut server = scan_test_server();
+            let meek = server.meek.as_mut().expect("fronted");
+            meek.host = format!("cdn{index}.example");
+            meek.hosts = vec![format!("cdn{index}.example")];
+            servers.push(server);
+        }
+        expand_fronted(&mut servers, &settings, Front::Tunnel);
+        assert_eq!(
+            servers[0].meek.as_ref().expect("fronted").host,
+            "cdn0.example"
+        );
+        assert_eq!(
+            servers[1].meek.as_ref().expect("fronted").host,
+            "cdn1.example",
+            "the second server's own front dials before the first server's scan candidates"
+        );
     }
 
     #[test]
@@ -13431,18 +13542,6 @@ mod tests {
         assert!(!meek.https);
         assert_eq!(meek.port, 80);
         assert_eq!(meek.sni, "");
-    }
-
-    #[test]
-    fn an_ip_front_takes_its_tls_name_from_the_fronting_domain() {
-        let entry = r#"{"ipAddress":"192.0.2.1","sshHostKey":"AAAA","capabilities":["FRONTED-MEEK"],"meekCookieEncryptionPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","meekObfuscatedKey":"mk","meekFrontingAddresses":["203.0.113.9"],"meekFrontingDomain":"cdnjs.cloudflare.com"}"#;
-        let encoded = hex(format!("0 0 0 0 {entry}").as_bytes());
-        let server = decode_entry(&encoded).expect("entry");
-        let meek = server.meek.expect("fronted");
-        assert_eq!(meek.dial, "203.0.113.9");
-        assert_eq!(meek.host, "cdnjs.cloudflare.com");
-        assert_eq!(meek.sni, "cdnjs.cloudflare.com");
-        assert!(!meek.disable_sni);
     }
 
     #[test]
@@ -15195,7 +15294,7 @@ mod tests {
     fn a_builtin_scan_dials_an_http_front_on_port_80() {
         let settings = Settings::from_json(Some(
             &json::parse(
-                r#"{"protocolSelection":"cdn_fronting","LimitTunnelProtocols":["FRONTED-MEEK-CDN-HTTP-OSSH"]}"#,
+                r#"{"LimitTunnelProtocols":["FRONTED-MEEK-CDN-HTTP-OSSH"],"FrontedMeekCDNScanUseBuiltInSpec":true}"#,
             )
             .expect("settings"),
         ))

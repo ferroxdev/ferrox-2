@@ -525,7 +525,11 @@ pub(crate) fn serve(
     out: &crate::proxy::Outbound,
     hybrid: bool,
     stopping: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> io::Result<(String, Vec<std::thread::JoinHandle<()>>)> {
+) -> io::Result<(
+    String,
+    Vec<std::thread::JoinHandle<()>>,
+    Vec<std::net::IpAddr>,
+)> {
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
@@ -551,7 +555,9 @@ pub(crate) fn serve(
             spec.addresses().len()
         );
     }
-    let device = Arc::new(tun_stack::build(spec, false, false)?.0);
+    let built = tun_stack::build(spec, false, false)?;
+    let attached = built.3;
+    let device = Arc::new(built.0);
     device.set_nonblocking(true)?;
     let name = device.name()?;
     let listener = std::net::TcpListener::bind(listener_address(local, &name)?)?;
@@ -652,6 +658,7 @@ pub(crate) fn serve(
             write_worker,
             recv_worker,
         ],
+        attached,
     ))
 }
 

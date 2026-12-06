@@ -1171,16 +1171,17 @@ fn register(spec: &WarpSpec, enroll: bool) -> Result<Identity, String> {
             jwt.as_deref(),
             &|method, path, headers, body| {
                 let url = endpoint.url(path);
-                // The reference dials one fresh HTTP/2 connection per call and never retries over HTTP/1.1; a request that reached the peer is not replayed against another host.
-                crate::foxy_account::h2_ask_started(&endpoint, method, &url, headers, body).map_err(
-                    |(reason, sent)| {
-                        if sent {
-                            RegisterError::fatal(reason)
-                        } else {
-                            RegisterError::retryable(reason)
-                        }
-                    },
-                )
+                // One fresh HTTP/2 connection per call; HTTP/1.1 only when nothing was sent, so a sent POST is never replayed.
+                match crate::foxy_account::h2_ask_started(&endpoint, method, &url, headers, body) {
+                    Ok(reply) => Ok(reply),
+                    Err((reason, true)) => Err(RegisterError::fatal(reason)),
+                    Err((reason, false)) => crate::foxy_account::ask(
+                        &endpoint, method, &url, headers, body,
+                    )
+                    .map_err(|why| {
+                        RegisterError::retryable(format!("http/2: {reason}; http/1.1: {why}"))
+                    }),
+                }
             },
         ) {
             Ok(identity) => return Ok(identity),
@@ -3377,8 +3378,8 @@ impl WarpOut {
         }
     }
 
-    /// Every edge a lane this outbound may pick can dial first: both halves of an auto race and
-    /// every shard, so a startup capture pins a fallback before the race chooses it.
+    /// Every edge this outbound may dial first: both halves of an auto race and every shard,
+    /// so a startup capture pins a fallback before the race chooses it.
     pub(crate) fn edges(&self) -> Vec<SocketAddr> {
         let mut edges = Vec::new();
         let mut push = |edge: Option<SocketAddr>| {

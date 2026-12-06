@@ -557,6 +557,15 @@ fn authenticate_sudo() -> Result<(), String> {
     Ok(())
 }
 
+const PROXY_ENV: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
 fn direct_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
     let mut command = Command::new(bin);
     command
@@ -564,6 +573,9 @@ fn direct_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
         .arg("-c")
         .arg(&paths.cfg)
         .env("FERROX_STOP_FILE", &paths.stop_file);
+    for key in PROXY_ENV {
+        command.env_remove(key);
+    }
     if debug {
         command.env("FOXY_DEBUG", "1");
     }
@@ -577,6 +589,25 @@ fn sudo_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
     let mut command = Command::new("sudo");
     command.arg("/usr/bin/env");
     command.arg(format!("FERROX_STOP_FILE={}", paths.stop_file.display()));
+    for key in PROXY_ENV {
+        command.arg(format!("{key}="));
+    }
+    // sudo resets HOME and drops the asset environment; carry them across so the engine finds its assets.
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "FERROX_ASSET_DIR",
+        "FERROX_CONF_DIR",
+        "FERROX_STATE_DIR",
+        "xray.location.asset",
+        "XRAY_LOCATION_ASSET",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.arg(format!("{}={}", key, value.to_string_lossy()));
+        }
+    }
     if debug {
         command.arg("FOXY_DEBUG=1");
     }

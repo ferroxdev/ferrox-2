@@ -371,7 +371,7 @@ impl H3 {
         .map_err(|error| format!("psiphon h3 start {dial}: {error}"))?;
         let deadline = Instant::now() + timeout;
         let mut buffer = vec![0u8; 65535];
-        let mut out = [0u8; MAX_DATAGRAM];
+        let mut out = vec![0u8; MAX_DATAGRAM];
         let mut dead = DeadFront::default();
         while !conn.is_established() {
             loop {
@@ -480,7 +480,7 @@ impl H3 {
                 .map_err(|error| format!("psiphon h3 request: {error}"))?;
             self.stream = Some(stream);
             let deadline = Instant::now() + timeout;
-            let mut out = [0u8; MAX_DATAGRAM];
+            let mut out = vec![0u8; MAX_DATAGRAM];
             let mut dead = DeadFront::default();
             if !body.is_empty() {
                 let mut sent = 0;

@@ -1245,8 +1245,7 @@ impl WebRtcStream {
         let terminal = Arc::new(Mutex::new(VecDeque::new()));
         let thread_terminal = Arc::clone(&terminal);
         webrtc.stop = Some(Arc::clone(&stop));
-        thread::Builder::new()
-            .name("psiphon-webrtc".to_owned())
+        crate::psiphon::dial_thread("psiphon-webrtc")
             .spawn(move || {
                 drive(
                     webrtc,

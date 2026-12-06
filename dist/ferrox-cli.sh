@@ -3089,7 +3089,14 @@ start_lane() {
   fi
   if [ "$use_sudo" = 1 ]; then
     : > "$PID_FILE" || { proxy_unlock; return 1; }
-    local -a envs=(FERROX_STOP_FILE="$STOP_FILE")
+    local -a envs=(FERROX_STOP_FILE="$STOP_FILE" RUST_BACKTRACE="${RUST_BACKTRACE:-1}")
+    local key
+    for key in HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME FERROX_ASSET_DIR FERROX_CONF_DIR FERROX_STATE_DIR xray.location.asset XRAY_LOCATION_ASSET; do
+      [ -n "${!key:-}" ] && envs+=("$key=${!key}")
+    done
+    for key in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy; do
+      envs+=("$key=")
+    done
     [ "$DEBUG" = 1 ] && envs+=(FOXY_DEBUG=1)
     sudo -n /usr/bin/env "${envs[@]}" /bin/sh -c 'echo $$ > "$1"; shift; exec "$@"' \
       ferrox-sudo "$PID_FILE" "$BIN" run -c "$CFG" >"$LOG" 2>&1 &
@@ -3111,9 +3118,9 @@ start_lane() {
     fi
   else
     if [ "$DEBUG" = 1 ]; then
-      FOXY_DEBUG=1 FERROX_STOP_FILE="$STOP_FILE" "$BIN" run -c "$CFG" >"$LOG" 2>&1 &
+      env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy FOXY_DEBUG=1 RUST_BACKTRACE="${RUST_BACKTRACE:-1}" FERROX_STOP_FILE="$STOP_FILE" "$BIN" run -c "$CFG" >"$LOG" 2>&1 &
     else
-      FERROX_STOP_FILE="$STOP_FILE" "$BIN" run -c "$CFG" >"$LOG" 2>&1 &
+      env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy RUST_BACKTRACE="${RUST_BACKTRACE:-1}" FERROX_STOP_FILE="$STOP_FILE" "$BIN" run -c "$CFG" >"$LOG" 2>&1 &
     fi
     lane_pid=$!
     if ! echo "$lane_pid" > "$PID_FILE"; then
@@ -3493,6 +3500,14 @@ diagnose() {
     say "diagnosis: the lane never signed in, so it has no pass to dial with. The"
     say "account or password in $CREDS is refused, or the account wants a"
     say "two-factor code: ferrox-cli up --foxy --code 123456."
+  elif grep -q "psiphon meek connect" "$LOG"; then
+    say "diagnosis: every Psiphon front timed out before TLS. This lane dials"
+    say "direct (no *_PROXY, no upstream chain): retry with a fresh lane and no"
+    say "--warp/--upstream, or the network is dropping the front addresses and"
+    say "only a chained dial can pass."
+  elif grep -q "has overflowed its stack" "$LOG"; then
+    say "diagnosis: an engine thread overflowed its stack and aborted. Rebuild"
+    say "or update the binary; the lane log names the thread."
   elif grep -qE "no quota left|answered 429" "$LOG"; then
     say "diagnosis: the plane is refusing this account for quota, and it names when"
     say "that resets. Wait for it; signing in again does not buy bytes back."
@@ -3530,7 +3545,7 @@ verify_flow() {
     sleep 3
   done
   if ! printf '%s\n' "$answer" | grep -qE '^(ip|loc)='; then
-    say "NOT CONNECTED: the fronts are up, but no flow got through them."
+    say "NOT CONNECTED: the $front front is listening on $port, but no flow got through it."
     diagnose
     return 1
   fi

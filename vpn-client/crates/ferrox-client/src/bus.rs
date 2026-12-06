@@ -99,6 +99,7 @@ pub enum Event {
         http_port: u16,
         mixed_port: u16,
     },
+    Diagnostics(String),
     ConfigValid {
         ok: bool,
         message: String,

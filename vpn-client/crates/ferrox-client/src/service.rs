@@ -10,7 +10,7 @@ use crate::bus::{
 };
 use crate::config::{self, EngineKind};
 use crate::engine::Engine;
-use crate::front::Front;
+use crate::front::{Front, Listeners};
 use crate::import::{self, ImportError};
 use crate::latency;
 use crate::model::{
@@ -50,7 +50,7 @@ impl Client {
         let (sink, events) = event_channel();
         let join = thread::Builder::new()
             .name("ferrox-client-service".to_owned())
-            .stack_size(512 * 1024)
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut service = Service::new(sink);
                 service.run(&commands);
@@ -460,6 +460,36 @@ impl Service {
                 return;
             }
         };
+        let engine_binary = crate::engine::resolve_binary(built.kind, &self.store.settings).ok();
+        let missing_assets = config::missing_assets(&self.store.settings, engine_binary.as_deref());
+        if !missing_assets.is_empty() {
+            self.fail(&format!(
+                "missing data asset{}: {}; place {} beside the engine binary, in the application data directory, or set FERROX_ASSET_DIR",
+                if missing_assets.len() == 1 { "" } else { "s" },
+                missing_assets.join(", "),
+                missing_assets.join(" and "),
+            ));
+            return;
+        }
+        let listeners = self.listeners();
+        let enabled_ports: Vec<u16> = [listeners.socks, listeners.http, listeners.mixed]
+            .into_iter()
+            .flatten()
+            .filter(|port| *port != 0)
+            .collect();
+        if listeners.socks.is_none() && listeners.http.is_none() && listeners.mixed.is_none() {
+            self.fail("no local listener is enabled; turn on SOCKS, HTTP, or Mixed in Settings");
+            return;
+        }
+        if let Some(port) = enabled_ports
+            .iter()
+            .find(|port| enabled_ports.iter().filter(|other| *other == *port).count() > 1)
+        {
+            self.fail(&format!(
+                "two local listeners both use port {port}; pick different ports in Settings",
+            ));
+            return;
+        }
         let target = if lane {
             format!("lane `{}`", self.store.settings.lane.kind.label())
         } else {
@@ -511,9 +541,35 @@ impl Service {
         ) {
             Ok(front) => front,
             Err(error) => {
-                drop(engine);
-                self.fail(&format!("cannot start the local front: {error}"));
-                return;
+                let ephemeral = Listeners {
+                    socks: listeners.socks.map(|_| 0),
+                    http: listeners.http.map(|_| 0),
+                    mixed: listeners.mixed.map(|_| 0),
+                };
+                match Front::start(
+                    ephemeral,
+                    self.store.settings.allow_lan,
+                    port,
+                    front_credentials(&self.store.settings),
+                ) {
+                    Ok(front) => {
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!(
+                                "local ports unavailable ({error}); using socks {} http {} mixed {} instead",
+                                front.socks_port(),
+                                front.http_port(),
+                                front.mixed_port(),
+                            ),
+                        );
+                        front
+                    }
+                    Err(_retry) => {
+                        drop(engine);
+                        self.fail(&format!("cannot start the local front: {error}"));
+                        return;
+                    }
+                }
             }
         };
         let socks_port = front.socks_port();
@@ -544,6 +600,44 @@ impl Service {
             http_port,
             mixed_port,
         });
+        let (binary_path, config_path) = self.engine.as_ref().map_or_else(
+            || (String::new(), String::new()),
+            |engine| {
+                (
+                    engine.binary_path().display().to_string(),
+                    engine.config_path().display().to_string(),
+                )
+            },
+        );
+        let assets = if missing_assets.is_empty() {
+            "ok".to_owned()
+        } else {
+            format!("missing {}", missing_assets.join(","))
+        };
+        let mixed_segment = if mixed_port != 0 {
+            format!(" · mixed :{mixed_port}")
+        } else {
+            String::new()
+        };
+        self.events.emit(Event::Diagnostics(format!(
+            "pid {pid} · engine :{port} · socks :{socks_port} · http :{http_port}{mixed_segment} · {} · proxy {} · assets {assets}",
+            if self.store.settings.tun { "TUN on" } else { "TUN off" },
+            if self.store.settings.system_proxy {
+                "on"
+            } else {
+                "off"
+            },
+        )));
+        self.log(
+            LogLevel::Info,
+            "diagnostics",
+            format!(
+                "pid={pid} engine=127.0.0.1:{port} socks=127.0.0.1:{socks_port} http=127.0.0.1:{http_port} mixed=:{mixed_port} tun={} system_proxy={} allow_lan={} binary={binary_path} config={config_path} assets={assets}",
+                self.store.settings.tun,
+                self.store.settings.system_proxy,
+                self.store.settings.allow_lan,
+            ),
+        );
         self.sample();
         if self.store.settings.system_proxy {
             if proxy_http == 0 {
@@ -555,11 +649,6 @@ impl Service {
                 self.toast(ToastLevel::Warning, format!("system proxy: {error}"));
             }
         }
-        self.log(
-            LogLevel::Info,
-            "client",
-            format!("front on socks 127.0.0.1:{socks_port} and http 127.0.0.1:{http_port}"),
-        );
     }
 
     fn disconnect(&mut self) {
@@ -580,6 +669,11 @@ impl Service {
         self.front = None;
         self.meter = None;
         self.engine = None;
+        self.log(
+            LogLevel::Info,
+            "diagnostics",
+            "cleanup: front and engine stopped, system proxy off".to_owned(),
+        );
         if matches!(
             self.state,
             ConnectionState::Connected | ConnectionState::Disconnecting
@@ -587,6 +681,7 @@ impl Service {
             self.state = ConnectionState::Disconnected;
             self.events.emit(Event::State(self.state.clone()));
             self.events.emit(Event::Stats(Box::default()));
+            self.events.emit(Event::Diagnostics(String::new()));
         }
     }
 
@@ -594,7 +689,24 @@ impl Service {
         self.log(LogLevel::Error, "client", message.to_owned());
         self.state = ConnectionState::Failed(message.to_owned());
         self.events.emit(Event::State(self.state.clone()));
+        self.events
+            .emit(Event::Diagnostics(format!("last error: {message}")));
         self.toast(ToastLevel::Error, message.to_owned());
+    }
+
+    fn listeners(&self) -> Listeners {
+        let settings = &self.store.settings;
+        Listeners {
+            socks: settings
+                .local_socks_enabled
+                .then_some(settings.local_socks_port),
+            http: settings
+                .local_http_enabled
+                .then_some(settings.local_http_port),
+            mixed: settings
+                .local_mixed_enabled
+                .then_some(settings.local_mixed_port),
+        }
     }
 
     fn has_target(&self) -> bool {
@@ -1359,7 +1471,7 @@ impl Service {
         let current = env!("CARGO_PKG_VERSION").to_owned();
         let spawned = thread::Builder::new()
             .name("ferrox-update".to_owned())
-            .stack_size(256 * 1024)
+            .stack_size(2 * 1024 * 1024)
             .spawn(move || {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(15)))
