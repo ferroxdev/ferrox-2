@@ -9153,8 +9153,7 @@ mod tests {
             owner: None,
         };
         let payload = [0x5au8; 8192];
-        // Fill the stream window: with no room, a send attempt allocates nothing inside
-        // quiche, so whatever the measured writes allocate is the write path's own copy.
+        // Fill the window: shut-window attempts allocate nothing inside quiche.
         while stream.try_write(&payload).expect("fills") > 0 {}
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
             for _ in 0..32 {
