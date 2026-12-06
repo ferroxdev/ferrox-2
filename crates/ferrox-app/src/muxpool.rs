@@ -217,13 +217,20 @@ pub(crate) struct Flow {
     replies: Option<Receiver<Msg>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     ended: std::sync::atomic::AtomicBool,
+    gate: Arc<std::sync::Mutex<()>>,
 }
 
 impl Flow {
     /// One bulk `Keep`; the carrier's writer lock keeps concurrent sessions from interleaving and
     /// the whole payload leaves in one vectored write.
     pub(crate) fn send(&self, data: &[u8]) -> bool {
-        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed)
+            || self.ended.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return false;
         }
         self.carrier.keep(self.id, data)
@@ -235,6 +242,10 @@ impl Flow {
     }
 
     pub(crate) fn end_upload(&self) {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.ended.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -513,10 +524,14 @@ impl Carrier {
         let Ok(mut writer) = self.write.lock() else {
             return false;
         };
+        if self.dead() {
+            return false;
+        }
         let written = writer.frame(id, status, options, target, global_id, data);
+        let retire = !written && !self.dead.swap(true, std::sync::atomic::Ordering::Relaxed);
         drop(writer);
-        if !written {
-            self.retire();
+        if retire {
+            self.finish_retire();
         }
         written
     }
@@ -529,10 +544,14 @@ impl Carrier {
         let Ok(mut writer) = self.write.lock() else {
             return false;
         };
+        if self.dead() {
+            return false;
+        }
         let written = writer.keep(id, data);
+        let retire = !written && !self.dead.swap(true, std::sync::atomic::Ordering::Relaxed);
         drop(writer);
-        if !written {
-            self.retire();
+        if retire {
+            self.finish_retire();
         }
         written
     }
@@ -1056,6 +1075,7 @@ impl Manager {
             replies: Some(replies),
             closed,
             ended: std::sync::atomic::AtomicBool::new(false),
+            gate: Arc::new(std::sync::Mutex::new(())),
         })
     }
 
@@ -1880,6 +1900,85 @@ mod tests {
             &msg.data[..],
             &[9u8],
             "the demux resumed for the other flow"
+        );
+    }
+
+    /// A writer that passed the first dead check must not append to a carrier retired while it
+    /// waited for the writer lock.
+    #[test]
+    fn a_carrier_retired_under_the_writer_lock_refuses_a_parked_send() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (mine, _peer) = UnixStream::pair().expect("a pair");
+        let carrier = Carrier::new(
+            Uplink {
+                read: Box::new(mine),
+                write: Box::new(Recorder(Arc::clone(&written))),
+                close: Arc::new(|| {}),
+            },
+            4,
+            LIFETIME,
+            IDLE,
+        );
+        let flow = Flow {
+            carrier: Arc::clone(&carrier),
+            id: 1,
+            replies: None,
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ended: std::sync::atomic::AtomicBool::new(false),
+            gate: Arc::new(Mutex::new(())),
+        };
+        let held = carrier.write.lock().expect("writer");
+        let (sent, got) = channel();
+        let sender = std::thread::spawn(move || {
+            let _ = sent.send(flow.send(b"late"));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        carrier
+            .dead
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(held);
+        assert!(
+            !got.recv_timeout(Duration::from_secs(2)).expect("the send"),
+            "a retired carrier accepted a frame from a parked writer"
+        );
+        sender.join().expect("the sender");
+        assert!(
+            written.lock().expect("written").is_empty(),
+            "the retired carrier wrote a frame"
+        );
+    }
+
+    /// Once `end_upload` has written End, a later send is refused before it reaches the writer.
+    #[test]
+    fn a_send_after_end_upload_writes_nothing() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (mine, _peer) = UnixStream::pair().expect("a pair");
+        let carrier = Carrier::new(
+            Uplink {
+                read: Box::new(mine),
+                write: Box::new(Recorder(Arc::clone(&written))),
+                close: Arc::new(|| {}),
+            },
+            4,
+            LIFETIME,
+            IDLE,
+        );
+        let flow = Flow {
+            carrier,
+            id: 1,
+            replies: None,
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ended: std::sync::atomic::AtomicBool::new(false),
+            gate: Arc::new(Mutex::new(())),
+        };
+        flow.end_upload();
+        let after_end = written.lock().expect("written").clone();
+        assert_eq!(frames(&after_end), vec![(1, mux::Status::End)]);
+        assert!(!flow.send(b"late"), "a send after End was accepted");
+        let bytes = written.lock().expect("written");
+        assert_eq!(
+            *bytes, after_end,
+            "the refused send appended a frame after End"
         );
     }
 }

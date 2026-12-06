@@ -182,7 +182,7 @@ pub(crate) struct H3Reader {
     content_length: Option<usize>,
     frame_left: usize,
     ended: bool,
-    head_seen: bool,
+    head_done: bool,
     expect_request: bool,
     /// Only a CONNECT reads `Padding`; an ordinary answer leaves the field list unbuilt.
     padding_head: bool,
@@ -215,7 +215,7 @@ impl H3Reader {
             content_length: None,
             frame_left: 0,
             ended: false,
-            head_seen: false,
+            head_done: false,
             expect_request,
             padding_head: false,
             connect: false,
@@ -234,7 +234,7 @@ impl H3Reader {
 
     /// Whether the peer rejected this request before its answer arrived, so the request is safe to retry.
     pub(crate) fn rejected(&self) -> bool {
-        self.wire.rejected() || (!self.head_seen && self.wire.request_rejected())
+        self.wire.rejected() || (!self.head_done && self.wire.request_rejected())
     }
 
     fn content_length(&self) -> Option<usize> {
@@ -261,7 +261,7 @@ impl H3Reader {
         if self.expired() {
             return true;
         }
-        let idle = if self.head_seen {
+        let idle = if self.head_done {
             self.activity.age()
         } else {
             since.elapsed()
@@ -274,7 +274,7 @@ impl H3Reader {
     pub(crate) fn read_head(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         while self.head.is_none() && !self.ended {
             self.step()?;
-            if self.head_seen && self.head.is_none() {
+            if self.head_done && self.head.is_none() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "h3 request head is missing",
@@ -433,7 +433,7 @@ impl H3Reader {
                 return Err(invalid("h3 frame too large"));
             }
             if frame.kind == frames::H3_DATA {
-                if !self.head_seen {
+                if !self.head_done {
                     return Err(invalid("h3 data before headers"));
                 }
                 self.frame_left = length;
@@ -459,7 +459,9 @@ impl H3Reader {
                     if status.is_some_and(|code| (100..200).contains(&code)) {
                         continue;
                     }
-                    self.head_seen = true;
+                    if self.head_done {
+                        continue;
+                    }
                     if self.head.is_none() && self.status.is_none() {
                         let Some((head, status)) =
                             decode_head(payload, self.expect_request, status)
@@ -471,6 +473,7 @@ impl H3Reader {
                             };
                             return Err(invalid(missing));
                         };
+                        self.head_done = true;
                         if !self.expect_request {
                             let connect_ok = self.connect
                                 && status.is_some_and(|code| (200..300).contains(&code));
@@ -558,7 +561,7 @@ impl H3Reader {
                 "h3 frame ended early",
             ));
         }
-        if !self.expect_request && !self.head_seen {
+        if !self.expect_request && !self.head_done {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "h3 response head is missing",
@@ -4132,5 +4135,48 @@ mod tests {
             "the later complete GOAWAY lowers the cutoff before the lock is released"
         );
         assert_eq!(control, [] as [u8; 0]);
+    }
+
+    /// After the first head is taken, a trailing HEADERS frame is a trailer, not a new request
+    /// head; decoding it again hands the tunnel a second, bogus head.
+    #[test]
+    fn a_trailing_headers_frame_is_not_a_second_head() {
+        let (identity, roots) = minted_identity("localhost");
+        let port = serve_scripted(&identity, |_| {});
+        let client = client(port, roots);
+        let mut reader = H3Reader::new(raw_stream(&client));
+        reader.expect_request = true;
+        let mut block = Vec::new();
+        hpack::qpack_literal_many(
+            &[
+                (":method", "POST"),
+                (":path", "/x"),
+                (":scheme", "https"),
+                (":authority", "localhost"),
+            ],
+            &mut block,
+        );
+        frames::quic_varint(&mut reader.buf, frames::H3_HEADERS);
+        frames::quic_varint(&mut reader.buf, block.len() as u64);
+        reader.buf.extend_from_slice(&block);
+        reader.buf_init = reader.buf.len();
+        reader.parse().expect("the first head");
+        let head = reader.head.take().expect("a request head");
+        assert!(
+            head.windows(2).any(|window| window == &b"/x"[..]),
+            "the first head is the request"
+        );
+
+        let mut trailer = Vec::new();
+        hpack::qpack_literal_many(&[("x-trailer", "yes")], &mut trailer);
+        frames::quic_varint(&mut reader.buf, frames::H3_HEADERS);
+        frames::quic_varint(&mut reader.buf, trailer.len() as u64);
+        reader.buf.extend_from_slice(&trailer);
+        reader.buf_init = reader.buf.len();
+        reader.parse().expect("the trailer");
+        assert!(
+            reader.head.is_none(),
+            "a trailer was decoded as a second request head"
+        );
     }
 }

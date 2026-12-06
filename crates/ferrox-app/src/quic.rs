@@ -219,7 +219,7 @@ impl PooledStream {
             meter: crate::stats::Meter::default(),
             peer_fin: Arc::new(AtomicBool::new(false)),
             fin_sent: Arc::new(AtomicBool::new(false)),
-            prefaced: Arc::new(AtomicBool::new(true)),
+            prefaced: Arc::new(Mutex::new(true)),
             activity: Arc::clone(&self.activity),
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
@@ -4948,7 +4948,7 @@ fn lane_is_live(entry: &PooledConn) -> bool {
         return false;
     };
     conn.on_timeout();
-    !conn.is_closed()
+    !conn.is_closed() && !conn.is_draining()
 }
 
 /// Take a stream on the lane, and put a pump behind a parked one that this lease can use in the same table lock: a thread leaving an empty lane and a lease landing on it cannot both win the flag, so no flow waits on a thread that already ended.
@@ -5530,7 +5530,7 @@ pub(crate) struct QuicStream {
     fin_sent: Arc<AtomicBool>,
     /// One H3 server preface per connection: the first request stream sends it, and a client-side
     /// handle starts true because it must never send one.
-    prefaced: Arc<AtomicBool>,
+    prefaced: Arc<Mutex<bool>>,
     /// The request clock this stream's reads and writes refresh.
     activity: Arc<Activity>,
     /// Set by the serving driver when it stops: a worker parked in a read or write leaves instead of holding the socket past the loop.
@@ -5731,7 +5731,7 @@ impl QuicStream {
             meter,
             peer_fin: Arc::new(AtomicBool::new(false)),
             fin_sent: Arc::new(AtomicBool::new(false)),
-            prefaced: Arc::new(AtomicBool::new(true)),
+            prefaced: Arc::new(Mutex::new(true)),
             activity: Arc::new(Activity::new()),
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
@@ -5926,13 +5926,22 @@ impl QuicStream {
     /// The H3 server preface, once per connection: SETTINGS and the QPACK hellos ride the server's
     /// unidirectional ids, and a second control stream would be a connection error.
     pub(crate) fn preface_h3(&self) -> bool {
-        if self.prefaced.swap(true, Ordering::SeqCst) {
+        let Ok(mut done) = self.prefaced.lock() else {
+            return false;
+        };
+        if *done {
             return true;
         }
         let Ok(mut conn) = self.conn.lock() else {
             return false;
         };
-        send_h3_server_opening(&mut conn, &self.sock)
+        if send_h3_server_opening(&mut conn, &self.sock) {
+            *done = true;
+            return true;
+        }
+        let _ = conn.close(false, 0x0102, b"preface");
+        flush_egress(&mut conn, &self.sock);
+        false
     }
 }
 
@@ -5943,7 +5952,7 @@ struct ServerConn {
     visit: AtomicU64,
     established: AtomicBool,
     gone: AtomicBool,
-    prefaced: Arc<AtomicBool>,
+    prefaced: Arc<Mutex<bool>>,
     /// The serving loop's stop, so every stream on this connection leaves with the driver.
     stop: Arc<AtomicBool>,
     /// One per connection, cloned into every stream: what a session binds its lifetime to.
@@ -6008,7 +6017,7 @@ pub(crate) type Serve = Arc<dyn Fn(QuicStream) + Send + Sync>;
 type FreshStream = (
     Arc<Mutex<QuicheConnection>>,
     u64,
-    Arc<AtomicBool>,
+    Arc<Mutex<bool>>,
     Arc<AtomicBool>,
     Arc<ConnectionToken>,
 );
@@ -6283,7 +6292,7 @@ fn route(
         visit: AtomicU64::new(0),
         established: AtomicBool::new(established),
         gone: AtomicBool::new(false),
-        prefaced: Arc::new(AtomicBool::new(false)),
+        prefaced: Arc::new(Mutex::new(false)),
         stop: Arc::new(AtomicBool::new(false)),
         owner: ConnectionToken::new(),
     });
@@ -9133,7 +9142,7 @@ mod tests {
             meter: crate::stats::Meter::default(),
             peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9160,7 +9169,7 @@ mod tests {
             meter: crate::stats::Meter::default(),
             peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9200,7 +9209,7 @@ mod tests {
             meter: crate::stats::Meter::default(),
             peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9248,7 +9257,7 @@ mod tests {
             meter: crate::stats::Meter::default(),
             peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9300,7 +9309,7 @@ mod tests {
             meter: crate::stats::Meter::default(),
             peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -9333,7 +9342,7 @@ mod tests {
             meter: crate::stats::Meter::default(),
             peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(true)),
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -10363,6 +10372,79 @@ mod tests {
             "a closed lane is replaced by the fresh dial"
         );
         pool().inner.lock().expect("pool").remove(&key);
+    }
+
+    /// A peer close leaves quiche draining before it is closed: that lane has no readable stream
+    /// left, so a fresh dial must replace it.
+    #[test]
+    fn installing_a_lane_replaces_a_draining_one() {
+        let (mut client, mut server) = lane_pair();
+        server.conn.close(false, 0, b"bye").expect("closes");
+        for _ in 0..4 {
+            pass(
+                &mut server.conn,
+                &server.sock,
+                &mut client.conn,
+                &client.sock,
+                client.addr,
+            );
+            if client.conn.is_draining() {
+                break;
+            }
+        }
+        assert!(
+            client.conn.is_draining() && !client.conn.is_closed(),
+            "the peer close starts draining, not closing"
+        );
+        let dial = test_dial(5);
+        let draining = test_pooled(&dial, 0);
+        *draining.conn.lock().expect("conn") = client.conn;
+        let key = draining.key.as_ref().clone();
+        pool()
+            .inner
+            .lock()
+            .expect("pool")
+            .insert(key.clone(), draining);
+        let fresh = test_pooled(&dial, 0);
+        let installed = install_lane(fresh.clone());
+        assert!(
+            Arc::ptr_eq(&installed.conn, &fresh.conn),
+            "a draining lane is replaced by the fresh dial"
+        );
+        pool().inner.lock().expect("pool").remove(&key);
+    }
+
+    /// A poisoned connection lock cannot send the preface, so every call must report failure;
+    /// claiming it succeeded would leave later streams waiting on SETTINGS that never left.
+    #[test]
+    fn a_poisoned_connection_never_reports_a_sent_preface() {
+        let (sock, _peer, conn) = deaf_lane();
+        let conn = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let poison = std::sync::Arc::clone(&conn);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = poison.lock().expect("conn");
+            panic!("poison the connection lock");
+        }));
+        let stream = QuicStream {
+            conn,
+            sock: std::sync::Arc::new(sock),
+            id: 0,
+            meter: crate::stats::Meter::default(),
+            peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prefaced: std::sync::Arc::new(std::sync::Mutex::new(false)),
+            activity: std::sync::Arc::new(Activity::new()),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
+            owner: None,
+        };
+        assert!(!stream.preface_h3(), "the first call found no lock");
+        assert!(
+            !stream.preface_h3(),
+            "a failed preface was remembered as sent"
+        );
     }
 
     /// A lane whose stream table is full cannot lend, so the lease must build a second lane instead

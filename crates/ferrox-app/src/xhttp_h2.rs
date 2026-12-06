@@ -2078,6 +2078,7 @@ impl H2Conn {
             .send_conn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + crate::budgets::relay_stall();
         loop {
             if self.dead.load(Ordering::SeqCst) {
                 return None;
@@ -2132,9 +2133,13 @@ impl H2Conn {
                     .unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
             let (guard, waited) = self
                 .wake
-                .wait_timeout(conn, crate::budgets::relay_stall())
+                .wait_timeout(conn, left)
                 .unwrap_or_else(PoisonError::into_inner);
             conn = guard;
             if waited.timed_out() || stream.gone() {
@@ -10064,5 +10069,79 @@ mod tests {
         // `content-length` is hop-by-hop for HTTP/2, so the pair keeps only the status and content-type.
         assert_eq!(response_fields(head).len(), 2);
         assert_eq!(fields_probe(head, 4), fields_fold(head, 4));
+    }
+
+    /// A parked sender reads one deadline for the whole wait: foreign wakeups must not restart
+    /// the relay stall and keep it parked forever.
+    #[test]
+    fn foreign_wakeups_do_not_extend_a_senders_stall() {
+        crate::budgets::apply(&crate::config::Budgets {
+            relay_stall: Some(Duration::from_millis(250)),
+            ..Default::default()
+        });
+        let (conn, _written, _slices) = bare_conn();
+        let state = Arc::new(H2Stream {
+            state: Mutex::new(StreamState {
+                body: VecDeque::new(),
+                credit: VecDeque::new(),
+                queued_bytes: 0,
+                ended: false,
+                finished: false,
+                request_ended: false,
+                tunnel: false,
+                stopped: false,
+                abandoned: false,
+                status: None,
+                dead: false,
+                pending_credit: 0,
+            }),
+            cv: Condvar::new(),
+            send_window: Mutex::new(0),
+            responded: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        conn.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(1, Arc::clone(&state));
+        *conn
+            .send_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = 0;
+        let held = conn
+            .send_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (sent, got) = std::sync::mpsc::channel();
+        let began = Instant::now();
+        let sender = Arc::clone(&conn);
+        let running = crate::budgets::spawn(move || {
+            let sent_any = sender.send_data(1, b"ping");
+            let _ = sent.send((sent_any, began.elapsed()));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut answered = None;
+        while Instant::now() < until {
+            if let Ok(value) = got.try_recv() {
+                answered = Some(value);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            conn.wake.notify_all();
+        }
+        let (sent_any, elapsed) = answered.unwrap_or_else(|| {
+            got.recv_timeout(Duration::from_secs(3))
+                .expect("the sender")
+        });
+        conn.dead.store(true, Ordering::SeqCst);
+        conn.wake.notify_all();
+        running.join().expect("the sender");
+        assert!(!sent_any, "a zero window answered a send");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "foreign wakeups kept the sender parked for {elapsed:?}"
+        );
     }
 }

@@ -3500,7 +3500,7 @@ pub(crate) fn accept_core<
             Served::Closed
         }
         (Some(sid), Some(seq)) => {
-            if settings.mode != XhttpMode::PacketUp {
+            if settings.mode_source == ModeSource::Stated && settings.mode != XhttpMode::PacketUp {
                 emit_400(&mut write);
                 return Served::Closed;
             }
@@ -6638,6 +6638,26 @@ mod tests {
             status_through_core(&get, &settings),
             200,
             "the downlink shape an auto hub resolved to stopped being served"
+        );
+    }
+
+    /// An unstated reality mode resolves to the dialer's stream shape; its session POST must not
+    /// be refused for not being packet-up, because the hub itself chose stream-one.
+    #[test]
+    fn an_unstated_reality_mode_serves_the_session_post_it_resolved_to() {
+        let settings = settings_from(
+            r#"{"streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"path": "/share"}}}"#,
+        );
+        assert_eq!(settings.mode_source, ModeSource::Auto);
+        assert_eq!(settings.mode, XhttpMode::StreamOne);
+        let referer = "http://127.0.0.1/share?x_padding=".to_owned() + &"X".repeat(500);
+        let post = format!(
+            "POST /share/autohub/0 HTTP/1.1\r\nHost: h\r\nReferer: {referer}\r\nContent-Length: 1\r\n\r\n"
+        );
+        assert_eq!(
+            status_through_core(&post, &settings),
+            200,
+            "the shape the auto hub resolved to was refused"
         );
     }
 
