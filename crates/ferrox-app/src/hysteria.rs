@@ -2240,16 +2240,22 @@ fn is_credential_header(name: &str) -> bool {
 
 /// A header that belongs to one hop only and must not be copied onto an origin request or back to the browser.
 fn is_hop_by_hop(name: &str) -> bool {
-    match name.len() {
-        2 => name.eq_ignore_ascii_case("te"),
-        7 => name.eq_ignore_ascii_case("trailer") || name.eq_ignore_ascii_case("upgrade"),
-        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
-        16 => name.eq_ignore_ascii_case("proxy-connection"),
-        17 => name.eq_ignore_ascii_case("transfer-encoding"),
-        18 => name.eq_ignore_ascii_case("proxy-authenticate"),
-        19 => name.eq_ignore_ascii_case("proxy-authorization"),
-        _ => false,
+    for hop in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        if name.eq_ignore_ascii_case(hop) {
+            return true;
+        }
     }
+    false
 }
 
 /// Reads an origin's whole HTTP/1.1 reply to its close, then reduces it to status, headers, and body; the buffered bytes stop at the cover's cap so a runaway origin never exhausts memory.
@@ -5166,77 +5172,6 @@ mod fields_cost {
         let headers = headers(512);
         assert_eq!(super::response_fields(&headers), old_fields(&headers));
         assert_eq!(fields_fast(&headers, 4), fields_old(&headers, 4));
-    }
-}
-
-#[cfg(test)]
-mod hop_cost {
-    const NAMES: [&str; 18] = [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "Connection",
-        "TE",
-        "Upgrade",
-        "content-length",
-        "x-cover",
-        "host",
-        "cookie",
-        "authorization",
-        "",
-    ];
-
-    fn is_hop_old(name: &str) -> bool {
-        for hop in [
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "proxy-connection",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-        ] {
-            if name.eq_ignore_ascii_case(hop) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline(never)]
-    fn hop_old(rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            for name in NAMES {
-                total += usize::from(is_hop_old(std::hint::black_box(name)));
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn hop_new(rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            for name in NAMES {
-                total += usize::from(super::is_hop_by_hop(std::hint::black_box(name)));
-            }
-        }
-        total
-    }
-
-    #[test]
-    fn the_hop_list_costs_one_length_lookup() {
-        assert_eq!(hop_old(1), hop_new(1));
-        assert_eq!(hop_old(4096), hop_new(4096));
     }
 }
 

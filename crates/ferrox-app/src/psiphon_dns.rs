@@ -2329,9 +2329,10 @@ mod decode_cost {
     fn decode_old(msg: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total += old_decode_name(std::hint::black_box(msg), 0)
-                .expect("a name")
-                .len();
+            let name = std::hint::black_box(
+                old_decode_name(std::hint::black_box(msg), 0).expect("a name"),
+            );
+            total += name.len();
         }
         total
     }
@@ -2340,10 +2341,10 @@ mod decode_cost {
     fn decode_new(msg: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total += super::decode_name(std::hint::black_box(msg), 0)
-                .expect("a name")
-                .0
-                .len();
+            let (name, _) = std::hint::black_box(
+                super::decode_name(std::hint::black_box(msg), 0).expect("a name"),
+            );
+            total += name.len();
         }
         total
     }

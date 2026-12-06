@@ -596,14 +596,17 @@ fn normalize_destination(host: &str, port: u16) -> Result<String, String> {
     if host.is_empty() {
         return Err("psiphon light: destination host is empty".to_owned());
     }
-    let mut target = String::with_capacity(host.len() + 6);
-    target.extend(host.chars().map(|ch| ch.to_ascii_lowercase()));
-    target.push(':');
+    let bytes = host.as_bytes();
+    let mut target = Vec::with_capacity(bytes.len() + 6);
+    target.extend_from_slice(bytes);
+    target.make_ascii_lowercase();
+    target.push(b':');
     push_port(&mut target, port);
-    Ok(target)
+    // SAFETY: `host` is UTF-8 and the appended bytes are ASCII, so the result is still UTF-8.
+    Ok(unsafe { String::from_utf8_unchecked(target) })
 }
 
-fn push_port(out: &mut String, port: u16) {
+fn push_port(out: &mut Vec<u8>, port: u16) {
     let mut digits = [0u8; 5];
     let mut at = digits.len();
     let mut value = port;
@@ -615,9 +618,7 @@ fn push_port(out: &mut String, port: u16) {
             break;
         }
     }
-    for &digit in &digits[at..] {
-        out.push(char::from(digit));
-    }
+    out.extend_from_slice(&digits[at..]);
 }
 
 /// Map the reference platform name to its header code.

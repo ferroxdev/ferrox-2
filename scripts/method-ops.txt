@@ -129,6 +129,12 @@ carrier-grpc  grpc::tests::the_multi_payload_fixed_point_costs_less_than_the_wal
 carrier-grpc  grpc::tests::the_multi_payload_fixed_point_costs_less_than_the_walk  grpc::tests::multi_payload_walk_probe
 engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_old
 engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_new
+engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_masked_old
+engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_masked_new
+engine-api  accesslog::address_cost::the_access_line_costs_no_config_clone  ferrox_app::accesslog::address_cost::snapshot_old
+engine-api  accesslog::address_cost::the_access_line_costs_no_config_clone  ferrox_app::accesslog::address_cost::snapshot_new
+engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_v6_masked_old
+engine-api  accesslog::address_cost::an_address_is_written_without_the_format  ferrox_app::accesslog::address_cost::address_v6_masked_new
 engine-api  accesslog::tests::the_ascii_scan_over_a_bulk_field  accesslog::tests::the_ascii_scan_over_a_bulk_field
 engine-api  accesslog::tests::the_swar_scan_over_a_bulk_field  accesslog::tests::the_swar_scan_over_a_bulk_field
 engine-api  accesslog::tests::the_codepoint_walk_over_a_bulk_field  accesslog::tests::the_codepoint_walk_over_a_bulk_field
@@ -515,8 +521,6 @@ tls-tool  hysteria::href_cost::the_safe_run_costs_the_byte_walk  ferrox_app::hys
 
 # math-40: one walk where the cover read the list again, first-byte name checks,
 # borrowed tags, and reused HTTP/2 and framing buffers.
-carrier-hysteria  hysteria::hop_cost::the_hop_list_costs_one_length_lookup  ferrox_app::hysteria::hop_cost::hop_old
-carrier-hysteria  hysteria::hop_cost::the_hop_list_costs_one_length_lookup  ferrox_app::hysteria::hop_cost::hop_new
 carrier-hysteria  hysteria::fields_cost::the_connection_token_scan_costs_one_walk  ferrox_app::hysteria::fields_cost::fields_fast
 carrier-hysteria  hysteria::fields_cost::the_connection_token_scan_costs_one_walk  ferrox_app::hysteria::fields_cost::fields_old
 carrier-hysteria  hysteria::markup_cost::the_markup_run_costs_the_byte_walk  ferrox_app::hysteria::markup_cost::markup_fast
@@ -556,8 +560,6 @@ anytls  anytls::tests::a_frame_header_is_one_write  ferrox_app::anytls::tests::f
 anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_previous
 anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_old
 anytls  anytls::tests::the_settings_string_is_built_in_order  ferrox_app::anytls::tests::settings_bytes_new
-tuic  tuic::tests::a_literal_address_parse_costs_the_octets  ferrox_core::tuic::tests::address_parse_old
-tuic  tuic::tests::a_literal_address_parse_costs_the_octets  ferrox_core::tuic::tests::address_parse_new
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_old
 tuic  tuic::tests::a_connect_header_is_one_write  ferrox_core::tuic::tests::connect_header_new
 carrier-hysteria  hysteria_v1::tests::the_ordered_walk_is_a_flag  ferrox_core::hysteria_v1::tests::ordered_scan_old
