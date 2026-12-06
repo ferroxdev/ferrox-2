@@ -16,8 +16,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +57,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -70,6 +80,7 @@ import dev.ferrox.client.ui.formatClock
 import dev.ferrox.client.ui.formatDuration
 import dev.ferrox.client.ui.formatSpeed
 import dev.ferrox.client.vpn.FerroxVpnService
+import kotlinx.coroutines.delay
 
 @Composable
 fun HomeScreen(
@@ -116,8 +127,22 @@ fun HomeScreen(
     }
     val upHistory = remember { mutableStateListOf<Long>() }
     val downHistory = remember { mutableStateListOf<Long>() }
+    var shakeX by remember { mutableStateOf(0f) }
+    val spinTransition = rememberInfiniteTransition(label = "connect-spin")
+    val spin by spinTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing)),
+        label = "connect-spin-angle",
+    )
     LaunchedEffect(state.connection) {
         if (state.connection.isConnected) client.checkExit()
+        if (state.connection is ConnectionState.Failed) {
+            for (offset in listOf(10f, -8f, 6f, -4f, 0f)) {
+                shakeX = offset
+                delay(45)
+            }
+        }
     }
     LaunchedEffect(state.stats.upSpeed, state.stats.downSpeed) {
         upHistory.add(state.stats.upSpeed)
@@ -147,6 +172,7 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Card(
+            modifier = Modifier.offset(x = shakeX.dp),
             shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -199,10 +225,22 @@ fun HomeScreen(
                         },
                     ),
                 ) {
-                    Icon(
-                        if (connected) Icons.Filled.PowerSettingsNew else Icons.Filled.PlayArrow,
-                        contentDescription = null,
-                    )
+                    if (busy) {
+                        Canvas(Modifier.size(22.dp)) {
+                            drawArc(
+                                color = Color.White,
+                                startAngle = spin,
+                                sweepAngle = 90f,
+                                useCenter = false,
+                                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+                            )
+                        }
+                    } else {
+                        Icon(
+                            if (connected) Icons.Filled.PowerSettingsNew else Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                        )
+                    }
                     Spacer(Modifier.width(8.dp))
                     Text(
                         when {

@@ -195,7 +195,10 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 label = t("language"),
                 value = draft.language,
                 options = Language.ALL.map { it.label to it },
-                onSelect = { draft = draft.copy(language = it) },
+                onSelect = { language ->
+                    draft = draft.copy(language = language)
+                    client.updateSettings(state.settings.copy(language = language))
+                },
             )
             DropdownField(
                 label = t("theme"),
@@ -205,7 +208,10 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     t("light") to Theme.LIGHT,
                     t("dark") to Theme.DARK,
                 ),
-                onSelect = { draft = draft.copy(theme = it) },
+                onSelect = { theme ->
+                    draft = draft.copy(theme = theme)
+                    client.updateSettings(state.settings.copy(theme = theme))
+                },
             )
         }
 

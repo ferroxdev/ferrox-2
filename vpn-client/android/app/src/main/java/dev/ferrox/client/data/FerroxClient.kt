@@ -348,7 +348,7 @@ class FerroxClient(context: Context) {
             _state.update {
                 it.copy(
                     connection = ConnectionState.Connected,
-                    enginePid = launch.process.pid().toInt(),
+                    enginePid = launch.pidValue,
                     socksPort = front.socksPort,
                     httpPort = front.httpPort,
                     stats = Stats(startedMs = connectedAt),
@@ -471,8 +471,12 @@ class FerroxClient(context: Context) {
         var lastAt = nowMs()
         var frontRef: Front? = null
         var lastWidget = 0L
+        var pollCount = 0L
+        var idlePolls = 0L
         while (scope.isActive) {
             delay(500)
+            pollCount++
+            flushLogs()
             val tick = nowMs()
             if (!_state.value.connection.isConnected && _state.value.exitInfo != null) {
                 _state.update { it.copy(exitInfo = null) }
@@ -496,7 +500,11 @@ class FerroxClient(context: Context) {
                 lastAt = nowMs()
             }
             val now = nowMs()
-            val traffic = engine.traffic()
+            val totalsNow = front.meter.totals()
+            val moved = totalsNow.up != lastUp || totalsNow.down != lastDown
+            if (moved) idlePolls = 0 else idlePolls++
+            val pollEvery = if (idlePolls > 20) 8L else 4L
+            val traffic = if (moved || pollCount % pollEvery == 0L) engine.traffic() else null
             if (traffic != null) {
                 if (traffic.up < lastUp && lastUp > 0) {
                     engineBaseUp = 0
@@ -663,16 +671,33 @@ class FerroxClient(context: Context) {
             result
         }
 
+    private val pendingLogs = mutableListOf<LogEntry>()
+
     private fun log(level: LogLevel, source: String, message: String) {
         val capped = if (message.length > 4096) message.take(4096) + "…[truncated]" else message
         val entry = LogEntry(atMs = nowMs(), level = level, source = source, message = capped)
+        val shouldFlush = synchronized(pendingLogs) {
+            pendingLogs.add(entry)
+            pendingLogs.size >= 256
+        }
+        if (shouldFlush) flushLogs()
+    }
+
+    private fun flushLogs() {
+        val drained: List<LogEntry>
+        synchronized(pendingLogs) {
+            if (pendingLogs.isEmpty()) return
+            drained = pendingLogs.toList()
+            pendingLogs.clear()
+        }
         _state.update { current ->
-            val logs = if (current.logs.size >= LOG_CAPACITY) {
-                current.logs.subList(current.logs.size - LOG_CAPACITY + 1, current.logs.size) + entry
+            val merged = current.logs + drained
+            val trimmed = if (merged.size > LOG_CAPACITY) {
+                merged.subList(merged.size - LOG_CAPACITY, merged.size).toList()
             } else {
-                current.logs + entry
+                merged
             }
-            current.copy(logs = logs)
+            current.copy(logs = trimmed)
         }
     }
 

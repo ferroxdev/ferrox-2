@@ -45,11 +45,12 @@ build() {
     export "AR_$env_target=$prebuilt/bin/llvm-ar"
     export CLANG_PATH="$clang"
     export "BINDGEN_EXTRA_CLANG_ARGS_$env_target=--target=$target$api"
+    export "CARGO_TARGET_${upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
 
-    cargo build --manifest-path "$root/Cargo.toml" -p ferrox-app \
+    cargo build --manifest-path "$root/Cargo.toml" -p ferrox-app --lib \
         --profile "$cargo_profile" --target "$target" --locked
     mkdir -p "$jni/$abi"
-    cp "$root/target/$target/$profile/ferrox-app" "$jni/$abi/libferrox_app.so"
+    cp "$root/target/$target/$profile/libferrox_app.so" "$jni/$abi/libferrox_app.so"
     libcxx="$prebuilt/sysroot/usr/lib/$target/libc++_shared.so"
     if [ ! -f "$libcxx" ]; then
         libcxx="$prebuilt/sysroot/usr/lib/$target/$api/libc++_shared.so"

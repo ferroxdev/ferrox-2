@@ -2,6 +2,6 @@
 <resources>
     <color name="ferrox_background">#F3F6FB</color>
     <color name="ferrox_background_dark">#080B11</color>
-    <color name="ferrox_accent">#5B8CFF</color>
-    <color name="ic_launcher_background">#0B1220</color>
+    <color name="ferrox_accent">#4F46E5</color>
+    <color name="ic_launcher_background">#4F46E5</color>
 </resources>

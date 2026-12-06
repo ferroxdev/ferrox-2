@@ -5,7 +5,9 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
+import android.net.VpnService
 import android.widget.RemoteViews
+import androidx.core.content.ContextCompat
 import dev.ferrox.client.MainActivity
 import dev.ferrox.client.R
 import dev.ferrox.client.data.FerroxClient
@@ -41,7 +43,16 @@ class FerroxWidgetProvider : AppWidgetProvider() {
         }
         when {
             state.connection.isConnected || state.connection.isBusy -> client.disconnect()
-            state.settings.tun || state.settings.mode == ProxyMode.TUN -> open(context)
+            state.settings.tun || state.settings.mode == ProxyMode.TUN -> {
+                if (VpnService.prepare(context) == null) {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, FerroxVpnService::class.java),
+                    )
+                } else {
+                    open(context)
+                }
+            }
             else -> client.connect()
         }
         refresh(context, client.state.value)
