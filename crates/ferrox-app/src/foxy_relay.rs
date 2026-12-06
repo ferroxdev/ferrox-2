@@ -89,7 +89,7 @@ impl Relay {
         Some(Self {
             candidates,
             routes,
-            failover: failover(settings),
+            failover: failover(settings, link),
         })
     }
 
@@ -108,10 +108,10 @@ impl Relay {
             .collect()
     }
 
-    /// Whether the route this absolute target names is one the configuration relays.
+    /// Whether the route this host and origin-form path name is one the configuration relays.
     #[must_use]
-    pub(crate) fn route_matches(&self, absolute: &str) -> bool {
-        route_of(absolute) & self.routes != 0
+    pub(crate) fn route_matches(&self, host: &str, path: &str) -> bool {
+        route_of(host, path) & self.routes != 0
     }
 
     #[must_use]
@@ -150,30 +150,25 @@ pub(crate) fn request_path(candidate: &Endpoint, target: &str) -> String {
     out
 }
 
-/// The category an absolute target belongs to, as a route bit.
-fn route_of(absolute: &str) -> u8 {
-    let Some(rest) = absolute.strip_prefix("https://") else {
-        return 0;
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let path = &rest[end..];
-    let host = authority
+/// The category a host and origin-form path belong to, as a route bit.
+fn route_of(host: &str, path: &str) -> u8 {
+    let hostname = host
         .rsplit_once(':')
         .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map_or(authority, |(host, _)| host);
+        .map_or(host, |(host, _)| host);
     let mut route = 0;
     if path.contains("/api/v1/fpn/") {
         route |= GUARDIAN;
     }
-    if absolute.contains("accounts.firefox.com") {
+    if host.contains("accounts.firefox.com") || path.contains("accounts.firefox.com") {
         route |= FXA;
     }
-    if absolute.contains("FoxyConfig") || absolute.contains("foxy_config") {
+    if host.contains("FoxyConfig") || path.contains("FoxyConfig") || path.contains("foxy_config") {
         route |= CONFIG;
     }
-    if host.eq_ignore_ascii_case("firefox.settings.services.mozilla.com")
-        || absolute.contains("vpn-serverlist")
+    if hostname.eq_ignore_ascii_case("firefox.settings.services.mozilla.com")
+        || host.contains("vpn-serverlist")
+        || path.contains("vpn-serverlist")
     {
         route |= SERVER_LIST;
     }
@@ -252,11 +247,21 @@ fn routes(settings: Option<&Json>, link: &FoxyLink) -> u8 {
     routes
 }
 
-fn failover(settings: Option<&Json>) -> Vec<u16> {
+fn failover(settings: Option<&Json>, link: &FoxyLink) -> Vec<u16> {
     let mut codes = Vec::new();
     if let Some(Json::Arr(items)) = settings.and_then(|settings| settings.get("failoverCodes")) {
         for item in items {
             if let Some(code) = item.as_u32().and_then(|code| u16::try_from(code).ok())
+                && (100..=599).contains(&code)
+                && !codes.contains(&code)
+            {
+                codes.push(code);
+            }
+        }
+    }
+    if codes.is_empty() {
+        for item in link.param("failoverCodes").split(',') {
+            if let Ok(code) = item.trim().parse::<u16>()
                 && (100..=599).contains(&code)
                 && !codes.contains(&code)
             {
@@ -356,7 +361,7 @@ mod tests {
             Relay::parse(None, &link("relay=relay.example"), &roots()).expect("a custom relay");
         assert_eq!(relay.routes, ALL_ROUTES);
         assert_eq!(relay.failover, DEFAULT_FAILOVER.to_vec());
-        assert!(relay.route_matches("https://vpn.mozilla.org/api/v1/fpn/token"));
+        assert!(relay.route_matches("vpn.mozilla.org", "/api/v1/fpn/token"));
     }
 
     #[test]
@@ -470,15 +475,20 @@ mod tests {
         assert!(
             Relay::parse(None, &link("relay=relay.example"), &roots())
                 .expect("parses")
-                .route_matches("https://oauth.accounts.firefox.com/v1/account/login")
+                .route_matches("oauth.accounts.firefox.com", "/v1/account/login")
         );
-        assert!(Relay::parse(None, &link("relay=relay.example"), &roots())
-            .expect("parses")
-            .route_matches("https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records"));
+        assert!(
+            Relay::parse(None, &link("relay=relay.example"), &roots())
+                .expect("parses")
+                .route_matches(
+                    "firefox.settings.services.mozilla.com",
+                    "/v1/buckets/main/collections/vpn-serverlist/records"
+                )
+        );
         assert!(
             !Relay::parse(None, &link("relay=relay.example"), &roots())
                 .expect("parses")
-                .route_matches("https://www.cloudflare.com/cdn-cgi/trace")
+                .route_matches("www.cloudflare.com", "/cdn-cgi/trace")
         );
     }
 
@@ -496,15 +506,26 @@ mod tests {
             &roots(),
         )
         .expect("parses");
-        assert!(relay.route_matches("https://accounts.firefox.com/v1/session"));
-        assert!(!relay.route_matches("https://vpn.mozilla.org/api/v1/fpn/token"));
+        assert!(relay.route_matches("accounts.firefox.com", "/v1/session"));
+        assert!(!relay.route_matches("vpn.mozilla.org", "/api/v1/fpn/token"));
+    }
+
+    #[test]
+    fn a_link_can_name_the_failover_codes() {
+        let relay = Relay::parse(
+            None,
+            &link("relay=relay.example&failoverCodes=406,418,999"),
+            &roots(),
+        )
+        .expect("parses");
+        assert_eq!(relay.failover, vec![406, 418]);
     }
 
     #[test]
     fn a_challenge_solver_path_is_not_a_guardian_route() {
         let relay = Relay::parse(None, &link("relay=relay.example"), &roots()).expect("parses");
-        assert!(relay.route_matches("https://vpn.mozilla.org/api/v1/fpn/token"));
-        assert!(!relay.route_matches("https://vpn.mozilla.org/_fs-ch-1234"));
+        assert!(relay.route_matches("vpn.mozilla.org", "/api/v1/fpn/token"));
+        assert!(!relay.route_matches("vpn.mozilla.org", "/_fs-ch-1234"));
     }
 
     #[test]

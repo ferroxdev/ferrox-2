@@ -1701,8 +1701,8 @@ pub(crate) fn send(
     }
     let reply = match endpoint.relay.as_deref() {
         Some(relay) => {
-            let absolute = format!("https://{}{url}", endpoint.host_header());
-            if relay.route_matches(&absolute) {
+            let host = endpoint.host_header();
+            if relay.route_matches(&host, &url) {
                 relayed(endpoint, relay, agent, method, &url, &headers, body)
             } else {
                 exchange(endpoint, agent, method, &url, &headers, body)
@@ -1747,7 +1747,7 @@ fn relayed(
     let absolute = format!("https://{}{url}", endpoint.host_header());
     let direct = exchange(endpoint, agent, method, url, headers, body);
     if let Ok(reply) = &direct
-        && !relay.failover(reply.status)
+        && (reply.status / 100 == 2 || !relay.failover(reply.status))
     {
         return direct;
     }
@@ -4636,6 +4636,7 @@ mod relay_loopback {
         target: String,
         host: String,
         authorization: Option<String>,
+        body: Vec<u8>,
     }
 
     fn take<S: BufRead>(io: &mut S) -> Option<Seen> {
@@ -4651,6 +4652,7 @@ mod relay_loopback {
             target,
             host: String::new(),
             authorization: None,
+            body: Vec::new(),
         };
         let mut length = 0usize;
         loop {
@@ -4676,6 +4678,7 @@ mod relay_loopback {
         if length > 0 {
             io.read_exact(&mut body).ok()?;
         }
+        seen.body = body;
         Some(seen)
     }
 
@@ -5034,6 +5037,60 @@ mod relay_loopback {
             1,
             "the solver path is not a guardian API route: {seen:?}"
         );
+    }
+
+    #[test]
+    fn a_successful_direct_answer_wins_even_when_200_is_a_failover_code() {
+        let direct = scripted(&[answer(200, &[], "signed in")]);
+        let edge = edge(direct, scripted(&[]));
+        let mut guardian = with_relay(&edge, &[""]);
+        let relay = guardian.relay.as_mut().expect("the relay is attached");
+        Arc::get_mut(relay)
+            .expect("the relay has one owner")
+            .failover = vec![200, 406, 451];
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "POST",
+            "/api/v1/fpn/activate",
+            &[],
+            b"token",
+        )
+        .expect("the plane signs in");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"signed in");
+        let seen = log(&edge.rx);
+        assert_eq!(
+            seen.len(),
+            1,
+            "a 2xx direct answer is never relayed: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_post_body_reaches_the_relay_unchanged() {
+        let direct = scripted(&[answer(406, &[], "blocked")]);
+        let relay = scripted(&[answer(200, &[], "relayed")]);
+        let edge = edge(direct, relay);
+        let guardian = with_relay(&edge, &[""]);
+        let body = b"{\"email\":\"person@example.com\"}";
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "POST",
+            "/api/v1/fpn/activate",
+            &[("Content-Type", crate::foxy_account::JSON_ACCEPT)],
+            body,
+        )
+        .expect("the relay signs in");
+        assert_eq!(reply.body, b"relayed");
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 2, "one direct POST, one relayed POST: {seen:?}");
+        assert_eq!(seen[0].body, body);
+        assert_eq!(seen[1].method, "POST");
+        assert_eq!(seen[1].body, body);
     }
 }
 
