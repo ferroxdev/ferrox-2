@@ -5873,7 +5873,11 @@ fn chunk_length(line: &str) -> Option<usize> {
             b'A'..=b'F' => usize::from(byte - b'A') + 10,
             _ => return usize::from_str_radix(size, 16).ok(),
         };
-        value = value.checked_mul(16)?.checked_add(digit)?;
+        if size.len() <= usize::BITS as usize / 4 {
+            value = (value << 4) | digit;
+        } else {
+            value = value.checked_mul(16)?.checked_add(digit)?;
+        }
     }
     Some(value)
 }

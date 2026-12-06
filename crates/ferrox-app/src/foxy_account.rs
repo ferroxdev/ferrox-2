@@ -568,12 +568,18 @@ pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
 
 /// The status line's code, as the reply head spells it.
 fn status_code(line: &str) -> Option<u16> {
-    let mut parts = line.split(' ');
-    let version = parts.next()?;
-    let code = parts.next()?;
-    (version.starts_with("HTTP/1.") && code.len() == 3)
-        .then(|| code.parse::<u16>().ok())
-        .flatten()
+    let rest = line.strip_prefix("HTTP/1.")?;
+    let space = rest.find(' ')?;
+    let code = rest.as_bytes().get(space + 1..space + 4)?;
+    let end = rest.as_bytes().get(space + 4);
+    if end.is_some_and(|byte| *byte != b' ') {
+        return None;
+    }
+    let hundreds = code[0].checked_sub(b'0')?;
+    let tens = code[1].checked_sub(b'0')?;
+    let ones = code[2].checked_sub(b'0')?;
+    (hundreds <= 9 && tens <= 9 && ones <= 9)
+        .then(|| u16::from(hundreds) * 100 + u16::from(tens) * 10 + u16::from(ones))
 }
 
 /// The size from a chunk line, ignoring any extension the sender appended.
@@ -591,10 +597,14 @@ fn chunk_size(line: &str) -> Result<usize, Failure> {
             b'A'..=b'F' => usize::from(byte - b'A') + 10,
             _ => return usize::from_str_radix(size, 16).map_err(|_| Failure::Frame),
         };
-        value = value
-            .checked_mul(16)
-            .and_then(|value| value.checked_add(digit))
-            .ok_or(Failure::Frame)?;
+        if size.len() <= usize::BITS as usize / 4 {
+            value = (value << 4) | digit;
+        } else {
+            value = value
+                .checked_mul(16)
+                .and_then(|value| value.checked_add(digit))
+                .ok_or(Failure::Frame)?;
+        }
     }
     Ok(value)
 }
@@ -1820,7 +1830,7 @@ fn normalize_identity(email: &str) -> String {
     if email.is_ascii() {
         let mut out = String::with_capacity(email.len());
         for byte in email.bytes() {
-            if !is_ascii_padding(byte) {
+            if !byte.is_ascii_whitespace() {
                 out.push(char::from(byte.to_ascii_lowercase()));
             }
         }
@@ -1837,22 +1847,18 @@ fn normalize_identity(email: &str) -> String {
 #[must_use]
 fn sanitize_code(code: &str) -> String {
     if code.is_ascii() {
-        if !code.bytes().any(is_ascii_padding) {
+        if !code.bytes().any(|byte| byte.is_ascii_whitespace()) {
             return code.to_owned();
         }
         let mut out = String::with_capacity(code.len());
         for byte in code.bytes() {
-            if !is_ascii_padding(byte) {
+            if !byte.is_ascii_whitespace() {
                 out.push(char::from(byte));
             }
         }
         return out;
     }
     code.chars().filter(|c| !is_padding(*c)).collect()
-}
-
-const fn is_ascii_padding(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 fn push_port(out: &mut String, port: u16) {
@@ -5250,6 +5256,15 @@ mod math_order_cost {
         usize::from_str_radix(size.trim(), 16).map_err(|_| Failure::Frame)
     }
 
+    fn old_status_code(line: &str) -> Option<u16> {
+        let mut parts = line.split(' ');
+        let version = parts.next()?;
+        let code = parts.next()?;
+        (version.starts_with("HTTP/1.") && code.len() == 3)
+            .then(|| code.parse::<u16>().ok())
+            .flatten()
+    }
+
     fn old_url(endpoint: &Endpoint, path: &str) -> String {
         let base = endpoint.base.trim_end_matches('/');
         if base.is_empty() && path.is_empty() {
@@ -5303,6 +5318,10 @@ mod math_order_cost {
 
     fn chunk_line() -> &'static str {
         "1a2b3c4d5e6f;ext=value\r\n"
+    }
+
+    fn stat_line() -> &'static str {
+        "HTTP/1.1 204 No Content With A Long Enough Reason Phrase To Walk"
     }
 
     fn endpoint() -> Endpoint {
@@ -5434,12 +5453,32 @@ mod math_order_cost {
     }
 
     #[inline(never)]
+    fn status_fast(rounds: usize) -> usize {
+        let line = stat_line();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::status_code(black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_old(rounds: usize) -> usize {
+        let line = stat_line();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_status_code(black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
     fn url_fast(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(endpoint.url(black_box(path.as_str())).len());
+            total = total.wrapping_add(black_box(endpoint.url(black_box(path.as_str())).len()));
         }
         total
     }
@@ -5450,7 +5489,9 @@ mod math_order_cost {
         let path = url_path();
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(old_url(&endpoint, black_box(path.as_str())).len());
+            total = total.wrapping_add(black_box(
+                old_url(&endpoint, black_box(path.as_str())).len(),
+            ));
         }
         total
     }
@@ -5487,6 +5528,13 @@ mod math_order_cost {
         let endpoint = port_endpoint();
         assert_eq!(endpoint.host_header(), old_host_header(&endpoint));
         assert_eq!(host_fast(64), host_old(64));
+    }
+
+    #[test]
+    fn the_reply_status_costs_the_split() {
+        let line = stat_line();
+        assert_eq!(super::status_code(line), old_status_code(line));
+        assert_eq!(status_fast(1024), status_old(1024));
     }
 
     #[test]

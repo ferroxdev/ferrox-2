@@ -663,8 +663,6 @@ carrier-foxy  foxy_relay::math_order_cost::the_relay_candidate_costs_the_lowerca
 carrier-foxy  foxy_relay::math_order_cost::the_relay_candidate_costs_the_lowercase  ferrox_app::foxy_relay::math_order_cost::candidate_old
 carrier-foxy  foxy_relay::math_order_cost::the_target_encode_costs_the_table  ferrox_app::foxy_relay::math_order_cost::encode_fast
 carrier-foxy  foxy_relay::math_order_cost::the_target_encode_costs_the_table  ferrox_app::foxy_relay::math_order_cost::encode_old
-carrier-foxy  foxy_relay::math_order_cost::the_route_costs_the_contains_walk  ferrox_app::foxy_relay::math_order_cost::route_fast
-carrier-foxy  foxy_relay::math_order_cost::the_route_costs_the_contains_walk  ferrox_app::foxy_relay::math_order_cost::route_old
 carrier-foxy  foxy_account::math_order_cost::the_code_sanitize_costs_the_ascii_fast_path  ferrox_app::foxy_account::math_order_cost::code_fast
 carrier-foxy  foxy_account::math_order_cost::the_code_sanitize_costs_the_ascii_fast_path  ferrox_app::foxy_account::math_order_cost::code_old
 carrier-foxy  foxy_account::math_order_cost::the_code_sanitize_costs_the_ascii_fast_path  ferrox_app::foxy_account::math_order_cost::plain_fast
@@ -681,3 +679,7 @@ carrier-psiphon  psiphon_ssh::query_cost::the_query_encode_costs_the_format  fer
 carrier-psiphon  psiphon_ssh::query_cost::the_query_encode_costs_the_format  ferrox_app::psiphon_ssh::query_cost::query_old
 carrier-psiphon  psiphon_ssh::query_cost::the_chunk_decode_costs_the_radix_parse  ferrox_app::psiphon_ssh::query_cost::chunk_fast
 carrier-psiphon  psiphon_ssh::query_cost::the_chunk_decode_costs_the_radix_parse  ferrox_app::psiphon_ssh::query_cost::chunk_old
+carrier-foxy  foxy_account::math_order_cost::the_reply_status_costs_the_split  ferrox_app::foxy_account::math_order_cost::status_fast
+carrier-foxy  foxy_account::math_order_cost::the_reply_status_costs_the_split  ferrox_app::foxy_account::math_order_cost::status_old
+carrier-psiphon  psiphon_meek::math_order_cost::the_meek_plaintext_costs_the_format  ferrox_app::psiphon_meek::math_order_cost::plaintext_fast
+carrier-psiphon  psiphon_meek::math_order_cost::the_meek_plaintext_costs_the_format  ferrox_app::psiphon_meek::math_order_cost::plaintext_old
