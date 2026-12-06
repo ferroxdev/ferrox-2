@@ -24,9 +24,15 @@ fn pipe() -> Option<(i32, i32)> {
 }
 
 fn wait_pid(pid: i32, block: bool) -> i32 {
-    let mut status = 0;
-    let flags = if block { 0 } else { libc::WNOHANG };
-    unsafe { libc::waitpid(pid, &raw mut status, flags) }
+    loop {
+        let mut status = 0;
+        let flags = if block { 0 } else { libc::WNOHANG };
+        let result = unsafe { libc::waitpid(pid, &raw mut status, flags) };
+        if result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return result;
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -45,6 +51,7 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeStart(
     let conf_dir = string(&mut env, &conf_dir);
     let state_dir = string(&mut env, &state_dir);
     let asset_dir = string(&mut env, &asset_dir);
+    let state_c = std::ffi::CString::new(state_dir.clone()).unwrap_or_default();
     let Some((read_fd, write_fd)) = pipe() else {
         return -1;
     };
@@ -58,6 +65,7 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeStart(
                 libc::close(write_fd);
             }
         }
+        unsafe { libc::chdir(state_c.as_ptr()) };
         unsafe {
             std::env::set_var("FERROX_CONF_DIR", &conf_dir);
             std::env::set_var("FERROX_STATE_DIR", &state_dir);
@@ -125,7 +133,14 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeIsRunning(
     if pid <= 0 {
         return 0;
     }
-    u8::from(wait_pid(pid, false) == 0)
+    let waited = wait_pid(pid, false);
+    if waited == 0 {
+        return 1;
+    }
+    if waited > 0 {
+        return 0;
+    }
+    u8::from(unsafe { libc::kill(pid, 0) } == 0)
 }
 
 #[unsafe(no_mangle)]

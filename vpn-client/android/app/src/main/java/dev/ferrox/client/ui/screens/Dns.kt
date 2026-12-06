@@ -8,12 +8,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,6 +26,7 @@ import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.DnsSettings
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
+import kotlinx.coroutines.delay
 
 @Composable
 fun DnsScreen(client: FerroxClient, state: AppState) {
@@ -38,6 +39,18 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
     var fakeDns by remember(dns) { mutableStateOf(dns.fakeDns) }
     var cache by remember(dns) { mutableStateOf(dns.cache) }
     var split by remember(dns) { mutableStateOf(dns.split) }
+
+    fun current(): DnsSettings =
+        DnsSettings(lines(servers), lines(doh), lines(dot), fakeDns, cache, split)
+
+    fun apply() {
+        client.updateDns(current())
+    }
+
+    LaunchedEffect(servers, doh, dot) {
+        delay(600)
+        apply()
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -73,53 +86,45 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
             ToggleRow(
                 title = t("fake_dns"),
                 checked = fakeDns,
-                onCheckedChange = { fakeDns = it },
+                onCheckedChange = { fakeDns = it; apply() },
                 subtitle = "Answer with synthetic addresses and sniff the real host.",
             )
             ToggleRow(
                 title = t("cache"),
                 checked = cache,
-                onCheckedChange = { cache = it },
+                onCheckedChange = { cache = it; apply() },
             )
             ToggleRow(
                 title = t("split_dns"),
                 checked = split,
-                onCheckedChange = { split = it },
+                onCheckedChange = { split = it; apply() },
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = {
                     servers = "1.1.1.1\n1.0.0.1"
                     doh = "https://cloudflare-dns.com/dns-query"
                     dot = ""
+                    apply()
                 }) { Text("Cloudflare") }
                 TextButton(onClick = {
                     servers = "8.8.8.8\n8.8.4.4"
                     doh = "https://dns.google/dns-query"
                     dot = ""
+                    apply()
                 }) { Text("Google") }
                 TextButton(onClick = {
                     servers = "9.9.9.9\n149.112.112.112"
                     doh = "https://dns.quad9.net/dns-query"
                     dot = ""
+                    apply()
                 }) { Text("Quad9") }
                 TextButton(onClick = {
                     servers = ""
                     doh = ""
                     dot = ""
+                    apply()
                 }) { Text("Clear") }
             }
-            Button(onClick = {
-                client.updateDns(
-                    DnsSettings(
-                        servers = lines(servers),
-                        dohServers = lines(doh),
-                        dotServers = lines(dot),
-                        fakeDns = fakeDns,
-                        cache = cache,
-                        split = split,
-                    ),
-                )
-            }) { Text(t("save")) }
             Text(
                 "One server per line. DoH entries may be URLs; DoT entries are host names.",
                 style = MaterialTheme.typography.bodySmall,

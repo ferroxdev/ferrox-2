@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -27,12 +26,23 @@ import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
+import kotlinx.coroutines.delay
 
 @Composable
 fun LanesScreen(client: FerroxClient, state: AppState) {
     val language = state.settings.language
     val t: (String) -> String = { I18n.t(language, it) }
     var draft by remember(state.settings.lane) { mutableStateOf(state.settings.lane) }
+
+    fun persist(next: dev.ferrox.client.model.LaneSettings) {
+        draft = next
+        client.updateLane(next)
+    }
+
+    LaunchedEffect(draft) {
+        delay(600)
+        client.updateLane(draft)
+    }
     LaunchedEffect(draft.kind) {
         if (draft.kind.needsRegion) client.fetchLaneRegions(draft.kind)
     }
@@ -45,7 +55,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
     ) {
         SectionCard(title = t("lanes")) {
             Text(
-                "Lane connections are carried by ferrox-app. Save the lane, then connect from Home.",
+                "Lane connections are carried by ferrox-app. Changes apply immediately.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -53,7 +63,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                 label = "Lane",
                 value = draft.kind,
                 options = LaneKind.ALL.map { it.label to it },
-                onSelect = { draft = draft.copy(kind = it) },
+                onSelect = { persist(draft.copy(kind = it)) },
             )
             if (draft.kind.needsRegion) {
                 if (state.laneRegionKind == draft.kind && state.laneRegions.isNotEmpty()) {
@@ -63,7 +73,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                         options = listOf("Automatic" to "") + state.laneRegions.map {
                             (if (it.name == it.code) it.code else "${it.name} (${it.code})") to it.code
                         },
-                        onSelect = { draft = draft.copy(region = it) },
+                        onSelect = { persist(draft.copy(region = it)) },
                     )
                 }
                 OutlinedTextField(
@@ -92,7 +102,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                         "HTTP/1.1" to "h1",
                         "HTTP/3" to "h3",
                     ),
-                    onSelect = { draft = draft.copy(carrier = it) },
+                    onSelect = { persist(draft.copy(carrier = it)) },
                 )
             }
             if (draft.kind == LaneKind.WARP) {
@@ -107,7 +117,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                         "GOOL classic" to "gool-classic",
                         "MIM" to "mim",
                     ),
-                    onSelect = { draft = draft.copy(warpMode = it) },
+                    onSelect = { persist(draft.copy(warpMode = it)) },
                 )
                 Text(
                     "WARP is the connection itself; it cannot be chained through another lane.",
@@ -119,7 +129,7 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                 ToggleRow(
                     title = "Chain WARP",
                     checked = draft.chainWarp,
-                    onCheckedChange = { draft = draft.copy(chainWarp = it) },
+                    onCheckedChange = { persist(draft.copy(chainWarp = it)) },
                     subtitle = "Route the lane through WARP first.",
                 )
                 DropdownField(
@@ -133,10 +143,9 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                         "psiphon" to "psiphon",
                         "psiphon-cdn" to "psiphon-cdn",
                     ),
-                    onSelect = { draft = draft.copy(udpVia = it) },
+                    onSelect = { persist(draft.copy(udpVia = it)) },
                 )
             }
-            Button(onClick = { client.updateLane(draft) }) { Text(t("save")) }
         }
         SectionCard(title = "Foxy") {
             Text(

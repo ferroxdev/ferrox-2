@@ -399,15 +399,24 @@ impl Service {
             let since = *self.stall_since.get_or_insert(now);
             if since.elapsed() >= Duration::from_secs(180) {
                 self.stall_since = Some(now);
-                self.log(
-                    LogLevel::Warn,
-                    "client",
-                    "connection stalled; restarting".to_string(),
-                );
-                self.toast(ToastLevel::Warning, "Connection stalled; restarting");
-                self.disconnect();
-                self.connect();
-                return;
+                let alive = self
+                    .front
+                    .as_ref()
+                    .map(crate::front::Front::socks_port)
+                    .is_some_and(|port| {
+                        fetch_exit(port, front_credentials(&self.store.settings).as_ref()).is_ok()
+                    });
+                if !alive {
+                    self.log(
+                        LogLevel::Warn,
+                        "client",
+                        "connection stalled; restarting".to_string(),
+                    );
+                    self.toast(ToastLevel::Warning, "Connection stalled; restarting");
+                    self.disconnect();
+                    self.connect();
+                    return;
+                }
             }
         }
         let up_speed = ((up.saturating_sub(self.last_up)) as f64 / elapsed) as u64;
