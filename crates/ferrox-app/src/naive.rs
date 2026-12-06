@@ -4405,11 +4405,40 @@ mod tests {
         }
         assert_eq!(frame.as_ptr(), base, "the frame did not move");
         assert_eq!(frame.capacity(), capacity, "and did not grow");
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            packets
+                .next_frame_into(&mut stream, false, None, &mut frame)
+                .expect("read")
+                .expect("packet");
+        });
+        assert_eq!(counts.allocs, 0, "a framed datagram allocates nothing");
     }
 
     #[test]
     fn a_uot_payload_is_sent_where_it_lies() {
         assert_eq!(uot_borrow_old(64), uot_borrow_fast(64));
+        let mut stream = Again {
+            bytes: uot_wire(1400),
+            at: 0,
+        };
+        let mut packets = UotPacketReader::default();
+        for _ in 0..4 {
+            packets
+                .next_with(&mut stream, false, None, |_, payload| {
+                    std::hint::black_box(payload.len());
+                })
+                .expect("read")
+                .expect("packet");
+        }
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            packets
+                .next_with(&mut stream, false, None, |_, payload| {
+                    std::hint::black_box(payload.len());
+                })
+                .expect("read")
+                .expect("packet");
+        });
+        assert_eq!(counts.allocs, 0, "a borrowed datagram allocates nothing");
     }
 
     #[test]

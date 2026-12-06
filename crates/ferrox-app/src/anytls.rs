@@ -2481,6 +2481,19 @@ mod tests {
     #[test]
     fn a_padded_write_does_not_stage_the_payload() {
         assert_eq!(write_record_fast(64), write_record_slow(64));
+        let payload = vec![0xA5; 1400];
+        let mut sink = Count::default();
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            super::write_padded(&mut sink, &payload, 648, false).expect("writes");
+        });
+        assert_eq!(
+            counts.allocs, 0,
+            "the waste frames are written where they lie"
+        );
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            write_record_old(&mut sink, &payload, 648).expect("writes");
+        });
+        assert_eq!(counts.allocs, 1, "the old record staged the payload");
     }
 
     #[test]
