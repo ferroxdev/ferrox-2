@@ -755,7 +755,7 @@ impl MasqueOut {
     /// A data-plane probe for the auto race: the tunnel answers a DNS name
     /// before it is trusted with a flow.
     pub(crate) fn probe(&self, host: &str, port: u16) -> bool {
-        let Ok(inner) = self.ensure() else {
+        let Ok((inner, _lease)) = self.ensure_leased() else {
             return false;
         };
         self.resolve_name(&inner, host, port).is_some()
@@ -770,7 +770,7 @@ impl MasqueOut {
         if deadline.saturating_duration_since(Instant::now()) < setup {
             return false;
         }
-        let Ok(inner) = self.ensure() else {
+        let Ok((inner, _lease)) = self.ensure_leased() else {
             return false;
         };
         let left = deadline.saturating_duration_since(Instant::now());
@@ -2216,8 +2216,12 @@ fn stage_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = options
         .open(path)
         .map_err(|error| format!("masque warp staging: {error}"))?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|error| format!("masque warp staging: {error}"))
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("masque warp staging: {error}"));
+    }
+    Ok(())
 }
 
 fn establish(

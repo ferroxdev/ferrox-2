@@ -61,7 +61,7 @@ fn monotonic_nanos() -> u64 {
 }
 
 impl Deadline {
-    fn arm(&self, at: Instant) {
+    pub(crate) fn arm(&self, at: Instant) {
         let left = u64::try_from(at.saturating_duration_since(Instant::now()).as_nanos())
             .unwrap_or(u64::MAX);
         self.0.store(
@@ -353,9 +353,8 @@ fn connection(
     drop(cap);
     deadline.arm(Instant::now() + HANDSHAKE);
     if tls.alpn() == Some(b"http/1.1") {
-        deadline.clear();
         tls.get_ref().get_ref().set_read_timeout(Some(READ_WAIT));
-        crate::masque_h1::serve(tls, shared, spec, stop);
+        crate::masque_h1::serve(tls, shared, spec, stop, deadline);
         return;
     }
     if tls.alpn() != Some(b"h2") {
@@ -536,6 +535,43 @@ impl Wire {
         if sent.is_err() {
             self.closed = true;
             return false;
+        }
+        true
+    }
+
+    /// Send one field block, keeping HEADERS and its CONTINUATIONs contiguous and
+    /// ending the block only on the last fragment.
+    fn send_headers(&mut self, id: u32, block: &[u8]) -> bool {
+        let first = block.len().min(MAX_FRAME_BODY);
+        let (head, mut rest) = block.split_at(first);
+        if !self.send(
+            h2::T_HEADERS,
+            if rest.is_empty() {
+                h2::F_END_HEADERS
+            } else {
+                0
+            },
+            id,
+            head,
+        ) {
+            return false;
+        }
+        while !rest.is_empty() {
+            let take = rest.len().min(MAX_FRAME_BODY);
+            let (chunk, tail) = rest.split_at(take);
+            if !self.send(
+                h2::T_CONT,
+                if tail.is_empty() {
+                    h2::F_END_HEADERS
+                } else {
+                    0
+                },
+                id,
+                chunk,
+            ) {
+                return false;
+            }
+            rest = tail;
         }
         true
     }
@@ -767,10 +803,7 @@ fn handshake(
         warp.is_some(),
         scheme,
     ));
-    if !client
-        .wire
-        .send(h2::T_HEADERS, h2::F_END_HEADERS, client.stream, &block)
-    {
+    if !client.wire.send_headers(client.stream, &block) {
         return Err("the edge closed while the request was written".to_owned());
     }
     let deadline = client
@@ -1039,6 +1072,12 @@ impl Client {
     }
 
     fn on(&mut self, kind: u8, flags: u8, id: u32, body: &[u8]) {
+        if let Some((stream, _)) = &self.continuation
+            && (kind != h2::T_CONT || id != *stream)
+        {
+            self.end = true;
+            return;
+        }
         match kind {
             h2::T_SETTINGS if flags & h2::F_ACK == 0 => {
                 let mut at = 0;
@@ -1090,12 +1129,11 @@ impl Client {
                         self.end = true;
                         return;
                     }
-                    let data = strip_padding(flags, body, false);
-                    if block.len() + data.len() > h2::HEAD_CAP {
+                    if block.len() + body.len() > FRAME_CAP {
                         self.end = true;
                         return;
                     }
-                    block.extend_from_slice(data);
+                    block.extend_from_slice(body);
                     if flags & h2::F_END_HEADERS != 0 {
                         self.head(&block);
                     } else {
@@ -1117,7 +1155,14 @@ impl Client {
                 }
             }
             h2::T_RST if id == self.stream => self.end = true,
-            h2::T_GOAWAY => self.end = true,
+            h2::T_GOAWAY => {
+                let last = body.get(..4).map_or(0, |last| {
+                    u32::from_be_bytes(last.try_into().expect("four bytes"))
+                });
+                if last & 0x7fff_ffff < self.stream {
+                    self.end = true;
+                }
+            }
             _ => {}
         }
     }
@@ -1138,7 +1183,9 @@ impl Client {
             })
             .is_some();
         if decoded {
-            self.status = status;
+            if !status.is_some_and(|code| code < 200) {
+                self.status = status;
+            }
         } else {
             self.end = true;
         }
@@ -1356,6 +1403,7 @@ struct Session {
     warp: bool,
     half_closed: bool,
     udp_quiet: Option<Instant>,
+    teardown: Option<Instant>,
     end: bool,
 }
 
@@ -1384,6 +1432,7 @@ impl Session {
             warp: false,
             half_closed: false,
             udp_quiet: None,
+            teardown: None,
             end: false,
         }
     }
@@ -1401,6 +1450,7 @@ impl Session {
         if self.warp || self.udp.is_some() {
             self.udp_quiet = Some(Instant::now());
         }
+        self.teardown = Some(Instant::now() + UDP_DRAIN);
     }
 
     /// Serve one connection from the handshake clock onward.
@@ -1483,6 +1533,12 @@ impl Session {
     }
 
     fn on(&mut self, wire: &mut Wire, kind: u8, flags: u8, id: u32, body: &[u8]) {
+        if let Some((stream, _, _, _)) = &self.continuation
+            && (kind != h2::T_CONT || id != *stream)
+        {
+            self.protocol_error(wire);
+            return;
+        }
         match kind {
             h2::T_SETTINGS if flags & h2::F_ACK == 0 => {
                 let mut at = 0;
@@ -1522,12 +1578,11 @@ impl Session {
                         self.end = true;
                         return;
                     }
-                    let data = strip_padding(flags, body, false);
-                    if block.len() + data.len() > h2::HEAD_CAP {
+                    if block.len() + body.len() > FRAME_CAP {
                         self.end = true;
                         return;
                     }
-                    block.extend_from_slice(data);
+                    block.extend_from_slice(body);
                     if flags & h2::F_END_HEADERS != 0 {
                         if trailers {
                             self.trailers(&block);
@@ -1568,7 +1623,14 @@ impl Session {
                 }
             }
             h2::T_RST if Some(id) == self.request => self.end = true,
-            h2::T_GOAWAY => self.end = true,
+            h2::T_GOAWAY => {
+                let last = body.get(..4).map_or(0, |last| {
+                    u32::from_be_bytes(last.try_into().expect("four bytes"))
+                });
+                if self.request.is_none_or(|id| last & 0x7fff_ffff < id) {
+                    self.end = true;
+                }
+            }
             _ => {}
         }
     }
@@ -2023,6 +2085,19 @@ impl Session {
             self.drain_queued(wire, &mut frame);
         }
         self.frame = frame;
+        if self.half_closed
+            && !self.queued.is_empty()
+            && self
+                .teardown
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            && let Some(id) = self.request
+        {
+            wire.send(h2::T_RST, 0, id, &8u32.to_be_bytes());
+            self.granted = None;
+            self.outgoing = None;
+            self.udp = None;
+            self.end = true;
+        }
         let udp_drained = self.half_closed
             && drainable
             && self
@@ -2894,6 +2969,131 @@ mod tests {
         assert!(session.continuation.is_some(), "the header block is open");
         session.on(&mut wire, h2::T_CONT, 0, 1, &half);
         assert!(session.end, "the accumulated block is capped");
+    }
+
+    #[test]
+    fn an_informational_head_waits_for_the_final_response() {
+        let mut client = bare_client();
+        client.head(&h2::block_encode(&[(":status", "103")]));
+        assert_eq!(client.status, None, "103 is not the CONNECT answer");
+        client.head(&h2::block_encode(&[(":status", "200")]));
+        assert_eq!(client.status, Some(200), "200 is the CONNECT answer");
+    }
+
+    #[test]
+    fn a_large_header_block_is_split_across_continuations() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut wire = bare_client().wire;
+        wire.stream = Box::new(Recorder {
+            out: Arc::clone(&out),
+            writes: Arc::new(AtomicUsize::new(0)),
+        });
+        let block = vec![0x5a; MAX_FRAME_BODY + 1];
+        assert!(wire.send_headers(1, &block));
+        let written = out.lock().expect("the recorded frames");
+        let first = frame_at(&written, 0)
+            .expect("a frame")
+            .expect("the first frame");
+        assert_eq!((first.kind, first.flags, first.id), (h2::T_HEADERS, 0, 1));
+        assert_eq!(&written[first.start..first.end], &block[..MAX_FRAME_BODY]);
+        let second = frame_at(&written, first.end)
+            .expect("a frame")
+            .expect("the continuation");
+        assert_eq!(
+            (second.kind, second.flags, second.id),
+            (h2::T_CONT, h2::F_END_HEADERS, 1)
+        );
+        assert_eq!(&written[second.start..second.end], &block[MAX_FRAME_BODY..]);
+    }
+
+    #[test]
+    fn an_intervening_frame_refuses_an_open_field_block() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+        session.continuation = Some((1, Vec::new(), 0, false));
+        let mut wire = Wire {
+            stream: Box::new(Recorder {
+                out: Arc::clone(&out),
+                writes: Arc::new(AtomicUsize::new(0)),
+            }),
+            pending: Vec::new(),
+            init: 0,
+            at: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        session.on(&mut wire, h2::T_PING, 0, 0, &[0u8; 8]);
+        assert!(session.end, "a PING cannot interrupt a field block");
+        let written = out.lock().expect("the recorded frames");
+        let refusal = frame_at(&written, 0)
+            .expect("a frame")
+            .expect("the refusal");
+        assert_eq!(refusal.kind, h2::T_GOAWAY);
+    }
+
+    #[test]
+    fn a_client_refuses_an_intervening_frame_in_a_field_block() {
+        let mut client = bare_client();
+        client.continuation = Some((1, Vec::new()));
+        client.on(h2::T_PING, 0, 0, &[0u8; 8]);
+        assert!(client.end, "only CONTINUATION may follow HEADERS");
+    }
+
+    #[test]
+    fn continuation_padding_is_not_stripped() {
+        let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+        session.continuation = Some((1, vec![0xaa], 0, false));
+        let mut wire = Wire {
+            stream: Box::new(std::io::Cursor::new(Vec::new())),
+            pending: Vec::new(),
+            init: 0,
+            at: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        session.on(&mut wire, h2::T_CONT, h2::F_PADDED, 1, &[5, 0xbb, 0xcc]);
+        let (_, block, _, _) = session.continuation.expect("the block stays open");
+        assert_eq!(block, vec![0xaa, 5, 0xbb, 0xcc]);
+    }
+
+    #[test]
+    fn a_graceful_goaway_keeps_the_active_stream() {
+        let mut client = bare_client();
+        let mut body = [0u8; 8];
+        body[..4].copy_from_slice(&1u32.to_be_bytes());
+        client.on(h2::T_GOAWAY, 0, 0, &body);
+        assert!(!client.end, "last stream 1 still covers stream 1");
+        body[..4].copy_from_slice(&0u32.to_be_bytes());
+        client.on(h2::T_GOAWAY, 0, 0, &body);
+        assert!(client.end, "last stream 0 excludes stream 1");
+    }
+
+    #[test]
+    fn a_blocked_half_close_resets_at_the_teardown_deadline() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
+        session.request = Some(1);
+        session.half_closed = true;
+        session.teardown = Some(Instant::now());
+        session.send_window = 0;
+        session.connection_window = 0;
+        session.queued.push_back(vec![1, 2, 3]);
+        let mut wire = Wire {
+            stream: Box::new(Recorder {
+                out: Arc::clone(&out),
+                writes: Arc::new(AtomicUsize::new(0)),
+            }),
+            pending: Vec::new(),
+            init: 0,
+            at: 0,
+            closed: false,
+            deadline: Deadline::default(),
+        };
+        session.flush(&mut wire);
+        assert!(session.end, "a blocked queue cannot hold the lane forever");
+        let written = out.lock().expect("the recorded frames");
+        let reset = frame_at(&written, 0).expect("a frame").expect("the reset");
+        assert_eq!(reset.kind, h2::T_RST);
     }
 
     #[test]
