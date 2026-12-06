@@ -1284,8 +1284,11 @@ fn measure_once(
     let wall_elapsed = wall.elapsed();
     // The client's settle runs while the sink drains; joining before the server window closes keeps every late byte inside its measurement.
     let sink_expected = request.sink_bytes();
+    let required_connections = required_sink_accepts(request);
     let settle_until = Instant::now() + SETTLE;
-    while Instant::now() < settle_until && sink_thread.received() < sink_expected {
+    while Instant::now() < settle_until
+        && (sink_thread.received() < sink_expected || sink_thread.accepted() < required_connections)
+    {
         std::thread::sleep(Duration::from_millis(5));
     }
     let (sink_received, sink_accepted, sink_reasons) = sink_thread.join()?;
@@ -1313,11 +1316,7 @@ fn measure_once(
         sink_received,
         sink_expected,
         sink_accepted,
-        if request.traffic == Traffic::HeldOpen {
-            u64::try_from(request.connections).unwrap_or(u64::MAX)
-        } else {
-            0
-        },
+        required_connections,
         &sink_reasons,
         &desync,
     )?;
@@ -1350,6 +1349,16 @@ fn measure_once(
     })
 }
 
+fn required_sink_accepts(request: &Request) -> u64 {
+    match request.traffic {
+        Traffic::HeldOpen => u64::try_from(request.connections).unwrap_or(u64::MAX),
+        Traffic::Reconnect => u64::try_from(request.connections)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(request.iterations).unwrap_or(u64::MAX)),
+        _ => 0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_transfer(
     moved: &Moved,
@@ -1357,7 +1366,7 @@ fn validate_transfer(
     sink_received: u64,
     sink_expected: u64,
     sink_accepted: u64,
-    held_connections: u64,
+    required_connections: u64,
     sink_reasons: &[String],
     desync: &Desync,
 ) -> Result<(), Error> {
@@ -1369,16 +1378,15 @@ fn validate_transfer(
     if !moved.all_stopped.is_empty() {
         return short_transfer(moved, expected, sink_received, sink_expected, sink_reasons);
     }
-    if held_connections != 0 && sink_accepted != held_connections {
+    if required_connections != 0 && sink_accepted != required_connections {
         return Err(Error::Workload(format!(
-            "held-open sink accepted {sink_accepted} of {held_connections} flows; the engine did not dial every held target"
+            "the sink accepted {sink_accepted} of {required_connections} required flows; the engine did not dial every target"
         )));
     }
     if moved.sent + moved.received == expected && sink_received == sink_expected {
-        if let Some(tail) = straggler_tail(&moved.flow_windows) {
+        if let Some((flows, tail)) = straggler_tail(&moved.flow_windows) {
             return Err(Error::Transient(format!(
-                "the slowest of {} flows finished {:.0} ms after the median: a runner straggler, not a number",
-                moved.flow_windows.len(),
+                "the slowest of {flows} flows finished {:.0} ms after the median: a runner straggler, not a number",
                 tail.as_secs_f64() * 1_000.0
             )));
         }
@@ -1394,24 +1402,26 @@ fn short_transfer(
     sink_expected: u64,
     sink_reasons: &[String],
 ) -> Result<(), Error> {
-    let mut why = if moved.all_stopped.is_empty() {
+    let mut reasons = moved.all_stopped.clone();
+    reasons.extend(sink_reasons.iter().cloned());
+    // A mixed attempt is retried only when every reason is transient; one real fault is never hidden.
+    let transient = !reasons.is_empty() && reasons.iter().all(|reason| is_transient_io(reason));
+    let mut shown = if reasons.is_empty() {
         vec!["no flow reported why it stopped".to_owned()]
     } else {
-        moved.all_stopped.clone()
+        reasons
     };
     if sink_received != sink_expected {
-        why.push(format!(
+        shown.push(format!(
             "the sink read {sink_received} of {sink_expected} bytes"
         ));
     }
-    why.extend(sink_reasons.iter().cloned());
-    let joined = why.join("; ");
-    // A short transfer explained by socket-layer transience - a saturated runner, every engine alike - is re-measured like a forged byte, never banked; one that carries no such signature is a real workload fault and stays one.
+    let joined = shown.join("; ");
     let detail = format!(
         "moved {} of {expected} bytes; sink {sink_received} of {sink_expected}: {joined}",
         moved.sent + moved.received
     );
-    if is_transient_io(&joined) {
+    if transient {
         return Err(Error::Transient(detail));
     }
     Err(Error::Workload(format!(
@@ -1419,8 +1429,26 @@ fn short_transfer(
     )))
 }
 
-/// The slowest flow's excess over the median, when it is a straggler the runner explains.
-fn straggler_tail(windows: &[Duration]) -> Option<Duration> {
+/// The slowest flow's excess over the median, when it is a straggler the runner explains. TCP and
+/// UDP have different cost floors, so each group is read on its own and a group with no peers is not
+/// evidence of an isolated outlier.
+fn straggler_tail(windows: &[(bool, Duration)]) -> Option<(usize, Duration)> {
+    let mut tcp = Vec::new();
+    let mut udp = Vec::new();
+    for (is_udp, window) in windows {
+        if *is_udp {
+            udp.push(*window);
+        } else {
+            tcp.push(*window);
+        }
+    }
+    [tcp, udp]
+        .iter()
+        .filter_map(|group| straggler_tail_in(group).map(|tail| (group.len(), tail)))
+        .max_by_key(|(_, tail)| *tail)
+}
+
+fn straggler_tail_in(windows: &[Duration]) -> Option<Duration> {
     if windows.len() < 2 {
         return None;
     }
@@ -1633,7 +1661,7 @@ struct Moved {
     sent: u64,
     received: u64,
     window: Option<(Instant, Instant)>,
-    flow_windows: Vec<Duration>,
+    flow_windows: Vec<(bool, Duration)>,
     setup: Vec<Setup>,
     latency_us: Vec<u128>,
     stopped: Option<String>,
@@ -1698,7 +1726,9 @@ fn collect_flows(
             (current, None) => current,
         };
         if let Some((a, b)) = result.window {
-            moved.flow_windows.push(b.saturating_duration_since(a));
+            moved
+                .flow_windows
+                .push((result.udp, b.saturating_duration_since(a)));
         }
     }
     Ok(moved)
@@ -1798,6 +1828,7 @@ struct FlowResult {
     setup: Vec<Setup>,
     latency_us: Vec<u128>,
     stopped: Option<String>,
+    udp: bool,
 }
 
 impl FlowResult {
@@ -1809,6 +1840,7 @@ impl FlowResult {
             setup: Vec::new(),
             latency_us: Vec::new(),
             stopped: None,
+            udp: false,
         }
     }
 }
@@ -1853,6 +1885,11 @@ impl SinkThread {
     /// Every byte the client counts has reached the sink, so the engine's window can close there.
     fn received(&self) -> u64 {
         self.received.load(Ordering::Relaxed)
+    }
+
+    /// How many flows the sink has accepted, so a reconnect run can wait for the last dial.
+    fn accepted(&self) -> u64 {
+        self.accepted.load(Ordering::Relaxed)
     }
 
     fn reasons(&self) -> Vec<String> {
@@ -2461,6 +2498,7 @@ fn udp_payload(datagram: &[u8]) -> Option<&[u8]> {
 
 fn run_udp_flow(plan: &UdpPlan) -> FlowResult {
     let mut result = FlowResult::empty();
+    result.udp = true;
     let (control, relay, setup) = match socks_udp_associate(plan.engine) {
         Ok(opened) => opened,
         Err(reason) => {
@@ -3651,6 +3689,7 @@ mod tests {
                     window: None,
                     setup: Vec::new(),
                     stopped: None,
+                    udp: false,
                 }
             })
         };
@@ -3661,6 +3700,7 @@ mod tests {
             window: None,
             setup: Vec::new(),
             stopped: None,
+            udp: false,
         });
         let started = Instant::now();
         let result = collect_flows(
@@ -3695,6 +3735,7 @@ mod tests {
                 ..Setup::default()
             }],
             stopped: None,
+            udp: false,
         });
         let second = std::thread::spawn(|| FlowResult {
             bytes_sent: 0,
@@ -3706,6 +3747,7 @@ mod tests {
                 ..Setup::default()
             }],
             stopped: Some("peer closed".to_owned()),
+            udp: false,
         });
         let moved = collect_flows(
             vec![first, second],
@@ -4080,6 +4122,72 @@ mod tests {
         assert_eq!(calls, REMEASURE_ATTEMPTS, "exactly the bound ran");
     }
 
+    #[test]
+    fn a_real_failure_is_not_hidden_by_a_siblings_broken_pipe() {
+        let moved = Moved {
+            sent: 10,
+            received: 0,
+            latency_us: Vec::new(),
+            window: None,
+            flow_windows: Vec::new(),
+            setup: Vec::new(),
+            stopped: None,
+            all_stopped: vec![
+                "flow 0: the engine refused the socks connect".to_owned(),
+                "flow 1: upload write failed: Broken pipe (os error 32)".to_owned(),
+            ],
+        };
+        let error = short_transfer(&moved, 100, 0, 100, &[])
+            .expect_err("a non-transient sibling keeps the attempt a workload fault");
+        assert!(matches!(error, Error::Workload(_)), "{error:?}");
+        let transient = Moved {
+            all_stopped: vec![
+                "flow 0: upload write failed: Broken pipe (os error 32)".to_owned(),
+                "flow 1: upload read failed: Connection reset by peer (os error 54)".to_owned(),
+            ],
+            ..moved
+        };
+        assert!(
+            matches!(
+                short_transfer(&transient, 100, 0, 100, &[]),
+                Err(Error::Transient(_))
+            ),
+            "every reason transient is still a retry"
+        );
+    }
+
+    #[test]
+    fn a_sink_only_transient_is_still_re_measured() {
+        let moved = Moved {
+            sent: 10,
+            received: 0,
+            latency_us: Vec::new(),
+            window: None,
+            flow_windows: Vec::new(),
+            setup: Vec::new(),
+            stopped: None,
+            all_stopped: Vec::new(),
+        };
+        let error = short_transfer(
+            &moved,
+            100,
+            0,
+            100,
+            &["the upload read failed after 10 bytes: Broken pipe (os error 32)".to_owned()],
+        )
+        .expect_err("a transient sink reason is a re-measure");
+        assert!(matches!(error, Error::Transient(_)), "{error:?}");
+        let error = short_transfer(
+            &moved,
+            100,
+            0,
+            100,
+            &["the engine closed the upload after 10 of 100 bytes".to_owned()],
+        )
+        .expect_err("a real sink fault stays a workload fault");
+        assert!(matches!(error, Error::Workload(_)), "{error:?}");
+    }
+
     /// The arm64 raw-duplex slow mode: one flow finishes an RTO (~200 ms) after the rest while every byte is whole, against the reference server as much as this one. That is the runner, so the run is re-measured; a uniformly slow cell is the engine and stays a number.
     #[test]
     fn a_straggler_flow_is_remeasured_and_a_uniformly_slow_cell_is_not() {
@@ -4090,7 +4198,7 @@ mod tests {
             received: expected / 2,
             latency_us: Vec::new(),
             window: Some((Instant::now(), Instant::now())),
-            flow_windows: windows,
+            flow_windows: windows.into_iter().map(|window| (false, window)).collect(),
             setup: Vec::new(),
             stopped: None,
             all_stopped: Vec::new(),
@@ -4153,6 +4261,29 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_tcp_and_udp_cell_does_not_pool_their_timings() {
+        let desync: Desync = Arc::new(std::sync::Mutex::new(None));
+        let expected = 1024;
+        let moved = Moved {
+            sent: expected / 2,
+            received: expected / 2,
+            latency_us: Vec::new(),
+            window: Some((Instant::now(), Instant::now())),
+            flow_windows: vec![
+                (false, Duration::from_millis(100)),
+                (true, Duration::from_millis(350)),
+            ],
+            setup: Vec::new(),
+            stopped: None,
+            all_stopped: Vec::new(),
+        };
+        assert!(
+            validate_transfer(&moved, expected, 0, 0, 0, 0, &[], &desync).is_ok(),
+            "a TCP flow and a UDP flow are not one straggler group"
+        );
+    }
+
+    #[test]
     fn a_held_open_run_without_sink_connections_is_unmeasured() {
         let desync: Desync = Arc::new(std::sync::Mutex::new(None));
         let moved = Moved {
@@ -4170,6 +4301,39 @@ mod tests {
         assert!(
             error.to_string().contains("accepted 0 of 1"),
             "the engine's missing dial is named: {error}"
+        );
+    }
+
+    #[test]
+    fn a_reconnect_run_requires_every_dial() {
+        let request = Request::parse(
+            request_with(&[
+                ("traffic", &quote("reconnect")),
+                ("connections", "2"),
+                ("iterations", "3"),
+            ])
+            .as_bytes(),
+        )
+        .expect("a reconnect request");
+        let required = required_sink_accepts(&request);
+        assert_eq!(required, 6, "two flows reconnect three times each");
+        let desync: Desync = Arc::new(std::sync::Mutex::new(None));
+        let moved = Moved {
+            sent: 0,
+            received: 0,
+            latency_us: Vec::new(),
+            window: None,
+            flow_windows: Vec::new(),
+            setup: Vec::new(),
+            stopped: None,
+            all_stopped: Vec::new(),
+        };
+        let short = validate_transfer(&moved, 0, 0, 0, 5, required, &[], &desync)
+            .expect_err("a missed reconnect dial is not a pass");
+        assert!(short.to_string().contains("accepted 5 of 6"), "{short}");
+        assert!(
+            validate_transfer(&moved, 0, 0, 0, required, required, &[], &desync).is_ok(),
+            "every reconnect dial reached the sink"
         );
     }
 

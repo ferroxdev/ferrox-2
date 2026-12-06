@@ -15,13 +15,8 @@ const FILTER_PACKETS: i32 = 8;
 const TLS_SERVER_HELLO: [u8; 3] = [0x16, 0x03, 0x03];
 const TLS_HANDSHAKE_START: [u8; 2] = [0x16, 0x03];
 const TLS_APPLICATION_DATA: [u8; 3] = [0x17, 0x03, 0x03];
+#[cfg(test)]
 const TLS13_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
-/// One per byte: subtracting these borrows through a zero byte, and the high
-/// bits it leaves are the only starts a six-byte compare is worth.
-const BYTE_ONES: u64 = 0x0101_0101_0101_0101;
-const BYTE_HIGHS: u64 = 0x8080_8080_8080_8080;
-/// The needle's second byte, one per byte, for the pair a start must open with.
-const BYTE_2B: u64 = 0x2b2b_2b2b_2b2b_2b2b;
 const TLS_AES_128_CCM_8_SHA256: u16 = 0x1305;
 const SHORTEST_FRAME: usize = 21;
 /// A framed block is one Xray buffer: `buf.Size` (8192) less the uuid and header, which is where the reference reshapes a longer piece and where its reader refuses the frame.
@@ -96,6 +91,190 @@ enum Shaped {
     Server,
 }
 
+#[derive(Clone, Copy, Default)]
+struct VersionScan {
+    active: bool,
+    at: usize,
+    stage: u8,
+    field_left: usize,
+    session_left: usize,
+    ext_total: usize,
+    ext_left: usize,
+    entry_left: usize,
+    entry_head: [u8; 4],
+    entry_head_len: usize,
+    entry_type: u16,
+    entry_len: usize,
+    entry_data: [u8; 2],
+    entry_data_len: usize,
+    cipher: u16,
+    found: bool,
+    done: bool,
+}
+
+impl VersionScan {
+    fn start() -> Self {
+        Self {
+            active: true,
+            ..Default::default()
+        }
+    }
+
+    fn advance(&mut self) {
+        match self.stage {
+            1 => {
+                self.stage = 2;
+                self.field_left = 2;
+            }
+            2 => {
+                self.stage = 3;
+                self.field_left = 1;
+            }
+            3 => {
+                self.stage = 4;
+                self.field_left = 2;
+                self.ext_total = 0;
+            }
+            4 => {
+                self.stage = 5;
+                self.ext_left = self.ext_total;
+                if self.ext_left == 0 {
+                    self.done = true;
+                }
+            }
+            _ => self.done = true,
+        }
+    }
+
+    fn finish_entry(&mut self) {
+        if self.entry_type == 0x002b && self.entry_len == 2 && self.entry_data == [0x03, 0x04] {
+            self.found = true;
+            self.done = true;
+        } else if self.ext_left == 0 {
+            self.done = true;
+        }
+    }
+
+    /// Consumes record bytes in order, so a read split anywhere continues at the same field.
+    #[allow(clippy::too_many_lines)]
+    fn feed(&mut self, bytes: &[u8]) {
+        if !self.active {
+            return;
+        }
+        let mut at = 0;
+        while at < bytes.len() && !self.done {
+            match self.stage {
+                0 => {
+                    let byte = bytes[at];
+                    match self.at {
+                        0 if byte != 0x16 => {
+                            self.done = true;
+                            break;
+                        }
+                        5 if byte != 0x02 => {
+                            self.done = true;
+                            break;
+                        }
+                        43 => {
+                            self.session_left = usize::from(byte);
+                            self.stage = 1;
+                            self.field_left = self.session_left;
+                        }
+                        _ => {}
+                    }
+                    self.at += 1;
+                    at += 1;
+                }
+                1..=4 => {
+                    if self.field_left == 0 {
+                        self.advance();
+                        continue;
+                    }
+                    let take = self.field_left.min(bytes.len() - at);
+                    if self.stage == 2 {
+                        for &byte in &bytes[at..at + take] {
+                            self.cipher = (self.cipher << 8) | u16::from(byte);
+                        }
+                    } else if self.stage == 4 {
+                        for &byte in &bytes[at..at + take] {
+                            self.ext_total = (self.ext_total << 8) | usize::from(byte);
+                        }
+                    }
+                    self.field_left -= take;
+                    self.at += take;
+                    at += take;
+                    if self.field_left == 0 {
+                        self.advance();
+                    }
+                }
+                5 => {
+                    if self.entry_left == 0 && self.ext_left == 0 {
+                        self.done = true;
+                        break;
+                    }
+                    if self.entry_left > 0 {
+                        let take = self.entry_left.min(bytes.len() - at);
+                        if self.entry_type == 0x002b && self.entry_data_len < 2 {
+                            for &byte in &bytes[at..at + take] {
+                                if self.entry_data_len == 2 {
+                                    break;
+                                }
+                                self.entry_data[self.entry_data_len] = byte;
+                                self.entry_data_len += 1;
+                            }
+                        }
+                        self.entry_left -= take;
+                        self.ext_left -= take;
+                        self.at += take;
+                        at += take;
+                        if self.entry_left == 0 {
+                            self.finish_entry();
+                        }
+                    } else {
+                        if self.ext_left < 4 {
+                            self.done = true;
+                            break;
+                        }
+                        let take = (4 - self.entry_head_len).min(bytes.len() - at);
+                        self.entry_head[self.entry_head_len..self.entry_head_len + take]
+                            .copy_from_slice(&bytes[at..at + take]);
+                        self.entry_head_len += take;
+                        self.at += take;
+                        at += take;
+                        if self.entry_head_len == 4 {
+                            self.entry_type =
+                                u16::from_be_bytes([self.entry_head[0], self.entry_head[1]]);
+                            self.entry_len = usize::from(u16::from_be_bytes([
+                                self.entry_head[2],
+                                self.entry_head[3],
+                            ]));
+                            self.entry_head_len = 0;
+                            self.ext_left -= 4;
+                            if self.entry_len > self.ext_left {
+                                self.done = true;
+                                break;
+                            }
+                            self.entry_left = self.entry_len;
+                            self.entry_data_len = 0;
+                            if self.entry_left == 0 {
+                                self.finish_entry();
+                            }
+                        }
+                    }
+                }
+                _ => self.done = true,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn supports_tls13(bytes: &[u8]) -> bool {
+    let mut scan = VersionScan::start();
+    scan.feed(bytes);
+    scan.found
+}
+
 struct Feeding {
     head: [u8; 310],
     head_len: usize,
@@ -109,10 +288,8 @@ struct Feeding {
     sampled: bool,
     cipher: u16,
     found: bool,
-    /// A six-byte pattern can straddle two extents; those ten are the whole
-    /// boundary's evidence, five bytes each side.
-    span: [u8; 10],
-    span_len: usize,
+    scan: VersionScan,
+    from_record_start: bool,
 }
 
 impl Feeding {
@@ -124,117 +301,68 @@ impl Feeding {
             start: tls.server_hello_left,
             left: tls.server_hello_left,
             scanned: 0,
-            shaped: Shaped::Nothing,
+            shaped: if tls.scan.active {
+                Shaped::Server
+            } else {
+                Shaped::Nothing
+            },
             sampled: false,
             cipher: 0,
             found: false,
-            span: [0u8; 10],
-            span_len: 0,
+            scan: tls.scan,
+            from_record_start: tls.server_hello_left == 0,
         }
     }
 }
 
 /// One extent joins the run: the head accumulates to its 310, the shape and the
-/// cipher read from it once each, and the scan target eats the extent in order.
+/// cipher read from it once each, and the version parser consumes the extent in order.
 fn feed_extent(fresh: &[u8], feed: &mut Feeding) {
+    let before = feed.head_len;
     let want = 310usize.saturating_sub(feed.head_len);
     if want > 0 {
         let take_head = fresh.len().min(want);
         feed.head[feed.head_len..feed.head_len + take_head].copy_from_slice(&fresh[..take_head]);
         feed.head_len += take_head;
     }
+    let copied = feed.head_len - before;
     if feed.shaped == Shaped::Nothing && feed.run >= 6 {
         // the shape fires once a read is long enough to carry it whole
         let head = &feed.head;
         if head[..3] == TLS_SERVER_HELLO && head[5] == 0x02 {
             feed.left = (usize::from(head[3]) << 8 | usize::from(head[4])) + 5;
             feed.shaped = Shaped::Server;
+            feed.from_record_start = true;
+            feed.scan = VersionScan::start();
+            let mut remaining = feed.left;
+            let take = feed.head_len.min(remaining);
+            feed.scan.feed(&feed.head[..take]);
+            remaining -= take;
+            if remaining > 0 && copied < fresh.len() {
+                let take = remaining.min(fresh.len() - copied);
+                feed.scan.feed(&fresh[copied..copied + take]);
+            }
+            feed.scanned = feed.scan.at.min(feed.left);
         } else if head[..2] == TLS_HANDSHAKE_START && head[5] == 0x01 {
             feed.shaped = Shaped::Client;
         }
+    } else if feed.shaped == Shaped::Server {
+        let share = fresh.len().min(feed.left.saturating_sub(feed.scanned));
+        feed.scan.feed(&fresh[..share]);
+        feed.scanned += share;
     }
-    if feed.shaped == Shaped::Server && !feed.sampled && feed.head_len > 43 {
+    if feed.shaped == Shaped::Server
+        && feed.from_record_start
+        && !feed.sampled
+        && feed.head_len > 43
+    {
         let at = 44 + usize::from(feed.head[43]);
         if at + 2 <= feed.head_len {
             feed.sampled = true;
             feed.cipher = u16::from_be_bytes([feed.head[at], feed.head[at + 1]]);
         }
     }
-    scan_extent(fresh, feed);
-}
-
-/// The one pattern the scan hunts, over eight bytes a turn: it opens `00 2b`, so a
-/// word's zero bytes and its `2b` bytes, one turn carried onto the other, leave a
-/// six-byte compare at the handful of starts that could still be the extension
-/// instead of at every one. A turn covers seven starts, the eighth being the next
-/// turn's first, so every offset the window form tested is still tested and none
-/// twice — and the last five bytes of the extent fall to the scalar tail.
-fn supports_tls13(bytes: &[u8]) -> bool {
-    let mut at = 0;
-    while at + 13 <= bytes.len() {
-        let word = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or_default());
-        // a byte behind a zero borrows and a byte behind 2b draws one: a mark is a candidate
-        let zero = word.wrapping_sub(BYTE_ONES) & !word & BYTE_HIGHS;
-        let flip = word ^ BYTE_2B;
-        let plus = flip.wrapping_sub(BYTE_ONES) & !flip & BYTE_HIGHS;
-        // byte 8's mark has nowhere to land, so the last start is the next turn's first
-        let mut marks = zero & (plus >> 8);
-        while marks != 0 {
-            let skip = (marks.trailing_zeros() >> 3) as usize;
-            marks &= marks - 1;
-            if bytes[at + skip..at + skip + 6] == TLS13_VERSIONS {
-                return true;
-            }
-        }
-        at += 7;
-    }
-    while at + 6 <= bytes.len() {
-        if bytes[at..at + 6] == TLS13_VERSIONS {
-            return true;
-        }
-        at += 1;
-    }
-    false
-}
-
-/// The scan target eats the extent in order; the pattern it hunts can straddle a
-/// boundary, and the span carries the evidence either way.
-fn scan_extent(fresh: &[u8], feed: &mut Feeding) {
-    if feed.found || feed.scanned >= feed.left {
-        return;
-    }
-    let share = fresh.len().min(feed.left - feed.scanned);
-    let open = share.min(5);
-    // the bridge is the span's last five bytes against the opening five
-    let held = feed.span_len.saturating_sub(5);
-    let tell = feed.span_len - held;
-    if tell > 0 && open > 0 {
-        let mut cross = [0u8; 10];
-        cross[..tell].copy_from_slice(&feed.span[held..feed.span_len]);
-        cross[tell..tell + open].copy_from_slice(&fresh[..open]);
-        if supports_tls13(&cross[..tell + open]) {
-            feed.found = true;
-        }
-    }
-    if share >= 6 && supports_tls13(&fresh[..share]) {
-        feed.found = true;
-    }
-    // the next boundary's evidence: the newest scanned bytes stay behind
-    if share >= 10 {
-        feed.span[..].copy_from_slice(&fresh[share - 10..share]);
-        feed.span_len = 10;
-    } else if feed.span_len + share <= 10 {
-        feed.span[feed.span_len..feed.span_len + share].copy_from_slice(&fresh[..share]);
-        feed.span_len += share;
-    } else {
-        // slide so the newest share, and only it, meets the window's back edge
-        let drop = feed.span_len + share - 10;
-        feed.span.copy_within(drop..feed.span_len, 0);
-        feed.span_len -= drop;
-        feed.span[feed.span_len..feed.span_len + share].copy_from_slice(&fresh[..share]);
-        feed.span_len += share;
-    }
-    feed.scanned += share;
+    feed.found |= feed.scan.found;
 }
 
 /// straight into the caller's buffer, with no staging buffer on the way out.
@@ -366,6 +494,7 @@ struct Tls {
     budget: i32,
     server_hello_left: usize,
     cipher: u16,
+    scan: VersionScan,
 }
 
 impl<S: Read + Write + RecordAlignment> Link<S> {
@@ -516,6 +645,7 @@ impl Tls {
             budget: FILTER_PACKETS,
             server_hello_left: 0,
             cipher: 0,
+            scan: VersionScan::default(),
         }
     }
 }
@@ -689,6 +819,9 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
             // A split writer can observe a hello after this snapshot; its progress outranks ours.
             if tls.server_hello_left == feed.start {
                 tls.server_hello_left = feed.left.saturating_sub(feed.scanned);
+                if feed.shaped == Shaped::Server {
+                    tls.scan = feed.scan;
+                }
             }
             if feed.shaped != Shaped::Nothing {
                 tls.present = true;
@@ -702,7 +835,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
             if feed.found {
                 tls.enable_xtls = tls.cipher != 0 && tls.cipher != TLS_AES_128_CCM_8_SHA256;
                 tls.budget = 0;
-            } else if feed.left > 0 && feed.scanned >= feed.left {
+            } else if feed.scan.done || (feed.left > 0 && feed.scanned >= feed.left) {
                 tls.budget = 0;
             }
             Some(*tls)
@@ -985,10 +1118,11 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
 impl Tls {
     fn observe(&mut self, bytes: &[u8]) {
         self.budget -= 1;
-        if bytes.len() >= 6 {
+        if self.server_hello_left == 0 && bytes.len() >= 6 {
             let head = &bytes[..6];
             if head[..3] == TLS_SERVER_HELLO && head[5] == 0x02 {
                 self.server_hello_left = (usize::from(head[3]) << 8 | usize::from(head[4])) + 5;
+                self.scan = VersionScan::start();
                 self.present = true;
                 self.twelve_or_above = true;
                 if self.cipher == 0 && bytes.len() > 43 {
@@ -1005,11 +1139,15 @@ impl Tls {
             return;
         }
         let scan = self.server_hello_left.min(bytes.len());
+        self.scan.feed(&bytes[..scan]);
+        if self.scan.cipher != 0 {
+            self.cipher = self.scan.cipher;
+        }
         self.server_hello_left = self.server_hello_left.saturating_sub(bytes.len());
-        if supports_tls13(&bytes[..scan]) {
+        if self.scan.found {
             self.enable_xtls = self.cipher != 0 && self.cipher != TLS_AES_128_CCM_8_SHA256;
             self.budget = 0;
-        } else if self.server_hello_left == 0 {
+        } else if self.scan.done || self.server_hello_left == 0 {
             self.budget = 0;
         }
     }
@@ -1491,10 +1629,9 @@ mod tests {
         let mut link = link(&[]);
         let tls = link.tls.snapshot();
         let feed = Feeding::new(&tls);
-        let mut head = vec![0x16, 0x03, 0x03, 0x00, 0x30, 0x02];
-        head.resize(46, 0);
-        head[44..46].copy_from_slice(&0x1301u16.to_be_bytes());
-        link.tls.update(|tls| tls.observe(&head));
+        let hello = server_hello();
+        let cut = 50;
+        link.tls.update(|tls| tls.observe(&hello[..cut]));
         let left = link.tls.snapshot().server_hello_left;
         assert!(left > 0, "the write observed a fragmented server hello");
         link.spend(&feed);
@@ -1503,94 +1640,71 @@ mod tests {
             left,
             "the read snapshot undid the write's progress"
         );
-        link.tls.update(|tls| tls.observe(&TLS13_VERSIONS));
+        link.tls.update(|tls| tls.observe(&hello[cut..]));
         assert!(
             link.tls.snapshot().enable_xtls,
             "the later fragment still selects Direct"
         );
     }
 
-    /// The walk the scan replaced, kept as this run's other frame: the same 64 walks of the same
-    /// hello through `windows(6)`, the same pinned fold, so one ops job reports both frames and
-    /// only their difference is a claim about the scan.
+    /// A version pattern in the random or session id is not the extension that selects 1.3.
     #[test]
-    fn the_serial_version_scan_costs_the_same_answer() {
-        let hello = scan_probe();
-        let mut fold: u32 = 0;
-        for _ in 0..64 {
-            let found = std::hint::black_box(&hello)
-                .windows(TLS13_VERSIONS.len())
-                .any(|window| window == TLS13_VERSIONS);
-            fold += u32::from(found);
-        }
-        assert_eq!(fold, 64, "the same 64 walks, six-byte window at a time");
+    fn a_version_pattern_outside_the_extension_list_is_not_tls13() {
+        let mut hello = server_hello_ext(&[]);
+        hello[11..17].copy_from_slice(&TLS13_VERSIONS);
+        assert!(
+            !supports_tls13(&hello),
+            "the random field holds no extension list"
+        );
+        hello = server_hello_ext(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x03]);
+        assert!(!supports_tls13(&hello), "1.2 is not the selected version");
+        hello = server_hello_ext(&[0x00, 0x0d, 0x00, 0x00]);
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        assert!(
+            !supports_tls13(&hello),
+            "the declared extension list ended before the trailing pattern"
+        );
+        hello = server_hello_ext(&[0x00, 0x0d, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        assert!(
+            supports_tls13(&hello),
+            "a later extension still selects 1.3"
+        );
+        assert!(supports_tls13(&server_hello()));
     }
 
-    /// The scan, and nothing else: 64 walks of one 512-byte hello whose extension sits in its own
-    /// last six bytes, so every round runs the whole length, the hello handed over opaquely so no
-    /// round is answered from the literal.
+    /// The parser reaches the same verdict whether the record arrives whole or a byte at a time.
     #[test]
-    fn the_word_version_scan_costs_the_scan_and_nothing_else() {
-        let hello = scan_probe();
-        let mut fold: u32 = 0;
-        for _ in 0..64 {
-            fold += u32::from(supports_tls13(std::hint::black_box(&hello)));
+    fn the_version_parser_finds_every_cut_of_a_split_hello() {
+        let hello = server_hello();
+        assert!(supports_tls13(&hello));
+        for cut in 0..hello.len() {
+            let mut scan = VersionScan::start();
+            scan.feed(&hello[..cut]);
+            scan.feed(&hello[cut..]);
+            assert!(scan.found, "cut {cut}");
         }
-        assert_eq!(fold, 64, "64 walks of one hello, folded after each");
+        let empty = server_hello_ext(&[]);
+        for cut in 0..=empty.len() {
+            let mut scan = VersionScan::start();
+            scan.feed(&empty[..cut]);
+            scan.feed(&empty[cut..]);
+            assert!(!scan.found, "cut {cut} invented a version extension");
+        }
     }
 
-    /// A hello no word's zero bytes answer early: the pattern is the last six bytes, so a round that
-    /// stopped early would fold a miss. Two zeros a word is the worst a real hello's length fields
-    /// and extension types put in one, and every one of them costs the candidate a compare.
-    fn scan_probe() -> Vec<u8> {
-        const NOISE: [u8; 8] = [0x9a, 0x00, 0x71, 0x2b, 0xb5, 0x0d, 0x00, 0xe1];
-        let mut hello = vec![0x16, 0x03, 0x03, 0x00, 0xf0, 0x02];
-        for i in 0..500usize {
-            hello.push(NOISE[i % NOISE.len()]);
-        }
-        hello.extend_from_slice(&TLS13_VERSIONS);
-        hello
-    }
-
-    /// Every start the window form tested is still tested: the pattern is spliced at each offset of
-    /// a hello, and each prefix that ends inside it is compared against `windows(6)` at the same
-    /// length, where the word rounds and the scalar tail meet.
     #[test]
-    fn the_word_version_scan_finds_every_offset_the_window_found() {
-        const NOISE: [u8; 8] = [0x00, 0x2c, 0x71, 0x2b, 0xb5, 0x0d, 0x00, 0xe1];
-        let mut body = Vec::new();
-        for i in 0..600usize {
-            body.push(NOISE[i % NOISE.len()]);
-        }
-        assert!(!supports_tls13(&body), "the body alone holds no extension");
-        for at in 0..=body.len() {
-            let mut case = body[..at].to_vec();
-            case.extend_from_slice(&TLS13_VERSIONS);
-            case.extend_from_slice(&body[at..]);
-            assert!(supports_tls13(&case), "the pattern spliced at {at}");
-            for cut in at..at + 6 {
-                assert_eq!(
-                    supports_tls13(&case[..cut]),
-                    case[..cut]
-                        .windows(6)
-                        .any(|window| window == TLS13_VERSIONS),
-                    "cut {cut} of the pattern spliced at {at}"
-                );
-            }
-        }
-        for case in [
-            &b"\x00\x01\x00\x01\x00\x01"[..],
-            b"\x00\x00\x00\x00\x00\x00",
-            b"\x00\x2b\x00\x02\x03",
-            b"",
-            b"\x00",
-        ] {
-            assert_eq!(
-                supports_tls13(case),
-                case.windows(6).any(|window| window == TLS13_VERSIONS),
-                "{case:02x?}"
-            );
-        }
+    fn a_continued_hello_does_not_sample_the_cipher_from_its_middle() {
+        let mut tls = Tls::new();
+        tls.server_hello_left = 100;
+        tls.scan = VersionScan::start();
+        let mut feed = Feeding::new(&tls);
+        let mut bytes = vec![0u8; 60];
+        bytes[43] = 0x40;
+        feed_extent(&bytes, &mut feed);
+        assert!(
+            !feed.sampled,
+            "a head that starts mid-record holds no cipher field"
+        );
     }
 
     /// The scan budget is spent after the handshake; a steady read must not build the
@@ -2168,15 +2282,23 @@ mod tests {
     }
 
     fn server_hello() -> Vec<u8> {
+        server_hello_with(0x1301, &TLS13_VERSIONS)
+    }
+
+    fn server_hello_ext(extensions: &[u8]) -> Vec<u8> {
+        server_hello_with(0x1301, extensions)
+    }
+
+    fn server_hello_with(cipher: u16, extensions: &[u8]) -> Vec<u8> {
         let mut payload = vec![0x02, 0x00, 0x00, 0x00];
         payload.extend_from_slice(&[0x03, 0x03]);
         payload.extend_from_slice(&[0x7fu8; 32]);
         payload.push(32);
         payload.extend_from_slice(&[0u8; 32]);
-        payload.extend_from_slice(&[0x00, 0x13, 0x01]);
+        payload.extend_from_slice(&cipher.to_be_bytes());
         payload.push(0);
-        payload.extend_from_slice(&[0x00, 0x00]);
-        payload.extend_from_slice(&TLS13_VERSIONS);
+        payload.extend_from_slice(&u16::try_from(extensions.len()).unwrap().to_be_bytes());
+        payload.extend_from_slice(extensions);
         let len = u32::try_from(payload.len() - 4).unwrap();
         payload[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
         let mut out = vec![0x16, 0x03, 0x03];
@@ -2299,13 +2421,7 @@ mod tests {
     }
 
     fn short_server_hello(cipher: u16) -> Vec<u8> {
-        let mut hello = vec![0u8; 61];
-        hello[..3].copy_from_slice(&TLS_SERVER_HELLO);
-        hello[3..5].copy_from_slice(&56u16.to_be_bytes());
-        hello[5] = 0x02;
-        hello[44..46].copy_from_slice(&cipher.to_be_bytes());
-        hello[46..52].copy_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-        hello
+        server_hello_with(cipher, &TLS13_VERSIONS)
     }
 
     #[test]

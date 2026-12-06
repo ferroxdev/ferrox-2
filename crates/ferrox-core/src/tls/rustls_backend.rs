@@ -85,7 +85,7 @@ impl<S: Stream> std::fmt::Debug for RustlsProvider<S> {
 /// as its own anchor. `Debug` is derived because the crate denies its absence.
 #[derive(Debug)]
 struct Pinned {
-    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    inner: Option<Arc<rustls::client::WebPkiServerVerifier>>,
     pins: crate::foxy::pin::Pins,
 }
 
@@ -380,24 +380,43 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let pinned = self.pins.holds(end_entity);
-        if let Err(error) = self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            // The operator pinned this key, so the key is the authority a stale device store withholds; everything else about the certificate is still checked.
-            if !pinned {
-                return Err(error);
+        match &self.inner {
+            Some(inner) => {
+                if let Err(error) = inner.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                ) {
+                    // The operator pinned this key, so the key is the authority a stale device store withholds; everything else about the certificate is still checked.
+                    if !pinned {
+                        return Err(error);
+                    }
+                    anchored(end_entity)?.verify_server_cert(
+                        end_entity,
+                        intermediates,
+                        server_name,
+                        ocsp_response,
+                        now,
+                    )?;
+                }
             }
-            anchored(end_entity)?.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            )?;
+            None if !pinned => {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+            // No device root can build this chain, so the pinned leaf is the only anchor; the name and validity checks still run.
+            None => {
+                anchored(end_entity)?.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                )?;
+            }
         }
         if pinned {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
@@ -414,7 +433,15 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        match &self.inner {
+            Some(inner) => inner.verify_tls12_signature(message, cert, dss),
+            None => rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &provider().signature_verification_algorithms,
+            ),
+        }
     }
 
     fn verify_tls13_signature(
@@ -423,11 +450,24 @@ impl rustls::client::danger::ServerCertVerifier for Pinned {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
+        match &self.inner {
+            Some(inner) => inner.verify_tls13_signature(message, cert, dss),
+            None => rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &provider().signature_verification_algorithms,
+            ),
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
+        match &self.inner {
+            Some(inner) => inner.supported_verify_schemes(),
+            None => provider()
+                .signature_verification_algorithms
+                .supported_schemes(),
+        }
     }
 }
 
@@ -586,8 +626,13 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
         })
             as Arc<dyn rustls::client::danger::ServerCertVerifier>)
     } else if !cfg.pins.is_empty() {
-        let plain = build_chain(&roots, &provider)?;
-        let _ = chain.set(Ok(Arc::clone(&plain)));
+        let plain = if cfg.roots.is_empty() {
+            None
+        } else {
+            let plain = build_chain(&roots, &provider)?;
+            let _ = chain.set(Ok(Arc::clone(&plain)));
+            Some(plain)
+        };
         let pinned: Arc<dyn rustls::client::danger::ServerCertVerifier> = Arc::new(Pinned {
             inner: plain,
             pins: cfg.pins.clone(),
@@ -4644,6 +4689,81 @@ mod tests {
             !Arc::ptr_eq(&built, &empty),
             "a dial that names no anchor stores a different store"
         );
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "needs a loopback socket, and ring's assembly behind it"
+    )]
+    #[test]
+    fn a_leaf_pin_with_no_device_roots_still_anchors_the_leaf() {
+        case(|stream| {
+            let mut cfg = client("tls.test", &[b"test-only"]);
+            cfg.roots = Vec::new().into();
+            cfg.pins = crate::foxy::pin::Pins::parse([
+                crate::foxy::pin::spki_pin(ANCHOR).expect("the anchor's key pin")
+            ]);
+            let mut client = crate::tls::connect(&cfg, stream).expect("configures");
+            client
+                .handshake()
+                .expect("the pinned leaf is the only anchor");
+            client.write_all(b"ping").expect("writes");
+            client.flush().expect("flushes");
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).expect("reads");
+            assert_eq!(&buf, b"ping");
+        });
+    }
+
+    #[cfg_attr(miri, ignore = "needs ring's webpki assembly")]
+    #[test]
+    fn a_leaf_pin_with_no_device_roots_still_checks_the_name_and_validity() {
+        let verifier = Pinned {
+            inner: None,
+            pins: crate::foxy::pin::Pins::parse([
+                crate::foxy::pin::spki_pin(ANCHOR).expect("the leaf's key pin")
+            ]),
+        };
+        let leaf = rustls::pki_types::CertificateDer::from(ANCHOR);
+        let wrong =
+            rustls::pki_types::ServerName::try_from("wrong.test".to_owned()).expect("a dns name");
+        let error = rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            &verifier,
+            &leaf,
+            &[],
+            &wrong,
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+        .expect_err("the name still checks");
+        assert!(
+            format!("{error:?}").contains("NotValidForName"),
+            "{error:?}"
+        );
+        let name =
+            rustls::pki_types::ServerName::try_from("tls.test".to_owned()).expect("a dns name");
+        let future = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+            4_000_000_000,
+        ));
+        let error = rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            &verifier,
+            &leaf,
+            &[],
+            &name,
+            &[],
+            future,
+        )
+        .expect_err("the validity window still checks");
+        assert!(format!("{error:?}").contains("Expired"), "{error:?}");
+        rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            &verifier,
+            &leaf,
+            &[],
+            &name,
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+        .expect("the pinned leaf is the only anchor");
     }
 
     /// A WARP edge is named by its key alone: a matching SPKI accepts without anchors or a name,

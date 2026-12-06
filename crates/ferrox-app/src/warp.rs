@@ -735,8 +735,7 @@ impl WarpSpec {
                         return Err(error.into_message());
                     }
                     let identity = register(self, enroll)?;
-                    quarantine(path);
-                    identity.save(path)?;
+                    replace_identity(path, |path| identity.save(path))?;
                     return Ok(identity);
                 }
                 Err(error) => return Err(error.into_message()),
@@ -755,8 +754,7 @@ impl WarpSpec {
                     ));
                 }
                 let identity = register(self, enroll)?;
-                quarantine(path);
-                identity.save(path)?;
+                replace_identity(path, |path| identity.save(path))?;
                 return Ok(identity);
             }
             if test {
@@ -774,8 +772,7 @@ impl WarpSpec {
                     if should_reprovision(self.register, error.refused, reprovision_enabled()) =>
                 {
                     let identity = register(self, enroll)?;
-                    quarantine(path);
-                    identity.save(path)?;
+                    replace_identity(path, |path| identity.save(path))?;
                     Ok(identity)
                 }
                 Err(error) => {
@@ -1462,6 +1459,7 @@ fn corrupt_target(path: &Path) -> PathBuf {
     target
 }
 
+#[cfg(test)]
 fn quarantine(path: &Path) {
     let target = corrupt_target(path);
     if let Err(error) = std::fs::rename(path, &target) {
@@ -1473,6 +1471,16 @@ fn quarantine(path: &Path) {
         #[cfg(unix)]
         crate::ownership::hand_back(&target);
     }
+}
+
+fn replace_identity(
+    path: &Path,
+    save: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if path.is_file() {
+        backup_corrupt(path)?;
+    }
+    save(path)
 }
 
 fn backup_corrupt(path: &Path) -> Result<(), String> {
@@ -4388,8 +4396,7 @@ pub(crate) fn one_tap(
     };
     if replace_masque {
         let identity = register(&spec, true)?;
-        quarantine(&path);
-        identity.save(&path)?;
+        replace_identity(&path, |path| identity.save(path))?;
     }
     if !resumed && matches!(mode, Mode::Gool | Mode::GoolClassic) {
         if let Some(identity) = &spec.gool.inline {
@@ -6636,6 +6643,32 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        std::fs::remove_dir_all(&dir).expect("the scratch directory is removed");
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_active_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-warp-replace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("warp-identity.json");
+        std::fs::write(&path, b"the active identity").expect("an identity");
+        let error = replace_identity(&path, |_| Err("the write failed".to_owned()))
+            .expect_err("the save fails");
+        assert_eq!(error, "the write failed");
+        assert_eq!(
+            std::fs::read(&path).expect("the active identity"),
+            b"the active identity",
+            "a failed save must not empty the path the next run loads"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("warp-identity.json.corrupt")).expect("the backup"),
+            b"the active identity"
+        );
         std::fs::remove_dir_all(&dir).expect("the scratch directory is removed");
     }
 
