@@ -1439,3 +1439,14 @@ hex ops-retired-instructions UNBLESSED scripts/count-ops.sh
 hex syscalls-per-encode UNBLESSED scripts/count-ops.sh
 hex staging-copies-per-byte UNBLESSED not measured
 hex seconds-per-encode UNBLESSED .github/workflows/bench.yml
+foxy-relay ops-retired-instructions UNBLESSED scripts/count-ops.sh
+foxy-relay default-routes 4 ferrox-app::foxy_relay::tests::the_defaults_are_the_references_own_routes_and_codes
+foxy-relay default-failover-codes 2 ferrox-app::foxy_relay::tests::the_defaults_are_the_references_own_routes_and_codes
+foxy-relay direct-attempts-before-a-relay 1 ferrox-app::relay_loopback::a_blocked_plane_answers_through_the_relay
+foxy-relay relay-attempts-before-an-answer 2 ferrox-app::relay_loopback::a_failed_relay_hands_over_to_the_next
+foxy-relay relayed-requests-per-blocked-call 1 ferrox-app::relay_loopback::a_blocked_plane_answers_through_the_relay
+foxy-relay relay-requests-when-the-plane-answers 0 ferrox-app::relay_loopback::a_plane_answer_that_is_not_a_failover_code_is_not_relayed
+foxy-relay direct-answer-returned-when-every-relay-fails 1 ferrox-app::relay_loopback::a_direct_failover_remains_when_every_relay_fails
+foxy-relay syscalls-per-relayed-call UNBLESSED scripts/count-ops.sh
+foxy-relay user-space-copies-per-relayed-call UNBLESSED no copy checker yet
+foxy-relay seconds-per-relayed-call UNBLESSED CI bench.yml (gate 3)

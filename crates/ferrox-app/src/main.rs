@@ -34,6 +34,7 @@ mod foxy_challenge;
 mod foxy_latency;
 #[cfg(test)]
 mod foxy_live;
+mod foxy_relay;
 mod geodata;
 mod group;
 mod grpc;

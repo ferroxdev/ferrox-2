@@ -148,6 +148,7 @@ impl VeepnOut {
                 omit_sni: false,
                 verify_names: Vec::new(),
                 pins: ferrox_core::foxy::pin::Pins::default(),
+                relay: None,
             });
         }
         if origins.is_empty() {

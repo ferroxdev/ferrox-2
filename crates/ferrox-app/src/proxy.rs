@@ -49498,6 +49498,7 @@ fn foxy_account(
     token_file: &str,
     roots: &ferrox_core::tls::Anchors,
     upstream: Option<&crate::foxy::UpstreamProxy>,
+    relay: Option<&std::sync::Arc<crate::foxy_relay::Relay>>,
 ) -> Option<std::sync::Arc<crate::foxy_account::Account>> {
     let pass = pasted.clone();
     if email.is_empty() && pass.token.is_empty() {
@@ -49518,6 +49519,10 @@ fn foxy_account(
     guardian.pin_before_capture();
     fxa.upstream = upstream.cloned();
     guardian.upstream = upstream.cloned();
+    if let Some(relay) = relay {
+        fxa.relay = Some(std::sync::Arc::clone(relay));
+        guardian.relay = Some(std::sync::Arc::clone(relay));
+    }
     let account = std::sync::Arc::new(crate::foxy_account::Account {
         fxa,
         guardian,
@@ -49811,6 +49816,11 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             }
         };
         let roots = ca_roots(settings);
+        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, roots.clone());
+        if let Some(relay) = relay.as_mut() {
+            relay.pin_before_capture();
+        }
+        let relay = relay.map(std::sync::Arc::new);
         let Some(pins) =
             ferrox_core::foxy::pin::Pins::parse_checked(foxy_list_or(&link, settings, "spkiPins"))
         else {
@@ -49855,6 +49865,7 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             &token_file,
             &roots,
             upstream.as_ref(),
+            relay.as_ref(),
         );
         let pass = account
             .as_ref()
@@ -49876,12 +49887,16 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
                     .map(|address| (std::sync::Arc::clone(&edge.host), address))
             })
             .collect();
-        let account_edges: Vec<SocketAddr> = account.as_ref().map_or_else(Vec::new, |account| {
-            [account.fxa.address, account.guardian.address]
-                .into_iter()
-                .flatten()
-                .collect()
-        });
+        let mut account_edges: Vec<SocketAddr> =
+            account.as_ref().map_or_else(Vec::new, |account| {
+                [account.fxa.address, account.guardian.address]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            });
+        if let Some(relay) = &relay {
+            account_edges.extend(relay.addresses());
+        }
         return Some(FoxyOut {
             account,
             ladder,

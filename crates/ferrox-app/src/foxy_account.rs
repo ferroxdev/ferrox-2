@@ -842,6 +842,8 @@ pub(crate) struct Endpoint {
     pub(crate) verify_names: Vec<String>,
     /// The leaf keys a fronted certificate must match.
     pub(crate) pins: ferrox_core::foxy::pin::Pins,
+    /// The hops a blocked control plane may reach through, shared by every clone of this origin.
+    pub(crate) relay: Option<std::sync::Arc<crate::foxy_relay::Relay>>,
 }
 
 impl Endpoint {
@@ -892,6 +894,7 @@ impl Endpoint {
             omit_sni: false,
             verify_names: Vec::new(),
             pins: ferrox_core::foxy::pin::Pins::default(),
+            relay: None,
         })
     }
 
@@ -1696,17 +1699,72 @@ pub(crate) fn send(
     if let Some(cookie) = cookie.as_deref() {
         headers.push(("Cookie", cookie));
     }
-    // The account API answers the same bytes over HTTP/1.1; only the browser challenge needs h2.
-    let reply = if wants_h2(endpoint, agent) {
-        h2_ask(endpoint, method, &url, &headers, body)
-    } else {
-        ask(endpoint, method, &url, &headers, body)
+    let absolute = format!("https://{}{url}", endpoint.host_header());
+    let reply = match endpoint.relay.as_deref() {
+        Some(relay) if relay.route_matches(&absolute) => relayed(
+            endpoint, relay, agent, method, &url, &absolute, &headers, body,
+        ),
+        _ => exchange(endpoint, agent, method, &url, &headers, body),
     }
     .map_err(Denied::Unreachable)?;
     if let Ok(mut jar) = jar.lock() {
         jar.absorb(&endpoint.host, &reply);
     }
     Ok(reply)
+}
+
+/// The direct attempt, shared by the plain path and the relay's first leg.
+fn exchange(
+    endpoint: &Endpoint,
+    agent: crate::foxy_challenge::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Reply, String> {
+    // The account API answers the same bytes over HTTP/1.1; only the browser challenge needs h2.
+    if wants_h2(endpoint, agent) {
+        h2_ask(endpoint, method, url, headers, body)
+    } else {
+        ask(endpoint, method, url, headers, body)
+    }
+}
+
+/// The plane first; a failover answer, a refused dial or a dead hop hands the call to the relays, and the direct answer is what remains when every route fails.
+fn relayed(
+    endpoint: &Endpoint,
+    relay: &crate::foxy_relay::Relay,
+    agent: crate::foxy_challenge::Agent,
+    method: &str,
+    url: &str,
+    absolute: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Reply, String> {
+    let direct = exchange(endpoint, agent, method, url, headers, body);
+    if let Ok(reply) = &direct
+        && !relay.failover(reply.status)
+    {
+        return direct;
+    }
+    for candidate in &relay.candidates {
+        let path = crate::foxy_relay::request_path(candidate, absolute);
+        // A relay is plain HTTP/1.1 even when the direct challenge would have ridden h2.
+        match ask(candidate, method, &path, headers, body) {
+            Ok(reply) => {
+                if let Some(error) = reply.header("X-Relay-Error") {
+                    eprintln!("foxy: relay {} refused the call: {error}", candidate.host);
+                    continue;
+                }
+                if relay.failover(reply.status) || relay.gateway(reply.status) {
+                    continue;
+                }
+                return Ok(reply);
+            }
+            Err(why) => eprintln!("foxy: relay {} failed: {why}", candidate.host),
+        }
+    }
+    direct
 }
 
 /// A padding character an autofilled or pasted credential can carry: every Unicode whitespace/separator (space, NBSP, ideographic, line/paragraph breaks) plus the zero-width marks (ZWSP/ZWNJ/ZWJ) and the BOM, none of which a real address or a real code contains.
@@ -4557,6 +4615,287 @@ mod login_fallback {
             .sign_in("person@example.com", "hunter2")
             .expect("the origin after the missing route signs in");
         assert!(account.current().token.starts_with("eyJ"), "and mints");
+    }
+}
+
+#[cfg(test)]
+mod relay_loopback {
+    use super::*;
+    use crate::conn::Listener;
+    use std::collections::VecDeque;
+    use std::io::{BufRead, Read, Write};
+    use std::sync::{Arc, mpsc};
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        target: String,
+        host: String,
+        authorization: Option<String>,
+    }
+
+    fn take<S: BufRead>(io: &mut S) -> Option<Seen> {
+        let mut line = String::new();
+        if io.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let mut parts = line.trim_end().split(' ');
+        let method = parts.next()?.to_owned();
+        let target = parts.next()?.to_owned();
+        let mut seen = Seen {
+            method,
+            target,
+            host: String::new(),
+            authorization: None,
+        };
+        let mut length = 0usize;
+        loop {
+            let mut head = String::new();
+            if io.read_line(&mut head).ok()? == 0 {
+                return None;
+            }
+            let head = head.trim_end();
+            if head.is_empty() {
+                break;
+            }
+            let Some((name, value)) = head.split_once(':') else {
+                continue;
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "host" => seen.host = value.trim().to_owned(),
+                "authorization" => seen.authorization = Some(value.trim().to_owned()),
+                "content-length" => length = value.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        let mut body = vec![0u8; length];
+        if length > 0 {
+            io.read_exact(&mut body).ok()?;
+        }
+        Some(seen)
+    }
+
+    fn answer(status: u16, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status} X\r\n").into_bytes();
+        for (name, value) in headers {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        out
+    }
+
+    type Script = Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>;
+
+    fn scripted(answers: &[Vec<u8>]) -> Script {
+        Arc::new(std::sync::Mutex::new(answers.iter().cloned().collect()))
+    }
+
+    fn serve(
+        listener: &Listener,
+        root: &ferrox_core::tls::TlsServerConfig,
+        tx: &mpsc::Sender<Seen>,
+        direct: Script,
+        relay: Script,
+    ) {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            stream.set_read_timeout(Some(IO_TIMEOUT)).expect("timeout");
+            let mut tls = ferrox_core::tls::accept(root, stream).expect("accepts");
+            let mut io = BufReader::new(&mut tls);
+            let Some(seen) = take(&mut io) else {
+                continue;
+            };
+            drop(io);
+            let queue = if seen.host.starts_with("relay.") {
+                &relay
+            } else {
+                &direct
+            };
+            let out = queue
+                .lock()
+                .ok()
+                .and_then(|mut queue| queue.pop_front())
+                .unwrap_or_else(|| answer(500, &[], ""));
+            let _ = tx.send(seen);
+            let _ = tls.write_all(&out);
+            let _ = tls.flush();
+        }
+    }
+
+    fn pair() -> (ferrox_core::tls::TlsServerConfig, ferrox_core::tls::Anchors) {
+        let minted = rcgen::generate_simple_self_signed(vec![
+            "vpn.mozilla.org".to_owned(),
+            "relay.example".to_owned(),
+        ])
+        .expect("mints");
+        let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
+        let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
+        let root = ferrox_core::tls::parse_pem_identity(minted.cert.pem().as_bytes(), &key_pem)
+            .expect("identity");
+        (root, roots.into())
+    }
+
+    fn endpoint(
+        url: &str,
+        address: std::net::SocketAddr,
+        roots: ferrox_core::tls::Anchors,
+    ) -> Endpoint {
+        Endpoint {
+            address: Some(address),
+            ..Endpoint::parse(url, roots).expect("parses")
+        }
+    }
+
+    struct Edge {
+        address: std::net::SocketAddr,
+        roots: ferrox_core::tls::Anchors,
+        rx: mpsc::Receiver<Seen>,
+    }
+
+    fn edge(direct: Script, relay: Script) -> Edge {
+        let (root, roots) = pair();
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || serve(&listener, &root, &tx, direct, relay));
+        Edge {
+            address: format!("127.0.0.1:{port}").parse().expect("addr"),
+            roots,
+            rx,
+        }
+    }
+
+    fn with_relay(edge: &Edge, starts: &[&str]) -> Endpoint {
+        let candidates = starts
+            .iter()
+            .map(|path| {
+                endpoint(
+                    &format!("https://relay.example{path}"),
+                    edge.address,
+                    edge.roots.clone(),
+                )
+            })
+            .collect();
+        let mut guardian = endpoint("https://vpn.mozilla.org", edge.address, edge.roots.clone());
+        guardian.relay = Some(Arc::new(crate::foxy_relay::Relay {
+            candidates,
+            routes: crate::foxy_relay::ALL_ROUTES,
+            failover: vec![406, 451],
+        }));
+        guardian
+    }
+
+    fn log(rx: &mpsc::Receiver<Seen>) -> Vec<Seen> {
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn a_blocked_plane_answers_through_the_relay() {
+        let direct = scripted(&[answer(406, &[], "blocked")]);
+        let relay = scripted(&[answer(
+            200,
+            &[("Set-Cookie", "a=b; Domain=.vpn.mozilla.org")],
+            "relayed",
+        )]);
+        let edge = edge(direct, relay);
+        let guardian = with_relay(&edge, &[""]);
+        let jar = Mutex::new(Jar::default());
+        let reply = send(
+            &guardian,
+            &jar,
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[("Authorization", "Bearer t")],
+            b"",
+        )
+        .expect("the relay answers");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"relayed");
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 2, "one direct call, one relay call: {seen:?}");
+        assert_eq!(seen[0].host, "vpn.mozilla.org");
+        assert_eq!(seen[1].host, "relay.example");
+        assert_eq!(seen[1].method, "GET");
+        assert_eq!(
+            seen[1].target,
+            "/?url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
+        );
+        assert_eq!(seen[1].authorization.as_deref(), Some("Bearer t"));
+        assert!(
+            jar.lock()
+                .expect("jars")
+                .header("vpn.mozilla.org")
+                .is_some(),
+            "the target's cookie is absorbed under the target, not the relay"
+        );
+    }
+
+    #[test]
+    fn a_plane_answer_that_is_not_a_failover_code_is_not_relayed() {
+        let direct = scripted(&[answer(403, &[], "refused")]);
+        let edge = edge(direct, scripted(&[]));
+        let guardian = with_relay(&edge, &[""]);
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[],
+            b"",
+        )
+        .expect("the plane answers");
+        assert_eq!(reply.status, 403);
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 1, "no relay is asked: {seen:?}");
+        assert_eq!(seen[0].host, "vpn.mozilla.org");
+    }
+
+    #[test]
+    fn a_failed_relay_hands_over_to_the_next() {
+        let direct = scripted(&[answer(451, &[], "country")]);
+        let relay = scripted(&[
+            answer(200, &[("X-Relay-Error", "blocked")], ""),
+            answer(200, &[], "second"),
+        ]);
+        let edge = edge(direct, relay);
+        let guardian = with_relay(&edge, &["/one", "/two"]);
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[],
+            b"",
+        )
+        .expect("the second relay answers");
+        assert_eq!(reply.body, b"second");
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 3, "direct, first relay, second relay: {seen:?}");
+        assert!(seen[1].target.starts_with("/one?url="), "{:?}", seen[1]);
+        assert!(seen[2].target.starts_with("/two?url="), "{:?}", seen[2]);
+    }
+
+    #[test]
+    fn a_direct_failover_remains_when_every_relay_fails() {
+        let direct = scripted(&[answer(406, &[], "challenge")]);
+        let relay = scripted(&[answer(406, &[], "still")]);
+        let edge = edge(direct, relay);
+        let guardian = with_relay(&edge, &[""]);
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[],
+            b"",
+        )
+        .expect("the direct challenge is kept for the solver");
+        assert_eq!(reply.status, 406);
+        assert_eq!(reply.body, b"challenge");
     }
 }
 
