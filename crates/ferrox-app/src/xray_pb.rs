@@ -6658,11 +6658,11 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn varint(&mut self) -> Result<u64, String> {
-        if let Some(&byte) = self.buf.get(self.pos) {
-            if byte & 0x80 == 0 {
-                self.pos += 1;
-                return Ok(u64::from(byte));
-            }
+        if let Some(&byte) = self.buf.get(self.pos)
+            && byte & 0x80 == 0
+        {
+            self.pos += 1;
+            return Ok(u64::from(byte));
         }
         self.varint_long()
     }

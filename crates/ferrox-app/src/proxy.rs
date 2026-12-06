@@ -100267,15 +100267,15 @@ mod request_path_cost {
                 .next()
                 .unwrap_or("");
             let mut parts = line.split_whitespace();
-            if parts.next() == Some("GET") {
-                if let Some(target) = parts.next() {
-                    total = total.wrapping_add(
-                        target
-                            .split_once('?')
-                            .map_or(target, |(base, _)| base)
-                            .len(),
-                    );
-                }
+            if parts.next() == Some("GET")
+                && let Some(target) = parts.next()
+            {
+                total = total.wrapping_add(
+                    target
+                        .split_once('?')
+                        .map_or(target, |(base, _)| base)
+                        .len(),
+                );
             }
         }
         total
