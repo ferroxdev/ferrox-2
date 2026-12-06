@@ -110,6 +110,10 @@ fn sink() -> MutexGuard<'static, Option<Box<dyn Write + Send>>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn masks() -> Option<(u8, i64)> {
+    lock().as_ref().map(|config| (config.mask4, config.mask6))
+}
+
 /// Read the top-level `log` object, keeping the reference's names and the access path's meaning.
 pub(crate) fn parse(root: &Json) -> Result<Config, String> {
     let Some(section) = root.get("log") else {
@@ -226,7 +230,7 @@ pub(crate) fn record(
     reason: &str,
     email: &str,
 ) {
-    let Some(config) = lock().clone() else {
+    let Some((mask4, mask6)) = masks() else {
         return;
     };
     let mut sink = sink();
@@ -235,14 +239,14 @@ pub(crate) fn record(
     };
     let source = source.map_or_else(
         || "unknown".to_owned(),
-        |source| address(source, config.mask4, config.mask6),
+        |source| address(source, mask4, mask6),
     );
-    let masked_destination = if config.mask4 < 32 || config.mask6 != 128 {
+    let masked_destination = if mask4 < 32 || mask6 != 128 {
         destination
             .to_string()
             .parse::<SocketAddr>()
             .ok()
-            .map(|addr| address(addr, config.mask4, config.mask6))
+            .map(|addr| address(addr, mask4, mask6))
     } else {
         None
     };
@@ -475,34 +479,79 @@ impl std::fmt::Write for Escaper<'_> {
 }
 
 fn address(address: SocketAddr, mask4: u8, mask6: i64) -> String {
+    let mut out = String::with_capacity(45);
+    push_address(&mut out, address, mask4, mask6);
+    out
+}
+
+fn push_address(out: &mut String, address: SocketAddr, mask4: u8, mask6: i64) {
     match address {
-        SocketAddr::V4(address) => format!("{}:{}", mask_v4(*address.ip(), mask4), address.port()),
+        SocketAddr::V4(address) => {
+            if mask4 >= 32 {
+                for (index, &octet) in address.ip().octets().iter().enumerate() {
+                    if index > 0 {
+                        out.push('.');
+                    }
+                    push_octet(out, octet);
+                }
+            } else {
+                push_masked_v4(out, *address.ip(), mask4);
+            }
+            out.push(':');
+            push_u16(out, address.port());
+        }
         SocketAddr::V6(address) => {
-            format!("[{}]:{}", mask_v6(*address.ip(), mask6), address.port())
+            out.push('[');
+            push_masked_v6(out, *address.ip(), mask6);
+            out.push_str("]:");
+            push_u16(out, address.port());
         }
     }
 }
 
+fn push_u16(out: &mut String, value: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    let mut value = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for &digit in &digits[at..] {
+        out.push(char::from(digit));
+    }
+}
+
+#[cfg(test)]
 fn mask_v4(ip: Ipv4Addr, mask: u8) -> String {
     if mask >= 32 {
         return ip.to_string();
     }
+    let mut out = String::with_capacity(15);
+    push_masked_v4(&mut out, ip, mask);
+    out
+}
+
+fn push_masked_v4(out: &mut String, ip: Ipv4Addr, mask: u8) {
     if mask == 0 {
-        return "[Masked IPv4]".to_owned();
+        out.push_str("[Masked IPv4]");
+        return;
     }
     let keep = usize::from(mask / 8);
-    let mut out = String::with_capacity(15);
     for (at, &octet) in ip.octets().iter().enumerate() {
         if at > 0 {
             out.push('.');
         }
         if at < keep {
-            push_octet(&mut out, octet);
+            push_octet(out, octet);
         } else {
             out.push('*');
         }
     }
-    out
 }
 
 /// Writes one octet's decimal digits without the formatting machinery a per-octet `to_string` pays.
@@ -520,18 +569,204 @@ fn push_octet(out: &mut String, octet: u8) {
     }
 }
 
+#[cfg(test)]
 fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
+    let mut out = String::with_capacity(45);
+    push_masked_v6(&mut out, ip, mask);
+    out
+}
+
+fn push_masked_v6(out: &mut String, ip: Ipv6Addr, mask: i64) {
     if mask == 128 {
-        return ip.to_string();
+        let _ = std::fmt::write(out, format_args!("{ip}"));
+        return;
     }
     if mask == 0 {
-        return "Masked IPv6".to_owned();
+        out.push_str("Masked IPv6");
+        return;
     }
     if !(1..128).contains(&mask) {
-        return format!("<nil>/{mask}");
+        let _ = std::fmt::write(out, format_args!("<nil>/{mask}"));
+        return;
     }
     let bits = u128::from(ip) & (u128::MAX << (128 - mask as u32));
-    format!("{}/{mask}", Ipv6Addr::from(bits))
+    let _ = std::fmt::write(out, format_args!("{}/{}", Ipv6Addr::from(bits), mask));
+}
+
+#[cfg(test)]
+mod address_cost {
+    use super::{address, push_address};
+    use std::net::SocketAddr;
+
+    fn old_address(source: SocketAddr, mask4: u8, mask6: i64) -> String {
+        match source {
+            SocketAddr::V4(source) => {
+                format!("{}:{}", super::mask_v4(*source.ip(), mask4), source.port())
+            }
+            SocketAddr::V6(source) => {
+                format!(
+                    "[{}]:{}",
+                    super::mask_v6(*source.ip(), mask6),
+                    source.port()
+                )
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn address_old(source: SocketAddr, mask4: u8, mask6: i64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address(std::hint::black_box(source), mask4, mask6).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_new(source: SocketAddr, mask4: u8, mask6: i64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(45);
+            push_address(&mut out, std::hint::black_box(source), mask4, mask6);
+            total += out.len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_masked_old(rounds: usize) -> usize {
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address(std::hint::black_box(source), 24, 128).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_masked_new(rounds: usize) -> usize {
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(45);
+            push_address(&mut out, std::hint::black_box(source), 24, 128);
+            total += out.len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_v6_masked_old(rounds: usize) -> usize {
+        let source: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address(std::hint::black_box(source), 32, 64).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_v6_masked_new(rounds: usize) -> usize {
+        let source: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(45);
+            push_address(&mut out, std::hint::black_box(source), 32, 64);
+            total += out.len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_v6_full_old(rounds: usize) -> usize {
+        let source: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address(std::hint::black_box(source), 32, 128).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_v6_full_new(rounds: usize) -> usize {
+        let source: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(45);
+            push_address(&mut out, std::hint::black_box(source), 32, 128);
+            total += out.len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn snapshot_old(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let config = std::hint::black_box(super::lock().clone().expect("a config"));
+            total += usize::from(config.mask4);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn snapshot_new(rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (mask4, _) = std::hint::black_box(super::masks().expect("a config"));
+            total += usize::from(mask4);
+        }
+        total
+    }
+
+    #[test]
+    fn the_access_line_costs_no_config_clone() {
+        let _guard = crate::stats::test_lock();
+        let path = "x".repeat(64);
+        *super::lock() = Some(super::Config {
+            access: Some(path),
+            mask4: 24,
+            mask6: 128,
+        });
+        assert_eq!(snapshot_old(4096), snapshot_new(4096));
+        *super::lock() = None;
+    }
+
+    #[test]
+    fn an_address_is_written_without_the_format() {
+        let v4: SocketAddr = "192.0.2.10:1234".parse().expect("address");
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        for (source, mask4, mask6) in [
+            (v4, 32, 128),
+            (v4, 24, 128),
+            (v4, 0, 128),
+            (v6, 32, 128),
+            (v6, 32, 32),
+            (v6, 32, 0),
+        ] {
+            assert_eq!(
+                address(source, mask4, mask6),
+                old_address(source, mask4, mask6)
+            );
+        }
+        assert_eq!(
+            address_old(v4, 32, 128, 4096),
+            address_new(v4, 32, 128, 4096)
+        );
+        for (source, mask4, mask6) in [(v4, 24, 128), (v4, 16, 128), (v4, 8, 128), (v4, 0, 128)] {
+            assert_eq!(
+                address(source, mask4, mask6),
+                old_address(source, mask4, mask6)
+            );
+            assert_eq!(
+                address_old(source, mask4, mask6, 4096),
+                address_new(source, mask4, mask6, 4096)
+            );
+        }
+        assert_eq!(address_masked_old(4096), address_masked_new(4096));
+        assert_eq!(address_v6_masked_old(4096), address_v6_masked_new(4096));
+        assert_eq!(address_v6_full_old(4096), address_v6_full_new(4096));
+    }
 }
 
 #[cfg(test)]

@@ -1681,8 +1681,20 @@ fn frame_bytes(command: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 fn push_frame(out: &mut Vec<u8>, command: u8, stream: u32, payload: &[u8]) {
-    push_header(out, command, stream, payload.len());
-    out.extend_from_slice(payload);
+    let length = payload.len();
+    let mut head = [0u8; HEADER];
+    head[0] = command;
+    head[1..5].copy_from_slice(&stream.to_be_bytes());
+    head[5..7].copy_from_slice(&(length as u16).to_be_bytes());
+    out.reserve(HEADER + length);
+    let at = out.len();
+    // SAFETY: the reservation leaves room for the header and payload, and both copies stay inside it.
+    unsafe {
+        let dst = out.as_mut_ptr().add(at);
+        std::ptr::copy_nonoverlapping(head.as_ptr(), dst, HEADER);
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(HEADER), length);
+        out.set_len(at + HEADER + length);
+    }
 }
 
 fn push_waste(out: &mut Vec<u8>, len: usize) {
@@ -1884,20 +1896,50 @@ fn password_hash(password: &str) -> [u8; PASSWORD_LEN] {
 }
 
 fn settings_bytes(version: u32, client: Option<&str>, padding_md5: Option<&str>) -> Vec<u8> {
-    let mut out = String::new();
+    let mut capacity = 2 + decimal_len(version);
     if let Some(client) = client {
-        out.push_str("client=");
-        out.push_str(client);
-        out.push('\n');
+        capacity += "client=".len() + client.len() + 1;
     }
     if let Some(md5) = padding_md5 {
-        out.push_str("padding-md5=");
-        out.push_str(md5);
-        out.push('\n');
+        capacity += "padding-md5=".len() + md5.len() + 1;
     }
-    out.push_str("v=");
-    out.push_str(&version.to_string());
-    out.into_bytes()
+    let mut out = Vec::with_capacity(capacity);
+    if let Some(client) = client {
+        out.extend_from_slice(b"client=");
+        out.extend_from_slice(client.as_bytes());
+        out.push(b'\n');
+    }
+    if let Some(md5) = padding_md5 {
+        out.extend_from_slice(b"padding-md5=");
+        out.extend_from_slice(md5.as_bytes());
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"v=");
+    push_decimal(&mut out, version);
+    out
+}
+
+fn decimal_len(mut value: u32) -> usize {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn push_decimal(out: &mut Vec<u8>, mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
 }
 
 fn padding_scheme(node: &Json) -> Option<String> {
@@ -2729,6 +2771,24 @@ mod tests {
     }
 
     #[inline(never)]
+    fn frame_header_previous(
+        command: u8,
+        stream: u32,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            push_header(out, command, stream, payload.len());
+            out.extend_from_slice(payload);
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
+    }
+
+    #[inline(never)]
     fn frame_header_old(
         command: u8,
         stream: u32,
@@ -2771,9 +2831,38 @@ mod tests {
         frame_header_old(PSH, 7, &payload, &mut old, 1);
         frame_header_new(PSH, 7, &payload, &mut new, 1);
         assert_eq!(old, new);
-        let old_spent = frame_header_old(PSH, 7, &payload, &mut old, 4096);
+        let previous_spent = frame_header_previous(PSH, 7, &payload, &mut old, 4096);
         let new_spent = frame_header_new(PSH, 7, &payload, &mut new, 4096);
+        assert_eq!(previous_spent, new_spent);
+        let old_spent = frame_header_old(PSH, 7, &payload, &mut old, 4096);
         assert_eq!(old_spent, new_spent);
+    }
+
+    #[inline(never)]
+    fn settings_bytes_previous(
+        version: u32,
+        client: Option<&str>,
+        padding_md5: Option<&str>,
+        rounds: usize,
+    ) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::new();
+            if let Some(client) = client {
+                out.push_str("client=");
+                out.push_str(client);
+                out.push('\n');
+            }
+            if let Some(md5) = padding_md5 {
+                out.push_str("padding-md5=");
+                out.push_str(md5);
+                out.push('\n');
+            }
+            out.push_str("v=");
+            out.push_str(&version.to_string());
+            spent = spent.wrapping_add(std::hint::black_box(out.len()));
+        }
+        spent
     }
 
     #[inline(never)]
@@ -2851,8 +2940,10 @@ mod tests {
                     .into_bytes()
             });
         }
-        let old_spent = settings_bytes_old(2, Some("ferrox"), Some("abc"), 4096);
+        let previous_spent = settings_bytes_previous(2, Some("ferrox"), Some("abc"), 4096);
         let new_spent = settings_bytes_new(2, Some("ferrox"), Some("abc"), 4096);
+        assert_eq!(previous_spent, new_spent);
+        let old_spent = settings_bytes_old(2, Some("ferrox"), Some("abc"), 4096);
         assert_eq!(old_spent, new_spent);
     }
 }
