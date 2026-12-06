@@ -1666,7 +1666,7 @@ fn h2_window(stream: &mut impl Write, id: u32, increment: u32) -> io::Result<()>
 }
 
 /// Strip the padding a frame's flags add, and a HEADERS frame's priority field, without copying.
-fn h2_payload<'a>(flags: u8, body: &'a [u8], headers: bool) -> Option<&'a [u8]> {
+fn h2_payload(flags: u8, body: &[u8], headers: bool) -> Option<&[u8]> {
     let mut rest = body;
     if flags & crate::h2::F_PADDED != 0 {
         let (&pad, tail) = rest.split_first()?;
@@ -1693,7 +1693,7 @@ fn decode_h2_headers(
     fields: &mut usize,
 ) -> Result<(), String> {
     let mut refused = None;
-    let decoded = decoder.decode(block, &mut |name, value| {
+    let complete = decoder.decode(block, &mut |name, value| {
         if refused.is_some() {
             return;
         }
@@ -1723,7 +1723,7 @@ fn decode_h2_headers(
             String::from_utf8_lossy(value).into_owned(),
         ));
     });
-    if decoded.is_none() && refused.is_none() {
+    if complete.is_none() && refused.is_none() {
         refused = Some("geodata h2 response has malformed headers".to_owned());
     }
     refused.map_or(Ok(()), Err)
@@ -1796,19 +1796,14 @@ fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool)
                     return Err("geodata h2 stream was reset".to_owned());
                 }
             }
-            crate::h2::T_GOAWAY => {
-                if frame.body.len() >= 8 {
-                    let last =
-                        u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
-                    if last < H2_STREAM {
-                        return Err("geodata h2 connection closed before the response".to_owned());
-                    }
+            crate::h2::T_GOAWAY if frame.body.len() >= 8 => {
+                let last = u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
+                if last < H2_STREAM {
+                    return Err("geodata h2 connection closed before the response".to_owned());
                 }
             }
-            crate::h2::T_DATA => {
-                if frame.id == H2_STREAM {
-                    return Err("geodata h2 response body arrived before its headers".to_owned());
-                }
+            crate::h2::T_DATA if frame.id == H2_STREAM => {
+                return Err("geodata h2 response body arrived before its headers".to_owned());
             }
             _ => {}
         }
@@ -1958,16 +1953,14 @@ impl<S: Read + Write> Read for H2Body<'_, S> {
                         ));
                     }
                 }
-                crate::h2::T_GOAWAY => {
-                    if frame.body.len() >= 8 {
-                        let last =
-                            u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
-                        if last < H2_STREAM {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ConnectionReset,
-                                "geodata h2 connection closed before the body",
-                            ));
-                        }
+                crate::h2::T_GOAWAY if frame.body.len() >= 8 => {
+                    let last =
+                        u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
+                    if last < H2_STREAM {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "geodata h2 connection closed before the body",
+                        ));
                     }
                 }
                 _ => {}
