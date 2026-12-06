@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,12 +60,14 @@ import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.Language
 import dev.ferrox.client.model.LogLevel
 import dev.ferrox.client.model.ProxyMode
+import dev.ferrox.client.model.Settings
 import dev.ferrox.client.model.Theme
 import dev.ferrox.client.ui.components.DropdownField
 import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.ToggleRow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -89,6 +92,26 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     var pendingExport by remember { mutableStateOf<BackupExport?>(null) }
     var pendingRestore by remember { mutableStateOf<String?>(null) }
     val connected = state.connection.isConnected || state.connection.isBusy
+
+    fun persist(next: Settings) {
+        draft = next
+        client.updateSettings(next)
+    }
+
+    fun portsValid(value: Settings): Boolean =
+        value.localSocksPort in 1..65535 && value.localHttpPort in 1..65535 &&
+            value.localSocksPort != value.localHttpPort && value.engineSocksPort in 0..65535 &&
+            (value.engineSocksPort == 0 ||
+                (value.engineSocksPort != value.localSocksPort &&
+                    value.engineSocksPort != value.localHttpPort))
+
+    fun authValid(value: Settings): Boolean =
+        !value.allowLan || (value.proxyUsername.isNotBlank() && value.proxyPassword.isNotEmpty())
+
+    LaunchedEffect(draft) {
+        delay(600)
+        if (portsValid(draft) && authValid(draft)) client.updateSettings(draft)
+    }
     val version = remember {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
@@ -195,10 +218,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 label = t("language"),
                 value = draft.language,
                 options = Language.ALL.map { it.label to it },
-                onSelect = { language ->
-                    draft = draft.copy(language = language)
-                    client.updateSettings(state.settings.copy(language = language))
-                },
+                onSelect = { language -> persist(draft.copy(language = language)) },
             )
             DropdownField(
                 label = t("theme"),
@@ -208,10 +228,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     t("light") to Theme.LIGHT,
                     t("dark") to Theme.DARK,
                 ),
-                onSelect = { theme ->
-                    draft = draft.copy(theme = theme)
-                    client.updateSettings(state.settings.copy(theme = theme))
-                },
+                onSelect = { theme -> persist(draft.copy(theme = theme)) },
             )
         }
 
@@ -223,18 +240,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     "System (local proxy)" to ProxyMode.SYSTEM,
                     "TUN" to ProxyMode.TUN,
                 ),
-                onSelect = {
-                    draft = draft.copy(mode = it, tun = it == ProxyMode.TUN)
-                },
+                onSelect = { persist(draft.copy(mode = it, tun = it == ProxyMode.TUN)) },
                 enabled = !connected,
             )
             ToggleRow(
                 title = t("tun_mode"),
                 checked = draft.tun || draft.mode == ProxyMode.TUN,
                 onCheckedChange = { checked ->
-                    draft = draft.copy(
-                        tun = checked,
-                        mode = if (checked) ProxyMode.TUN else ProxyMode.SYSTEM,
+                    persist(
+                        draft.copy(
+                            tun = checked,
+                            mode = if (checked) ProxyMode.TUN else ProxyMode.SYSTEM,
+                        ),
                     )
                 },
                 enabled = !connected,
@@ -242,7 +259,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             ToggleRow(
                 title = t("allow_lan"),
                 checked = draft.allowLan,
-                onCheckedChange = { draft = draft.copy(allowLan = it) },
+                onCheckedChange = { persist(draft.copy(allowLan = it)) },
                 enabled = !connected,
             )
             if (draft.allowLan) {
@@ -327,7 +344,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             ToggleRow(
                 title = "IPv6",
                 checked = draft.tunIpv6,
-                onCheckedChange = { draft = draft.copy(tunIpv6 = it) },
+                onCheckedChange = { persist(draft.copy(tunIpv6 = it)) },
                 subtitle = "Carry IPv6 through the tunnel; when off, IPv6 is blocked.",
                 enabled = !connected,
             )
@@ -415,18 +432,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             ToggleRow(
                 title = t("autostart"),
                 checked = draft.autoConnect,
-                onCheckedChange = { draft = draft.copy(autoConnect = it) },
+                onCheckedChange = { persist(draft.copy(autoConnect = it)) },
                 subtitle = "Start the tunnel after boot when TUN mode is on.",
             )
             ToggleRow(
                 title = "Auto reconnect",
                 checked = draft.autoReconnect,
-                onCheckedChange = { draft = draft.copy(autoReconnect = it) },
+                onCheckedChange = { persist(draft.copy(autoReconnect = it)) },
             )
             ToggleRow(
                 title = "Disable failed profiles",
                 checked = draft.autoDisableFailed,
-                onCheckedChange = { draft = draft.copy(autoDisableFailed = it) },
+                onCheckedChange = { persist(draft.copy(autoDisableFailed = it)) },
                 subtitle = "When Test all gets no answer, disable that profile.",
             )
             OutlinedTextField(
@@ -445,7 +462,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             ToggleRow(
                 title = "Per-app split tunneling",
                 checked = draft.perApp,
-                onCheckedChange = { draft = draft.copy(perApp = it) },
+                onCheckedChange = { persist(draft.copy(perApp = it)) },
                 subtitle = "Include or exclude selected apps from the tunnel.",
                 enabled = !connected,
             )
@@ -453,7 +470,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 label = t("mode"),
                 value = draft.perAppMode,
                 options = listOf("Exclude apps" to "exclude", "Include apps" to "include"),
-                onSelect = { draft = draft.copy(perAppMode = it) },
+                onSelect = { persist(draft.copy(perAppMode = it)) },
                 enabled = draft.perApp && !connected,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -472,7 +489,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             ToggleRow(
                 title = "Biometric lock",
                 checked = draft.biometricLock,
-                onCheckedChange = { draft = draft.copy(biometricLock = it) },
+                onCheckedChange = { persist(draft.copy(biometricLock = it)) },
                 subtitle = "Require biometrics or the device PIN when the app opens.",
             )
         }
@@ -492,7 +509,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 label = t("log_level"),
                 value = draft.logLevel,
                 options = LogLevel.entries.map { it.label to it },
-                onSelect = { draft = draft.copy(logLevel = it) },
+                onSelect = { persist(draft.copy(logLevel = it)) },
             )
         }
 
@@ -602,40 +619,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }) { Text("Copy diagnostics") }
         }
 
-        Button(
-            onClick = {
-                val portsValid = draft.localSocksPort in 1..65535 &&
-                    draft.localHttpPort in 1..65535 &&
-                    draft.localSocksPort != draft.localHttpPort &&
-                    draft.engineSocksPort in 0..65535 &&
-                    (draft.engineSocksPort == 0 ||
-                        (draft.engineSocksPort != draft.localSocksPort &&
-                            draft.engineSocksPort != draft.localHttpPort))
-                val authValid = !draft.allowLan ||
-                    (draft.proxyUsername.isNotBlank() && draft.proxyPassword.isNotEmpty())
-                if (portsValid && authValid) {
-                    client.updateSettings(draft)
-                } else {
-                    Toast.makeText(
-                        context,
-                        if (!portsValid) {
-                            "Ports must be 1-65535 and must not collide"
-                        } else {
-                            "LAN mode requires both a proxy username and password"
-                        },
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(t("save_settings")) }
+        Text(
+            "Changes apply automatically.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
     if (showApps) {
         AppPickerDialog(
             selected = draft.perAppPackages.toSet(),
             onDismiss = { showApps = false },
             onSave = { selected ->
-                draft = draft.copy(perApp = true, perAppPackages = selected.toList())
+                persist(draft.copy(perApp = true, perAppPackages = selected.toList()))
                 showApps = false
             },
         )

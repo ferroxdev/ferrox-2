@@ -67,7 +67,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
-private const val LOG_CAPACITY = 2000
+private const val LOG_CAPACITY = 1000
 private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 private val clientJson = Json {
@@ -481,7 +481,7 @@ class FerroxClient(context: Context) {
             if (!_state.value.connection.isConnected && _state.value.exitInfo != null) {
                 _state.update { it.copy(exitInfo = null) }
             }
-            if (tick - lastWidget >= 10_000L) {
+            if (tick - lastWidget >= 30_000L) {
                 lastWidget = tick
                 runCatching { FerroxWidgetProvider.refresh(appContext, _state.value) }
             }
@@ -594,9 +594,13 @@ class FerroxClient(context: Context) {
                     now - stallSince >= 180_000L && now - connectedAt >= 180_000L
                 ) {
                     stallSince = now
-                    log(LogLevel.WARN, "client", "connection stalled; restarting")
-                    toast(ToastLevel.WARNING, "Connection stalled; restarting")
-                    restartIfConnected()
+                    val port = snapshot.socksPort
+                    val alive = port > 0 && runCatching { fetchExit(port) }.isSuccess
+                    if (!alive) {
+                        log(LogLevel.WARN, "client", "connection stalled; restarting")
+                        toast(ToastLevel.WARNING, "Connection stalled; restarting")
+                        restartIfConnected()
+                    }
                 }
                 continue
             }
@@ -674,7 +678,7 @@ class FerroxClient(context: Context) {
     private val pendingLogs = mutableListOf<LogEntry>()
 
     private fun log(level: LogLevel, source: String, message: String) {
-        val capped = if (message.length > 4096) message.take(4096) + "…[truncated]" else message
+        val capped = if (message.length > 2048) message.take(2048) + "…[truncated]" else message
         val entry = LogEntry(atMs = nowMs(), level = level, source = source, message = capped)
         val shouldFlush = synchronized(pendingLogs) {
             pendingLogs.add(entry)
