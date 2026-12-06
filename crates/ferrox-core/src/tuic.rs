@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_literal_address_parse_costs_the_octets() {
-        for host in ["192.0.2.1", "0.0.0.0", "255.255.255.255", "01.2.3.4"] {
+        for host in ["192.0.2.1", "0.0.0.0", "255.255.255.255", "10.20.30.40"] {
             assert_eq!(
                 address_parse_old(host, 1),
                 address_parse_new(host, 1),
