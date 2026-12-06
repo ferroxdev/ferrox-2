@@ -1469,12 +1469,6 @@ impl ReadSide {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.plain_from < self.plain_to {
-            let n = (self.plain_to - self.plain_from).min(buf.len());
-            buf[..n].copy_from_slice(&self.wire[self.plain_from..self.plain_from + n]);
-            self.plain_from += n;
-            return Ok(n);
-        }
         if self.direct {
             if self.wire_pos < self.wire.len() {
                 let available = &self.wire[self.wire_pos..];
@@ -1492,23 +1486,44 @@ impl ReadSide {
             self.in_mask.apply(&mut buf[..n], false);
             return Ok(n);
         }
-        match self.fill_input(inner) {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == io::ErrorKind::UnexpectedEof
-                    && self.eof
-                    && self.wire.is_empty()
-                    && self.header.is_none()
-                    && matches!(self.read_stage, ReadStage::Records) =>
-            {
-                return Ok(0);
+        // Fill the caller's window across records: one record per read handed a relay a
+        // window of 8 KiB pieces, eight reads and writes per 64 KiB batch the writer sealed.
+        let mut filled = 0;
+        while filled < buf.len() {
+            if self.plain_from >= self.plain_to {
+                match self.fill_input(inner) {
+                    Ok(()) => {}
+                    Err(error)
+                        if error.kind() == io::ErrorKind::UnexpectedEof
+                            && self.eof
+                            && self.wire.is_empty()
+                            && self.header.is_none()
+                            && matches!(self.read_stage, ReadStage::Records) =>
+                    {
+                        break;
+                    }
+                    Err(error) => {
+                        if filled > 0
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            )
+                        {
+                            break;
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            Err(error) => return Err(error),
+            let n = (self.plain_to - self.plain_from).min(buf.len() - filled);
+            buf[filled..filled + n]
+                .copy_from_slice(&self.wire[self.plain_from..self.plain_from + n]);
+            self.plain_from += n;
+            filled += n;
         }
-        let n = (self.plain_to - self.plain_from).min(buf.len());
-        buf[..n].copy_from_slice(&self.wire[self.plain_from..self.plain_from + n]);
-        self.plain_from += n;
-        Ok(n)
+        Ok(filled)
     }
 }
 
@@ -2618,6 +2633,39 @@ mod tests {
             assert_eq!(got.as_slice(), body(size).as_slice(), "a record of {size}");
             got.clear();
         }
+        writer.join().unwrap();
+    }
+
+    /// One read fills the caller's window across records: a batch of eight records written in
+    /// one write comes back from a single read whole, instead of one record per read.
+    #[cfg(unix)]
+    #[test]
+    fn one_read_fills_the_callers_window_across_records() {
+        use std::os::unix::net::UnixStream;
+
+        let (encryption, decryption) = generate_pair(false, "native", "1rtt", "600s");
+        let server = Server::new(ServerConfig::parse(&decryption).unwrap());
+        let client = Client::new(ClientConfig::parse(&encryption).unwrap());
+        let (a, b) = UnixStream::pair().unwrap();
+        let payload: Vec<u8> = (0..MAX_BATCH_PLAINTEXT)
+            .map(|at| (at as u8).wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let expected = payload.clone();
+        let writer = std::thread::spawn(move || {
+            let mut stream = server.handshake(b).unwrap();
+            stream.write_all(&expected).unwrap();
+            stream.flush().unwrap();
+        });
+        let mut stream = client.handshake(a).unwrap();
+        let mut buf = vec![0u8; MAX_BATCH_PLAINTEXT];
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(
+            n,
+            MAX_BATCH_PLAINTEXT,
+            "one read stopped at a record boundary"
+        );
+        assert_eq!(buf, payload);
+        drop(stream);
         writer.join().unwrap();
     }
 
