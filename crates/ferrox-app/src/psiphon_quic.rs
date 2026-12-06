@@ -3352,7 +3352,7 @@ mod tests {
         let mut engine = test_engine();
         assert!(
             engine
-                .feed_crypto(INITIAL, CRYPTO_WINDOW + 1200, b"x")
+                .feed_crypto(INITIAL, super::CRYPTO_WINDOW + 1200, b"x")
                 .is_err(),
             "crypto past the window must not be buffered"
         );

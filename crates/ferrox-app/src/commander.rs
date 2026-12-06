@@ -462,11 +462,11 @@ impl Api {
             let frame_deadline = std::time::Instant::now()
                 .checked_add(idle)
                 .unwrap_or_else(std::time::Instant::now);
-            let mut head = [0u8; 9];
-            if !read_exact_deadline(&mut stream, &mut head, frame_deadline) {
+            let mut head_octets = [0u8; 9];
+            if !read_exact_deadline(&mut stream, &mut head_octets, frame_deadline) {
                 return;
             }
-            let Some((len, kind, flags, id)) = h2::frame_from_head(head) else {
+            let Some((len, kind, flags, id)) = h2::frame_from_head(head_octets) else {
                 return;
             };
             let cap = match kind {

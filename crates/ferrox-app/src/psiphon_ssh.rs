@@ -2707,7 +2707,7 @@ impl Session {
         tls.write_all(request.as_bytes())
             .map_err(|error| format!("psiphon web api request: {error}"))?;
         let mut response = Vec::new();
-        tls.by_ref()
+        std::io::Read::by_ref(&mut tls)
             .take(WEB_REPLY_MAX as u64 + 1)
             .read_to_end(&mut response)
             .map_err(|error| format!("psiphon web api response: {error}"))?;

@@ -7005,7 +7005,7 @@ mod tests {
         assert!(!map.contains_key("three"));
         assert!(!Arc::ptr_eq(&overflow, &first));
         assert!(
-            Arc::ptr_eq(&first, insert_session_capped(&mut map, "one", 2)),
+            Arc::ptr_eq(&first, &insert_session_capped(&mut map, "one", 2)),
             "a known id still resolves to its stored session at the cap"
         );
     }
