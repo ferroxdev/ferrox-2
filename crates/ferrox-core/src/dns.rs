@@ -1488,26 +1488,18 @@ mod math_more_cost {
         assert_eq!(fast_at, old_at);
     }
 
-    fn chain(answers: usize) -> Vec<u8> {
+    fn fanout(answers: usize) -> Vec<u8> {
         let mut msg = vec![0u8, 1, 0x81, 0x80, 0, 1];
         msg.extend_from_slice(&(answers as u16).to_be_bytes());
         msg.extend_from_slice(&[0, 0, 0, 0]);
         push_name(&mut msg, "n0");
         msg.extend_from_slice(&[0, 1, 0, 1]);
         for index in 0..answers {
-            push_name(&mut msg, &format!("n{index}"));
-            if index + 1 == answers {
-                msg.extend_from_slice(&[0, 1, 0, 1]);
-            } else {
-                msg.extend_from_slice(&[0, 5, 0, 1]);
-            }
+            push_name(&mut msg, "n0");
+            msg.extend_from_slice(&[0, 5, 0, 1]);
             msg.extend_from_slice(&60u32.to_be_bytes());
             let mut rdata = Vec::new();
-            if index + 1 == answers {
-                rdata.extend_from_slice(&[203, 0, 113, 9]);
-            } else {
-                push_name(&mut rdata, &format!("n{}", index + 1));
-            }
+            push_name(&mut rdata, &format!("t{index}"));
             msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
             msg.extend_from_slice(&rdata);
         }
@@ -1588,8 +1580,8 @@ mod math_more_cost {
     }
 
     #[test]
-    fn the_reachable_chain_costs_one_pass() {
-        let msg = chain(64);
+    fn the_reachable_fanout_costs_one_pass() {
+        let msg = fanout(64);
         assert_eq!(
             reachable_fast(&msg, b"n0.test", 4),
             reachable_slow(&msg, b"n0.test", 4)

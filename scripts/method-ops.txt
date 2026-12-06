@@ -649,8 +649,8 @@ obfs-evasion  noise::math_more_cost::the_hex_segment_costs_one_filtered_string  
 obfs-evasion  noise::math_more_cost::the_hex_segment_costs_one_filtered_string  ferrox_app::noise::math_more_cost::segment_slow
 dns-outbound  dns::math_more_cost::the_wire_name_costs_one_string  ferrox_core::dns::math_more_cost::name_fast
 dns-outbound  dns::math_more_cost::the_wire_name_costs_one_string  ferrox_core::dns::math_more_cost::name_old
-dns-outbound  dns::math_more_cost::the_reachable_chain_costs_one_pass  ferrox_core::dns::math_more_cost::reachable_fast
-dns-outbound  dns::math_more_cost::the_reachable_chain_costs_one_pass  ferrox_core::dns::math_more_cost::reachable_slow
+dns-outbound  dns::math_more_cost::the_reachable_fanout_costs_one_pass  ferrox_core::dns::math_more_cost::reachable_fast
+dns-outbound  dns::math_more_cost::the_reachable_fanout_costs_one_pass  ferrox_core::dns::math_more_cost::reachable_slow
 engine-config  xray_pb::varint_cost::the_two_byte_varint_costs_one_branch  ferrox_app::xray_pb::varint_cost::two_fast
 engine-config  xray_pb::varint_cost::the_two_byte_varint_costs_one_branch  ferrox_app::xray_pb::varint_cost::two_old
 carrier-psiphon  psiphon::math_more_cost::the_static_fronting_regex_costs_one_build  ferrox_app::psiphon::math_more_cost::fast

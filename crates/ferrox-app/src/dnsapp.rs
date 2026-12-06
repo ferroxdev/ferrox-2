@@ -3659,7 +3659,7 @@ mod math_more_cost {
 
     #[test]
     fn the_doh_padding_draws_once_per_buffer() {
-        assert!(padding_fast(4) >= 400);
-        assert!(padding_old(4) >= 400);
+        assert!(padding_fast(64) >= 6400);
+        assert!(padding_old(64) >= 6400);
     }
 }
