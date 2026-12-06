@@ -9,6 +9,7 @@ use crate::psiphon_webrtc::TrafficShapingParameters;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::traits::IsIdentity as _;
 use flate2::read::ZlibDecoder;
 use hkdf::Hkdf;
 use sha2::Sha256;

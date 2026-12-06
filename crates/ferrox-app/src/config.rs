@@ -1749,7 +1749,9 @@ pub(crate) fn stream_reality(
         .get("spiderX")
         .and_then(Json::as_str)
         .is_some_and(|path| !path.is_empty())
-        || reality.get("spiderY").is_some_and(|y| !y.is_null())
+        || reality
+            .get("spiderY")
+            .is_some_and(|y| !matches!(y, Json::Null))
     {
         eprintln!(
             "warning: reality spiderX/spiderY decoy requests are not carried by this client; the setting is ignored"
