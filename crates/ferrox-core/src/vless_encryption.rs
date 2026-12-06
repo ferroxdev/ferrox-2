@@ -15,6 +15,9 @@ const HEADER_LEN: usize = 5;
 const TAG_LEN: usize = 16;
 const MAX_RECORD_PLAINTEXT: usize = 8192;
 const MAX_BATCH_PLAINTEXT: usize = 8 * MAX_RECORD_PLAINTEXT;
+/// One sealed batch on the wire: eight records with their headers and tags, so one pull can
+/// land a whole batch the writer flushed at once.
+const READ_ROOM: usize = MAX_BATCH_PLAINTEXT + 8 * (HEADER_LEN + TAG_LEN);
 const SOURCE_SEAL_MIN: usize = 4096;
 const MIN_RECORD: usize = 1 + TAG_LEN;
 const MAX_RECORD: usize = 16640;
@@ -1327,14 +1330,31 @@ struct ReadSide {
 }
 
 impl ReadSide {
+    /// Whether the next record is already whole in `wire`, so opening it cannot wait on the
+    /// inner reader. A masked header is only readable by opening it, so a masked session
+    /// never coalesces past the record the current call opened.
+    fn next_record_buffered(&self) -> bool {
+        if self.in_mask.ctr.is_some() {
+            return false;
+        }
+        let avail = self.wire.len().saturating_sub(self.wire_pos);
+        if let Some(header) = self.header {
+            decode_header(&header).is_some_and(|len| avail >= len)
+        } else {
+            avail >= HEADER_LEN
+                && decode_header(&self.wire[self.wire_pos..self.wire_pos + HEADER_LEN])
+                    .is_some_and(|len| avail >= HEADER_LEN + len)
+        }
+    }
+
     /// The octets of one read into the wire buffer's owned room, so a record crosses user space
     /// once; the room is zeroed once, handed to `read` whole and truncated to what it reports.
     fn pull<S: Read>(&mut self, inner: &mut S) -> io::Result<()> {
         let base = self.wire.len();
         if self.wire.capacity() == base {
-            self.wire.reserve(MAX_RECORD);
+            self.wire.reserve(READ_ROOM);
         }
-        let room = (self.wire.capacity() - base).min(MAX_RECORD);
+        let room = (self.wire.capacity() - base).min(READ_ROOM);
         // SAFETY: `wire_init` describes `wire`, whose tail this read side owns.
         unsafe { crate::read::init_room(&mut self.wire, &mut self.wire_init, base + room) };
         let read = inner.read(&mut self.wire[base..]);
@@ -1367,7 +1387,7 @@ impl ReadSide {
             if self.wire_pos == self.wire.len() {
                 self.wire.clear();
                 self.wire_pos = 0;
-            } else if self.wire_pos >= 8192 {
+            } else if self.wire_pos >= 8192 && self.wire_pos * 2 >= self.wire.len() {
                 let left = self.wire.len() - self.wire_pos;
                 self.wire.copy_within(self.wire_pos.., 0);
                 self.wire.truncate(left);
@@ -1469,12 +1489,6 @@ impl ReadSide {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.plain_from < self.plain_to {
-            let n = (self.plain_to - self.plain_from).min(buf.len());
-            buf[..n].copy_from_slice(&self.wire[self.plain_from..self.plain_from + n]);
-            self.plain_from += n;
-            return Ok(n);
-        }
         if self.direct {
             if self.wire_pos < self.wire.len() {
                 let available = &self.wire[self.wire_pos..];
@@ -1492,23 +1506,46 @@ impl ReadSide {
             self.in_mask.apply(&mut buf[..n], false);
             return Ok(n);
         }
-        match self.fill_input(inner) {
-            Ok(()) => {}
-            Err(error)
-                if error.kind() == io::ErrorKind::UnexpectedEof
-                    && self.eof
-                    && self.wire.is_empty()
-                    && self.header.is_none()
-                    && matches!(self.read_stage, ReadStage::Records) =>
-            {
-                return Ok(0);
+        // Fill across records: one record per read fed a relay 8 KiB pieces.
+        let mut filled = 0;
+        while filled < buf.len() {
+            if self.plain_from >= self.plain_to {
+                if filled > 0 && !self.next_record_buffered() {
+                    break;
+                }
+                match self.fill_input(inner) {
+                    Ok(()) => {}
+                    Err(error)
+                        if error.kind() == io::ErrorKind::UnexpectedEof
+                            && self.eof
+                            && self.wire.is_empty()
+                            && self.header.is_none()
+                            && matches!(self.read_stage, ReadStage::Records) =>
+                    {
+                        break;
+                    }
+                    Err(error) => {
+                        if filled > 0
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            )
+                        {
+                            break;
+                        }
+                        return Err(error);
+                    }
+                }
             }
-            Err(error) => return Err(error),
+            let n = (self.plain_to - self.plain_from).min(buf.len() - filled);
+            buf[filled..filled + n]
+                .copy_from_slice(&self.wire[self.plain_from..self.plain_from + n]);
+            self.plain_from += n;
+            filled += n;
         }
-        let n = (self.plain_to - self.plain_from).min(buf.len());
-        buf[..n].copy_from_slice(&self.wire[self.plain_from..self.plain_from + n]);
-        self.plain_from += n;
-        Ok(n)
+        Ok(filled)
     }
 }
 
@@ -2610,15 +2647,68 @@ mod tests {
         let mut got = Vec::new();
         let mut buf = [0u8; 13];
         for &size in SIZES {
-            while got.len() < size {
-                let n = stream.read(&mut buf).unwrap();
-                assert!(n > 0, "a record of {size} ended {} octets in", got.len());
-                got.extend_from_slice(&buf[..n]);
+            let mut left = size;
+            while left > 0 {
+                let take = left.min(buf.len());
+                stream.read_exact(&mut buf[..take]).unwrap();
+                got.extend_from_slice(&buf[..take]);
+                left -= take;
             }
             assert_eq!(got.as_slice(), body(size).as_slice(), "a record of {size}");
             got.clear();
         }
         writer.join().unwrap();
+    }
+
+    /// One read fills the caller's window across records: a batch of eight records sealed into
+    /// one wire buffer comes back from a single read whole, instead of one record per read.
+    #[test]
+    fn one_read_fills_the_callers_window_across_records() {
+        use std::io::Cursor;
+
+        struct Sink {
+            wire: Vec<u8>,
+        }
+
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.wire.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let key = vec![7u8; 32];
+        let payload: Vec<u8> = (0..MAX_BATCH_PLAINTEXT)
+            .map(|at| (at as u8).wrapping_mul(31).wrapping_add(5))
+            .collect();
+        let mut writer = EncryptedStream::new(
+            Sink { wire: Vec::new() },
+            key.clone(),
+            Aead::new(b"record batch", &key),
+            None,
+            ReadStage::Records,
+        );
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+        let wire = writer.get_ref().wire.clone();
+        let mut reader = EncryptedStream::new(
+            Cursor::new(wire),
+            key.clone(),
+            Aead::new(b"record batch", &key),
+            Some(Aead::new(b"record batch", &key)),
+            ReadStage::Records,
+        );
+        let mut buf = vec![0u8; MAX_BATCH_PLAINTEXT];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(
+            n, MAX_BATCH_PLAINTEXT,
+            "one read stopped at a record boundary"
+        );
+        assert_eq!(buf, payload);
     }
 
     /// A batch of records is sealed into the same staging buffer and handed to the socket once,
