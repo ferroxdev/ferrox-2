@@ -1565,6 +1565,12 @@ impl Routing {
             let Some(url) = url.or_else(|| path.filter(|path| path.contains("://"))) else {
                 continue;
             };
+            if !found.contains_key(&url) && found.len() >= 100 {
+                eprintln!(
+                    "routing rule set `{url}`: remote rule-set count is at the cap; not fetched"
+                );
+                continue;
+            }
             found.entry(url.clone()).or_insert_with(|| {
                 let bytes = crate::geodata::fetch_remote(&url)?;
                 match RemoteBody::stage(&bytes) {

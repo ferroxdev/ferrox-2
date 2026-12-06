@@ -83,15 +83,34 @@ impl Cipher {
 /// An auth id is valid 120 s either side of the clock, so the window that refuses its replay has to outlast both halves of that span.
 const REPLAY_SPAN: u64 = 240;
 
-fn replay_seen(id: &[u8; AUTH_LEN]) -> bool {
-    static WINDOW: OnceLock<Mutex<crate::proxy::Replay>> = OnceLock::new();
+fn replay_key(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> [u8; 32] {
     let mut key = [0u8; 32];
-    key[..AUTH_LEN].copy_from_slice(id);
-    let mut guard = WINDOW
-        .get_or_init(|| Mutex::new(crate::proxy::Replay::new(REPLAY_SPAN)))
+    key[..16].copy_from_slice(user);
+    key[16..].copy_from_slice(id);
+    key
+}
+
+fn replay_window() -> &'static Mutex<crate::proxy::Replay> {
+    static WINDOW: OnceLock<Mutex<crate::proxy::Replay>> = OnceLock::new();
+    WINDOW.get_or_init(|| Mutex::new(crate::proxy::Replay::new(REPLAY_SPAN)))
+}
+
+/// Whether this user's auth id was already consumed inside the window, without consuming it: a bare prefix presentation must not burn the id before the header proves possession.
+fn replay_peek(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> bool {
+    let key = replay_key(user, id);
+    let mut guard = replay_window()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.seen(&key, now_secs())
+    guard.peek(&key, now_secs())
+}
+
+/// Consume this user's auth id now that the header behind it opened; true when it was already consumed (or this user's generation is full).
+fn replay_seen(user: &[u8; 16], id: &[u8; AUTH_LEN]) -> bool {
+    let key = replay_key(user, id);
+    let mut guard = replay_window()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.record(&key, now_secs())
 }
 
 /// How long xray's session history remembers a session id, and how often it sweeps the expired.
@@ -1924,7 +1943,7 @@ impl Users {
         let entries = self.entries.lock().ok()?;
         entries.iter().find_map(|user| {
             let (instruction, auth_key) = cached_keys(&user.id);
-            (valid_auth_id(&auth_key, auth_id) && !replay_seen(auth_id))
+            (valid_auth_id(&auth_key, auth_id) && !replay_peek(&user.id, auth_id))
                 .then(|| (instruction, user.clone()))
         })
     }
@@ -1975,6 +1994,9 @@ pub(crate) fn accept_request(stream: &mut dyn Read, users: &Users) -> Option<Acc
     read_exact(stream, &mut auth_id).ok()?;
     let (instruction, user) = users.authenticate(&auth_id)?;
     let header = read_open_header(stream, &instruction, &auth_id)?;
+    if replay_seen(&user.id, &auth_id) {
+        return None;
+    }
     let (target, mut send, recv, prefix, cmd, rendezvous, portal) =
         decode_header_in(&header, Some(users))?;
     let data_iv: [u8; 16] = header[1..17].try_into().unwrap();
@@ -5025,8 +5047,15 @@ mod tests {
     #[test]
     fn replays_close_on_second_use() {
         let id = [0x77u8; AUTH_LEN];
-        assert!(!replay_seen(&id));
-        assert!(replay_seen(&id));
+        let user = [0x11u8; 16];
+        assert!(!replay_peek(&user, &id));
+        assert!(!replay_seen(&user, &id));
+        assert!(replay_peek(&user, &id));
+        assert!(replay_seen(&user, &id));
+        assert!(
+            !replay_peek(&[0x22u8; 16], &id),
+            "another user's window does not hold this id"
+        );
     }
 
     #[test]

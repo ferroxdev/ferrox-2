@@ -287,7 +287,10 @@ def pages(root: str) -> dict[str, dict[str, list[str]]]:
 def scenario_ids(root: str) -> list[str]:
     """Every id lib-matrix.sh knows, asked of the script itself rather than copied."""
     script = f'source "{LIB_MATRIX}"; for t in {" ".join(TIERS)}; do scenarios $t; done'
-    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=root)
+    try:
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=root, timeout=60)
+    except subprocess.TimeoutExpired:
+        sys.exit(f"ci-scope: {LIB_MATRIX} did not answer within 60s")
     if out.returncode != 0:
         sys.exit(f"ci-scope: {LIB_MATRIX} would not answer: {out.stderr.strip()}")
     ids: list[str] = []

@@ -565,6 +565,8 @@ class FerroxClient(context: Context) {
     private suspend fun watchdog() {
         var stallTotal = -1L
         var stallSince = 0L
+        var restartAttempts = 0
+        var restartDelayMs = 2000L
         while (scope.isActive) {
             delay(1000)
             val snapshot = _state.value
@@ -573,6 +575,8 @@ class FerroxClient(context: Context) {
                 continue
             }
             if (engine.isRunning()) {
+                restartAttempts = 0
+                restartDelayMs = 2000L
                 val total = snapshot.stats.upBytes + snapshot.stats.downBytes
                 val now = nowMs()
                 if (total != stallTotal) {
@@ -604,10 +608,12 @@ class FerroxClient(context: Context) {
             }
             log(LogLevel.ERROR, "client", "the engine stopped")
             toast(ToastLevel.ERROR, "The engine stopped")
-            if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings)) {
+            if (snapshot.settings.autoReconnect && !wantsTun(snapshot.settings) && restartAttempts < 10) {
                 val generation = connectionGeneration
                 val failure = _state.value.connection
-                delay(2000)
+                delay(restartDelayMs)
+                restartAttempts++
+                restartDelayMs = (restartDelayMs * 2).coerceAtMost(60_000L)
                 val current = _state.value
                 if (connectionGeneration != generation) continue
                 if (current.connection !== failure) continue
@@ -658,7 +664,8 @@ class FerroxClient(context: Context) {
         }
 
     private fun log(level: LogLevel, source: String, message: String) {
-        val entry = LogEntry(atMs = nowMs(), level = level, source = source, message = message)
+        val capped = if (message.length > 4096) message.take(4096) + "…[truncated]" else message
+        val entry = LogEntry(atMs = nowMs(), level = level, source = source, message = capped)
         _state.update { current ->
             val logs = if (current.logs.size >= LOG_CAPACITY) {
                 current.logs.subList(current.logs.size - LOG_CAPACITY + 1, current.logs.size) + entry

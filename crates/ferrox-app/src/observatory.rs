@@ -327,6 +327,7 @@ fn targets(
         })
         .collect();
     tags.sort_by(|left, right| left.0.cmp(&right.0));
+    tags.truncate(64);
     tags.into_iter()
         .filter_map(|(tag, config)| {
             if let Some(target) = route.and_then(|route| route.probe_target(&tag)) {
@@ -484,6 +485,41 @@ fn spawn_burst(
     });
 }
 
+type BurstJob = (
+    String,
+    ProbeTarget,
+    String,
+    String,
+    String,
+    bool,
+    Duration,
+    u64,
+);
+
+fn burst_probe_once(job: &BurstJob) -> i64 {
+    let (_, outbound, destination, connectivity, method, reads_body, timeout, delay) = job;
+    std::thread::sleep(Duration::from_nanos(*delay));
+    match probe(outbound, destination, method, *timeout, *reads_body) {
+        Ok(delay) => delay.as_nanos() as i64,
+        Err(_) if !connectivity.is_empty() => {
+            if probe(
+                &ProbeTarget::plain(Outbound::Freedom(Arc::default())),
+                connectivity,
+                method,
+                *timeout,
+                *reads_body,
+            )
+            .is_ok()
+            {
+                FAILED
+            } else {
+                0
+            }
+        }
+        Err(_) => FAILED,
+    }
+}
+
 fn burst_check(
     observatory: &Observatory,
     targets: &[(String, ProbeTarget)],
@@ -498,42 +534,44 @@ fn burst_check(
     }
     let (send, receive) = std::sync::mpsc::channel();
     let window_nanos = u64::try_from(window.as_nanos()).unwrap_or(0);
-    for (tag, outbound) in targets {
-        for _ in 0..rounds {
+    let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<BurstJob>();
+    let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+    std::thread::scope(|scope| {
+        for _ in 0..32.min(count.max(1)) {
+            let jobs_rx = Arc::clone(&jobs_rx);
             let send = send.clone();
-            let tag = tag.clone();
-            let outbound = outbound.clone();
-            let destination = settings.destination.clone();
-            let connectivity = settings.connectivity.clone();
-            let method = settings.method.clone();
-            let reads_body = settings.reads_body;
-            let timeout = settings.timeout;
-            let delay = random_below(window_nanos);
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_nanos(delay));
-                let value = match probe(&outbound, &destination, &method, timeout, reads_body) {
-                    Ok(delay) => delay.as_nanos() as i64,
-                    Err(_) if !connectivity.is_empty() => {
-                        if probe(
-                            &ProbeTarget::plain(Outbound::Freedom(Arc::default())),
-                            &connectivity,
-                            &method,
-                            timeout,
-                            reads_body,
-                        )
-                        .is_ok()
-                        {
-                            FAILED
-                        } else {
-                            0
-                        }
-                    }
-                    Err(_) => FAILED,
-                };
-                let _ = send.send((tag, value));
+            scope.spawn(move || {
+                loop {
+                    let job = {
+                        let rx = jobs_rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        rx.recv()
+                    };
+                    let Ok(job) = job else {
+                        return;
+                    };
+                    let value = burst_probe_once(&job);
+                    let _ = send.send((job.0, value));
+                }
             });
         }
-    }
+        for (tag, outbound) in targets {
+            for _ in 0..rounds {
+                let _ = jobs_tx.send((
+                    tag.clone(),
+                    outbound.clone(),
+                    settings.destination.clone(),
+                    settings.connectivity.clone(),
+                    settings.method.clone(),
+                    settings.reads_body,
+                    settings.timeout,
+                    random_below(window_nanos),
+                ));
+            }
+        }
+        drop(jobs_tx);
+    });
     drop(send);
     for (tag, value) in receive.iter().take(count) {
         if value <= 0 {

@@ -283,8 +283,26 @@ class Engine(
     private fun startLogPump(process: Process) {
         val thread = Thread {
             runCatching {
-                BufferedReader(InputStreamReader(process.inputStream)).useLines { lines ->
-                    for (line in lines) onLog(line)
+                BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                    val line = StringBuilder()
+                    var truncated = false
+                    while (true) {
+                        val ch = reader.read()
+                        if (ch == -1) {
+                            if (line.isNotEmpty()) onLog(line.toString())
+                            break
+                        }
+                        if (ch == '\n'.code) {
+                            onLog(line.toString())
+                            line.clear()
+                            truncated = false
+                        } else if (line.length < 8192) {
+                            line.append(ch.toChar())
+                        } else if (!truncated) {
+                            line.append("…[truncated]")
+                            truncated = true
+                        }
+                    }
                 }
             }
         }

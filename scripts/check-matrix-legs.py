@@ -748,7 +748,7 @@ def run_self(cells, baseline=None, cpu_class="any"):
         command.append("--no-baseline")
     else:
         command += ["--baseline", str(baseline)]
-    return subprocess.run(command, text=True, capture_output=True)
+    return subprocess.run(command, text=True, capture_output=True, timeout=120)
 
 
 def main():

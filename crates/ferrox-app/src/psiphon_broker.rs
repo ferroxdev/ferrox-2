@@ -9,6 +9,7 @@ use crate::psiphon_webrtc::TrafficShapingParameters;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::traits::IsIdentity as _;
 use flate2::read::ZlibDecoder;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -1102,10 +1103,13 @@ fn broker_curve25519(public_key: &str) -> Result<[u8; 32], String> {
     let bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| "psiphon broker: public key is not 32 bytes".to_owned())?;
-    CompressedEdwardsY(bytes)
+    let point = CompressedEdwardsY(bytes)
         .decompress()
-        .map(|point| point.to_montgomery().to_bytes())
-        .ok_or_else(|| "psiphon broker: public key is not Ed25519".to_owned())
+        .ok_or_else(|| "psiphon broker: public key is not Ed25519".to_owned())?;
+    if point.is_identity() || point.is_small_order() {
+        return Err("psiphon broker: public key is a small-order point".to_owned());
+    }
+    Ok(point.to_montgomery().to_bytes())
 }
 
 struct SessionPacket {
