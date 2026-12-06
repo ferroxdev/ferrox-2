@@ -224,15 +224,15 @@ pub(crate) fn carrier_probe() -> Duration {
     wait(Named::CarrierProbe)
 }
 
-/// Write every budget the config named; a name it did not write stays the constant above.
+/// Write every budget the config named; a name it did not write goes back to the constant above.
 pub(crate) fn apply_config(overrides: &crate::config::Budgets) {
     for (slot, value) in SLOTS.iter().zip(as_table(overrides)) {
-        if let Some(value) = value {
-            slot.store(
-                u64::try_from(value.as_millis()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-        }
+        slot.store(
+            value.map_or(0, |value| {
+                u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
+            }),
+            Ordering::Relaxed,
+        );
     }
 }
 
