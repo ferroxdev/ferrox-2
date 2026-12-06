@@ -270,7 +270,7 @@ pub fn die(message: &str) -> ! {
     exit(1)
 }
 
-fn value_after<'a>(args: &'a [String], index: usize) -> Option<&'a str> {
+fn value_after(args: &[String], index: usize) -> Option<&str> {
     args.get(index + 1)
         .filter(|value| !(value.starts_with("--") || matches!(value.as_str(), "-h" | "-V" | "-?")))
         .map(String::as_str)

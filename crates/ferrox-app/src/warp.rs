@@ -7004,7 +7004,12 @@ mod tests {
     fn an_exclusion_snapshot_uses_the_time_of_the_snapshot() {
         let edge: SocketAddr = "192.0.2.1:2408".parse().expect("an edge");
         let mut cooldowns = Cooldowns::new(Duration::from_millis(10));
-        cooldowns.hold(edge, Instant::now() - Duration::from_secs(1));
+        cooldowns.hold(
+            edge,
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("the test clock has a second of history"),
+        );
         assert!(!exclusion_snapshot(&mut cooldowns).contains(&edge));
     }
 
@@ -7384,7 +7389,9 @@ mod tests {
         let answered = http_check(
             |_, _| served.store(true, Ordering::SeqCst),
             IRONCLAD_PORT,
-            Instant::now() - Duration::from_millis(1),
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("the test clock has a millisecond of history"),
         );
         assert!(!answered);
         assert!(!served.load(Ordering::SeqCst));
