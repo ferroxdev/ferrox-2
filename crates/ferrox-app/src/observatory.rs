@@ -1164,7 +1164,7 @@ mod tests {
         let at = read_head(
             &mut Trickle {
                 bytes: &answer,
-                window: answer.len(),
+                window: 3_000,
             },
             &mut head,
             0,
