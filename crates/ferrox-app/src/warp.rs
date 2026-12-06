@@ -2129,24 +2129,59 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             || warp_scan::scan_timeout(mode),
             |stale| stale.min(warp_scan::scan_timeout(mode)),
         );
-        let (found_wireguard, found_masque) = std::thread::scope(|scope| {
-            let wireguard = (wireguard.is_none() && want_wireguard).then(|| {
+        let (mut found_wireguard, mut found_masque): (
+            Option<(SocketAddr, String)>,
+            Option<SocketAddr>,
+        ) = (None, None);
+        if matches!(spec.mode, Mode::Auto) {
+            // One sweep's edge is enough to start: the tunnel race probes both halves again.
+            let mut probes: Vec<Box<dyn FnOnce() -> Option<ScanFound> + Send + 'static>> =
+                Vec::new();
+            if wireguard.is_none() && want_wireguard {
                 let identity = identity.clone();
-                let spec = spec.clone();
+                let candidate = spec.clone();
                 let excluded = excluded.clone();
-                scope.spawn(move || scan_wireguard(&identity, &spec, mode, timeout, &excluded))
-            });
-            let masque = (masque.is_none() && want_masque).then(|| {
+                probes.push(Box::new(move || {
+                    scan_wireguard(&identity, &candidate, mode, timeout, &excluded)
+                        .map(|(edge, profile)| ScanFound::WireGuard(edge, profile))
+                }));
+            }
+            if masque.is_none() && want_masque {
                 let identity = identity.clone();
-                let spec = spec.clone();
+                let candidate = spec.clone();
                 let excluded = excluded.clone();
-                scope.spawn(move || scan_masque(&identity, &spec, mode, &excluded))
+                probes.push(Box::new(move || {
+                    scan_masque(&identity, &candidate, mode, &excluded).map(ScanFound::Masque)
+                }));
+            }
+            if let Some(found) = race_first(probes, warp_scan::scan_deadline(mode)) {
+                match found {
+                    ScanFound::WireGuard(edge, profile) => found_wireguard = Some((edge, profile)),
+                    ScanFound::Masque(edge) => found_masque = Some(edge),
+                }
+            }
+        } else {
+            let (fw, fm) = std::thread::scope(|scope| {
+                let wireguard = (wireguard.is_none() && want_wireguard).then(|| {
+                    let identity = identity.clone();
+                    let spec = spec.clone();
+                    let excluded = excluded.clone();
+                    scope.spawn(move || scan_wireguard(&identity, &spec, mode, timeout, &excluded))
+                });
+                let masque = (masque.is_none() && want_masque).then(|| {
+                    let identity = identity.clone();
+                    let spec = spec.clone();
+                    let excluded = excluded.clone();
+                    scope.spawn(move || scan_masque(&identity, &spec, mode, &excluded))
+                });
+                (
+                    wireguard.and_then(|handle| handle.join().ok().flatten()),
+                    masque.and_then(|handle| handle.join().ok().flatten()),
+                )
             });
-            (
-                wireguard.and_then(|handle| handle.join().ok().flatten()),
-                masque.and_then(|handle| handle.join().ok().flatten()),
-            )
-        });
+            found_wireguard = fw;
+            found_masque = fm;
+        }
         if let Some((edge, profile)) = found_wireguard {
             wireguard = Some(edge);
             spec.noize.select_wireguard(&profile);
@@ -3540,6 +3575,41 @@ impl WarpOut {
             }
         }
     }
+}
+
+/// One edge sweep's answer, for the auto race that takes the first tunnel offered.
+enum ScanFound {
+    WireGuard(SocketAddr, String),
+    Masque(SocketAddr),
+}
+
+/// The first probe to answer wins; losers keep probing on detached threads until their own
+/// sweep budget ends instead of holding the lane's start hostage to the slower sweep.
+fn race_first<T: Send + 'static>(
+    probes: Vec<Box<dyn FnOnce() -> Option<T> + Send + 'static>>,
+    budget: Duration,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    let pending = probes.len();
+    for probe in probes {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(probe());
+        });
+    }
+    drop(sender);
+    let deadline = Instant::now() + budget;
+    for _ in 0..pending {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match receiver.recv_timeout(left) {
+            Ok(Some(found)) => return Some(found),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 /// The first half to answer the probe wins. A failed answer is not the race's
@@ -5255,6 +5325,23 @@ mod tests {
         assert_eq!(Mode::parse(Some("wg")).expect("wg"), Mode::WireGuard);
         assert_eq!(Mode::parse(Some("masque")).expect("masque"), Mode::Masque);
         assert!(Mode::parse(Some("other")).is_err());
+    }
+
+    #[test]
+    fn the_first_scan_answer_wins_without_waiting_for_the_sweep() {
+        let start = Instant::now();
+        let slow: Box<dyn FnOnce() -> Option<u32> + Send> = Box::new(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            None
+        });
+        let fast: Box<dyn FnOnce() -> Option<u32> + Send> = Box::new(|| Some(7));
+        let found = race_first(vec![slow, fast], Duration::from_secs(10));
+        assert_eq!(found, Some(7));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "waited for the losing sweep: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
