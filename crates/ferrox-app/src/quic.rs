@@ -5625,12 +5625,11 @@ impl Write for QuicStream {
         }
         // The lock covers one send each: a flow-control wait must not hold it, or ACKs stop arriving.
         let deadline = Instant::now() + SEND_WAIT;
-        let mut rest = bytes::Bytes::copy_from_slice(buf);
-        while !rest.is_empty() {
-            match self.send_once(&mut rest, true) {
+        let mut sent = 0;
+        while sent < buf.len() {
+            match self.send_once(&buf[sent..], true) {
                 Ok(0) => {
                     if Instant::now() >= deadline {
-                        let sent = buf.len() - rest.len();
                         if sent > 0 {
                             self.stalled.store(true, Ordering::Relaxed);
                             return Ok(sent);
@@ -5640,11 +5639,11 @@ impl Write for QuicStream {
                     std::thread::sleep(SEND_POLL);
                 }
                 Ok(n) => {
+                    sent += n;
                     self.meter.write(n);
                     self.activity.touch();
                 }
                 Err(error) => {
-                    let sent = buf.len() - rest.len();
                     if sent > 0 {
                         return Ok(sent);
                     }
@@ -5793,8 +5792,7 @@ impl QuicStream {
         if self.stalled.load(Ordering::Relaxed) {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
-        let mut rest = bytes::Bytes::copy_from_slice(buf);
-        let n = self.send_once(&mut rest, self.blocking_send)?;
+        let n = self.send_once(buf, self.blocking_send)?;
         if n > 0 {
             self.meter.write(n);
             self.activity.touch();
@@ -5803,7 +5801,7 @@ impl QuicStream {
     }
 
     /// One send flight without holding the lock across the wait behind it.
-    fn send_once(&mut self, rest: &mut bytes::Bytes, wait: bool) -> std::io::Result<usize> {
+    fn send_once(&mut self, buf: &[u8], wait: bool) -> std::io::Result<usize> {
         let mut conn = if wait {
             match self.conn.lock() {
                 Ok(conn) => conn,
@@ -5824,9 +5822,8 @@ impl QuicStream {
         if conn.is_closed() || conn.is_draining() {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         }
-        match conn.stream_send_zc(self.id, (*rest).clone(), false) {
-            Ok((n, remainder)) => {
-                *rest = remainder.unwrap_or_default();
+        match conn.stream_send(self.id, buf, false) {
+            Ok((n, _fin)) => {
                 flush_egress(&mut conn, &self.sock);
                 Ok(n)
             }
@@ -9132,6 +9129,67 @@ mod tests {
             .read(&mut [0u8; 8])
             .expect_err("a reset is not a clean end");
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    /// A stream write sends the caller's slice itself: no allocation or copy of the buffer
+    /// the relay handed it, which one 8 KiB write used to pay before quiche copied it again.
+    #[test]
+    fn a_stream_write_copies_no_buffer_of_its_own() {
+        let (mut client, mut server) = lane_pair();
+        client.conn.stream_send(0, b"", false).expect("opens");
+        let server_addr = server.addr;
+        server
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .expect("timeout");
+        let mut stream = QuicStream {
+            conn: std::sync::Arc::new(std::sync::Mutex::new(client.conn)),
+            sock: std::sync::Arc::new(client.sock),
+            id: 0,
+            meter: crate::stats::Meter::default(),
+            peer_fin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fin_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            prefaced: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            activity: std::sync::Arc::new(Activity::new()),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            blocking_send: false,
+            window_poll: crate::budgets::RELAY_POLL,
+            owner: None,
+        };
+        let payload = [0x5au8; 8192];
+        let mut pkt = [0u8; 65535];
+        let mut sink = [0u8; 8192];
+        let mut drain = |server: &mut Lane| loop {
+            match server.sock.recv_from(&mut pkt) {
+                Ok((n, peer)) => {
+                    let _ = server.conn.recv(
+                        &mut pkt[..n],
+                        quiche::RecvInfo {
+                            from: peer,
+                            to: server_addr,
+                        },
+                    );
+                }
+                Err(_) => break,
+            }
+        };
+        for _ in 0..4 {
+            stream.write_all(&payload).expect("warms");
+            drain(&mut server);
+            while matches!(server.conn.stream_recv(0, &mut sink), Ok((n, _)) if n > 0) {}
+        }
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            for _ in 0..32 {
+                stream.write_all(&payload).expect("writes");
+                drain(&mut server);
+                while matches!(server.conn.stream_recv(0, &mut sink), Ok((n, _)) if n > 0) {}
+            }
+        });
+        assert!(
+            counts.bytes < 32 * payload.len(),
+            "one write copied the caller's buffer into its own: {counts:?}"
+        );
     }
 
     /// An empty read inside a relay step parks the lane on the connection's datagram socket. The
