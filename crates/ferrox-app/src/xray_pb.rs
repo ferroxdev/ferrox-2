@@ -2734,6 +2734,16 @@ fn mask_stage(typed: &[u8], udp: bool) -> Result<Json, String> {
                 ]),
             )
         }
+        "xray.transport.internet.finalmask.noise.Config" => {
+            if !udp {
+                return Err(
+                    "tcp mask `xray.transport.internet.finalmask.noise.Config` is not carried"
+                        .to_owned(),
+                );
+            }
+            let (kind, settings) = noise_stage(value)?;
+            (kind, settings)
+        }
         "xray.transport.internet.finalmask.fragment.Config" => {
             let (kind, settings) = fragment_stage(value)?;
             (kind, settings)
@@ -2766,6 +2776,139 @@ fn unpacked_ints(bytes: &[u8]) -> Result<Vec<i64>, String> {
         values.push(reader.varint()?.cast_signed());
     }
     Ok(values)
+}
+
+fn noise_stage(bytes: &[u8]) -> Result<(&'static str, Json), String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.finalmask.noise.Config");
+    let mut reset_min = 0i64;
+    let mut reset_max = 0i64;
+    let mut items = Vec::new();
+    let mut script = String::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => reset_min = reader.varint()?.cast_signed(),
+            (2, 0) => reset_max = reader.varint()?.cast_signed(),
+            (3, 2) => items.push(noise_item(reader.bytes()?)?),
+            (4, 2) => script = account_text(&mut reader)?,
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if reset_min != 0 || reset_max != 0 {
+        pairs.push(("reset", signed_range(reset_min, reset_max, "noise reset")?));
+    }
+    if !script.is_empty() {
+        pairs.push(("script", Json::Str(script)));
+    } else if !items.is_empty() {
+        pairs.push(("noise", Json::Arr(items)));
+    }
+    Ok(("noise", object(pairs)))
+}
+
+fn noise_item(bytes: &[u8]) -> Result<Json, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.finalmask.noise.Item");
+    let mut rand_min = 0i64;
+    let mut rand_max = 0i64;
+    let mut rand_range_min = 0i32;
+    let mut rand_range_max = 0i32;
+    let mut packet = Vec::new();
+    let mut delay_min = 0i64;
+    let mut delay_max = 0i64;
+    let mut segments = Vec::new();
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => rand_min = reader.varint()?.cast_signed(),
+            (2, 0) => rand_max = reader.varint()?.cast_signed(),
+            (3, 0) => rand_range_min = int32(reader.varint()?),
+            (4, 0) => rand_range_max = int32(reader.varint()?),
+            (5, 2) => packet = reader.bytes()?.to_vec(),
+            (6, 0) => delay_min = reader.varint()?.cast_signed(),
+            (7, 0) => delay_max = reader.varint()?.cast_signed(),
+            (8, 2) => segments.push(reader.bytes()?.to_vec()),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let mut pairs = Vec::new();
+    if !segments.is_empty() {
+        let mut exp = String::new();
+        for segment in &segments {
+            if let Some(piece) = noise_segment(segment)? {
+                exp.push_str(&piece);
+            }
+        }
+        if exp.is_empty() {
+            pairs.push(("type", Json::Str("hex".to_owned())));
+            pairs.push(("packet", Json::Str(String::new())));
+        } else {
+            pairs.push(("type", Json::Str("exp".to_owned())));
+            pairs.push(("packet", Json::Str(exp)));
+        }
+    } else if rand_max > 0 {
+        pairs.push(("type", Json::Str("rand".to_owned())));
+        pairs.push(("rand", signed_range(rand_min, rand_max, "noise rand")?));
+        if !(0..=255).contains(&rand_range_min) || !(0..=255).contains(&rand_range_max) {
+            return Err("a noise randRange is outside 0..=255".to_owned());
+        }
+        pairs.push((
+            "randRange",
+            signed_range(
+                i64::from(rand_range_min),
+                i64::from(rand_range_max),
+                "noise randRange",
+            )?,
+        ));
+    } else {
+        pairs.push(("type", Json::Str("hex".to_owned())));
+        pairs.push(("packet", Json::Str(hex(&packet))));
+    }
+    if delay_min != 0 || delay_max != 0 {
+        pairs.push(("delay", signed_range(delay_min, delay_max, "noise delay")?));
+    }
+    Ok(object(pairs))
+}
+
+fn noise_segment(bytes: &[u8]) -> Result<Option<String>, String> {
+    let mut reader = Reader::new(bytes, "xray.transport.internet.finalmask.noise.Segment");
+    let mut kind = 0i32;
+    let mut data = Vec::new();
+    let mut min_size = 0i64;
+    let mut max_size = 0i64;
+    while let Some((field, wire)) = reader.field()? {
+        match (field, wire) {
+            (1, 0) => kind = int32(reader.varint()?),
+            (2, 2) => data = reader.bytes()?.to_vec(),
+            (3, 0) => min_size = reader.varint()?.cast_signed(),
+            (4, 0) => max_size = reader.varint()?.cast_signed(),
+            _ => return Err(reader.refuse(field, wire)),
+        }
+    }
+    let size = |min: i64, max: i64| {
+        if !(0..=65_535).contains(&min) || !(0..=65_535).contains(&max) || max < min {
+            return Err(format!(
+                "a noise segment size {min}-{max} is outside 0..=65535"
+            ));
+        }
+        Ok(format!("{min}-{max}"))
+    };
+    let piece = match kind {
+        0 if data.is_empty() => return Ok(None),
+        0 => format!("<b {}>", hex(&data)),
+        2 => format!("<rc {}>", size(min_size, max_size)?),
+        3 => format!("<rd {}>", size(min_size, max_size)?),
+        4 => "<t>".to_owned(),
+        5 => "<c>".to_owned(),
+        6 => "<n>".to_owned(),
+        _ => format!("<r {}>", size(min_size, max_size)?),
+    };
+    Ok(Some(piece))
+}
+
+fn signed_range(low: i64, high: i64, what: &str) -> Result<Json, String> {
+    let low =
+        i32::try_from(low).map_err(|_| format!("{what}: {low} is outside the int32 window"))?;
+    let high =
+        i32::try_from(high).map_err(|_| format!("{what}: {high} is outside the int32 window"))?;
+    Ok(Json::Str(format!("{low}-{high}")))
 }
 
 fn fragment_stage(bytes: &[u8]) -> Result<(&'static str, Json), String> {
@@ -7404,9 +7547,16 @@ mod tests {
     #[test]
     fn a_dns_outbound_rule_refuses_an_action_outside_the_enum() {
         let rule = message(&[varint_field(1, 4)]);
-        let error =
-            outbound(&dns_outbound_wire(&message(&[bytes_field(2, &rule)]))).expect_err("refused");
-        assert!(error.contains("action 4"), "{error}");
+        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
+        assert!(error.contains("outside the int32 window"), "{error}");
+
+        let random = message(&[varint_field(2, 1), varint_field(3, 0), varint_field(4, 300)]);
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[bytes_field(3, &random)]),
+        );
+        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
+        assert!(error.contains("randRange"), "{error}");
     }
 
     #[test]
@@ -7591,6 +7741,152 @@ mod tests {
         assert_eq!(quic.get("congestion").and_then(Json::as_str), Some("reno"));
         assert_eq!(quic.get("maxIdleTimeout").and_then(Json::as_i64), Some(30));
         assert_eq!(quic.get("disableGSO").and_then(Json::as_bool), Some(true));
+    }
+
+    #[test]
+    fn a_udp_noise_mask_decodes_its_items_and_segments() {
+        let item = message(&[
+            varint_field(3, 1),
+            varint_field(4, 3),
+            varint_field(6, 5),
+            varint_field(7, 10),
+            bytes_field(8, &message(&[bytes_field(2, &[0xde, 0xad])])),
+            bytes_field(
+                8,
+                &message(&[varint_field(1, 1), varint_field(3, 3), varint_field(4, 5)]),
+            ),
+            bytes_field(
+                8,
+                &message(&[varint_field(1, 2), varint_field(3, 0), varint_field(4, 0)]),
+            ),
+            bytes_field(
+                8,
+                &message(&[varint_field(1, 3), varint_field(3, 2), varint_field(4, 2)]),
+            ),
+            bytes_field(8, &message(&[varint_field(1, 4)])),
+            bytes_field(8, &message(&[varint_field(1, 5)])),
+            bytes_field(8, &message(&[varint_field(1, 6)])),
+            bytes_field(8, &message(&[varint_field(1, 0)])),
+        ]);
+        let random = message(&[
+            varint_field(1, 4),
+            varint_field(2, 8),
+            varint_field(3, 1),
+            varint_field(4, 3),
+        ]);
+        let packet = message(&[bytes_field(5, &[0xaa, 0xbb])]);
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[
+                varint_field(1, 3),
+                varint_field(2, 9),
+                bytes_field(3, &item),
+                bytes_field(3, &random),
+                bytes_field(3, &packet),
+            ]),
+        );
+        let json =
+            stream_settings(&message(&[bytes_field(10, &noise)])).expect("the stream decodes");
+        let stage = &json
+            .get("finalmask")
+            .and_then(|mask| mask.get("udp"))
+            .and_then(Json::as_arr)
+            .expect("udp masks")[0];
+        assert_eq!(stage.get("type").and_then(Json::as_str), Some("noise"));
+        let settings = stage.get("settings").expect("settings");
+        assert_eq!(settings.get("reset").and_then(Json::as_str), Some("3-9"));
+        let items = settings
+            .get("noise")
+            .and_then(Json::as_arr)
+            .expect("noise items");
+        assert_eq!(items[0].get("type").and_then(Json::as_str), Some("exp"));
+        assert_eq!(
+            items[0].get("packet").and_then(Json::as_str),
+            Some("<b dead><r 3-5><rc 0-0><rd 2-2><t><c><n>")
+        );
+        assert_eq!(items[0].get("delay").and_then(Json::as_str), Some("5-10"));
+        assert_eq!(items[1].get("type").and_then(Json::as_str), Some("rand"));
+        assert_eq!(items[1].get("rand").and_then(Json::as_str), Some("4-8"));
+        assert_eq!(
+            items[1].get("randRange").and_then(Json::as_str),
+            Some("1-3")
+        );
+        assert_eq!(items[2].get("type").and_then(Json::as_str), Some("hex"));
+        assert_eq!(items[2].get("packet").and_then(Json::as_str), Some("aabb"));
+    }
+
+    #[test]
+    fn a_noise_script_wins_over_items_and_an_unknown_segment_is_random() {
+        let unknown = message(&[varint_field(1, 7), varint_field(3, 1), varint_field(4, 1)]);
+        let item = message(&[bytes_field(8, &unknown)]);
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[
+                bytes_field(3, &item),
+                bytes_field(4, b"function HandleNoise(plan, address) end"),
+            ]),
+        );
+        let json =
+            stream_settings(&message(&[bytes_field(10, &noise)])).expect("the stream decodes");
+        let settings = &json
+            .get("finalmask")
+            .and_then(|mask| mask.get("udp"))
+            .and_then(Json::as_arr)
+            .expect("udp masks")[0]
+            .get("settings")
+            .expect("settings");
+        assert_eq!(
+            settings.get("script").and_then(Json::as_str),
+            Some("function HandleNoise(plan, address) end")
+        );
+        assert!(settings.get("noise").is_none());
+
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[bytes_field(3, &item)]),
+        );
+        let json =
+            stream_settings(&message(&[bytes_field(10, &noise)])).expect("the stream decodes");
+        assert_eq!(
+            json.get("finalmask")
+                .and_then(|mask| mask.get("udp"))
+                .and_then(Json::as_arr)
+                .expect("udp masks")[0]
+                .get("settings")
+                .and_then(|settings| settings.get("noise"))
+                .and_then(Json::as_arr)
+                .expect("noise items")[0]
+                .get("packet")
+                .and_then(Json::as_str),
+            Some("<r 1-1>")
+        );
+    }
+
+    #[test]
+    fn a_tcp_noise_mask_and_an_out_of_window_noise_are_refused() {
+        let noise = typed("xray.transport.internet.finalmask.noise.Config", &[]);
+        let error = stream_settings(&message(&[bytes_field(11, &noise)])).expect_err("refused");
+        assert!(error.contains("tcp mask"), "{error}");
+
+        let segment = message(&[
+            varint_field(1, 1),
+            varint_field(3, 70_000),
+            varint_field(4, 70_000),
+        ]);
+        let item = message(&[bytes_field(8, &segment)]);
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[bytes_field(3, &item)]),
+        );
+        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
+        assert!(error.contains("outside 0..=65535"), "{error}");
+
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[varint_field(2, 1 << 40)]),
+        );
+        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
+        assert!(error.contains("outside the int32 window"), "{error}");
     }
 
     #[test]

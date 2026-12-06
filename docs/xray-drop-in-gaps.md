@@ -102,7 +102,11 @@ These are rows the matrix marks partial or that code shows are incomplete:
   `ferrox-app-config::tests::a_noise_stage_parses_alone_and_over_a_byte_mask`,
   `ferrox-core-kcp::noise::tests::the_reset_window_is_per_destination`,
   `ferrox-core-kcp::listener::tests::a_noise_stage_sends_its_packets_before_the_first_datagram`
-  and `ferrox-app-noise::tests::a_script_gets_the_plan_and_address`.
+  and `ferrox-app-noise::tests::a_script_gets_the_plan_and_address`. The
+  `xray.transport.internet.finalmask.noise.Config` protobuf decodes on UDP and
+  is refused by name on TCP; checkers are
+  `xray_pb::tests::a_udp_noise_mask_decodes_its_items_and_segments` and
+  `xray_pb::tests::a_tcp_noise_mask_and_an_out_of_window_noise_are_refused`.
   Missing xray types: **`xdns`**, **`xicmp`**.
   Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
