@@ -57201,17 +57201,19 @@ mod tests {
         assert_eq!(buffer.capacity(), 32 * 1024, "the flow paid for 64 KiB");
     }
 
-    /// A churned pool retains only the spares the lane ceilings can reuse: after more windows than
-    /// any pool holds have been returned, the pooled bytes counted from the pools' own state stay
-    /// under the caps, and the caps fit one spare per client lane (`CLIENT_LANES`).
+    /// A churned pool retains only the spares the lane ceilings can reuse: more windows than any
+    /// pool holds are taken at once and returned together, the pooled bytes are counted from the
+    /// pools' own state, and the bound is one spare per client lane (`CLIENT_LANES`).
     #[test]
     fn pooled_relay_windows_fit_the_lane_ceiling() {
-        for _ in 0..(RELAY_SHARED_LARGE_MAX + RELAY_SPARE_MAX + 8) {
-            drop(RelayBuf::with_len(RELAY_BUFFER));
-        }
-        for _ in 0..(RELAY_SHARED_SMALL_MAX + RELAY_SPARE_MAX + 8) {
-            drop(RelayBuf::with_len(RELAY_SMALL_BUFFER));
-        }
+        let mut large: Vec<RelayBuf> = (0..(RELAY_SHARED_LARGE_MAX + RELAY_SPARE_MAX + 8))
+            .map(|_| RelayBuf::with_len(RELAY_BUFFER))
+            .collect();
+        let mut small: Vec<RelayBuf> = (0..(RELAY_SHARED_SMALL_MAX + RELAY_SPARE_MAX + 8))
+            .map(|_| RelayBuf::with_len(RELAY_SMALL_BUFFER))
+            .collect();
+        large.clear();
+        small.clear();
         let shared_large = RELAY_SHARED_LARGE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -57226,22 +57228,15 @@ mod tests {
         });
         let retained = (shared_large + spare_large) * RELAY_BUFFER
             + (shared_small + spare_small) * RELAY_SMALL_BUFFER;
-        let bound = (RELAY_SHARED_LARGE_MAX + RELAY_SPARE_MAX) * RELAY_BUFFER
-            + (RELAY_SHARED_SMALL_MAX + RELAY_SPARE_MAX) * RELAY_SMALL_BUFFER;
+        let lanes = crate::proxy::lane_pool::CLIENT_LANES;
+        let bound = (lanes + RELAY_SPARE_MAX) * RELAY_BUFFER
+            + (2 * lanes + RELAY_SPARE_MAX) * RELAY_SMALL_BUFFER;
         assert!(
             retained <= bound,
-            "pooled windows retain {retained} B over the {bound} B the caps allow"
+            "pooled windows retain {retained} B over the {bound} B one spare per client lane allows"
         );
         assert!(
-            RELAY_SHARED_LARGE_MAX <= crate::proxy::lane_pool::CLIENT_LANES,
-            "shared large spares exceed the client lanes that can reuse them"
-        );
-        assert!(
-            RELAY_SHARED_SMALL_MAX <= 2 * crate::proxy::lane_pool::CLIENT_LANES,
-            "shared small spares exceed two per client lane"
-        );
-        assert!(
-            RELAY_SPARE_MAX * (RELAY_BUFFER + RELAY_SMALL_BUFFER) <= 256 * 1024,
+            spare_large * RELAY_BUFFER + spare_small * RELAY_SMALL_BUFFER <= 256 * 1024,
             "one thread's spares exceed 256 KiB"
         );
     }
