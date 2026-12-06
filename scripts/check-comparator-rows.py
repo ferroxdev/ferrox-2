@@ -303,7 +303,7 @@ def run_self(cells, baseline, allow_empty=False, cpu_class="any"):
     command += ["--cpu-class", cpu_class]
     if allow_empty:
         command.append("--allow-empty")
-    return subprocess.run(command, text=True, capture_output=True)
+    return subprocess.run(command, text=True, capture_output=True, timeout=120)
 
 
 def selftest():

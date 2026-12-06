@@ -167,8 +167,10 @@ fn mac1_of(msg: &[u8], key: &[u8; 32]) -> [u8; 16] {
 /// 16 bytes behind it (`mac2`) are left as they are, which for a peer without
 /// a cookie is zero.
 pub fn set_mac1(msg: &mut [u8], receiver_static: &[u8; 32]) {
+    let Some(end) = msg.len().checked_sub(2 * MAC_SIZE) else {
+        return;
+    };
     let mac = mac1_of(msg, &mac1_key(receiver_static));
-    let end = msg.len() - 2 * MAC_SIZE;
     msg[end..end + MAC_SIZE].copy_from_slice(&mac);
 }
 
@@ -474,6 +476,16 @@ mod tests {
         assert!(check_mac1(&initiation, &bob_pub));
         let bob = Handshake::consume_initiation(&bob_priv, &bob_pub, &initiation).unwrap();
         (alice, bob, alice_pub, bob_pub)
+    }
+
+    #[test]
+    fn setting_mac1_on_a_short_message_is_a_noop() {
+        let mut short = [0u8; 16];
+        set_mac1(&mut short, &[7u8; 32]);
+        assert_eq!(short, [0u8; 16]);
+        let mut almost = [0u8; 31];
+        set_mac1(&mut almost, &[7u8; 32]);
+        assert_eq!(almost, [0u8; 31]);
     }
 
     #[test]

@@ -72,6 +72,15 @@ pub fn seal(
     len: usize,
     buf: &mut [u8],
 ) -> usize {
+    let Some(total) = HEADER_SIZE
+        .checked_add(len)
+        .and_then(|at| at.checked_add(TAG_SIZE))
+    else {
+        return 0;
+    };
+    if buf.len() < total {
+        return 0;
+    }
     buf[0..4].copy_from_slice(&[TYPE_TRANSPORT as u8, reserved[0], reserved[1], reserved[2]]);
     buf[4..8].copy_from_slice(&receiver.to_le_bytes());
     buf[8..16].copy_from_slice(&counter.to_le_bytes());
@@ -221,11 +230,17 @@ impl ReplayWindow {
                 self.seen = 1;
                 self.started = true;
             }
+            Action::Advance(delta) if delta >= WINDOW_BITS => {
+                self.top = counter;
+                self.seen = 1;
+                self.started = true;
+            }
             Action::Advance(delta) => {
                 self.top = counter;
                 self.seen = (self.seen << delta) | 1;
             }
-            Action::Mark(offset) => self.seen |= 1u128 << offset,
+            Action::Mark(offset) if offset < WINDOW_BITS => self.seen |= 1u128 << offset,
+            Action::Mark(_) => {}
             Action::Reject => {}
         }
     }
@@ -277,7 +292,9 @@ pub fn derive_cookie(secret: &[u8; 32], src: &[u8]) -> [u8; MAC_SIZE] {
 /// before the trailing mac field. Run it after `set_mac1` so the mac2 covers the
 /// mac1, the way the reference's `AddMacs` orders the two.
 pub fn set_mac2(msg: &mut [u8], cookie: &[u8; MAC_SIZE]) {
-    let end = msg.len() - MAC_SIZE;
+    let Some(end) = msg.len().checked_sub(MAC_SIZE) else {
+        return;
+    };
     let mac = blake2s128(cookie, &msg[..end]);
     msg[end..].copy_from_slice(&mac);
 }
@@ -356,6 +373,26 @@ mod tests {
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, XChaCha20Poly1305, XNonce};
 
     const KEY: &[u8; 32] = b"01234567890123456789012345678901";
+
+    #[test]
+    fn sealing_into_a_short_buffer_writes_nothing() {
+        let mut tiny = [0u8; 4];
+        assert_eq!(seal(&[1u8; 32], [0; 3], 9, 0, 0, &mut tiny), 0);
+        assert_eq!(tiny, [0u8; 4]);
+        let mut short = [0u8; 32];
+        assert_eq!(seal(&[1u8; 32], [0; 3], 9, 0, 100, &mut short), 0);
+        let mut mac2 = [0u8; 8];
+        set_mac2(&mut mac2, &[3u8; MAC_SIZE]);
+        assert_eq!(mac2, [0u8; 8]);
+    }
+
+    #[test]
+    fn a_crafted_commit_action_cannot_shift_by_the_window_width() {
+        let mut window = ReplayWindow::default();
+        window.commit(10, Action::Mark(200));
+        window.commit(11, Action::Advance(200));
+        assert!(window.check(11) == Action::Reject || window.check(10) == Action::Reject);
+    }
 
     #[test]
     fn a_record_round_trips_and_is_byte_identical_to_the_aead_crate() {

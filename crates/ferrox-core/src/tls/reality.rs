@@ -346,13 +346,36 @@ fn splice<S: Stream>(
         )));
     };
     let refused = |why: &str| TlsError::Other(format!("reality: cover origin, {why}"));
-    let mut target = TcpStream::connect(dest).map_err(|_| refused("unreachable"))?;
+    let mut target = {
+        // A literal cover address gets the bounded connect; a name resolves inside the legacy connect, as it always has.
+        let literal = dest
+            .rsplit_once(':')
+            .and_then(|(host, port)| {
+                let ip: std::net::IpAddr = host
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .parse()
+                    .ok()?;
+                let port: u16 = port.parse().ok()?;
+                Some(SocketAddr::new(ip, port))
+            })
+            .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(10)).ok());
+        match literal {
+            Some(stream) => stream,
+            None => TcpStream::connect(dest).map_err(|_| refused("unreachable"))?,
+        }
+    };
+    target
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| refused("hello"))?;
     if cfg.xver > 0 {
         write_proxy_protocol(&mut target, cfg.xver, edges)
             .map_err(|_| refused("proxy protocol"))?;
     }
     target.write_all(hello).map_err(|_| refused("hello"))?;
     target.flush().map_err(|_| refused("hello"))?;
+    let _ = target.set_write_timeout(None);
     Ok(RealityAccept::Proxied(Proxied {
         client: io,
         target,
@@ -874,7 +897,15 @@ fn authenticate(
         return None;
     }
     let short_id = std::array::from_fn(|i| plain[8 + i]);
-    if !cfg.short_ids.contains(&short_id) {
+    let mut short_ok = false;
+    for id in &cfg.short_ids {
+        let mut diff = 0u8;
+        for i in 0..8 {
+            diff |= id[i] ^ short_id[i];
+        }
+        short_ok |= diff == 0;
+    }
+    if !short_ok {
         return None;
     }
     if let Some(skew) = cfg.max_time_skew {

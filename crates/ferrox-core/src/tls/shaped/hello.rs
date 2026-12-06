@@ -120,6 +120,12 @@ impl Hello {
         curves: &[u16],
         client_random: Option<[u8; 32]>,
     ) -> Result<Self, TlsError> {
+        if server_name.len() > 255 {
+            return Err(TlsError::Other(
+                "tls client server name is too long".to_owned(),
+            ));
+        }
+        let curves = &curves[..curves.len().min(64)];
         // One draw for the whole hello: its random, its session id, seven GREASE pairs.
         let mut seed = [0u8; 78];
         getrandom::fill(&mut seed).map_err(entropy)?;
@@ -185,6 +191,7 @@ impl Hello {
                 .iter()
                 .copied()
                 .filter(|&id| self.canonical || !crate::tls::cipher_suites::is_rc4(id))
+                .take(1024)
                 .collect(),
         );
         self.msg = self.encode(None);
@@ -342,8 +349,13 @@ impl Hello {
         let configs = ech::parse_config_list(list).map_err(TlsError::Other)?;
         let mut picked = None;
         for config in configs {
-            let config = config.map_err(TlsError::Other)?;
+            let Ok(config) = config else {
+                continue;
+            };
             if picked.is_some() {
+                continue;
+            }
+            if config.public_key.len() != 32 {
                 continue;
             }
             if config.kem_id != ech::KEM_X25519 || config.has_unknown_mandatory_extension() {

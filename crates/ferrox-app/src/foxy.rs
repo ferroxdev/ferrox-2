@@ -1684,6 +1684,7 @@ fn read_frame<S: Read>(
     if frame.kind == frames::DATA
         && frame.stream == stream
         && frame.length > 0
+        && frame.length <= frames::MAX_FRAME
         && frame.flags & frames::PADDED == 0
         && !dst.is_empty()
         && state.payload_at == 0
@@ -4889,6 +4890,27 @@ mod tests {
         assert_eq!(state.payload_at, 0, "the staging cursor is spent");
         assert_eq!(state.data_len, 0);
         assert_eq!(state.data_at, 0);
+    }
+
+    /// The direct-to-caller path must not adopt a frame wider than the lane ever asked for: it falls through to the staged guard that refuses it.
+    #[test]
+    fn an_oversized_own_stream_frame_is_refused_on_the_direct_path() {
+        let frame = frames::H2Frame {
+            kind: frames::DATA,
+            flags: 0,
+            stream: 1,
+            length: 0x00ff_ffff,
+        };
+        let mut state = FrameState::default();
+        let mut out = Vec::new();
+        let mut wire = Chunks {
+            chunks: [frame.header().to_vec()].into_iter().collect(),
+        };
+        assert!(
+            read_frame(&mut wire, &mut state, &mut out, &mut [0u8; 8], 1).is_err(),
+            "a 16 MiB frame is wider than the lane ever asked for"
+        );
+        assert_eq!(state.data_len, 0, "no oversized frame was adopted");
     }
 
     /// An edge that answers in its own record costs one read: the walk used to pay one `Read::read`, and one pass through the record deframer, per octet of the status line.

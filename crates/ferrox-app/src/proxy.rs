@@ -1215,6 +1215,9 @@ fn serve_inbounds_counted(
                 }
             }
             if bind_failure {
+                for address in &addresses {
+                    crate::sniff::register(address, None);
+                }
                 if let Some(stop) = &handler_stop {
                     if !handler_stops.is_empty() {
                         stop.expect_listeners(handler_stops.len() + extra_threads);
@@ -45372,12 +45375,22 @@ impl Replay {
         }
     }
 
-    /// Whether this key was already seen inside the window; the clock is the caller's, so the bounds are testable without waiting on it.
-    pub(crate) fn seen(&mut self, key: &[u8; 32], now: u64) -> bool {
+    fn rotate(&mut self, now: u64) {
         if now.wrapping_sub(self.rotated_at) >= self.span {
             self.prev = std::mem::take(&mut self.current);
             self.rotated_at = now;
         }
+    }
+
+    /// Whether this key was already seen inside the window, without recording it; the clock is the caller's, so the bounds are testable without waiting on it.
+    pub(crate) fn peek(&mut self, key: &[u8; 32], now: u64) -> bool {
+        self.rotate(now);
+        self.current.contains(key) || self.prev.contains(key)
+    }
+
+    /// Record a key, refusing it as a replay when it (or a full generation) was already seen inside the window.
+    pub(crate) fn record(&mut self, key: &[u8; 32], now: u64) -> bool {
+        self.rotate(now);
         if self.current.contains(key) || self.prev.contains(key) {
             return true;
         }
@@ -45386,6 +45399,11 @@ impl Replay {
         }
         self.current.insert(*key);
         false
+    }
+
+    /// Whether this key was already seen inside the window; the clock is the caller's, so the bounds are testable without waiting on it.
+    pub(crate) fn seen(&mut self, key: &[u8; 32], now: u64) -> bool {
+        self.record(key, now)
     }
 
     #[cfg(test)]
