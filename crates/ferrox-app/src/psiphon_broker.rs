@@ -12,7 +12,7 @@ use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::traits::IsIdentity as _;
 use flate2::read::ZlibDecoder;
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use std::io::Read;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,8 @@ const NOISE_PARAMS: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2b";
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_PADDING: usize = 256;
 const MAX_TACTICS_BYTES: usize = 1024 * 1024;
+const RESET_TOKEN_NAME: &[u8] = b"psiphon-inproxy-session-reset-session-token";
+const RESET_TOKEN_NONCE_SIZE: usize = 32;
 
 /// A CBOR value. Maps preserve their entries so callers can encode
 /// deterministic integer-key maps.
@@ -463,6 +465,12 @@ impl Transport for MeekTransport {
     }
 }
 
+/// One decrypted reply: the round-trip payload, or a verified instruction to drop the session.
+enum ReceivedPacket {
+    Plain(Vec<u8>),
+    Reset,
+}
+
 /// The Noise transport keys of one established session.
 struct Session {
     id: [u8; 32],
@@ -717,7 +725,13 @@ impl Client {
             let payload = self.send_packet(round_trip)?;
             self.refresh_offer_timeout()?;
             let reply = self.transport.round_trip(&payload)?;
-            self.receive_packet(&reply)?
+            match self.receive_packet(&reply, &payload)? {
+                ReceivedPacket::Plain(plain) => plain,
+                ReceivedPacket::Reset => {
+                    self.session = None;
+                    self.handshake(round_trip)?
+                }
+            }
         };
         let response = decode_record(&plain)?;
         if response.kind != SESSION_ROUND_TRIP {
@@ -794,7 +808,12 @@ impl Client {
             receive,
             noise: transport,
         });
-        self.receive_packet(&reply)
+        match self.receive_packet(&reply, &third)? {
+            ReceivedPacket::Plain(plain) => Ok(plain),
+            ReceivedPacket::Reset => {
+                Err("psiphon broker: session reset during handshake".to_owned())
+            }
+        }
     }
 
     fn send_packet(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -811,7 +830,7 @@ impl Client {
         wrap_session_packet(session.id, nonce, &buffer[..length], &session.send)
     }
 
-    fn receive_packet(&mut self, reply: &[u8]) -> Result<Vec<u8>, String> {
+    fn receive_packet(&mut self, reply: &[u8], sent: &[u8]) -> Result<ReceivedPacket, String> {
         let session = self
             .session
             .as_mut()
@@ -820,13 +839,20 @@ impl Client {
         if packet.session_id != session.id {
             return Err("psiphon broker: session mismatch".to_owned());
         }
+        if let Some(token) = &packet.reset_token {
+            return if valid_reset_session_token(&self.broker.public_key, token, sent) {
+                Ok(ReceivedPacket::Reset)
+            } else {
+                Err("psiphon broker: unverified session reset".to_owned())
+            };
+        }
         let mut plain = vec![0u8; packet.payload.len() + 1024];
         let length = session
             .noise
             .read_message(&packet.payload, &mut plain)
             .map_err(|error| format!("psiphon broker: noise read: {error}"))?;
         plain.truncate(length);
-        Ok(plain)
+        Ok(ReceivedPacket::Plain(plain))
     }
 }
 
@@ -1097,6 +1123,25 @@ fn derive(root: &[u8; 32], context: &[u8]) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+fn valid_reset_session_token(public_key: &str, token: &[u8], sent: &[u8]) -> bool {
+    let Some(nonce) = token.get(..RESET_TOKEN_NONCE_SIZE) else {
+        return false;
+    };
+    let Some(key) = ferrox_core::b64::decode(public_key.as_bytes()) else {
+        return false;
+    };
+    let Ok(key) = <[u8; 32]>::try_from(key.as_slice()) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(RESET_TOKEN_NAME);
+    hasher.update(nonce);
+    hasher.update(sent);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key)
+        .verify(&hasher.finalize(), &token[RESET_TOKEN_NONCE_SIZE..])
+        .is_ok()
+}
+
 fn broker_curve25519(public_key: &str) -> Result<[u8; 32], String> {
     let bytes = ferrox_core::b64::decode(public_key.as_bytes())
         .ok_or_else(|| "psiphon broker: public key is not base64".to_owned())?;
@@ -1116,6 +1161,7 @@ struct SessionPacket {
     session_id: [u8; 32],
     nonce: u64,
     payload: Vec<u8>,
+    reset_token: Option<Vec<u8>>,
 }
 
 fn wrap_session_packet(
@@ -1151,15 +1197,21 @@ fn unwrap_session_packet(
     let session_id: [u8; 32] = session_id
         .try_into()
         .map_err(|_| "psiphon broker: session ID is not 32 bytes".to_owned())?;
-    let payload = record
+    let reset_token = record
         .value
-        .get(3)
+        .get(4)
         .and_then(Value::bytes)
-        .ok_or_else(|| "psiphon broker: session packet has no payload".to_owned())?;
+        .map(<[u8]>::to_vec);
+    let payload = match record.value.get(3).and_then(Value::bytes) {
+        Some(payload) => payload.to_vec(),
+        None if reset_token.is_some() => Vec::new(),
+        None => return Err("psiphon broker: session packet has no payload".to_owned()),
+    };
     Ok(SessionPacket {
         session_id,
         nonce: record.value.get(2).and_then(Value::uint).unwrap_or(0),
-        payload: payload.to_vec(),
+        payload,
+        reset_token,
     })
 }
 
@@ -1563,6 +1615,8 @@ pub(crate) fn relay_response(packet: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn sample_destination() -> Destination {
         Destination {
@@ -2067,6 +2121,40 @@ mod tests {
         assert!((*probability - 0.25).abs() < f64::EPSILON);
     }
 
+    fn reset_session_token(seed: &[u8; 32], sent: &[u8]) -> Vec<u8> {
+        use sha2::Digest as _;
+        let keypair =
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(seed).expect("signing seed");
+        let nonce = [3u8; 32];
+        let mut hasher = Sha256::new();
+        hasher.update(RESET_TOKEN_NAME);
+        hasher.update(nonce);
+        hasher.update(sent);
+        let mut token = nonce.to_vec();
+        token.extend_from_slice(keypair.sign(&hasher.finalize()).as_ref());
+        token
+    }
+
+    fn seeded_broker(root: [u8; 32], seed: [u8; 32]) -> (Broker, [u8; 32]) {
+        use sha2::Digest as _;
+        let digest = sha2::Sha512::digest(seed);
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&digest[..32]);
+        secret[0] &= 0xf8;
+        secret[31] &= 127;
+        secret[31] |= 64;
+        let edwards = curve25519_dalek::edwards::EdwardsPoint::mul_base(
+            &curve25519_dalek::scalar::Scalar::from_bytes_mod_order(secret),
+        );
+        (
+            Broker {
+                public_key: ferrox_core::b64::encode(&edwards.compress().to_bytes()),
+                root_secret: ferrox_core::b64::encode(&root),
+            },
+            secret,
+        )
+    }
+
     struct MockBroker {
         secret: [u8; 32],
         receive: Aes256Gcm,
@@ -2074,10 +2162,18 @@ mod tests {
         session_id: Option<[u8; 32]>,
         noise: Option<snow::HandshakeState>,
         transport: Option<snow::TransportState>,
+        signing_seed: [u8; 32],
+        reset_next: Arc<AtomicBool>,
+        forge_next: Arc<AtomicBool>,
+        handshakes: Arc<AtomicUsize>,
     }
 
     impl MockBroker {
         fn new(root: [u8; 32], secret: [u8; 32]) -> Self {
+            Self::signed(root, secret, [0; 32])
+        }
+
+        fn signed(root: [u8; 32], secret: [u8; 32], signing_seed: [u8; 32]) -> Self {
             Self {
                 secret,
                 receive: Aes256Gcm::new_from_slice(&derive(&root, CLIENT_SEND_CONTEXT).unwrap())
@@ -2087,6 +2183,10 @@ mod tests {
                 session_id: None,
                 noise: None,
                 transport: None,
+                signing_seed,
+                reset_next: Arc::new(AtomicBool::new(false)),
+                forge_next: Arc::new(AtomicBool::new(false)),
+                handshakes: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -2106,7 +2206,32 @@ mod tests {
         fn round_trip(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
             let packet = unwrap_session_packet(body, &self.receive, true)?;
             let mut buffer = vec![0u8; MAX_MESSAGE];
+            if self.transport.is_some()
+                && (self.reset_next.load(Ordering::SeqCst)
+                    || self.forge_next.load(Ordering::SeqCst))
+            {
+                let forge = self.forge_next.swap(false, Ordering::SeqCst);
+                self.reset_next.store(false, Ordering::SeqCst);
+                self.session_id = None;
+                self.noise = None;
+                self.transport = None;
+                let signed: &[u8] = if forge {
+                    b"not the packet the client sent"
+                } else {
+                    body
+                };
+                let packet = Value::Map(vec![
+                    (Value::UInt(1), Value::Bytes(packet.session_id.to_vec())),
+                    (
+                        Value::UInt(4),
+                        Value::Bytes(reset_session_token(&self.signing_seed, signed)),
+                    ),
+                ]);
+                let record = record(SESSION_PACKET, &packet)?;
+                return obfuscate(&record, &self.send, false);
+            }
             if self.session_id.is_none() {
+                self.handshakes.fetch_add(1, Ordering::SeqCst);
                 let prologue = encode_prologue(&packet.session_id);
                 let params: snow::params::NoiseParams = NOISE_PARAMS.parse().unwrap();
                 let mut noise = snow::Builder::new(params)
@@ -2197,6 +2322,94 @@ mod tests {
         assert_eq!(offer.connection_id, vec![4; 32]);
         assert_eq!(offer.relay_packet_to_server, vec![8; 8]);
         assert_eq!(offer.protocol_version, 2);
+    }
+
+    fn reset_client() -> (Client, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let root = [7u8; 32];
+        let seed = [11u8; 32];
+        let (broker, secret) = seeded_broker(root, seed);
+        let mock = MockBroker::signed(root, secret, seed);
+        let controls = (
+            Arc::clone(&mock.reset_next),
+            Arc::clone(&mock.forge_next),
+            Arc::clone(&mock.handshakes),
+        );
+        let client = Client::new(broker, Box::new(mock), [5u8; 32]).unwrap();
+        (client, controls.0, controls.1, controls.2)
+    }
+
+    fn offer(client: &mut Client) -> Result<Offer, String> {
+        client.client_offer(
+            &sample_destination(),
+            &[[9u8; 32]],
+            &[],
+            "v=0\r\n",
+            &Metrics::new(Value::Map(vec![])),
+            &OfferSettings {
+                secret: [3; 32],
+                traffic_shaping: None,
+                use_media_streams: false,
+            },
+        )
+    }
+
+    #[test]
+    fn a_reset_token_verifies_only_for_the_exact_packet_and_broker_key() {
+        let seed = [11u8; 32];
+        let (broker, _) = seeded_broker([7u8; 32], seed);
+        let sent = b"the exact packet sent";
+        let token = reset_session_token(&seed, sent);
+        assert!(valid_reset_session_token(&broker.public_key, &token, sent));
+        assert!(!valid_reset_session_token(
+            &broker.public_key,
+            &token,
+            b"another packet"
+        ));
+        let mut forged = token.clone();
+        forged[40] ^= 1;
+        assert!(!valid_reset_session_token(
+            &broker.public_key,
+            &forged,
+            sent
+        ));
+        assert!(!valid_reset_session_token(
+            &broker.public_key,
+            &token[..31],
+            sent
+        ));
+        let (other, _) = seeded_broker([7u8; 32], [12u8; 32]);
+        assert!(!valid_reset_session_token(&other.public_key, &token, sent));
+    }
+
+    #[test]
+    fn a_verified_reset_repeats_the_pending_offer_on_a_new_session() {
+        let (mut client, reset, _forge, handshakes) = reset_client();
+        assert_eq!(
+            offer(&mut client).expect("first offer").answer_sdp,
+            "answer"
+        );
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        reset.store(true, Ordering::SeqCst);
+        let repeated = offer(&mut client).expect("verified reset repeats the offer");
+        assert_eq!(repeated.answer_sdp, "answer");
+        assert_eq!(repeated.connection_id, vec![4; 32]);
+        assert_eq!(handshakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_unverified_reset_does_not_start_a_new_session() {
+        let (mut client, _reset, forge, handshakes) = reset_client();
+        assert_eq!(
+            offer(&mut client).expect("first offer").answer_sdp,
+            "answer"
+        );
+        forge.store(true, Ordering::SeqCst);
+        assert!(offer(&mut client).is_err());
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            1,
+            "a forged reset must not trigger a retry handshake"
+        );
     }
 
     #[test]
