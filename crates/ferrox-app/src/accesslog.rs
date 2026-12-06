@@ -475,11 +475,54 @@ impl std::fmt::Write for Escaper<'_> {
 }
 
 fn address(address: SocketAddr, mask4: u8, mask6: i64) -> String {
+    let mut out = String::with_capacity(45);
+    push_address(&mut out, address, mask4, mask6);
+    out
+}
+
+fn push_address(out: &mut String, address: SocketAddr, mask4: u8, mask6: i64) {
     match address {
-        SocketAddr::V4(address) => format!("{}:{}", mask_v4(*address.ip(), mask4), address.port()),
-        SocketAddr::V6(address) => {
-            format!("[{}]:{}", mask_v6(*address.ip(), mask6), address.port())
+        SocketAddr::V4(address) => {
+            if mask4 >= 32 {
+                for (index, &octet) in address.ip().octets().iter().enumerate() {
+                    if index > 0 {
+                        out.push('.');
+                    }
+                    push_octet(out, octet);
+                }
+            } else {
+                out.push_str(&mask_v4(*address.ip(), mask4));
+            }
+            out.push(':');
+            push_u16(out, address.port());
         }
+        SocketAddr::V6(address) => {
+            out.push('[');
+            if mask6 == 128 {
+                out.push_str(&address.ip().to_string());
+            } else {
+                out.push_str(&mask_v6(*address.ip(), mask6));
+            }
+            out.push_str("]:");
+            push_u16(out, address.port());
+        }
+    }
+}
+
+fn push_u16(out: &mut String, value: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    let mut value = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for &digit in &digits[at..] {
+        out.push(char::from(digit));
     }
 }
 
@@ -532,6 +575,70 @@ fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
     }
     let bits = u128::from(ip) & (u128::MAX << (128 - mask as u32));
     format!("{}/{mask}", Ipv6Addr::from(bits))
+}
+
+#[cfg(test)]
+mod address_cost {
+    use super::{address, push_address};
+    use std::net::SocketAddr;
+
+    fn old_address(source: SocketAddr, mask4: u8, mask6: i64) -> String {
+        match source {
+            SocketAddr::V4(source) => {
+                format!("{}:{}", super::mask_v4(*source.ip(), mask4), source.port())
+            }
+            SocketAddr::V6(source) => {
+                format!(
+                    "[{}]:{}",
+                    super::mask_v6(*source.ip(), mask6),
+                    source.port()
+                )
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn address_old(source: SocketAddr, mask4: u8, mask6: i64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_address(std::hint::black_box(source), mask4, mask6).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_new(source: SocketAddr, mask4: u8, mask6: i64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(45);
+            push_address(&mut out, std::hint::black_box(source), mask4, mask6);
+            total += out.len();
+        }
+        total
+    }
+
+    #[test]
+    fn an_address_is_written_without_the_format() {
+        let v4: SocketAddr = "192.0.2.10:1234".parse().expect("address");
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().expect("address");
+        for (source, mask4, mask6) in [
+            (v4, 32, 128),
+            (v4, 24, 128),
+            (v4, 0, 128),
+            (v6, 32, 128),
+            (v6, 32, 32),
+            (v6, 32, 0),
+        ] {
+            assert_eq!(
+                address(source, mask4, mask6),
+                old_address(source, mask4, mask6)
+            );
+        }
+        assert_eq!(
+            address_old(v4, 32, 128, 4096),
+            address_new(v4, 32, 128, 4096)
+        );
+    }
 }
 
 #[cfg(test)]

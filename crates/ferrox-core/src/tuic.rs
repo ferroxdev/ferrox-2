@@ -43,6 +43,9 @@ impl<'a> Address<'a> {
         if bytes.is_empty() {
             return None;
         }
+        if let Some(octets) = literal_v4(bytes) {
+            return Some(Self::V4(octets));
+        }
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Some(match ip {
                 IpAddr::V4(ip) => Self::V4(ip.octets()),
@@ -50,6 +53,34 @@ impl<'a> Address<'a> {
             });
         }
         (bytes.len() <= MAX_ADDRESS).then_some(Self::Name(bytes))
+    }
+
+    /// A plain dotted-decimal IPv4 literal, so the connect path avoids the general address parser; every ambiguous form falls back to it.
+    fn literal_v4(bytes: &[u8]) -> Option<[u8; 4]> {
+        let mut octets = [0u8; 4];
+        let mut at = 0usize;
+        for (index, octet) in octets.iter_mut().enumerate() {
+            let start = at;
+            let mut value = 0u16;
+            while at < bytes.len() && bytes[at].is_ascii_digit() {
+                value = value * 10 + u16::from(bytes[at] - b'0');
+                at += 1;
+                if at - start > 3 || value > 255 {
+                    return None;
+                }
+            }
+            if at == start || (at - start > 1 && bytes[start] == b'0') {
+                return None;
+            }
+            *octet = value as u8;
+            if index < 3 {
+                if bytes.get(at) != Some(&b'.') {
+                    return None;
+                }
+                at += 1;
+            }
+        }
+        (at == bytes.len()).then_some(octets)
     }
 
     #[must_use]
@@ -630,6 +661,30 @@ mod tests {
         assert_eq!(old_spent, new_spent);
     }
     #[inline(never)]
+    fn address_parse_old(host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let address = match std::hint::black_box(host).parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => Address::V4(ip.octets()),
+                Ok(IpAddr::V6(ip)) => Address::V6(ip.octets()),
+                Err(_) => continue,
+            };
+            total = total.wrapping_add(std::hint::black_box(address).wire_len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_parse_new(host: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let address = Address::of(std::hint::black_box(host)).expect("an address");
+            total = total.wrapping_add(std::hint::black_box(address).wire_len());
+        }
+        total
+    }
+
+    #[inline(never)]
     fn connect_header_old(host: &str, port: u16, out: &mut Vec<u8>, rounds: usize) -> usize {
         let mut spent = 0usize;
         for _ in 0..rounds {
@@ -653,6 +708,21 @@ mod tests {
             spent = spent.wrapping_add(std::hint::black_box(out.len()));
         }
         spent
+    }
+
+    #[test]
+    fn a_literal_address_parse_costs_the_octets() {
+        for host in ["192.0.2.1", "0.0.0.0", "255.255.255.255", "01.2.3.4"] {
+            assert_eq!(
+                address_parse_old(host, 1),
+                address_parse_new(host, 1),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            address_parse_old("192.0.2.1", 4096),
+            address_parse_new("192.0.2.1", 4096)
+        );
     }
 
     #[test]

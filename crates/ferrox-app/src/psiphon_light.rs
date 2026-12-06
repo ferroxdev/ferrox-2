@@ -2,7 +2,6 @@
 //! destination without an SSH tunnel, framed by a CBOR header and initial
 //! padding so the first records look like ordinary browser traffic.
 
-use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -598,36 +597,64 @@ fn normalize_destination(host: &str, port: u16) -> Result<String, String> {
         return Err("psiphon light: destination host is empty".to_owned());
     }
     let mut target = String::with_capacity(host.len() + 6);
-    target.push_str(host);
-    target.make_ascii_lowercase();
+    target.extend(host.chars().map(|ch| ch.to_ascii_lowercase()));
     target.push(':');
-    write!(target, "{port}").expect("a String write cannot fail");
+    push_port(&mut target, port);
     Ok(target)
+}
+
+fn push_port(out: &mut String, port: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    let mut value = port;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for &digit in &digits[at..] {
+        out.push(char::from(digit));
+    }
 }
 
 /// Map the reference platform name to its header code.
 fn encode_platform(platform: &str) -> u8 {
-    let platform = platform.to_ascii_lowercase();
-    if platform.contains("ios") {
+    if contains_ignore_ascii_case(platform, b"ios") {
         1
-    } else if platform.contains("android") {
+    } else if contains_ignore_ascii_case(platform, b"android") {
         2
-    } else if platform.contains("windows") {
+    } else if contains_ignore_ascii_case(platform, b"windows") {
         3
     } else {
         0
     }
 }
 
+fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= needle.len()
+        && bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Map the reference network type to its header code.
 fn encode_network(network: &str) -> u8 {
-    match network.to_ascii_uppercase().as_str() {
-        "WIFI" => 1,
-        "MOBILE" => 2,
-        "WIRED" => 3,
-        "VPN" => 4,
-        "UNKNOWN" => 5,
-        _ => 0,
+    if network.eq_ignore_ascii_case("WIFI") {
+        1
+    } else if network.eq_ignore_ascii_case("MOBILE") {
+        2
+    } else if network.eq_ignore_ascii_case("WIRED") {
+        3
+    } else if network.eq_ignore_ascii_case("VPN") {
+        4
+    } else if network.eq_ignore_ascii_case("UNKNOWN") {
+        5
+    } else {
+        0
     }
 }
 
@@ -1192,6 +1219,7 @@ impl<T: Write> LightStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn credentialed_plaintext_proxy_is_refused_off_loopback() {
@@ -1286,6 +1314,21 @@ mod tests {
     }
 
     #[inline(never)]
+    fn normalize_previous_probe() -> usize {
+        let mut sum = 0;
+        for _ in 0..4096 {
+            let host = std::hint::black_box("Example.COM.").trim_end_matches('.');
+            let mut target = String::with_capacity(host.len() + 6);
+            target.push_str(host);
+            target.make_ascii_lowercase();
+            target.push(':');
+            write!(target, "{}", 443).expect("a String write cannot fail");
+            sum += std::hint::black_box(&target).len();
+        }
+        sum
+    }
+
+    #[inline(never)]
     fn normalize_one_probe() -> usize {
         let mut sum = 0;
         for _ in 0..4096 {
@@ -1311,6 +1354,7 @@ mod tests {
     /// The normalized destination is one allocation, where the old shape paid for the lowercased host and the formatted target.
     #[test]
     fn the_one_allocation_destination_costs_less_than_the_two_allocation_one() {
+        assert_eq!(normalize_one_probe(), normalize_previous_probe());
         assert_eq!(normalize_one_probe(), normalize_two_probe());
     }
 
@@ -1322,6 +1366,85 @@ mod tests {
         });
         assert_eq!(target, "example.com:443");
         assert_eq!(counts.allocs, 1, "the target string is the only allocation");
+    }
+
+    #[inline(never)]
+    fn platform_previous_probe(platform: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let platform = std::hint::black_box(platform).to_ascii_lowercase();
+            total += if platform.contains("ios") {
+                1usize
+            } else if platform.contains("android") {
+                2usize
+            } else if platform.contains("windows") {
+                3usize
+            } else {
+                0usize
+            };
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn platform_new_probe(platform: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(encode_platform(std::hint::black_box(platform)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn network_previous_probe(network: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let network = std::hint::black_box(network).to_ascii_uppercase();
+            total += match network.as_str() {
+                "WIFI" => 1usize,
+                "MOBILE" => 2usize,
+                "WIRED" => 3usize,
+                "VPN" => 4usize,
+                "UNKNOWN" => 5usize,
+                _ => 0usize,
+            };
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn network_new_probe(network: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(encode_network(std::hint::black_box(network)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_platform_and_network_codes_cost_no_case_copy() {
+        for platform in ["iOS", "Android", "Windows", "Linux", ""] {
+            assert_eq!(
+                platform_previous_probe(platform, 1),
+                platform_new_probe(platform, 1),
+                "{platform}"
+            );
+        }
+        for network in ["WiFi", "mobile", "WIRED", "vpn", "Unknown", "other"] {
+            assert_eq!(
+                network_previous_probe(network, 1),
+                network_new_probe(network, 1),
+                "{network}"
+            );
+        }
+        assert_eq!(
+            platform_previous_probe("Android", 4096),
+            platform_new_probe("Android", 4096)
+        );
+        assert_eq!(
+            network_previous_probe("WiFi", 4096),
+            network_new_probe("WiFi", 4096)
+        );
     }
 
     struct Discard(usize);

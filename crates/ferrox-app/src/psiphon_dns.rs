@@ -1530,7 +1530,7 @@ fn parse_reply(
 
 /// Decode a name, following compression pointers, into lowercase labels joined by dots with a trailing dot. The second value is the offset just past the name as it was written, so a caller can read the record head that follows.
 fn decode_name(msg: &[u8], at: usize) -> io::Result<(Vec<u8>, usize)> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(64);
     let mut at = at;
     let mut next = None;
     let mut hops = 0;
@@ -2292,6 +2292,75 @@ mod tests {
             .expires;
         assert!(after > before);
         config.verify_cache_extension("203.0.113.7");
+    }
+}
+
+#[cfg(test)]
+mod decode_cost {
+    fn old_decode_name(msg: &[u8], at: usize) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut at = at;
+        loop {
+            let length = usize::from(
+                *msg.get(at)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?,
+            );
+            if length == 0 {
+                break;
+            }
+            if length & 0xc0 != 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+            let end = at + 1 + length;
+            if end > msg.len() {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+            if !out.is_empty() {
+                out.push(b'.');
+            }
+            out.extend(msg[at + 1..end].iter().map(u8::to_ascii_lowercase));
+            at = end;
+        }
+        out.push(b'.');
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn decode_old(msg: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_decode_name(std::hint::black_box(msg), 0)
+                .expect("a name")
+                .len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_new(msg: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += super::decode_name(std::hint::black_box(msg), 0)
+                .expect("a name")
+                .0
+                .len();
+        }
+        total
+    }
+
+    #[test]
+    fn a_name_is_decoded_into_one_reserved_buffer() {
+        let mut msg = Vec::new();
+        msg.push(7);
+        msg.extend_from_slice(b"Example");
+        msg.push(3);
+        msg.extend_from_slice(b"COM");
+        msg.push(0);
+        assert_eq!(
+            super::decode_name(&msg, 0).expect("a name").0,
+            old_decode_name(&msg, 0).expect("a name")
+        );
+        assert_eq!(decode_old(&msg, 4096), decode_new(&msg, 4096));
     }
 }
 
