@@ -306,7 +306,7 @@ impl UdpFlow {
             .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.ended.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.ended.swap(true, std::sync::atomic::Ordering::Relaxed) {
             self.carrier
                 .frame(self.id, mux::Status::End, 0, None, None, &[]);
         }
@@ -1699,6 +1699,37 @@ mod tests {
             peers.lock().map_or(0, |peers| peers.len()),
             1,
             "the carrier's peer stays open so its demux does not retire"
+        );
+    }
+
+    #[test]
+    fn a_udp_close_writes_one_end() {
+        let seen: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let manager = Manager::with_idle(4, LIFETIME, IDLE, move || {
+            let (mine, _peer) = UnixStream::pair().ok()?;
+            let read = mine.try_clone().ok()?;
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(Recorder(Arc::clone(&sink))),
+                close: Arc::new(|| {}),
+            })
+        });
+        let deliver: Deliver = Arc::new(|_, _| {});
+        let flow = manager
+            .udp(&datagram(), None, b"first", &deliver)
+            .expect("a session");
+        let id = flow.id;
+        flow.close();
+        let written = frames(&seen.lock().expect("the recorded stream"));
+        assert_eq!(written.last(), Some(&(id, mux::Status::End)));
+        assert_eq!(
+            written
+                .iter()
+                .filter(|(_, status)| *status == mux::Status::End)
+                .count(),
+            1,
+            "close and drop write one End"
         );
     }
 
