@@ -558,6 +558,12 @@ impl XPlus {
     /// Write the masked `plain` behind `salt` into the front of `out` and return the total length.
     #[must_use]
     pub fn obfuscate_into(&self, salt: &[u8; XPLUS_SALT], plain: &[u8], out: &mut [u8]) -> usize {
+        let Some(need) = plain.len().checked_add(XPLUS_SALT) else {
+            return 0;
+        };
+        if out.len() < need {
+            return 0;
+        }
         let key = self.keystream(*salt);
         out[..XPLUS_SALT].copy_from_slice(salt);
         let body = &mut out[XPLUS_SALT..XPLUS_SALT + plain.len()];

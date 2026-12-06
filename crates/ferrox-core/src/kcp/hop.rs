@@ -93,6 +93,9 @@ impl IpPrefix {
 
 fn pick_v4(addr: Ipv4Addr, bits: u8, roll: u64) -> Ipv4Addr {
     let base = u32::from(addr);
+    if bits == 0 {
+        return Ipv4Addr::from(roll as u32);
+    }
     let host = 32 - bits;
     if host == 0 {
         return addr;
@@ -104,6 +107,9 @@ fn pick_v4(addr: Ipv4Addr, bits: u8, roll: u64) -> Ipv4Addr {
 
 fn pick_v6(addr: Ipv6Addr, bits: u8, roll: u64) -> Ipv6Addr {
     let base = u128::from(addr);
+    if bits == 0 {
+        return Ipv6Addr::from((u128::from(roll) << 64) | u128::from(roll));
+    }
     let host = 128 - bits;
     if host == 0 {
         return addr;
@@ -458,6 +464,14 @@ impl Drop for Hop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_prefix_picks_without_shifting_by_the_full_width() {
+        let v4 = IpPrefix::parse("0.0.0.0/0").expect("a /0 parses");
+        assert_eq!(v4.pick(0x1234), IpAddr::V4(Ipv4Addr::from(0x1234u32)));
+        let v6 = IpPrefix::parse("::/0").expect("a /0 parses");
+        assert_eq!(v6.pick(1), IpAddr::V6(Ipv6Addr::from((1u128 << 64) | 1)));
+    }
 
     #[test]
     fn a_prefix_keeps_its_network_bits_and_randomises_the_host_bits() {

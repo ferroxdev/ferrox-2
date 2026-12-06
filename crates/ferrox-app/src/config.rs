@@ -1745,6 +1745,18 @@ pub(crate) fn stream_reality(
         return None;
     }
     let reality = settings.get("realitySettings")?;
+    if reality
+        .get("spiderX")
+        .and_then(Json::as_str)
+        .is_some_and(|path| !path.is_empty())
+        || reality
+            .get("spiderY")
+            .is_some_and(|y| !matches!(y, Json::Null))
+    {
+        eprintln!(
+            "warning: reality spiderX/spiderY decoy requests are not carried by this client; the setting is ignored"
+        );
+    }
     let server_name = reality
         .get("serverName")
         .and_then(Json::as_str)

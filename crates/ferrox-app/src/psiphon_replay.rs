@@ -279,6 +279,22 @@ impl Cache {
     /// Promote established sessions that reached the configured transfer targets.
     pub(crate) fn promote(&self, sessions: &[Arc<Session>]) {
         let mut state = lock(&self.state);
+        state.entries.retain(|_, entry| {
+            let ttl = self.settings.profile(&entry.server).ttl;
+            ttl.is_zero() || entry.last_used.elapsed() <= ttl
+        });
+        if state.entries.len() > 4096 {
+            let mut by_age: Vec<(Instant, String)> = state
+                .entries
+                .iter()
+                .map(|(key, entry)| (entry.last_used, key.clone()))
+                .collect();
+            by_age.sort_by_key(|(at, _)| *at);
+            let excess = state.entries.len() - 4096;
+            for (_, key) in by_age.into_iter().take(excess) {
+                state.entries.remove(&key);
+            }
+        }
         let mut drop = Vec::new();
         for session in sessions {
             let key = session_key(session.server());

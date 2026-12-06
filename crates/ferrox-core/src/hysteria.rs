@@ -784,7 +784,7 @@ impl Salamander {
         Some(())
     }
 
-    /// Write the masked `plain` behind `salt` into the front of `out` and return the total length; the caller must give `out` at least `SALAMANDER_SALT + plain.len()` bytes. This is the wire form, so a datagram is sealed into a stack scratch rather than an allocated `Vec`.
+    /// Write the masked `plain` behind `salt` into the front of `out` and return the total length; zero when `out` cannot hold it. This is the wire form, so a datagram is sealed into a stack scratch rather than an allocated `Vec`.
     #[must_use]
     pub fn obfuscate_into(
         &self,
@@ -792,6 +792,12 @@ impl Salamander {
         plain: &[u8],
         out: &mut [u8],
     ) -> usize {
+        let Some(need) = plain.len().checked_add(SALAMANDER_SALT) else {
+            return 0;
+        };
+        if out.len() < need {
+            return 0;
+        }
         let key = self.keystream(*salt);
         out[..SALAMANDER_SALT].copy_from_slice(salt);
         let body = &mut out[SALAMANDER_SALT..SALAMANDER_SALT + plain.len()];
@@ -1510,6 +1516,14 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obfuscating_into_a_short_buffer_writes_nothing() {
+        let salamander = Salamander::new("gawrgura").expect("a password");
+        let mut tiny = [0u8; 4];
+        assert_eq!(salamander.obfuscate_into(&[0u8; 8], b"x", &mut tiny), 0);
+        assert_eq!(tiny, [0u8; 4]);
+    }
 
     #[test]
     fn a_constant_time_compare_separates_equal_and_unequal_secrets() {

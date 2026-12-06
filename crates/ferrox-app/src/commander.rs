@@ -1276,6 +1276,9 @@ impl Api {
         if let Ok(mut state) = self.state.lock() {
             state.inbounds.retain(|entry| entry.tag != tag);
         }
+        for (_, address) in &stops {
+            crate::sniff::register(address, None);
+        }
         if let Ok(runtime) = self.runtime() {
             runtime.forget_server_inbound(&tag);
         }

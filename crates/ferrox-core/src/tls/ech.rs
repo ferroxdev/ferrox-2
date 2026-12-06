@@ -202,9 +202,6 @@ impl<'a> Iterator for Configs<'a> {
             self.at = config_end;
             self.seen += 1;
             let config = Config::decode_contents(self.bytes, &mut at, config_end);
-            if config.is_err() {
-                self.done = true;
-            }
             return Some(config);
         }
     }

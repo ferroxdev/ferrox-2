@@ -471,7 +471,7 @@ impl<S: Stream> Session<S> {
         }
         if ech {
             if sh.version != 0x0304 {
-                return Err(ech_rejected(&hello, sh.ech.as_deref()));
+                return Err(ech_rejected(&hello, None));
             }
             let suite = Suite::from_id(sh.suite)
                 .filter(|suite| suite.is_tls13())

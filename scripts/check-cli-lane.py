@@ -1506,7 +1506,7 @@ def check_interrupted_attempt_leaves_nothing(state: pathlib.Path) -> int:
         time.sleep(0.1)
     else:
         run.kill()
-        output, _ = run.communicate()
+        output, _ = run.communicate(timeout=30)
         print(
             "check-cli-lane: an interrupted attempt never started its lane:"
             f"\n{output}",
@@ -1519,7 +1519,7 @@ def check_interrupted_attempt_leaves_nothing(state: pathlib.Path) -> int:
         output, _ = run.communicate(timeout=WATCH)
     except subprocess.TimeoutExpired:
         run.kill()
-        output, _ = run.communicate()
+        output, _ = run.communicate(timeout=30)
         print(
             f"check-cli-lane: an interrupted attempt kept running:\n{output}",
             file=sys.stderr,

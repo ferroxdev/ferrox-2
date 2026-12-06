@@ -1006,6 +1006,12 @@ impl Server {
         if length == 32 {
             return self.resume(inner, &iv, &nfs_key, nfs_aead, aes);
         }
+        if length < MLKEM_EK_LEN + X25519_LEN + TAG_LEN {
+            return Err(invalid("VLESS encryption first flight is too short"));
+        }
+        let mut pfs_in = vec![0u8; length];
+        inner.read_exact(&mut pfs_in)?;
+        nfs_aead.open_in_place(None, &mut pfs_in, &[])?;
         {
             let mut flights = self
                 .first_flights
@@ -1016,12 +1022,6 @@ impl Server {
                 return Err(invalid("VLESS encryption: replayed first flight"));
             }
         }
-        if length < MLKEM_EK_LEN + X25519_LEN + TAG_LEN {
-            return Err(invalid("VLESS encryption first flight is too short"));
-        }
-        let mut pfs_in = vec![0u8; length];
-        inner.read_exact(&mut pfs_in)?;
-        nfs_aead.open_in_place(None, &mut pfs_in, &[])?;
         let peer_pfs = &pfs_in[..MLKEM_EK_LEN + X25519_LEN];
         let encoded: MlKemKey<EncapsulationKey768> = peer_pfs[..MLKEM_EK_LEN]
             .try_into()
