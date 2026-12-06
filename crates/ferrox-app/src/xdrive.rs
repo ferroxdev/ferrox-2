@@ -3098,7 +3098,7 @@ static TEMP_MARK: AtomicU64 = AtomicU64::new(0);
 /// Whether a symlink at `link` sits in a parent another account (or this one, against a root store) could have planted it in: the parent is ours to write or anyone's to write.
 #[cfg(unix)]
 fn symlink_parent_is_plantable(link: &Path) -> bool {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
     let Some(parent) = link.parent() else {
         return true;
     };
