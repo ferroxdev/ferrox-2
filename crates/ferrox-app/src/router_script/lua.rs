@@ -1537,7 +1537,8 @@ end
             r#"
 function HandleRoute(ctx, inbound, sourcePort, targetPort, localPort, targetDomain, network, protocol, user)
   local t = {}
-  while true do t[#t + 1] = string.rep("A", 1000000) end
+  for i = 1, 1000000 do t[i] = i end
+  return nil
 end
 "#,
         )
