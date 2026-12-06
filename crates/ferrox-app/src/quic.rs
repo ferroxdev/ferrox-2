@@ -4104,7 +4104,7 @@ impl Datagram {
                 last = Some(self.send_layered(wire, to, wire));
             });
             if written.is_none() {
-                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                return Err(std::io::Error::other("no entropy for the mask"));
             }
             return last.unwrap_or(Ok(0));
         }

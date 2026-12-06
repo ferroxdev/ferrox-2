@@ -8,7 +8,7 @@ use mlua::{
     Variadic, VmState,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -396,11 +396,12 @@ fn number_value(value: &Value) -> Option<f64> {
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn script_number(value: &Value) -> Option<f64> {
     match value {
         Value::String(text) => {
             let text = text.to_str().ok()?;
-            parse_script_int(text)
+            parse_script_int(&text)
                 .map(|number| number as f64)
                 .or_else(|| text.parse::<f64>().ok())
         }
@@ -824,7 +825,6 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
 
     fn json(text: &str) -> Json {
         crate::json::parse(text).expect("json")

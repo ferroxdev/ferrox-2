@@ -70,7 +70,7 @@ impl Items {
         if !item.segments.is_empty() {
             let mut out = Vec::new();
             for segment in &item.segments {
-                out.extend_from_slice(&self.segment(segment, counter));
+                out.extend_from_slice(&Self::segment(segment, counter));
             }
             return out;
         }
@@ -94,7 +94,7 @@ impl Items {
         item.packet.clone()
     }
 
-    fn segment(&self, segment: &NoiseSegment, counter: &AtomicU32) -> Vec<u8> {
+    fn segment(segment: &NoiseSegment, counter: &AtomicU32) -> Vec<u8> {
         match segment.kind {
             SegmentKind::Bytes => segment.bytes.clone(),
             SegmentKind::Timestamp => {
@@ -249,7 +249,7 @@ impl NoiseStage {
     /// Write `payload` through this wrapper: its noise burst when due, then its inner masks and
     /// every wrapper inside it, in the order the reference's nested `PacketConn`s produce.
     pub fn write(&self, payload: &[u8], addr: &str, send: &mut dyn FnMut(&[u8])) -> Option<()> {
-        let payload = self.encode(&self.outer_encoder, &self.outer, payload)?;
+        let payload = Self::encode(&self.outer_encoder, &self.outer, payload)?;
         self.write_through(payload.as_slice(), addr, send)
     }
 
@@ -273,7 +273,7 @@ impl NoiseStage {
 
     fn emit(&self, addr: &str, send: &mut dyn FnMut(&[u8])) {
         self.source.emit(addr, &self.counter, &mut |packet| {
-            if let Some(wire) = self.encode(&self.inner_encoder, &self.inner, &packet.bytes) {
+            if let Some(wire) = Self::encode(&self.inner_encoder, &self.inner, &packet.bytes) {
                 let _ = self.forward(&wire, addr, send);
             }
             if !packet.delay.is_zero() {
@@ -284,21 +284,20 @@ impl NoiseStage {
 
     fn write_through(&self, bytes: &[u8], addr: &str, send: &mut dyn FnMut(&[u8])) -> Option<()> {
         self.ensure_noise(addr, send);
-        let wire = self.encode(&self.inner_encoder, &self.inner, bytes)?;
+        let wire = Self::encode(&self.inner_encoder, &self.inner, bytes)?;
         self.forward(&wire, addr, send)
     }
 
     fn forward(&self, bytes: &[u8], addr: &str, send: &mut dyn FnMut(&[u8])) -> Option<()> {
-        match &self.inner_noise {
-            Some(inner) => inner.write_through(bytes, addr, send),
-            None => {
-                send(bytes);
-                Some(())
-            }
+        if let Some(inner) = &self.inner_noise {
+            inner.write_through(bytes, addr, send)
+        } else {
+            send(bytes);
+            Some(())
         }
     }
 
-    fn encode(&self, encoder: &Mutex<Encoder>, mask: &Mask, bytes: &[u8]) -> Option<Vec<u8>> {
+    fn encode(encoder: &Mutex<Encoder>, mask: &Mask, bytes: &[u8]) -> Option<Vec<u8>> {
         if mask.is_empty() {
             return Some(bytes.to_vec());
         }
@@ -474,7 +473,7 @@ mod tests {
                 ][at]
             );
         }
-        let mut full = Mask::from_spec(&[
+        let full = Mask::from_spec(&[
             Spec::Salamander {
                 password: "third".to_owned(),
             },
