@@ -68523,7 +68523,7 @@ mod tests {
         let mut buf = [0u8; 2048];
         let local = relay.local_addr().expect("addr");
         let read = loop {
-            let (read, from) = relay.recv_from(&mut buf).expect("reply");
+            let (read, from) = recv_echo_until(&relay, &mut buf, Duration::from_secs(60));
             if from == local {
                 break read;
             }
@@ -68946,6 +68946,39 @@ mod tests {
     type ServerHalf = TlsHalf<ferrox_core::tls::RustlsServerProvider<Connection>>;
 
     /// The relay arms the shared timeout to its own grain, so a quiet socket retries and only a closed one fails.
+    /// Waits for one datagram, retrying short timeout slices until the budget passes: a
+    /// single recv under one socket timeout is a scheduling bet on a loaded runner, and a
+    /// datagram already sent waits in the kernel queue for the next slice.
+    pub(super) fn recv_echo_until(
+        sock: &UdpSocket,
+        buf: &mut [u8],
+        budget: Duration,
+    ) -> (usize, SocketAddr) {
+        let start = Instant::now();
+        sock.set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("timeout");
+        loop {
+            match sock.recv_from(buf) {
+                Ok(v) => return v,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(
+                        start.elapsed() < budget,
+                        "echoes: no datagram in {:?}",
+                        start.elapsed()
+                    );
+                }
+                Err(error) => panic!("echoes: {error:?}"),
+            }
+        }
+    }
+
     fn read_echo(sock: &mut Connection) -> [u8; 4] {
         let start = std::time::Instant::now();
         let mut back = [0u8; 4];
@@ -71334,7 +71367,7 @@ mod tests {
         let frame = socks_udp_frame(&mut head, &dest, b"ping");
         client.send_to(frame, relay_addr).expect("sends");
         let mut buf = udp_buffer();
-        let (n, _) = client.recv_from(&mut buf).expect("the echo returns");
+        let (n, _) = recv_echo_until(&client, &mut buf, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&buf[..n]).expect("a socks frame");
         assert_eq!(payload, b"ping");
         join_thread_within(serving, Duration::from_secs(5), "the SOCKS UDP front");
@@ -71436,7 +71469,7 @@ mod tests {
         let frame = socks_udp_frame(&mut head, &dest, b"ping");
         client.send_to(frame, relay_addr).expect("sends");
         let mut buf = udp_buffer();
-        let (n, _) = client.recv_from(&mut buf).expect("the echo returns");
+        let (n, _) = recv_echo_until(&client, &mut buf, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&buf[..n]).expect("a socks frame");
         assert_eq!(payload, b"ping");
         join_thread_within(serving, Duration::from_secs(5), "the VLESS skip front");
@@ -71513,7 +71546,7 @@ mod tests {
         let frame = socks_udp_frame(&mut head, &target, b"ping");
         client.send_to(frame, relay_addr).expect("sends");
         let mut buf = udp_buffer();
-        let (n, _) = client.recv_from(&mut buf).expect("the redial echoes");
+        let (n, _) = recv_echo_until(&client, &mut buf, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&buf[..n]).expect("a socks frame");
         assert_eq!(payload, b"ping");
         join_thread_within(serving, Duration::from_secs(5), "the SOCKS UDP front");
@@ -72009,7 +72042,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source, target);
         assert_eq!(payload, b"ping");
@@ -72098,7 +72131,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source, target);
         assert_eq!(payload, b"ping");
@@ -72143,7 +72176,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source, target);
         assert_eq!(payload, b"ping");
@@ -72322,7 +72355,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut buf = vec![0u8; UDP_BUF];
-        let (n, _) = target.recv_from(&mut buf).expect("noise");
+        let (n, _) = recv_echo_until(&target, &mut buf, Duration::from_secs(60));
         assert_eq!(&buf[..n], b"hello");
         target
             .set_read_timeout(Some(Duration::from_millis(300)))
@@ -72377,7 +72410,7 @@ mod tests {
         datagram.extend_from_slice(b"\x13BitTorrent protocol");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source, target);
         assert_eq!(payload, b"\x13BitTorrent protocol");
@@ -72573,7 +72606,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source.port(), target.port());
         assert_eq!(source.ip().to_canonical(), target.ip().to_canonical());
@@ -72721,7 +72754,7 @@ mod tests {
         udp.send_to(&datagram, ("127.0.0.1", relay_port))
             .expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(payload, b"ping");
         assert!(
@@ -72821,7 +72854,7 @@ mod tests {
         udp.send_to(&datagram, ("127.0.0.1", relay_port))
             .expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(payload, b"pong");
     }
@@ -72921,7 +72954,7 @@ mod tests {
             datagram.extend_from_slice(word);
             udp.send_to(&datagram, relay).expect("sends");
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = udp.recv_from(&mut back).expect("echoes");
+            let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
             let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(source.port(), target.port());
             assert_eq!(source.ip().to_canonical(), target.ip().to_canonical());
@@ -72958,7 +72991,7 @@ mod tests {
         dial.send_to(&packet, format!("127.0.0.1:{front_port}"))
             .expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = dial.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&dial, &mut back, Duration::from_secs(60));
         let (source, payload) =
             crate::shadowsocks::open_datagram(&master, method, &mut back[..n], &mut hop)
                 .expect("opens");
@@ -73632,7 +73665,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         source.send_to(&datagram, relay_addr).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = source.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&source, &mut back, Duration::from_secs(60));
         let (from, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(from.port(), echo_port);
         assert_eq!(payload, b"ping", "the mux frame's datagram echoes");
@@ -73716,7 +73749,7 @@ mod tests {
             datagram.extend_from_slice(word);
             source.send_to(&datagram, relay_addr).expect("sends");
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = source.recv_from(&mut back).expect("echoes");
+            let (n, _) = recv_echo_until(&source, &mut back, Duration::from_secs(60));
             let (from, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(from.port(), port);
             assert_eq!(payload, word);
@@ -74069,7 +74102,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source.port(), target.port());
         assert_eq!(source.ip().to_canonical(), target.ip().to_canonical());
@@ -74169,7 +74202,7 @@ mod tests {
             (&second, b"bravo".as_slice()),
         ] {
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = udp.recv_from(&mut back).expect("echoes");
+            let (n, _) = recv_echo_until(udp, &mut back, Duration::from_secs(60));
             let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(source.port(), target.port());
             assert_eq!(payload, word);
@@ -74493,7 +74526,7 @@ mod tests {
         feed(new(first_port));
         feed(keep(b"one"));
         let mut got = [0u8; 16];
-        let (n, _) = first.recv_from(&mut got).expect("first target answers");
+        let (n, _) = recv_echo_until(&first, &mut got, Duration::from_secs(60));
         assert_eq!(&got[..n], b"one");
         feed(new(second_port));
         feed(keep(b"two"));
@@ -74971,7 +75004,7 @@ mod tests {
             datagram.extend_from_slice(word);
             udp.send_to(&datagram, relay).expect("sends");
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = udp.recv_from(&mut back).expect("echoes");
+            let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
             let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(source.port(), target.port());
             assert_eq!(source.ip().to_canonical(), target.ip().to_canonical());
@@ -75070,7 +75103,7 @@ mod tests {
             datagram.extend_from_slice(word);
             udp.send_to(&datagram, relay).expect("sends");
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = udp.recv_from(&mut back).expect("echoes");
+            let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
             let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
             assert_eq!(source.port(), target.port());
             assert_eq!(payload, word);
@@ -76464,7 +76497,7 @@ mod tests {
             head.len() + payload.len()
         );
         let mut buf = [0u8; 64];
-        let (n, _) = receiver.recv_from(&mut buf).expect("receives");
+        let (n, _) = recv_echo_until(&receiver, &mut buf, Duration::from_secs(60));
         assert_eq!(&buf[..n], b"\0\0\0\x01\x7f\0\0\x01\0\x35query");
     }
 
@@ -84420,7 +84453,7 @@ mod tests {
         packet.extend_from_slice(b"v1udp");
         client.send_to(&packet, relay_addr).expect("sends");
         let mut back = [0u8; 2048];
-        let (n, _) = client.recv_from(&mut back).expect("replies");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         let (from, payload) = parse_socks_udp(&back[..n]).expect("socks frame");
         assert_eq!(from.port(), echo_port);
         assert_eq!(payload, b"v1udp");
@@ -84428,7 +84461,7 @@ mod tests {
         packet.extend_from_slice(&other_port.to_be_bytes());
         packet.extend_from_slice(b"second");
         client.send_to(&packet, relay_addr).expect("sends");
-        let (n, _) = client.recv_from(&mut back).expect("replies");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         let (from, payload) = parse_socks_udp(&back[..n]).expect("socks frame");
         assert_eq!(from.port(), other_port);
         assert_eq!(payload, b"second");
@@ -85393,12 +85426,12 @@ mod tests {
         sender.send(b"payload").expect("sends the payload");
         let mut buf = [0u8; 64];
         for _ in 0..3 {
-            let (len, from) = receiver.recv_from(&mut buf).expect("a decoy");
+            let (len, from) = recv_echo_until(&receiver, &mut buf, Duration::from_secs(60));
             assert_eq!(len, 32);
             assert!(buf[..len].iter().all(|byte| *byte == 7));
             assert_eq!(from.port(), sender.local_addr().expect("an address").port());
         }
-        let (len, _) = receiver.recv_from(&mut buf).expect("the payload");
+        let (len, _) = recv_echo_until(&receiver, &mut buf, Duration::from_secs(60));
         assert_eq!(&buf[..len], b"payload");
     }
 
@@ -85593,7 +85626,7 @@ mod tests {
         socket.connect(relay).expect("connects");
         socket.send(&frame).expect("sends");
         let mut back = vec![0u8; 2048];
-        let (n, _) = socket.recv_from(&mut back).expect("the echo");
+        let (n, _) = recv_echo_until(&socket, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("the frame");
         assert_eq!(payload, b"who-is");
     }
@@ -85633,7 +85666,7 @@ mod tests {
         client.set_read_timeout(Some(PATIENCE)).expect("timeout");
         let mut back = [0u8; 2048];
         client.send(b"who-is").expect("sends");
-        let (n, _) = client.recv_from(&mut back).expect("the door answers");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         assert_eq!(&back[..n], b"who-is", "the answer comes back to the client");
     }
 
@@ -85682,7 +85715,7 @@ mod tests {
             .expect("timeout");
         v6.send(b"v6").expect("sends");
         let mut back = [0u8; 32];
-        let (n, _) = v6.recv_from(&mut back).expect("the v6 client is answered");
+        let (n, _) = recv_echo_until(&v6, &mut back, Duration::from_secs(60));
         assert_eq!(&back[..n], b"v6");
 
         #[cfg(unix)]
@@ -85783,7 +85816,7 @@ mod tests {
         }
         for (client, expected) in [(&first, &b"one"[..]), (&second, &b"two"[..])] {
             let mut back = [0u8; 2048];
-            let (n, _) = client.recv_from(&mut back).expect("the door answers");
+            let (n, _) = recv_echo_until(client, &mut back, Duration::from_secs(60));
             assert_eq!(&back[..n], expected, "each client gets its own answer");
         }
     }
@@ -86497,7 +86530,7 @@ mod tests {
         frame.extend_from_slice(b"who-is");
         socket.send(&frame).expect("sends");
         let mut back = vec![0u8; 2048];
-        let (n, _) = socket.recv_from(&mut back).expect("the echo");
+        let (n, _) = recv_echo_until(&socket, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("the frame");
         assert_eq!(payload, b"who-is");
         assert_eq!(source.port(), target_addr.port());
@@ -88783,7 +88816,7 @@ mod tests {
         datagram.extend_from_slice(b"ping");
         udp.send_to(&datagram, relay).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = udp.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&udp, &mut back, Duration::from_secs(60));
         let (source, payload) = parse_socks_udp(&back[..n]).expect("splits");
         assert_eq!(source, target);
         assert_eq!(payload, b"ping");
@@ -89528,7 +89561,7 @@ mod tests {
         let request = socks_udp_frame(&mut frame, &target, b"ping");
         client.send_to(request, lane.address).expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = client.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("frame");
         assert_eq!(payload, b"ping");
     }
@@ -89925,7 +89958,7 @@ mod tests {
             .send_to(socks_udp_frame(&mut frame, &target, b"ping"), lane.address)
             .expect("sends");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = client.recv_from(&mut back).expect("echoes");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("frame");
         assert_eq!(payload, b"ping");
     }
@@ -90352,7 +90385,7 @@ mod tests {
         client.send_to(frame, relay_addr).expect("send");
         let mut payloads = Vec::new();
         for _ in 0..8 {
-            let (n, _) = client.recv_from(&mut back).expect("reply");
+            let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
             let (_, payload) = parse_socks_udp(&back[..n]).expect("frame");
             payloads.push(payload.to_vec());
         }
@@ -90365,7 +90398,7 @@ mod tests {
         );
         let frame = socks_udp_frame(&mut buf, &target_addr, b"two");
         client.send_to(frame, relay_addr).expect("send");
-        let (n, _) = client.recv_from(&mut back).expect("reply");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("frame");
         assert_eq!(payload, b"two");
     }
@@ -90419,7 +90452,7 @@ mod tests {
             let request = socks_udp_frame(&mut frame, &echo_addr, b"one");
             client.send_to(request, lane.address).expect("send");
             let mut back = vec![0u8; UDP_BUF];
-            let (n, _) = client.recv_from(&mut back).expect("reply");
+            let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
             let (_, payload) = parse_socks_udp(&back[..n]).expect("frame");
             assert_eq!(payload, b"one");
             let peer = seen
@@ -90454,7 +90487,7 @@ mod tests {
         let request = socks_udp_frame(&mut frame, &echo_addr, b"six");
         client.send_to(request, lane.address).expect("send");
         let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = client.recv_from(&mut back).expect("reply");
+        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
         let (_, payload) = parse_socks_udp(&back[..n]).expect("frame");
         replied.join().expect("echo");
         assert_eq!(payload, b"six");
@@ -91024,7 +91057,7 @@ end
         frame.extend_from_slice(b"split");
         socket.send(&frame).expect("sends");
         let mut back = vec![0u8; 2048];
-        let (n, _) = socket.recv_from(&mut back).expect("the echo");
+        let (n, _) = recv_echo_until(&socket, &mut back, Duration::from_secs(60));
         let (from, payload) = parse_socks_udp(&back[..n]).expect("the frame");
         assert_eq!(payload, b"split");
         assert_eq!(from, target_addr);
@@ -97352,7 +97385,8 @@ mod dns_lane_tests {
         let sent = answer.clone();
         let server = std::thread::spawn(move || {
             let mut buf = udp_buffer();
-            let (read, from) = upstream.recv_from(&mut buf).expect("query arrives");
+            let (read, from) =
+                super::tests::recv_echo_until(&upstream, &mut buf, Duration::from_secs(60));
             assert_eq!(&buf[..read], seen);
             upstream.send_to(&sent, from).expect("answer leaves");
         });
@@ -97496,14 +97530,15 @@ mod dns_lane_tests {
         let relay_token = relay.local_addr().expect("addr");
         app.send_to(&packet, relay_token).expect("sends");
         let mut back = udp_buffer();
-        let (read, lane) = upstream.recv_from(&mut back).expect("query arrives");
+        let (read, lane) =
+            super::tests::recv_echo_until(&upstream, &mut back, Duration::from_secs(60));
         assert_eq!(&back[..read], &query);
         // The answer's bytes are whatever the nameserver writes back: the relay is byte-neutral.
         let answer = b"a name in the wire is a name regardless of width";
         // The reply goes to the source the query named, the way any server answers.
         upstream.send_to(answer, lane).expect("answers");
         let mut back = udp_buffer();
-        let (read, _) = app.recv_from(&mut back).expect("answer arrives");
+        let (read, _) = super::tests::recv_echo_until(&app, &mut back, Duration::from_secs(60));
         let mut expected = Vec::new();
         let framed = socks_udp_frame(&mut expected, &up_addr, answer);
         assert_eq!(&back[..read], framed);
@@ -97533,7 +97568,7 @@ mod dns_lane_tests {
         let relay_token = relay.local_addr().expect("addr");
         app.send_to(&packet, relay_token).expect("sends");
         let mut back = udp_buffer();
-        let (read, _) = app.recv_from(&mut back).expect("answer arrives");
+        let (read, _) = super::tests::recv_echo_until(&app, &mut back, Duration::from_secs(60));
         // The frame names the destination the datagram itself asked: RSV, FRAG, the v4 ATYP, the port, the address, then the answer whole.
         assert_eq!(&back[..10], &[0, 0, 0, 1, 127, 0, 0, 1, 0, 53]);
         let answer = &back[10..read];
@@ -98703,7 +98738,8 @@ mod reverse_tests {
             reply.extend_from_slice(&relay_addr.port().to_be_bytes());
             stream.write_all(&reply).expect("associate");
             let mut frame = [0u8; 512];
-            let (n, src) = upstream_relay.recv_from(&mut frame).expect("udp");
+            let (n, src) =
+                super::tests::recv_echo_until(&upstream_relay, &mut frame, Duration::from_secs(60));
             assert_eq!(frame[3], 3, "the name was resolved on the bridge");
             assert_eq!(&frame[5..5 + name.len()], name.as_bytes());
             *seen_server
@@ -98954,7 +98990,7 @@ mod reverse_tests {
             let dest = dests[known];
             let framed = socks_udp_frame(&mut frame, &dest, payload);
             client.send_to(framed, relay_addr).expect("send");
-            let (n, _) = client.recv_from(&mut buf).expect("reply");
+            let (n, _) = super::tests::recv_echo_until(&client, &mut buf, Duration::from_secs(60));
             let (from, replied) = parse_socks_udp(&buf[..n]).expect("frame");
             assert_eq!(from, dest, "the reply named another destination");
             assert_eq!(
