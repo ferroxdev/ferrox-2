@@ -5823,7 +5823,7 @@ impl QuicStream {
             return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         }
         match conn.stream_send(self.id, buf, false) {
-            Ok((n, _fin)) => {
+            Ok(n) => {
                 flush_egress(&mut conn, &self.sock);
                 Ok(n)
             }
