@@ -39,6 +39,10 @@ graph TD
 | key | value | checked by |
 | --- | --- | --- |
 | ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| uot-frame-instructions | 160204 | ferrox-app-naive::tests::uot_frame_fast |
+| uot-borrow-instructions | 140094 | ferrox-app-naive::tests::uot_borrow_fast |
+| uot-frame-allocations | 0 | ferrox-app-naive::tests::a_uot_frame_lands_in_the_reused_buffer |
+| uot-send-allocations | 0 | ferrox-app-naive::tests::a_uot_payload_is_sent_where_it_lies |
 | syscalls-per-connect | UNBLESSED | no per-connect syscall checker yet |
 | user-space-copies-per-byte-relayed | UNBLESSED | no copy checker yet |
 | seconds-per-relayed-megabyte | UNBLESSED | CI bench.yml (no tunnel cell yet) |
@@ -47,6 +51,8 @@ graph TD
 ## What was removed
 
 The pinned Xray-core and ZeroNet trees carry no NaiveProxy method, so the comparison is sing-box's `protocol/naive/` and its `cronet-go` client. Against those, this is a rewrite: one `NaiveStream` serves both roles and both transports, and the HTTP/2 and HTTP/3 lanes reuse the existing `H2Client`/`H2Service` and `H3Reader`/`H3Writer` framing instead of adding a second HTTP stack. The server keeps one HTTP/2 connection per accepted socket and one QUIC connection per H3 session; the outbound spreads flows across up to `insecure_concurrency` pooled connections, so reusing an existing connection avoids a handshake, while a new connection — the first or one added as the pool grows — pays TLS or QUIC before its CONNECT. The reference's padding arithmetic is reproduced exactly: eight wire records in each direction, a u16 payload length, a u8 padding length, zero fill, a split at 65,535 bytes, and a 30–61 byte header whose first 16 bytes come from the reference alphabet. The client does not copy the request head into an intermediate HTTP writer; it builds the QPACK or HPACK block and opens the stream directly.
+
+A UoT datagram used to be read into one payload `Vec`, wrapped into a second SOCKS frame, and on the outbound copied again into the lane's send buffer. The reader now parses a borrowed payload in place and has two consumers: the outbound lane sends that borrow straight to the socket, and the inbound frame builder writes the SOCKS header and payload into one caller-owned buffer that is reused across datagrams. A CI run reads the framed datagram against the body it replaces **228333 → 160204** (1.42x) and the borrowed send against its copied body **184938 → 140094** (1.32x); both paths hold their allocation count at zero over a warm buffer. `a_uot_frame_lands_in_the_reused_buffer` also pins the frame's base pointer and capacity across 64 reads, and `a_uot_payload_is_sent_where_it_lies` sends the payload by borrow.
 
 What is not removed: TLS and the Basic credential remain, the padding header and eight padded records remain, H2/H3 connection pools remain, and every flow still pays one CONNECT head and one response head. UoT adds one stream and one request head per destination, and its datagrams pay a u16 length prefix (plus an address in version 1 or an unconnected version 2 datagram); the outbound relays through the association's one socket, and the inbound binds one IPv4 and one IPv6 UDP socket per stream when the host has each and polls them at the relay budget. The ops row above stays `UNBLESSED` until an `ops.yml` run measures this page, and the syscall row stays `UNBLESSED` until a checker keys a syscall count to one connect instead of a whole test process. The copy row stays `UNBLESSED` until a pointer-identity checker observes the relay, and the time row stays `UNBLESSED` until a CI tunnel cell measures it; neither value is quoted from a local run.
 

@@ -43,8 +43,11 @@ tuic sink-lookup-ns-per-datagram 4.7 .github/workflows/bench.yml
 tuic address-families 3 ferrox-core-tuic::tests::the_three_address_families_match_the_wire
 tuic outbound-spellings-parsed 1 ferrox-app-tuic::tests::a_tuic_outbound_reads_the_reference_spellings
 anytls ops-retired-instructions UNBLESSED scripts/count-ops.sh
-anytls frame-header-instructions 61811 ferrox-app-anytls::tests::frame_header_new
+anytls frame-header-instructions 61825 ferrox-app-anytls::tests::frame_header_new
 anytls settings-bytes-instructions 1254557 ferrox-app-anytls::tests::settings_bytes_new
+anytls padded-packet-instructions 15503 ferrox-app-anytls::tests::padded_fast
+anytls padded-write-instructions 14414 ferrox-app-anytls::tests::write_record_fast
+anytls padded-write-allocations 0 ferrox-app-anytls::tests::a_padded_write_does_not_stage_the_payload
 anytls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 anytls payload-copies-per-frame UNBLESSED scripts/count-ops.sh
 anytls frame-scheme-copies 0 ferrox-app-anytls::tests::a_frame_does_not_copy_the_padding_scheme
@@ -54,6 +57,10 @@ anytls address-families 3 ferrox-app-anytls::tests::addresses_round_trip
 anytls padding-scheme-md5 75cff2ad89aadf5e257059ee571ebe11 ferrox-app-anytls::tests::the_default_padding_md5_is_the_reference_one
 anytls outbound-spellings-parsed 2 ferrox-app-anytls::tests::outbound_spellings_parse
 naive ops-retired-instructions UNBLESSED scripts/count-ops.sh
+naive uot-frame-instructions 160204 ferrox-app-naive::tests::uot_frame_fast
+naive uot-borrow-instructions 140094 ferrox-app-naive::tests::uot_borrow_fast
+naive uot-frame-allocations 0 ferrox-app-naive::tests::a_uot_frame_lands_in_the_reused_buffer
+naive uot-send-allocations 0 ferrox-app-naive::tests::a_uot_payload_is_sent_where_it_lies
 naive syscalls-per-connect UNBLESSED no per-connect syscall checker yet
 naive user-space-copies-per-byte-relayed UNBLESSED no copy checker yet
 naive seconds-per-relayed-megabyte UNBLESSED CI bench.yml (no tunnel cell yet)
