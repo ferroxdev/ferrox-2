@@ -96,14 +96,56 @@ fn absolute(path: &str) -> bool {
     })
 }
 
-/// The authority of an absolute request target, if it carries one.
-fn absolute_authority(path: &str) -> Option<&str> {
+/// The scheme and authority of an absolute request target.
+fn absolute_parts(path: &str) -> Option<(&str, &str)> {
     if !absolute(path) {
         return None;
     }
-    let rest = &path[path.find("://")? + 3..];
+    let at = path.find("://")?;
+    let rest = &path[at + 3..];
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    Some(&rest[..end])
+    Some((&path[..at], &rest[..end]))
+}
+
+/// The authority of an absolute request target, if it carries one.
+fn absolute_authority(path: &str) -> Option<&str> {
+    absolute_parts(path).map(|(_, authority)| authority)
+}
+
+/// The host and effective port of an authority, defaulting a missing port.
+fn authority_parts(authority: &str, default: u16) -> (&str, u16) {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let host = &authority[..close + 2];
+        let port = rest[close + 1..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(default);
+        return (host, port);
+    }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port.parse()
+    {
+        return (host, port);
+    }
+    (authority, default)
+}
+
+/// True when the absolute target and the configured authority name the same origin.
+fn same_authority(path: &str, authority: &str) -> bool {
+    let Some((scheme, uri)) = absolute_parts(path) else {
+        return true;
+    };
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let (uri_host, uri_port) = authority_parts(uri, default);
+    let (host, port) = authority_parts(authority, default);
+    uri_host.eq_ignore_ascii_case(host) && uri_port == port
 }
 
 /// The RFC 9484 §4.2 upgrade: an absolute URI, the authority, and the tokens.
@@ -244,11 +286,10 @@ impl Client {
         mask: Option<&ferrox_core::finalmask::Chain>,
         sockopt: Option<&crate::sockopt::SocketOptions>,
     ) -> Result<Self, String> {
-        if let Some(uri) = absolute_authority(path)
-            && !uri.eq_ignore_ascii_case(authority)
-        {
+        if !same_authority(path, authority) {
             return Err(format!(
-                "the absolute request target names `{uri}`, not `{authority}`"
+                "the absolute request target names `{}`, not `{authority}`",
+                absolute_authority(path).unwrap_or_default()
             ));
         }
         let tcp = connect_edge(edge, sockopt)?;
@@ -815,6 +856,30 @@ mod tests {
             Some("Edge.Example:443")
         );
         assert_eq!(absolute_authority("/.well-known/masque/ip/*/*/"), None);
+    }
+
+    #[test]
+    fn an_absolute_target_matches_its_authority_at_the_default_port() {
+        assert!(same_authority(
+            "https://Edge.Example:443/ip",
+            "edge.example"
+        ));
+        assert!(same_authority(
+            "https://Edge.Example/ip",
+            "edge.example:443"
+        ));
+        assert!(same_authority("http://edge.example:80/ip", "edge.example"));
+        assert!(same_authority("https://[::1]:443/ip", "[::1]"));
+        assert!(same_authority("https://[::1]/ip", "[::1]:443"));
+        assert!(same_authority(
+            "/.well-known/masque/ip/*/*/",
+            "edge.example"
+        ));
+        assert!(!same_authority(
+            "https://edge.example:8443/ip",
+            "edge.example"
+        ));
+        assert!(!same_authority("https://other.example/ip", "edge.example"));
     }
 
     #[test]
