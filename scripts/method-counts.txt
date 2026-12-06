@@ -43,8 +43,8 @@ tuic sink-lookup-ns-per-datagram 4.7 .github/workflows/bench.yml
 tuic address-families 3 ferrox-core-tuic::tests::the_three_address_families_match_the_wire
 tuic outbound-spellings-parsed 1 ferrox-app-tuic::tests::a_tuic_outbound_reads_the_reference_spellings
 anytls ops-retired-instructions UNBLESSED scripts/count-ops.sh
-anytls frame-header-instructions 115372 ferrox-app-anytls::tests::frame_header_new
-anytls settings-bytes-instructions 5987928 ferrox-app-anytls::tests::settings_bytes_new
+anytls frame-header-instructions 61811 ferrox-app-anytls::tests::frame_header_new
+anytls settings-bytes-instructions 1254557 ferrox-app-anytls::tests::settings_bytes_new
 anytls syscalls-per-connect UNBLESSED scripts/count-ops.sh
 anytls payload-copies-per-frame UNBLESSED scripts/count-ops.sh
 anytls frame-scheme-copies 0 ferrox-app-anytls::tests::a_frame_does_not_copy_the_padding_scheme
