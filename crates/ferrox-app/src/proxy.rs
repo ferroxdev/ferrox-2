@@ -49487,7 +49487,7 @@ fn retry_plane(
 }
 
 /// A `foxy` outbound's account, sign-in or pasted pass, as one `Account` whose pass the renewal thread owns.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn foxy_account(
     email: &str,
     password: &str,
@@ -49816,7 +49816,7 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             }
         };
         let roots = ca_roots(settings);
-        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, roots.clone());
+        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, &roots);
         if let Some(relay) = relay.as_mut() {
             relay.pin_before_capture();
         }

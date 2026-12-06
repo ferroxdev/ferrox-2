@@ -1701,9 +1701,9 @@ pub(crate) fn send(
     }
     let absolute = format!("https://{}{url}", endpoint.host_header());
     let reply = match endpoint.relay.as_deref() {
-        Some(relay) if relay.route_matches(&absolute) => relayed(
-            endpoint, relay, agent, method, &url, &absolute, &headers, body,
-        ),
+        Some(relay) if relay.route_matches(&absolute) => {
+            relayed(endpoint, relay, agent, method, &url, &headers, body)
+        }
         _ => exchange(endpoint, agent, method, &url, &headers, body),
     }
     .map_err(Denied::Unreachable)?;
@@ -1737,10 +1737,10 @@ fn relayed(
     agent: crate::foxy_challenge::Agent,
     method: &str,
     url: &str,
-    absolute: &str,
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<Reply, String> {
+    let absolute = format!("https://{}{url}", endpoint.host_header());
     let direct = exchange(endpoint, agent, method, url, headers, body);
     if let Ok(reply) = &direct
         && !relay.failover(reply.status)
@@ -1756,7 +1756,7 @@ fn relayed(
                     eprintln!("foxy: relay {} refused the call: {error}", candidate.host);
                     continue;
                 }
-                if relay.failover(reply.status) || relay.gateway(reply.status) {
+                if relay.failover(reply.status) || (502..=504).contains(&reply.status) {
                     continue;
                 }
                 return Ok(reply);
@@ -4623,7 +4623,7 @@ mod relay_loopback {
     use super::*;
     use crate::conn::Listener;
     use std::collections::VecDeque;
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, Write};
     use std::sync::{Arc, mpsc};
 
     #[derive(Debug, Clone)]
@@ -4687,15 +4687,15 @@ mod relay_loopback {
     type Script = Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>;
 
     fn scripted(answers: &[Vec<u8>]) -> Script {
-        Arc::new(std::sync::Mutex::new(answers.iter().cloned().collect()))
+        Arc::new(std::sync::Mutex::new(answers.to_vec()))
     }
 
     fn serve(
         listener: &Listener,
         root: &ferrox_core::tls::TlsServerConfig,
         tx: &mpsc::Sender<Seen>,
-        direct: Script,
-        relay: Script,
+        direct: &Script,
+        relay: &Script,
     ) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -4707,9 +4707,9 @@ mod relay_loopback {
             };
             drop(io);
             let queue = if seen.host.starts_with("relay.") {
-                &relay
+                relay
             } else {
-                &direct
+                direct
             };
             let out = queue
                 .lock()
@@ -4757,7 +4757,7 @@ mod relay_loopback {
         let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let port = listener.local_addr().expect("addr").port();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || serve(&listener, &root, &tx, direct, relay));
+        std::thread::spawn(move || serve(&listener, &root, &tx, &direct, &relay));
         Edge {
             address: format!("127.0.0.1:{port}").parse().expect("addr"),
             roots,

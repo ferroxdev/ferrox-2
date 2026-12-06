@@ -4,7 +4,7 @@ use crate::foxy_account::Endpoint;
 use crate::json::Json;
 use ferrox_core::foxy::link::FoxyLink;
 
-/// The routes FoxyVPN relays by default: the account plane, its configuration and the catalogue.
+/// The routes `FoxyVPN` relays by default: the account plane, its configuration and the catalogue.
 pub(crate) const ALL_ROUTES: u8 = GUARDIAN | FXA | CONFIG | SERVER_LIST;
 const GUARDIAN: u8 = 1;
 const FXA: u8 = 2;
@@ -27,7 +27,7 @@ impl Relay {
     pub(crate) fn parse(
         settings: Option<&Json>,
         link: &FoxyLink,
-        roots: ferrox_core::tls::Anchors,
+        roots: &ferrox_core::tls::Anchors,
     ) -> Option<Self> {
         let provider = text(settings, link, &["relayerProvider", "relayProvider"]);
         let provider = if provider.trim().is_empty() {
@@ -68,7 +68,7 @@ impl Relay {
             if raw.is_empty() {
                 continue;
             }
-            match candidate(raw, roots.clone()) {
+            match candidate(raw, roots) {
                 Ok(endpoint)
                     if candidates.iter().any(|seen| {
                         seen.host == endpoint.host
@@ -113,12 +113,6 @@ impl Relay {
     #[must_use]
     pub(crate) fn failover(&self, status: u16) -> bool {
         self.failover.contains(&status)
-    }
-
-    /// A relay's own gateway failure, which is the hop giving up rather than the plane answering.
-    #[must_use]
-    pub(crate) fn gateway(&self, status: u16) -> bool {
-        matches!(status, 502 | 503 | 504)
     }
 }
 
@@ -170,13 +164,13 @@ fn route_of(absolute: &str) -> u8 {
 fn text(settings: Option<&Json>, link: &FoxyLink, keys: &[&str]) -> String {
     for key in keys {
         let value = settings
-            .and_then(|settings| settings.get(*key))
+            .and_then(|settings| settings.get(key))
             .and_then(Json::as_str)
             .unwrap_or("");
         if !value.trim().is_empty() {
             return value.to_owned();
         }
-        let value = link.param(*key);
+        let value = link.param(key);
         if !value.trim().is_empty() {
             return value.to_owned();
         }
@@ -260,7 +254,7 @@ fn looks_like_url(provider: &str) -> bool {
 }
 
 /// A hop has to be an HTTPS origin: the account's password and bearer tokens cross it.
-fn candidate(raw: &str, roots: ferrox_core::tls::Anchors) -> Result<Endpoint, &'static str> {
+fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &'static str> {
     let raw = raw.trim();
     if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err("a URL cannot carry whitespace");
@@ -283,7 +277,7 @@ fn candidate(raw: &str, roots: ferrox_core::tls::Anchors) -> Result<Endpoint, &'
     if authority.is_empty() || authority.contains('@') {
         return Err("the URL needs a host and no user information");
     }
-    let endpoint = Endpoint::parse(&url, roots).ok_or("the URL is not an origin")?;
+    let endpoint = Endpoint::parse(&url, roots.clone()).ok_or("the URL is not an origin")?;
     if endpoint.port == 0 {
         return Err("port 0 is not a relay");
     }
@@ -318,7 +312,7 @@ mod tests {
     #[test]
     fn the_defaults_are_the_references_own_routes_and_codes() {
         let relay =
-            Relay::parse(None, &link("relay=relay.example"), roots()).expect("a custom relay");
+            Relay::parse(None, &link("relay=relay.example"), &roots()).expect("a custom relay");
         assert_eq!(relay.routes, ALL_ROUTES);
         assert_eq!(relay.failover, DEFAULT_FAILOVER.to_vec());
         assert!(relay.route_matches("https://vpn.mozilla.org/api/v1/fpn/token"));
@@ -335,7 +329,7 @@ mod tests {
                 )]),
             )])),
             &link(""),
-            roots(),
+            &roots(),
         )
         .expect("the relay parses");
         assert_eq!(relay.candidates[0].host, "relay.example");
@@ -358,7 +352,7 @@ mod tests {
                     Json::Str("DIRECT".to_owned())
                 )])),
                 &link(""),
-                roots()
+                &roots()
             )
             .is_none()
         );
@@ -372,7 +366,7 @@ mod tests {
                 ("relayerProvider".to_owned(), Json::Str("B".to_owned())),
             ])),
             &link(""),
-            roots(),
+            &roots(),
         )
         .expect("the named relay parses");
         assert_eq!(named.candidates.len(), 1);
@@ -392,7 +386,7 @@ mod tests {
                 ]),
             )])),
             &link(""),
-            roots(),
+            &roots(),
         )
         .expect("the relay parses");
         let paths: Vec<(&str, &str)> = relay
@@ -413,11 +407,11 @@ mod tests {
     #[test]
     fn plain_http_and_a_fragment_are_refused_by_name() {
         assert_eq!(
-            candidate("http://relay.example", roots()).err(),
+            candidate("http://relay.example", &roots()).err(),
             Some("only https:// relays carry the account credentials")
         );
         assert_eq!(
-            candidate("relay.example/#x", roots()).err(),
+            candidate("relay.example/#x", &roots()).err(),
             Some("a URL cannot carry a fragment")
         );
     }
@@ -425,15 +419,15 @@ mod tests {
     #[test]
     fn a_route_names_only_the_hosts_and_paths_the_reference_relays() {
         assert!(
-            Relay::parse(None, &link("relay=relay.example"), roots())
+            Relay::parse(None, &link("relay=relay.example"), &roots())
                 .expect("parses")
                 .route_matches("https://oauth.accounts.firefox.com/v1/account/login")
         );
-        assert!(Relay::parse(None, &link("relay=relay.example"), roots())
+        assert!(Relay::parse(None, &link("relay=relay.example"), &roots())
             .expect("parses")
             .route_matches("https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records"));
         assert!(
-            !Relay::parse(None, &link("relay=relay.example"), roots())
+            !Relay::parse(None, &link("relay=relay.example"), &roots())
                 .expect("parses")
                 .route_matches("https://www.cloudflare.com/cdn-cgi/trace")
         );
@@ -450,7 +444,7 @@ mod tests {
                 ),
             ])),
             &link(""),
-            roots(),
+            &roots(),
         )
         .expect("parses");
         assert!(relay.route_matches("https://accounts.firefox.com/v1/session"));
