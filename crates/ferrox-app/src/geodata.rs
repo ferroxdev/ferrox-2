@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IDLE: Duration = Duration::from_secs(30);
@@ -24,6 +24,9 @@ const COPY_BUFFER: usize = 64 * 1024;
 const MAX_HEAD_LINE: usize = 8192;
 const MAX_HEADERS: usize = 128;
 const MAX_TRAILERS: usize = 128;
+/// The peer's frame size until a SETTINGS names another; we advertise none, so the default holds.
+const H2_FRAME_MAX: usize = 16_384;
+const H2_STREAM: u32 = 1;
 const LUA_GUARD: &[u8] = b"\x12\x01\x00";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144 Safari/537.36";
 
@@ -691,6 +694,7 @@ fn run(
     tag: &str,
     root: &Json,
 ) -> Result<(), String> {
+    retry_pending_restores()?;
     let remote = route.map_or_else(std::collections::HashMap::new, |_| {
         crate::router::Routing::prefetch_remote_sets(root)
     });
@@ -990,6 +994,64 @@ fn clean(staged: &[Stage]) {
     }
 }
 
+static PENDING_RESTORES: OnceLock<Mutex<Vec<(PathBuf, PathBuf)>>> = OnceLock::new();
+
+fn pending_restores() -> &'static Mutex<Vec<(PathBuf, PathBuf)>> {
+    PENDING_RESTORES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_restore(target: PathBuf, backup: PathBuf) {
+    let Ok(mut pending) = pending_restores().lock() else {
+        return;
+    };
+    if !pending
+        .iter()
+        .any(|(known_target, known_backup)| known_target == &target && known_backup == &backup)
+    {
+        pending.push((target, backup));
+    }
+}
+
+/// A failed rollback leaves the backup in place; retry it before a refresh moves the asset again,
+/// and refuse the refresh while any backup still cannot be restored.
+fn retry_pending_restores() -> Result<(), String> {
+    let Ok(mut pending) = pending_restores().lock() else {
+        return Err("geodata pending restore lock is poisoned".to_owned());
+    };
+    let mut failures = Vec::new();
+    pending.retain(|(target, backup)| match replace_file(backup, target) {
+        Ok(()) => false,
+        Err(error) => {
+            failures.push(format!(
+                "cannot restore {} from {}: {error}",
+                target.display(),
+                backup.display()
+            ));
+            true
+        }
+    });
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "geodata pending restore failed: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+fn pending_restore_count() -> usize {
+    pending_restores().lock().map_or(0, |pending| pending.len())
+}
+
+#[cfg(test)]
+fn clear_pending_restores() {
+    if let Ok(mut pending) = pending_restores().lock() {
+        pending.clear();
+    }
+}
+
 struct Transaction {
     swaps: Vec<Swap>,
 }
@@ -1137,6 +1199,7 @@ impl Transaction {
                             swap.target.display(),
                             backup.display()
                         ));
+                        remember_restore(swap.target, backup);
                     }
                 }
                 None => {
@@ -1541,7 +1604,7 @@ fn request_any(
     }
     let config = ferrox_core::tls::TlsConfig {
         server_name: url.host.clone(),
-        alpn: vec![b"http/1.1".to_vec()].into(),
+        alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()].into(),
         roots: crate::quic::system_roots(),
         resumption: true,
         ..ferrox_core::tls::TlsConfig::default()
@@ -1549,10 +1612,380 @@ fn request_any(
     let mut session = ferrox_core::tls::RustlsProvider::connect(&config, stream)
         .map_err(|error| error.to_string())?;
     session.handshake().map_err(|error| error.to_string())?;
+    if session.alpn() == Some(b"h2") {
+        return request_h2(&url, &mut session, consume);
+    }
     write_request(&url, &mut session)?;
     let mut reader = BufReader::new(session);
     let head = read_head(&mut reader)?;
     consume(&head, &mut reader)
+}
+
+struct H2Frame {
+    len: usize,
+    kind: u8,
+    flags: u8,
+    id: u32,
+    body: Vec<u8>,
+}
+
+fn read_h2_frame(stream: &mut impl Read) -> io::Result<H2Frame> {
+    let mut head = [0u8; 9];
+    stream.read_exact(&mut head)?;
+    let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
+    if len > H2_FRAME_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "geodata h2 frame exceeds the frame size",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok(H2Frame {
+        len,
+        kind: head[3],
+        flags: head[4],
+        id: u32::from_be_bytes(head[5..9].try_into().unwrap()) & 0x7FFF_FFFF,
+        body,
+    })
+}
+
+fn write_h2_frame(
+    stream: &mut impl Write,
+    kind: u8,
+    flags: u8,
+    id: u32,
+    body: &[u8],
+) -> io::Result<()> {
+    stream.write_all(&crate::h2::frame_head(body.len(), kind, flags, id))?;
+    stream.write_all(body)
+}
+
+fn h2_window(stream: &mut impl Write, id: u32, increment: u32) -> io::Result<()> {
+    write_h2_frame(stream, crate::h2::T_WINDOW, 0, id, &increment.to_be_bytes())
+}
+
+/// Strip the padding a frame's flags add, and a HEADERS frame's priority field, without copying.
+fn h2_payload<'a>(flags: u8, body: &'a [u8], headers: bool) -> Option<&'a [u8]> {
+    let mut rest = body;
+    if flags & crate::h2::F_PADDED != 0 {
+        let (&pad, tail) = rest.split_first()?;
+        let pad = usize::from(pad);
+        if pad > tail.len() {
+            return None;
+        }
+        rest = &tail[..tail.len() - pad];
+    }
+    if headers && flags & crate::h2::F_PRIORITY != 0 {
+        if rest.len() < 5 {
+            return None;
+        }
+        rest = &rest[5..];
+    }
+    Some(rest)
+}
+
+fn decode_h2_headers(
+    decoder: &mut crate::h2::Decoder,
+    block: &[u8],
+    status: &mut Option<u16>,
+    headers: &mut Vec<(String, String)>,
+    fields: &mut usize,
+) -> Result<(), String> {
+    let mut refused = None;
+    let decoded = decoder.decode(block, &mut |name, value| {
+        if refused.is_some() {
+            return;
+        }
+        if name == b":status" {
+            let code = std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok());
+            if code.is_some_and(|code| (100..=999).contains(&code)) {
+                *status = code;
+            } else {
+                refused = Some("geodata h2 response carries an invalid :status".to_owned());
+            }
+            return;
+        }
+        if name.starts_with(b":") {
+            return;
+        }
+        *fields += 1;
+        if *fields > MAX_HEADERS {
+            refused = Some(format!(
+                "geodata h2 response carries more than {MAX_HEADERS} headers"
+            ));
+            return;
+        }
+        headers.push((
+            String::from_utf8_lossy(name).to_ascii_lowercase(),
+            String::from_utf8_lossy(value).into_owned(),
+        ));
+    });
+    if decoded.is_none() && refused.is_none() {
+        refused = Some("geodata h2 response has malformed headers".to_owned());
+    }
+    match refused {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+
+fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool), String> {
+    let mut decoder = crate::h2::Decoder::default();
+    let mut block = Vec::new();
+    let mut status = None;
+    let mut headers = Vec::new();
+    let mut fields = 0;
+    let mut end_stream = false;
+    let mut wire = 0u64;
+    loop {
+        let frame =
+            read_h2_frame(stream).map_err(|error| format!("geodata h2 response: {error}"))?;
+        wire = wire.saturating_add((frame.len + 9) as u64);
+        if wire > MAX_WIRE {
+            return Err("geodata h2 response exceeds the wire limit".to_owned());
+        }
+        match frame.kind {
+            crate::h2::T_SETTINGS => {
+                if frame.flags & crate::h2::F_ACK == 0 {
+                    write_h2_frame(stream, crate::h2::T_SETTINGS, crate::h2::F_ACK, 0, &[])
+                        .map_err(|error| error.to_string())?;
+                    stream.flush().map_err(|error| error.to_string())?;
+                }
+            }
+            crate::h2::T_PING => {
+                if frame.flags & crate::h2::F_ACK == 0 {
+                    write_h2_frame(stream, crate::h2::T_PING, crate::h2::F_ACK, 0, &frame.body)
+                        .map_err(|error| error.to_string())?;
+                    stream.flush().map_err(|error| error.to_string())?;
+                }
+            }
+            crate::h2::T_HEADERS | crate::h2::T_CONT => {
+                if frame.id != H2_STREAM {
+                    continue;
+                }
+                if frame.kind == crate::h2::T_HEADERS {
+                    end_stream = frame.flags & crate::h2::F_END != 0;
+                }
+                let payload = if frame.kind == crate::h2::T_HEADERS {
+                    h2_payload(frame.flags, &frame.body, true)
+                        .ok_or_else(|| "geodata h2 response has malformed headers".to_owned())?
+                } else {
+                    &frame.body
+                };
+                if block.len() + payload.len() > crate::h2::HEAD_CAP {
+                    return Err(format!(
+                        "geodata h2 response headers exceed {} bytes",
+                        crate::h2::HEAD_CAP
+                    ));
+                }
+                block.extend_from_slice(payload);
+                if frame.flags & crate::h2::F_END_HEADERS == 0 {
+                    continue;
+                }
+                decode_h2_headers(&mut decoder, &block, &mut status, &mut headers, &mut fields)?;
+                if let Some(status) = status {
+                    return Ok((ResponseHead { status, headers }, end_stream));
+                }
+                if end_stream {
+                    return Err("geodata h2 response ended without a :status".to_owned());
+                }
+                block.clear();
+            }
+            crate::h2::T_RST => {
+                if frame.id == H2_STREAM {
+                    return Err("geodata h2 stream was reset".to_owned());
+                }
+            }
+            crate::h2::T_GOAWAY => {
+                if frame.body.len() >= 8 {
+                    let last =
+                        u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
+                    if last < H2_STREAM {
+                        return Err("geodata h2 connection closed before the response".to_owned());
+                    }
+                }
+            }
+            crate::h2::T_DATA => {
+                if frame.id == H2_STREAM {
+                    return Err("geodata h2 response body arrived before its headers".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn request_h2(
+    url: &HttpUrl,
+    stream: &mut (impl Read + Write),
+    consume: &mut dyn FnMut(&ResponseHead, &mut dyn BufRead) -> Result<(), String>,
+) -> Result<(), String> {
+    stream
+        .write_all(crate::h2::MAGIC)
+        .map_err(|error| error.to_string())?;
+    let mut settings = Vec::with_capacity(6);
+    settings.extend_from_slice(&crate::h2::S_PUSH.to_be_bytes());
+    settings.extend_from_slice(&0u32.to_be_bytes());
+    write_h2_frame(stream, crate::h2::T_SETTINGS, 0, 0, &settings)
+        .map_err(|error| error.to_string())?;
+    let block = crate::h2::block_encode(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", url.path.as_str()),
+        (":authority", url.authority.as_str()),
+        ("user-agent", USER_AGENT),
+        ("accept", "*/*"),
+        ("accept-encoding", "gzip"),
+    ]);
+    write_h2_frame(
+        stream,
+        crate::h2::T_HEADERS,
+        crate::h2::F_END_HEADERS | crate::h2::F_END,
+        H2_STREAM,
+        &block,
+    )
+    .map_err(|error| error.to_string())?;
+    stream.flush().map_err(|error| error.to_string())?;
+    let (head, done) = read_h2_head(&mut *stream)?;
+    let mut body = BufReader::new(H2Body::new(stream, done));
+    consume(&head, &mut body)
+}
+
+struct H2Body<'a, S> {
+    stream: &'a mut S,
+    pending: Vec<u8>,
+    at: usize,
+    wire: u64,
+    done: bool,
+}
+
+impl<'a, S: Read + Write> H2Body<'a, S> {
+    fn new(stream: &'a mut S, done: bool) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+            at: 0,
+            wire: 0,
+            done,
+        }
+    }
+}
+
+impl<S: Read + Write> Read for H2Body<'_, S> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.at < self.pending.len() {
+                let len = (self.pending.len() - self.at).min(buffer.len());
+                buffer[..len].copy_from_slice(&self.pending[self.at..self.at + len]);
+                self.at += len;
+                return Ok(len);
+            }
+            self.pending.clear();
+            self.at = 0;
+            if self.done {
+                return Ok(0);
+            }
+            let frame = read_h2_frame(self.stream)?;
+            self.wire = self.wire.saturating_add((frame.len + 9) as u64);
+            if self.wire > MAX_WIRE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "geodata h2 body exceeds the wire limit",
+                ));
+            }
+            match frame.kind {
+                crate::h2::T_SETTINGS => {
+                    if frame.flags & crate::h2::F_ACK == 0 {
+                        write_h2_frame(
+                            self.stream,
+                            crate::h2::T_SETTINGS,
+                            crate::h2::F_ACK,
+                            0,
+                            &[],
+                        )?;
+                        self.stream.flush()?;
+                    }
+                }
+                crate::h2::T_PING => {
+                    if frame.flags & crate::h2::F_ACK == 0 {
+                        write_h2_frame(
+                            self.stream,
+                            crate::h2::T_PING,
+                            crate::h2::F_ACK,
+                            0,
+                            &frame.body,
+                        )?;
+                        self.stream.flush()?;
+                    }
+                }
+                crate::h2::T_DATA => {
+                    if frame.id != H2_STREAM {
+                        continue;
+                    }
+                    let payload = h2_payload(frame.flags, &frame.body, false).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "geodata h2 body has malformed padding",
+                        )
+                    })?;
+                    if frame.flags & crate::h2::F_END != 0 {
+                        self.done = true;
+                    }
+                    if frame.len > 0 {
+                        if !self.done {
+                            h2_window(self.stream, H2_STREAM, frame.len as u32)?;
+                        }
+                        h2_window(self.stream, 0, frame.len as u32)?;
+                        self.stream.flush()?;
+                    }
+                    self.pending = payload.to_vec();
+                    self.at = 0;
+                }
+                crate::h2::T_HEADERS | crate::h2::T_CONT => {
+                    if frame.id == H2_STREAM && frame.flags & crate::h2::F_END != 0 {
+                        self.done = true;
+                    }
+                }
+                crate::h2::T_RST => {
+                    if frame.id == H2_STREAM {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "geodata h2 stream was reset",
+                        ));
+                    }
+                }
+                crate::h2::T_GOAWAY => {
+                    if frame.body.len() >= 8 {
+                        let last =
+                            u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
+                        if last < H2_STREAM {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionReset,
+                                "geodata h2 connection closed before the body",
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn check_body_status(response: &ResponseHead) -> Result<(), String> {
+    if response.status == 206 {
+        return Err("partial content is not the full body".to_owned());
+    }
+    if !(200..300).contains(&response.status) {
+        return Err(format!("unexpected status code: {}", response.status));
+    }
+    Ok(())
 }
 
 fn fetch_budget(deadline: Option<Instant>) -> Result<Duration, String> {
@@ -2151,6 +2584,34 @@ mod tests {
 
     fn config(geodata: &str) -> Json {
         crate::json::parse(&format!(r#"{{"geodata": {geodata}}}"#)).expect("parses")
+    }
+
+    struct H2Wire {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for H2Wire {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for H2Wire {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn h2_wire_frame(kind: u8, flags: u8, id: u32, body: &[u8]) -> Vec<u8> {
+        let mut frame = crate::h2::frame_head(body.len(), kind, flags, id).to_vec();
+        frame.extend_from_slice(body);
+        frame
     }
 
     /// CWE-400: the downloader read status, header and chunk lines with an unbounded
@@ -2797,6 +3258,131 @@ mod tests {
         reply.extend_from_slice(&gzip);
         let body = remote_response(reply).expect("the gzip body is decoded");
         assert_eq!(body, b"rules");
+    }
+
+    #[test]
+    fn an_h2_asset_is_decoded_and_its_windows_are_replenished() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"geosite").expect("gzip");
+        let gzip = encoder.finish().expect("gzip");
+        let length = gzip.len().to_string();
+        let block = crate::h2::block_encode(&[
+            (":status", "200"),
+            ("content-encoding", "gzip"),
+            ("content-length", length.as_str()),
+        ]);
+        let mut wire = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            &block,
+        ));
+        let chunks: Vec<&[u8]> = gzip.chunks(7).collect();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let flags = if index + 1 == chunks.len() {
+                crate::h2::F_END
+            } else {
+                0
+            };
+            wire.extend_from_slice(&h2_wire_frame(crate::h2::T_DATA, flags, H2_STREAM, chunk));
+        }
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(wire),
+            output: Vec::new(),
+        };
+        let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
+        let mut decoded = Vec::new();
+        request_h2(&url, &mut stream, &mut |head, body| {
+            check_body_status(head)?;
+            write_stream_body(head, body, &mut decoded)
+        })
+        .expect("the h2 asset is decoded");
+        assert_eq!(decoded, b"geosite");
+        let mut at = crate::h2::MAGIC.len();
+        let mut windows = 0;
+        while at + 9 <= stream.output.len() {
+            let len = usize::from(stream.output[at]) << 16
+                | usize::from(stream.output[at + 1]) << 8
+                | usize::from(stream.output[at + 2]);
+            if at + 9 + len > stream.output.len() {
+                break;
+            }
+            if stream.output[at + 3] == crate::h2::T_WINDOW {
+                windows += 1;
+            }
+            at += 9 + len;
+        }
+        assert!(
+            windows >= 2,
+            "the h2 body spent its window without replenishing it: {windows} updates"
+        );
+    }
+
+    #[test]
+    fn an_h2_end_stream_split_across_a_continuation_is_kept() {
+        let block = crate::h2::block_encode(&[(":status", "200")]);
+        let (first, second) = block.split_at(1);
+        let mut wire = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END,
+            H2_STREAM,
+            first,
+        ));
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_CONT,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            second,
+        ));
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(wire),
+            output: Vec::new(),
+        };
+        let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
+        let error = request_h2(&url, &mut stream, &mut |head, body| {
+            check_body_status(head)?;
+            write_stream_body(head, body, &mut Vec::new())
+        })
+        .expect_err("an empty body is refused");
+        assert_eq!(error, "empty response body");
+    }
+
+    #[test]
+    fn a_failed_backup_restore_is_retried_before_the_next_refresh() {
+        clear_pending_restores();
+        let dir =
+            std::env::temp_dir().join(format!("ferrox-geodata-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("creates the pending directory");
+        let target = dir.join("geosite.dat");
+        let backup = dir.join("geosite.dat.bak");
+        std::fs::write(&target, b"new").expect("writes the published asset");
+        let transaction = Transaction {
+            swaps: vec![Swap {
+                target: target.clone(),
+                backup: Some(backup.clone()),
+            }],
+        };
+        let error = transaction
+            .rollback()
+            .expect_err("the missing backup cannot restore");
+        assert!(error.contains("cannot restore"), "{error}");
+        assert_eq!(pending_restore_count(), 1);
+        assert!(
+            retry_pending_restores().is_err(),
+            "the backup is still missing"
+        );
+        assert_eq!(pending_restore_count(), 1);
+        std::fs::write(&backup, b"old").expect("the backup appears");
+        retry_pending_restores().expect("the retry restores the backup");
+        assert_eq!(std::fs::read(&target).expect("reads the asset"), b"old");
+        assert!(!backup.exists(), "the restored backup is consumed");
+        assert_eq!(pending_restore_count(), 0);
+        clear_pending_restores();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
