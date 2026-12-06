@@ -659,7 +659,7 @@ impl Carrier {
                         progressed = true;
                         let hit = matches!(&last_sink, Some((lid, _)) if *lid == frame.id);
                         let sink = if hit {
-                            last_sink.as_ref().expect("the cached sink").1.clone()
+                            Some(last_sink.as_ref().expect("the cached sink").1.clone())
                         } else {
                             let found = self
                                 .table
