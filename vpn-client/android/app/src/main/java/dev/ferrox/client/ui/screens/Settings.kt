@@ -2,8 +2,10 @@ package dev.ferrox.client.ui.screens
 
 import dev.ferrox.client.ui.copySensitive
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
@@ -134,11 +136,22 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
         }
     }
     var vpnGranted by remember { mutableStateOf(VpnService.prepare(context) == null) }
+    fun batteryExempt(): Boolean =
+        context.getSystemService(android.os.PowerManager::class.java)
+            ?.isIgnoringBatteryOptimizations(context.packageName) == true
+    fun notificationsGranted(): Boolean =
+        android.os.Build.VERSION.SDK_INT < 33 ||
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    var batteryIgnored by remember { mutableStateOf(batteryExempt()) }
+    var notifGranted by remember { mutableStateOf(notificationsGranted()) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 vpnGranted = VpnService.prepare(context) == null
+                batteryIgnored = batteryExempt()
+                notifGranted = notificationsGranted()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -350,6 +363,39 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     context.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
                 }
             }) { Text("Open VPN settings") }
+            if (!batteryIgnored) {
+                Text(
+                    "Battery optimization can suspend the engine while the screen is off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(onClick = {
+                    val request = Intent(
+                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:${context.packageName}"),
+                    )
+                    runCatching { context.startActivity(request) }.onFailure {
+                        runCatching {
+                            context.startActivity(
+                                Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                            )
+                        }
+                    }
+                }) { Text("Exempt from battery optimization") }
+            }
+            if (!notifGranted) {
+                Text(
+                    "Notifications show the tunnel status while the VPN runs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(onClick = {
+                    (context as? Activity)?.requestPermissions(
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        7,
+                    )
+                }) { Text("Allow notifications") }
+            }
             if (connected) {
                 Text(
                     "Disconnect before changing the mode or ports.",

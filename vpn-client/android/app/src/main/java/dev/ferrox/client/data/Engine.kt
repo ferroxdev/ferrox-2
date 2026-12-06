@@ -87,7 +87,7 @@ class Engine(
             "ferrox-client-${System.currentTimeMillis()}.json",
             config.json,
         )
-        val stopFile = File(store.stateDir, "engine.stop")
+        val stopFile = File(store.stateDir, "engine-${System.nanoTime()}.stop")
         stopFile.delete()
         var running: Process? = null
         var lastError: Exception? = null
@@ -110,7 +110,7 @@ class Engine(
                 continue
             }
             startLogPump(process)
-            if (awaitReady(socksPort, metricsPort, process, timeoutMs)) {
+            if (awaitReady(socksPort, process, timeoutMs)) {
                 running = process
                 break
             }
@@ -208,6 +208,7 @@ class Engine(
             builder.environment()["FERROX_ASSET_DIR"] =
                 File(store.stateDir, "assets").apply { mkdirs() }.absolutePath
             builder.environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+            builder.environment().remove("FERROX_STOP_FILE")
             val process = try {
                 builder.start()
             } catch (error: Exception) {
@@ -285,7 +286,6 @@ class Engine(
 
     private fun awaitReady(
         port: Int,
-        metricsPort: Int,
         process: Process,
         timeoutMs: Long,
     ): Boolean {
@@ -297,10 +297,7 @@ class Engine(
                     socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
                 }
             }.isSuccess
-            if (connected) {
-                val metrics = runCatching { readMetrics(metricsPort) }.getOrNull()
-                if (metrics?.contains("\"stats\"") == true) return true
-            }
+            if (connected) return true
             Thread.sleep(40)
         }
         return false

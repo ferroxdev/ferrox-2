@@ -240,20 +240,20 @@ class FerroxClient(context: Context) {
 
     fun reconnect(tun: ParcelFileDescriptor) {
         val generation = ++connectionGeneration
+        beginRestart()
         scope.launch {
-            connectMutex.withLock {
-                if (connectionGeneration != generation) {
-                    closeTunnel(tun)
-                    return@withLock
-                }
-                beginRestart()
-                try {
+            try {
+                connectMutex.withLock {
+                    if (connectionGeneration != generation) {
+                        closeTunnel(tun)
+                        return@withLock
+                    }
                     disconnectNow(notify = false)
                     ownedTun = tun
                     connectNow(tun, generation)
-                } finally {
-                    endRestart()
                 }
+            } finally {
+                endRestart()
             }
         }
     }
@@ -914,12 +914,22 @@ class FerroxClient(context: Context) {
                     toast(ToastLevel.WARNING, "Sign in to Foxy first")
                     return@withLock
                 }
-                if (wantsTun(snapshot.settings)) {
-                    toast(ToastLevel.WARNING, "Connect from the main switch in TUN mode")
-                    return@withLock
-                }
                 mutateStore { store ->
                     Unit to store.copy(settings = store.settings.copy(lane = lane))
+                }
+                if (wantsTun(snapshot.settings)) {
+                    if (VpnService.prepare(appContext) != null) {
+                        toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
+                        return@withLock
+                    }
+                    runCatching {
+                        ContextCompat.startForegroundService(
+                            appContext,
+                            Intent(appContext, FerroxVpnService::class.java)
+                                .setAction(FerroxVpnService.ACTION_RECONNECT),
+                        )
+                    }
+                    return@withLock
                 }
                 if (lane.kind.needsRegion) fetchLaneRegions(lane.kind)
                 val generation = ++connectionGeneration

@@ -82,7 +82,7 @@ pub fn build_lane(
     let mut rules = Vec::new();
     let mut inbounds = vec![json!({
         "tag": "ferrox-client-in",
-        "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "listen": "127.0.0.1",
         "port": socks_port,
         "protocol": "socks",
         "settings": {"auth": "noauth", "udp": true}
@@ -856,7 +856,7 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
     ];
     let mut inbounds = vec![json!({
         "tag": "ferrox-client-in",
-        "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "listen": "127.0.0.1",
         "port": socks_port,
         "protocol": "socks",
         "settings": {"auth": "noauth", "udp": true}
@@ -903,7 +903,7 @@ fn prepare_document(
         "inbounds".to_owned(),
         json!([{
             "tag": "ferrox-client-in",
-            "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+            "listen": "127.0.0.1",
             "port": socks_port,
             "protocol": "socks",
             "settings": {"auth": "noauth", "udp": true}
@@ -1133,7 +1133,7 @@ fn singbox_document(outbound: &Value, settings: &Settings, socks_port: u16) -> V
     let mut inbounds = vec![json!({
         "type": "socks",
         "tag": "ferrox-client-in",
-        "listen": if settings.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "listen": "127.0.0.1",
         "listen_port": socks_port
     })];
     if settings.tun {
