@@ -679,6 +679,7 @@ export component AppWindow inherits Window {
     in-out property <bool> lane-chain-warp: false;
     in-out property <int> lane-udp-index: 0;
     in-out property <[string]> lane-regions: [];
+    in-out property <string> exit-info: "";
     in-out property <string> foxy-email: "";
     in-out property <string> foxy-password: "";
     in-out property <string> foxy-text: "";
@@ -729,6 +730,9 @@ export component AppWindow inherits Window {
     callback save-foxy-account();
     callback select-lane-region(string);
     callback check-update();
+    callback check-exit();
+    callback tool-uuid();
+    callback tool-wg();
     callback save-dns(DnsForm);
     callback add-route(RouteForm);
     callback remove-route(int);
@@ -1003,6 +1007,11 @@ export component AppWindow inherits Window {
                             Text {
                                 text: root.uptime == "0s" ? "Ready to connect" : "Session uptime " + root.uptime;
                                 color: Theme.muted; font-size: 11px;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                if root.exit-info != "": GhostButton { text: "Exit " + root.exit-info; icon: Icons.refresh; height: 30px; tooltip: "Re-check the exit address through the tunnel"; clicked => { root.check-exit(); } }
+                                if root.exit-info == "": GhostButton { text: "Check exit IP"; icon: Icons.refresh; height: 30px; enabled: root.connected; tooltip: "Look up the exit address through the tunnel"; clicked => { root.check-exit(); } }
                             }
                         }
 
@@ -1739,6 +1748,12 @@ export component AppWindow inherits Window {
                                     FieldLabel { text: "UPDATE MANIFEST URL"; }
                                     LineEdit { height: 38px; vertical-stretch: 0; width: 100%; text <=> root.update-url; placeholder-text: "https://example.com/ferrox-version.txt"; }
                                 }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                GhostButton { text: "New UUID"; icon: Icons.plus; height: 30px; tooltip: "Generate a UUIDv4 with the engine and copy it"; clicked => { root.tool-uuid(); } }
+                                GhostButton { text: "New WireGuard keypair"; icon: Icons.plus; height: 30px; tooltip: "Generate a WireGuard keypair with the engine and copy it"; clicked => { root.tool-wg(); } }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
                             }
                         }
                     }

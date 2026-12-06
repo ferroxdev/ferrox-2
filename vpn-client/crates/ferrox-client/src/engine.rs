@@ -473,6 +473,22 @@ pub fn resolve_binary(kind: EngineKind, settings: &Settings) -> Result<PathBuf, 
     ))
 }
 
+/// Runs a ferrox-app utility subcommand (`uuid`, `wg`) and returns its stdout.
+pub fn run_tool(args: &[&str], settings: &Settings) -> Result<String, String> {
+    let binary = resolve_binary(EngineKind::Ferrox, settings)?;
+    let output = Command::new(&binary)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
 /// Runs the engine's own `-test` over a document and returns its verdict.
 pub fn validate(
     kind: EngineKind,

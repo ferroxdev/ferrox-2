@@ -383,6 +383,12 @@ data class ConfigValid(
     val message: String = "",
 )
 
+data class ExitInfo(
+    val ip: String = "",
+    val countryCode: String = "",
+    val warp: Boolean = false,
+)
+
 data class AppState(
     val ready: Boolean = false,
     val store: Store = Store(),
@@ -399,6 +405,7 @@ data class AppState(
     val configValid: ConfigValid? = null,
     val statsDetail: Boolean = false,
     val restarting: Boolean = false,
+    val exitInfo: ExitInfo? = null,
 ) {
     val settings: Settings get() = store.settings
     val profiles: List<Profile> get() = store.profiles

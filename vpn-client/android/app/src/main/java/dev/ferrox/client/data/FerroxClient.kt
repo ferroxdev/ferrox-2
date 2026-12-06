@@ -1,5 +1,7 @@
 package dev.ferrox.client.data
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
@@ -11,6 +13,7 @@ import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.ConfigValid
 import dev.ferrox.client.model.ConnectionState
 import dev.ferrox.client.model.DnsSettings
+import dev.ferrox.client.model.ExitInfo
 import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.LaneRegion
 import dev.ferrox.client.model.LaneSettings
@@ -33,6 +36,8 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URL
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -468,6 +473,9 @@ class FerroxClient(context: Context) {
         while (scope.isActive) {
             delay(500)
             val tick = nowMs()
+            if (!_state.value.connection.isConnected && _state.value.exitInfo != null) {
+                _state.update { it.copy(exitInfo = null) }
+            }
             if (tick - lastWidget >= 10_000L) {
                 lastWidget = tick
                 runCatching { FerroxWidgetProvider.refresh(appContext, _state.value) }
@@ -554,11 +562,31 @@ class FerroxClient(context: Context) {
     }
 
     private suspend fun watchdog() {
+        var stallTotal = -1L
+        var stallSince = 0L
         while (scope.isActive) {
             delay(1000)
             val snapshot = _state.value
-            if (!snapshot.connection.isConnected) continue
-            if (engine.isRunning()) continue
+            if (!snapshot.connection.isConnected) {
+                stallTotal = -1L
+                continue
+            }
+            if (engine.isRunning()) {
+                val total = snapshot.stats.upBytes + snapshot.stats.downBytes
+                val now = nowMs()
+                if (total != stallTotal) {
+                    stallTotal = total
+                    stallSince = now
+                } else if (snapshot.stats.activeConnections > 0 && connectedAt > 0L &&
+                    now - stallSince >= 180_000L && now - connectedAt >= 180_000L
+                ) {
+                    stallSince = now
+                    log(LogLevel.WARN, "client", "connection stalled; restarting")
+                    toast(ToastLevel.WARNING, "Connection stalled; restarting")
+                    restartIfConnected()
+                }
+                continue
+            }
             currentFront?.stop()
             currentFront = null
             connectedAt = 0L
@@ -968,14 +996,25 @@ class FerroxClient(context: Context) {
     }
 
     private fun foxyRegions(settings: Settings): List<LaneRegion> {
-        val output = engine.command(settings, listOf("edges"))
-        val seen = mutableSetOf<String>()
-        return output.lineSequence().mapNotNull { line ->
+        val output = engine.command(settings, listOf("edges", "--ping"), 60_000L)
+        val best = mutableMapOf<String, Long?>()
+        for (line in output.lineSequence()) {
             val value = runCatching { clientJson.parseToJsonElement(line) as? JsonObject }
-                .getOrNull() ?: return@mapNotNull null
+                .getOrNull() ?: continue
             val code = value.text("country").orEmpty().uppercase()
-            if (code.isEmpty() || !seen.add(code)) null else LaneRegion(code = code, name = code)
-        }.toList()
+            if (code.isEmpty()) continue
+            val ms = (value["ms"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+            val previous = best[code]
+            if (!best.containsKey(code) || (ms != null && (previous == null || ms < previous))) {
+                best[code] = ms
+            }
+        }
+        return best.entries.map { (code, ms) ->
+            LaneRegion(code = code, name = if (ms != null) "$ms ms" else code)
+        }.sortedBy {
+            if (it.name == it.code) Long.MAX_VALUE
+            else it.name.removeSuffix(" ms").toLongOrNull() ?: Long.MAX_VALUE
+        }
     }
 
     private fun veepnRegions(): List<LaneRegion> {
@@ -1536,6 +1575,87 @@ class FerroxClient(context: Context) {
         return outbounds.all { outbound ->
             val obj = outbound as? JsonObject ?: return@all false
             obj.containsKey("protocol") && !obj.containsKey("type")
+        }
+    }
+
+    fun checkExit() {
+        val port = _state.value.socksPort
+        if (port == 0) {
+            toast(ToastLevel.WARNING, "Connect first, then check the exit")
+            return
+        }
+        scope.launch {
+            runCatching { fetchExit(port) }
+                .onSuccess { info ->
+                    _state.update { it.copy(exitInfo = info) }
+                    log(LogLevel.INFO, "client", "exit ${info.ip} ${info.countryCode}")
+                }
+                .onFailure {
+                    log(LogLevel.WARN, "client", "exit check failed: ${it.message}")
+                }
+        }
+    }
+
+    private fun fetchExit(port: Int): ExitInfo {
+        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+        val connection = (
+            URL("https://www.cloudflare.com/cdn-cgi/trace").openConnection(proxy)
+                as HttpURLConnection
+            ).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
+        }
+        try {
+            val body = connection.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(4096)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0 || total > 16 * 1024) break
+                    total += read
+                    out.write(buffer, 0, read)
+                }
+                out.toString("UTF-8")
+            }
+            var ip = ""
+            var country = ""
+            var warp = false
+            for (line in body.lineSequence()) {
+                when {
+                    line.startsWith("ip=") -> ip = line.removePrefix("ip=").trim()
+                    line.startsWith("loc=") -> country = line.removePrefix("loc=").trim()
+                    line.startsWith("warp=") -> warp = line.removePrefix("warp=").trim() == "on"
+                }
+            }
+            if (ip.isEmpty() || !(ip.contains('.') || ip.contains(':'))) {
+                throw IOException("the trace response carried no exit address")
+            }
+            return ExitInfo(ip, country.uppercase(), warp)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    fun generateUuid() = generateTool("UUID", listOf("uuid"))
+
+    fun generateWgKeys() = generateTool("WireGuard keypair", listOf("wg"))
+
+    private fun generateTool(title: String, args: List<String>) {
+        val settings = _state.value.settings
+        scope.launch {
+            runCatching { engine.command(settings, args, 20_000L).trim() }
+                .onSuccess { text ->
+                    if (text.isEmpty()) {
+                        toast(ToastLevel.ERROR, "$title failed")
+                        return@onSuccess
+                    }
+                    val clipboard = appContext.getSystemService(ClipboardManager::class.java)
+                    clipboard?.setPrimaryClip(ClipData.newPlainText(title, text))
+                    log(LogLevel.INFO, "tools", "$title: $text")
+                    toast(ToastLevel.SUCCESS, "$title copied")
+                }
+                .onFailure { toast(ToastLevel.ERROR, it.message ?: "$title failed") }
         }
     }
 

@@ -3002,6 +3002,25 @@ impl Controller {
                 self.ivars().subscriptions.replace(list);
                 self.rebuild_subscriptions();
             }
+            Event::ToolOutput { title, text } => {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                pasteboard.clearContents();
+                pasteboard.setString_forType(&NSString::from_str(&text), unsafe {
+                    NSPasteboardTypeString
+                });
+                self.push_log(format!("tools: {title} copied"));
+            }
+            Event::ExitInfo { ip, country, warp } => {
+                self.push_log(format!(
+                    "exit {ip}{}{}",
+                    if country.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {country}")
+                    },
+                    if warp { " · WARP" } else { "" }
+                ));
+            }
             Event::Shutdown => {}
         }
     }

@@ -116,6 +116,9 @@ fun HomeScreen(
     }
     val upHistory = remember { mutableStateListOf<Long>() }
     val downHistory = remember { mutableStateListOf<Long>() }
+    LaunchedEffect(state.connection) {
+        if (state.connection.isConnected) client.checkExit()
+    }
     LaunchedEffect(state.stats.upSpeed, state.stats.downSpeed) {
         upHistory.add(state.stats.upSpeed)
         downHistory.add(state.stats.downSpeed)
@@ -284,6 +287,15 @@ fun HomeScreen(
                         t("server"),
                         if (usingLane) lane.region.ifBlank { "auto" } else selected?.address?.ifBlank { "—" } ?: "—",
                     )
+                }
+                state.exitInfo?.let { exit ->
+                    TextButton(onClick = { client.checkExit() }) {
+                        Text(
+                            "Exit ${exit.ip}" +
+                                (if (exit.countryCode.isNotBlank()) " · ${exit.countryCode}" else "") +
+                                (if (exit.warp) " · WARP" else ""),
+                        )
+                    }
                 }
                 Sparkline(
                     values = upHistory.toList(),

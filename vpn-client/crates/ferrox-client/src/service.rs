@@ -20,7 +20,8 @@ use crate::model::{
 use crate::storage;
 use crate::system;
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -109,6 +110,8 @@ struct Service {
     stats_detail: bool,
     reconnect_at: Option<Instant>,
     reconnect_delay: Duration,
+    stall_total: u64,
+    stall_since: Option<Instant>,
     shutdown: bool,
 }
 
@@ -141,6 +144,8 @@ impl Service {
             stats_detail: false,
             reconnect_at: None,
             reconnect_delay: Duration::from_secs(1),
+            stall_total: 0,
+            stall_since: None,
             shutdown: false,
         }
     }
@@ -262,6 +267,9 @@ impl Service {
                 }
             }
             Command::CheckUpdate => self.check_update(),
+            Command::CheckExit => self.check_exit(),
+            Command::GenerateUuid => self.generate_tool(&["uuid"], "UUID"),
+            Command::GenerateWgKeys => self.generate_tool(&["wg"], "WireGuard keypair"),
             Command::Shutdown => self.shutdown = true,
         }
     }
@@ -382,7 +390,22 @@ impl Service {
         };
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_sample).as_secs_f64().max(0.05);
-        let (up, down, _, _) = meter.totals();
+        let (up, down, active, _) = meter.totals();
+        let total = up + down;
+        if total != self.stall_total {
+            self.stall_total = total;
+            self.stall_since = None;
+        } else if active > 0 {
+            let since = *self.stall_since.get_or_insert(now);
+            if since.elapsed() >= Duration::from_secs(180) {
+                self.stall_since = Some(now);
+                self.log(LogLevel::Warn, "client", "connection stalled; restarting");
+                self.toast(ToastLevel::Warning, "Connection stalled; restarting");
+                self.disconnect();
+                self.connect();
+                return;
+            }
+        }
         let up_speed = ((up.saturating_sub(self.last_up)) as f64 / elapsed) as u64;
         let down_speed = ((down.saturating_sub(self.last_down)) as f64 / elapsed) as u64;
         self.last_up = up;
@@ -1229,6 +1252,41 @@ impl Service {
         }
     }
 
+    fn generate_tool(&self, args: &[&str], title: &str) {
+        match crate::engine::run_tool(args, &self.store.settings) {
+            Ok(text) => {
+                let text = text.trim().to_owned();
+                self.log(LogLevel::Info, "tools", format!("{title}: {text}"));
+                self.events.emit(Event::ToolOutput {
+                    title: title.to_owned(),
+                    text,
+                });
+            }
+            Err(error) => self.toast(ToastLevel::Error, error),
+        }
+    }
+
+    fn check_exit(&mut self) {
+        let Some(port) = self.front.as_ref().map(crate::front::Front::socks_port) else {
+            self.toast(ToastLevel::Warning, "connect first, then check the exit");
+            return;
+        };
+        let credentials = front_credentials(&self.store.settings);
+        let events = self.events.clone();
+        let spawned = thread::Builder::new()
+            .name("ferrox-exit-check".to_owned())
+            .spawn(move || match fetch_exit(port, credentials.as_ref()) {
+                Ok((ip, country, warp)) => events.emit(Event::ExitInfo { ip, country, warp }),
+                Err(error) => events.emit(Event::Toast {
+                    level: ToastLevel::Warning,
+                    message: format!("exit check failed: {error}"),
+                }),
+            });
+        if let Err(error) = spawned {
+            self.toast(ToastLevel::Error, format!("exit check: {error}"));
+        }
+    }
+
     fn check_update(&self) {
         let url = self.store.settings.update_url.trim().to_owned();
         if url.is_empty() {
@@ -1367,6 +1425,108 @@ impl crate::config::EngineConfig {
             EngineKind::SingBox => "sing-box",
         }
     }
+}
+
+fn fetch_exit(
+    port: u16,
+    credentials: Option<&(String, String)>,
+) -> Result<(String, String, bool), String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|error| format!("cannot reach the local front: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| error.to_string())?;
+    let greeting: &[u8] = if credentials.is_some() {
+        &[5, 1, 2]
+    } else {
+        &[5, 1, 0]
+    };
+    stream
+        .write_all(greeting)
+        .map_err(|error| error.to_string())?;
+    let mut reply = [0u8; 2];
+    stream
+        .read_exact(&mut reply)
+        .map_err(|error| error.to_string())?;
+    if reply[1] == 2 {
+        let Some((user, pass)) = credentials else {
+            return Err("the front requires credentials".to_owned());
+        };
+        let mut frame = vec![
+            1u8,
+            u8::try_from(user.len()).map_err(|_| "username too long")?,
+        ];
+        frame.extend_from_slice(user.as_bytes());
+        frame.push(u8::try_from(pass.len()).map_err(|_| "password too long")?);
+        frame.extend_from_slice(pass.as_bytes());
+        stream
+            .write_all(&frame)
+            .map_err(|error| error.to_string())?;
+        let mut verdict = [0u8; 2];
+        stream
+            .read_exact(&mut verdict)
+            .map_err(|error| error.to_string())?;
+        if verdict != [1, 0] {
+            return Err("the front refused the credentials".to_owned());
+        }
+    } else if reply[1] != 0 {
+        return Err("the front refused authentication".to_owned());
+    }
+    let host = "www.cloudflare.com";
+    let mut request = vec![5u8, 1, 0, 3, u8::try_from(host.len()).unwrap_or(0)];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&80u16.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|error| error.to_string())?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|error| error.to_string())?;
+    if head[1] != 0 {
+        return Err("the front could not reach the trace endpoint".to_owned());
+    }
+    let skip = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .map_err(|error| error.to_string())?;
+            usize::from(len[0]) + 1
+        }
+        _ => 0,
+    };
+    let mut sink = vec![0u8; skip + 2];
+    stream
+        .read_exact(&mut sink)
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(b"GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\n\r\n")
+        .map_err(|error| error.to_string())?;
+    let mut body = String::new();
+    stream
+        .take(16 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|error| error.to_string())?;
+    let (mut ip, mut country, mut warp) = (String::new(), String::new(), false);
+    for line in body.lines() {
+        if let Some(value) = line.strip_prefix("ip=") {
+            ip = value.trim().to_owned();
+        } else if let Some(value) = line.strip_prefix("loc=") {
+            country = value.trim().to_uppercase();
+        } else if let Some(value) = line.strip_prefix("warp=") {
+            warp = value.trim() == "on";
+        }
+    }
+    if ip.is_empty() || !(ip.contains('.') || ip.contains(':')) {
+        return Err("the trace response carried no exit address".to_owned());
+    }
+    Ok((ip, country, warp))
 }
 
 fn front_credentials(settings: &Settings) -> Option<(String, String)> {
