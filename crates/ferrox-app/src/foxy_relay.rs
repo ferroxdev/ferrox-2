@@ -358,12 +358,15 @@ fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &
 fn encode_into(text: &str, out: &mut String) {
     const fn unreserved() -> [bool; 256] {
         let mut table = [false; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            table[byte] = (byte >= b'0' as usize && byte <= b'9' as usize)
-                || (byte >= b'A' as usize && byte <= b'Z' as usize)
-                || (byte >= b'a' as usize && byte <= b'z' as usize)
-                || matches!(byte, 0x2d | 0x2e | 0x5f | 0x7e);
+        let mut byte = 0u8;
+        loop {
+            table[byte as usize] = matches!(
+                byte,
+                b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~'
+            );
+            if byte == u8::MAX {
+                break;
+            }
             byte += 1;
         }
         table
