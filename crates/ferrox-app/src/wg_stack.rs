@@ -2904,6 +2904,18 @@ pub(crate) fn resolve_over_tunnel(
     host: &str,
     port: u16,
 ) -> Option<SocketAddr> {
+    resolve_over_tunnel_within(config, to_tunnel, routes, servers, host, port, DNS_TIMEOUT)
+}
+
+pub(crate) fn resolve_over_tunnel_within(
+    config: &DeviceConfig,
+    to_tunnel: &ToTunnel,
+    routes: &UdpRoutes,
+    servers: &[IpAddr],
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<SocketAddr> {
     if host.parse::<IpAddr>().is_ok() {
         return crate::proxy::resolve_endpoint(host, port);
     }
@@ -2930,7 +2942,8 @@ pub(crate) fn resolve_over_tunnel(
             {
                 continue;
             }
-            if let Some(ip) = query_tunnel(to_tunnel, routes, source, *server, &name, qtype)
+            if let Some(ip) =
+                query_tunnel(to_tunnel, routes, source, *server, &name, qtype, timeout)
                 && family == ip.is_ipv4()
             {
                 return Some(SocketAddr::new(ip, port));
@@ -2950,6 +2963,7 @@ fn query_tunnel(
     server: IpAddr,
     name: &[u8],
     qtype: u16,
+    timeout: Duration,
 ) -> Option<IpAddr> {
     let id = NEXT_DNS_PORT.fetch_add(1, Ordering::Relaxed);
     let query = ferrox_core::dns::build_query(id, name, qtype, None)?;
@@ -2969,7 +2983,7 @@ fn query_tunnel(
     };
     let sent = udp_datagram(&datagram, &mut packet) && to_tunnel.send(packet).is_ok();
     let answer = if sent {
-        let deadline = StdInstant::now() + DNS_TIMEOUT;
+        let deadline = StdInstant::now() + timeout.min(DNS_TIMEOUT);
         loop {
             let Some(left) = deadline.checked_duration_since(StdInstant::now()) else {
                 break None;

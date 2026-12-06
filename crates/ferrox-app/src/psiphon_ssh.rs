@@ -1046,7 +1046,7 @@ fn random_bytes(pattern: &str, limit: usize) -> Option<Vec<u8>> {
                 ByteAtom::Byte(byte)
             }
         };
-        let (low, high, next) = quantifier(&chars, at);
+        let (low, high, next) = quantifier(&chars, at)?;
         at = next;
         let span = u32::from(high.saturating_sub(low)) + 1;
         let count = if span == 1 {
@@ -1057,23 +1057,7 @@ fn random_bytes(pattern: &str, limit: usize) -> Option<Vec<u8>> {
         for _ in 0..count {
             match &atom {
                 ByteAtom::Byte(byte) => out.push(*byte),
-                ByteAtom::Class(ranges) => {
-                    let width: u16 = ranges
-                        .iter()
-                        .map(|(low, high)| u16::from(high - low) + 1)
-                        .sum();
-                    let mut pick = u16::from_be_bytes(dial_random::<2>()) % width;
-                    let mut byte = 0u8;
-                    for (low, high) in ranges {
-                        let span = u16::from(high - low) + 1;
-                        if pick < span {
-                            byte = low + u8::try_from(pick).unwrap_or(0);
-                            break;
-                        }
-                        pick -= span;
-                    }
-                    out.push(byte);
-                }
+                ByteAtom::Class(ranges) => out.push(class_byte(ranges)?),
             }
         }
         if out.len() > limit {
@@ -1081,6 +1065,24 @@ fn random_bytes(pattern: &str, limit: usize) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn class_byte(ranges: &[(u8, u8)]) -> Option<u8> {
+    let width = ranges.iter().try_fold(0u64, |total, &(low, high)| {
+        total.checked_add(u64::from(high - low) + 1)
+    })?;
+    if width == 0 {
+        return None;
+    }
+    let mut pick = u64::from_be_bytes(dial_random::<8>()) % width;
+    for &(low, high) in ranges {
+        let span = u64::from(high - low) + 1;
+        if pick < span {
+            return Some(low + u8::try_from(pick).ok()?);
+        }
+        pick -= span;
+    }
+    None
 }
 
 enum ByteAtom {
@@ -1196,7 +1198,7 @@ pub(crate) fn random_hostname(pattern: &str) -> Option<String> {
             }
             _ => return None,
         };
-        let (low, high, next) = quantifier(&chars, at);
+        let (low, high, next) = quantifier(&chars, at)?;
         at = next;
         let span = u32::from(high.saturating_sub(low)) + 1;
         let count = if span == 1 {
@@ -1207,23 +1209,7 @@ pub(crate) fn random_hostname(pattern: &str) -> Option<String> {
         for _ in 0..count {
             match &atom {
                 Atom::Literal(literal) => out.push(*literal),
-                Atom::Class(ranges) => {
-                    let width: u16 = ranges
-                        .iter()
-                        .map(|(low, high)| u16::from(high - low) + 1)
-                        .sum();
-                    let mut pick = u16::from_be_bytes(dial_random::<2>()) % width;
-                    let mut byte = b'?';
-                    for (low, high) in ranges {
-                        let span = u16::from(high - low) + 1;
-                        if pick < span {
-                            byte = low + u8::try_from(pick).unwrap_or(0);
-                            break;
-                        }
-                        pick -= span;
-                    }
-                    out.push(char::from(byte));
-                }
+                Atom::Class(ranges) => out.push(char::from(class_byte(ranges)?)),
             }
         }
         if out.len() > 253 {
@@ -1266,11 +1252,24 @@ fn char_byte(character: char) -> Option<u8> {
     (byte.is_ascii_alphanumeric() || byte == b'-').then_some(byte)
 }
 
-fn quantifier(chars: &[char], at: usize) -> (u16, u16, usize) {
+fn repetition(text: &str, default: u16) -> Option<u16> {
+    if text.is_empty() {
+        return Some(default);
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(default);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|count| *count <= 32)
+        .map(|count| count as u16)
+}
+
+fn quantifier(chars: &[char], at: usize) -> Option<(u16, u16, usize)> {
     match chars.get(at) {
-        Some('?') => (0, 1, at + 1),
-        Some('*') => (0, 8, at + 1),
-        Some('+') => (1, 8, at + 1),
+        Some('?') => Some((0, 1, at + 1)),
+        Some('*') => Some((0, 8, at + 1)),
+        Some('+') => Some((1, 8, at + 1)),
         Some('{') => {
             let mut end = at + 1;
             while end < chars.len() && chars[end] != '}' {
@@ -1278,16 +1277,17 @@ fn quantifier(chars: &[char], at: usize) -> (u16, u16, usize) {
             }
             let body: String = chars[at + 1..end.min(chars.len())].iter().collect();
             let next = (end + 1).min(chars.len());
-            if let Some((low, high)) = body.split_once(',') {
-                let low = low.parse::<u16>().unwrap_or(1).min(32);
-                let high = high.parse::<u16>().unwrap_or(low).clamp(low, 32);
-                (low, high, next)
+            let (low, high) = if let Some((low, high)) = body.split_once(',') {
+                let low = repetition(low, 1)?;
+                let high = repetition(high, low)?;
+                (low, high.max(low))
             } else {
-                let count = body.parse::<u16>().unwrap_or(1).min(32);
-                (count, count, next)
-            }
+                let count = repetition(&body, 1)?;
+                (count, count)
+            };
+            Some((low, high, next))
         }
-        _ => (1, 1, at),
+        _ => Some((1, 1, at)),
     }
 }
 
@@ -1539,9 +1539,10 @@ impl Proxy {
             2 if auth => {
                 let user = self.user.as_bytes();
                 let pass = self.pass.as_bytes();
+                let (user_len, pass_len) = socks5_credential_lengths(user, pass)?;
                 let version = [1u8];
-                let user_len = [u8::try_from(user.len()).unwrap_or(u8::MAX)];
-                let pass_len = [u8::try_from(pass.len()).unwrap_or(u8::MAX)];
+                let user_len = [user_len];
+                let pass_len = [pass_len];
                 let parts: [&[u8]; 5] = [&version, &user_len, user, &pass_len, pass];
                 write_all_parts_until::<5>(stream, deadline, &parts)
                     .map_err(|error| format!("psiphon: upstream proxy auth: {error}"))?;
@@ -1794,6 +1795,14 @@ fn web_handshake_address(address: &IpAddr, port: u16, query: &str) -> (String, S
     (address, request)
 }
 
+fn socks5_credential_lengths(user: &[u8], pass: &[u8]) -> Result<(u8, u8), String> {
+    let user_len = u8::try_from(user.len())
+        .map_err(|_| "psiphon: upstream proxy username is too long".to_owned())?;
+    let pass_len = u8::try_from(pass.len())
+        .map_err(|_| "psiphon: upstream proxy password is too long".to_owned())?;
+    Ok((user_len, pass_len))
+}
+
 fn authority_host(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -1905,6 +1914,7 @@ struct Recv {
     eof: bool,
     closed: bool,
     pending_adjust: u64,
+    overage: u64,
     local_window: u64,
     queued: u64,
 }
@@ -2533,6 +2543,7 @@ impl Session {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: u64::from(channel_window),
                 queued: 0,
             }),
@@ -3147,11 +3158,7 @@ impl Channel {
                 }
                 recv.pending_adjust += (end - start) as u64;
                 recv.queued = recv.queued.saturating_sub((end - start) as u64);
-                if recv.pending_adjust >= adjust_at {
-                    adjust += recv.pending_adjust;
-                    recv.local_window += recv.pending_adjust;
-                    recv.pending_adjust = 0;
-                }
+                adjust += release_credit(&mut recv, adjust_at);
                 break recv.chunks.pop_front();
             }
         };
@@ -3302,6 +3309,18 @@ impl Channel {
     }
 }
 
+fn release_credit(recv: &mut Recv, adjust_at: u64) -> u64 {
+    if recv.pending_adjust < adjust_at {
+        return 0;
+    }
+    let settled = recv.pending_adjust.min(recv.overage);
+    recv.overage -= settled;
+    let granted = recv.pending_adjust - settled;
+    recv.local_window += granted;
+    recv.pending_adjust = 0;
+    granted
+}
+
 /// Take queued payloads and the window credit they release, leaving empty buffers for recycling.
 fn take_batch(
     recv: &mut Recv,
@@ -3324,11 +3343,7 @@ fn take_batch(
         recv.pending_adjust += take;
         recv.queued = recv.queued.saturating_sub(take);
         bytes += take;
-        if recv.pending_adjust >= adjust_at {
-            adjust += recv.pending_adjust;
-            recv.local_window += recv.pending_adjust;
-            recv.pending_adjust = 0;
-        }
+        adjust += release_credit(recv, adjust_at);
         batch.push(ChannelChunk {
             buffer: chunk.buffer,
             start: chunk.start,
@@ -3359,11 +3374,7 @@ impl Read for Channel {
                     let taken = u64::try_from(take).unwrap_or(0);
                     recv.pending_adjust += taken;
                     recv.queued = recv.queued.saturating_sub(taken);
-                    if recv.pending_adjust >= adjust_at {
-                        adjust += recv.pending_adjust;
-                        recv.local_window += recv.pending_adjust;
-                        recv.pending_adjust = 0;
-                    }
+                    adjust += release_credit(&mut recv, adjust_at);
                     if spent {
                         let chunk = recv.chunks.pop_front().unwrap_or_else(|| {
                             unreachable!("the front chunk is the one just named")
@@ -4899,7 +4910,17 @@ fn kex(
             None => return Err("psiphon ssh empty packet".to_owned()),
         }
     };
-    let host_key_algorithm = parse_kexinit(reply.raw(), expected_host_key)?;
+    let client_host = host_key.split(',').next().unwrap_or_default();
+    let parsed = parse_kexinit(
+        reply.raw(),
+        expected_host_key,
+        kex_name,
+        client_host.as_bytes(),
+    )?;
+    if parsed.discard_guess {
+        recv(reader).map_err(|error| format!("psiphon ssh discard kex guess: {error}"))?;
+    }
+    let host_key_algorithm = parsed.host_key;
     if !matches!(
         host_key_algorithm.as_str(),
         "rsa-sha2-256" | "rsa-sha2-512" | "ssh-rsa" | "ssh-ed25519"
@@ -5010,7 +5031,17 @@ fn kex(
     })
 }
 
-fn parse_kexinit(packet: &[u8], expected_host_key: &[u8]) -> Result<String, String> {
+struct KexInit {
+    host_key: String,
+    discard_guess: bool,
+}
+
+fn parse_kexinit(
+    packet: &[u8],
+    expected_host_key: &[u8],
+    client_kex: &str,
+    client_host_key: &[u8],
+) -> Result<KexInit, String> {
     let mut at = 17;
     let kex = take_str_ok(packet, &mut at)?;
     let host_key = take_str_ok(packet, &mut at)?;
@@ -5023,6 +5054,17 @@ fn parse_kexinit(packet: &[u8], expected_host_key: &[u8]) -> Result<String, Stri
     for _ in 0..2 {
         take_str_ok(packet, &mut at)?;
     }
+    let follows = *packet
+        .get(at)
+        .ok_or_else(|| "psiphon ssh kexinit has no guess flag".to_owned())?
+        != 0;
+    at += 1;
+    let reserved_end = at
+        .checked_add(4)
+        .ok_or_else(|| "psiphon ssh kexinit is truncated".to_owned())?;
+    packet
+        .get(at..reserved_end)
+        .ok_or_else(|| "psiphon ssh kexinit is truncated".to_owned())?;
     if !kex
         .split(|byte| *byte == b',')
         .any(|name| name == b"curve25519-sha256" || name == b"curve25519-sha256@libssh.org")
@@ -5053,7 +5095,17 @@ fn parse_kexinit(packet: &[u8], expected_host_key: &[u8]) -> Result<String, Stri
             .split(|byte| *byte == b',')
             .any(|name| name == client.as_bytes())
         {
-            return Ok((*client).to_owned());
+            let server_kex = kex.split(|byte| *byte == b',').next().unwrap_or_default();
+            let server_host = host_key
+                .split(|byte| *byte == b',')
+                .next()
+                .unwrap_or_default();
+            let client_kex = client_kex.split(',').next().unwrap_or_default().as_bytes();
+            return Ok(KexInit {
+                host_key: (*client).to_owned(),
+                discard_guess: follows
+                    && (server_kex != client_kex || server_host != client_host_key),
+            });
         }
     }
     Err("psiphon ssh server offers no supported host key".to_owned())
@@ -5711,10 +5763,11 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
     if chunked {
         return decode_chunked(body);
     }
-    Ok(match length {
-        Some(length) if length <= body.len() => body[..length].to_vec(),
-        _ => body.to_vec(),
-    })
+    match length {
+        Some(length) if length <= body.len() => Ok(body[..length].to_vec()),
+        Some(_) => Err("psiphon web api: the response body is shorter than its length".to_owned()),
+        None => Ok(body.to_vec()),
+    }
 }
 
 fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
@@ -6034,8 +6087,10 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 state.fail("psiphon ssh peer exceeded the channel window");
                 return Dispatch::Recycle(packet.buffer);
             }
-            recv.local_window = recv.local_window.saturating_sub(data_len as u64);
-            recv.queued += data_len as u64;
+            let admitted = data_len as u64;
+            recv.overage += admitted.saturating_sub(recv.local_window);
+            recv.local_window = recv.local_window.saturating_sub(admitted);
+            recv.queued += admitted;
             let was_empty = recv.chunks.is_empty();
             let chunk = if let Some(compact) = compact {
                 recycle(&state.pool, packet.buffer);
@@ -6311,6 +6366,7 @@ fn test_channel_with_window(payloads: &[&[u8]], window: u32) -> Channel {
             eof: false,
             closed: false,
             pending_adjust: 0,
+            overage: 0,
             local_window: u64::from(DEFAULT_CHANNEL_WINDOW),
             queued: 0,
         }),
@@ -6363,6 +6419,43 @@ mod tests {
         });
         assert_eq!(counts.allocs, 1, "the name lists fill the one allocation");
         assert_eq!(counts.bytes, payload.len(), "no spare room is requested");
+    }
+
+    #[test]
+    fn a_wrong_optimistic_kex_guess_is_discarded() {
+        let kexinit = |kex: &str, host: &str, follows: bool| {
+            let mut out = vec![MSG_KEXINIT];
+            out.extend_from_slice(&[0u8; 16]);
+            for list in [
+                kex,
+                host,
+                "aes128-ctr",
+                "aes128-ctr",
+                "hmac-sha2-256",
+                "hmac-sha2-256",
+                "none",
+                "none",
+                "",
+                "",
+            ] {
+                put_name_list(&mut out, list.as_bytes());
+            }
+            out.push(u8::from(follows));
+            out.extend_from_slice(&[0u8; 4]);
+            out
+        };
+        let expected = b"\0\0\0\x0bssh-ed25519";
+        let mismatch = kexinit("curve25519-sha256", "ssh-ed25519", true);
+        let parsed = parse_kexinit(&mismatch, expected, "curve25519-sha256", b"rsa-sha2-256")
+            .expect("the server's first host key differs from the client's");
+        assert_eq!(parsed.host_key, "ssh-ed25519");
+        assert!(parsed.discard_guess);
+        let rsa = b"\0\0\0\x07ssh-rsa";
+        let right = kexinit("curve25519-sha256", "rsa-sha2-256,ssh-ed25519", true);
+        let parsed = parse_kexinit(&right, rsa, "curve25519-sha256", b"rsa-sha2-256")
+            .expect("the first host key matches");
+        assert_eq!(parsed.host_key, "rsa-sha2-256");
+        assert!(!parsed.discard_guess);
     }
 
     /// The handshake names are borrowed, whether configured or defaulted, so no handshake clones four strings.
@@ -7051,6 +7144,7 @@ mod tests {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: u64::from(DEFAULT_CHANNEL_WINDOW),
                 queued: 0,
             }),
@@ -7145,6 +7239,7 @@ mod tests {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: u64::from(DEFAULT_CHANNEL_WINDOW),
                 queued: 0,
             }),
@@ -7222,6 +7317,7 @@ mod tests {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: u64::from(DEFAULT_CHANNEL_WINDOW),
                 queued: 0,
             }),
@@ -7325,6 +7421,7 @@ mod tests {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: u64::from(DEFAULT_CHANNEL_WINDOW),
                 queued: 0,
             }),
@@ -7481,6 +7578,7 @@ mod tests {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: u64::from(DEFAULT_CHANNEL_WINDOW),
                 queued: 0,
             }),
@@ -7520,6 +7618,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_data_packet_past_the_window_keeps_the_channel_within_the_allowance() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let peer = TcpStream::connect(listener.local_addr().expect("address")).expect("peer");
@@ -7571,6 +7670,7 @@ mod tests {
                 eof: false,
                 closed: false,
                 pending_adjust: 0,
+                overage: 0,
                 local_window: 1024,
                 queued: 0,
             }),
@@ -7601,6 +7701,14 @@ mod tests {
         assert_eq!(queued.queued, 2048);
         assert_eq!(queued.chunks.len(), 1);
         drop(queued);
+        let mut channel = test_channel(Arc::clone(&inner), Arc::clone(&state));
+        let mut out = vec![0u8; 2048];
+        assert_eq!(channel.read(&mut out).expect("read"), out.len());
+        assert_eq!(
+            lock(&state.recv).local_window,
+            1024,
+            "credit returned cannot exceed the configured window"
+        );
         let payload = vec![b'x'; 34000];
         let mut packet = vec![MSG_CHANNEL_DATA];
         put_u32(&mut packet, 1);
@@ -7799,6 +7907,38 @@ mod tests {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         );
         assert!(random_hostname(r"(a|b)+").is_none());
+    }
+
+    #[test]
+    fn socks5_credentials_must_fit_one_length_byte() {
+        assert_eq!(
+            socks5_credential_lengths(b"user", b"pass").expect("fits"),
+            (4, 4)
+        );
+        assert!(socks5_credential_lengths(&[b'u'; 256], b"pass").is_err());
+        assert!(socks5_credential_lengths(b"user", &[b'p'; 256]).is_err());
+    }
+
+    #[test]
+    fn a_repetition_past_the_generator_limit_is_refused() {
+        assert!(random_hostname(r"a{33}\.example").is_none());
+        assert!(random_bytes(r"a{33}\.example", 253).is_none());
+        assert!(random_hostname(r"a{99999999999999999999}\.example").is_none());
+        assert!(random_hostname(r"a{1,99999999999999999999}\.example").is_none());
+        let name = random_hostname(r"a{32}\.example").expect("host name");
+        assert_eq!(name, format!("{}.example", "a".repeat(32)));
+    }
+
+    #[test]
+    fn an_overlapping_class_width_cannot_wrap_or_panic() {
+        let mut bytes = String::from("[");
+        bytes.push_str(&r"\x00-\xff".repeat(256));
+        bytes.push(']');
+        assert!(random_bytes(&bytes, 253).is_some());
+        let mut host = String::from("[");
+        host.push_str(&"a-b".repeat(32_768));
+        host.push(']');
+        assert!(random_hostname(&host).is_some());
     }
 
     /// A provider that disables every named hello gets the reference's unshaped fallback, not the one it disabled.
@@ -8224,6 +8364,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         assert_eq!(http_response_body(chunked).expect("chunked body"), b"hello");
         assert!(http_response_body(b"HTTP/1.1 403 Forbidden\r\n\r\n").is_err());
+        assert!(
+            http_response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello").is_err(),
+            "a short fixed-length body is not complete"
+        );
     }
 
     #[test]

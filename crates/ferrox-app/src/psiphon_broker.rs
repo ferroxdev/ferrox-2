@@ -687,13 +687,7 @@ impl Client {
                 response.kind
             ));
         }
-        match take_field(response.value, 1) {
-            None => Ok(Vec::new()),
-            Some(Value::Bytes(bytes)) => Ok(bytes),
-            Some(_) => {
-                Err("psiphon broker: relayed packet response field 1 is not bytes".to_owned())
-            }
-        }
+        relay_reply_packet(response.value)
     }
 
     /// Wrap a record in a session round trip, establishing the session with
@@ -1046,6 +1040,15 @@ fn validate_offer_version(offer: &Offer, use_media_streams: bool) -> Result<(), 
             offer.protocol_version
         ));
     }
+    if offer.connection_id.len() != 32 {
+        return Err("psiphon broker: matched offer has no 32-byte connection ID".to_owned());
+    }
+    if offer.answer_sdp.is_empty() {
+        return Err("psiphon broker: matched offer has no answer SDP".to_owned());
+    }
+    if offer.relay_packet_to_server.is_empty() {
+        return Err("psiphon broker: matched offer has no relay packet".to_owned());
+    }
     Ok(())
 }
 
@@ -1259,6 +1262,17 @@ fn take_field(value: Value, key: u64) -> Option<Value> {
         })
 }
 
+fn relay_reply_packet(value: Value) -> Result<Vec<u8>, String> {
+    if !matches!(&value, Value::Map(_)) {
+        return Err("psiphon broker: relayed packet response is not a map".to_owned());
+    }
+    match take_field(value, 1) {
+        None => Ok(Vec::new()),
+        Some(Value::Bytes(bytes)) => Ok(bytes),
+        Some(_) => Err("psiphon broker: relayed packet response field 1 is not bytes".to_owned()),
+    }
+}
+
 fn decode_record(payload: &[u8]) -> Result<Record, String> {
     if payload.len() < 3 || payload[0] != RECORD_VERSION {
         return Err("psiphon broker: bad record preamble".to_owned());
@@ -1320,7 +1334,11 @@ fn get_uvarint(bytes: &[u8]) -> Option<(u64, &[u8])> {
         if shift >= 64 {
             return None;
         }
-        value |= u64::from(byte & 0x7f) << shift;
+        let payload = byte & 0x7f;
+        if shift == 63 && payload > 1 {
+            return None;
+        }
+        value |= u64::from(payload) << shift;
         if byte & 0x80 == 0 {
             return Some((value, &bytes[index + 1..]));
         }
@@ -1503,10 +1521,13 @@ fn decode_depth(bytes: &[u8], depth: usize) -> Option<(Value, usize)> {
 
 /// Decode an SSH global request body into the packet the broker must relay.
 pub(crate) fn relay_request_packet(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let (value, _) =
+    let (value, consumed) =
         decode(payload).ok_or_else(|| "psiphon broker: relay request is not CBOR".to_owned())?;
+    if consumed != payload.len() {
+        return Err("psiphon broker: relay request has trailing CBOR".to_owned());
+    }
     let Value::Map(entries) = value else {
-        return Ok(Vec::new());
+        return Err("psiphon broker: relay request is not a map".to_owned());
     };
     for (key, value) in entries {
         if key == Value::UInt(1) {
@@ -1669,6 +1690,16 @@ mod tests {
         over.push(0);
         assert_eq!(get_uvarint(&over).map(|(seen, _)| seen), None);
         assert_eq!(reference_uvarint(&over).map(|(seen, _)| seen), None);
+        let mut overflowing = vec![0xffu8; 9];
+        overflowing.push(0x02);
+        assert_eq!(
+            get_uvarint(&overflowing).map(|(seen, _)| seen),
+            None,
+            "only one bit fits in the tenth octet"
+        );
+        let mut maximum = vec![0xffu8; 9];
+        maximum.push(0x01);
+        assert_eq!(get_uvarint(&maximum).map(|(seen, _)| seen), Some(u64::MAX));
         // Every byte value at a one-, two- and seven-octet terminator, against the loop.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..20_000 {
@@ -2106,6 +2137,7 @@ mod tests {
                         Value::UInt(5),
                         Value::Map(vec![(Value::UInt(2), Value::Text("answer".to_owned()))]),
                     ),
+                    (Value::UInt(6), Value::Bytes(vec![8; 8])),
                 ]),
             )?;
             let round_trip = record(
@@ -2157,6 +2189,7 @@ mod tests {
             .unwrap();
         assert_eq!(offer.answer_sdp, "answer");
         assert_eq!(offer.connection_id, vec![4; 32]);
+        assert_eq!(offer.relay_packet_to_server, vec![8; 8]);
         assert_eq!(offer.protocol_version, 2);
     }
 
@@ -2166,10 +2199,10 @@ mod tests {
             limited: false,
             no_match: false,
             must_upgrade: false,
-            connection_id: Vec::new(),
+            connection_id: vec![4; 32],
             protocol_version: 1,
-            answer_sdp: String::new(),
-            relay_packet_to_server: Vec::new(),
+            answer_sdp: "answer".to_owned(),
+            relay_packet_to_server: vec![8; 8],
         };
         assert!(validate_offer_version(&offer, false).is_ok());
         assert!(validate_offer_version(&offer, true).is_err());
@@ -2277,5 +2310,55 @@ mod tests {
             )])))
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_relay_request_needs_one_complete_map() {
+        assert!(
+            relay_request_packet(&encode(&Value::Array(vec![Value::UInt(1)]))).is_err(),
+            "an array is not a relay request"
+        );
+        let mut trailing = encode(&Value::Map(vec![(
+            Value::UInt(1),
+            Value::Bytes(vec![7; 4]),
+        )]));
+        trailing.extend_from_slice(&encode(&Value::UInt(2)));
+        assert!(
+            relay_request_packet(&trailing).is_err(),
+            "a second CBOR item is not part of the request"
+        );
+    }
+
+    #[test]
+    fn a_relay_reply_needs_a_map_before_its_packet_field() {
+        assert!(relay_reply_packet(Value::Array(Vec::new())).is_err());
+        assert_eq!(
+            relay_reply_packet(Value::Map(Vec::new())).expect("empty reply"),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn a_matched_offer_needs_its_connection_fields() {
+        let mut offer = Offer {
+            limited: false,
+            no_match: false,
+            must_upgrade: false,
+            connection_id: vec![4; 32],
+            protocol_version: 2,
+            answer_sdp: "answer".to_owned(),
+            relay_packet_to_server: vec![8; 8],
+        };
+        assert!(validate_offer_version(&offer, false).is_ok());
+        offer.connection_id.truncate(31);
+        assert!(validate_offer_version(&offer, false).is_err());
+        offer.connection_id = vec![4; 32];
+        offer.answer_sdp.clear();
+        assert!(validate_offer_version(&offer, false).is_err());
+        offer.answer_sdp = "answer".to_owned();
+        offer.relay_packet_to_server.clear();
+        assert!(validate_offer_version(&offer, false).is_err());
+        offer.limited = true;
+        assert!(validate_offer_version(&offer, false).is_ok());
     }
 }

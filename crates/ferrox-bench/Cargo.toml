@@ -20,10 +20,8 @@ ring = "0.17"
 # Only the `TLS` arm's fixture: a key and certificate minted at run time so no private key
 # is ever checked in. The harness is `publish = false`, so nothing shipped carries it.
 rcgen = "0.14"
-
-[dev-dependencies]
-# The fixture's own checker reads the minted certificate the way the references do: through
-# the verifier that refuses a CN-only certificate. Both are already in the graph under `rustls`.
+# The fixture reuses a pair only after the verifier the references use accepts it: both are
+# already in the graph under `rustls`.
 rustls-pki-types = "1"
 rustls-webpki = "0.103"
 

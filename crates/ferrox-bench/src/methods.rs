@@ -57,7 +57,7 @@ pub fn table() -> String {
     );
     let _ = writeln!(
         s,
-        "| 9 | `WireGuard` / MASQUE (H2+H3), `Hysteria2`, Aether (`ZeroNet` WARP paths) | planned: after `XHTTP` | loopback tunnel benchmark per protocol vs pinned comparators |"
+        "| 9 | `WireGuard` / MASQUE CONNECT-UDP (H1/H2c) / Aether (`ZeroNet` WARP paths), `Hysteria2` | implemented: Ferrox WireGuard, WARP MASQUE CONNECT-UDP over H1/H2c, and the Aether WARP server rows; planned: Hysteria2 | loopback tunnel benchmark per protocol vs pinned comparators |"
     );
     let _ = writeln!(
         s,
@@ -123,6 +123,27 @@ mod tests {
             ),
             Support::UnsafeRequiresOptIn { .. }
         ));
+    }
+
+    #[test]
+    fn row_nine_separates_implemented_wireguard_and_masque() {
+        let table = super::table();
+        let row = table
+            .lines()
+            .find(|line| line.starts_with("| 9 |"))
+            .expect("row 9");
+        assert!(
+            row.contains("WireGuard") && row.contains("implemented"),
+            "the pinned matrix already runs Ferrox WireGuard: {row}"
+        );
+        assert!(
+            row.contains("MASQUE") && row.contains("implemented"),
+            "the pinned matrix already runs WARP MASQUE: {row}"
+        );
+        assert!(
+            !row.contains("planned: after `XHTTP`"),
+            "implemented paths are not planned: {row}"
+        );
     }
 
     #[test]

@@ -238,9 +238,12 @@ fn apply_env_port(name: &str, strict: bool, value: &mut u16, set: &mut bool) {
 }
 
 fn apply_env_ports(options: &mut Options) {
+    if options.action == Action::Tun {
+        return;
+    }
     let strict = matches!(
         options.action,
-        Action::Up | Action::Serve | Action::Tun | Action::Supervise
+        Action::Up | Action::Serve | Action::Supervise
     );
     apply_env_port(
         "FOXY_SOCKS_PORT",
@@ -267,11 +270,15 @@ pub fn die(message: &str) -> ! {
     exit(1)
 }
 
+fn value_after(args: &[String], index: usize) -> Option<&str> {
+    args.get(index + 1)
+        .filter(|value| !(value.starts_with("--") || matches!(value.as_str(), "-h" | "-V" | "-?")))
+        .map(String::as_str)
+}
+
 fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str {
-    args.get(index + 1).map_or_else(
-        || die(&format!("--{flag} wants {hint}; nothing was started.")),
-        String::as_str,
-    )
+    value_after(args, index)
+        .unwrap_or_else(|| die(&format!("--{flag} wants {hint}; nothing was started.")))
 }
 
 fn digits(args: &[String], index: usize, flag: &str, hint: &str, minimum: u64) -> String {
@@ -1161,7 +1168,7 @@ pub fn parse() -> Options {
     }
     if options.instance.is_some() && (options.vpn || options.vpn_proxy) {
         die(
-            "the TUN device and the system proxy are machine-wide: run the instance without --vpn or --vpn-proxy and point the app at its fronts, or capture the host on the unnamed lane; nothing was started.",
+            "the TUN device is machine-wide and the system proxy covers the current user: run the instance without --vpn or --vpn-proxy and point the app at its fronts, or capture the host on the unnamed lane; nothing was started.",
         );
     }
     apply_env_ports(&mut options);
@@ -1305,4 +1312,18 @@ vpn (whole-device capture; needs root or Administrator)
   -V, --version          print the release binary's version"
     );
     exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::value_after;
+
+    #[test]
+    fn a_value_may_start_with_one_dash_but_not_with_a_flag() {
+        let args = |value: &str| vec!["ferrox-cli".to_owned(), value.to_owned()];
+        assert_eq!(value_after(&args("-1"), 0), Some("-1"));
+        assert_eq!(value_after(&args("-secret"), 0), Some("-secret"));
+        assert_eq!(value_after(&args("--vpn"), 0), None);
+        assert_eq!(value_after(&args("-h"), 0), None);
+    }
 }

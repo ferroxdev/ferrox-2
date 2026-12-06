@@ -6,7 +6,7 @@ use ferrox_core::mux::{
 };
 
 use crate::count;
-use crate::framing::{Row, best_of, timed_row};
+use crate::framing::{Row, paired, timed_row};
 
 const ITERS: u64 = 200_000;
 
@@ -283,11 +283,12 @@ fn encode_row(label: &str, out: &Outgoing<'_>, data: &[u8]) -> Row {
         let n = previous_encode(out, data, std::hint::black_box(&mut was_buf));
         std::hint::black_box(n)
     };
+    let (base, ours) = paired(ITERS, &mut base, &mut ours);
     Row {
         name: format!("mux encode, {label}"),
         bytes,
-        ours: best_of(ITERS, &mut ours),
-        base: best_of(ITERS, &mut base),
+        ours,
+        base,
         remeasured: false,
     }
 }

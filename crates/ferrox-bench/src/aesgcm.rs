@@ -380,8 +380,9 @@ pub(crate) fn report(rows: &[Row], windows: &[Window], engine_backend: &str) -> 
          crate, so those rows price the dispatch against the crate it calls; at 128 and\n\
          below the fused engine runs with its two passes separate so the AES and\n\
          carry-less-multiply pipes overlap on a message already in cache. Every row\n\
-         asserts equal ciphertext and equal tag *before* either side is timed, and the\n\
-         rows go to the same 0.95x bar as gates 3, 4, 7 and 8.\n\
+         asserts equal ciphertext and equal tag *before* either side is timed; the\n\
+         in-place rows go to the same 0.95x bar as gates 3, 4, 7 and 8, while\n\
+         source-seal rows are reported only.\n\
          \n\
          | | |\n\
          | --- | --- |\n\
@@ -441,4 +442,15 @@ pub(crate) fn report(rows: &[Row], windows: &[Window], engine_backend: &str) -> 
         out.push_str(&crate::framing::confirmation_note(rows.iter()));
     }
     out
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_says_source_seal_rows_are_reported_only() {
+        let text = report(&[], &[], "native");
+        assert!(text.contains("in-place rows"));
+        assert!(text.contains("source-seal rows are reported only"));
+    }
 }

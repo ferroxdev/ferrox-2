@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use crate::args::die;
 use crate::config::{Ports, front_listeners, fronts, port_of};
-use crate::paths::{Paths, hand_back, read_trim, read_trim_checked, secure_dir, write_private};
+use crate::paths::{
+    Paths, hand_back, read_line_checked, read_trim, read_trim_checked, secure_dir, write_private,
+};
 
 fn bin_name() -> &'static str {
     if cfg!(windows) {
@@ -304,11 +306,28 @@ pub fn kill(paths: &Paths, pid: u32) -> Result<(), String> {
 
 /// Hold the per-lane lifecycle lock across config writes, the running check, replacement and pid
 /// publication, so two `up` calls cannot race to publish the same pid file.
+#[cfg(unix)]
+fn config_dir_is_private(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode().trailing_zeros() >= 6)
+}
+
+#[cfg(not(unix))]
+fn config_dir_is_private(_path: &Path) -> bool {
+    true
+}
+
 pub fn lock(paths: &Paths) -> Result<File, String> {
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
     secure_dir(&paths.state_dir)
         .map_err(|error| format!("cannot create the state dir: {error}"))?;
+    if !config_dir_is_private(&paths.conf_dir) {
+        return Err(format!(
+            "{} is readable by other accounts; point FERROX_CONF_DIR at a private directory instead; nothing was started.",
+            paths.conf_dir.display()
+        ));
+    }
     let path = paths.pid_file.with_extension("lock");
     let file = OpenOptions::new()
         .create(true)
@@ -423,7 +442,8 @@ pub fn forget_user_config(paths: &Paths) {
 }
 
 pub fn user_config(paths: &Paths) -> Option<PathBuf> {
-    read_trim(&config_marker(paths))
+    read_line_checked(&config_marker(paths))
+        .ok()
         .filter(|text| !text.is_empty())
         .map(PathBuf::from)
 }
@@ -859,12 +879,12 @@ pub fn wait_fronts(list: &str, ports: Ports, paths: &Paths) -> bool {
         let mut listener = Listener::new(listen, port);
         let mut opened = false;
         for _ in 0..90 {
+            if !running(paths) {
+                return false;
+            }
             if port_open(&listener.addresses()) {
                 opened = true;
                 break;
-            }
-            if !running(paths) {
-                return false;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -994,6 +1014,62 @@ mod tests {
         drop(probe);
         drop(held);
         assert!(free_within(&port_lock_path(&two)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_config_marker_preserves_a_trailing_space_in_the_path() {
+        let root = std::env::temp_dir().join(format!("ferrox-config-space-{}", std::process::id()));
+        let mut paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));
+        paths.cfg = root.join("custom.json ");
+        remember_user_config(&paths).unwrap();
+        assert_eq!(user_config(&paths), Some(paths.cfg.clone()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_open_port_without_a_running_engine_is_not_ready() {
+        let root = std::env::temp_dir().join(format!("ferrox-no-engine-{}", std::process::id()));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &paths.cfg,
+            format!(
+                r#"{{"inbounds":[{{"protocol":"socks","listen":"127.0.0.1","port":{port}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let ports = Ports {
+            socks: port,
+            http: 0,
+            mixed: 0,
+        };
+        assert!(!wait_fronts("socks", ports, &paths));
+        drop(listener);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_shared_config_dir_is_refused_not_repermissioned() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("ferrox-shared-conf-{}", std::process::id()));
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), Some("work"));
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        std::fs::set_permissions(&paths.conf_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(lock(&paths).is_err());
+        assert_eq!(
+            std::fs::metadata(&paths.conf_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o770
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

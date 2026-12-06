@@ -540,7 +540,7 @@ fn gate_deterministic(key: &[u8; 32], nonce: &[u8; 12]) -> usize {
         &alloc_failures[..alloc_failures.len().min(10)]
     );
 
-    lengths.len()
+    lengths.iter().filter(|&&len| len > 0).count()
 }
 
 fn gate_vision_allocs(key: &[u8; 32], nonce: &[u8; 12], alloc_failures: &mut Vec<String>) {
@@ -1020,6 +1020,7 @@ fn main() {
     } else {
         Vec::new()
     };
+    println!("gate 3 timing: {} lengths", rows.len());
 
     let mut report = build_report(&declared, shapes, measured_lengths, &rows);
 
@@ -1199,6 +1200,14 @@ struct Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reported_length_count_is_the_set_gate_two_checks() {
+        let key = [0u8; 32];
+        let nonce = [0u8; 12];
+        let expected = lengths().iter().filter(|&&len| len > 0).count();
+        assert_eq!(gate_deterministic(&key, &nonce), expected);
+    }
 
     #[test]
     fn an_engine_label_may_not_walk_out_of_the_output_directory() {

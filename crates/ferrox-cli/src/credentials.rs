@@ -175,6 +175,12 @@ fn prompt(label: &str, hidden: bool) -> Result<String, String> {
 }
 
 fn save(email: &str, password: &str, paths: &Paths) -> Result<(), String> {
+    if email.contains(['\n', '\r']) || password.contains(['\n', '\r']) {
+        return Err(
+            "the account email and password cannot contain a line break; nothing was saved."
+                .to_owned(),
+        );
+    }
     let body = format!(
         "FOXY_EMAIL={}\nFOXY_PASS={}\n",
         quote(email),
@@ -248,7 +254,21 @@ pub fn login(options: &Options, paths: &Paths) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote, same_account, unquote};
+    use super::{quote, read, same_account, save, unquote};
+    use crate::paths::Paths;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-cli-creds-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |span| span.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn the_stored_quoting_round_trips_and_a_broken_line_is_refused() {
@@ -257,6 +277,32 @@ mod tests {
         }
         assert_eq!(unquote("'unterminated"), None);
         assert_eq!(unquote(r"trailing\"), None);
+    }
+
+    #[test]
+    fn a_password_with_a_line_break_is_refused_before_anything_is_written() {
+        let dir = scratch("newline");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut paths = paths;
+        paths.creds = dir.join("credentials");
+        let result = save("user@example.com", "first\nsecond", &paths);
+        assert!(result.is_err(), "{result:?}");
+        assert!(!paths.creds.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_saved_password_round_trips_through_the_file() {
+        let dir = scratch("round-trip");
+        let paths = Paths::with_dirs(dir.clone(), dir.join("state"), None);
+        let mut paths = paths;
+        paths.creds = dir.join("credentials");
+        save("user@example.com", "two words", &paths).unwrap();
+        assert_eq!(
+            read(&paths.creds),
+            ("user@example.com".to_owned(), "two words".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

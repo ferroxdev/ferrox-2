@@ -224,6 +224,12 @@ mod linux {
             if read < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if message.msg_flags & libc::MSG_TRUNC != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "datagram was truncated by the receive buffer",
+                ));
+            }
             let client = storage_address(&source).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -310,6 +316,21 @@ mod linux {
                 Ok(found) => assert_eq!(found, address),
             }
             drop(client.join().expect("client"));
+        }
+
+        #[test]
+        fn a_truncated_datagram_is_refused() {
+            let receiver = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            enable(receiver.as_raw_fd(), libc::SOL_IP, IP_RECVORIGDSTADDR)
+                .expect("original destination is requested");
+            let sender = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let address = receiver.local_addr().expect("address");
+            sender.send_to(b"0123456789", address).expect("sends");
+            let mut buf = [0u8; 4];
+            assert!(
+                receive_original(&receiver, &mut buf).is_err(),
+                "a datagram longer than the caller's buffer is not a usable packet"
+            );
         }
     }
 }

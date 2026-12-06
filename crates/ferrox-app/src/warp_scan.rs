@@ -327,7 +327,7 @@ pub(crate) fn hunt<F>(
     verify: F,
 ) -> Vec<(SocketAddr, Duration)>
 where
-    F: Fn(SocketAddr) -> Option<Duration> + Sync,
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
     hunt_with_early(candidates, Vec::new(), mode, excluded, verify)
 }
@@ -338,7 +338,7 @@ pub(crate) fn masque_hunt<F>(
     verify: F,
 ) -> Vec<(SocketAddr, Duration)>
 where
-    F: Fn(SocketAddr) -> Option<Duration> + Sync,
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
     let candidates = masque_candidates(mode);
     let fallback = candidates
@@ -357,9 +357,21 @@ fn hunt_with_early<F>(
     verify: F,
 ) -> Vec<(SocketAddr, Duration)>
 where
-    F: Fn(SocketAddr) -> Option<Duration> + Sync,
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
-    let strategy = mode.strategy();
+    hunt_with_strategy(candidates, early, mode.strategy(), excluded, verify)
+}
+
+fn hunt_with_strategy<F>(
+    candidates: Vec<SocketAddr>,
+    early: Vec<SocketAddr>,
+    strategy: Strategy,
+    excluded: &HashSet<SocketAddr>,
+    verify: F,
+) -> Vec<(SocketAddr, Duration)>
+where
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
+{
     let candidates: Vec<SocketAddr> = candidates
         .into_iter()
         .filter(|edge| !excluded.contains(edge))
@@ -416,7 +428,7 @@ where
                     let Some(edge) = edge else {
                         break;
                     };
-                    let result = verify(edge);
+                    let result = verify(edge, deadline);
                     if sender.send((edge, result)).is_err() {
                         break;
                     }
@@ -425,6 +437,7 @@ where
         }
         drop(sender);
         let mut quiet_until: Option<Instant> = None;
+        let mut successful_ips = HashSet::new();
         loop {
             let until = quiet_until.map_or(deadline, |quiet| quiet.min(deadline));
             let left = until.saturating_duration_since(Instant::now());
@@ -438,7 +451,8 @@ where
                 continue;
             };
             found.push((edge, rtt));
-            if strategy.target > 0 && found.len() >= strategy.target {
+            successful_ips.insert(edge.ip());
+            if strategy.target > 0 && successful_ips.len() >= strategy.target {
                 if strategy.quiet.is_zero() {
                     done.store(true, Ordering::Relaxed);
                     break;
@@ -512,16 +526,35 @@ pub(crate) struct LastEdge {
 const RECENT_CAP: usize = 8;
 const LAST_EDGE_CAP: usize = 64 * 1024;
 
+fn open_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 impl LastEdge {
     pub(crate) fn load(path: &Path) -> Self {
-        let Ok(file) = std::fs::File::open(path) else {
+        let Ok(file) = open_cache(path) else {
             return Self::default();
         };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Self::default();
+        }
         let mut text = String::new();
         if file
-            .take(LAST_EDGE_CAP as u64)
+            .take(LAST_EDGE_CAP as u64 + 1)
             .read_to_string(&mut text)
             .is_err()
+            || text.len() > LAST_EDGE_CAP
         {
             return Self::default();
         }
@@ -812,7 +845,7 @@ mod tests {
             vec![first, second],
             ScanMode::Turbo,
             &HashSet::new(),
-            |edge| {
+            |edge, _| {
                 if edge == first {
                     started.store(true, Ordering::SeqCst);
                     let wait = Instant::now();
@@ -847,10 +880,51 @@ mod tests {
     fn the_first_answering_edge_wins_a_turbo_hunt() {
         let fast: SocketAddr = "192.0.2.1:2408".parse().expect("an edge");
         let slow: SocketAddr = "192.0.2.2:2408".parse().expect("an edge");
-        let found = hunt(vec![fast, slow], ScanMode::Turbo, &HashSet::new(), |edge| {
-            (edge == fast).then_some(Duration::from_millis(4))
-        });
+        let found = hunt(
+            vec![fast, slow],
+            ScanMode::Turbo,
+            &HashSet::new(),
+            |edge, _| (edge == fast).then_some(Duration::from_millis(4)),
+        );
         assert_eq!(found, vec![(fast, Duration::from_millis(4))]);
+    }
+
+    #[test]
+    fn the_target_counts_distinct_ips_not_ports() {
+        let first = ["192.0.2.1:2408", "192.0.2.1:500", "192.0.2.1:1701"];
+        let second = ["192.0.2.2:2408", "192.0.2.2:500", "192.0.2.2:1701"];
+        let third: SocketAddr = "192.0.2.3:2408".parse().expect("an edge");
+        let mut candidates: Vec<SocketAddr> = first
+            .iter()
+            .chain(second.iter())
+            .map(|edge| edge.parse().expect("an edge"))
+            .collect();
+        candidates.push(third);
+        let found = hunt_with_strategy(
+            candidates,
+            Vec::new(),
+            Strategy {
+                concurrency: 8,
+                timeout: Duration::from_secs(1),
+                deadline: Duration::from_secs(5),
+                sample: 0,
+                full_subnet: false,
+                port_waves: 1,
+                target: 6,
+                quiet: Duration::from_millis(50),
+            },
+            &HashSet::new(),
+            |edge, _| {
+                if edge == third {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Some(Duration::from_millis(1))
+            },
+        );
+        assert!(
+            found.iter().any(|(edge, _)| *edge == third),
+            "six ports on two hosts are not a six-host target: {found:?}"
+        );
     }
 
     #[test]
@@ -858,7 +932,7 @@ mod tests {
         let edge: SocketAddr = "192.0.2.1:2408".parse().expect("an edge");
         let mut excluded = HashSet::new();
         excluded.insert(edge);
-        let found = hunt(vec![edge], ScanMode::Turbo, &excluded, |_| {
+        let found = hunt(vec![edge], ScanMode::Turbo, &excluded, |_, _| {
             Some(Duration::from_millis(1))
         });
         assert_eq!(found, Vec::new());
@@ -929,6 +1003,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_a_cache_miss_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("ferrox-lastconn-fifo-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let path = dir.join("lastconn.json");
+        let name = CString::new(path.as_os_str().as_bytes()).expect("a path");
+        // SAFETY: `name` is a live NUL-terminated path and the mode is a valid permission mask.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a fifo");
+        let started = Instant::now();
+        assert_eq!(LastEdge::load(&path), LastEdge::default());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a fifo without a writer is not opened for a blocking read"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn the_last_edge_load_is_bounded_and_a_save_never_truncates_a_link_target() {
         let dir =
@@ -940,6 +1035,16 @@ mod tests {
             LastEdge::load(&path),
             LastEdge::default(),
             "an oversized file is not a listing"
+        );
+        let listing = format!(
+            r#"{{"recent":[{{"carrier":"wireguard","endpoint":"192.0.2.9:2408"}}]}}{}"#,
+            " ".repeat(LAST_EDGE_CAP)
+        );
+        std::fs::write(&path, listing).expect("a valid listing past the cap");
+        assert_eq!(
+            LastEdge::load(&path),
+            LastEdge::default(),
+            "a listing with bytes past the cap is not a listing"
         );
         #[cfg(unix)]
         {

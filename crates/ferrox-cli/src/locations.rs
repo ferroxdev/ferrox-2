@@ -132,6 +132,16 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+fn catalogue_lists_city(saved: &str, country: &str, city: &str) -> bool {
+    saved.lines().any(|line| {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let field = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or_default();
+        field("country").eq_ignore_ascii_case(country) && field("city").eq_ignore_ascii_case(city)
+    })
+}
+
 pub fn list(options: &Options, paths: &Paths, filter: &str, ping: bool) -> Result<(), String> {
     if options.outbound == Some(Outbound::Psiphon) {
         return psiphon_regions(options, paths, filter);
@@ -516,6 +526,11 @@ pub fn remember(options: &Options, paths: &Paths, country: &str, city: &str) -> 
         if !contains_ascii_ignore_case(&saved, &needle) {
             die(&format!(
                 "'{country}' is not in the saved catalogue list; run 'ferrox-cli locations' to refresh it, or pick a code it prints."
+            ));
+        }
+        if !city.is_empty() && !catalogue_lists_city(&saved, &country, &city) {
+            die(&format!(
+                "'{city}' is not in the saved catalogue for '{country}'; run 'ferrox-cli locations' to refresh it, or pick a city it prints."
             ));
         }
     }

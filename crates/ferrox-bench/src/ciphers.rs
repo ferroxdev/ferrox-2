@@ -15,6 +15,10 @@ fn payloads() -> Vec<usize> {
 
 const REFERENCE: Method = Method::Aes256Gcm;
 
+fn control_backend() -> &'static str {
+    ferrox_core::aesgcm::Aes256Gcm::new(&[0u8; 32]).backend()
+}
+
 pub(crate) struct Window {
     pub(crate) method: &'static str,
     pub(crate) len: usize,
@@ -146,13 +150,16 @@ pub(crate) fn report(rows: &[Row], windows: &[Window]) -> String {
          asserts **zero allocations per chunk** for all three methods, in place, in a\n\
          buffer the relay stages once.\n\
          \n\
+         | | |\n\
+         | --- | --- |\n\
+         | control | `aes-256-gcm` |\n\
+         | control backend | `{}` |\n\
+         \n\
          **The ratios are printed and not judged, and that is a decision recorded rather\n\
          than a measurement.** The two sides straddle a hardware boundary that differs per\n\
-         runner: the `aes-256-gcm` reference runs `aes-gcm`, which reaches AES-NI on `x86_64`\n\
-         and the ARMv8-Crypto backend only behind the two `--cfg`s `ci.yml` sets, and its\n\
-         soft table implementation without them, while `chacha20-ietf-poly1305` runs this\n\
-         crate's own NEON and AVX2 ladder. The ratio is therefore a property of the\n\
-         runner's AES as much as of the code. **A `bench.yml` run on four native runners\n\
+         runner: the `aes-256-gcm` control selects its backend on this machine, while\n\
+         `chacha20-ietf-poly1305` runs this crate's own NEON and AVX2 ladder. The ratio is\n\
+         therefore a property of the runner's AES as much as of the code. **A `bench.yml` run on four native runners\n\
          will say whether a bar can be applied here**, and the paragraph below is that\n\
          run's decision.\n\\
          A CI run is that measurement, and it settles the question in the direction the\n\
@@ -174,6 +181,7 @@ pub(crate) fn report(rows: &[Row], windows: &[Window]) -> String {
          \n\
          | method | master key bytes | `MD5` rounds |\n\
          | --- | ---: | ---: |",
+        control_backend()
     );
     for (name, bytes, rounds) in derivations() {
         let _ = writeln!(out, "| `{name}` | {bytes} | {rounds} |");
@@ -235,6 +243,19 @@ pub(crate) fn report(rows: &[Row], windows: &[Window]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_names_the_selected_control_backend() {
+        let text = report(&[], &[]);
+        assert!(
+            text.contains("control backend"),
+            "the control's backend is a property of the runner: {text}"
+        );
+        assert!(
+            !text.contains("the `aes-256-gcm` reference runs `aes-gcm`"),
+            "the control is not unconditionally the crate: {text}"
+        );
+    }
 
     #[test]
     fn every_cipher_row_agrees_and_allocates_nothing() {
