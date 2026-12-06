@@ -40317,9 +40317,12 @@ thread_local! {
 static RELAY_SHARED_SMALL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static RELAY_SHARED_LARGE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-const RELAY_SPARE_MAX: usize = 4;
-const RELAY_SHARED_SMALL_MAX: usize = 128;
-const RELAY_SHARED_LARGE_MAX: usize = 64;
+/// Retained spares, sized by the lane ceilings (`CLIENT_LANES` is the widest): one spare window per
+/// lane in the shared pools, two per thread locally, so an idle process sits on at most
+/// 16 large + 32 small shared windows and 160 KiB per thread instead of 6 MiB shared plus 320 KiB each.
+const RELAY_SPARE_MAX: usize = 2;
+const RELAY_SHARED_SMALL_MAX: usize = 32;
+const RELAY_SHARED_LARGE_MAX: usize = 16;
 
 fn take_relay_window(quantum: usize) -> Option<Vec<u8>> {
     let local = RELAY_SPARE.try_with(|spare| {
@@ -57196,6 +57199,51 @@ mod tests {
     fn an_unpooled_window_stays_the_size_it_asked_for() {
         let buffer = RelayBuf::with_len(32 * 1024).into_vec();
         assert_eq!(buffer.capacity(), 32 * 1024, "the flow paid for 64 KiB");
+    }
+
+    /// A churned pool retains only the spares the lane ceilings can reuse: after more windows than
+    /// any pool holds have been returned, the pooled bytes counted from the pools' own state stay
+    /// under the caps, and the caps fit one spare per client lane (`CLIENT_LANES`).
+    #[test]
+    fn pooled_relay_windows_fit_the_lane_ceiling() {
+        for _ in 0..(RELAY_SHARED_LARGE_MAX + RELAY_SPARE_MAX + 8) {
+            drop(RelayBuf::with_len(RELAY_BUFFER));
+        }
+        for _ in 0..(RELAY_SHARED_SMALL_MAX + RELAY_SPARE_MAX + 8) {
+            drop(RelayBuf::with_len(RELAY_SMALL_BUFFER));
+        }
+        let shared_large = RELAY_SHARED_LARGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let shared_small = RELAY_SHARED_SMALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let (spare_large, spare_small) = RELAY_SPARE.with(|spare| {
+            let spare = spare.borrow();
+            (spare.large.len(), spare.small.len())
+        });
+        let retained = (shared_large + spare_large) * RELAY_BUFFER
+            + (shared_small + spare_small) * RELAY_SMALL_BUFFER;
+        let bound = (RELAY_SHARED_LARGE_MAX + RELAY_SPARE_MAX) * RELAY_BUFFER
+            + (RELAY_SHARED_SMALL_MAX + RELAY_SPARE_MAX) * RELAY_SMALL_BUFFER;
+        assert!(
+            retained <= bound,
+            "pooled windows retain {retained} B over the {bound} B the caps allow"
+        );
+        assert!(
+            RELAY_SHARED_LARGE_MAX <= crate::proxy::lane_pool::CLIENT_LANES,
+            "shared large spares exceed the client lanes that can reuse them"
+        );
+        assert!(
+            RELAY_SHARED_SMALL_MAX <= 2 * crate::proxy::lane_pool::CLIENT_LANES,
+            "shared small spares exceed two per client lane"
+        );
+        assert!(
+            RELAY_SPARE_MAX * (RELAY_BUFFER + RELAY_SMALL_BUFFER) <= 256 * 1024,
+            "one thread's spares exceed 256 KiB"
+        );
     }
 
     #[test]
