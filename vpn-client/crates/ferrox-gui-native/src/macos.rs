@@ -113,6 +113,8 @@ struct ControllerIvars {
     theme_popup: Retained<NSPopUpButton>,
     mode_popup: Retained<NSPopUpButton>,
     allow_lan: Retained<NSButton>,
+    proxy_username: Retained<NSTextField>,
+    proxy_password: Retained<NSSecureTextField>,
     log_level_popup: Retained<NSPopUpButton>,
     backup: Retained<NSButton>,
     restore: Retained<NSButton>,
@@ -492,6 +494,8 @@ define_class!(
             settings.theme = theme_from_index(self.ivars().theme_popup.indexOfSelectedItem());
             settings.mode = mode_from_index(self.ivars().mode_popup.indexOfSelectedItem());
             settings.allow_lan = self.ivars().allow_lan.state() == NSControlStateValueOn;
+            settings.proxy_username = self.ivars().proxy_username.stringValue().to_string();
+            settings.proxy_password = self.ivars().proxy_password.stringValue().to_string();
             settings.log_level =
                 log_level_from_index(self.ivars().log_level_popup.indexOfSelectedItem());
             let _ = self
@@ -1609,6 +1613,18 @@ impl Controller {
         };
         allow_lan.setButtonType(NSButtonType::Switch);
         allow_lan.setFrame(rect(660.0, 500.0, 140.0, 24.0));
+        let proxy_user_label = NSTextField::labelWithString(&NSString::from_str("PROXY USER"), mtm);
+        proxy_user_label.setFrame(rect(660.0, 568.0, 110.0, 16.0));
+        proxy_user_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let proxy_username = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        proxy_username.setFrame(rect(660.0, 540.0, 110.0, 26.0));
+        proxy_username.setPlaceholderString(Some(&NSString::from_str("LAN user")));
+        let proxy_pass_label = NSTextField::labelWithString(&NSString::from_str("PROXY PASS"), mtm);
+        proxy_pass_label.setFrame(rect(780.0, 568.0, 110.0, 16.0));
+        proxy_pass_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        let proxy_password =
+            NSSecureTextField::initWithFrame(mtm.alloc(), rect(780.0, 540.0, 110.0, 26.0));
+        proxy_password.setPlaceholderString(Some(&NSString::from_str("LAN password")));
         let log_level_label = NSTextField::labelWithString(&NSString::from_str("LOG LEVEL"), mtm);
         log_level_label.setFrame(rect(500.0, 528.0, 140.0, 16.0));
         log_level_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
@@ -2102,6 +2118,10 @@ impl Controller {
         settings_panel.addSubview(&mode_label);
         settings_panel.addSubview(&mode_popup);
         settings_panel.addSubview(&allow_lan);
+        settings_panel.addSubview(&proxy_user_label);
+        settings_panel.addSubview(&proxy_username);
+        settings_panel.addSubview(&proxy_pass_label);
+        settings_panel.addSubview(&proxy_password);
         settings_panel.addSubview(&log_level_label);
         settings_panel.addSubview(&log_level_popup);
         settings_panel.addSubview(&backup);
@@ -2195,6 +2215,8 @@ impl Controller {
             theme_popup,
             mode_popup,
             allow_lan,
+            proxy_username,
+            proxy_password,
             log_level_popup,
             backup,
             restore,
@@ -2725,6 +2747,12 @@ impl Controller {
                 } else {
                     NSControlStateValueOff
                 });
+                self.ivars()
+                    .proxy_username
+                    .setStringValue(&NSString::from_str(&settings.proxy_username));
+                self.ivars()
+                    .proxy_password
+                    .setStringValue(&NSString::from_str(&settings.proxy_password));
                 self.ivars()
                     .log_level_popup
                     .selectItemAtIndex(log_level_index(settings.log_level));

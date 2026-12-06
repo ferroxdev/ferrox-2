@@ -400,6 +400,10 @@ impl Service {
         if self.state.is_connected() || self.state.is_busy() {
             return;
         }
+        if self.store.settings.allow_lan && front_credentials(&self.store.settings).is_none() {
+            self.fail("LAN mode requires both a proxy username and password");
+            return;
+        }
         let lane = !self.store.settings.lane.kind.is_off();
         let profile = if lane { None } else { self.selected_profile() };
         if !lane && profile.is_none() {
@@ -460,6 +464,7 @@ impl Service {
             self.store.settings.local_http_port,
             self.store.settings.allow_lan,
             port,
+            front_credentials(&self.store.settings),
         ) {
             Ok(front) => front,
             Err(error) => {
@@ -907,6 +912,15 @@ impl Service {
     }
 
     fn update_settings(&mut self, settings: Settings) {
+        if settings.allow_lan
+            && (settings.proxy_username.is_empty() || settings.proxy_password.is_empty())
+        {
+            self.toast(
+                ToastLevel::Warning,
+                "LAN mode requires both a proxy username and password",
+            );
+            return;
+        }
         let previous = self.store.settings.clone();
         let autostart_changed = previous.autostart != settings.autostart;
         let proxy_changed = previous.system_proxy != settings.system_proxy;
@@ -915,6 +929,8 @@ impl Service {
                 || previous.local_http_port != settings.local_http_port
                 || previous.engine_socks_port != settings.engine_socks_port
                 || previous.allow_lan != settings.allow_lan
+                || previous.proxy_username != settings.proxy_username
+                || previous.proxy_password != settings.proxy_password
                 || previous.engine_path != settings.engine_path
                 || previous.singbox_path != settings.singbox_path
                 || previous.tun != settings.tun
@@ -1350,6 +1366,17 @@ impl crate::config::EngineConfig {
             EngineKind::Ferrox => "ferrox-app",
             EngineKind::SingBox => "sing-box",
         }
+    }
+}
+
+fn front_credentials(settings: &Settings) -> Option<(String, String)> {
+    if settings.proxy_username.is_empty() || settings.proxy_password.is_empty() {
+        None
+    } else {
+        Some((
+            settings.proxy_username.clone(),
+            settings.proxy_password.clone(),
+        ))
     }
 }
 

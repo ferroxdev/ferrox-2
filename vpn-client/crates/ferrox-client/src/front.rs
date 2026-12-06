@@ -166,7 +166,10 @@ impl Front {
         http_port: u16,
         allow_lan: bool,
         upstream_port: u16,
+        credentials: Option<(String, String)>,
     ) -> io::Result<Self> {
+        let credentials =
+            Arc::new(credentials.map(|(user, pass)| FrontCredentials::new(&user, &pass)));
         let bind = if allow_lan {
             Ipv4Addr::UNSPECIFIED
         } else {
@@ -187,6 +190,7 @@ impl Front {
                 Arc::clone(&meter),
                 upstream_port,
                 Kind::Socks,
+                Arc::clone(&credentials),
             ),
             accept_loop(
                 http_listener,
@@ -194,6 +198,7 @@ impl Front {
                 Arc::clone(&meter),
                 upstream_port,
                 Kind::Http,
+                Arc::clone(&credentials),
             ),
         ];
         Ok(Self {
@@ -233,12 +238,41 @@ enum Kind {
     Http,
 }
 
+struct FrontCredentials {
+    user: Vec<u8>,
+    pass: Vec<u8>,
+    basic: String,
+}
+
+impl FrontCredentials {
+    fn new(user: &str, pass: &str) -> Self {
+        use base64::Engine;
+        Self {
+            user: user.as_bytes().to_vec(),
+            pass: pass.as_bytes().to_vec(),
+            basic: base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")),
+        }
+    }
+
+    fn matches(&self, user: &[u8], pass: &[u8]) -> bool {
+        let fold = |a: &[u8], b: &[u8]| {
+            let mut diff = (a.len() ^ b.len()) as u8;
+            for i in 0..a.len().max(b.len()) {
+                diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+            }
+            diff == 0
+        };
+        fold(user, &self.user) & fold(pass, &self.pass)
+    }
+}
+
 fn accept_loop(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
     meter: Arc<Meter>,
     upstream_port: u16,
     kind: Kind,
+    credentials: Arc<Option<FrontCredentials>>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name(match kind {
@@ -255,6 +289,7 @@ fn accept_loop(
                             continue;
                         }
                         let meter = Arc::clone(&meter);
+                        let credentials = Arc::clone(&credentials);
                         let _ = thread::Builder::new()
                             .name("ferrox-front-flow".to_owned())
                             .stack_size(64 * 1024)
@@ -262,8 +297,18 @@ fn accept_loop(
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_nodelay(true);
                                 let _ = match kind {
-                                    Kind::Socks => serve_socks(stream, upstream_port, &meter),
-                                    Kind::Http => serve_http(stream, upstream_port, &meter),
+                                    Kind::Socks => serve_socks(
+                                        stream,
+                                        upstream_port,
+                                        &meter,
+                                        (*credentials).as_ref(),
+                                    ),
+                                    Kind::Http => serve_http(
+                                        stream,
+                                        upstream_port,
+                                        &meter,
+                                        (*credentials).as_ref(),
+                                    ),
                                 };
                             });
                     }
@@ -296,7 +341,12 @@ fn read_exact_into(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<()> 
     stream.read_exact(buffer)
 }
 
-fn serve_socks(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
+fn serve_socks(
+    mut client: TcpStream,
+    upstream_port: u16,
+    meter: &Arc<Meter>,
+    credentials: Option<&FrontCredentials>,
+) -> io::Result<()> {
     let mut greeting = [0u8; 2];
     read_exact_into(&mut client, &mut greeting)?;
     if greeting[0] != 5 {
@@ -304,7 +354,32 @@ fn serve_socks(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) ->
     }
     let mut methods = [0u8; 255];
     read_exact_into(&mut client, &mut methods[..greeting[1] as usize])?;
-    client.write_all(&[5, 0])?;
+    if let Some(credentials) = credentials {
+        if !methods[..greeting[1] as usize].contains(&2) {
+            let _ = client.write_all(&[5, 0xff]);
+            return Ok(());
+        }
+        client.write_all(&[5, 2])?;
+        let mut sub = [0u8; 2];
+        read_exact_into(&mut client, &mut sub)?;
+        if sub[0] != 1 {
+            return Ok(());
+        }
+        let mut user = vec![0u8; usize::from(sub[1])];
+        read_exact_into(&mut client, &mut user)?;
+        let mut plen = [0u8; 1];
+        read_exact_into(&mut client, &mut plen)?;
+        let mut pass = vec![0u8; usize::from(plen[0])];
+        read_exact_into(&mut client, &mut pass)?;
+        if credentials.matches(&user, &pass) {
+            client.write_all(&[1, 0])?;
+        } else {
+            let _ = client.write_all(&[1, 1]);
+            return Ok(());
+        }
+    } else {
+        client.write_all(&[5, 0])?;
+    }
 
     let mut head = [0u8; 4];
     read_exact_into(&mut client, &mut head)?;
@@ -437,7 +512,12 @@ fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-fn serve_http(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> io::Result<()> {
+fn serve_http(
+    mut client: TcpStream,
+    upstream_port: u16,
+    meter: &Arc<Meter>,
+    credentials: Option<&FrontCredentials>,
+) -> io::Result<()> {
     let mut head = Vec::with_capacity(1024);
     let mut extra = Vec::new();
     let mut buf = [0u8; 4096];
@@ -457,6 +537,24 @@ fn serve_http(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> 
         }
     }
     let text = String::from_utf8_lossy(&head);
+    if let Some(credentials) = credentials {
+        let authorized = text.split("\r\n").any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                let mut parts = value.split_whitespace();
+                name.eq_ignore_ascii_case("proxy-authorization")
+                    && parts
+                        .next()
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
+                    && parts.next() == Some(credentials.basic.as_str())
+            })
+        });
+        if !authorized {
+            let _ = client.write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ferrox\"\r\nContent-Length: 0\r\n\r\n",
+            );
+            return Ok(());
+        }
+    }
     let mut lines = text.split("\r\n");
     let request = lines.next().unwrap_or_default();
     let mut parts = request.split_whitespace();
@@ -497,7 +595,11 @@ fn serve_http(mut client: TcpStream, upstream_port: u16, meter: &Arc<Meter>) -> 
         if line.is_empty() {
             break;
         }
-        if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+        if line.to_ascii_lowercase().starts_with("proxy-connection:")
+            || line
+                .to_ascii_lowercase()
+                .starts_with("proxy-authorization:")
+        {
             continue;
         }
         rewritten.push_str(line);
@@ -655,7 +757,7 @@ mod tests {
             }
         });
 
-        let front = Front::start(0, 0, false, upstream_port).expect("front");
+        let front = Front::start(0, 0, false, upstream_port, None).expect("front");
         let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
         client
             .write_all(
@@ -710,7 +812,7 @@ mod tests {
             }
         });
 
-        let front = Front::start(0, 0, false, upstream_port).expect("front");
+        let front = Front::start(0, 0, false, upstream_port, None).expect("front");
         let mut client = TcpStream::connect(("127.0.0.1", front.socks_port())).expect("client");
         client.write_all(&[5, 1, 0]).expect("greeting");
         let mut reply = [0u8; 2];
@@ -731,5 +833,41 @@ mod tests {
             waited += 1;
         }
         assert!(meter.totals().0 >= 4);
+    }
+
+    #[test]
+    fn credentialed_front_rejects_a_wrong_password() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+            }
+        });
+        let front = Front::start(
+            0,
+            0,
+            true,
+            upstream_port,
+            Some(("alice".to_owned(), "secret".to_owned())),
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.socks_port())).expect("client");
+        client.write_all(&[5, 1, 2]).expect("greeting");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(reply, [5, 2]);
+        client
+            .write_all(&[
+                1, 5, b'a', b'l', b'i', b'c', b'e', 4, b'w', b'r', b'o', b'n', b'g',
+            ])
+            .expect("auth");
+        let mut verdict = [0u8; 2];
+        client.read_exact(&mut verdict).expect("verdict");
+        assert_eq!(verdict, [1, 1]);
     }
 }

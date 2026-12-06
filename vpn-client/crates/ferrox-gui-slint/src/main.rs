@@ -622,6 +622,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.local_http_port = u16::try_from(form.http_port).unwrap_or(10809);
         settings.engine_socks_port = u16::try_from(form.engine_port).unwrap_or(0);
         settings.allow_lan = form.allow_lan;
+        settings.proxy_username = form.proxy_username.to_string();
+        settings.proxy_password = form.proxy_password.to_string();
         settings.autostart = form.autostart;
         settings.start_minimized = form.start_minimized;
         settings.auto_connect = form.auto_connect;
@@ -1123,6 +1125,8 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_http_port(i32::from(settings.local_http_port));
     ui.set_engine_port(i32::from(settings.engine_socks_port));
     ui.set_allow_lan(settings.allow_lan);
+    ui.set_proxy_username(settings.proxy_username.clone().into());
+    ui.set_proxy_password(settings.proxy_password.clone().into());
     ui.set_autostart(settings.autostart);
     ui.set_start_minimized(settings.start_minimized);
     ui.set_auto_connect(settings.auto_connect);

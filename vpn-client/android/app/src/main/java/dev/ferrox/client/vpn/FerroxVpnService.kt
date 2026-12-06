@@ -4,11 +4,19 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import dev.ferrox.client.MainActivity
@@ -40,6 +48,37 @@ class FerroxVpnService : VpnService() {
     private var retryJob: Job? = null
     private var retryAttempts = 0
     private var startId = 0
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var underlyingLost = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var unlockReceiver: BroadcastReceiver? = null
+
+    private val underlyingCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            onUnderlying(network)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            underlyingLost = true
+            runCatching { setUnderlyingNetworks(null) }
+        }
+    }
+
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (stopping || starting || tunnel == null) return
+            val connection = client.state.value.connection
+            if (connection is ConnectionState.Failed || connection is ConnectionState.Disconnected) {
+                startVpn(replace = true)
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -53,12 +92,74 @@ class FerroxVpnService : VpnService() {
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
+        registerNetworkTracking()
+        registerUnlockReceiver()
+    }
+
+    private fun registerNetworkTracking() {
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)
+                ?.registerNetworkCallback(request, underlyingCallback)
+        }.onSuccess { networkCallback = underlyingCallback }
+    }
+
+    private fun registerUnlockReceiver() {
+        val filter = IntentFilter(Intent.ACTION_USER_PRESENT).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                screenOnReceiver,
+                filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onSuccess { unlockReceiver = screenOnReceiver }
+    }
+
+    private fun onUnderlying(network: Network) {
+        if (tunnel != null) runCatching { setUnderlyingNetworks(arrayOf(network)) }
+        if (!underlyingLost || stopping || starting || tunnel == null) return
+        underlyingLost = false
+        if (!client.state.value.connection.isConnected) return
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(1_000)
+            if (!stopping && client.state.value.connection.isConnected) {
+                startVpn(replace = true)
+            }
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val manager = getSystemService(PowerManager::class.java) ?: return
+        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ferrox:vpn").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+    }
+
+    private fun closeTunnel() {
+        runCatching { tunnel?.close() }
+        tunnel = null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         this.startId = startId
         val action = intent?.action
-        if (action != ACTION_STOP && action != ACTION_RECONNECT && starting) return START_NOT_STICKY
+        if (action != ACTION_STOP && action != ACTION_RECONNECT && starting) return START_STICKY
         when (action) {
             ACTION_STOP -> {
                 stopVpn()
@@ -66,12 +167,14 @@ class FerroxVpnService : VpnService() {
             }
             ACTION_RECONNECT -> {
                 stopping = false
+                acquireWakeLock()
                 startForegroundCompat(getString(R.string.notification_disconnected))
                 startVpn(replace = true)
-                return START_NOT_STICKY
+                return START_STICKY
             }
         }
         stopping = false
+        acquireWakeLock()
         startForegroundCompat(getString(R.string.notification_disconnected))
         val current = tunnel
         if (current == null) {
@@ -86,7 +189,7 @@ class FerroxVpnService : VpnService() {
                 startVpn()
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onRevoke() {
@@ -100,8 +203,17 @@ class FerroxVpnService : VpnService() {
             observing?.cancel()
             observing = null
             client.disconnect()
-            tunnel = null
+            closeTunnel()
         }
+        releaseWakeLock()
+        networkCallback?.let {
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
+            }
+        }
+        networkCallback = null
+        unlockReceiver?.let { runCatching { unregisterReceiver(it) } }
+        unlockReceiver = null
         scope.cancel()
         super.onDestroy()
     }
@@ -117,7 +229,7 @@ class FerroxVpnService : VpnService() {
                 startWatchdog = null
                 observing?.cancel()
                 observing = null
-                tunnel = null
+                closeTunnel()
             }
             val settings = client.state.value.settings
             if (!settings.tun && settings.mode != ProxyMode.TUN) {
@@ -141,11 +253,6 @@ class FerroxVpnService : VpnService() {
                 .setMtu(settings.tunMtu.coerceIn(576, 9000))
                 .addAddress("10.0.0.2", 32)
             val ipv6 = runCatching { builder.addAddress("fd00::2", 128) }.isSuccess
-            if (!ipv6) {
-                updateNotification("Cannot install the IPv6 tunnel address")
-                stopVpn()
-                return
-            }
             applyDns(builder, settings, settings.tunIpv6)?.let { message ->
                 updateNotification(message)
                 stopVpn()
@@ -156,7 +263,7 @@ class FerroxVpnService : VpnService() {
                 stopVpn()
                 return
             }
-            if (!applyRoutes(builder, settings, ipv6 = true)) {
+            if (!applyRoutes(builder, settings, ipv6)) {
                 updateNotification("Cannot install the tunnel routes")
                 stopVpn()
                 return
@@ -176,14 +283,28 @@ class FerroxVpnService : VpnService() {
             observe()
             startWatchdog?.cancel()
             startWatchdog = scope.launch {
-                delay(12_000)
-                val latest = client.state.value
-                if (latest.connection is ConnectionState.Disconnected && !latest.restarting) {
-                    stopVpn()
-                } else {
-                    delay(138_000)
-                    starting = false
+                var disconnectedPolls = 0
+                repeat(150) {
+                    delay(1_000)
+                    if (stopping) return@launch
+                    val latest = client.state.value
+                    when {
+                        latest.connection.isConnected -> {
+                            starting = false
+                            return@launch
+                        }
+                        latest.connection is ConnectionState.Failed -> return@launch
+                        latest.connection is ConnectionState.Disconnected && !latest.restarting -> {
+                            disconnectedPolls++
+                            if (disconnectedPolls >= 3) {
+                                stopVpn()
+                                return@launch
+                            }
+                        }
+                        else -> disconnectedPolls = 0
+                    }
                 }
+                starting = false
             }
         } finally {
             if (tunnel == null) starting = false
@@ -289,7 +410,7 @@ class FerroxVpnService : VpnService() {
                 if (state.connection is ConnectionState.Failed && !state.restarting) {
                     if (state.settings.autoReconnect && retryAttempts < MAX_RESTARTS && tunnel != null) {
                         retryAttempts++
-                        tunnel = null
+                        closeTunnel()
                         starting = false
                         retryJob?.cancel()
                         retryJob = scope.launch {
@@ -325,9 +446,10 @@ class FerroxVpnService : VpnService() {
         observing?.cancel()
         observing = null
         client.disconnect()
-        tunnel = null
+        closeTunnel()
+        releaseWakeLock()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        stopSelfResult(startId)
+        if (startId == 0) stopSelf() else stopSelfResult(startId)
     }
 
     private fun startForegroundCompat(text: String) {

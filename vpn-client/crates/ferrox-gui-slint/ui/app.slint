@@ -71,6 +71,8 @@ export struct SettingsForm {
     http-port: int,
     engine-port: int,
     allow-lan: bool,
+    proxy-username: string,
+    proxy-password: string,
     autostart: bool,
     start-minimized: bool,
     auto-connect: bool,
@@ -655,6 +657,8 @@ export component AppWindow inherits Window {
     in-out property <int> http-port: 10809;
     in-out property <int> engine-port: 0;
     in-out property <bool> allow-lan: false;
+    in-out property <string> proxy-username: "";
+    in-out property <string> proxy-password: "";
     in-out property <bool> autostart: false;
     in-out property <bool> start-minimized: false;
     in-out property <bool> auto-connect: false;
@@ -1592,6 +1596,8 @@ export component AppWindow inherits Window {
                                 http-port: root.http-port,
                                 engine-port: root.engine-port,
                                 allow-lan: root.allow-lan,
+                                proxy-username: root.proxy-username,
+                                proxy-password: root.proxy-password,
                                 autostart: root.autostart,
                                 start-minimized: root.start-minimized,
                                 auto-connect: root.auto-connect,
@@ -1678,6 +1684,21 @@ export component AppWindow inherits Window {
                             Toggle { text: "System proxy"; checked <=> root.system-proxy; toggled => { root.toggle-system-proxy(self.checked); } }
                             Toggle { text: "TUN mode"; checked <=> root.tun; toggled => { root.toggle-tun(self.checked); } }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                spacing: 5px;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "PROXY USERNAME (LAN)"; }
+                                LineEdit { height: 38px; vertical-stretch: 0; text <=> root.proxy-username; placeholder-text: "required for LAN"; }
+                            }
+                            VerticalLayout {
+                                spacing: 5px;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: "PROXY PASSWORD (LAN)"; }
+                                LineEdit { height: 38px; vertical-stretch: 0; text <=> root.proxy-password; input-type: password; placeholder-text: "required for LAN"; }
+                            }
                         }
                         HorizontalLayout {
                             spacing: 12px;
