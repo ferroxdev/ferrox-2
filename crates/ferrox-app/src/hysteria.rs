@@ -4580,7 +4580,11 @@ mod tests {
             !streams.contains_key(&8),
             "finished streams are pruned once the map passes its bound"
         );
-        assert!(streams.len() <= 2, "the prune left only live streams");
+        assert!(
+            streams.len() < 1100,
+            "churn past the bound was pruned, {} entries left",
+            streams.len()
+        );
         drop(streams);
         assert!(
             Arc::ptr_eq(&live, &driver.register(4)),

@@ -3844,16 +3844,15 @@ fn local_host(host: &str) -> bool {
     if bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".localhost") {
         return true;
     }
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => local_ip(ip),
-        Err(_) => {
-            if let Some(resolver) = crate::dnsapp::installed()
-                .filter(|resolver| !resolver.is_tun_hijack() || crate::tun_route::live_capture())
-            {
-                return resolver
-                    .lookup_local(bare)
-                    .is_some_and(|(ips, _)| ips.iter().any(|ip| local_ip(*ip)));
-            }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        local_ip(ip)
+    } else {
+        let pinned = crate::dnsapp::installed()
+            .filter(|resolver| !resolver.is_tun_hijack() || crate::tun_route::live_capture())
+            .and_then(|resolver| resolver.hosts_ips(bare));
+        if let Some(ips) = pinned {
+            ips.iter().any(|ip| local_ip(*ip))
+        } else {
             (bare, 0)
                 .to_socket_addrs()
                 .is_ok_and(|mut addresses| addresses.any(|address| local_ip(address.ip())))
