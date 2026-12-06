@@ -94,11 +94,16 @@ This table is the exact boundary.
 These are rows the matrix marks partial or that code shows are incomplete:
 
 - **finalmask.** Shipped: `fragment`, `filter`, `sudoku`, `header-custom`, `xmc`
-  on TCP (`config.rs:2516`–`2538`), and `salamander`, `filter`, `mkcp-legacy`
-  on UDP/KCP (`config.rs:2323`–`2346`); `realm` rides hysteria's rendezvous,
-  and `udphop` is a client-only KCP/masque stage (`crates/ferrox-core/src/kcp/hop.rs`,
-  `crates/ferrox-app/src/quic.rs:2872`). Missing xray types: **`noise`**, **`xdns`**,
-  **`xicmp`**.
+  on TCP (`config.rs:2730`–`2778`), and `salamander`, `filter`, `mkcp-legacy`,
+  `noise` on UDP/KCP (`config.rs:2381`–`2517`, `crates/ferrox-app/src/noise.rs`);
+  `realm` rides hysteria's rendezvous, and `udphop` is a client-only KCP/masque
+  stage (`crates/ferrox-core/src/kcp/hop.rs`, `crates/ferrox-app/src/quic.rs:2883`).
+  `noise` carries item lists and Lua scripts, both roles, and its checkers are
+  `ferrox-app-config::tests::a_noise_stage_parses_alone_and_over_a_byte_mask`,
+  `ferrox-core-kcp::noise::tests::the_reset_window_is_per_destination`,
+  `ferrox-core-kcp::listener::tests::a_noise_stage_sends_its_packets_before_the_first_datagram`
+  and `ferrox-app-noise::tests::a_script_gets_the_plan_and_address`.
+  Missing xray types: **`xdns`**, **`xicmp`**.
   Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
@@ -198,8 +203,9 @@ Each item names the checker that proves it:
 2. **Reconciled: the prose and the protobuf table.** Checker:
    `scripts/check-method-superset.sh`, the `xray_pb.rs` tun tests and the
    `transport_internet.go` removed-feature verdict; no work remains.
-3. **finalmask `noise`, `xdns`, `xicmp`.** `udphop` ships as a client-only
-   KCP/masque stage; its checker is
+3. **finalmask `xdns`, `xicmp`.** `noise` ships both roles for item lists and Lua
+   scripts (`ferrox-app-noise::tests::a_script_gets_the_plan_and_address`), and
+   `udphop` ships as a client-only KCP/masque stage; its checker is
    `ferrox-app-config::tests::a_udphop_stage_parses_its_modes_interval_and_destinations`
    plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
    with reference conformance in CI.

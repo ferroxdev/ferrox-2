@@ -644,6 +644,14 @@ kcp udphop-ops-retired-instructions UNBLESSED scripts/count-ops.sh
 kcp udphop-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-copies-per-datagram UNBLESSED scripts/count-ops.sh
 kcp udphop-time UNBLESSED CI bench.yml (no cell yet)
+kcp noise-ops-retired-instructions UNBLESSED scripts/count-ops.sh
+kcp noise-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
+kcp noise-copies-per-datagram UNBLESSED scripts/count-ops.sh
+kcp noise-time UNBLESSED CI bench.yml (no cell yet)
+kcp noise-reset-window-sends-per-destination 1 ferrox-core-kcp::noise::tests::the_reset_window_is_per_destination
+kcp noise-inner-mask-passes-the-packet 1 ferrox-app-noise::tests::noise_passes_through_the_inner_mask
+kcp noise-script-packets 3 ferrox-app-noise::tests::a_script_gets_the_plan_and_address
+kcp noise-datagrams-before-first-segment 1 ferrox-core-kcp::listener::tests::a_noise_stage_sends_its_packets_before_the_first_datagram
 kcp oracle-mask-lines-against-the-pinned-go 86 ferrox-core-kcp::oracle::the_scripted_core_matches_the_pinned_go
 trojan header-reads-numeric-address 2 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven
 trojan header-reads-domain-address 3 ferrox-app-proxy::tests::the_trojan_header_costs_two_reads_not_seven

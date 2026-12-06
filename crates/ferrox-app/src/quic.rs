@@ -2547,12 +2547,14 @@ pub(crate) struct UdpMask {
     encoder: Mutex<ferrox_core::kcp::Encoder>,
     room: Mutex<Vec<u8>>,
     filters: Vec<ferrox_core::finalmask::SourceFilter>,
+    noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
 }
 
 impl UdpMask {
     pub(crate) fn new(
         mask: ferrox_core::kcp::Mask,
         filters: Vec<ferrox_core::finalmask::SourceFilter>,
+        noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
     ) -> Self {
         let room = vec![0u8; MAX_DATAGRAM + mask.overhead()];
         Self {
@@ -2560,6 +2562,7 @@ impl UdpMask {
             room: Mutex::new(room),
             mask,
             filters,
+            noise,
         }
     }
 
@@ -3668,6 +3671,7 @@ impl Datagram {
         sock: UdpSocket,
         mask: ferrox_core::kcp::Mask,
         filters: Vec<ferrox_core::finalmask::SourceFilter>,
+        noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
     ) -> Self {
         clear_gro(&sock);
         Self {
@@ -3681,7 +3685,7 @@ impl Datagram {
             moved: Arc::default(),
             rebound: Arc::default(),
             source: Arc::default(),
-            udp_mask: Some(Arc::new(UdpMask::new(mask, filters))),
+            udp_mask: Some(Arc::new(UdpMask::new(mask, filters, noise))),
             gso: true,
             gro: false,
             proxy_peer: None,
@@ -3721,9 +3725,10 @@ impl Datagram {
         mut self,
         mask: ferrox_core::kcp::Mask,
         filters: Vec<ferrox_core::finalmask::SourceFilter>,
+        noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
     ) -> Self {
         clear_gro(&self.sock);
-        self.udp_mask = Some(Arc::new(UdpMask::new(mask, filters)));
+        self.udp_mask = Some(Arc::new(UdpMask::new(mask, filters, noise)));
         self
     }
 
@@ -4092,6 +4097,17 @@ impl Datagram {
         let Some(mask) = self.udp_mask.as_ref() else {
             return self.send_layered(buf, to, buf);
         };
+        if let Some(noise) = mask.noise.as_ref() {
+            let addr = to.to_string();
+            let mut last = None;
+            let written = noise.write(buf, &addr, &mut |wire| {
+                last = Some(self.send_layered(wire, to, wire));
+            });
+            if written.is_none() {
+                return Err(std::io::Error::other("no entropy for the mask"));
+            }
+            return last.unwrap_or(Ok(0));
+        }
         let Ok(mut encoder) = mask.encoder.lock() else {
             return Err(std::io::Error::other("the udp mask encoder is gone"));
         };
@@ -6648,7 +6664,7 @@ mod tests {
         let mut encoder = ferrox_core::kcp::Encoder::new(&mask);
         let plain = b"one masked datagram";
         let wire = encoder.encode(plain).expect("encodes").to_vec();
-        let reader = UdpMask::new(mask, Vec::new());
+        let reader = UdpMask::new(mask, Vec::new(), None);
         let source: SocketAddr = "192.0.2.1:443".parse().expect("source");
         for room in [MAX_DATAGRAM + reader.overhead(), 64] {
             let mut buf = vec![0u8; room];

@@ -77370,8 +77370,8 @@ mod tests {
     }
 
     /// A KCP carrier carries the reference's `salamander` wrapper and keeps the order its header
-    /// manager produces: a run of `mkcp-legacy` entries is written front-to-back from the reversed
-    /// list, while a wrapper keeps its place around whatever is inside it.
+    /// managers produce: every mask prepends as it is wrapped, so the config-last entry lands at the
+    /// front of the payload.
     #[test]
     fn a_kcp_carrier_takes_salamander_and_the_reference_chain_order() {
         let settings = crate::json::parse(
@@ -77385,16 +77385,13 @@ mod tests {
             panic!("the reference accepts this kcp chain");
         };
         let expected = ferrox_core::kcp::Mask::from_spec(&[
+            ferrox_core::kcp::Spec::Header(ferrox_core::kcp::HeaderKind::Srtp),
             ferrox_core::kcp::Spec::Salamander {
                 password: "hunter2".to_owned(),
             },
-            ferrox_core::kcp::Spec::Header(ferrox_core::kcp::HeaderKind::Srtp),
         ])
         .expect("builds");
-        assert_eq!(
-            config.mask, expected,
-            "the wrapper stays outside the header"
-        );
+        assert_eq!(config.mask, expected, "the config-last header is the front");
 
         let settings = crate::json::parse(
             r#"{"network":"kcp","finalmask":{"udp":[

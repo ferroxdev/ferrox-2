@@ -1824,6 +1824,7 @@ pub(crate) fn kcp_config(settings: Option<&Json>) -> Option<ferrox_core::kcp::Co
         cwnd_multiplier,
         max_sending_window,
         mask: base.mask,
+        noise: base.noise,
         filters: base.filters,
         hop: base.hop,
         max_sessions,
@@ -2374,7 +2375,7 @@ fn resolve_quic(_: Option<&Json>, _: &str) -> Carrier {
 }
 
 fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
-    let Some((mask, filters, hop)) = kcp_mask(settings) else {
+    let Some(chain) = kcp_mask(settings) else {
         return Carrier::Unknown {
             network: network.to_owned(),
         };
@@ -2384,32 +2385,44 @@ fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
             network: network.to_owned(),
         };
     };
-    config.mask = mask;
-    config.filters = filters;
-    config.hop = hop;
+    config.mask = chain.mask;
+    config.noise = chain.noise;
+    config.filters = chain.filters;
+    config.hop = chain.hop;
     Carrier::Kcp(config)
 }
 
-/// The `finalmask.udp` chain for a KCP carrier, in wire order (outermost first). `Some(default)`
-/// means no finalmask at all; `None` refuses the carrier — an unknown udp mask type, a gecko packet
-/// size, a bad header name or an unpackable dns domain must never silently dial unmasked.
-pub(crate) fn kcp_mask(
-    settings: Option<&Json>,
-) -> Option<(
-    ferrox_core::kcp::Mask,
-    Vec<ferrox_core::finalmask::SourceFilter>,
-    Option<ferrox_core::kcp::HopSpec>,
-)> {
-    use ferrox_core::kcp::{HeaderKind, Mask, Spec};
+/// The `finalmask.udp` chain for a KCP carrier, in config order. `Some(default)` means no finalmask
+/// at all; `None` refuses the carrier — an unknown udp mask type, a gecko packet size, a bad header
+/// name or an unpackable dns domain must never silently dial unmasked.
+enum UdpStage {
+    Mask(ferrox_core::kcp::Spec),
+    Noise(crate::noise::NoiseConfig),
+}
+
+pub(crate) struct KcpMask {
+    pub(crate) mask: ferrox_core::kcp::Mask,
+    pub(crate) filters: Vec<ferrox_core::finalmask::SourceFilter>,
+    pub(crate) hop: Option<ferrox_core::kcp::HopSpec>,
+    pub(crate) noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
+}
+
+pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
+    use ferrox_core::kcp::{Mask, Spec};
+
     let Some(udp) = settings
         .and_then(|s| s.get("finalmask"))
         .and_then(|f| f.get("udp"))
         .and_then(Json::as_arr)
     else {
-        return Some((Mask::default(), Vec::new(), None));
+        return Some(KcpMask {
+            mask: Mask::default(),
+            filters: Vec::new(),
+            hop: None,
+            noise: None,
+        });
     };
-    let mut specs = Vec::with_capacity(udp.len());
-    let mut headers = Vec::with_capacity(udp.len());
+    let mut stages = Vec::with_capacity(udp.len());
     let mut filters = Vec::new();
     let mut hop = None;
     for entry in udp {
@@ -2420,24 +2433,10 @@ pub(crate) fn kcp_mask(
             .map(str::to_lowercase)
             .as_deref()
         {
-            Some("salamander") => {
-                // A positive `packetSize` selects the reference's gecko lane, a fragmenting layer this mask is not.
-                let gecko = match conf.and_then(|c| c.get("packetSize")) {
-                    None | Some(Json::Null) => false,
-                    Some(value) => int32_range(value).is_none_or(|range| range.high > 0),
-                };
-                if gecko {
-                    return None;
-                }
-                let password = conf
-                    .and_then(|c| c.get("password"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                specs.push(Spec::Salamander {
-                    password: password.to_owned(),
-                });
-                headers.push(false);
+            Some("noise") => {
+                stages.push(UdpStage::Noise(crate::noise::parse(conf)?));
             }
+            Some("salamander") => stages.push(salamander_stage(conf)?),
             Some("udphop") => {
                 if hop.is_some() {
                     return None;
@@ -2449,65 +2448,119 @@ pub(crate) fn kcp_mask(
                     filters.push(stage);
                 }
             }
-            Some("mkcp-legacy") => {
-                let header = conf
-                    .and_then(|c| c.get("header"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                let value = conf
-                    .and_then(|c| c.get("value"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                specs.push(if header.is_empty() {
-                    if value.is_empty() {
-                        Spec::Original
-                    } else {
-                        Spec::Aes {
-                            password: value.to_owned(),
-                        }
-                    }
-                } else {
-                    match header.to_lowercase().as_str() {
-                        "dns" => Spec::HeaderDns {
-                            domain: (if value.is_empty() {
-                                "www.baidu.com"
-                            } else {
-                                value
-                            })
-                            .to_owned(),
-                        },
-                        "dtls" => Spec::Header(HeaderKind::Dtls),
-                        "srtp" => Spec::Header(HeaderKind::Srtp),
-                        "utp" => Spec::Header(HeaderKind::Utp),
-                        "wechat" => Spec::Header(HeaderKind::Wechat),
-                        "wireguard" => Spec::Header(HeaderKind::WireGuard),
-                        _ => return None,
-                    }
-                });
-                headers.push(true);
-            }
+            Some("mkcp-legacy") => stages.push(mkcp_stage(conf)?),
             _ => return None,
         }
     }
-    reverse_legacy_runs(&mut specs, &headers);
-    Some((Mask::from_spec(&specs).ok()?, filters, hop))
+    let all_specs: Vec<Spec> = stages
+        .iter()
+        .rev()
+        .filter_map(|stage| match stage {
+            UdpStage::Mask(spec) => Some(spec.clone()),
+            UdpStage::Noise(_) => None,
+        })
+        .collect();
+    let mask = Mask::from_spec(&all_specs).ok()?;
+    let first_noise = stages
+        .iter()
+        .position(|stage| matches!(stage, UdpStage::Noise(_)));
+    let mut inner_specs = Vec::new();
+    let mut inner_noise = None;
+    let mut noise = None;
+    let chain = first_noise.map_or(&[][..], |first| &stages[first..]);
+    for stage in chain.iter().rev() {
+        match stage {
+            UdpStage::Mask(spec) => inner_specs.insert(0, spec.clone()),
+            UdpStage::Noise(conf) => {
+                inner_specs.reverse();
+                let inner = Mask::from_spec(&inner_specs).ok()?;
+                inner_specs.clear();
+                let stage = conf.stage(inner, inner_noise.take());
+                inner_noise = Some(Arc::clone(&stage));
+                noise = Some(stage);
+            }
+        }
+    }
+    let noise = match (noise, first_noise) {
+        (Some(stage), Some(first)) => {
+            let outer = stages[..first]
+                .iter()
+                .filter_map(|stage| match stage {
+                    UdpStage::Mask(spec) => Some(spec.clone()),
+                    UdpStage::Noise(_) => None,
+                })
+                .collect::<Vec<_>>();
+            let outer = Mask::from_spec(&outer).ok()?;
+            Some(stage.with_outer_mask(outer))
+        }
+        (noise, _) => noise,
+    };
+    Some(KcpMask {
+        mask,
+        filters,
+        hop,
+        noise,
+    })
 }
 
-/// A run of `mkcp-legacy` entries is written front-to-back from the reversed list, so its wire order is the reverse of its config order; a wrapper keeps its place.
-fn reverse_legacy_runs(specs: &mut [ferrox_core::kcp::Spec], headers: &[bool]) {
-    let mut at = 0;
-    while at < specs.len() {
-        if !headers[at] {
-            at += 1;
-            continue;
-        }
-        let mut end = at;
-        while end < specs.len() && headers[end] {
-            end += 1;
-        }
-        specs[at..end].reverse();
-        at = end;
+fn salamander_stage(conf: Option<&Json>) -> Option<UdpStage> {
+    use ferrox_core::kcp::Spec;
+
+    // A positive `packetSize` selects the reference's gecko lane, a fragmenting layer this mask is not.
+    let gecko = match conf.and_then(|c| c.get("packetSize")) {
+        None | Some(Json::Null) => false,
+        Some(value) => int32_range(value).is_none_or(|range| range.high > 0),
+    };
+    if gecko {
+        return None;
     }
+    let password = conf
+        .and_then(|c| c.get("password"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    Some(UdpStage::Mask(Spec::Salamander {
+        password: password.to_owned(),
+    }))
+}
+
+fn mkcp_stage(conf: Option<&Json>) -> Option<UdpStage> {
+    use ferrox_core::kcp::{HeaderKind, Spec};
+
+    let header = conf
+        .and_then(|c| c.get("header"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let value = conf
+        .and_then(|c| c.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let spec = if header.is_empty() {
+        if value.is_empty() {
+            Spec::Original
+        } else {
+            Spec::Aes {
+                password: value.to_owned(),
+            }
+        }
+    } else {
+        match header.to_lowercase().as_str() {
+            "dns" => Spec::HeaderDns {
+                domain: (if value.is_empty() {
+                    "www.baidu.com"
+                } else {
+                    value
+                })
+                .to_owned(),
+            },
+            "dtls" => Spec::Header(HeaderKind::Dtls),
+            "srtp" => Spec::Header(HeaderKind::Srtp),
+            "utp" => Spec::Header(HeaderKind::Utp),
+            "wechat" => Spec::Header(HeaderKind::Wechat),
+            "wireguard" => Spec::Header(HeaderKind::WireGuard),
+            _ => return None,
+        }
+    };
+    Some(UdpStage::Mask(spec))
 }
 
 /// The `udphop` settings the reference's `UDPHop.Build` reads: `mode` names
@@ -4693,6 +4746,173 @@ mod tests {
                 "{refused} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn a_noise_stage_parses_alone_and_over_a_byte_mask() {
+        let alone = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"hello"}]}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&alone)) else {
+            panic!("a noise kcp carrier");
+        };
+        assert!(config.noise.is_some(), "the noise wrapper rides the config");
+        assert!(config.mask.is_empty(), "noise writes no byte mask");
+
+        let missing =
+            crate::json::parse(r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise"}]}}"#)
+                .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&missing)) else {
+            panic!("an empty noise settings is still a noise carrier");
+        };
+        assert!(config.noise.is_some());
+        assert!(config.mask.is_empty());
+
+        let over = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"hello"}]}},{"type":"salamander","settings":{"password":"mask"}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&over)) else {
+            panic!("a noise over salamander carrier");
+        };
+        assert!(config.noise.is_some());
+        assert_eq!(config.mask.overhead(), 8, "the inner byte mask stays");
+
+        for refused in [
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"script":"noise.lua","noise":[{"type":"str","packet":"n"}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"nope"}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"n","rand":"1-2"}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"exp","packet":"<b 00>","rand":"1-2"}]}}]}}"#,
+        ] {
+            let settings = crate::json::parse(refused).expect("parses");
+            assert!(
+                matches!(stream_carrier(Some(&settings)), Carrier::Unknown { .. }),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_noise_masks_each_packet_once() {
+        let settings = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"salamander","settings":{"password":"outer"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"O"}]}},
+                {"type":"salamander","settings":{"password":"between"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"I"}]}},
+                {"type":"salamander","settings":{"password":"inside"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&settings)) else {
+            panic!("a nested noise kcp carrier");
+        };
+        let noise = config.noise.as_ref().expect("the outer noise stage");
+        let mut sent = Vec::new();
+        noise.ensure_noise("a", &mut |wire| sent.push(wire.to_vec()));
+        assert_eq!(sent.len(), 2, "the inner burst then the outer packet");
+        let inside = ferrox_core::kcp::Mask::from_spec(&[ferrox_core::kcp::Spec::Salamander {
+            password: "inside".to_owned(),
+        }])
+        .expect("inside mask");
+        let mut inner = sent[0].clone();
+        assert_eq!(inside.decode_in_place(&mut inner).expect("opens"), b"I");
+        let between_inside = ferrox_core::kcp::Mask::from_spec(&[
+            ferrox_core::kcp::Spec::Salamander {
+                password: "inside".to_owned(),
+            },
+            ferrox_core::kcp::Spec::Salamander {
+                password: "between".to_owned(),
+            },
+        ])
+        .expect("inside and between masks");
+        let mut outer = sent[1].clone();
+        assert_eq!(
+            between_inside.decode_in_place(&mut outer).expect("opens"),
+            b"O",
+            "the outer packet takes each inner mask once"
+        );
+    }
+
+    #[test]
+    fn a_payload_takes_every_nested_group_and_the_leading_mask() {
+        let settings = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"salamander","settings":{"password":"outer"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"O"}]}},
+                {"type":"salamander","settings":{"password":"first"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"I"}]}},
+                {"type":"salamander","settings":{"password":"second"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"J"}]}},
+                {"type":"salamander","settings":{"password":"third"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&settings)) else {
+            panic!("a three-stage noise kcp carrier");
+        };
+        let noise = config.noise.as_ref().expect("the outer noise stage");
+        let mut sent = Vec::new();
+        noise
+            .write(b"payload", "a", &mut |wire| sent.push(wire.to_vec()))
+            .expect("writes");
+        let mut last = sent.pop().expect("the payload");
+        assert_eq!(
+            config.mask.decode_in_place(&mut last).expect("opens"),
+            b"payload",
+            "the payload takes every group once, in wire order"
+        );
+    }
+
+    #[test]
+    fn masks_reverse_across_noise_and_filter_stages() {
+        use ferrox_core::kcp::{HeaderKind, Mask, Spec};
+
+        let split = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"mkcp-legacy","settings":{"value":"outer"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"O"}]}},
+                {"type":"mkcp-legacy","settings":{"header":"srtp"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&split)) else {
+            panic!("a split noise kcp carrier");
+        };
+        let expected = Mask::from_spec(&[
+            Spec::Header(HeaderKind::Srtp),
+            Spec::Aes {
+                password: "outer".to_owned(),
+            },
+        ])
+        .expect("builds");
+        assert_eq!(config.mask, expected, "the config-last mask is the front");
+        let noise = config.noise.as_ref().expect("the noise stage");
+        let mut sent = Vec::new();
+        noise.ensure_noise("a", &mut |wire| sent.push(wire.to_vec()));
+        let inner = Mask::from_spec(&[Spec::Header(HeaderKind::Srtp)]).expect("inner");
+        assert_eq!(inner.decode_in_place(&mut sent[0]).expect("opens"), b"O");
+
+        let filtered = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"salamander","settings":{"password":"outer"}},
+                {"type":"filter","settings":{"blockedSourceIPs":["192.0.2.0/24"]}},
+                {"type":"mkcp-legacy","settings":{"header":"srtp"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&filtered)) else {
+            panic!("a filtered kcp carrier");
+        };
+        let expected = Mask::from_spec(&[
+            Spec::Header(HeaderKind::Srtp),
+            Spec::Salamander {
+                password: "outer".to_owned(),
+            },
+        ])
+        .expect("builds");
+        assert_eq!(config.mask, expected, "a filter writes no bytes");
     }
 
     #[test]

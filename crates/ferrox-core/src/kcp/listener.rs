@@ -226,8 +226,24 @@ fn start(
         ClientSock::Hop(hop) => ClientSock::Hop(Arc::clone(hop)),
     };
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
-    let writer: Writer = if config.mask.is_empty() {
+    let noise = config.noise.as_ref().map(|noise| noise.fork());
+    let writer: Writer = if config.mask.is_empty() && noise.is_none() {
         Box::new(move |data: &[u8]| sock_w.send(data))
+    } else if let Some(noise) = noise {
+        let remote = addr.to_string();
+        Box::new(move |data: &[u8]| {
+            let mut error = None;
+            let written = noise.write(data, &remote, &mut |wire| {
+                error = sock_w.send(wire).err();
+            });
+            if written.is_none() {
+                return Err(io::Error::other("no entropy for the mask"));
+            }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            Ok(())
+        })
     } else {
         let mut enc = Encoder::new(&config.mask);
         Box::new(move |data: &[u8]| {
@@ -429,8 +445,24 @@ impl Listener {
                             continue;
                         }
                         let sock_w = Arc::clone(&sock_r);
-                        let writer: Writer = if inner.config.mask.is_empty() {
+                        let noise = inner.config.noise.clone();
+                        let writer: Writer = if inner.config.mask.is_empty() && noise.is_none() {
                             Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
+                        } else if let Some(noise) = noise {
+                            let remote = src.to_string();
+                            Box::new(move |data: &[u8]| {
+                                let mut error = None;
+                                let written = noise.write(data, &remote, &mut |wire| {
+                                    error = sock_w.send_to(wire, src).err();
+                                });
+                                if written.is_none() {
+                                    return Err(io::Error::other("no entropy for the mask"));
+                                }
+                                if let Some(error) = error {
+                                    return Err(error);
+                                }
+                                Ok(())
+                            })
                         } else {
                             let mut enc = Encoder::new(&inner.config.mask);
                             Box::new(move |data: &[u8]| {
@@ -564,8 +596,10 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::finalmask::Range;
     use crate::kcp::connection::ConnMetadata;
     use crate::kcp::mask::{HeaderKind, Mask, Spec};
+    use crate::kcp::noise::{Item, Items, NoiseStage};
 
     struct ReleaseOnDrop(Arc<AtomicBool>);
     impl Drop for ReleaseOnDrop {
@@ -914,6 +948,101 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(700)).is_err(),
             "a tag that fails the key must be dropped unread"
         );
+        listener.close();
+    }
+
+    #[cfg_attr(miri, ignore = "binds loopback UDP sockets, sleeps and joins threads")]
+    #[test]
+    fn a_noise_stage_sends_its_packets_before_the_first_datagram() {
+        // The relay records the first two client datagrams: the noise burst opens to its packet, the one after it is the session's own segment.
+        let mask = Mask::from_spec(&[Spec::Salamander {
+            password: "noise-relay".to_owned(),
+        }])
+        .expect("mask builds");
+        let noise = Arc::new(NoiseStage::new(
+            Arc::new(Items::new(vec![Item {
+                segments: Vec::new(),
+                packet: b"hello noise".to_vec(),
+                rand: Range::ordered(0, 0),
+                rand_range: Range::ordered(0, 255),
+                delay: Range::ordered(0, 0),
+            }])),
+            Range::ordered(0, 0),
+            mask.clone(),
+            None,
+        ));
+        let listener = Listener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            Config {
+                mask: mask.clone(),
+                ..Config::default()
+            },
+        )
+        .expect("bind");
+        let server_addr = listener.local_addr();
+        let relay = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("relay bind");
+        let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&recorded);
+        let relay_sock = relay.try_clone().expect("clone");
+        let stop = Arc::new(AtomicBool::new(false));
+        let relay_stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            relay_sock
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("timeout");
+            let mut buf = datagram_room();
+            let mut client: Option<SocketAddr> = None;
+            while !relay_stop.load(Ordering::Relaxed) {
+                let Ok((n, src)) = relay_sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                if src == server_addr {
+                    if let Some(to) = client {
+                        relay_sock.send_to(&buf[..n], to).ok();
+                    }
+                    continue;
+                }
+                client = Some(src);
+                rec.lock().unwrap().push(buf[..n].to_vec());
+                relay_sock.send_to(&buf[..n], server_addr).ok();
+            }
+        });
+        let conv = fresh_conversation();
+        let client = dial(
+            relay.local_addr().expect("relay addr"),
+            Config {
+                mask: mask.clone(),
+                noise: Some(noise),
+                ..Config::default()
+            },
+            conv,
+        )
+        .expect("dial via relay");
+        client.write(b"payload").expect("write");
+        let session = listener.accept().expect("session after the noise");
+        let mut buf = [0u8; 256];
+        session.set_read_deadline(Instant::now() + Duration::from_secs(5));
+        let n = session.read(&mut buf).expect("server read");
+        assert_eq!(&buf[..n], b"payload");
+        let wait = Instant::now();
+        while recorded.lock().unwrap().len() < 2 && wait.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let seen = recorded.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "the relay saw the burst and the segment");
+        let mut first = seen[0].clone();
+        assert_eq!(
+            mask.decode_in_place(&mut first).expect("noise opens"),
+            b"hello noise"
+        );
+        let mut second = seen[1].clone();
+        let segs = mask.decode_in_place(&mut second).expect("segment opens");
+        assert_eq!(
+            u16::from_be_bytes([segs[0], segs[1]]),
+            conv,
+            "the datagram after the burst is the session's own segment"
+        );
+        stop.store(true, Ordering::Relaxed);
         listener.close();
     }
 

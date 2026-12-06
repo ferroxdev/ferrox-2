@@ -1003,7 +1003,11 @@ fn open(spec: &ClientSpec, probe: bool) -> Result<Inner, String> {
     sock.tune_buffers(MASQUE_BUFFER);
     let sock = sock.with_options(spec.sockopt.clone());
     let sock = match spec.udp_mask.clone() {
-        Some(mask) => sock.with_udp_mask(mask, Vec::new()),
+        Some(mask) => sock.with_udp_mask(
+            mask,
+            Vec::new(),
+            spec.udp_noise.as_ref().map(|noise| noise.fork()),
+        ),
         None => sock,
     };
     let sock = match spec.udp_hop.as_ref() {
@@ -1395,6 +1399,7 @@ struct ClientSpec {
     quic: Option<ferrox_core::hysteria::QuicParams>,
     tcp_mask: Option<ferrox_core::finalmask::Chain>,
     udp_mask: Option<ferrox_core::kcp::Mask>,
+    udp_noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
     udp_hop: Option<ferrox_core::kcp::HopSpec>,
     sockopt: Option<Arc<crate::sockopt::SocketOptions>>,
     mtu: usize,
@@ -1540,8 +1545,9 @@ impl ClientSpec {
             crate::config::tcp_mask(stream)
                 .ok_or("masque names a finalmask.tcp stage this tree cannot carry")?,
         );
-        let (udp_mask, _, udp_hop) = crate::config::kcp_mask(stream)
+        let udp = crate::config::kcp_mask(stream)
             .ok_or("masque names a finalmask.udp stage this tree cannot carry")?;
+        let (udp_mask, udp_hop, udp_noise) = (udp.mask, udp.hop, udp.noise);
         let sockopt = crate::sockopt::parse_outbound(stream.and_then(|s| s.get("sockopt")))
             .map_err(|why| format!("masque sockopt: {why}"))?
             .map(Arc::new);
@@ -1571,7 +1577,8 @@ impl ClientSpec {
             large_segments,
             quic,
             tcp_mask,
-            udp_mask: (!udp_mask.is_empty()).then_some(udp_mask),
+            udp_mask: (!udp_mask.is_empty() || udp_noise.is_some()).then_some(udp_mask),
+            udp_noise,
             udp_hop,
             sockopt,
             mtu,
@@ -1617,6 +1624,7 @@ impl std::fmt::Debug for ClientSpec {
             .field("tcp_mask", &self.tcp_mask.is_some())
             .field("udp_mask", &self.udp_mask.is_some())
             .field("udp_hop", &self.udp_hop)
+            .field("udp_noise", &self.udp_noise)
             .field("sockopt", &self.sockopt.is_some())
             .field("mtu", &self.mtu)
             .field("mtu_named", &self.mtu_named)
@@ -3172,7 +3180,12 @@ pub(crate) fn serve_inbound(
             .map_err(|error| format!("masque sockopt on `{address}`: {error}"))?;
     }
     let sock = match &spec.udp_mask {
-        Some(mask) => Datagram::masked(sock, mask.clone(), spec.udp_filters.clone()),
+        Some(mask) => Datagram::masked(
+            sock,
+            mask.clone(),
+            spec.udp_filters.clone(),
+            spec.udp_noise.clone(),
+        ),
         None => Datagram::plain(sock),
     };
     let sock = sock.with_options(spec.sockopt.clone());
@@ -3313,6 +3326,7 @@ pub(crate) struct ServerSpec {
     pub(crate) warp: bool,
     pub(crate) tcp_mask: Option<ferrox_core::finalmask::Chain>,
     pub(crate) udp_mask: Option<ferrox_core::kcp::Mask>,
+    pub(crate) udp_noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
     pub(crate) udp_filters: Vec<ferrox_core::finalmask::SourceFilter>,
     quic: Option<ferrox_core::hysteria::QuicParams>,
     sockopt: Option<Arc<crate::sockopt::SocketOptions>>,
@@ -3332,6 +3346,7 @@ impl std::fmt::Debug for ServerSpec {
             .field("tcp_mask", &self.tcp_mask.is_some())
             .field("udp_mask", &self.udp_mask.is_some())
             .field("udp_filters", &self.udp_filters)
+            .field("udp_noise", &self.udp_noise)
             .field("sockopt", &self.sockopt.is_some())
             .finish()
     }
@@ -3400,8 +3415,10 @@ impl ServerSpec {
             crate::config::tcp_mask(stream)
                 .ok_or("masque names a finalmask.tcp stage this tree cannot carry")?,
         );
-        let (udp_mask, udp_filters, udp_hop) = crate::config::kcp_mask(stream)
+        let udp = crate::config::kcp_mask(stream)
             .ok_or("masque names a finalmask.udp stage this tree cannot carry")?;
+        let (udp_mask, udp_filters, udp_hop, udp_noise) =
+            (udp.mask, udp.filters, udp.hop, udp.noise);
         if udp_hop.is_some() {
             return Err("masque inbound names a client-only udphop stage".to_owned());
         }
@@ -3416,7 +3433,9 @@ impl ServerSpec {
             mtu_named,
             warp,
             tcp_mask,
-            udp_mask: (!udp_mask.is_empty() || !udp_filters.is_empty()).then_some(udp_mask),
+            udp_mask: (!udp_mask.is_empty() || !udp_filters.is_empty() || udp_noise.is_some())
+                .then_some(udp_mask),
+            udp_noise,
             udp_filters,
             quic,
             sockopt,
@@ -3678,6 +3697,7 @@ pub(crate) fn test_spec() -> ServerSpec {
         warp: false,
         tcp_mask: None,
         udp_mask: None,
+        udp_noise: None,
         udp_filters: Vec::new(),
         quic: None,
         sockopt: None,
@@ -5225,6 +5245,7 @@ mod tests {
             quic: None,
             tcp_mask: None,
             udp_mask: None,
+            udp_noise: None,
             udp_hop: None,
             sockopt: None,
             mtu: DEFAULT_MTU,
@@ -5722,6 +5743,7 @@ mod tests {
             warp: false,
             tcp_mask: None,
             udp_mask: None,
+            udp_noise: None,
             udp_filters: Vec::new(),
             quic: None,
             sockopt: None,
@@ -5803,6 +5825,7 @@ mod tests {
             warp: false,
             tcp_mask: None,
             udp_mask: None,
+            udp_noise: None,
             udp_filters: Vec::new(),
             quic: None,
             sockopt: None,
@@ -6335,6 +6358,7 @@ mod tests {
             quic: None,
             tcp_mask: None,
             udp_mask: None,
+            udp_noise: None,
             udp_hop: None,
             sockopt: None,
             mtu: DEFAULT_MTU,
@@ -7886,6 +7910,7 @@ mod tests {
             quic: None,
             tcp_mask: None,
             udp_mask: None,
+            udp_noise: None,
             udp_hop: None,
             sockopt: None,
             mtu: DEFAULT_MTU,
