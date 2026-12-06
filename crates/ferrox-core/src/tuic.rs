@@ -43,7 +43,7 @@ impl<'a> Address<'a> {
         if bytes.is_empty() {
             return None;
         }
-        if let Some(octets) = literal_v4(bytes) {
+        if let Some(octets) = Self::literal_v4(bytes) {
             return Some(Self::V4(octets));
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
