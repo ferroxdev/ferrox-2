@@ -526,6 +526,7 @@ fn push_u16(out: &mut String, value: u16) {
     }
 }
 
+#[cfg(test)]
 fn mask_v4(ip: Ipv4Addr, mask: u8) -> String {
     if mask >= 32 {
         return ip.to_string();
@@ -568,6 +569,7 @@ fn push_octet(out: &mut String, octet: u8) {
     }
 }
 
+#[cfg(test)]
 fn mask_v6(ip: Ipv6Addr, mask: i64) -> String {
     let mut out = String::with_capacity(45);
     push_masked_v6(&mut out, ip, mask);
