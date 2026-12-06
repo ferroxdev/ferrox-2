@@ -2294,6 +2294,46 @@ fn sweep_stalled_sessions(
     stale.into_iter().filter_map(|id| map.remove(&id)).collect()
 }
 
+const MAX_XHTTP_SESSIONS: usize = 4096;
+
+fn fresh_session(id: &str) -> Arc<Session> {
+    Arc::new(Session {
+        state: Mutex::new(SessionState {
+            upload: None,
+            upload_attached: false,
+            upload_done: false,
+            upload_fd: None,
+            packets: HashMap::new(),
+            next_seq: 0,
+            ended: false,
+            downlink: false,
+            last_seen: std::time::Instant::now(),
+            response: None,
+        }),
+        cv: Condvar::new(),
+        id: id.to_owned(),
+        owner: Mutex::new(None),
+    })
+}
+
+/// Insert `id` unless the table is already at its cap: past the cap the caller gets an unstored session, so a flood of fresh ids cannot grow the global map without bound.
+fn insert_session(map: &mut HashMap<String, Arc<Session>>, id: &str) -> Arc<Session> {
+    insert_session_capped(map, id, MAX_XHTTP_SESSIONS)
+}
+
+fn insert_session_capped(
+    map: &mut HashMap<String, Arc<Session>>,
+    id: &str,
+    cap: usize,
+) -> Arc<Session> {
+    if !map.contains_key(id) && map.len() >= cap {
+        return fresh_session(id);
+    }
+    map.entry(id.to_owned())
+        .or_insert_with(|| fresh_session(id))
+        .clone()
+}
+
 fn get_or_create_session(id: &str) -> Arc<Session> {
     let mut map = sessions().lock().expect("sessions lock");
     let budget = crate::budgets::relay_stall();
@@ -2324,28 +2364,7 @@ fn get_or_create_session(id: &str) -> Arc<Session> {
     if due {
         stalled.extend(sweep_stalled_sessions(&mut map, budget));
     }
-    let session = map
-        .entry(id.to_owned())
-        .or_insert_with(|| {
-            Arc::new(Session {
-                state: Mutex::new(SessionState {
-                    upload: None,
-                    upload_attached: false,
-                    upload_done: false,
-                    upload_fd: None,
-                    packets: HashMap::new(),
-                    next_seq: 0,
-                    ended: false,
-                    downlink: false,
-                    last_seen: std::time::Instant::now(),
-                    response: None,
-                }),
-                cv: Condvar::new(),
-                id: id.to_owned(),
-                owner: Mutex::new(None),
-            })
-        })
-        .clone();
+    let session = insert_session(&mut map, id);
     drop(map);
     // The owed answers run after the map lock, so a peer that stops reading cannot block a session lookup.
     for session in stalled {
@@ -6974,6 +6993,21 @@ mod tests {
         end_session(id);
         crate::budgets::clear();
         assert_eq!(swept, 0, "a live lookup swept the session table");
+    }
+
+    #[test]
+    fn a_full_session_table_refuses_new_ids_without_dropping_known_ones() {
+        let mut map: HashMap<String, Arc<Session>> = HashMap::new();
+        let first = insert_session_capped(&mut map, "one", 2);
+        let _second = insert_session_capped(&mut map, "two", 2);
+        let overflow = insert_session_capped(&mut map, "three", 2);
+        assert_eq!(map.len(), 2, "a fresh id past the cap is not stored");
+        assert!(!map.contains_key("three"));
+        assert!(!Arc::ptr_eq(&overflow, &first));
+        assert!(
+            Arc::ptr_eq(&first, &insert_session_capped(&mut map, "one", 2)),
+            "a known id still resolves to its stored session at the cap"
+        );
     }
 
     /// A reader left over from an ended session must not remove the fresh session that reused its id:

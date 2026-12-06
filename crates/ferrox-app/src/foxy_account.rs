@@ -1321,6 +1321,11 @@ fn read_h2_reply<R: std::io::Read + std::io::Write>(
     while !ended {
         let (len, kind, flags, id) = read_head_bounded(&mut *tls)
             .ok_or_else(|| format!("reading {host} {path}: frame head"))?;
+        if len > MAX_BODY {
+            return Err(format!(
+                "reading {host} {path}: frame above {MAX_BODY} bytes"
+            ));
+        }
         let mut frame = vec![0u8; len];
         std::io::Read::read_exact(&mut *tls, &mut frame)
             .map_err(|why| format!("reading {host} {path}: frame body: {why}"))?;
@@ -1610,9 +1615,19 @@ pub(crate) fn ask_to_file(
     } else {
         options.write(true).truncate(true);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
     let mut file = options
         .open(destination)
         .map_err(|why| format!("writing {}: {why}", destination.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
     read_body_to(
         &mut io,
         &reply.headers,
@@ -2023,6 +2038,20 @@ mod tests {
         let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
             .expect_err("the cumulative block is too large");
         assert!(error.contains("header block above 262144"), "{error}");
+    }
+
+    #[test]
+    fn a_frame_head_claiming_a_huge_body_is_refused_before_its_allocation() {
+        use crate::h2::Decoder;
+        let mut frames = std::io::Cursor::new(vec![0xff, 0xff, 0xff, 0x01, 0x00, 0, 0, 0, 1]);
+        let error = read_h2_reply(&mut frames, &mut Decoder::default(), 1, "example.test", "/")
+            .expect_err("a frame past the body cap is refused");
+        assert!(error.contains("frame above"), "{error}");
+        assert_eq!(
+            frames.position(),
+            9,
+            "the claimed body was never read into a buffer"
+        );
     }
 
     #[test]

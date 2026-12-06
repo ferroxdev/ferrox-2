@@ -3329,29 +3329,27 @@ fn http_accounts(inbound: &Json) -> SocksAccounts {
         .and_then(|settings| settings.get("accounts").or_else(|| settings.get("users")))
         .and_then(Json::as_arr)
         .unwrap_or(&[]);
-    let pairs = listed
-        .iter()
-        .map(|account| SocksAccount {
-            user: account
-                .get("user")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            pass: account
-                .get("pass")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_owned(),
+    let mut pairs = Vec::new();
+    for account in listed {
+        let Some(user) = account.get("user").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(pass) = account.get("pass").and_then(Json::as_str) else {
+            continue;
+        };
+        pairs.push(SocksAccount {
+            user: user.to_owned(),
+            pass: pass.to_owned(),
             email: account
                 .get("email")
                 .and_then(Json::as_str)
                 .unwrap_or("")
                 .to_owned(),
             level: account.get("level").and_then(Json::as_u32).unwrap_or(0),
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     SocksAccounts {
-        password: !pairs.is_empty(),
+        password: !listed.is_empty(),
         pairs,
     }
 }
@@ -10420,7 +10418,7 @@ fn serve_singmux_packet_addr(stream: crate::singmux::Stream, direct: bool) {
                 }
                 destination
             } else {
-                let Some(destination) = target.os_socket() else {
+                let Some(destination) = target.socket() else {
                     break;
                 };
                 destination
@@ -11747,8 +11745,9 @@ pub(crate) fn probe_stream(
     ProbeTarget::plain(out.clone()).probe_stream(dest, timeout)
 }
 
-/// One DNS datagram through the route's chosen outbound. The SOCKS UDP frame needs the
-/// resolved address, so a hostname resolves through the system before the chosen lane sees it.
+/// One DNS datagram through the route's chosen outbound. The lane is picked by the name the
+/// config gave, so a blocked or plain lane answers without resolving it anywhere; only a
+/// carried lane resolves, through the configured resolver, for the address its frame needs.
 pub(crate) fn dns_udp(
     host: &str,
     port: u16,
@@ -11756,6 +11755,22 @@ pub(crate) fn dns_udp(
     query: &[u8],
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
+    let dest = dns_destination(host, port);
+    if let Some(out) = dns_outbound(&dest, crate::router::Network::Udp, tag) {
+        if matches!(out, Outbound::Block(_)) {
+            return Ok(Some(Vec::new()));
+        }
+        if let Outbound::Freedom(freedom) = &out
+            && freedom.is_plain()
+        {
+            return Ok(None);
+        }
+        let target =
+            resolve_endpoint(host, port).ok_or_else(|| "dns udp: no endpoint".to_owned())?;
+        return dns_udp_with(&out, target, query, timeout)
+            .map(Some)
+            .ok_or_else(|| "dns udp: the routed query failed".to_owned());
+    }
     let target = dns_socket(host, port).ok_or_else(|| "dns udp: no endpoint".to_owned())?;
     dns_udp_target(target, tag, query, timeout)
 }
@@ -18779,7 +18794,19 @@ fn serve_hysteria_flow(mut flow: crate::hysteria::Flow, freedom: bool) {
     let Some(address) = crate::hysteria::read_request(&mut flow, deadline) else {
         return;
     };
-    let Some(target) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+    let Some((host, port_text)) = address.rsplit_once(':') else {
+        flow.close();
+        return;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let Ok(port) = port_text.parse::<u16>() else {
+        flow.close();
+        return;
+    };
+    let Some(target) = freedom_or_endpoint(host, port) else {
         flow.close();
         return;
     };
@@ -18939,11 +18966,7 @@ fn serve_hysteria_v1_flow(mut flow: crate::hysteria::Flow, host: &str, port: u16
     if !freedom {
         return;
     }
-    let Some(target) = (host, port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-    else {
+    let Some(target) = freedom_or_endpoint(host, port) else {
         let mut reply = Vec::with_capacity(8);
         let _ = ferrox_core::hysteria_v1::encode_server_response(
             &ferrox_core::hysteria_v1::ServerResponse {
@@ -33143,6 +33166,14 @@ fn direct_blocked(network: crate::router::Network, target: SocketAddr) -> bool {
     direct_freedom().is_some_and(|freedom| blocks_direct(freedom, network, target))
 }
 
+/// A named target through the installed freedom lane's resolver (configured DNS, hosts and strategy), never the host's own resolver.
+fn freedom_or_endpoint(host: &str, port: u16) -> Option<SocketAddr> {
+    match direct_freedom() {
+        Some(freedom) => freedom_socket(freedom, &Destination::Name(host.to_owned(), port)),
+        None => resolve_endpoint(host, port),
+    }
+}
+
 /// The address a direct mux substream dials after its redirect.
 fn direct_mux_address<R: Fn(&str, u16) -> Option<SocketAddr>>(
     target: &MuxTarget,
@@ -37723,10 +37754,7 @@ impl SsUdpLane {
     fn open(relay: &UdpSocket, ss: &ShadowsocksOut) -> Option<Self> {
         let method = ferrox_core::shadowsocks::Method::parse(&ss.method)?;
         let master = ferrox_core::shadowsocks::MasterKey::new(&ss.password, method.key_len());
-        let server: SocketAddr = format!("{}:{}", ss.address, ss.port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())?;
+        let server: SocketAddr = resolve_outbound(&ss.address, ss.port)?;
         let sources = Arc::new(Mutex::new(HashMap::new()));
         let done = Arc::new(AtomicBool::new(false));
         let reader = spawn_ss_udp_sources(&sources, relay, &master, method, Arc::clone(&done))?;
@@ -38097,11 +38125,7 @@ fn serve_socks_udp_shadowsocks2022(
         return;
     };
     let psk = list.last().expect("non-empty").clone();
-    let server: SocketAddr = match format!("{}:{}", ss.address, ss.port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-    {
+    let server: SocketAddr = match resolve_outbound(&ss.address, ss.port) {
         Some(server) => server,
         None => return,
     };
@@ -38428,7 +38452,7 @@ fn pool_dest(dest: Destination) -> Option<SocketAddr> {
     }
     match dest {
         Destination::Address(address) => Some(address),
-        Destination::Name(host, port) => (host.as_str(), port).to_socket_addrs().ok()?.next(),
+        Destination::Name(host, port) => resolve_endpoint(&host, port),
     }
 }
 
@@ -46687,14 +46711,6 @@ impl Destination {
         }
     }
 
-    /// The same answer through the operating system's resolver, for a path that never applied a redirect.
-    fn os_socket(&self) -> Option<SocketAddr> {
-        match self {
-            Self::Address(address) => Some(*address),
-            Self::Name(host, port) => format!("{host}:{port}").to_socket_addrs().ok()?.next(),
-        }
-    }
-
     /// The address to connect to directly: only a lane that carries no destination answers the name itself.
     pub(crate) fn port(&self) -> u16 {
         match self {
@@ -49565,15 +49581,19 @@ fn foxy_country(link: &ferrox_core::foxy::link::FoxyLink, settings: Option<&Json
     named.to_ascii_uppercase()
 }
 
-/// No CA file trusts the machine's anchors; an empty store is trust-nothing.
+/// No CA file trusts the machine's anchors; a named CA file that cannot be read trusts nothing, never every public root.
 fn ca_roots(settings: Option<&Json>) -> ferrox_core::tls::Anchors {
-    settings
+    let named = settings
         .and_then(|s| s.get("caCertFile"))
         .and_then(Json::as_str)
-        .and_then(crate::config::read_cert_file)
-        .map(|pem| ferrox_core::tls::Anchors::from(crate::quic::parse_ca_pem(&pem)))
-        .filter(|roots: &ferrox_core::tls::Anchors| !roots.is_empty())
-        .unwrap_or_else(crate::quic::system_roots)
+        .filter(|path| !path.is_empty());
+    match named {
+        Some(path) => crate::config::read_cert_file(path)
+            .map(|pem| ferrox_core::tls::Anchors::from(crate::quic::parse_ca_pem(&pem)))
+            .filter(|roots: &ferrox_core::tls::Anchors| !roots.is_empty())
+            .unwrap_or_else(|| ferrox_core::tls::Anchors::from(Vec::new())),
+        None => crate::quic::system_roots(),
+    }
 }
 
 /// The `VeePN` lane: an anonymous launch over a rotation of origins, one region's list, and the upstream that answers `Basic` for the pair it names.
@@ -49595,7 +49615,10 @@ fn find_veepn_outbound(root: &Json) -> Option<crate::veepn::VeepnOut> {
                 .map(|url| (*url).to_owned())
                 .collect();
         }
-        let udid = crate::veepn::udid(&foxy_text(settings, "udid"));
+        let Some(udid) = crate::veepn::udid(&foxy_text(settings, "udid")) else {
+            eprintln!("veepn: no entropy for the launch id: serves nothing");
+            continue;
+        };
         let region = foxy_text(settings, "region");
         let named = foxy_text(settings, "upstreamProxy");
         let upstream = if named.is_empty() {
@@ -49678,7 +49701,14 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             }
         };
         let roots = ca_roots(settings);
-        let pins = ferrox_core::foxy::pin::Pins::parse(foxy_list_or(&link, settings, "spkiPins"));
+        let Some(pins) =
+            ferrox_core::foxy::pin::Pins::parse_checked(foxy_list_or(&link, settings, "spkiPins"))
+        else {
+            eprintln!(
+                "foxy: spkiPins names a pin that is not base64 over 32 bytes: serves nothing"
+            );
+            continue;
+        };
         let edge_address = foxy_edge_address(settings);
         let candidates = foxy_candidates(
             outbound,
@@ -50159,9 +50189,13 @@ fn find_hysteria_outbound(root: &Json) -> Option<HysteriaOut> {
             .filter(|name| !name.is_empty())
             .unwrap_or(&address)
             .to_owned();
-        let roots = crate::config::tls_ca_roots(outbound)
-            .or_else(|| Some(crate::quic::system_roots()))
-            .filter(|roots| !roots.is_empty());
+        let roots = match crate::config::hysteria_tls_roots(outbound, config.insecure) {
+            Ok(roots) => roots,
+            Err(why) => {
+                eprintln!("hysteria outbound: {why}; it is not used");
+                continue;
+            }
+        };
         return Some(HysteriaOut {
             address,
             port,
@@ -86972,6 +87006,21 @@ mod tests {
         assert_eq!(account.level, 2);
     }
 
+    #[test]
+    fn an_http_account_without_a_password_is_no_account() {
+        let inbound =
+            crate::json::parse(r#"{"settings":{"accounts":[{"user":"alice"},{"pass":"x"},{}]}}"#)
+                .expect("parses");
+        let http = http_accounts(&inbound);
+        assert!(http.wants_credential(), "a named account list still asks");
+        assert!(
+            http.account(b"alice", b"").is_none(),
+            "no empty password is admitted"
+        );
+        assert!(http.account(b"", b"").is_none());
+        assert!(http.account(b"", b"x").is_none());
+    }
+
     /// The `users` alias xray's socks config also accepts: a front that names its account there admits the credential.
     #[test]
     fn socks_inbound_admits_the_users_spelling_of_its_accounts() {
@@ -97312,6 +97361,26 @@ mod dns_lane_tests {
         let got = dns_udp_with(&dns, target, &query, Duration::from_secs(2)).expect("lane answers");
         server.join().expect("server ends");
         assert_eq!(got, answer);
+    }
+
+    #[test]
+    fn a_blocked_dns_lane_answers_without_resolving_the_server_name() {
+        install_dns_route(
+            None,
+            Some(&Outbound::Block(ferrox_core::blackhole::Response::None)),
+        );
+        let got = dns_udp(
+            "dns-upstream.invalid.",
+            53,
+            None,
+            b"query-bytes",
+            Duration::from_secs(1),
+        );
+        install_dns_route(None, None);
+        assert!(
+            matches!(&got, Ok(Some(answer)) if answer.is_empty()),
+            "a blocked lane must answer by name, not fail on local resolution: {got:?}"
+        );
     }
 
     #[test]

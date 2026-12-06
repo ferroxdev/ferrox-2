@@ -899,6 +899,21 @@ struct Inbound {
     initial_dcid: Vec<u8>,
 }
 
+/// Drop served/wake entries for streams no thread holds, so sequential churn on one connection cannot grow either map without bound.
+fn prune_finished_wakes(wakes: &mut HashMap<u64, Arc<StreamWake>>, served: &mut HashSet<u64>) {
+    let mut finished = Vec::new();
+    wakes.retain(|id, wake| {
+        let live = Arc::strong_count(wake) > 1;
+        if !live {
+            finished.push(*id);
+        }
+        live
+    });
+    for id in finished {
+        served.remove(&id);
+    }
+}
+
 fn answer_hello(
     conn: &mut QuicheConnection,
     hello: &wire::ClientHello<'_>,
@@ -1571,6 +1586,9 @@ impl Router<'_> {
             if authenticate(inbound, auths, &mut conn, sock).is_none() {
                 return;
             }
+            if inbound.wakes.len() > 1024 {
+                prune_finished_wakes(&mut inbound.wakes, &mut inbound.served);
+            }
             let mut streams = Vec::new();
             let mut wakes = Vec::new();
             for id in conn.readable() {
@@ -2038,6 +2056,24 @@ mod tests {
             "a reply's head is one write into the scratch and its body is the caller's"
         );
         assert!(head.capacity() >= 22, "the scratch held every head");
+    }
+
+    #[test]
+    fn a_finished_stream_leaves_the_served_and_wake_maps() {
+        let live = Arc::new(StreamWake::new());
+        let mut wakes: HashMap<u64, Arc<StreamWake>> = HashMap::new();
+        wakes.insert(4, Arc::clone(&live));
+        wakes.insert(8, StreamWake::new());
+        let mut served: HashSet<u64> = HashSet::from([4, 8]);
+        prune_finished_wakes(&mut wakes, &mut served);
+        assert!(
+            wakes.contains_key(&4) && served.contains(&4),
+            "a held stream stays"
+        );
+        assert!(
+            !wakes.contains_key(&8) && !served.contains(&8),
+            "a finished stream is pruned from both maps"
+        );
     }
 
     #[test]

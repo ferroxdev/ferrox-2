@@ -2227,7 +2227,10 @@ fn h3_control_goaway(
             }
         }
         let mut chunk = [0u8; 1024];
-        while let Ok((n, _)) = conn.stream_recv(id, &mut chunk) {
+        while control.buf.len() < 64 * 1024 {
+            let Ok((n, _)) = conn.stream_recv(id, &mut chunk) else {
+                break;
+            };
             control.buf.extend_from_slice(&chunk[..n]);
         }
         if conn.stream_finished(id) {

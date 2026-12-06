@@ -53,6 +53,8 @@ const INPROXY_PACKET_ADJUSTMENT: usize = 110;
 const MAX_UDP_PAYLOAD: u64 = 1439;
 const INITIAL_WINDOW: u64 = 8 * 1024 * 1024;
 const STREAM_WINDOW: u64 = 8 * 1024 * 1024;
+const CRYPTO_WINDOW: u64 = 1024 * 1024;
+const CRYPTO_ENTRIES: usize = 1024;
 const MSS: u64 = 1200;
 const INITIAL_CWND: u64 = 10 * MSS;
 const MAX_CWND: u64 = 8 * 1024 * 1024;
@@ -2593,6 +2595,15 @@ impl Engine {
         if data.is_empty() {
             return Ok(());
         }
+        let end = offset.saturating_add(data.len() as u64);
+        if end > self.crypto_next[space].saturating_add(CRYPTO_WINDOW) {
+            return Err("psiphon quic: crypto flow control violated".to_owned());
+        }
+        if !self.crypto_recv[space].contains_key(&offset)
+            && self.crypto_recv[space].len() >= CRYPTO_ENTRIES
+        {
+            return Err("psiphon quic: crypto flow control violated".to_owned());
+        }
         let buffered = self.crypto_recv[space].entry(offset).or_default();
         if data.len() > buffered.len() {
             buffered.clear();
@@ -3334,6 +3345,21 @@ mod tests {
             Some(&b"long"[..]),
             "a retransmission at the same offset must not drop buffered bytes"
         );
+    }
+
+    #[test]
+    fn a_crypto_frame_far_past_the_window_is_refused() {
+        let mut engine = test_engine();
+        assert!(
+            engine
+                .feed_crypto(INITIAL, super::CRYPTO_WINDOW + 1200, b"x")
+                .is_err(),
+            "crypto past the window must not be buffered"
+        );
+        assert!(engine.crypto_recv[INITIAL].is_empty());
+        engine
+            .feed_crypto(INITIAL, 4, b"long")
+            .expect("crypto inside the window feeds");
     }
 
     #[test]

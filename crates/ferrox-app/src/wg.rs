@@ -9,9 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _, UdpSocket,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
@@ -771,14 +769,6 @@ impl WireGuardOut {
             .collect()
     }
 
-    /// A last answer when the tunnel's resolver is silent: the host's own resolver, so a name
-    /// still reaches the peer that routes it on a network that drops the tunnel's DNS.
-    fn host_resolve(host: &str) -> Vec<IpAddr> {
-        (host, 0)
-            .to_socket_addrs()
-            .map_or_default(|addrs| addrs.map(|address| address.ip()).collect())
-    }
-
     /// Answers a name through the kernel when Linux exposes one, and through the tunnel's DNS exchange otherwise.
     fn lookup(&self, host: &str) -> Arc<[IpAddr]> {
         let trimmed = host.strip_suffix('.').unwrap_or(host);
@@ -802,17 +792,8 @@ impl WireGuardOut {
         #[cfg(not(target_os = "linux"))]
         let answer = self.query(host);
         let (addrs, ttl) = answer.unwrap_or_else(|| {
-            let addrs = Self::host_resolve(host);
-            if addrs.is_empty() {
-                eprintln!(
-                    "wireguard: the tunnel DNS did not answer `{host}` and the host resolver has no address"
-                );
-            } else {
-                eprintln!(
-                    "wireguard: the tunnel DNS did not answer `{host}`; using the host resolver"
-                );
-            }
-            (addrs, DNS_NEGATIVE_TTL)
+            eprintln!("wireguard: the tunnel DNS did not answer `{host}`");
+            (Vec::new(), DNS_NEGATIVE_TTL)
         });
         let addrs: Arc<[IpAddr]> = addrs.into();
         self.remember(key.into_owned(), &addrs, ttl);
@@ -997,7 +978,7 @@ impl WireGuardOut {
         let mut prefix = [0u8; 2];
         stream.read_exact(&mut prefix).ok()?;
         let len = usize::from(u16::from_be_bytes(prefix));
-        if len == 0 {
+        if len == 0 || len > ferrox_core::dns::MESSAGE_MAX {
             return None;
         }
         let mut response = vec![0u8; len];
@@ -1147,7 +1128,7 @@ impl WireGuardOut {
         let mut prefix = [0u8; 2];
         app.read_exact(&mut prefix).ok()?;
         let len = usize::from(u16::from_be_bytes(prefix));
-        if len == 0 {
+        if len == 0 || len > ferrox_core::dns::MESSAGE_MAX {
             return None;
         }
         let mut response = vec![0u8; len];
@@ -4053,6 +4034,35 @@ mod tests {
         assert_eq!(
             counts.allocs, 1,
             "an uppercase name pays the lowercase copy"
+        );
+    }
+
+    #[test]
+    fn a_silent_tunnel_dns_never_falls_back_to_the_host_resolver() {
+        let config = DeviceConfig {
+            secret: [0x33; 32],
+            addresses: vec!["10.0.0.2".parse().unwrap()],
+            peers: vec![PeerConfig {
+                public: [0x44; 32],
+                preshared: [0; 32],
+                endpoint: Some("127.0.0.1:9".parse().expect("endpoint")),
+                endpoints: vec!["127.0.0.1:9".parse().expect("endpoint")],
+                keepalive: 0,
+                allowed: vec![("127.0.0.0".parse().unwrap(), 8)],
+            }],
+            mtu: 1420,
+            reserved: [0; 3],
+            is_client: Some(true),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let wireguard = WireGuardOut::with_dns_port(config, 0).expect("outbound");
+        assert!(
+            wireguard
+                .destinations(&Destination::Name("localhost".to_owned(), 443))
+                .is_empty(),
+            "a name the tunnel DNS did not answer must not reach the host resolver"
         );
     }
 

@@ -3002,7 +3002,11 @@ impl<'a> SrsReader<'a> {
         if count > 1_000_000 {
             return Err("SRS rule set names too many strings".to_owned());
         }
-        (0..count).map(|_| self.string()).collect()
+        let mut values = Vec::new();
+        for _ in 0..count {
+            values.push(self.string()?);
+        }
+        Ok(values)
     }
 
     fn u16s(&mut self) -> Result<Vec<u16>, String> {
@@ -3010,7 +3014,11 @@ impl<'a> SrsReader<'a> {
         if count > 1_000_000 {
             return Err("SRS rule set names too many values".to_owned());
         }
-        (0..count).map(|_| self.u16()).collect()
+        let mut values = Vec::new();
+        for _ in 0..count {
+            values.push(self.u16()?);
+        }
+        Ok(values)
     }
 
     fn u64s(&mut self) -> Result<Vec<u64>, String> {
@@ -3018,7 +3026,11 @@ impl<'a> SrsReader<'a> {
         if count > 1_000_000 {
             return Err("SRS rule set names too many values".to_owned());
         }
-        (0..count).map(|_| self.u64()).collect()
+        let mut values = Vec::new();
+        for _ in 0..count {
+            values.push(self.u64()?);
+        }
+        Ok(values)
     }
 
     fn bytes_vec(&mut self) -> Result<Vec<u8>, String> {
@@ -3099,7 +3111,7 @@ fn parse_srs(bytes: &[u8], tag: &str) -> Result<Vec<SetRule>, String> {
     if count > 1_000_000 {
         return Err(format!("routing rule set `{tag}` names too many rules"));
     }
-    let mut rules = Vec::with_capacity(count);
+    let mut rules = Vec::new();
     for _ in 0..count {
         rules.push(read_srs_rule(&mut reader, 0, tag)?);
     }
@@ -3170,7 +3182,7 @@ fn read_srs_rule(reader: &mut SrsReader<'_>, depth: usize, tag: &str) -> Result<
                     "routing rule set `{tag}` logical rule has no rules"
                 ));
             }
-            let mut rules = Vec::with_capacity(count);
+            let mut rules = Vec::new();
             for _ in 0..count {
                 rules.push(read_srs_rule(reader, depth + 1, tag)?);
             }
@@ -7623,6 +7635,18 @@ mod tests {
                 ..flow
             }),
             None
+        );
+    }
+
+    #[test]
+    fn an_srs_count_claim_allocates_nothing_for_the_rules_it_claims() {
+        let wrapped = wrap_srs(&varint(1_000_000));
+        let (got, counts) = ferrox_core::alloc_count::measure(|| parse_srs(&wrapped, "cap"));
+        assert!(got.is_err(), "a count with no rules refuses");
+        assert!(
+            counts.bytes < 32 * 1024 * 1024,
+            "a 3-byte count claiming 1000000 rules allocated {} bytes",
+            counts.bytes
         );
     }
 

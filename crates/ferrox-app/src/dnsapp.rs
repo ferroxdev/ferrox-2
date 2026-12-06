@@ -665,6 +665,26 @@ impl Resolver {
         self.lookup_inner(name, false, true).records()
     }
 
+    /// The hosts-table answer for `name` alone, with no server query: `Some` only when a pin (or an alias chain to one) names the host.
+    pub(crate) fn hosts_ips(self: &Arc<Self>, name: &str) -> Option<Vec<IpAddr>> {
+        let mut name = std::borrow::Cow::Borrowed(name.trim_end_matches('.'));
+        for _ in 0..=5 {
+            let lower = name.to_ascii_lowercase();
+            match self.host_lookup(&name, &lower, true, true) {
+                Some(HostAnswer::Ips(ips)) => return Some(ips),
+                Some(HostAnswer::Alias(next)) => {
+                    let next = next.trim_end_matches('.');
+                    if next.is_empty() {
+                        return None;
+                    }
+                    name = std::borrow::Cow::Owned(next.to_owned());
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// The same lookup with the answer's kind kept: the DNS lane answers an empty
     /// response and an rcode as themselves instead of calling both a hard error.
     pub(crate) fn lookup_result(self: &Arc<Self>, name: &str) -> Lookup {

@@ -191,6 +191,26 @@ const API_HELD: usize = 2 * WIRE_MAX;
 static API_SLOTS: crate::limit::Slots = crate::limit::Slots::new(API_WORKERS);
 static API_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Read `buf` whole before `deadline`, re-arming the socket timeout to what is left on every read so a peer dripping one byte per idle window cannot hold the worker past the deadline.
+fn read_exact_deadline(
+    stream: &mut Connection,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> bool {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match stream.read(&mut buf[done..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => done += n,
+        }
+    }
+    true
+}
+
 fn refuse_api() {
     if !API_REFUSED.swap(true, Ordering::Relaxed) {
         eprintln!("commander: {API_WORKERS} management connections are busy; refusing more");
@@ -420,7 +440,12 @@ impl Api {
             return;
         }
         let mut preface = [0u8; 24];
-        if stream.read_exact(&mut preface).is_err() || &preface != h2::MAGIC {
+        let preface_deadline = std::time::Instant::now()
+            .checked_add(idle)
+            .unwrap_or_else(std::time::Instant::now);
+        if !read_exact_deadline(&mut stream, &mut preface, preface_deadline)
+            || &preface != h2::MAGIC
+        {
             return;
         }
         if !h2::write_frame(&mut stream, h2::T_SETTINGS, 0, 0, &settings()) {
@@ -433,7 +458,17 @@ impl Api {
         let mut responses: HashMap<u32, Response> = HashMap::new();
         let mut flow = Flow::new();
         let mut last_id = 0u32;
-        while let Some((len, kind, flags, id)) = h2::read_head_bounded(&mut stream) {
+        loop {
+            let frame_deadline = std::time::Instant::now()
+                .checked_add(idle)
+                .unwrap_or_else(std::time::Instant::now);
+            let mut head_octets = [0u8; 9];
+            if !read_exact_deadline(&mut stream, &mut head_octets, frame_deadline) {
+                return;
+            }
+            let Some((len, kind, flags, id)) = h2::frame_from_head(head_octets) else {
+                return;
+            };
             let cap = match kind {
                 h2::T_HEADERS | h2::T_CONT => h2::HEAD_CAP,
                 _ => WIRE_MAX,
@@ -454,7 +489,7 @@ impl Api {
                     | h2::T_GOAWAY
             ) {
                 let mut body = vec![0u8; len];
-                if stream.read_exact(&mut body).is_err() {
+                if !read_exact_deadline(&mut stream, &mut body, frame_deadline) {
                     return;
                 }
                 body
@@ -463,7 +498,7 @@ impl Api {
                 let mut waste = [0u8; 4096];
                 while left > 0 {
                     let take = left.min(waste.len());
-                    if stream.read_exact(&mut waste[..take]).is_err() {
+                    if !read_exact_deadline(&mut stream, &mut waste[..take], frame_deadline) {
                         return;
                     }
                     left -= take;
@@ -2440,6 +2475,25 @@ mod tests {
         assert!(
             zero_sized_api_connection(true),
             "a preface-only connection outlived its bound"
+        );
+    }
+
+    /// A peer dripping one byte per idle window (< idle each) must still lose its worker at the frame deadline: the bound is per frame, not per read.
+    #[test]
+    fn a_dripping_api_peer_loses_its_worker_at_the_frame_deadline() {
+        let (mut client, waited) = api_connection(Duration::from_millis(50));
+        let mut ended = false;
+        for _ in 0..50 {
+            let _ = client.write_all(&[0]);
+            std::thread::sleep(Duration::from_millis(40));
+            if waited.try_recv().is_ok() {
+                ended = true;
+                break;
+            }
+        }
+        assert!(
+            ended,
+            "a dripping peer held its management worker past the frame deadline"
         );
     }
 

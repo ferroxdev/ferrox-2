@@ -2470,7 +2470,15 @@ fn authenticate(conn: &mut QuicheConnection, inner: &mut Inner, users: &[User]) 
     }
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&inner.auth[2..18]);
-    let user = users.iter().find(|user| user.uuid == uuid);
+    let user = {
+        let mut found = None;
+        for candidate in users {
+            if constant_eq(&candidate.uuid, &uuid) {
+                found = Some(candidate);
+            }
+        }
+        found
+    };
     let password: &[u8] = match user {
         Some(user) => user.password.as_bytes(),
         None => &[],

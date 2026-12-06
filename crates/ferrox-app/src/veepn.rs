@@ -8,7 +8,7 @@ use ferrox_core::veepn::{self, BASIC_HEAD};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// The plane's cached state: the token as the plane wants it, and one server list per region. The origins a walk reads are not here — they are fixed at boot, so they sit beside the lock rather than behind it.
 #[derive(Debug, Default)]
@@ -699,44 +699,14 @@ fn zone_name() -> String {
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
-static FALLBACK_ID: AtomicU64 = AtomicU64::new(1);
 
-fn fallback_seed(nanos: u128, pid: u32, sequence: u64, salt: usize) -> u64 {
-    let mut state = (nanos as u64)
-        ^ ((nanos >> 64) as u64)
-        ^ u64::from(pid).rotate_left(32)
-        ^ sequence.rotate_left(17)
-        ^ (salt as u64).rotate_left(43);
-    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    state ^ (state >> 31)
-}
-
-/// The id the launch publishes as `udid`: the one configured, or a version-4 drawn for this process so the plane's free pool sees one device rather than one per flow. Written a byte at a time — no formatter runs.
-pub(crate) fn udid(named: &str) -> String {
+/// The id the launch publishes as `udid`: the one configured, or a version-4 drawn for this process so the plane's free pool sees one device rather than one per flow. Written a byte at a time — no formatter runs. Without entropy there is no id: a clock-derived device id would be predictable.
+pub(crate) fn udid(named: &str) -> Option<String> {
     if !named.is_empty() {
-        return named.to_owned();
+        return Some(named.to_owned());
     }
     let mut raw = [0u8; 16];
-    if getrandom::fill(&mut raw).is_err() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let mut state = fallback_seed(
-            nanos,
-            std::process::id(),
-            FALLBACK_ID.fetch_add(1, Ordering::Relaxed),
-            std::ptr::addr_of!(FALLBACK_ID) as usize,
-        );
-        for byte in &mut raw {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut mixed = state;
-            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            *byte = (mixed ^ (mixed >> 31)) as u8;
-        }
-    }
+    getrandom::fill(&mut raw).ok()?;
     raw[6] = (raw[6] & 0x0f) | 0x40;
     raw[8] = (raw[8] & 0x3f) | 0x80;
     let mut text = String::with_capacity(36);
@@ -747,7 +717,7 @@ pub(crate) fn udid(named: &str) -> String {
         text.push(HEX[usize::from(byte >> 4)] as char);
         text.push(HEX[usize::from(byte & 0x0f)] as char);
     }
-    text
+    Some(text)
 }
 
 #[cfg(test)]
@@ -755,12 +725,6 @@ mod tests {
     use ferrox_core::tls::TlsProvider as _;
 
     use super::*;
-
-    #[test]
-    fn fallback_seed_moves_with_the_launch() {
-        assert_ne!(fallback_seed(1, 100, 2, 7), fallback_seed(2, 100, 2, 7));
-        assert_ne!(fallback_seed(1, 100, 2, 7), fallback_seed(1, 100, 2, 8));
-    }
 
     /// A flow still dialing the retired list must not evict the replacement another flow installed.
     #[test]
@@ -1094,8 +1058,8 @@ mod tests {
     /// The id the plane keys its free pool on: one per process unless the config names one, and shaped the way a v4 has to be.
     #[test]
     fn the_launch_id_is_the_one_configured_or_a_version_four() {
-        assert_eq!(udid("given-id"), "given-id");
-        let drawn = udid("");
+        assert_eq!(udid("given-id"), Some("given-id".to_owned()));
+        let drawn = udid("").expect("entropy draws an id");
         let bytes = drawn.as_bytes();
         assert_eq!(bytes.len(), 36, "{drawn}");
         let hyphens: Vec<usize> = bytes
@@ -1114,7 +1078,11 @@ mod tests {
             matches!(&drawn[19..20], "8" | "9" | "a" | "b"),
             "variant ten: {drawn}"
         );
-        assert_ne!(drawn, udid(""), "two lanes are two devices");
+        assert_ne!(
+            drawn,
+            udid("").expect("entropy draws an id"),
+            "two lanes are two devices"
+        );
     }
 
     /// The lane's open, end to end: an upstream that reads the `Basic` pair the region's list coded, answers 200, and carries the tunnel's bytes back. This is the witness that the pair reaches the wire where a `Bearer` pass would.

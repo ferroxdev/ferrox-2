@@ -199,6 +199,11 @@ pub(crate) fn serve(
     serve_accepted(accepted, reader, writer, close);
 }
 
+/// Whether two user hashes agree, without a timing short-circuit on the matching prefix.
+fn hash_eq(left: &[u8], right: &[u8]) -> bool {
+    crate::proxy::constant_time_eq(left, right)
+}
+
 /// The account whose identity header opened the request: from here its email and level are the flow's, and the counters ride the stream.
 fn authenticate(email: &str, level: u32) -> crate::stats::Meter {
     crate::accesslog::reidentify(email, level);
@@ -242,13 +247,15 @@ fn serve_relay_on(
     let Some(hash) = shadowsocks2022::decrypt_eih(method, relay_psk, &salt, &eih) else {
         return;
     };
-    let Some((_, target)) = dests
-        .iter()
-        .find(|(k, _)| shadowsocks2022::user_hash(k) == hash)
-    else {
+    let mut found: Option<SocketAddr> = None;
+    for (key, target) in dests {
+        if hash_eq(&shadowsocks2022::user_hash(key), &hash) {
+            found = Some(*target);
+        }
+    }
+    let Some(target) = found else {
         return;
     };
-    let target = *target;
     let Ok(mut next) = crate::conn::dial_tcp(&target, Duration::from_secs(8)) else {
         return;
     };
@@ -370,9 +377,13 @@ fn accept_on(
     let mut eih = [0u8; BLOCK_LEN];
     read_exact(reader, &mut eih).ok()?;
     let hash = shadowsocks2022::decrypt_eih(method, &list[0], &salt_probe, &eih)?;
-    let idx = list[1..]
-        .iter()
-        .position(|p| shadowsocks2022::user_hash(p) == hash)?;
+    let mut found: Option<usize> = None;
+    for (at, p) in list[1..].iter().enumerate() {
+        if hash_eq(&shadowsocks2022::user_hash(p), &hash) {
+            found = Some(at);
+        }
+    }
+    let idx = found?;
     let user = list[1 + idx].clone();
     // The identity header names one account: the flow line reads that user and the counters ride both legs.
     let meter = identities
