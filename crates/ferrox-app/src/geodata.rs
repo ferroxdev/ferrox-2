@@ -1726,10 +1726,7 @@ fn decode_h2_headers(
     if decoded.is_none() && refused.is_none() {
         refused = Some("geodata h2 response has malformed headers".to_owned());
     }
-    match refused {
-        Some(reason) => Err(reason),
-        None => Ok(()),
-    }
+    refused.map_or(Ok(()), Err)
 }
 
 fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool), String> {
@@ -1875,6 +1872,7 @@ impl<'a, S: Read + Write> H2Body<'a, S> {
 }
 
 impl<S: Read + Write> Read for H2Body<'_, S> {
+    #[allow(clippy::too_many_lines)]
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
