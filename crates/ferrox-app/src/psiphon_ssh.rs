@@ -2034,6 +2034,15 @@ pub(crate) struct HandshakeState {
     pub(crate) steering_ip: Option<String>,
 }
 
+/// The web API fills the cell after the session exists, so its cell starts empty; the SSH API's result is already in hand.
+fn initial_handshake_cell(web_api: bool, state: HandshakeState) -> OnceLock<HandshakeState> {
+    if web_api {
+        OnceLock::new()
+    } else {
+        state.into()
+    }
+}
+
 impl Session {
     /// Dial a server, negotiate the tunnel, and authenticate as the entry's user.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2316,7 +2325,7 @@ impl Session {
             provider_id: server.provider_id.clone(),
             region: server.region.clone(),
             fronting_provider_id: server.fronting_provider_id.clone(),
-            handshake: handshake.into(),
+            handshake: initial_handshake_cell(web_api, handshake),
         });
         let read_inner = Arc::clone(&inner);
         std::thread::Builder::new()
@@ -2422,7 +2431,9 @@ impl Session {
         if self.is_closed() {
             return Err("psiphon ssh api: the session is closed".to_owned());
         }
-        let _request = lock(&self.inner.request_lock);
+        let deadline = Instant::now() + timeout;
+        let _request = lock_until(&self.inner.request_lock, deadline)
+            .map_err(|_| format!("psiphon ssh api {name} timed out"))?;
         if self.is_closed() {
             return Err("psiphon ssh api: the session is closed".to_owned());
         }
@@ -2436,15 +2447,23 @@ impl Session {
         put_str(&mut request, name.as_bytes());
         request.push(1);
         request.extend_from_slice(payload);
-        if let Err(error) = self.inner.send(&request) {
+        if let Err(error) = self.inner.send_until(&request, Some(deadline)) {
             let _ = lock(&self.inner.pending_api).take();
             return Err(error);
         }
-        match wait.recv_timeout(timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.inner.api_timed_out.store(true, Ordering::Release);
+            let _ = lock(&self.inner.pending_api).take();
+            self.close();
+            return Err(format!("psiphon ssh api {name} timed out"));
+        }
+        match wait.recv_timeout(remaining) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
                 self.inner.api_timed_out.store(true, Ordering::Release);
                 let _ = lock(&self.inner.pending_api).take();
+                self.inner.close();
                 Err(format!("psiphon ssh api {name} timed out"))
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -2465,10 +2484,17 @@ impl Session {
         let upstream = random_size(min_upstream, max_upstream);
         let downstream = random_size(min_downstream, max_downstream);
         let request = format!(r#"{{"u":{upstream},"d":{downstream}}}"#);
+        let deadline = Instant::now() + limit;
         let mut channel = self
-            .open_payload(b"random@psiphon.ca", request.as_bytes(), "liveness stream")?
+            .open_payload_with_window(
+                b"random@psiphon.ca",
+                request.as_bytes(),
+                "liveness stream",
+                API_CHANNEL_WINDOW,
+                Some(deadline),
+            )?
             .ok_or_else(|| "psiphon ssh refused the liveness stream".to_owned())?;
-        channel.deadline = Some(Instant::now() + limit);
+        channel.deadline = Some(deadline);
         let mut reader = channel.clone();
         let writer = std::thread::Builder::new()
             .name("psiphon-liveness".to_owned())
@@ -2519,16 +2545,6 @@ impl Session {
         }
         joined?;
         Ok(())
-    }
-
-    /// The payload a probe sends on a freshly opened channel.
-    fn open_payload(
-        &self,
-        channel_type: &[u8],
-        extra: &[u8],
-        target: &str,
-    ) -> Result<Option<Channel>, String> {
-        self.open_payload_with_window(channel_type, extra, target, API_CHANNEL_WINDOW, None)
     }
 
     fn open_payload_with_window(
@@ -2737,16 +2753,23 @@ impl Session {
         tls.write_all(request.as_bytes())
             .map_err(|error| format!("psiphon web api request: {error}"))?;
         let mut response = Vec::new();
-        std::io::Read::by_ref(&mut tls)
-            .take(WEB_REPLY_MAX as u64 + 1)
-            .read_to_end(&mut response)
-            .map_err(|error| format!("psiphon web api response: {error}"))?;
-        if response.len() > WEB_REPLY_MAX {
-            return Err(format!(
-                "psiphon web api: reply above {WEB_REPLY_MAX} bytes"
-            ));
-        }
-        let body = http_response_body(&response)?;
+        let mut chunk = [0u8; 8192];
+        let body = loop {
+            let read = std::io::Read::read(&mut tls, &mut chunk)
+                .map_err(|error| format!("psiphon web api response: {error}"))?;
+            if read == 0 {
+                break http_response_body(&response)?;
+            }
+            response.extend_from_slice(&chunk[..read]);
+            if response.len() > WEB_REPLY_MAX {
+                return Err(format!(
+                    "psiphon web api: reply above {WEB_REPLY_MAX} bytes"
+                ));
+            }
+            if let Some(body) = framed_response_body(&response)? {
+                break body;
+            }
+        };
         let config = body
             .split(|byte| *byte == b'\n')
             .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
@@ -2802,7 +2825,13 @@ fn ssh_keepalive(inner: &Weak<Inner>, config: KeepAlive) {
         if inner.idle() < config.inactive {
             continue;
         }
-        let _request = lock(&inner.request_lock);
+        let deadline = Instant::now() + config.timeout;
+        let Ok(_request) = lock_until(&inner.request_lock, deadline) else {
+            continue;
+        };
+        if inner.closed.load(Ordering::Acquire) || inner.api_timed_out.load(Ordering::Acquire) {
+            return;
+        }
         let padding = config.padding();
         let mut request = Vec::with_capacity(64 + padding);
         request.push(MSG_GLOBAL_REQUEST);
@@ -2815,12 +2844,13 @@ fn ssh_keepalive(inner: &Weak<Inner>, config: KeepAlive) {
         }
         let (reply, wait) = mpsc::channel();
         *lock(&inner.pending_request) = Some(reply);
-        if inner.send(&request).is_err() {
+        if inner.send_until(&request, Some(deadline)).is_err() {
             inner.close();
             return;
         }
-        if let Ok(true) = wait.recv_timeout(config.timeout) {
-        } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Either reply proves the peer answered; only silence closes the session.
+        if wait.recv_timeout(remaining).is_err() {
             let _ = lock(&inner.pending_request).take();
             inner.close();
             return;
@@ -2841,8 +2871,14 @@ impl Inner {
         if !self.flush_deferred_close(&mut writer, deadline) {
             return Err("psiphon ssh write: session closed".to_owned());
         }
-        with_writer_deadline(&mut writer, deadline, |writer| writer.send(payload))
-            .map_err(|error| format!("psiphon ssh write: {error}"))
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("psiphon ssh write: deadline expired".to_owned());
+        }
+        let result = with_writer_deadline(&mut writer, deadline, |writer| writer.send(payload));
+        if result.is_err() {
+            self.close();
+        }
+        result.map_err(|error| format!("psiphon ssh write: {error}"))
     }
 
     /// Send every close frame a contended writer deferred, before the caller's own payload.
@@ -2923,17 +2959,32 @@ impl Inner {
     }
 
     /// A per-channel frame leaves only while the channel still names a remote id, read under the writer lock.
-    fn send_framed(&self, state: &ChannelState, payload: &mut [u8]) -> bool {
-        let mut writer = lock(&self.writer);
-        if !self.flush_deferred_close(&mut writer, None) {
+    fn send_framed(
+        &self,
+        state: &ChannelState,
+        payload: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> bool {
+        let mut writer = match deadline {
+            Some(deadline) => match lock_until(&self.writer, deadline) {
+                Ok(guard) => guard,
+                Err(_) => return false,
+            },
+            None => lock(&self.writer),
+        };
+        if !self.flush_deferred_close(&mut writer, deadline) {
             return false;
         }
         let remote = state.remote.load(Ordering::Acquire);
         if remote == NO_CHANNEL || self.closed.load(Ordering::Acquire) {
             return false;
         }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
         payload[1..5].copy_from_slice(&remote.to_be_bytes());
-        let sent = writer.send(payload).is_ok();
+        let sent =
+            with_writer_deadline(&mut writer, deadline, |writer| writer.send(payload)).is_ok();
         if !sent {
             self.close();
         }
@@ -3040,7 +3091,9 @@ impl Channel {
     pub(crate) fn shutdown(&self) {
         let mut payload = [0u8; 5];
         payload[0] = MSG_CHANNEL_EOF;
-        let _ = self.session.send_framed(&self.state, &mut payload);
+        let _ = self
+            .session
+            .send_framed(&self.state, &mut payload, self.deadline);
     }
 
     fn adjust(&self, amount: u64) {
@@ -3050,7 +3103,9 @@ impl Channel {
         let mut payload = [0u8; 9];
         payload[0] = MSG_CHANNEL_WINDOW_ADJUST;
         payload[5..].copy_from_slice(&u32::try_from(amount).unwrap_or(u32::MAX).to_be_bytes());
-        let _ = self.session.send_framed(&self.state, &mut payload);
+        let _ = self
+            .session
+            .send_framed(&self.state, &mut payload, self.deadline);
     }
 }
 
@@ -3097,6 +3152,7 @@ impl ChannelState {
         recv.closed = true;
         drop(recv);
         self.cond.notify_all();
+        let _credit = lock(&self.remote_window);
         self.window_cond.notify_all();
     }
 
@@ -3123,6 +3179,7 @@ impl ChannelState {
         drop(pool);
         drop(recv);
         self.cond.notify_all();
+        let _credit = lock(&self.remote_window);
         self.window_cond.notify_all();
     }
 }
@@ -3396,6 +3453,12 @@ impl Read for Channel {
         let adjust_at = window_adjust_at(self.state.window);
         let mut drained = None;
         let take = loop {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(liveness_timeout());
+            }
             let mut recv = lock(&self.state.recv);
             if let Some(chunk) = recv.chunks.front_mut() {
                 if chunk.start < chunk.end {
@@ -4980,6 +5043,7 @@ fn kex(
         cipher,
         expected_host_key,
         kex_name,
+        host_key,
         client_host.as_bytes(),
     )?;
     if parsed.discard_guess {
@@ -5112,6 +5176,7 @@ fn parse_kexinit(
     cipher_offer: &str,
     expected_host_key: &[u8],
     client_kex: &str,
+    host_key_offer: &str,
     client_host_key: &[u8],
 ) -> Result<KexInit, String> {
     let mut at = 17;
@@ -5177,7 +5242,10 @@ fn parse_kexinit(
     } else {
         &["rsa-sha2-256", "rsa-sha2-512", "ssh-rsa"]
     };
-    for client in supported {
+    for client in host_key_offer
+        .split(',')
+        .filter(|name| supported.contains(name))
+    {
         if host_key
             .split(|byte| *byte == b',')
             .any(|name| name == client.as_bytes())
@@ -5814,8 +5882,8 @@ fn percent_encode_query(value: &str, out: &mut String) {
     }
 }
 
-/// The body of one HTTP/1.x response, accepting a fixed length, chunked framing, or close-delimited bytes.
-fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
+/// The body bytes and framing of one HTTP/1.x response whose headers are complete.
+fn response_parts(response: &[u8]) -> Result<(&[u8], bool, Option<usize>), String> {
     let end = ferrox_core::foxy::head_end(response)
         .ok_or_else(|| "psiphon web api: the response has no headers".to_owned())?;
     let header = std::str::from_utf8(&response[..end])
@@ -5848,6 +5916,12 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
             length = value.parse::<usize>().ok();
         }
     }
+    Ok((body, chunked, length))
+}
+
+/// The body of one HTTP/1.x response, accepting a fixed length, chunked framing, or close-delimited bytes.
+fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
+    let (body, chunked, length) = response_parts(response)?;
     if chunked {
         return decode_chunked(body);
     }
@@ -5855,6 +5929,21 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
         Some(length) if length <= body.len() => Ok(body[..length].to_vec()),
         Some(_) => Err("psiphon web api: the response body is shorter than its length".to_owned()),
         None => Ok(body.to_vec()),
+    }
+}
+
+/// The body once its framing is complete, while the headers or framed bytes are still arriving.
+fn framed_response_body(response: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    if ferrox_core::foxy::head_end(response).is_none() {
+        return Ok(None);
+    }
+    let (body, chunked, length) = response_parts(response)?;
+    if chunked {
+        return Ok(decode_chunked(body).ok());
+    }
+    match length {
+        Some(length) if length <= body.len() => Ok(Some(body[..length].to_vec())),
+        _ => Ok(None),
     }
 }
 
@@ -6118,12 +6207,13 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 eprintln!("psiphon: ssh channel confirmed local {local} remote {remote}");
             }
             state.remote.store(remote, Ordering::Release);
-            *lock(&state.remote_window) = u64::from(window);
             state.remote_packet.store(packet_size, Ordering::Release);
             if let Some(tx) = lock(&state.open).take() {
                 let _ = tx.send(Ok(OpenResult::Confirmed));
             }
             state.cond.notify_all();
+            let mut credit = lock(&state.remote_window);
+            *credit = u64::from(window);
             state.window_cond.notify_all();
             Dispatch::Recycle(packet.buffer)
         }
@@ -6153,7 +6243,8 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 return Dispatch::Stop;
             };
             if let Some(state) = by_local(inner, local) {
-                *lock(&state.remote_window) += u64::from(add);
+                let mut credit = lock(&state.remote_window);
+                *credit += u64::from(add);
                 state.window_cond.notify_all();
             }
             Dispatch::Recycle(packet.buffer)
@@ -6260,7 +6351,7 @@ fn dispatch(inner: &Arc<Inner>, packet: Packet) -> Dispatch {
                 if let Some(state) = by_local(inner, local) {
                     let mut payload = [0u8; 5];
                     payload[0] = kind;
-                    let _ = inner.send_framed(&state, &mut payload);
+                    let _ = inner.send_framed(&state, &mut payload, None);
                 }
             }
             Dispatch::Recycle(packet.buffer)
@@ -6555,6 +6646,7 @@ mod tests {
             "aes128-ctr",
             expected,
             "curve25519-sha256",
+            "rsa-sha2-256,ssh-ed25519",
             b"rsa-sha2-256",
         )
         .expect("the server's first host key differs from the client's");
@@ -6567,11 +6659,30 @@ mod tests {
             "aes128-ctr",
             rsa,
             "curve25519-sha256",
+            "rsa-sha2-256,ssh-ed25519",
             b"rsa-sha2-256",
         )
         .expect("the first host key matches");
         assert_eq!(parsed.host_key, "rsa-sha2-256");
         assert!(!parsed.discard_guess);
+        let preferred = kexinit(
+            "curve25519-sha256",
+            "rsa-sha2-256,rsa-sha2-512,ssh-rsa",
+            false,
+        );
+        let parsed = parse_kexinit(
+            &preferred,
+            "aes128-ctr",
+            rsa,
+            "curve25519-sha256",
+            "rsa-sha2-512,rsa-sha2-256,ssh-rsa,ssh-ed25519",
+            b"rsa-sha2-512",
+        )
+        .expect("the client's preferred host key is offered");
+        assert_eq!(
+            parsed.host_key, "rsa-sha2-512",
+            "the client's advertised order, not the fixed list, selects the algorithm"
+        );
     }
 
     /// The handshake names are borrowed, whether configured or defaulted, so no handshake clones four strings.
@@ -7170,9 +7281,140 @@ mod tests {
         assert_eq!(&der[2..], [0x02, 3, 1, 0, 1, 0x02, 1, 3]);
     }
 
+    fn test_session_with_peer() -> (Session, Arc<Inner>, TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let peer = TcpStream::connect(listener.local_addr().expect("address")).expect("peer");
+        let (local, _) = listener.accept().expect("accept");
+        let writer_peer = peer.try_clone().expect("clone");
+        let shutdown_peer = writer_peer.try_clone().expect("clone");
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let inner = Arc::new(Inner {
+            writer: Mutex::new(PacketWriter::new(writer_peer, None, None, None)),
+            channels: Mutex::new(HashMap::new()),
+            deferred_close: Mutex::new(Vec::new()),
+            close_wake: Condvar::new(),
+            pool: Arc::clone(&pool),
+            channel_window: DEFAULT_CHANNEL_WINDOW,
+            next_channel: AtomicU32::new(1),
+            closed: AtomicBool::new(false),
+            closed_at: AtomicU64::new(u64::MAX),
+            socket: Stream::Tcp(peer),
+            relay: Mutex::new(None),
+            opened_at: Instant::now(),
+            last_read: AtomicU64::new(0),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
+            burst: Mutex::new(crate::psiphon_burst::Burst::default()),
+            burst_enabled: false,
+            pending_request: Mutex::new(None),
+            pending_api: Mutex::new(None),
+            api_timed_out: AtomicBool::new(false),
+            request_lock: Mutex::new(()),
+            requests: None,
+            server: "test".to_owned(),
+            protocol: "SSH",
+            provider_id: None,
+            region: None,
+            fronting_provider_id: None,
+            handshake: HandshakeState::default().into(),
+        });
+        let session = Session {
+            inner: Arc::clone(&inner),
+            id: 0,
+            packet_tunnel_channel_window: 0,
+        };
+        (session, inner, shutdown_peer, local)
+    }
+
+    #[test]
+    fn the_web_handshake_cell_starts_empty_for_the_web_result() {
+        let web = initial_handshake_cell(true, HandshakeState::default());
+        let state = HandshakeState {
+            client_region: Some("NL".to_owned()),
+            ..HandshakeState::default()
+        };
+        assert!(web.set(state).is_ok(), "the web result must be storable");
+        assert_eq!(
+            web.get().expect("stored").client_region.as_deref(),
+            Some("NL")
+        );
+        let ssh = initial_handshake_cell(
+            false,
+            HandshakeState {
+                client_region: Some("US".to_owned()),
+                ..HandshakeState::default()
+            },
+        );
+        assert_eq!(
+            ssh.get().expect("prefilled").client_region.as_deref(),
+            Some("US")
+        );
+    }
+
     #[test]
     fn a_channel_write_respects_the_remote_packet() {
-        assert_eq!(u64::from(CHANNEL_PACKET), 32 * 1024);
+        let channel = test_channel_with_chunks(&[]);
+        *lock(&channel.state.remote_window) = u64::from(CHANNEL_PACKET) * 3;
+        let take = channel
+            .take_window(CHANNEL_PACKET as usize * 2)
+            .expect("window credit available");
+        assert_eq!(take, CHANNEL_PACKET as usize);
+        assert_eq!(
+            *lock(&channel.state.remote_window),
+            u64::from(CHANNEL_PACKET) * 2,
+            "only the emitted packet spends credit"
+        );
+    }
+
+    #[test]
+    fn an_api_timeout_retires_the_session() {
+        let (session, inner, shutdown_peer, local) = test_session_with_peer();
+        let _keep = (&shutdown_peer, &local);
+        let error = session
+            .api_request("test", b"", Duration::from_millis(80))
+            .expect_err("no peer answers the request");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            inner.closed.load(Ordering::Acquire),
+            "a timed-out reply slot must not be inherited by the next request"
+        );
+    }
+
+    #[test]
+    fn an_api_request_deadline_bounds_the_writer_wait() {
+        let (session, inner, shutdown_peer, local) = test_session_with_peer();
+        let _keep = (&shutdown_peer, &local);
+        let _writer = lock(&inner.writer);
+        let (tx, rx) = mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let result = session.api_request("test", b"", Duration::from_millis(80));
+            let closed = session.inner.closed.load(Ordering::Acquire);
+            let _ = tx.send((result, closed));
+        });
+        let (error, closed) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the request returns at its deadline, not when the writer frees");
+        let error = error.expect_err("the writer wait expired");
+        assert!(error.contains("deadline"), "{error}");
+        assert!(
+            !closed,
+            "expiring before the writer is acquired sends nothing and keeps the session"
+        );
+        waiting.join().expect("request thread");
+    }
+
+    #[test]
+    fn a_failed_packet_transmit_retires_the_session() {
+        let (_session, inner, shutdown_peer, local) = test_session_with_peer();
+        let _keep = &local;
+        shutdown_peer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown");
+        assert!(inner.send(&[MSG_GLOBAL_REQUEST]).is_err());
+        assert!(
+            inner.closed.load(Ordering::Acquire),
+            "the writer may have advanced its sequence mid-packet"
+        );
     }
 
     #[test]
@@ -8404,6 +8646,47 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_keepalive_reply_still_proves_liveness() {
+        let (_session, inner, shutdown_peer, local) = test_session_with_peer();
+        let _keep = (&shutdown_peer, &local);
+        let weak = Arc::downgrade(&inner);
+        let config = KeepAlive {
+            period_min: Duration::from_millis(1),
+            period_max: Duration::from_millis(2),
+            padding_min: 0,
+            padding_max: 0,
+            inactive: Duration::from_millis(0),
+            timeout: Duration::from_secs(2),
+        };
+        let keepalive = std::thread::spawn(move || ssh_keepalive(&weak, config));
+        for _ in 0..200 {
+            if lock(&inner.pending_request).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            lock(&inner.pending_request).is_some(),
+            "the keepalive request was sent"
+        );
+        dispatch(
+            &inner,
+            Packet {
+                buffer: vec![MSG_REQUEST_FAILURE],
+                start: 0,
+                end: 1,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !inner.closed.load(Ordering::Acquire),
+            "a negative reply is still a reply"
+        );
+        inner.close();
+        keepalive.join().expect("keepalive thread");
+    }
+
+    #[test]
     /// Every drawn period and padding stays inside the configured bounds.
     fn the_keepalive_window_stays_inside_its_bounds() {
         let keepalive = KeepAlive {
@@ -8497,6 +8780,32 @@ mod tests {
         assert!(
             http_response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello").is_err(),
             "a short fixed-length body is not complete"
+        );
+        assert_eq!(
+            framed_response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel")
+                .expect("headers complete"),
+            None,
+            "a short fixed-length body is still arriving"
+        );
+        assert_eq!(
+            framed_response_body(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloextra")
+                .expect("framed body"),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            framed_response_body(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+                .expect("headers complete"),
+            None,
+            "an unfinished chunk is still arriving"
+        );
+        assert_eq!(
+            framed_response_body(chunked).expect("framed body"),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            framed_response_body(b"HTTP/1.1 200 OK\r\n\r\nhello").expect("close-delimited"),
+            None,
+            "a close-delimited body completes only at EOF"
         );
     }
 
