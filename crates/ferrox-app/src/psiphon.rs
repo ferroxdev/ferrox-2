@@ -9659,9 +9659,10 @@ fn cache_path(settings: &Settings) -> PathBuf {
 #[cfg(unix)]
 fn state_is_ours(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).is_ok_and(|meta| {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
         let owner = meta.uid();
         meta.is_dir()
+            && !meta.file_type().is_symlink()
             && (owner == unsafe { libc::geteuid() } || crate::ownership::is_invoking(owner))
             && meta.mode() & 0o022 == 0
     })
@@ -9679,8 +9680,7 @@ fn save_cache(settings: &Settings, text: &str) {
         crate::ownership::hand_back(parent);
     }
     if state_is_ours(&settings.state) {
-        let _ = std::fs::write(&path, text);
-        crate::ownership::hand_back(&path);
+        write_private(&path, text.as_bytes());
     }
 }
 
@@ -10474,6 +10474,13 @@ impl CacheSlot<'_> {
 
 /// A cache entry holds a remote body that may name a private resource, so it is owner-only and never written through a link.
 fn write_private(path: &Path, bytes: &[u8]) {
+    if write_private_result(path, bytes).is_ok() {
+        crate::ownership::hand_back(path);
+    }
+}
+
+/// The same owner-only, never-through-a-link write, with the failure named for callers that must not proceed on a silently unwritten file.
+fn write_private_result(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -10481,17 +10488,16 @@ fn write_private(path: &Path, bytes: &[u8]) {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let Ok(mut file) = options.open(path) else {
-        return;
-    };
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("psiphon: {}: {error}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
-    let _ = file.write_all(bytes);
-    drop(file);
-    crate::ownership::hand_back(path);
+    file.write_all(bytes)
+        .map_err(|error| format!("psiphon: {}: {error}", path.display()))
 }
 
 /// Fetch a URL, honouring its `ETag`: a 304 reuses the cached body instead of downloading it again.
@@ -10669,6 +10675,11 @@ fn download_upgrade(job: &UpgradeJob, handshake_version: &str) -> Result<bool, S
     } else {
         advertised.to_owned()
     };
+    if version.parse::<u64>().is_err() {
+        return Err(format!(
+            "psiphon: upgrade version {version:?} is not a number"
+        ));
+    }
     let mut last = String::new();
     for root in &job.roots {
         match fetch_upgrade(job, root, &version, &destination) {
@@ -10768,8 +10779,7 @@ fn fetch_upgrade(
         .map_err(|error| format!("psiphon: upgrade state directory: {error}"))?;
     crate::ownership::hand_back(&job.state);
     let part = job.state.join(format!("{UPGRADE_FILENAME}.{version}.part"));
-    std::fs::write(&part, &reply.body)
-        .map_err(|error| format!("psiphon: upgrade download {}: {error}", part.display()))?;
+    write_private_result(&part, &reply.body)?;
     crate::ownership::hand_back(&part);
     std::fs::rename(&part, destination)
         .map_err(|error| format!("psiphon: upgrade rename {}: {error}", part.display()))?;
@@ -11253,12 +11263,9 @@ fn save_exchanged(settings: &Settings, entry: &Json) -> Result<(), String> {
         text.push('\n');
     }
     let part = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
-    std::fs::write(&part, text)
-        .and_then(|()| {
-            std::fs::rename(&part, &path).or_else(|_| {
-                std::fs::remove_file(&path).and_then(|()| std::fs::rename(&part, &path))
-            })
-        })
+    write_private_result(&part, text.as_bytes())?;
+    std::fs::rename(&part, &path)
+        .or_else(|_| std::fs::remove_file(&path).and_then(|()| std::fs::rename(&part, &path)))
         .map_err(|error| format!("psiphon: exchanged entry store: {error}"))?;
     crate::ownership::hand_back(&path);
     Ok(())
@@ -11278,8 +11285,7 @@ fn save_affinity(settings: &Settings, host: &str) {
     let _ = std::fs::create_dir_all(&settings.state);
     crate::ownership::hand_back(&settings.state);
     let path = settings.state.join("affinity.txt");
-    let _ = std::fs::write(&path, host);
-    crate::ownership::hand_back(&path);
+    write_private(&path, host.as_bytes());
 }
 
 fn absorb_exchanged(
@@ -15884,6 +15890,34 @@ mod tests {
             .expect("oaep");
         out.truncate(len);
         out
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_private_write_never_follows_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-psiphon-link-{}-{}",
+            std::process::id(),
+            hex(&random::<8>())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let sentinel = dir.join("sentinel");
+        std::fs::write(&sentinel, b"keep me").expect("sentinel");
+        let link = dir.join("affinity.txt");
+        std::os::unix::fs::symlink(&sentinel, &link).expect("link");
+        assert!(
+            super::write_private_result(&link, b"evil").is_err(),
+            "a symlinked destination is refused"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).expect("sentinel reads"),
+            b"keep me",
+            "the symlink target is untouched"
+        );
+        let real = dir.join("real.txt");
+        super::write_private_result(&real, b"ok").expect("a real file writes");
+        assert_eq!(std::fs::read(&real).expect("real reads"), b"ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

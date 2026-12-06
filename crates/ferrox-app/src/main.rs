@@ -1427,7 +1427,7 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
                     "failed to dial to {shown}: stopped after {redirects} redirects"
                 ));
             }
-            url = redirect_location(&parsed, location);
+            url = redirect_location(&parsed, location)?;
             continue;
         }
         return Err(format!("unexpected HTTP status code: {status}"));
@@ -1435,45 +1435,69 @@ fn fetch_http(url: &str, socket: Option<&str>, redirects: usize) -> Result<Vec<u
     Err("stopped after 10 redirects".to_owned())
 }
 
-fn redirect_location(base: &crate::conn::HttpUrl, location: &str) -> String {
+fn redirect_location(base: &crate::conn::HttpUrl, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.starts_with("http://") || location.starts_with("https://") {
-        return location.to_owned();
+        if let Ok(parsed) = crate::conn::HttpUrl::parse(location) {
+            if base.tls && !parsed.tls {
+                return Err("refuses an HTTPS-to-HTTP redirect".to_owned());
+            }
+            if !parsed.authority.eq_ignore_ascii_case(&base.authority)
+                && crate::conn::host_is_local_literal(&parsed.host)
+            {
+                return Err("refuses a redirect to a local address".to_owned());
+            }
+        }
+        return Ok(location.to_owned());
     }
     let scheme = if base.tls { "https" } else { "http" };
     if let Some(rest) = location.strip_prefix("//") {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let credentials = if rest[..end].eq_ignore_ascii_case(&base.authority) {
+        let same_authority = rest[..end].eq_ignore_ascii_case(&base.authority);
+        let credentials = if same_authority {
             credentials(base)
         } else {
             String::new()
         };
-        return format!("{scheme}://{credentials}{rest}");
+        let out = format!("{scheme}://{credentials}{rest}");
+        if !same_authority
+            && let Ok(parsed) = crate::conn::HttpUrl::parse(&out)
+            && crate::conn::host_is_local_literal(&parsed.host)
+        {
+            return Err("refuses a redirect to a local address".to_owned());
+        }
+        return Ok(out);
     }
     let credentials = credentials(base);
     let path = base.path.split('?').next().unwrap_or(&base.path);
     if location.starts_with('/') {
-        return format!(
+        return Ok(format!(
             "{scheme}://{credentials}{}{}",
             base.authority,
             normalize_path(location)
-        );
+        ));
     }
     if location.starts_with('?') {
-        return format!("{scheme}://{credentials}{}{path}{location}", base.authority);
+        return Ok(format!(
+            "{scheme}://{credentials}{}{path}{location}",
+            base.authority
+        ));
     }
     if location.starts_with('#') {
-        return format!("{scheme}://{credentials}{}{}", base.authority, base.path);
+        return Ok(format!(
+            "{scheme}://{credentials}{}{}",
+            base.authority, base.path
+        ));
     }
     let directory = match path.rfind('/') {
         Some(0) | None => "",
         Some(at) => &path[..at],
     };
-    format!(
+    Ok(format!(
         "{scheme}://{credentials}{}{}",
         base.authority,
         normalize_path(&format!("{directory}/{location}"))
-    )
+    ))
 }
 
 fn normalize_path(path: &str) -> String {
@@ -2115,33 +2139,53 @@ mod tests {
         let base =
             crate::conn::HttpUrl::parse("http://user:pass@example.com/a/b?x=1").expect("URL");
         assert_eq!(
-            crate::redirect_location(&base, "?rev=2"),
+            crate::redirect_location(&base, "?rev=2").expect("joined"),
             "http://user:pass@example.com/a/b?rev=2"
         );
         assert_eq!(
-            crate::redirect_location(&base, "next"),
+            crate::redirect_location(&base, "next").expect("joined"),
             "http://user:pass@example.com/a/next"
         );
         assert_eq!(
-            crate::redirect_location(&base, "../stable/./config.json"),
+            crate::redirect_location(&base, "../stable/./config.json").expect("joined"),
             "http://user:pass@example.com/stable/config.json"
         );
         assert_eq!(
-            crate::redirect_location(&base, "/a/../b?rev=3"),
+            crate::redirect_location(&base, "/a/../b?rev=3").expect("joined"),
             "http://user:pass@example.com/b?rev=3"
         );
         assert_eq!(
-            crate::redirect_location(&base, "/a//b/../c"),
+            crate::redirect_location(&base, "/a//b/../c").expect("joined"),
             "http://user:pass@example.com/a//c"
         );
         assert_eq!(
-            crate::redirect_location(&base, "/a/."),
+            crate::redirect_location(&base, "/a/.").expect("joined"),
             "http://user:pass@example.com/a/"
         );
         assert_eq!(
-            crate::redirect_location(&base, "//other.example/x"),
+            crate::redirect_location(&base, "//other.example/x").expect("joined"),
             "http://other.example/x"
         );
+    }
+
+    #[test]
+    fn a_redirect_cannot_downgrade_or_land_on_a_local_address() {
+        let secure = crate::conn::HttpUrl::parse("https://user:pass@example.com/a/b").expect("URL");
+        let downgrade = crate::redirect_location(&secure, "http://cdn.example/x")
+            .expect_err("https to http is refused");
+        assert!(downgrade.contains("HTTPS-to-HTTP"), "{downgrade}");
+        let local = crate::redirect_location(&secure, "https://127.0.0.1:2379/x")
+            .expect_err("a cross-origin local target is refused");
+        assert!(local.contains("local address"), "{local}");
+        let plain = crate::conn::HttpUrl::parse("http://127.0.0.1:9000/a/b").expect("URL");
+        assert_eq!(
+            crate::redirect_location(&plain, "/next").expect("same authority joins"),
+            "http://127.0.0.1:9000/next",
+            "a relative redirect on an explicitly local source still joins"
+        );
+        let stolen = crate::redirect_location(&plain, "//169.254.169.254/latest")
+            .expect_err("a scheme-relative local target is refused");
+        assert!(stolen.contains("local address"), "{stolen}");
     }
 
     #[test]

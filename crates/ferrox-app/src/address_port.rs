@@ -210,7 +210,7 @@ fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<V
         if cancelled() {
             return None;
         }
-        let Some(answer) = ask_udp(*server, &query, id).or_else(|| {
+        let Some((answer, packet)) = ask_udp(*server, &query, id).or_else(|| {
             if cancelled() {
                 None
             } else {
@@ -222,10 +222,19 @@ fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<V
         if cancelled() || answer.id != id || answer.rcode != 0 {
             continue;
         }
+        if packet.get(2).is_none_or(|flags| flags & 0x80 == 0) {
+            continue;
+        }
+        let reachable = ferrox_core::dns::reachable_owners(&packet, name.as_bytes());
         let records = answer
             .records
             .into_iter()
-            .filter(|record| record.kind == qtype)
+            .filter(|record| {
+                record.kind == qtype
+                    && reachable
+                        .as_ref()
+                        .is_some_and(|owners| owners.contains(&record.owner))
+            })
             .map(|record| record.rdata)
             .collect();
         return Some(records);
@@ -233,7 +242,11 @@ fn query_records(servers: &[SocketAddr], name: &str, qtype: u16) -> Option<Vec<V
     None
 }
 
-fn ask_udp(server: SocketAddr, query: &[u8], id: u16) -> Option<ferrox_core::dns::Answer> {
+fn ask_udp(
+    server: SocketAddr,
+    query: &[u8],
+    id: u16,
+) -> Option<(ferrox_core::dns::Answer, Vec<u8>)> {
     let bind = if server.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
@@ -285,17 +298,22 @@ fn ask_udp(server: SocketAddr, query: &[u8], id: u16) -> Option<ferrox_core::dns
             Err(_) => return None,
         }
     };
-    let parsed = ferrox_core::dns::parse_answer(&answer[..read])?;
+    let packet = answer[..read].to_vec();
+    let parsed = ferrox_core::dns::parse_answer(&packet)?;
     if parsed.id != id {
         return None;
     }
     if parsed.truncated {
         return None;
     }
-    Some(parsed)
+    Some((parsed, packet))
 }
 
-fn ask_tcp(server: SocketAddr, query: &[u8], id: u16) -> Option<ferrox_core::dns::Answer> {
+fn ask_tcp(
+    server: SocketAddr,
+    query: &[u8],
+    id: u16,
+) -> Option<(ferrox_core::dns::Answer, Vec<u8>)> {
     if cancelled() {
         return None;
     }
@@ -326,7 +344,7 @@ fn ask_tcp(server: SocketAddr, query: &[u8], id: u16) -> Option<ferrox_core::dns
     let mut answer = vec![0u8; usize::from(u16::from_be_bytes(head))];
     read_cancellable(&mut stream, &mut answer, deadline)?;
     let parsed = ferrox_core::dns::parse_answer(&answer)?;
-    (parsed.id == id).then_some(parsed)
+    (parsed.id == id).then_some((parsed, answer))
 }
 
 fn read_cancellable(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> Option<()> {

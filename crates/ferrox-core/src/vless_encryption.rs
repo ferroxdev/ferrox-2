@@ -569,6 +569,12 @@ fn create_padding(
         lens.push(len);
         total += len;
     }
+    // The sealed padding record is 18 bytes and its payload carries a 16-byte tag, so a total under 34 underflows the zeros length at both call sites.
+    if total < 18 + TAG_LEN {
+        let deficit = 18 + TAG_LEN - total;
+        lens[0] += deficit;
+        total += deficit;
+    }
     let gaps = gaps_spec
         .iter()
         .map(|y| {
@@ -747,7 +753,7 @@ impl Client {
             create_padding(&config.padding_lens, &config.padding_gaps);
         let padding_len = padding_len.max(18);
         nfs_aead.seal_into(None, &encode_length(padding_len - 18), &[], &mut hello);
-        let zeros = vec![0u8; padding_len - 18 - TAG_LEN];
+        let zeros = vec![0u8; padding_len.saturating_sub(18 + TAG_LEN)];
         nfs_aead.seal_into(None, &zeros, &[], &mut hello);
 
         piece_lens[0] += hello.len() - padding_len;
@@ -1069,7 +1075,7 @@ impl Server {
             &[],
             &mut server_hello,
         );
-        let zeros = vec![0u8; padding_len - 18 - TAG_LEN];
+        let zeros = vec![0u8; padding_len.saturating_sub(18 + TAG_LEN)];
         aead.seal_into(None, &zeros, &[], &mut server_hello);
 
         piece_lens[0] += server_hello.len() - padding_len;
@@ -2350,6 +2356,18 @@ mod tests {
             error.to_string().contains("replayed first flight"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn created_padding_never_underflows_the_sealed_record() {
+        for _ in 0..200 {
+            let (total, lens, _gaps) = create_padding(&[[0, 35, 35]], &[]);
+            assert!(
+                total >= 18 + TAG_LEN,
+                "padding total {total} cannot carry the 18-byte record plus its tag"
+            );
+            assert_eq!(lens.iter().sum::<usize>(), total, "pieces sum to the total");
+        }
     }
 
     #[test]

@@ -5178,8 +5178,8 @@ mod tests {
             );
         }
         assert!(
-            !window.seen(&first, 5_000),
-            "a flood rotates the oldest keys out without the clock moving"
+            window.seen(&first, 5_000),
+            "a flood cannot rotate a still-valid key out of the window"
         );
     }
 

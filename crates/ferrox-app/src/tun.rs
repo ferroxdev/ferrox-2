@@ -124,6 +124,8 @@ use ferrox_core::foxy::connectip::{
 const DEFAULT_MTU: usize = 1500;
 /// The largest IP packet a device can carry.
 const MAX_PACKET: usize = u16::MAX as usize;
+/// Flows and UDP legs the userspace stack holds at once; a SYN or datagram past the cap is dropped, never spawned for.
+const TUN_FLOW_CAP: usize = 4096;
 /// The head of a framed datagram: the RSV/FRAG prefix and the widest address (IPv6 plus its port). The payload stays the device's buffer and is handed to the socket by pointer.
 const FRAME_CAP: usize = 3 + 1 + 16 + 2;
 const TCP_PROTO: u8 = 6;
@@ -2859,6 +2861,7 @@ impl Handler {
         };
         let (id, leg) = loop {
             let mut table = self.legs.table();
+            let full = table.len() >= TUN_FLOW_CAP;
             match table.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     let leg = entry.into_mut();
@@ -2876,6 +2879,9 @@ impl Handler {
                         }
                         selected = true;
                         continue;
+                    }
+                    if full {
+                        return Ok(());
                     }
                     let id = self.legs.next_id();
                     // The front lane pins the first datagram source an association sees, so each leg opens its own association instead of sharing one relay and being refused as a second source. A hijacked DNS query keys a separate leg per resolver, and a shared direct association would pin the first source, so those legs take the front lane too.
@@ -3330,7 +3336,11 @@ impl Handler {
         let response_flow = Arc::clone(&flow);
         let (racer, displaced) = {
             let mut table = self.flows.table();
-            match table.get(&key).map(|flow| flow.isn) {
+            let known = table.get(&key).map(|flow| flow.isn);
+            if known.is_none() && table.len() >= TUN_FLOW_CAP {
+                return Ok(());
+            }
+            match known {
                 Some(isn) if isn == syn_seq => (true, None),
                 _ => (false, table.insert(key, flow)),
             }
@@ -6009,6 +6019,54 @@ mod tests {
 
     /// The direct lane's whole path: the device's bytes reach the dialed stream, the stream's
     /// answer leaves as the device's next segment, and the close that ends it is the stream's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_syn_past_the_flow_cap_never_dials() {
+        let (a, _peer) = peer_with_deadline().unwrap();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&dials);
+        let dial: Dial = Arc::new(move |_dest, _target, _stop| {
+            counted.fetch_add(1, Relaxed);
+            DialOutcome::Refused
+        });
+        let mut handler = Handler::with_dial(
+            Device::from_handle(a, DEFAULT_MTU),
+            Arc::new(|_conn, _lane, _dest, _target| Ok(())),
+            no_associate(),
+            dial,
+        );
+        {
+            let mut table = handler.flows.table();
+            for port in 0..TUN_FLOW_CAP {
+                table.insert(
+                    FlowKey {
+                        source: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                        source_port: 20000u16.wrapping_add(port as u16),
+                        destination: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                        destination_port: 8080,
+                    },
+                    Arc::new(test_flow(0, 0)),
+                );
+            }
+        }
+        let syn = build_tcp_packet(
+            ([10, 0, 0, 2], 44444),
+            ([10, 0, 0, 1], 8080),
+            1,
+            0,
+            FLAG_SYN,
+            65535,
+            &[],
+        );
+        handler.dispatch(&syn).unwrap();
+        assert_eq!(
+            handler.flows.table().len(),
+            TUN_FLOW_CAP,
+            "the overflow SYN opened no flow"
+        );
+        assert_eq!(dials.load(Relaxed), 0, "the overflow SYN never dialed");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_direct_lane_carries_the_flow_without_the_pair() {

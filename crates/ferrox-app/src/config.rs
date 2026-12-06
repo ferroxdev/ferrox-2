@@ -37,6 +37,7 @@ pub(crate) fn inbound_reality_config(
         max_time_skew: reality
             .get("maxTimeDiff")
             .and_then(as_whole)
+            .filter(|millis| *millis > 0)
             .map(Duration::from_millis),
         min_client_ver: reality
             .get("minClientVer")
@@ -4332,6 +4333,29 @@ mod tests {
         let plain = crate::json::parse(r#"{"network":"raw"}"#).expect("plain");
         assert!(!accept_proxy_protocol(Some(&plain)));
         assert!(!accept_proxy_protocol(None));
+    }
+
+    #[test]
+    fn an_explicit_zero_max_time_diff_disables_the_clock_gate() {
+        let zero = crate::json::parse(
+            r#"{"streamSettings":{"security":"reality","realitySettings":{"privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortIds":[""],"serverNames":["www.example.com"],"maxTimeDiff":0}}}"#,
+        )
+        .expect("a server");
+        assert_eq!(
+            inbound_reality_config(&zero).expect("config").max_time_skew,
+            None,
+            "zero is the unset spelling, not a zero-width window"
+        );
+        let bounded = crate::json::parse(
+            r#"{"streamSettings":{"security":"reality","realitySettings":{"privateKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortIds":[""],"serverNames":["www.example.com"],"maxTimeDiff":90000}}}"#,
+        )
+        .expect("a server");
+        assert_eq!(
+            inbound_reality_config(&bounded)
+                .expect("config")
+                .max_time_skew,
+            Some(Duration::from_secs(90))
+        );
     }
 
     #[test]

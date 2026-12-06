@@ -1478,9 +1478,9 @@ fn parse_reply(
         }
         at += 4;
     }
-    let queried = match (question_match, sent_name) {
-        (QuestionMatch::None, _) | (_, None) => None,
-        (_, Some(wire)) => Some(decode_name(wire, 0)?.0),
+    let queried = match sent_name {
+        Some(wire) => Some(decode_name(wire, 0)?.0),
+        None => None,
     };
     let mut parsed = Vec::new();
     let mut cnames: Vec<usize> = Vec::new();
@@ -2073,6 +2073,31 @@ mod tests {
         )
         .expect("parses");
         assert!(addresses.is_empty(), "a foreign owner answered the query");
+    }
+
+    #[test]
+    /// The unmatching first attempt still anchors the owner check on the name that was sent.
+    fn an_unowned_answer_is_ignored_without_question_matching() {
+        let name = b"\x07psiphon\x04test\x00";
+        let evil = b"\x04evil\x04test\x00";
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        reply.extend_from_slice(name);
+        reply.extend_from_slice(&[0, 1, 0, 1]);
+        reply.extend_from_slice(evil);
+        reply.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 99]);
+        let (addresses, _) = super::parse_reply(
+            [0x12, 0x34],
+            &reply,
+            1,
+            Some(name),
+            super::QuestionMatch::None,
+        )
+        .expect("parses");
+        assert!(
+            addresses.is_empty(),
+            "a foreign owner answered the transformed query"
+        );
     }
 
     #[test]

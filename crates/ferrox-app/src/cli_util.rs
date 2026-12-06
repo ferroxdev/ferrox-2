@@ -202,8 +202,12 @@ fn decode_base64(value: &str) -> Vec<u8> {
     }
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(decoded.as_slice())
+        .take(256 * 1024 * 1024 + 1)
         .read_to_end(&mut out)
         .unwrap_or_else(|error| fail("failed to decompress input", error));
+    if out.len() > 256 * 1024 * 1024 {
+        fail("failed to decompress input", "gzip output above 256 MiB");
+    }
     out
 }
 

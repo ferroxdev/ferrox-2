@@ -1251,10 +1251,7 @@ impl Resolver {
         let qtype = family.qtype();
         let id = match server.transport {
             Transport::Doh { .. } | Transport::Doq => 0,
-            _ => server
-                .req_id
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1),
+            _ => next_req_id(server),
         };
         let padding = match server.transport {
             Transport::Doh { .. } => random_padding(),
@@ -1368,6 +1365,9 @@ impl Resolver {
             }
             Transport::Local | Transport::Fake => return Lookup::Failed,
         };
+        if response.get(2).is_none_or(|flags| flags & 0x80 == 0) {
+            return Lookup::Failed;
+        }
         if !ferrox_core::dns::answer_matches_question(&response, name.as_bytes(), qtype) {
             return Lookup::Failed;
         }
@@ -1380,10 +1380,17 @@ impl Resolver {
         if answer.rcode != 0 {
             return Lookup::Rcode(answer.rcode);
         }
+        let Some(reachable) = ferrox_core::dns::reachable_owners(&response, name.as_bytes()) else {
+            return Lookup::Failed;
+        };
         let mut ips = Vec::new();
         let mut ttl = u32::MAX;
         for record in &answer.records {
-            if record.kind != qtype || record.class != 1 || record.rdata.len() != family.width() {
+            if !reachable.contains(&record.owner)
+                || record.kind != qtype
+                || record.class != 1
+                || record.rdata.len() != family.width()
+            {
                 continue;
             }
             let ip = match family {
@@ -2042,6 +2049,19 @@ fn system_hosts() -> Result<Vec<HostRule>, String> {
     Ok(rules)
 }
 
+/// A transaction id an off-path sender cannot predict: the sequential counter was knowable after one triggered lookup, leaving the source port as the only spoofing barrier. Zero is avoided because the answer check treats it as unset.
+fn next_req_id(server: &Server) -> u16 {
+    let mut raw = [0u8; 2];
+    if getrandom::fill(&mut raw).is_ok() {
+        let id = u16::from_be_bytes(raw);
+        return if id == 0 { 1 } else { id };
+    }
+    server
+        .req_id
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1)
+}
+
 fn random_padding() -> usize {
     let mut raw = [0u8; 2];
     getrandom::fill(&mut raw).map_or(0, |()| (usize::from(u16::from_be_bytes(raw)) % 201) + 100)
@@ -2598,6 +2618,97 @@ mod resolver_tests {
         let (second, _) = resolver.lookup("example.com").expect("cached");
         assert_eq!(second, first);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn query_ids_are_not_a_predictable_sequence() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let port = socket.local_addr().expect("addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let recorded = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            for _ in 0..16 {
+                let Ok((len, peer)) = socket.recv_from(&mut buf) else {
+                    return;
+                };
+                recorded
+                    .lock()
+                    .expect("lock")
+                    .push(u16::from_be_bytes([buf[0], buf[1]]));
+                let question = parse_query(&buf[..len]).expect("question");
+                let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 7]]).expect("answer");
+                let _ = socket.send_to(&answer, peer);
+            }
+        });
+        let resolver = Arc::new(
+            Resolver::from_root(&root(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{port}"]}}}}"#
+            )))
+            .expect("resolver")
+            .expect("configured"),
+        );
+        for at in 0..8 {
+            resolver.lookup(&format!("h{at}.test"));
+        }
+        let ids = seen.lock().expect("lock").clone();
+        assert!(ids.len() >= 8, "queries reached the server: {ids:?}");
+        assert!(
+            ids.windows(2)
+                .any(|pair| pair[1] != pair[0].wrapping_add(1)),
+            "transaction ids are a predictable sequence: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn an_answer_owned_by_another_name_is_not_cached_for_the_query() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let port = socket.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            for _ in 0..8 {
+                let Ok((len, peer)) = socket.recv_from(&mut buf) else {
+                    return;
+                };
+                let mut at = 12;
+                while buf[at] != 0 {
+                    at += 1 + usize::from(buf[at]);
+                }
+                let question_end = at + 5;
+                let mut resp: Vec<u8> = Vec::new();
+                resp.extend_from_slice(&buf[0..2]);
+                resp.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                resp.extend_from_slice(&buf[12..question_end]);
+                resp.extend_from_slice(&[4]);
+                resp.extend_from_slice(b"evil");
+                resp.extend_from_slice(&[4]);
+                resp.extend_from_slice(b"test");
+                resp.push(0);
+                resp.extend_from_slice(&[0, 1, 0, 1]);
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&[0, 4]);
+                resp.extend_from_slice(&[203, 0, 113, 99]);
+                let _ = socket.send_to(&resp, peer);
+                let _ = len;
+            }
+        });
+        let resolver = Arc::new(
+            Resolver::from_root(&root(&format!(
+                r#"{{"dns":{{"servers":["udp://127.0.0.1:{port}"]}}}}"#
+            )))
+            .expect("resolver")
+            .expect("configured"),
+        );
+        assert!(
+            resolver.lookup("victim.test").is_none(),
+            "a record owned by evil.test proves nothing for victim.test"
+        );
     }
 
     #[test]

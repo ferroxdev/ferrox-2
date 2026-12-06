@@ -51,13 +51,40 @@ pub(crate) fn resolve(
         Ok((bytes, ttl)) => {
             let expires = Instant::now() + Duration::from_secs(u64::from(ttl.max(1)));
             let mut kept = cache.lock().map_err(|_| "ech: cache poisoned")?;
-            kept.insert(key, (expires, bytes.clone()));
+            cache_store(&mut kept, key, expires, bytes.clone());
             Ok(bytes)
         }
         Err(why) => stale
+            .filter(|(expires, _)| {
+                expires
+                    .checked_add(Duration::from_secs(STALE_GRACE_SECS))
+                    .is_some_and(|until| Instant::now() < until)
+            })
             .map(|(_, bytes)| bytes)
             .ok_or_else(|| format!("ech: {why}")),
     }
+}
+
+/// How long past expiry a refresh failure may still serve the stale config: bounded, so suppressing the DNS endpoint cannot pin a rotated-out key forever.
+const STALE_GRACE_SECS: u64 = 3600;
+/// Entries the process-global ECH cache holds before expired ones are swept and the rest cleared.
+const ECH_CACHE_CAP: usize = 1024;
+
+/// Insert one refreshed config, sweeping expired entries (and clearing outright if still full) so unique names cannot grow the cache without bound.
+fn cache_store(
+    kept: &mut HashMap<String, (Instant, Vec<u8>)>,
+    key: String,
+    expires: Instant,
+    bytes: Vec<u8>,
+) {
+    if !kept.contains_key(&key) && kept.len() >= ECH_CACHE_CAP {
+        let now = Instant::now();
+        kept.retain(|_, (until, _)| *until > now);
+        if kept.len() >= ECH_CACHE_CAP {
+            kept.clear();
+        }
+    }
+    kept.insert(key, (expires, bytes));
 }
 
 fn split<'a>(text: &'a str, server_name: &str) -> Result<(String, &'a str), String> {
@@ -208,8 +235,11 @@ fn udp_once(
     let id = random_id()?;
     let packet = question(name, id, true)?;
     let response = crate::dnsnet::udp(host, port, &packet, None, options, TIMEOUT, true)?;
-    // A UDP answer over the 512-byte limit carries the truncation bit, so the question moves to TCP.
-    if response.get(2).is_some_and(|byte| byte & 0x02 != 0) {
+    // A UDP answer over the 512-byte limit carries the truncation bit, so the question moves to TCP — but only once the id proves the datagram is the answer to this question.
+    let id_matches = response
+        .get(0..2)
+        .is_some_and(|head| u16::from_be_bytes([head[0], head[1]]) == id);
+    if id_matches && response.get(2).is_some_and(|byte| byte & 0x02 != 0) {
         return tcp_once(host, port, name, options);
     }
     parse_answer(&response, Some(id), name)
@@ -273,6 +303,26 @@ fn parse_response(packet: &[u8], id: Option<u16>, name: &str) -> Result<(Vec<u8>
     }
 }
 
+/// Walk the question section, requiring the first question to echo the name, HTTPS type and IN class that was asked; returns the offset just past it.
+fn check_echoed_question(packet: &[u8], name: &str) -> Result<usize, String> {
+    let questions = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if questions == 0 {
+        return Err("ech: DNS response carries no question".to_owned());
+    }
+    let mut at = 12;
+    for index in 0..questions {
+        let echoed = read_name(packet, &mut at)?;
+        let kind = take_u16(packet, &mut at)?;
+        let class = take_u16(packet, &mut at)?;
+        if index == 0
+            && (!echoed.eq_ignore_ascii_case(name) || kind != DNS_HTTPS || class != DNS_CLASS_IN)
+        {
+            return Err("ech: DNS question changed".to_owned());
+        }
+    }
+    Ok(at)
+}
+
 fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, String> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if packet.len() < 12 {
@@ -291,21 +341,16 @@ fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, St
     if flags & 0x000f != 0 {
         return Err(format!("ech: DNS rcode {}", flags & 0x000f));
     }
-    let questions = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
     let answers = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
-    let mut at = 12;
-    for _ in 0..questions {
-        skip_name(packet, &mut at)?;
-        at = at
-            .checked_add(4)
-            .filter(|at| *at <= packet.len())
-            .ok_or("ech: short question")?;
-    }
+    let mut at = check_echoed_question(packet, name)?;
     let mut records = Vec::new();
     for _ in 0..answers {
         let owner = read_name(packet, &mut at)?;
         let kind = take_u16(packet, &mut at)?;
-        let _class = take_u16(packet, &mut at)?;
+        let class = take_u16(packet, &mut at)?;
+        if class != DNS_CLASS_IN {
+            return Err("ech: DNS answer carries another class".to_owned());
+        }
         let ttl = take_u32(packet, &mut at)?;
         let length = usize::from(take_u16(packet, &mut at)?);
         let end = at
@@ -525,6 +570,37 @@ mod tests {
             "a 12-byte header claiming 65535 answers allocated {} bytes",
             counts.bytes
         );
+    }
+
+    #[test]
+    fn a_response_echoing_another_question_is_refused() {
+        let mut packet = Vec::new();
+        response(&mut packet, "other.test", &[1, 2, 3, 4], 0);
+        let error = parse_response(&packet, Some(0), "example.com")
+            .expect_err("the echoed question is not the one asked");
+        assert!(error.contains("question changed"), "{error}");
+    }
+
+    #[test]
+    fn an_answer_in_another_class_is_refused() {
+        let mut packet = Vec::new();
+        response(&mut packet, "example.com", &[1, 2, 3, 4], 0);
+        // header(12) + question wire(13) + qtype/qclass(4) + owner pointer(2) + kind(2) puts the answer class at 33.
+        packet[33] = 0;
+        packet[34] = 3;
+        let error = parse_response(&packet, Some(0), "example.com")
+            .expect_err("a CH-class answer is not an ECH source");
+        assert!(error.contains("another class"), "{error}");
+    }
+
+    #[test]
+    fn the_ech_cache_sweeps_and_clears_at_its_cap() {
+        let mut kept: HashMap<String, (Instant, Vec<u8>)> = HashMap::new();
+        let future = Instant::now() + Duration::from_secs(60);
+        for at in 0..2000 {
+            cache_store(&mut kept, format!("k{at}"), future, vec![1]);
+            assert!(kept.len() <= ECH_CACHE_CAP, "the cache outgrew its cap");
+        }
     }
 
     #[test]

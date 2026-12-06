@@ -7800,6 +7800,7 @@ fn accept_listener(
 ) {
     let role = role.without_listener_options();
     let sniffing = crate::sniff::for_listener(listener.local_addr().ok(), address);
+    let conn_slots = std::sync::Arc::new(crate::limit::Slots::new(512));
     for stream in listener.incoming() {
         if stop.as_ref().is_some_and(|stop| stop.stopped()) {
             break;
@@ -7863,8 +7864,12 @@ fn accept_listener(
                 Box::new(|| {}),
             );
         } else {
+            let Some(slot) = conn_slots.acquire_owned() else {
+                continue;
+            };
             let session = stop.as_ref().and_then(|stop| stop.track_session(&stream));
             thread::spawn(move || {
+                let _slot = slot;
                 let _session = SessionScope::install(session);
                 serve_accepted(stream, role, tag.as_deref(), sniffing, accepted_at);
             });
@@ -13870,6 +13875,10 @@ fn handle_mux_udp_new(
         drop(guard);
         session
     } else {
+        if udp.len() >= 1024 {
+            send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
+            return;
+        }
         let (socket, lane_stop) = if let Some(bridge) = bridge.filter(|_| routed) {
             let Some((leg, stop)) = spawn_bridge_udp_relay(bridge) else {
                 send_mux_end_after(previous.as_deref(), out.wire, out.staging, frame.id);
@@ -36773,6 +36782,12 @@ fn serve_socks_udp_freedom(
         if !blocked {
             crate::tun_route::bind_dial(dest.ip());
         }
+        if uplinks.len() >= 256 {
+            uplinks.retain(|_, (_, done, _, _)| !done.is_finished());
+            if uplinks.len() >= 256 {
+                continue;
+            }
+        }
         let Some((up, tagged_stop)) = datagram_uplink(dest, send_through, sockopts) else {
             continue;
         };
@@ -37300,6 +37315,9 @@ fn serve_socks_udp_foxy(
                     quiet = Instant::now();
                     pin_address(&mut pinned, src);
                     client = Some(src);
+                    if !streams.contains_key(&dest) && streams.len() >= 256 {
+                        continue;
+                    }
                     if let std::collections::hash_map::Entry::Vacant(slot) = streams.entry(dest)
                         && let Some(lane) = foxy_udp_dial(foxy, &dest)
                     {
@@ -38555,6 +38573,9 @@ fn serve_socks_udp_pool<F, G>(
             let head = socks_udp_head_into(&mut room, &target.unwrap_or(dest));
             let _ = send_to_two(&sink_reply, head, data, peer);
         });
+        if flows.len() >= 256 {
+            continue;
+        }
         if let Some(flow) = pool.udp(dest, id.as_ref(), &buf[at..at + len], &deliver) {
             flows.insert(dest, flow);
         }
@@ -45250,7 +45271,7 @@ pub(crate) struct Replay {
     span: u64,
 }
 
-/// Keys one half of a window holds before it rotates early, so a flood bounds the window instead of growing it.
+/// Keys one half of a window holds before new keys are refused until the window rotates, so a flood cannot evict a still-valid key early.
 pub(crate) const REPLAY_KEYS: usize = 64 * 1024;
 
 impl Replay {
@@ -45265,11 +45286,14 @@ impl Replay {
 
     /// Whether this key was already seen inside the window; the clock is the caller's, so the bounds are testable without waiting on it.
     pub(crate) fn seen(&mut self, key: &[u8; 32], now: u64) -> bool {
-        if now.wrapping_sub(self.rotated_at) >= self.span || self.current.len() >= REPLAY_KEYS {
+        if now.wrapping_sub(self.rotated_at) >= self.span {
             self.prev = std::mem::take(&mut self.current);
             self.rotated_at = now;
         }
         if self.current.contains(key) || self.prev.contains(key) {
+            return true;
+        }
+        if self.current.len() >= REPLAY_KEYS {
             return true;
         }
         self.current.insert(*key);

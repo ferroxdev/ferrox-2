@@ -634,6 +634,8 @@ impl Session {
 }
 
 const READ_SLICE: usize = 32 * 1024;
+/// Live sessions one portal carries before a new tunnel is refused: each holds a reader and a heartbeat thread.
+const PORTAL_SESSION_CAP: usize = 64;
 
 /// A portal: the tag the bridge's exposed flows are routed to, and the live sessions that can
 /// carry one.
@@ -679,6 +681,12 @@ impl Portal {
     pub(crate) fn attach(self: &Arc<Self>, tunnel: Tunnel) -> Option<Arc<Session>> {
         if self.tag.is_empty() {
             return None;
+        }
+        if let Ok(mut list) = self.sessions.lock() {
+            list.retain(|session| !session.done());
+            if list.len() >= PORTAL_SESSION_CAP {
+                return None;
+            }
         }
         Some(Session::attach(self, tunnel))
     }
@@ -980,6 +988,28 @@ mod tests {
     fn a_truncated_message_is_refused_rather_than_guessed() {
         assert!(Control::decode(&[0x08]).is_none());
         assert!(Control::decode(&[0x9a, 0x06, 0x04, 0x01]).is_none());
+    }
+
+    #[test]
+    fn a_portal_refuses_a_session_past_its_bound() {
+        let portal = Portal::new("tag");
+        let mut held: Vec<crate::conn::Connection> = Vec::new();
+        for _ in 0..PORTAL_SESSION_CAP {
+            let (a, b) = loopback_pair().expect("a loopback pair");
+            let tunnel = Tunnel::from_connection(&b).expect("a tunnel");
+            held.push(a);
+            assert!(
+                portal.attach(tunnel).is_some(),
+                "a session within the bound attaches"
+            );
+        }
+        let (a, b) = loopback_pair().expect("a loopback pair");
+        held.push(a);
+        let tunnel = Tunnel::from_connection(&b).expect("a tunnel");
+        assert!(
+            portal.attach(tunnel).is_none(),
+            "past the bound a portal refuses another session"
+        );
     }
 
     #[test]

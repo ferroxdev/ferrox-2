@@ -1565,6 +1565,12 @@ impl Write for H2StreamWriter {
                     return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
                 }
             }
+            if !self.headed && self.head.len() > HEAD_CAP {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "xhttp h2: response head above the cap",
+                ));
+            }
             return Ok(buf.len());
         }
         if buf.is_empty() {
@@ -7170,6 +7176,31 @@ mod tests {
         assert_eq!(client.response_head(bad_seq), 500);
         drop(client);
         server.join().expect("joins");
+    }
+
+    #[test]
+    fn a_response_head_past_the_cap_is_refused() {
+        let (conn, _written, _slices) = bare_conn();
+        let mut writer = H2StreamWriter {
+            conn,
+            stream: 1,
+            head: Vec::new(),
+            headed: false,
+        };
+        let chunk = vec![b'x'; 8192];
+        let mut refused = false;
+        for _ in 0..20 {
+            if writer.write(&chunk).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "a head with no end past the cap is refused");
+        assert!(
+            writer.head.len() <= HEAD_CAP + chunk.len(),
+            "the buffered head {} outgrew its cap",
+            writer.head.len()
+        );
     }
 
     /// A client's request half ending is not its response ending: the connection is pooled and the
