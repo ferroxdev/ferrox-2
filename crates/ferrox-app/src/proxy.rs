@@ -18399,11 +18399,8 @@ fn dial_vless_rung(
             }
             note_success(ladder, rung, Stage::FirstByte, attempt.explicit);
             reader.set_poll(Some(RELAY_POLL));
-            if vless.splice {
-                crate::proxy::relay_upgraded(&reader, client, client, &write);
-            } else {
-                crate::proxy::relay_carried(reader, &write, client);
-            }
+            // The answered upgrade is a plain socket pair, spliced like the trojan rung and this carrier's server side; masked or metered legs fall back to the copy relay inside the hand-off.
+            crate::proxy::relay_upgraded(&reader, client, client, &write);
             true
         }
         Rung::Grpc => {
@@ -62732,6 +62729,94 @@ mod tests {
         relaying.join().expect("joins");
         assert!(echoed, "the first write did not wait out the payload grace");
         assert_eq!(&back, b"ping");
+    }
+
+    /// The answered upgrade splices by default, like the trojan rung and this carrier's server
+    /// side: a default vless outbound allocates splice pipes and moves the payload through the
+    /// descriptor pump instead of copying it through a lane buffer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_vless_httpupgrade_dial_splices_instead_of_copying() {
+        let id = [0x29u8; 16];
+        let payload = vec![0x5au8; 64 * 1024];
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let echo_payload = payload.clone();
+        let server = crate::budgets::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let (mut reader, mut writer) =
+                crate::httpupgrade::accept(stream, "/p", "").expect("accepts the upgrade");
+            let Some((got, _flow, cmd, _target)) = decode_request(&mut reader) else {
+                panic!("reads a vless header");
+            };
+            assert_eq!(got, id);
+            assert_eq!(cmd, 1);
+            let mut got_payload = vec![0u8; echo_payload.len()];
+            reader.read_exact(&mut got_payload).expect("reads payload");
+            assert_eq!(got_payload, echo_payload);
+            writer.write_all(&[0, 0]).expect("answers");
+            writer.write_all(&echo_payload).expect("echoes");
+        });
+        let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let front_port = front.local_addr().expect("addr").port();
+        let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+        let vless = VlessOut {
+            address: "127.0.0.1".to_owned(),
+            port,
+            id,
+            carrier: Carrier::HttpUpgrade {
+                path: "/p".to_owned(),
+                host: "127.0.0.1".to_owned(),
+            },
+            host: "127.0.0.1".to_owned(),
+            mux: Mux::default(),
+            pool: Pools::default(),
+            quic_roots: None,
+            quic_ech: None,
+            hysteria_roots: None,
+            tls: None,
+            flow: String::new(),
+            reality: None,
+            headers: Vec::new(),
+            heartbeat: 0,
+            encryption: None,
+            splice: false,
+        };
+        let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+        let pipes = splice_pipes_allocated();
+        let spliced = poll_relay::spliced_bytes();
+        let relaying = crate::budgets::spawn(move || {
+            let (stream, _) = front.accept().expect("accepts");
+            dial_vless(
+                &stream,
+                &server_addr,
+                &vless,
+                Some(&Destination::from(target)),
+                Ladder::global(),
+            );
+        });
+        let mut client = Connection::connect(("127.0.0.1", front_port)).expect("connects");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        client.write_all(&payload).expect("writes");
+        let mut back = vec![0u8; payload.len()];
+        client.read_exact(&mut back).expect("echoes");
+        assert_eq!(back, payload);
+        let allocated = splice_pipes_allocated() - pipes;
+        let moved = poll_relay::spliced_bytes() - spliced;
+        drop(client);
+        server.join().expect("joins");
+        relaying.join().expect("joins");
+        assert!(
+            allocated >= 2,
+            "the default httpupgrade dial allocated {allocated} splice pipes: its relay is \
+             still copying every byte through a user-space buffer"
+        );
+        assert!(
+            moved >= 64 * 1024,
+            "the default httpupgrade dial spliced {moved} bytes"
+        );
     }
 
     /// The pump belongs to the carrier, and REALITY is a carrier: a REALITY server that holds its `[0, 0]` until the first payload record arrives must not deadlock the client either.
