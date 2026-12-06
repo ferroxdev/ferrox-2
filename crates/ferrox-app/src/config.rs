@@ -2460,12 +2460,16 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
         })
         .collect();
     let mask = Mask::from_spec(&all_specs).ok()?;
+    let first_noise = stages
+        .iter()
+        .position(|stage| matches!(stage, UdpStage::Noise(_)));
     let mut inner_specs = Vec::new();
     let mut inner_noise = None;
     let mut noise = None;
-    for stage in stages.into_iter().rev() {
+    let chain = first_noise.map_or(&[][..], |first| &stages[first..]);
+    for stage in chain.iter().rev() {
         match stage {
-            UdpStage::Mask(spec) => inner_specs.insert(0, spec),
+            UdpStage::Mask(spec) => inner_specs.insert(0, spec.clone()),
             UdpStage::Noise(conf) => {
                 inner_specs.reverse();
                 let inner = Mask::from_spec(&inner_specs).ok()?;
@@ -2476,6 +2480,20 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
             }
         }
     }
+    let noise = match (noise, first_noise) {
+        (Some(stage), Some(first)) => {
+            let outer = stages[..first]
+                .iter()
+                .filter_map(|stage| match stage {
+                    UdpStage::Mask(spec) => Some(spec.clone()),
+                    UdpStage::Noise(_) => None,
+                })
+                .collect::<Vec<_>>();
+            let outer = Mask::from_spec(&outer).ok()?;
+            Some(stage.with_outer_mask(outer))
+        }
+        (noise, _) => noise,
+    };
     Some(KcpMask {
         mask,
         filters,
@@ -4790,6 +4808,36 @@ mod tests {
             between_inside.decode_in_place(&mut outer).expect("opens"),
             b"O",
             "the outer packet takes each inner mask once"
+        );
+    }
+
+    #[test]
+    fn a_payload_takes_every_nested_group_and_the_leading_mask() {
+        let settings = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"salamander","settings":{"password":"outer"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"O"}]}},
+                {"type":"salamander","settings":{"password":"first"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"I"}]}},
+                {"type":"salamander","settings":{"password":"second"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"J"}]}},
+                {"type":"salamander","settings":{"password":"third"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&settings)) else {
+            panic!("a three-stage noise kcp carrier");
+        };
+        let noise = config.noise.as_ref().expect("the outer noise stage");
+        let mut sent = Vec::new();
+        noise
+            .write(b"payload", "a", &mut |wire| sent.push(wire.to_vec()))
+            .expect("writes");
+        let mut last = sent.pop().expect("the payload");
+        assert_eq!(
+            config.mask.decode_in_place(&mut last).expect("opens"),
+            b"payload",
+            "the payload takes every group once, in wire order"
         );
     }
 

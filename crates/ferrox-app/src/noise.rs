@@ -51,6 +51,9 @@ impl NoiseConfig {
 /// Parse one `finalmask.udp` `noise` entry. `None` refuses the carrier rather
 /// than dialing with a script or packet the reference would reject.
 pub(crate) fn parse(settings: Option<&Json>) -> Option<NoiseConfig> {
+    if settings.is_some_and(|settings| !matches!(settings, Json::Null | Json::Obj(_))) {
+        return None;
+    }
     let reset = match settings.and_then(|settings| settings.get("reset")) {
         None | Some(Json::Null) => Range::ordered(0, 0),
         Some(value) => int32_range(value)?,
@@ -81,6 +84,18 @@ pub(crate) fn parse(settings: Option<&Json>) -> Option<NoiseConfig> {
 }
 
 fn parse_item(item: &Json) -> Option<Item> {
+    if matches!(item, Json::Null) {
+        return Some(Item {
+            segments: Vec::new(),
+            packet: Vec::new(),
+            rand: Range::ordered(0, 0),
+            rand_range: Range::ordered(0, 255),
+            delay: Range::ordered(0, 0),
+        });
+    }
+    if !matches!(item, Json::Obj(_)) {
+        return None;
+    }
     let rand = match item.get("rand") {
         None | Some(Json::Null) => Range::ordered(0, 0),
         Some(value) => int32_range(value)?,
@@ -138,11 +153,20 @@ fn parse_bytes(packet: Option<&Json>, kind: &str) -> Option<Vec<u8>> {
                 .collect(),
             Some(_) => None,
         },
-        "str" => packet
-            .and_then(Json::as_str)
-            .map(|text| text.as_bytes().to_vec()),
-        "hex" => packet.and_then(Json::as_str).and_then(decode_hex),
-        "base64" => packet.and_then(Json::as_str).and_then(decode_base64),
+        "str" => match packet {
+            Some(Json::Null) => Some(Vec::new()),
+            packet => packet
+                .and_then(Json::as_str)
+                .map(|text| text.as_bytes().to_vec()),
+        },
+        "hex" => match packet {
+            Some(Json::Null) => Some(Vec::new()),
+            packet => packet.and_then(Json::as_str).and_then(decode_hex),
+        },
+        "base64" => match packet {
+            Some(Json::Null) => Some(Vec::new()),
+            packet => packet.and_then(Json::as_str).and_then(decode_base64),
+        },
         _ => None,
     }
 }
@@ -161,6 +185,10 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
+    let text = text
+        .bytes()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+        .collect::<Vec<_>>();
     base64::engine::general_purpose::STANDARD.decode(text).ok()
 }
 
@@ -180,21 +208,24 @@ fn range_text(text: &str) -> Option<Range> {
 }
 
 fn range_bounds(text: &str) -> Option<(i64, i64)> {
-    if let Ok(single) = text.parse::<i64>() {
-        return Some((single, single));
-    }
-    if text.is_empty() {
-        return Some((0, 0));
-    }
-    let leading = text.starts_with('-');
-    let mut parts = text.strip_prefix('-').unwrap_or(text).splitn(2, '-');
-    let low = parts.next()?.parse::<i64>().ok()?;
-    let high = parts.next()?.parse::<i64>().ok()?;
-    Some((if leading { -low } else { low }, high))
+    let range = if let Ok(single) = text.parse::<i64>() {
+        (single, single)
+    } else if text.is_empty() {
+        (0, 0)
+    } else {
+        let leading = text.starts_with('-');
+        let mut parts = text.strip_prefix('-').unwrap_or(text).splitn(2, '-');
+        let low = parts.next()?.parse::<i64>().ok()?;
+        let high = parts.next()?.parse::<i64>().ok()?;
+        (if leading { -low } else { low }, high)
+    };
+    Some((i64::from(range.0 as i32), i64::from(range.1 as i32)))
 }
 
 fn parse_exp(exp: &str) -> Option<Vec<NoiseSegment>> {
-    let pattern = regex::Regex::new(r"<\s*([a-z]+)(?:\s+([^>]*?))?\s*>").ok()?;
+    let pattern =
+        regex::Regex::new(r"<[ \t\n\x0c\r]*([a-z]+)(?:[ \t\n\x0c\r]+([^>]*?))?[ \t\n\x0c\r]*>")
+            .ok()?;
     let mut segments = Vec::new();
     let mut last = 0;
     for found in pattern.find_iter(exp) {
@@ -215,7 +246,7 @@ fn parse_exp(exp: &str) -> Option<Vec<NoiseSegment>> {
 
 fn segment(key: &str, arg: &str) -> Option<NoiseSegment> {
     let size = |kind| {
-        if arg.trim().is_empty() {
+        if arg.is_empty() {
             return None;
         }
         let (low, high) = range_bounds(arg)?;
@@ -265,24 +296,38 @@ fn segment(key: &str, arg: &str) -> Option<NoiseSegment> {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PlanState {
     packets: Mutex<Vec<NoisePacket>>,
     bytes: AtomicUsize,
     open: AtomicBool,
 }
 
+impl PlanState {
+    fn reset(&self) {
+        self.packets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.bytes.store(0, Ordering::Relaxed);
+        self.open.store(false, Ordering::Relaxed);
+    }
+
+    fn drain(&self) -> Vec<NoisePacket> {
+        std::mem::take(&mut *self.packets.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 struct Plan(Arc<PlanState>);
 
 impl Plan {
-    fn push(&self, bytes: Vec<u8>, delay: Option<f64>) -> mlua::Result<()> {
+    fn room(&self, bytes: usize) -> mlua::Result<()> {
         if !self.0.open.load(Ordering::Relaxed) {
             return Err(LuaError::RuntimeError(
                 "the plan only takes packets while HandleNoise runs".to_owned(),
             ));
         }
-        let delay = parse_delay(delay)?;
-        let mut packets = self
+        let packets = self
             .0
             .packets
             .lock()
@@ -292,13 +337,24 @@ impl Plan {
                 "the plan takes at most {MAX_PACKETS} packets per call"
             )));
         }
-        let total = self.0.bytes.load(Ordering::Relaxed) + bytes.len();
+        let total = self.0.bytes.load(Ordering::Relaxed) + bytes;
         if total > MAX_BYTES {
             return Err(LuaError::RuntimeError(format!(
                 "the plan takes at most {MAX_BYTES} bytes of noise per call"
             )));
         }
-        self.0.bytes.store(total, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn push(&self, bytes: Vec<u8>, delay: Option<f64>) -> mlua::Result<()> {
+        let delay = parse_delay(delay)?;
+        self.room(bytes.len())?;
+        let mut packets = self
+            .0
+            .packets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
         packets.push(NoisePacket { bytes, delay });
         Ok(())
     }
@@ -319,7 +375,13 @@ impl UserData for Plan {
             "AddRandom",
             |_, this, (size, delay): (Value, Option<Value>)| {
                 let size = required_number(&size, "AddRandom requires a size of 0 to 65535")?;
+                if !size.is_finite() || !(0.0..=MAX_VALUE).contains(&size) {
+                    return Err(LuaError::RuntimeError(
+                        "AddRandom requires a size of 0 to 65535".to_owned(),
+                    ));
+                }
                 let delay = optional_delay(delay.as_ref())?;
+                this.room(size as usize)?;
                 this.push(random_bytes(size, "AddRandom")?, delay)
             },
         );
@@ -334,17 +396,57 @@ fn number_value(value: &Value) -> Option<f64> {
     }
 }
 
+fn script_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::String(text) => {
+            let text = text.to_str().ok()?;
+            parse_script_int(text)
+                .map(|number| number as f64)
+                .or_else(|| text.parse::<f64>().ok())
+        }
+        value => number_value(value),
+    }
+}
+
+fn parse_script_int(text: &str) -> Option<i64> {
+    let (negative, text) = match text.as_bytes().first()? {
+        b'+' => (false, &text[1..]),
+        b'-' => (true, &text[1..]),
+        _ => (false, text),
+    };
+    let (radix, digits) =
+        if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, digits)
+        } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (2, digits)
+        } else if let Some(digits) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            (8, digits)
+        } else if text.len() > 1 && text.starts_with('0') {
+            (8, &text[1..])
+        } else {
+            (10, text)
+        };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') {
+        return None;
+    }
+    let digits = digits
+        .chars()
+        .filter(|character| *character != '_')
+        .collect::<String>();
+    let number = i64::from_str_radix(&digits, radix).ok()?;
+    Some(if negative { -number } else { number })
+}
+
 fn required_number(value: &Value, message: &str) -> mlua::Result<f64> {
-    number_value(value).ok_or_else(|| LuaError::RuntimeError(message.to_owned()))
+    script_number(value).ok_or_else(|| LuaError::RuntimeError(message.to_owned()))
 }
 
 fn optional_delay(value: Option<&Value>) -> mlua::Result<Option<f64>> {
     match value {
         None | Some(Value::Nil) => Ok(None),
-        Some(value) => Ok(Some(required_number(
-            value,
-            "the delay must be a number of milliseconds",
-        )?)),
+        Some(value) => number_value(value).map(Some).ok_or_else(|| {
+            LuaError::RuntimeError("the delay must be a number of milliseconds".to_owned())
+        }),
     }
 }
 
@@ -523,6 +625,7 @@ struct ScriptNoise {
     lua: Mutex<Lua>,
     source: Vec<u8>,
     name: String,
+    plan: Arc<PlanState>,
 }
 
 impl ScriptNoise {
@@ -535,6 +638,7 @@ impl ScriptNoise {
             lua: Mutex::new(lua),
             source,
             name: name.display().to_string(),
+            plan: Arc::new(PlanState::default()),
         })
     }
 
@@ -544,32 +648,45 @@ impl ScriptNoise {
 }
 
 impl NoiseSource for ScriptNoise {
-    fn packets(&self, addr: &str) -> Vec<NoisePacket> {
+    fn emit(&self, addr: &str, _counter: &AtomicU32, send: &mut dyn FnMut(NoisePacket)) {
         let mut lua = self.lua.lock().unwrap_or_else(PoisonError::into_inner);
-        let plan = Arc::new(PlanState::default());
-        match call(&lua, &plan, addr) {
-            Ok(()) => plan
-                .packets
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
+        self.plan.reset();
+        let (deliver, fresh) = match call(&lua, &self.plan, addr) {
+            Ok(()) => (true, false),
             Err(ScriptError::Reported(error)) => {
                 eprintln!("noise script: {error}");
-                Vec::new()
+                (false, false)
+            }
+            Err(ScriptError::Missing(error)) => {
+                eprintln!("noise script: {error}");
+                (false, true)
             }
             Err(ScriptError::Lua(error)) => {
                 eprintln!("noise script: {error}");
-                if let Ok(fresh) = self.fresh() {
-                    *lua = fresh;
-                }
-                Vec::new()
+                (false, true)
             }
+        };
+        let packets = if deliver {
+            self.plan.drain()
+        } else {
+            self.plan.reset();
+            Vec::new()
+        };
+        if fresh {
+            if let Ok(fresh) = self.fresh() {
+                *lua = fresh;
+            }
+        }
+        drop(lua);
+        for packet in packets {
+            send(packet);
         }
     }
 }
 
 enum ScriptError {
     Reported(String),
+    Missing(String),
     Lua(LuaError),
 }
 
@@ -579,7 +696,7 @@ fn call(lua: &Lua, state: &Arc<PlanState>, addr: &str) -> Result<(), ScriptError
         .get::<Value>("HandleNoise")
         .map_err(ScriptError::Lua)?;
     let Value::Function(handle) = handle else {
-        return Err(ScriptError::Reported(
+        return Err(ScriptError::Missing(
             "noise script must define HandleNoise(...)".to_owned(),
         ));
     };
@@ -707,9 +824,14 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     fn json(text: &str) -> Json {
         crate::json::parse(text).expect("json")
+    }
+
+    fn source_packets(source: &dyn NoiseSource, addr: &str) -> Vec<NoisePacket> {
+        source.packets(addr, &AtomicU32::new(0))
     }
 
     fn script_packets(tag: &str, source: &str) -> Vec<NoisePacket> {
@@ -718,7 +840,7 @@ mod tests {
         std::fs::write(&path, source).expect("write");
         let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
         let config = parse(Some(&json(&text))).expect("noise script");
-        let packets = config.source.packets("peer");
+        let packets = source_packets(config.source.as_ref(), "peer");
         let _ = std::fs::remove_file(&path);
         packets
     }
@@ -726,7 +848,7 @@ mod tests {
     #[test]
     fn missing_settings_build_an_empty_stage() {
         let config = parse(None).expect("noise");
-        assert_eq!(config.source.packets("peer").len(), 0);
+        assert_eq!(source_packets(config.source.as_ref(), "peer").len(), 0);
     }
 
     #[test]
@@ -735,7 +857,10 @@ mod tests {
             r#"{"noise":[{"type":"str","packet":"hello"}]}"#,
         )))
         .expect("noise");
-        assert_eq!(config.source.packets("peer")[0].bytes, b"hello");
+        assert_eq!(
+            source_packets(config.source.as_ref(), "peer")[0].bytes,
+            b"hello"
+        );
     }
 
     #[test]
@@ -744,7 +869,9 @@ mod tests {
             r#"{"noise":[{"type":"exp","packet":"<b 0d0a><c><r 4-4>"}]}"#,
         )))
         .expect("noise");
-        let packet = config.source.packets("peer")[0].bytes.clone();
+        let packet = source_packets(config.source.as_ref(), "peer")[0]
+            .bytes
+            .clone();
         assert_eq!(&packet[..2], &[0x0d, 0x0a]);
         assert_eq!(&packet[2..6], &1u32.to_be_bytes());
         assert_eq!(packet.len(), 10);
@@ -761,7 +888,7 @@ mod tests {
         }
         items.push_str("]}");
         let config = parse(Some(&json(&items))).expect("noise");
-        let packets = config.source.packets("peer");
+        let packets = source_packets(config.source.as_ref(), "peer");
         assert!(
             packets.iter().any(|packet| packet.bytes.len() == 1),
             "the top of <r 0-1> is drawn"
@@ -815,7 +942,7 @@ end
         .expect("write");
         let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
         let config = parse(Some(&json(&text))).expect("noise");
-        let packets = config.source.packets("192.0.2.1:443");
+        let packets = source_packets(config.source.as_ref(), "192.0.2.1:443");
         let _ = std::fs::remove_file(&path);
         assert_eq!(packets[0].bytes, b"192.0.2.1:443");
         assert_eq!(packets[1].bytes.len(), 4);
@@ -834,7 +961,7 @@ end
         let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
         let config = parse(Some(&json(&text))).expect("noise");
         let started = Instant::now();
-        let packets = config.source.packets("peer");
+        let packets = source_packets(config.source.as_ref(), "peer");
         let _ = std::fs::remove_file(&path);
         assert_eq!(packets.len(), 0);
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -846,7 +973,71 @@ end
             r#"{"noise":[{"type":"array","packet":[null,1,255]}]}"#,
         )))
         .expect("noise");
-        assert_eq!(config.source.packets("peer")[0].bytes, [0, 1, 255]);
+        assert_eq!(
+            source_packets(config.source.as_ref(), "peer")[0].bytes,
+            [0, 1, 255]
+        );
+    }
+
+    #[test]
+    fn a_null_packet_is_empty_for_string_carriers() {
+        for kind in ["str", "hex", "base64"] {
+            let text = format!(r#"{{"noise":[{{"type":"{kind}","packet":null}}]}}"#);
+            let config = parse(Some(&json(&text))).expect(kind);
+            assert!(
+                source_packets(config.source.as_ref(), "peer")[0]
+                    .bytes
+                    .is_empty(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_settings_and_items_are_refused_but_a_null_item_is_zero() {
+        for text in [
+            r#"[]"#,
+            r#"{"noise":[1]}"#,
+            r#"{"noise":[{"type":"str","packet":"x"},1]}"#,
+        ] {
+            assert!(parse(Some(&json(text))).is_none(), "{text}");
+        }
+        let config = parse(Some(&json(r#"{"noise":[null]}"#))).expect("null item");
+        assert!(
+            source_packets(config.source.as_ref(), "peer")[0]
+                .bytes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_string_range_truncates_through_int32_like_the_reference() {
+        let config = parse(Some(&json(
+            r#"{"noise":[{"type":"str","packet":"x","delay":"4294967297"}]}"#,
+        )))
+        .expect("noise");
+        assert_eq!(
+            source_packets(config.source.as_ref(), "peer")[0].delay,
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn base64_ignores_crlf_and_exp_whitespace_is_ascii() {
+        let config = parse(Some(&json(
+            r#"{"noise":[{"type":"base64","packet":"aGVs\r\nbG8="}]}"#,
+        )))
+        .expect("base64");
+        assert_eq!(
+            source_packets(config.source.as_ref(), "peer")[0].bytes,
+            b"hello"
+        );
+        assert!(
+            parse(Some(&json(
+                r#"{"noise":[{"type":"exp","packet":"<\u00a0b 41>"}]}"#
+            )))
+            .is_none()
+        );
     }
 
     #[test]
@@ -879,21 +1070,26 @@ end
     }
 
     #[test]
-    fn script_library_arguments_are_strict() {
+    fn script_packet_sizes_take_numeric_strings_and_delays_do_not() {
         for source in [
             "function HandleNoise(plan, address) plan:Add(65) end",
-            "function HandleNoise(plan, address) plan:AddRandom(\"4\") end",
-            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").Random(\"4\") end",
-            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").RandomBetween(1, \"2\") end",
+            "function HandleNoise(plan, address) plan:Add(\"x\", \"0\") end",
         ] {
             assert_eq!(script_packets("strict", source).len(), 0, "{source}");
+        }
+        for source in [
+            "function HandleNoise(plan, address) plan:AddRandom(\"4\", 0) end",
+            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").Random(\"4\") end",
+            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").RandomBetween(\"1\", \"2\") end",
+        ] {
+            assert_ne!(script_packets("strings", source).len(), 0, "{source}");
         }
     }
 
     #[test]
-    fn a_saved_plan_is_closed_after_the_call() {
+    fn a_saved_plan_works_on_the_next_call() {
         let path =
-            std::env::temp_dir().join(format!("ferrox-noise-closed-{}.lua", std::process::id()));
+            std::env::temp_dir().join(format!("ferrox-noise-saved-{}.lua", std::process::id()));
         std::fs::write(
             &path,
             r#"
@@ -910,8 +1106,13 @@ end
         .expect("write");
         let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
         let config = parse(Some(&json(&text))).expect("noise script");
-        assert_eq!(config.source.packets("peer")[0].bytes, b"ok");
-        assert_eq!(config.source.packets("peer").len(), 0);
+        let first = source_packets(config.source.as_ref(), "peer");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].bytes, b"ok");
+        let second = source_packets(config.source.as_ref(), "peer");
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].bytes, b"late");
+        assert_eq!(second[1].bytes, b"ok");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -315,11 +315,15 @@ impl Encoder {
     /// without the per-call allocation. `None` only when the machine has no
     /// entropy to spend on a nonce or a transaction id.
     pub fn encode(&mut self, frame: &[u8]) -> Option<&[u8]> {
+        const UDPSIZE: usize = 4096;
         let wire_max = self.reserve + frame.len();
+        let payload_at = usize::from(self.prefixes[self.prefixes.len() - 1]);
+        if payload_at + frame.len() > UDPSIZE {
+            return None;
+        }
         if self.scratch.len() < wire_max {
             self.scratch.resize(wire_max, 0);
         }
-        let payload_at = usize::from(self.prefixes[self.prefixes.len() - 1]);
         self.scratch[payload_at..wire_max][..frame.len()].copy_from_slice(frame);
 
         let mut total = payload_at + frame.len();
@@ -391,6 +395,9 @@ impl Encoder {
                     total += 16;
                 }
             }
+        }
+        if total > 4096 {
+            return None;
         }
         Some(&self.scratch[..total])
     }

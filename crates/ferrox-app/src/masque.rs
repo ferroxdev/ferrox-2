@@ -1003,7 +1003,11 @@ fn open(spec: &ClientSpec, probe: bool) -> Result<Inner, String> {
     sock.tune_buffers(MASQUE_BUFFER);
     let sock = sock.with_options(spec.sockopt.clone());
     let sock = match spec.udp_mask.clone() {
-        Some(mask) => sock.with_udp_mask(mask, Vec::new(), spec.udp_noise.clone()),
+        Some(mask) => sock.with_udp_mask(
+            mask,
+            Vec::new(),
+            spec.udp_noise.as_ref().map(|noise| noise.fork()),
+        ),
         None => sock,
     };
     let sock = match spec.udp_hop.as_ref() {

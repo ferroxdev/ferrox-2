@@ -4099,9 +4099,14 @@ impl Datagram {
         };
         if let Some(noise) = mask.noise.as_ref() {
             let addr = to.to_string();
-            noise.ensure_noise(&addr, &mut |wire| {
-                let _ = self.send_layered(wire, to, wire);
+            let mut last = None;
+            let written = noise.write(buf, &addr, &mut |wire| {
+                last = Some(self.send_layered(wire, to, wire));
             });
+            if written.is_none() {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            }
+            return last.unwrap_or(Ok(0));
         }
         let Ok(mut encoder) = mask.encoder.lock() else {
             return Err(std::io::Error::other("the udp mask encoder is gone"));

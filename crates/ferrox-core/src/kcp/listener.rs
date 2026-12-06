@@ -226,18 +226,27 @@ fn start(
         ClientSock::Hop(hop) => ClientSock::Hop(Arc::clone(hop)),
     };
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
-    let noise = config.noise.clone();
+    let noise = config.noise.as_ref().map(|noise| noise.fork());
     let writer: Writer = if config.mask.is_empty() && noise.is_none() {
         Box::new(move |data: &[u8]| sock_w.send(data))
-    } else {
-        let mut enc = Encoder::new(&config.mask);
+    } else if let Some(noise) = noise {
         let remote = addr.to_string();
         Box::new(move |data: &[u8]| {
-            if let Some(noise) = noise.as_ref() {
-                noise.ensure_noise(&remote, &mut |wire| {
-                    let _ = sock_w.send(wire);
-                });
+            let mut error = None;
+            let written = noise.write(data, &remote, &mut |wire| {
+                error = sock_w.send(wire).err();
+            });
+            if written.is_none() {
+                return Err(io::Error::other("no entropy for the mask"));
             }
+            if let Some(error) = error {
+                return Err(error);
+            }
+            Ok(())
+        })
+    } else {
+        let mut enc = Encoder::new(&config.mask);
+        Box::new(move |data: &[u8]| {
             let Some(wire) = enc.encode(data) else {
                 return Err(io::Error::other("no entropy for the mask"));
             };
@@ -439,15 +448,24 @@ impl Listener {
                         let noise = inner.config.noise.clone();
                         let writer: Writer = if inner.config.mask.is_empty() && noise.is_none() {
                             Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
-                        } else {
-                            let mut enc = Encoder::new(&inner.config.mask);
+                        } else if let Some(noise) = noise {
                             let remote = src.to_string();
                             Box::new(move |data: &[u8]| {
-                                if let Some(noise) = noise.as_ref() {
-                                    noise.ensure_noise(&remote, &mut |wire| {
-                                        let _ = sock_w.send_to(wire, src);
-                                    });
+                                let mut error = None;
+                                let written = noise.write(data, &remote, &mut |wire| {
+                                    error = sock_w.send_to(wire, src).err();
+                                });
+                                if written.is_none() {
+                                    return Err(io::Error::other("no entropy for the mask"));
                                 }
+                                if let Some(error) = error {
+                                    return Err(error);
+                                }
+                                Ok(())
+                            })
+                        } else {
+                            let mut enc = Encoder::new(&inner.config.mask);
+                            Box::new(move |data: &[u8]| {
                                 let Some(wire) = enc.encode(data) else {
                                     return Err(io::Error::other("no entropy for the mask"));
                                 };
