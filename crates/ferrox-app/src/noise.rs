@@ -8,7 +8,7 @@ use mlua::{
     Variadic, VmState,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ const MAX_PACKETS: usize = 64;
 const MAX_BYTES: usize = 65_535;
 const MAX_VALUE: f64 = 65_535.0;
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(1);
+const SCRIPT_INIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub(crate) struct NoiseConfig {
@@ -50,16 +51,15 @@ impl NoiseConfig {
 /// Parse one `finalmask.udp` `noise` entry. `None` refuses the carrier rather
 /// than dialing with a script or packet the reference would reject.
 pub(crate) fn parse(settings: Option<&Json>) -> Option<NoiseConfig> {
-    let settings = settings?;
-    let reset = match settings.get("reset") {
+    let reset = match settings.and_then(|settings| settings.get("reset")) {
         None | Some(Json::Null) => Range::ordered(0, 0),
         Some(value) => int32_range(value)?,
     };
-    let script = match settings.get("script") {
+    let script = match settings.and_then(|settings| settings.get("script")) {
         None | Some(Json::Null) => "",
         Some(value) => value.as_str()?,
     };
-    let noise = match settings.get("noise") {
+    let noise = match settings.and_then(|settings| settings.get("noise")) {
         None | Some(Json::Null) => Vec::new(),
         Some(value) => value.as_arr()?.to_vec(),
     };
@@ -95,7 +95,7 @@ fn parse_item(item: &Json) -> Option<Item> {
         .unwrap_or("")
         .to_lowercase();
     let packet = item.get("packet");
-    if packet.is_some_and(|value| !matches!(value, Json::Null)) && rand.high > 0 {
+    if packet.is_some() && rand.high > 0 {
         return None;
     }
     if kind == "exp" {
@@ -131,7 +131,10 @@ fn parse_bytes(packet: Option<&Json>, kind: &str) -> Option<Vec<u8>> {
             Some(Json::Str(text)) => decode_base64(text),
             Some(Json::Arr(items)) => items
                 .iter()
-                .map(|item| u8::try_from(item.as_u32()?).ok())
+                .map(|item| match item {
+                    Json::Null => Some(0),
+                    item => item.as_u32().and_then(|number| u8::try_from(number).ok()),
+                })
                 .collect(),
             Some(_) => None,
         },
@@ -148,9 +151,9 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect()
 }
 
@@ -170,17 +173,22 @@ fn int32_range(value: &Json) -> Option<Range> {
 }
 
 fn range_text(text: &str) -> Option<Range> {
+    let (low, high) = range_bounds(text)?;
+    Some(Range::ordered(low, high))
+}
+
+fn range_bounds(text: &str) -> Option<(i64, i64)> {
     if let Ok(single) = text.parse::<i64>() {
-        return Some(Range::ordered(single, single));
+        return Some((single, single));
     }
     if text.is_empty() {
-        return Some(Range::ordered(0, 0));
+        return Some((0, 0));
     }
     let leading = text.starts_with('-');
     let mut parts = text.strip_prefix('-').unwrap_or(text).splitn(2, '-');
     let low = parts.next()?.parse::<i64>().ok()?;
     let high = parts.next()?.parse::<i64>().ok()?;
-    Some(Range::ordered(if leading { -low } else { low }, high))
+    Some((if leading { -low } else { low }, high))
 }
 
 fn parse_exp(exp: &str) -> Option<Vec<NoiseSegment>> {
@@ -205,25 +213,25 @@ fn parse_exp(exp: &str) -> Option<Vec<NoiseSegment>> {
 
 fn segment(key: &str, arg: &str) -> Option<NoiseSegment> {
     let size = |kind| {
-        let range = range_text(arg)?;
-        if range.low < 0 || range.high < range.low || range.high > 65_535 {
+        if arg.trim().is_empty() {
+            return None;
+        }
+        let (low, high) = range_bounds(arg)?;
+        if low < 0 || high < low || high > 65_535 {
             return None;
         }
         Some(NoiseSegment {
             kind,
             bytes: Vec::new(),
             // The reference draws a segment with `MaxSize + 1`, so store that exclusive top.
-            size: Range::ordered(range.low, range.high + 1),
+            size: Range::ordered(low, high + 1),
         })
     };
     match key {
         "b" => {
-            let hex = arg
-                .split_whitespace()
-                .collect::<String>()
-                .trim_start_matches("0x")
-                .trim_start_matches("0X")
-                .to_owned();
+            let hex = arg.split_whitespace().collect::<String>();
+            let hex = hex.strip_prefix("0x").map(str::to_owned).unwrap_or(hex);
+            let hex = hex.strip_prefix("0X").map(str::to_owned).unwrap_or(hex);
             if hex.is_empty() {
                 return None;
             }
@@ -259,12 +267,18 @@ fn segment(key: &str, arg: &str) -> Option<NoiseSegment> {
 struct PlanState {
     packets: Mutex<Vec<NoisePacket>>,
     bytes: AtomicUsize,
+    open: AtomicBool,
 }
 
 struct Plan(Arc<PlanState>);
 
 impl Plan {
     fn push(&self, bytes: Vec<u8>, delay: Option<f64>) -> mlua::Result<()> {
+        if !self.0.open.load(Ordering::Relaxed) {
+            return Err(LuaError::RuntimeError(
+                "the plan only takes packets while HandleNoise runs".to_owned(),
+            ));
+        }
         let delay = parse_delay(delay)?;
         let mut packets = self
             .0
@@ -290,15 +304,45 @@ impl Plan {
 
 impl UserData for Plan {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("Add", |_, this, (packet, delay): (Value, Option<Value>)| {
+            let Value::String(packet) = packet else {
+                return Err(LuaError::RuntimeError(
+                    "Add requires a packet string".to_owned(),
+                ));
+            };
+            let delay = optional_delay(delay.as_ref())?;
+            this.push(packet.as_bytes().to_vec(), delay)
+        });
         methods.add_method(
-            "Add",
-            |_, this, (packet, delay): (mlua::LuaString, Option<f64>)| {
-                this.push(packet.as_bytes().to_vec(), delay)
+            "AddRandom",
+            |_, this, (size, delay): (Value, Option<Value>)| {
+                let size = required_number(&size, "AddRandom requires a size of 0 to 65535")?;
+                let delay = optional_delay(delay.as_ref())?;
+                this.push(random_bytes(size, "AddRandom")?, delay)
             },
         );
-        methods.add_method("AddRandom", |_, this, (size, delay): (f64, Option<f64>)| {
-            this.push(random_bytes(size)?, delay)
-        });
+    }
+}
+
+fn number_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => Some(*number),
+        Value::Integer(number) => Some(*number as f64),
+        _ => None,
+    }
+}
+
+fn required_number(value: &Value, message: &str) -> mlua::Result<f64> {
+    number_value(value).ok_or_else(|| LuaError::RuntimeError(message.to_owned()))
+}
+
+fn optional_delay(value: Option<&Value>) -> mlua::Result<Option<f64>> {
+    match value {
+        None | Some(Value::Nil) => Ok(None),
+        Some(value) => Ok(Some(required_number(
+            value,
+            "the delay must be a number of milliseconds",
+        )?)),
     }
 }
 
@@ -314,15 +358,15 @@ fn parse_delay(delay: Option<f64>) -> mlua::Result<Duration> {
     }
 }
 
-fn random_bytes(size: f64) -> mlua::Result<Vec<u8>> {
+fn random_bytes(size: f64, what: &str) -> mlua::Result<Vec<u8>> {
     if !size.is_finite() || !(0.0..=MAX_VALUE).contains(&size) {
-        return Err(LuaError::RuntimeError(
-            "noise.Random requires a size of 0 to 65535".to_owned(),
-        ));
+        return Err(LuaError::RuntimeError(format!(
+            "{what} requires a size of 0 to 65535"
+        )));
     }
     let mut bytes = vec![0u8; size as usize];
     getrandom::fill(&mut bytes)
-        .map_err(|error| LuaError::RuntimeError(format!("noise.Random failed: {error}")))?;
+        .map_err(|error| LuaError::RuntimeError(format!("{what} failed: {error}")))?;
     Ok(bytes)
 }
 
@@ -330,14 +374,20 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     let noise = lua.create_table()?;
     noise.set(
         "Random",
-        lua.create_function(|lua, size: f64| {
-            let bytes = random_bytes(size)?;
+        lua.create_function(|lua, size: Value| {
+            let size = required_number(&size, "noise.Random requires a size of 0 to 65535")?;
+            let bytes = random_bytes(size, "noise.Random")?;
             lua.create_string(&bytes)
         })?,
     )?;
     noise.set(
         "RandomBetween",
-        lua.create_function(|_, (from, to): (f64, f64)| {
+        lua.create_function(|_, (from, to): (Value, Value)| {
+            let from = required_number(
+                &from,
+                "noise.RandomBetween requires 0 <= from <= to <= 65535",
+            )?;
+            let to = required_number(&to, "noise.RandomBetween requires 0 <= from <= to <= 65535")?;
             if !from.is_finite() || !to.is_finite() || from < 0.0 || from > to || to > MAX_VALUE {
                 return Err(LuaError::RuntimeError(
                     "noise.RandomBetween requires 0 <= from <= to <= 65535".to_owned(),
@@ -403,6 +453,63 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     if let Ok(table) = lua.globals().get::<mlua::Table>("string") {
         table.set("dump", Value::Nil)?;
     }
+    lua.load(
+        r##"
+local real_tostring = tostring
+local real_format = string.format
+local real_pcall = pcall
+local real_xpcall = xpcall
+local function pack(...)
+    return { n = select("#", ...), ... }
+end
+local function unpack_args(args, n)
+    return unpack(args, 1, n)
+end
+local function opaque(value)
+    local kind = type(value)
+    if kind == "table" or kind == "function" or kind == "thread" or kind == "userdata" then
+        return "<opaque>"
+    end
+    return value
+end
+local function convert(value)
+    local kind = type(value)
+    if kind == "table" or kind == "function" or kind == "thread" or kind == "userdata" then
+        return "<opaque>"
+    end
+    return real_tostring(value)
+end
+local function redact_error(value)
+    if type(value) ~= "string" then
+        return value
+    end
+    return (value:gsub("0[xX][0-9a-fA-F]+", "<address>"))
+end
+tostring = convert
+string.format = function(format, ...)
+    local n = select("#", ...)
+    local args = pack(...)
+    for at = 1, n do
+        args[at] = opaque(args[at])
+    end
+    return real_format(format, unpack_args(args, n))
+end
+pcall = function(call, ...)
+    local result = pack(real_pcall(call, ...))
+    if result[1] == false then
+        result[2] = redact_error(result[2])
+    end
+    return unpack_args(result, result.n)
+end
+xpcall = function(call, handler, ...)
+    return real_xpcall(call, function(error)
+        return handler(redact_error(error))
+    end, ...)
+end
+math.randomseed = nil
+"##,
+    )
+    .exec()?;
     Ok(())
 }
 
@@ -490,26 +597,52 @@ fn call(lua: &Lua, state: &Arc<PlanState>, addr: &str) -> Result<(), ScriptError
     )
     .map_err(ScriptError::Lua)?;
     *deadline.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now() + SCRIPT_TIMEOUT;
+    state.open.store(true, Ordering::Relaxed);
     let result = handle.call::<Value>((plan, addr));
+    state.open.store(false, Ordering::Relaxed);
     lua.remove_hook();
     match result.map_err(ScriptError::Lua)? {
+        Value::Nil => Ok(()),
         Value::String(error) => Err(ScriptError::Reported(error.to_string_lossy())),
-        _ => Ok(()),
+        _ => Err(ScriptError::Reported(
+            "noise script error must be an error or a string".to_owned(),
+        )),
     }
 }
 
 fn state(source: &[u8], name: &str) -> Result<Lua, String> {
+    state_with(source, name, SCRIPT_INIT_TIMEOUT)
+}
+
+fn state_with(source: &[u8], name: &str, timeout: Duration) -> Result<Lua, String> {
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS,
         LuaOptions::default(),
     )
     .map_err(|error| format!("noise script `{name}`: {error}"))?;
     install(&lua).map_err(|error| format!("noise script `{name}`: {error}"))?;
-    lua.load(source)
+    let deadline = Arc::new(Mutex::new(Instant::now() + timeout));
+    let watch = Arc::clone(&deadline);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(10_000),
+        move |_, _| {
+            if Instant::now() >= *watch.lock().unwrap_or_else(PoisonError::into_inner) {
+                Err(LuaError::RuntimeError(
+                    "the noise script exceeded its initialization budget".to_owned(),
+                ))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    )
+    .map_err(|error| format!("noise script `{name}`: {error}"))?;
+    let executed = lua
+        .load(source)
         .set_name(name)
         .set_mode(mlua::chunk::ChunkMode::Text)
-        .exec()
-        .map_err(|error| format!("noise script `{name}`: {error}"))?;
+        .exec();
+    lua.remove_hook();
+    executed.map_err(|error| format!("noise script `{name}`: {error}"))?;
     let handle = lua
         .globals()
         .get::<Value>("HandleNoise")
@@ -572,6 +705,23 @@ mod tests {
 
     fn json(text: &str) -> Json {
         crate::json::parse(text).expect("json")
+    }
+
+    fn script_packets(tag: &str, source: &str) -> Vec<NoisePacket> {
+        let path =
+            std::env::temp_dir().join(format!("ferrox-noise-{tag}-{}.lua", std::process::id()));
+        std::fs::write(&path, source).expect("write");
+        let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
+        let config = parse(Some(&json(&text))).expect("noise script");
+        let packets = config.source.packets("peer");
+        let _ = std::fs::remove_file(&path);
+        packets
+    }
+
+    #[test]
+    fn missing_settings_build_an_empty_stage() {
+        let config = parse(None).expect("noise");
+        assert!(config.source.packets("peer").is_empty());
     }
 
     #[test]
@@ -683,6 +833,107 @@ end
         let _ = std::fs::remove_file(&path);
         assert_eq!(packets.len(), 0);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_null_array_byte_is_zero() {
+        let config = parse(Some(&json(
+            r#"{"noise":[{"type":"array","packet":[null,1,255]}]}"#,
+        )))
+        .expect("noise");
+        assert_eq!(config.source.packets("peer")[0].bytes, [0, 1, 255]);
+    }
+
+    #[test]
+    fn the_reference_rejects_bad_expressions_and_a_non_ascii_hex_packet() {
+        for text in [
+            r#"{"noise":[{"type":"exp","packet":"<r>"}]}"#,
+            r#"{"noise":[{"type":"exp","packet":"<r 40-20>"}]}"#,
+            r#"{"noise":[{"type":"exp","packet":"<b 0x0x41>"}]}"#,
+            r#"{"noise":[{"type":"hex","packet":"€a"}]}"#,
+            r#"{"noise":[{"type":"str","packet":null,"rand":"1-2"}]}"#,
+        ] {
+            assert!(parse(Some(&json(text))).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_top_level_loop_is_cut() {
+        let started = Instant::now();
+        assert!(state_with(b"while true do end", "loop.lua", Duration::from_millis(20)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_script_must_return_nil_or_a_string() {
+        let packets = script_packets(
+            "return",
+            "function HandleNoise(plan, address)\nplan:Add(\"x\")\nreturn true\nend\n",
+        );
+        assert!(packets.is_empty());
+    }
+
+    #[test]
+    fn script_library_arguments_are_strict() {
+        for source in [
+            "function HandleNoise(plan, address) plan:Add(65) end",
+            "function HandleNoise(plan, address) plan:AddRandom(\"4\") end",
+            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").Random(\"4\") end",
+            "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").RandomBetween(1, \"2\") end",
+        ] {
+            assert!(script_packets("strict", source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_saved_plan_is_closed_after_the_call() {
+        let path =
+            std::env::temp_dir().join(format!("ferrox-noise-closed-{}.lua", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"
+local saved
+function HandleNoise(plan, address)
+    if saved then
+        saved:Add("late")
+    end
+    saved = plan
+    plan:Add("ok")
+end
+"#,
+        )
+        .expect("write");
+        let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
+        let config = parse(Some(&json(&text))).expect("noise script");
+        assert_eq!(config.source.packets("peer")[0].bytes, b"ok");
+        assert!(config.source.packets("peer").is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_sandbox_redacts_addresses_and_seeding() {
+        let packets = script_packets(
+            "sandbox",
+            r#"
+local noise = require("xray.finalmask.noise")
+assert(math.randomseed == nil)
+assert(tostring(42) == "42" and tostring(true) == "true")
+assert(not tostring({}):find("0x"))
+assert(not string.format("%s", {}):find("0x"))
+local ok, message = pcall(function() error("at 0x12Ab", 0) end)
+assert(not ok and not message:find("0x") and message:find("<address>"))
+ok, message = xpcall(function() error("at 0x12Ab", 0) end, function(caught)
+    assert(not caught:find("0x"))
+    return caught
+end)
+assert(not ok and not message:find("0x"))
+function HandleNoise(plan, address)
+    assert(not tostring(plan):find("0x"))
+    plan:Add("sandbox")
+end
+"#,
+        );
+        assert_eq!(packets[0].bytes, b"sandbox");
     }
 
     #[test]

@@ -75,8 +75,9 @@ impl Items {
             if getrandom::fill(&mut out).is_err() {
                 return Vec::new();
             }
-            let low = u8::try_from(item.rand_range.low).unwrap_or(0);
-            let high = u8::try_from(item.rand_range.high).unwrap_or(255);
+            let rand_range = Range::ordered(item.rand_range.low, item.rand_range.high);
+            let low = u8::try_from(rand_range.low).unwrap_or(0);
+            let high = u8::try_from(rand_range.high).unwrap_or(255);
             if high.wrapping_sub(low) != 255 {
                 let span = u16::from(high) - u16::from(low) + 1;
                 for byte in &mut out {
@@ -277,6 +278,20 @@ mod tests {
             delay: Range::ordered(0, 0),
         }]);
         assert_eq!(items.packets("peer")[0].bytes.len(), 16);
+    }
+
+    #[test]
+    fn an_inverted_rand_range_is_ordered_before_the_span() {
+        let items = Items::new(vec![Item {
+            segments: Vec::new(),
+            packet: Vec::new(),
+            rand: Range::ordered(64, 65),
+            rand_range: Range { low: 250, high: 10 },
+            delay: Range::ordered(0, 0),
+        }]);
+        let packet = &items.packets("peer")[0].bytes;
+        assert_eq!(packet.len(), 64);
+        assert!(packet.iter().all(|byte| (10..=250).contains(byte)));
     }
 
     #[test]

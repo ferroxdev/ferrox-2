@@ -2391,14 +2391,11 @@ fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
     Carrier::Kcp(config)
 }
 
-/// The `finalmask.udp` chain for a KCP carrier, in wire order (outermost first). `Some(default)`
-/// means no finalmask at all; `None` refuses the carrier — an unknown udp mask type, a gecko packet
-/// size, a bad header name or an unpackable dns domain must never silently dial unmasked.
+/// The `finalmask.udp` chain for a KCP carrier, in config order. `Some(default)` means no finalmask
+/// at all; `None` refuses the carrier — an unknown udp mask type, a gecko packet size, a bad header
+/// name or an unpackable dns domain must never silently dial unmasked.
 enum UdpStage {
-    Mask {
-        spec: ferrox_core::kcp::Spec,
-        legacy: bool,
-    },
+    Mask(ferrox_core::kcp::Spec),
     Noise(crate::noise::NoiseConfig),
 }
 
@@ -2454,11 +2451,11 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
             _ => return None,
         }
     }
-    reverse_legacy_runs(&mut stages);
     let all_specs: Vec<Spec> = stages
         .iter()
+        .rev()
         .filter_map(|stage| match stage {
-            UdpStage::Mask { spec, .. } => Some(spec.clone()),
+            UdpStage::Mask(spec) => Some(spec.clone()),
             UdpStage::Noise(_) => None,
         })
         .collect();
@@ -2468,13 +2465,14 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
     let mut noise = None;
     for stage in stages.into_iter().rev() {
         match stage {
-            UdpStage::Mask { spec, .. } => inner_specs.insert(0, spec),
+            UdpStage::Mask(spec) => inner_specs.insert(0, spec),
             UdpStage::Noise(conf) => {
+                inner_specs.reverse();
                 let inner = Mask::from_spec(&inner_specs).ok()?;
+                inner_specs.clear();
                 let stage = conf.stage(inner, inner_noise.take());
                 inner_noise = Some(Arc::clone(&stage));
                 noise = Some(stage);
-                inner_specs.clear();
             }
         }
     }
@@ -2501,12 +2499,9 @@ fn salamander_stage(conf: Option<&Json>) -> Option<UdpStage> {
         .and_then(|c| c.get("password"))
         .and_then(Json::as_str)
         .unwrap_or("");
-    Some(UdpStage::Mask {
-        spec: Spec::Salamander {
-            password: password.to_owned(),
-        },
-        legacy: false,
-    })
+    Some(UdpStage::Mask(Spec::Salamander {
+        password: password.to_owned(),
+    }))
 }
 
 fn mkcp_stage(conf: Option<&Json>) -> Option<UdpStage> {
@@ -2546,24 +2541,7 @@ fn mkcp_stage(conf: Option<&Json>) -> Option<UdpStage> {
             _ => return None,
         }
     };
-    Some(UdpStage::Mask { spec, legacy: true })
-}
-
-/// A run of `mkcp-legacy` entries is written front-to-back from the reversed list, so its wire order is the reverse of its config order; a wrapper keeps its place.
-fn reverse_legacy_runs(stages: &mut [UdpStage]) {
-    let mut at = 0;
-    while at < stages.len() {
-        if !matches!(stages[at], UdpStage::Mask { legacy: true, .. }) {
-            at += 1;
-            continue;
-        }
-        let mut end = at;
-        while end < stages.len() && matches!(stages[end], UdpStage::Mask { legacy: true, .. }) {
-            end += 1;
-        }
-        stages[at..end].reverse();
-        at = end;
-    }
+    Some(UdpStage::Mask(spec))
 }
 
 /// The `udphop` settings the reference's `UDPHop.Build` reads: `mode` names
@@ -4740,6 +4718,15 @@ mod tests {
         assert!(config.noise.is_some(), "the noise wrapper rides the config");
         assert!(config.mask.is_empty(), "noise writes no byte mask");
 
+        let missing =
+            crate::json::parse(r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise"}]}}"#)
+                .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&missing)) else {
+            panic!("an empty noise settings is still a noise carrier");
+        };
+        assert!(config.noise.is_some());
+        assert!(config.mask.is_empty());
+
         let over = crate::json::parse(
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"hello"}]}},{"type":"salamander","settings":{"password":"mask"}}]}}"#,
         )
@@ -4804,6 +4791,56 @@ mod tests {
             b"O",
             "the outer packet takes each inner mask once"
         );
+    }
+
+    #[test]
+    fn masks_reverse_across_noise_and_filter_stages() {
+        use ferrox_core::kcp::{HeaderKind, Mask, Spec};
+
+        let split = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"mkcp-legacy","settings":{"value":"outer"}},
+                {"type":"noise","settings":{"noise":[{"type":"str","packet":"O"}]}},
+                {"type":"mkcp-legacy","settings":{"header":"srtp"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&split)) else {
+            panic!("a split noise kcp carrier");
+        };
+        let expected = Mask::from_spec(&[
+            Spec::Header(HeaderKind::Srtp),
+            Spec::Aes {
+                password: "outer".to_owned(),
+            },
+        ])
+        .expect("builds");
+        assert_eq!(config.mask, expected, "the config-last mask is the front");
+        let noise = config.noise.as_ref().expect("the noise stage");
+        let mut sent = Vec::new();
+        noise.ensure_noise("a", &mut |wire| sent.push(wire.to_vec()));
+        let inner = Mask::from_spec(&[Spec::Header(HeaderKind::Srtp)]).expect("inner");
+        assert_eq!(inner.decode_in_place(&mut sent[0]).expect("opens"), b"O");
+
+        let filtered = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[
+                {"type":"salamander","settings":{"password":"outer"}},
+                {"type":"filter","settings":{"blockedSourceIPs":["192.0.2.0/24"]}},
+                {"type":"mkcp-legacy","settings":{"header":"srtp"}}
+            ]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&filtered)) else {
+            panic!("a filtered kcp carrier");
+        };
+        let expected = Mask::from_spec(&[
+            Spec::Header(HeaderKind::Srtp),
+            Spec::Salamander {
+                password: "outer".to_owned(),
+            },
+        ])
+        .expect("builds");
+        assert_eq!(config.mask, expected, "a filter writes no bytes");
     }
 
     #[test]

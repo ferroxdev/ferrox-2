@@ -95,7 +95,7 @@ These are rows the matrix marks partial or that code shows are incomplete:
 
 - **finalmask.** Shipped: `fragment`, `filter`, `sudoku`, `header-custom`, `xmc`
   on TCP (`config.rs:2730`–`2778`), and `salamander`, `filter`, `mkcp-legacy`,
-  `noise` on UDP/KCP (`config.rs:2384`–`2524`, `crates/ferrox-app/src/noise.rs`);
+  `noise` on UDP/KCP (`config.rs:2381`–`2517`, `crates/ferrox-app/src/noise.rs`);
   `realm` rides hysteria's rendezvous, and `udphop` is a client-only KCP/masque
   stage (`crates/ferrox-core/src/kcp/hop.rs`, `crates/ferrox-app/src/quic.rs:2883`).
   `noise` carries item lists and Lua scripts, both roles, and its checkers are
