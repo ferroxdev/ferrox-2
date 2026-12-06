@@ -135,9 +135,15 @@ class FerroxClient(context: Context) {
         prepared = true
         repository.clearConfigs()
         val loaded = repository.load()
-        val store = if (loaded.settings.mode == ProxyMode.MANUAL) {
-            loaded.copy(settings = loaded.settings.copy(mode = ProxyMode.SYSTEM))
-                .also { repository.save(it) }
+        var migrated = loaded.settings
+        if (migrated.mode == ProxyMode.MANUAL) {
+            migrated = migrated.copy(mode = ProxyMode.SYSTEM)
+        }
+        if (!migrated.vpnDefaultMigrated && !migrated.tun && migrated.mode == ProxyMode.SYSTEM) {
+            migrated = migrated.copy(tun = true, mode = ProxyMode.TUN, vpnDefaultMigrated = true)
+        }
+        val store = if (migrated != loaded.settings) {
+            loaded.copy(settings = migrated).also { repository.save(it) }
         } else {
             loaded
         }

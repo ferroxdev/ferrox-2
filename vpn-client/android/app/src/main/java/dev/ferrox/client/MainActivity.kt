@@ -1,15 +1,18 @@
 package dev.ferrox.client
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.Box
@@ -23,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import dev.ferrox.client.data.FerroxClient
+import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.ui.FerroxApp
 
 class MainActivity : FragmentActivity() {
@@ -33,6 +37,14 @@ class MainActivity : FragmentActivity() {
     private var pendingIntent: Intent? = null
     private var processedIntent: String? = null
     private var confirmingIntent: String? = null
+
+    private val vpnConsent = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            client.autoConnect()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,7 +99,16 @@ class MainActivity : FragmentActivity() {
         val next = pendingIntent ?: intent
         pendingIntent = null
         processIntent(next)
-        if (firstCreate && autoConnect) client.autoConnect()
+        if (firstCreate && autoConnect) {
+            val settings = client.state.value.settings
+            val wantsTun = settings.tun || settings.mode == ProxyMode.TUN
+            val prepare = if (wantsTun) VpnService.prepare(this) else null
+            if (prepare != null) {
+                vpnConsent.launch(prepare)
+            } else {
+                client.autoConnect()
+            }
+        }
     }
 
     private fun automaticIntent(intent: Intent?): Boolean =
