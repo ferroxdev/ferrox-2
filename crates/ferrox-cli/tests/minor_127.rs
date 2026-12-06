@@ -51,6 +51,18 @@ fn a_missing_value_is_not_the_next_option() {
 }
 
 #[test]
+fn a_value_may_start_with_one_dash() {
+    let dir = scratch("dash-value");
+    let output = run(&dir, &["status", "--password", "-secret"], &[]);
+    assert!(
+        !stderr(&output).contains("--password wants"),
+        "{}",
+        stderr(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tun_explains_itself_even_when_a_port_setting_is_invalid() {
     let dir = scratch("tun-port");
     let output = run(&dir, &["tun"], &[("FOXY_HTTP_PORT", "invalid")]);

@@ -270,13 +270,15 @@ pub fn die(message: &str) -> ! {
     exit(1)
 }
 
-fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str {
+fn value_after<'a>(args: &'a [String], index: usize) -> Option<&'a str> {
     args.get(index + 1)
-        .filter(|value| !(value.len() > 1 && value.starts_with('-')))
-        .map_or_else(
-            || die(&format!("--{flag} wants {hint}; nothing was started.")),
-            String::as_str,
-        )
+        .filter(|value| !(value.starts_with("--") || matches!(value.as_str(), "-h" | "-V" | "-?")))
+        .map(String::as_str)
+}
+
+fn need<'a>(args: &'a [String], index: usize, flag: &str, hint: &str) -> &'a str {
+    value_after(args, index)
+        .unwrap_or_else(|| die(&format!("--{flag} wants {hint}; nothing was started.")))
 }
 
 fn digits(args: &[String], index: usize, flag: &str, hint: &str, minimum: u64) -> String {
@@ -1310,4 +1312,18 @@ vpn (whole-device capture; needs root or Administrator)
   -V, --version          print the release binary's version"
     );
     exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::value_after;
+
+    #[test]
+    fn a_value_may_start_with_one_dash_but_not_with_a_flag() {
+        let args = |value: &str| vec!["ferrox-cli".to_owned(), value.to_owned()];
+        assert_eq!(value_after(&args("-1"), 0), Some("-1"));
+        assert_eq!(value_after(&args("-secret"), 0), Some("-secret"));
+        assert_eq!(value_after(&args("--vpn"), 0), None);
+        assert_eq!(value_after(&args("-h"), 0), None);
+    }
 }

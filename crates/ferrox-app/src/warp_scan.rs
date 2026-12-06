@@ -359,7 +359,19 @@ fn hunt_with_early<F>(
 where
     F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
 {
-    let strategy = mode.strategy();
+    hunt_with_strategy(candidates, early, mode.strategy(), excluded, verify)
+}
+
+fn hunt_with_strategy<F>(
+    candidates: Vec<SocketAddr>,
+    early: Vec<SocketAddr>,
+    strategy: Strategy,
+    excluded: &HashSet<SocketAddr>,
+    verify: F,
+) -> Vec<(SocketAddr, Duration)>
+where
+    F: Fn(SocketAddr, Instant) -> Option<Duration> + Sync,
+{
     let candidates: Vec<SocketAddr> = candidates
         .into_iter()
         .filter(|edge| !excluded.contains(edge))
@@ -875,6 +887,44 @@ mod tests {
             |edge, _| (edge == fast).then_some(Duration::from_millis(4)),
         );
         assert_eq!(found, vec![(fast, Duration::from_millis(4))]);
+    }
+
+    #[test]
+    fn the_target_counts_distinct_ips_not_ports() {
+        let first = ["192.0.2.1:2408", "192.0.2.1:500", "192.0.2.1:1701"];
+        let second = ["192.0.2.2:2408", "192.0.2.2:500", "192.0.2.2:1701"];
+        let third: SocketAddr = "192.0.2.3:2408".parse().expect("an edge");
+        let mut candidates: Vec<SocketAddr> = first
+            .iter()
+            .chain(second.iter())
+            .map(|edge| edge.parse().expect("an edge"))
+            .collect();
+        candidates.push(third);
+        let found = hunt_with_strategy(
+            candidates,
+            Vec::new(),
+            Strategy {
+                concurrency: 8,
+                timeout: Duration::from_secs(1),
+                deadline: Duration::from_secs(5),
+                sample: 0,
+                full_subnet: false,
+                port_waves: 1,
+                target: 6,
+                quiet: Duration::from_millis(50),
+            },
+            &HashSet::new(),
+            |edge, _| {
+                if edge == third {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Some(Duration::from_millis(1))
+            },
+        );
+        assert!(
+            found.iter().any(|(edge, _)| *edge == third),
+            "six ports on two hosts are not a six-host target: {found:?}"
+        );
     }
 
     #[test]

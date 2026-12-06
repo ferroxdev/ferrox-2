@@ -1252,6 +1252,19 @@ fn char_byte(character: char) -> Option<u8> {
     (byte.is_ascii_alphanumeric() || byte == b'-').then_some(byte)
 }
 
+fn repetition(text: &str, default: u16) -> Option<u16> {
+    if text.is_empty() {
+        return Some(default);
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(default);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|count| *count <= 32)
+        .map(|count| count as u16)
+}
+
 fn quantifier(chars: &[char], at: usize) -> Option<(u16, u16, usize)> {
     match chars.get(at) {
         Some('?') => Some((0, 1, at + 1)),
@@ -1265,16 +1278,13 @@ fn quantifier(chars: &[char], at: usize) -> Option<(u16, u16, usize)> {
             let body: String = chars[at + 1..end.min(chars.len())].iter().collect();
             let next = (end + 1).min(chars.len());
             let (low, high) = if let Some((low, high)) = body.split_once(',') {
-                let low = low.parse::<u16>().unwrap_or(1);
-                let high = high.parse::<u16>().unwrap_or(low);
+                let low = repetition(low, 1)?;
+                let high = repetition(high, low)?;
                 (low, high.max(low))
             } else {
-                let count = body.parse::<u16>().unwrap_or(1);
+                let count = repetition(&body, 1)?;
                 (count, count)
             };
-            if low > 32 || high > 32 {
-                return None;
-            }
             Some((low, high, next))
         }
         _ => Some((1, 1, at)),
@@ -4900,7 +4910,13 @@ fn kex(
             None => return Err("psiphon ssh empty packet".to_owned()),
         }
     };
-    let parsed = parse_kexinit(reply.raw(), expected_host_key, kex_name)?;
+    let client_host = host_key.split(',').next().unwrap_or_default();
+    let parsed = parse_kexinit(
+        reply.raw(),
+        expected_host_key,
+        kex_name,
+        client_host.as_bytes(),
+    )?;
     if parsed.discard_guess {
         recv(reader).map_err(|error| format!("psiphon ssh discard kex guess: {error}"))?;
     }
@@ -5024,6 +5040,7 @@ fn parse_kexinit(
     packet: &[u8],
     expected_host_key: &[u8],
     client_kex: &str,
+    client_host_key: &[u8],
 ) -> Result<KexInit, String> {
     let mut at = 17;
     let kex = take_str_ok(packet, &mut at)?;
@@ -5087,7 +5104,7 @@ fn parse_kexinit(
             return Ok(KexInit {
                 host_key: (*client).to_owned(),
                 discard_guess: follows
-                    && (server_kex != client_kex || server_host != client.as_bytes()),
+                    && (server_kex != client_kex || server_host != client_host_key),
             });
         }
     }
@@ -6428,12 +6445,16 @@ mod tests {
             out
         };
         let expected = b"\0\0\0\x0bssh-ed25519";
-        let wrong = kexinit("curve25519-sha256", "rsa-sha2-256,ssh-ed25519", true);
-        let parsed = parse_kexinit(&wrong, expected, "curve25519-sha256").expect("wrong guess");
+        let mismatch = kexinit("curve25519-sha256", "ssh-ed25519", true);
+        let parsed = parse_kexinit(&mismatch, expected, "curve25519-sha256", b"rsa-sha2-256")
+            .expect("the server's first host key differs from the client's");
         assert_eq!(parsed.host_key, "ssh-ed25519");
         assert!(parsed.discard_guess);
-        let right = kexinit("curve25519-sha256", "ssh-ed25519", true);
-        let parsed = parse_kexinit(&right, expected, "curve25519-sha256").expect("right guess");
+        let rsa = b"\0\0\0\x07ssh-rsa";
+        let right = kexinit("curve25519-sha256", "rsa-sha2-256,ssh-ed25519", true);
+        let parsed = parse_kexinit(&right, rsa, "curve25519-sha256", b"rsa-sha2-256")
+            .expect("the first host key matches");
+        assert_eq!(parsed.host_key, "rsa-sha2-256");
         assert!(!parsed.discard_guess);
     }
 
@@ -7902,6 +7923,8 @@ mod tests {
     fn a_repetition_past_the_generator_limit_is_refused() {
         assert!(random_hostname(r"a{33}\.example").is_none());
         assert!(random_bytes(r"a{33}\.example", 253).is_none());
+        assert!(random_hostname(r"a{99999999999999999999}\.example").is_none());
+        assert!(random_hostname(r"a{1,99999999999999999999}\.example").is_none());
         let name = random_hostname(r"a{32}\.example").expect("host name");
         assert_eq!(name, format!("{}.example", "a".repeat(32)));
     }

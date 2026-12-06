@@ -2037,6 +2037,12 @@ fn address_json(addresses: &[IpAddr]) -> crate::json::Json {
     )
 }
 
+fn exclusion_snapshot(cooldowns: &mut Cooldowns) -> HashSet<SocketAddr> {
+    let now = Instant::now();
+    cooldowns.purge(now);
+    cooldowns.excluded(now)
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), String> {
     let mut wireguard = spec.wg_peer.or(spec.endpoint);
@@ -2108,9 +2114,7 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             eprintln!("[-] API WireGuard edge {edge} did not answer; scanning");
         }
     }
-    let now = Instant::now();
-    cooldowns.purge(now);
-    let excluded = cooldowns.excluded(now);
+    let excluded = exclusion_snapshot(&mut cooldowns);
     if let Some(mode) = scan {
         eprintln!("warp: scanning edges in {} mode", mode.label());
         let timeout = spec.stale.map_or_else(
@@ -2222,9 +2226,7 @@ fn resolve_classic_edges(
             }
         }
     }
-    let now = Instant::now();
-    cooldowns.purge(now);
-    let excluded = cooldowns.excluded(now);
+    let excluded = exclusion_snapshot(&mut cooldowns);
     if let Some(mode) = scan {
         eprintln!("warp: scanning edges in {} mode", mode.label());
         let timeout = spec.stale.map_or_else(
@@ -6998,6 +7000,14 @@ mod tests {
         panic!("the inner handshake did not complete over MASQUE within {deadline:?}: {last:?}");
     }
 
+    #[test]
+    fn an_exclusion_snapshot_uses_the_time_of_the_snapshot() {
+        let edge: SocketAddr = "192.0.2.1:2408".parse().expect("an edge");
+        let mut cooldowns = Cooldowns::new(Duration::from_millis(10));
+        cooldowns.hold(edge, Instant::now() - Duration::from_secs(1));
+        assert!(!exclusion_snapshot(&mut cooldowns).contains(&edge));
+    }
+
     /// The retry must not make the assertion vacuous: a peer the server does not know rides the
     /// lane's whole read deadline without an answer, so only a timeout counts as its rejection.
     #[test]
@@ -7366,6 +7376,18 @@ mod tests {
         assert_eq!(http_status_code(b"HTTP/1.1 200 OK"), Some(200));
         assert_eq!(http_status_code(b"204"), None);
         assert_eq!(http_status_code(b"GET / HTTP/1.1"), None);
+    }
+
+    #[test]
+    fn an_expired_http_probe_never_serves() {
+        let served = AtomicBool::new(false);
+        let answered = http_check(
+            |_, _| served.store(true, Ordering::SeqCst),
+            IRONCLAD_PORT,
+            Instant::now() - Duration::from_millis(1),
+        );
+        assert!(!answered);
+        assert!(!served.load(Ordering::SeqCst));
     }
 
     #[test]
