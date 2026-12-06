@@ -782,6 +782,15 @@ impl Inner {
         }
     }
 
+    #[cfg(test)]
+    fn awaiting_status(&self, id: u32) -> bool {
+        self.sinks
+            .lock()
+            .ok()
+            .and_then(|sinks| sinks.get(&id).map(|sink| sink.awaiting_status))
+            .unwrap_or(false)
+    }
+
     fn offer(&self, stream: Stream) {
         let id = stream.id;
         let sender = match self.accept_tx.lock() {
@@ -2203,8 +2212,8 @@ fn encode_request(target: &Destination, udp: bool) -> Vec<u8> {
     out
 }
 
-/// Decodes one stream request from a server-side stream and writes a TCP success byte; a UDP
-/// request writes nothing until its first reply, as sing-mux does.
+/// Decodes one stream request from a server-side stream without answering it: the caller sends
+/// success only after the destination dials. A UDP request writes nothing until its first reply.
 pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
     let mut flags = [0u8; 2];
     stream.read_exact(&mut flags).ok()?;
@@ -2215,7 +2224,7 @@ pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
     }
     let udp = flags & FLAG_UDP != 0;
     let packet_addr = flags & FLAG_ADDR != 0;
-    if !udp && (packet_addr || !stream.send(&[0])) {
+    if !udp && packet_addr {
         return None;
     }
     Some(Request {
@@ -2223,6 +2232,11 @@ pub(crate) fn accept_request(stream: &mut Stream) -> Option<Request> {
         udp,
         packet_addr,
     })
+}
+
+/// Answers a TCP request after its dial succeeded; a failed dial resets the stream instead.
+pub(crate) fn confirm_request(stream: &mut Stream) -> bool {
+    stream.send(&[0])
 }
 
 fn read_destination(stream: &mut Stream) -> Option<Destination> {
@@ -2520,6 +2534,7 @@ mod tests {
             let request = accept_request(&mut stream).expect("request");
             assert!(!request.udp);
             assert_eq!(request.target.authority(), "example.com:443");
+            assert!(confirm_request(&mut stream));
             let mut body = [0u8; 4];
             stream.read_exact(&mut body).expect("body");
             assert_eq!(&body, b"ping");
@@ -2671,6 +2686,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let request = accept_request(&mut stream).expect("request");
             assert!(!request.udp);
+            assert!(confirm_request(&mut stream));
             let mut body = [0u8; 4];
             stream.read_exact(&mut body).expect("body");
             assert_eq!(&body, b"ping");
@@ -2695,6 +2711,69 @@ mod tests {
         assert_eq!(&body, b"pong");
         flow.close();
         close();
+        worker.join().expect("worker");
+    }
+
+    #[test]
+    fn the_server_status_waits_for_the_destination_dial() {
+        let (client, server) = pair();
+        let server_read = server.try_clone().expect("server read");
+        let server_write = server.try_clone().expect("server write");
+        let client_read = client.try_clone().expect("client read");
+        let client_write = client.try_clone().expect("client write");
+        let stop = client.try_clone().expect("client stop");
+        let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = stop.shutdown(Shutdown::Both);
+        });
+        let (accepted, accepted_rx) = channel();
+        let (release, release_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            let session = Server::accept(
+                Box::new(server_read),
+                Box::new(server_write),
+                Arc::new(|| {}),
+            )
+            .expect("server");
+            let mut stream = session.next().expect("stream");
+            let request = accept_request(&mut stream).expect("request");
+            assert!(!request.udp);
+            accepted.send(()).expect("signals the request");
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("releases the status");
+            assert!(confirm_request(&mut stream));
+            stream.finish();
+        });
+        let session = Client::connect(
+            Protocol::Yamux,
+            false,
+            Box::new(client_read),
+            Box::new(client_write),
+            Arc::clone(&close),
+        )
+        .expect("client");
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let flow = open_on(&session.session, &target).expect("flow");
+        accepted_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the server read the request");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            session.session.awaiting_status(flow.stream.id),
+            "accept_request must not send success before the caller dials"
+        );
+        release.send(()).expect("sends the status");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.session.awaiting_status(flow.stream.id)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !session.session.awaiting_status(flow.stream.id),
+            "the status arrives after the dial"
+        );
+        flow.close();
         worker.join().expect("worker");
     }
 

@@ -897,7 +897,11 @@ fn stop_lane(paths: &Paths) -> i32 {
             return 1;
         }
     };
-    stop_lane_locked(paths)
+    let rc = stop_lane_locked(paths);
+    if rc == 0 {
+        forget_config(paths);
+    }
+    rc
 }
 
 fn stop_lane_locked(paths: &Paths) -> i32 {
@@ -1034,8 +1038,6 @@ fn stop_all_lanes(paths: &Paths) -> i32 {
             let lane_paths = Paths::with_dirs(dir.clone(), paths.state_dir.clone(), instance);
             if stop_lane(&lane_paths) != 0 {
                 rc = 1;
-            } else {
-                forget_config(&lane_paths);
             }
         }
     }
@@ -1431,6 +1433,29 @@ mod tests {
         assert!(
             !paths.pid_file.exists(),
             "the dead lane must not be recorded again"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stop_lane_forgets_the_generated_config_before_releasing_its_lock() {
+        let root = scratch("stop-generated");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.conf_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&paths.state_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(&paths.cfg, "{}").unwrap();
+        assert_eq!(stop_lane(&paths), 0);
+        assert!(
+            !paths.cfg.exists(),
+            "the lane's generated config must be gone when its lock returns"
         );
         let _ = std::fs::remove_dir_all(root);
     }

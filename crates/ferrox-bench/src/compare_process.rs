@@ -285,6 +285,30 @@ fn prices_per_gib(candidate: &[Run], reference: &[Run]) -> bool {
         })
 }
 
+/// The throughput medians over the repeats both engines ran and the interval can price. An
+/// unmatched or zero-throughput repeat cannot price the interval, so it cannot move the median
+/// the interval is read against either.
+fn matched_throughput_medians(candidate: &[Run], reference: &[Run]) -> (f64, f64) {
+    let mut by_repeat: HashMap<usize, &Run> = HashMap::new();
+    for run in reference {
+        by_repeat.entry(run.repeat).or_insert(run);
+    }
+    let mut own = Vec::new();
+    let mut other = Vec::new();
+    for run in candidate {
+        let Some(base) = by_repeat.get(&run.repeat) else {
+            continue;
+        };
+        let other_mib_s = base.throughput_mib_s();
+        if other_mib_s <= 0.0 {
+            continue;
+        }
+        own.push(run.throughput_mib_s());
+        other.push(other_mib_s);
+    }
+    (median_of(&own), median_of(&other))
+}
+
 /// Add the startup memory high-water mark and the median front-setup time to
 /// the cell beside its transfer numbers.
 fn insert_startup_and_setup(cell: &mut Json, run: &Run) {
@@ -820,7 +844,6 @@ impl Comparison {
         if !priced || Some(gated) == self.reference() || self.runs(gated).is_empty() {
             return Vec::new();
         }
-        let own = self.medians(gated);
         let ceiling = self.ceiling_summary().map(|(median, _, _)| median);
         self.by_engine
             .iter()
@@ -828,6 +851,8 @@ impl Comparison {
             .filter(|entry| !ferrox_implementation(entry.engine))
             .filter(|entry| !entry.runs.is_empty())
             .map(|entry| {
+                let (own_mib_s, other_mib_s) =
+                    matched_throughput_medians(self.runs(gated), self.runs(entry.engine));
                 let row = stats::Row::never_below(
                     format!("throughput ({gated} vs {})", entry.engine),
                     stats::bootstrap_ci(&stats::paired_ratios(
@@ -835,8 +860,8 @@ impl Comparison {
                         &self.throughput_cells(entry.engine),
                         Direction::Higher,
                     )),
-                    own.throughput,
-                    self.medians(entry.engine).throughput,
+                    own_mib_s,
+                    other_mib_s,
                     ceiling,
                 );
                 if opt_in_comparator(entry.engine) {
@@ -3817,6 +3842,94 @@ mod tests {
         assert_eq!(
             row.get("comparator_mib_s").and_then(Json::as_num),
             Some(1210.0)
+        );
+    }
+
+    #[test]
+    fn a_peer_median_ignores_repeats_the_peer_did_not_run() {
+        let mut comparison = three_engine_comparison("upload");
+        for entry in &mut comparison.by_engine {
+            let values: &[(u64, u64)] = match entry.engine {
+                "ferrox" => &[(50, 50), (900, 90), (2000, 200)],
+                "zeronet" => &[(100, 10), (1000, 100)],
+                _ => continue,
+            };
+            entry.runs = values
+                .iter()
+                .enumerate()
+                .map(|(at, (mibs, cpu))| {
+                    let mut run = synth_run(*mibs, *cpu, 1024);
+                    run.repeat = at + 1;
+                    run
+                })
+                .collect();
+        }
+        let row = comparison
+            .rows()
+            .into_iter()
+            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .expect("the peer row is built");
+        let against = row.against.expect("the peer row carries medians");
+        assert_eq!(
+            against.own_mib_s, 475.0,
+            "the unmatched 2000 is not a median"
+        );
+        assert_eq!(against.other_mib_s, 550.0);
+        assert!(
+            against.deficit(row.interval),
+            "both matched repeats lose, so the row cannot pass on the unmatched one"
+        );
+    }
+
+    #[test]
+    fn a_peer_median_ignores_a_repeat_the_interval_cannot_price() {
+        let mut comparison = three_engine_comparison("upload");
+        for entry in &mut comparison.by_engine {
+            let values: &[(u64, u64)] = match entry.engine {
+                "ferrox" => &[(100, 100), (100, 100), (100, 100), (100, 100), (100, 100)],
+                "zeronet" => &[(0, 10), (0, 10), (0, 10), (200, 200), (200, 200)],
+                _ => continue,
+            };
+            entry.runs = values
+                .iter()
+                .enumerate()
+                .map(|(at, (mibs, cpu))| {
+                    let mut run = synth_run(*mibs, *cpu, 1024);
+                    run.repeat = at + 1;
+                    run
+                })
+                .collect();
+        }
+        let row = comparison
+            .rows()
+            .into_iter()
+            .find(|row| row.label == "throughput (ferrox vs zeronet)")
+            .expect("the peer row is built");
+        let against = row.against.expect("the peer row carries medians");
+        assert_eq!(against.own_mib_s, 100.0);
+        assert_eq!(
+            against.other_mib_s, 200.0,
+            "a zero-throughput repeat cannot price the interval, so it cannot move the median"
+        );
+        assert!(
+            against.deficit(row.interval),
+            "the two priced repeats both lose"
+        );
+    }
+
+    #[test]
+    fn a_peer_median_keeps_the_first_run_at_a_repeat_index() {
+        let mut candidate = synth_run(50, 10, 1024);
+        candidate.repeat = 1;
+        let mut first = synth_run(100, 10, 1024);
+        first.repeat = 1;
+        let mut second = synth_run(300, 10, 1024);
+        second.repeat = 1;
+        let (own, other) = matched_throughput_medians(&[candidate], &[first, second]);
+        assert_eq!(own, 50.0);
+        assert_eq!(
+            other, 100.0,
+            "the first reference run owns the repeat index, as the interval does"
         );
     }
 

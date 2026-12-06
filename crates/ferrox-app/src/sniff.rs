@@ -828,6 +828,7 @@ fn quic_varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
 }
 
 fn quic_crypto_domain(plain: &[u8]) -> Option<String> {
+    let mut crypto: Vec<(u64, &[u8])> = Vec::new();
     let mut at = 0;
     while at < plain.len() {
         let frame = plain[at];
@@ -867,6 +868,7 @@ fn quic_crypto_domain(plain: &[u8]) -> Option<String> {
                 {
                     return Some(domain);
                 }
+                crypto.push((offset, data));
                 at += usize::try_from(length).ok()?;
             }
             0x1c => {
@@ -881,7 +883,27 @@ fn quic_crypto_domain(plain: &[u8]) -> Option<String> {
             _ => return None,
         }
     }
-    None
+    if crypto.is_empty() || crypto.iter().all(|(offset, _)| *offset != 0) {
+        return None;
+    }
+    crypto.sort_by_key(|(offset, _)| *offset);
+    let mut end = 0u64;
+    for (offset, data) in &crypto {
+        if *offset > end {
+            break;
+        }
+        end = end.max(offset.saturating_add(u64::try_from(data.len()).ok()?));
+    }
+    let mut hello = vec![0u8; usize::try_from(end).ok()?];
+    for (offset, data) in crypto {
+        if offset > end {
+            break;
+        }
+        let start = usize::try_from(offset).ok()?;
+        let stop = start.checked_add(data.len())?;
+        hello.get_mut(start..stop)?.copy_from_slice(data);
+    }
+    sniff_client_hello(&hello)
 }
 
 #[cfg(test)]
@@ -915,6 +937,19 @@ mod tests {
         record
     }
 
+    fn quic_varint_bytes(value: u64) -> Vec<u8> {
+        if value < 64 {
+            return vec![value as u8];
+        }
+        let width = if value < 16_384 { 2 } else { 8 };
+        let prefix = if width == 2 { 0x40 } else { 0xc0 };
+        let mut out = vec![prefix | ((value >> (8 * (width - 1))) as u8 & 0x3f)];
+        for shift in (0..width - 1).rev() {
+            out.push((value >> (8 * shift)) as u8);
+        }
+        out
+    }
+
     fn unhex(text: &str) -> Vec<u8> {
         text.as_bytes()
             .chunks(2)
@@ -944,6 +979,50 @@ mod tests {
         );
         let mut other = *b"not quic";
         assert!(sniff_quic(&mut other).is_none());
+    }
+
+    #[test]
+    fn assembles_a_client_hello_split_across_crypto_frames() {
+        let record = tls_hello("split.test");
+        let hello = &record[5..];
+        let (first, second) = hello.split_at(10.min(hello.len()));
+        let mut plain = vec![0x06];
+        plain.extend(quic_varint_bytes(0));
+        plain.extend(quic_varint_bytes(first.len() as u64));
+        plain.extend_from_slice(first);
+        plain.push(0x06);
+        plain.extend(quic_varint_bytes(first.len() as u64));
+        plain.extend(quic_varint_bytes(second.len() as u64));
+        plain.extend_from_slice(second);
+        assert_eq!(
+            quic_crypto_domain(&plain).as_deref(),
+            Some("split.test"),
+            "a continuation frame carries the rest of the same ClientHello"
+        );
+    }
+
+    #[test]
+    fn a_crypto_frame_past_a_gap_does_not_hide_the_prefix() {
+        let record = tls_hello("split.test");
+        let hello = &record[5..];
+        let (first, second) = hello.split_at(10.min(hello.len()));
+        let mut plain = vec![0x06];
+        plain.extend(quic_varint_bytes(0));
+        plain.extend(quic_varint_bytes(first.len() as u64));
+        plain.extend_from_slice(first);
+        plain.push(0x06);
+        plain.extend(quic_varint_bytes(first.len() as u64));
+        plain.extend(quic_varint_bytes(second.len() as u64));
+        plain.extend_from_slice(second);
+        plain.push(0x06);
+        plain.extend(quic_varint_bytes(1_000));
+        plain.extend(quic_varint_bytes(1));
+        plain.push(0xff);
+        assert_eq!(
+            quic_crypto_domain(&plain).as_deref(),
+            Some("split.test"),
+            "a frame after a gap is outside the contiguous prefix"
+        );
     }
 
     /// The sniff unmasks the Initial's header where it lies and puts the mask back, so the datagram

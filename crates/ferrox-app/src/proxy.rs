@@ -10282,6 +10282,10 @@ fn serve_singmux_stream(mut stream: crate::singmux::Stream, direct: bool) {
         stream.reset();
         return;
     };
+    if !crate::singmux::confirm_request(&mut stream) {
+        stream.reset();
+        return;
+    }
     let Ok(mut down) = uplink.try_clone() else {
         stream.reset();
         return;
