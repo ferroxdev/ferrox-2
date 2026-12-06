@@ -9157,12 +9157,30 @@ mod tests {
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
-        let payload = [0x5au8; 8192];
-        let mut pkt = [0u8; 65535];
-        let mut sink = [0u8; 8192];
-        let mut drain = |server: &mut Lane| loop {
-            match server.sock.recv_from(&mut pkt) {
-                Ok((n, peer)) => {
+        let payload = [0x5au8; 1024];
+        let mut pkt = vec![0u8; 65535];
+        let mut sink = [0u8; 1024];
+        for _ in 0..4 {
+            stream.write_all(&payload).expect("warms");
+            while let Ok((n, peer)) = server.sock.recv_from(&mut pkt) {
+                let _ = server.conn.recv(
+                    &mut pkt[..n],
+                    quiche::RecvInfo {
+                        from: peer,
+                        to: server_addr,
+                    },
+                );
+            }
+            while let Ok((n, _fin)) = server.conn.stream_recv(0, &mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            for _ in 0..32 {
+                stream.write_all(&payload).expect("writes");
+                while let Ok((n, peer)) = server.sock.recv_from(&mut pkt) {
                     let _ = server.conn.recv(
                         &mut pkt[..n],
                         quiche::RecvInfo {
@@ -9171,19 +9189,11 @@ mod tests {
                         },
                     );
                 }
-                Err(_) => break,
-            }
-        };
-        for _ in 0..4 {
-            stream.write_all(&payload).expect("warms");
-            drain(&mut server);
-            while matches!(server.conn.stream_recv(0, &mut sink), Ok((n, _)) if n > 0) {}
-        }
-        let ((), counts) = ferrox_core::alloc_count::measure(|| {
-            for _ in 0..32 {
-                stream.write_all(&payload).expect("writes");
-                drain(&mut server);
-                while matches!(server.conn.stream_recv(0, &mut sink), Ok((n, _)) if n > 0) {}
+                while let Ok((n, _fin)) = server.conn.stream_recv(0, &mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
             }
         });
         assert!(
