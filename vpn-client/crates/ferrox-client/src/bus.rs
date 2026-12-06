@@ -70,6 +70,9 @@ pub enum Command {
     ResetStats,
     SetStatsDetail(bool),
     CheckUpdate,
+    CheckExit,
+    GenerateUuid,
+    GenerateWgKeys,
     Shutdown,
 }
 
@@ -109,6 +112,15 @@ pub enum Event {
     },
     FoxyAccount {
         email: String,
+    },
+    ToolOutput {
+        title: String,
+        text: String,
+    },
+    ExitInfo {
+        ip: String,
+        country: String,
+        warp: bool,
     },
     Shutdown,
 }

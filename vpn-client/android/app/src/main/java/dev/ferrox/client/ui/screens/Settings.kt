@@ -569,6 +569,20 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
+        SectionCard(title = "Tools") {
+            OutlinedButton(onClick = { client.generateUuid() }, modifier = Modifier.fillMaxWidth()) {
+                Text("New UUID")
+            }
+            OutlinedButton(onClick = { client.generateWgKeys() }, modifier = Modifier.fillMaxWidth()) {
+                Text("New WireGuard keypair")
+            }
+            Text(
+                "Generated with the bundled engine and copied to the clipboard.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         SectionCard(title = t("about")) {
             Text("Ferrox for Android", fontWeight = FontWeight.SemiBold)
             Text(

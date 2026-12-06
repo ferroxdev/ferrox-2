@@ -743,6 +743,15 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     ui.on_check_update(move || h.post(Command::CheckUpdate));
 
     let h = handle.clone();
+    ui.on_check_exit(move || h.post(Command::CheckExit));
+
+    let h = handle.clone();
+    ui.on_tool_uuid(move || h.post(Command::GenerateUuid));
+
+    let h = handle.clone();
+    ui.on_tool_wg(move || h.post(Command::GenerateWgKeys));
+
+    let h = handle.clone();
     let settings = state.settings.clone();
     ui.on_save_dns(move |form| {
         let dns = DnsSettings {
@@ -894,6 +903,9 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
                 matches!(value, ConnectionState::Connected),
                 Ordering::Relaxed,
             );
+            if !matches!(value, ConnectionState::Connected) {
+                ui.set_exit_info("".into());
+            }
             apply_state(ui, &value, current_language(state));
         }
         Event::Stats(snapshot) => apply_stats(ui, &snapshot, state),
@@ -952,6 +964,32 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
             latest,
             url,
         } => apply_update(ui, &current, &latest, &url, state),
+        Event::ToolOutput { title, text } => {
+            let copied = arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(text.clone()))
+                .is_ok();
+            show_toast(
+                ui,
+                if copied {
+                    format!("{title} copied")
+                } else {
+                    format!("{title}: {text}")
+                },
+                1,
+                &state.toast_seq,
+            );
+        }
+        Event::ExitInfo { ip, country, warp } => {
+            let mut label = ip.clone();
+            if !country.is_empty() {
+                label.push_str(" · ");
+                label.push_str(&country);
+            }
+            if warp {
+                label.push_str(" · WARP");
+            }
+            ui.set_exit_info(label.into());
+        }
         Event::Error(message) => {
             ui.set_status(message.clone().into());
             show_toast(ui, message, 2, &state.toast_seq);
