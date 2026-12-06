@@ -82,9 +82,13 @@ impl Relay {
         if candidates.is_empty() {
             return None;
         }
+        let routes = routes(settings, link);
+        if routes == 0 {
+            return None;
+        }
         Some(Self {
             candidates,
-            routes: routes(settings, link),
+            routes,
             failover: failover(settings),
         })
     }
@@ -119,16 +123,31 @@ impl Relay {
 /// The origin-form path a worker or hop expects: its own base, then the absolute target it fetches.
 #[must_use]
 pub(crate) fn request_path(candidate: &Endpoint, target: &str) -> String {
-    let mut path = String::with_capacity(candidate.base.len() + target.len() * 3 + 8);
-    if candidate.base.is_empty() {
-        path.push('/');
+    let base = if candidate.base.is_empty() {
+        "/"
     } else {
-        path.push_str(&candidate.base);
+        candidate.base.as_str()
+    };
+    let (path, query) = match base.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (base, None),
+    };
+    let mut out = String::with_capacity(base.len() + target.len() * 3 + 16);
+    out.push_str(path);
+    out.push('?');
+    if let Some(query) = query {
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            if name == "url" {
+                continue;
+            }
+            out.push_str(pair);
+            out.push('&');
+        }
     }
-    path.push(if path.contains('?') { '&' } else { '?' });
-    path.push_str("url=");
-    encode_into(target, &mut path);
-    path
+    out.push_str("url=");
+    encode_into(target, &mut out);
+    out
 }
 
 /// The category an absolute target belongs to, as a route bit.
@@ -144,7 +163,7 @@ fn route_of(absolute: &str) -> u8 {
         .filter(|(_, port)| port.parse::<u16>().is_ok())
         .map_or(authority, |(host, _)| host);
     let mut route = 0;
-    if host.eq_ignore_ascii_case("vpn.mozilla.org") || path.contains("/api/v1/fpn/") {
+    if path.contains("/api/v1/fpn/") {
         route |= GUARDIAN;
     }
     if absolute.contains("accounts.firefox.com") {
@@ -227,7 +246,10 @@ fn routes(settings: Option<&Json>, link: &FoxyLink) -> u8 {
             other => eprintln!("foxy: relayedEndpoints names an unknown route {other:?}"),
         }
     }
-    if routes == 0 { ALL_ROUTES } else { routes }
+    if routes == 0 {
+        eprintln!("foxy: relayedEndpoints names no known route, so the relay is off");
+    }
+    routes
 }
 
 fn failover(settings: Option<&Json>) -> Vec<u16> {
@@ -259,25 +281,44 @@ fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &
     if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err("a URL cannot carry whitespace");
     }
-    if raw.to_ascii_lowercase().starts_with("http://") {
-        return Err("only https:// relays carry the account credentials");
+    let lower = raw.to_ascii_lowercase();
+    if let Some(scheme) = lower.find("://") {
+        let delimiter = lower.find(['/', '?']).unwrap_or(lower.len());
+        if scheme < delimiter && &lower[..scheme] != "https" {
+            return Err("only https:// relays carry the account credentials");
+        }
     }
     if raw.contains('#') {
         return Err("a URL cannot carry a fragment");
     }
-    let url = if raw.to_ascii_lowercase().starts_with("https://") {
-        raw.to_owned()
+    let body = if lower.starts_with("https://") {
+        &raw[8..]
     } else {
-        format!("https://{raw}")
+        raw
     };
-    let authority = url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
+    // `Endpoint::parse` wants a slash before a query; a bare `host?token` still names the same origin and base.
+    let end = body.find(['/', '?']).unwrap_or(body.len());
+    let authority = &body[..end];
+    let rest = &body[end..];
     if authority.is_empty() || authority.contains('@') {
         return Err("the URL needs a host and no user information");
     }
-    let endpoint = Endpoint::parse(&url, roots.clone()).ok_or("the URL is not an origin")?;
+    let url = if rest.starts_with('/') {
+        format!("https://{body}")
+    } else if rest.is_empty() {
+        format!("https://{authority}")
+    } else {
+        format!("https://{authority}/{rest}")
+    };
+    let base = if rest.starts_with('/') {
+        rest.to_owned()
+    } else if rest.is_empty() {
+        String::new()
+    } else {
+        format!("/{rest}")
+    };
+    let mut endpoint = Endpoint::parse(&url, roots.clone()).ok_or("the URL is not an origin")?;
+    endpoint.base = base;
     if endpoint.port == 0 {
         return Err("port 0 is not a relay");
     }
@@ -411,8 +452,16 @@ mod tests {
             Some("only https:// relays carry the account credentials")
         );
         assert_eq!(
+            candidate("httpx://relay.example", &roots()).err(),
+            Some("only https:// relays carry the account credentials")
+        );
+        assert_eq!(
             candidate("relay.example/#x", &roots()).err(),
             Some("a URL cannot carry a fragment")
+        );
+        assert!(
+            candidate("relay.example/worker?next=https://x", &roots()).is_ok(),
+            "a query may carry a URL of its own"
         );
     }
 
@@ -449,5 +498,71 @@ mod tests {
         .expect("parses");
         assert!(relay.route_matches("https://accounts.firefox.com/v1/session"));
         assert!(!relay.route_matches("https://vpn.mozilla.org/api/v1/fpn/token"));
+    }
+
+    #[test]
+    fn a_challenge_solver_path_is_not_a_guardian_route() {
+        let relay = Relay::parse(None, &link("relay=relay.example"), &roots()).expect("parses");
+        assert!(relay.route_matches("https://vpn.mozilla.org/api/v1/fpn/token"));
+        assert!(!relay.route_matches("https://vpn.mozilla.org/_fs-ch-1234"));
+    }
+
+    #[test]
+    fn an_unknown_only_route_list_turns_the_relay_off() {
+        assert!(
+            Relay::parse(
+                Some(&Json::Obj(vec![
+                    ("relay".to_owned(), Json::Str("relay.example".to_owned())),
+                    (
+                        "relayerRoutes".to_owned(),
+                        Json::Arr(vec![Json::Str("mystery".to_owned())]),
+                    ),
+                ])),
+                &link(""),
+                &roots(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_uppercase_scheme_is_still_https_and_a_bare_query_stays_a_query() {
+        let upper = candidate("HTTPS://relay.example/worker", &roots()).expect("parses");
+        assert_eq!(upper.host, "relay.example");
+        assert_eq!(upper.base, "/worker");
+        assert_eq!(
+            candidate("HTTP://relay.example", &roots()).err(),
+            Some("only https:// relays carry the account credentials")
+        );
+        let query = candidate("relay.example?token=x", &roots()).expect("parses");
+        assert_eq!(query.host, "relay.example");
+        assert_eq!(query.base, "/?token=x");
+        assert_eq!(
+            request_path(&query, "https://vpn.mozilla.org/api/v1/fpn/token"),
+            "/?token=x&url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_is_kept_in_the_relay_base() {
+        let endpoint = candidate("relay.example/worker/", &roots()).expect("parses");
+        assert_eq!(endpoint.base, "/worker/");
+        assert_eq!(
+            request_path(&endpoint, "https://x.example"),
+            "/worker/?url=https%3A%2F%2Fx.example"
+        );
+    }
+
+    #[test]
+    fn an_existing_url_parameter_is_replaced_by_the_target() {
+        let endpoint = candidate(
+            "relay.example/worker?url=https%3A%2F%2Fevil.example&token=x",
+            &roots(),
+        )
+        .expect("parses");
+        assert_eq!(
+            request_path(&endpoint, "https://vpn.mozilla.org/api/v1/fpn/token"),
+            "/worker?token=x&url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
+        );
     }
 }

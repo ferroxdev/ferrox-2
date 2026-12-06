@@ -1699,12 +1699,16 @@ pub(crate) fn send(
     if let Some(cookie) = cookie.as_deref() {
         headers.push(("Cookie", cookie));
     }
-    let absolute = format!("https://{}{url}", endpoint.host_header());
     let reply = match endpoint.relay.as_deref() {
-        Some(relay) if relay.route_matches(&absolute) => {
-            relayed(endpoint, relay, agent, method, &url, &headers, body)
+        Some(relay) => {
+            let absolute = format!("https://{}{url}", endpoint.host_header());
+            if relay.route_matches(&absolute) {
+                relayed(endpoint, relay, agent, method, &url, &headers, body)
+            } else {
+                exchange(endpoint, agent, method, &url, &headers, body)
+            }
         }
-        _ => exchange(endpoint, agent, method, &url, &headers, body),
+        None => exchange(endpoint, agent, method, &url, &headers, body),
     }
     .map_err(Denied::Unreachable)?;
     if let Ok(mut jar) = jar.lock() {
@@ -4768,6 +4772,14 @@ mod relay_loopback {
     }
 
     fn with_relay(edge: &Edge, starts: &[&str]) -> Endpoint {
+        with_relay_to(
+            endpoint("https://vpn.mozilla.org", edge.address, edge.roots.clone()),
+            edge,
+            starts,
+        )
+    }
+
+    fn with_relay_to(mut guardian: Endpoint, edge: &Edge, starts: &[&str]) -> Endpoint {
         let candidates = starts
             .iter()
             .map(|path| {
@@ -4778,13 +4790,19 @@ mod relay_loopback {
                 )
             })
             .collect();
-        let mut guardian = endpoint("https://vpn.mozilla.org", edge.address, edge.roots.clone());
         guardian.relay = Some(Arc::new(crate::foxy_relay::Relay {
             candidates,
             routes: crate::foxy_relay::ALL_ROUTES,
             failover: vec![406, 451],
         }));
         guardian
+    }
+
+    fn closed_address() -> std::net::SocketAddr {
+        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        drop(listener);
+        address
     }
 
     fn log(rx: &mpsc::Receiver<Seen>) -> Vec<Seen> {
@@ -4898,6 +4916,124 @@ mod relay_loopback {
         .expect("the direct challenge is kept for the solver");
         assert_eq!(reply.status, 406);
         assert_eq!(reply.body, b"challenge");
+    }
+
+    #[test]
+    fn a_refused_direct_dial_still_reaches_the_relay() {
+        let relay = scripted(&[answer(200, &[], "relayed")]);
+        let edge = edge(scripted(&[]), relay);
+        let guardian = with_relay_to(
+            endpoint(
+                "https://vpn.mozilla.org",
+                closed_address(),
+                edge.roots.clone(),
+            ),
+            &edge,
+            &[""],
+        );
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[],
+            b"",
+        )
+        .expect("the relay answers");
+        assert_eq!(reply.body, b"relayed");
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 1, "only the relay was reachable: {seen:?}");
+        assert_eq!(seen[0].host, "relay.example");
+    }
+
+    #[test]
+    fn a_gateway_answer_from_a_hop_is_skipped() {
+        let direct = scripted(&[answer(451, &[], "country")]);
+        let relay = scripted(&[
+            answer(503, &[], "down"),
+            answer(504, &[], "slow"),
+            answer(200, &[], "third"),
+        ]);
+        let edge = edge(direct, relay);
+        let guardian = with_relay(&edge, &["/one", "/two", "/three"]);
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[],
+            b"",
+        )
+        .expect("the third relay answers");
+        assert_eq!(reply.body, b"third");
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 4, "direct plus three hops: {seen:?}");
+        assert!(seen[1].target.starts_with("/one?url="), "{:?}", seen[1]);
+        assert!(seen[2].target.starts_with("/two?url="), "{:?}", seen[2]);
+        assert!(seen[3].target.starts_with("/three?url="), "{:?}", seen[3]);
+    }
+
+    #[test]
+    fn a_route_outside_the_mask_goes_direct_only() {
+        let direct = scripted(&[answer(406, &[], "blocked")]);
+        let edge = edge(direct, scripted(&[]));
+        let mut guardian = endpoint("https://vpn.mozilla.org", edge.address, edge.roots.clone());
+        let mut relay = crate::foxy_relay::Relay::parse(
+            Some(&crate::json::Json::Obj(vec![
+                (
+                    "relay".to_owned(),
+                    crate::json::Json::Str("relay.example".to_owned()),
+                ),
+                (
+                    "relayedEndpoints".to_owned(),
+                    crate::json::Json::Arr(vec![crate::json::Json::Str("fxa".to_owned())]),
+                ),
+            ])),
+            &ferrox_core::foxy::link::FoxyLink::parse("foxy://x").expect("parses"),
+            &edge.roots,
+        )
+        .expect("the fxa-only relay parses");
+        relay.candidates[0].address = Some(edge.address);
+        guardian.relay = Some(Arc::new(relay));
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/api/v1/fpn/token",
+            &[],
+            b"",
+        )
+        .expect("the plane answers");
+        assert_eq!(reply.status, 406);
+        let seen = log(&edge.rx);
+        assert_eq!(seen.len(), 1, "the guardian route is masked off: {seen:?}");
+    }
+
+    #[test]
+    fn a_challenge_solver_path_is_not_relayed_even_with_every_route() {
+        let direct = scripted(&[answer(406, &[], "challenge")]);
+        let edge = edge(direct, scripted(&[]));
+        let guardian = with_relay(&edge, &[""]);
+        let reply = send(
+            &guardian,
+            &Mutex::new(Jar::default()),
+            crate::foxy_challenge::Agent::Api,
+            "GET",
+            "/_fs-ch-abc",
+            &[],
+            b"",
+        )
+        .expect("the plane answers");
+        assert_eq!(reply.status, 406);
+        let seen = log(&edge.rx);
+        assert_eq!(
+            seen.len(),
+            1,
+            "the solver path is not a guardian API route: {seen:?}"
+        );
     }
 }
 

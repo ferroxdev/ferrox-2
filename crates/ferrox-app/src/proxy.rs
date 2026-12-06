@@ -49816,11 +49816,6 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             }
         };
         let roots = ca_roots(settings);
-        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, &roots);
-        if let Some(relay) = relay.as_mut() {
-            relay.pin_before_capture();
-        }
-        let relay = relay.map(std::sync::Arc::new);
         let Some(pins) =
             ferrox_core::foxy::pin::Pins::parse_checked(foxy_list_or(&link, settings, "spkiPins"))
         else {
@@ -49854,6 +49849,11 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             continue;
         }
         apply_fxa_user_agent(settings);
+        let mut relay = crate::foxy_relay::Relay::parse(settings, &link, &roots);
+        if let Some(relay) = relay.as_mut() {
+            relay.pin_before_capture();
+        }
+        let relay = relay.map(std::sync::Arc::new);
         let pasted = foxy_pasted_pass(&configured);
         let account = foxy_account(
             &email,
