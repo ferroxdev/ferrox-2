@@ -521,16 +521,11 @@ fn window_shift(options: &[u8]) -> Option<u8> {
     None
 }
 
-/// A server initial sequence no peer can predict, with the clock as the fallback when the OS has no entropy.
-fn initial_sequence(client: u32) -> u32 {
+/// A server initial sequence no peer can predict. Without OS entropy there is no safe sequence: a clock-derived one is predictable from the client's own.
+fn initial_sequence(_client: u32) -> Option<u32> {
     let mut raw = [0u8; 4];
-    if getrandom::fill(&mut raw).is_ok() {
-        return u32::from_ne_bytes(raw);
-    }
-    let clock = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.subsec_nanos());
-    client ^ clock.rotate_left(13) ^ std::process::id().rotate_left(7)
+    getrandom::fill(&mut raw).ok()?;
+    Some(u32::from_ne_bytes(raw))
 }
 
 /// The MSS a SYN offers, or `None` when it carries none or a malformed one.
@@ -3282,7 +3277,9 @@ impl Handler {
         let local_port = tcp.destination_port;
         let remote_port = tcp.source_port;
         let syn_seq = tcp.seq;
-        let server_isn = initial_sequence(syn_seq);
+        let Some(server_isn) = initial_sequence(syn_seq) else {
+            return Ok(());
+        };
         let offered_mss = peer_mss(tcp.options);
         let device_mss = self.device.mss(remote_ip);
         let mss = Arc::new(AtomicU32::new(

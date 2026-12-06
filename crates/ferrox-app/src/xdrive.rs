@@ -3846,9 +3846,18 @@ fn local_host(host: &str) -> bool {
     }
     match bare.parse::<std::net::IpAddr>() {
         Ok(ip) => local_ip(ip),
-        Err(_) => (bare, 0)
-            .to_socket_addrs()
-            .is_ok_and(|mut addresses| addresses.any(|address| local_ip(address.ip()))),
+        Err(_) => {
+            if let Some(resolver) = crate::dnsapp::installed()
+                .filter(|resolver| !resolver.is_tun_hijack() || crate::tun_route::live_capture())
+            {
+                return resolver
+                    .lookup_local(bare)
+                    .is_some_and(|(ips, _)| ips.iter().any(|ip| local_ip(*ip)));
+            }
+            (bare, 0)
+                .to_socket_addrs()
+                .is_ok_and(|mut addresses| addresses.any(|address| local_ip(address.ip())))
+        }
     }
 }
 
@@ -9415,6 +9424,25 @@ mod tests {
         assert!(local_host("::ffff:10.0.0.1"));
         assert!(local_host("::ffff:192.168.1.1"));
         assert!(!local_host("192.0.2.34"));
+    }
+
+    #[test]
+    fn a_href_host_local_only_to_the_configured_resolver_is_local() {
+        let root = crate::json::parse(
+            r#"{"dns":{"servers":["localhost"],"hosts":{"href.test":["10.0.0.5"],"edge.test":["203.0.113.9"]}}}"#,
+        )
+        .expect("parses");
+        crate::dnsapp::install(&root).expect("installs");
+        assert!(
+            local_host("href.test"),
+            "the configured resolver's LAN answer refuses"
+        );
+        assert!(
+            !local_host("edge.test"),
+            "a public configured answer is not local"
+        );
+        let empty = crate::json::parse("{}").expect("parses");
+        let _ = crate::dnsapp::install(&empty);
     }
 
     #[test]

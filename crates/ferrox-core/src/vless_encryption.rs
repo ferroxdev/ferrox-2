@@ -26,6 +26,8 @@ const MAX_NONCE: [u8; 12] = [0xff; 12];
 const MAX_SERVER_TICKETS: usize = 4096;
 /// First-flight IVs remembered to refuse a replay of a completed 1-RTT handshake, bounded like a resumption set.
 const MAX_FIRST_FLIGHTS: usize = 4096;
+/// How long (host seconds) a remembered first flight refuses its replay before the entry may leave: evicting a live entry would let the replay be sealed again under the same key and `MAX_NONCE`.
+const FIRST_FLIGHT_LIFETIME_SECS: i64 = 600;
 
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
@@ -854,7 +856,29 @@ impl Tickets {
 #[derive(Default)]
 struct FirstFlights {
     seen: HashSet<[u8; 16]>,
-    order: VecDeque<[u8; 16]>,
+    order: VecDeque<([u8; 16], Option<i64>)>,
+}
+
+impl FirstFlights {
+    /// Remember `iv` and say whether it may be answered: a replay, or a table already full of live entries, is refused — never evicted to make room, because the evicted flight could then be sealed again under `MAX_NONCE`. `now` is the host's supplied clock; without one nothing expires.
+    fn record(&mut self, iv: [u8; 16], now: Option<i64>) -> bool {
+        while let Some((_, stamped)) = self.order.front() {
+            let expired = stamped
+                .zip(now)
+                .is_some_and(|(at, now)| now.saturating_sub(at) >= FIRST_FLIGHT_LIFETIME_SECS);
+            if !expired {
+                break;
+            }
+            let (old, _) = self.order.pop_front().expect("the front entry just named");
+            self.seen.remove(&old);
+        }
+        if self.seen.contains(&iv) || self.order.len() >= MAX_FIRST_FLIGHTS {
+            return false;
+        }
+        self.seen.insert(iv);
+        self.order.push_back((iv, now));
+        true
+    }
 }
 
 pub struct Server {
@@ -978,14 +1002,9 @@ impl Server {
                 .first_flights
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !flights.seen.insert(iv) {
+            let now = self.clock.as_ref().map(|clock| clock());
+            if !flights.record(iv, now) {
                 return Err(invalid("VLESS encryption: replayed first flight"));
-            }
-            flights.order.push_back(iv);
-            if flights.order.len() > MAX_FIRST_FLIGHTS
-                && let Some(old) = flights.order.pop_front()
-            {
-                flights.seen.remove(&old);
             }
         }
         if length < MLKEM_EK_LEN + X25519_LEN + TAG_LEN {
@@ -2293,6 +2312,44 @@ mod tests {
         assert!(
             error.to_string().contains("replayed first flight"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_full_first_flight_table_refuses_instead_of_evicting() {
+        let now = Some(1_000i64);
+        let mut flights = FirstFlights::default();
+        for index in 0..MAX_FIRST_FLIGHTS as u32 {
+            let mut iv = [0u8; 16];
+            iv[..4].copy_from_slice(&index.to_be_bytes());
+            assert!(flights.record(iv, now), "flight {index} is recorded");
+        }
+        let mut extra = [0u8; 16];
+        extra[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(
+            !flights.record(extra, now),
+            "a full table refuses a new flight rather than evicting a live one"
+        );
+        let mut first = [0u8; 16];
+        first[..4].copy_from_slice(&0u32.to_be_bytes());
+        assert!(
+            !flights.record(first, now),
+            "the oldest flight is still refused as a replay at the cap"
+        );
+        let later = Some(1_000 + FIRST_FLIGHT_LIFETIME_SECS);
+        assert!(
+            flights.record(first, later),
+            "an expired flight leaves the table and may be recorded again"
+        );
+        let mut unclocked = FirstFlights::default();
+        for index in 0..MAX_FIRST_FLIGHTS as u32 {
+            let mut iv = [0u8; 16];
+            iv[4..8].copy_from_slice(&index.to_be_bytes());
+            assert!(unclocked.record(iv, None), "flight {index} is recorded");
+        }
+        assert!(
+            !unclocked.record(extra, None),
+            "without a clock nothing expires to make room"
         );
     }
 

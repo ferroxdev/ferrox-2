@@ -169,6 +169,9 @@ impl Driver {
 
     pub(crate) fn register(&self, stream: u64) -> Arc<StreamWake> {
         if let Ok(mut streams) = self.streams.lock() {
+            if streams.len() > 1024 {
+                streams.retain(|_, wake| Arc::strong_count(wake) > 1);
+            }
             if let Some(wake) = streams.get(&stream) {
                 return Arc::clone(wake);
             }
@@ -184,6 +187,9 @@ impl Driver {
         let Ok(mut streams) = self.streams.lock() else {
             return None;
         };
+        if streams.len() > 1024 {
+            streams.retain(|_, wake| Arc::strong_count(wake) > 1);
+        }
         match streams.entry(stream) {
             std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -191,6 +197,13 @@ impl Driver {
                 slot.insert(Arc::clone(&wake));
                 Some(wake)
             }
+        }
+    }
+
+    /// Drop streams nobody holds any more, so stream churn on a long-lived session cannot grow the wake map without bound.
+    pub(crate) fn prune_finished(&self) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.retain(|_, wake| Arc::strong_count(wake) > 1);
         }
     }
 
@@ -4558,6 +4571,22 @@ mod tests {
             "the claim left the wake the pump bumps"
         );
         assert!(driver.claim(8).is_some(), "another stream is its own claim");
+    }
+
+    #[test]
+    fn a_finished_stream_leaves_the_wake_map() {
+        let driver = Driver::new();
+        let live = driver.register(4);
+        drop(driver.register(8));
+        driver.prune_finished();
+        let streams = driver.streams.lock().expect("locks");
+        assert!(streams.contains_key(&4), "a held wake stays registered");
+        assert!(!streams.contains_key(&8), "a finished stream is pruned");
+        drop(streams);
+        assert!(
+            Arc::ptr_eq(&live, &driver.register(4)),
+            "the live stream kept its wake"
+        );
     }
 
     #[test]

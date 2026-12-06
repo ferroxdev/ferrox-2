@@ -2334,6 +2334,16 @@ pub(crate) fn read_proxy_header(
         ));
     }
     let length = usize::from(u16::from_be_bytes([head[2], head[3]]));
+    let body_max = match family {
+        1 => 12,
+        2 => 36,
+        _ => 216,
+    };
+    if length > body_max {
+        return Err(bad_proxy(
+            "the PROXY v2 header is longer than its family carries",
+        ));
+    }
     let mut body = vec![0u8; length];
     read_exact_within(stream, &mut body, deadline)?;
     if command == 0 {

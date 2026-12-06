@@ -391,7 +391,7 @@ pub(crate) fn read_head_bounded(stream: &mut dyn Read) -> Option<(usize, u8, u8,
 }
 
 /// Parse one nine-byte frame head, refusing a length past the frame cap.
-fn frame_from_head(head: [u8; 9]) -> Option<(usize, u8, u8, u32)> {
+pub(crate) fn frame_from_head(head: [u8; 9]) -> Option<(usize, u8, u8, u32)> {
     let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
     if len > FRAME_CAP {
         return None;

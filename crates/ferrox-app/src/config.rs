@@ -1110,6 +1110,34 @@ pub(crate) fn trojan_key(password: &str) -> [u8; 56] {
     ferrox_core::trojan::key(password)
 }
 
+/// The trust anchors a direct hysteria outbound dials with: the named anchors, plus the system store unless `disableSystemRoot` says otherwise. A named file that cannot be read, and a certificate pin this lane cannot carry, refuse the dial instead of silently widening trust to every public root.
+pub(crate) fn hysteria_tls_roots(
+    outbound: &Json,
+    insecure: bool,
+) -> Result<Option<ferrox_core::tls::Anchors>, String> {
+    let tls = outbound
+        .get("streamSettings")
+        .and_then(|settings| settings.get("tlsSettings"));
+    if tls
+        .and_then(|tls| tls.get("pinnedPeerCertSha256"))
+        .and_then(Json::as_str)
+        .is_some_and(|pin| !pin.trim().is_empty())
+    {
+        return Err(
+            "tlsSettings pinnedPeerCertSha256 is not carried by a hysteria outbound".to_owned(),
+        );
+    }
+    let mut roots = tls_named_anchors(tls)?;
+    let system_only = !matches!(
+        tls.and_then(|tls| tls.get("disableSystemRoot")),
+        Some(Json::Bool(true))
+    );
+    if !insecure && system_only {
+        roots.extend(crate::quic::system_roots().iter().cloned());
+    }
+    Ok(Some(ferrox_core::tls::Anchors::from(roots)))
+}
+
 pub(crate) fn tls_ca_roots(outbound: &Json) -> Option<ferrox_core::tls::Anchors> {
     outbound
         .get("streamSettings")
@@ -4849,6 +4877,33 @@ mod tests {
         assert!(
             config.insecure,
             "the TLS verdict reaches the QUIC handshake"
+        );
+    }
+
+    #[test]
+    fn a_hysteria_outbound_refuses_trust_it_cannot_carry() {
+        let roots = |text: &str| {
+            let outbound = crate::json::parse(text).expect("parses");
+            hysteria_tls_roots(&outbound, false)
+        };
+        assert!(
+            roots(
+                r#"{"streamSettings": {"tlsSettings": {"disableSystemRoot": true, "caCertFile": "/nonexistent/ferrox-ca.pem"}}}"#
+            )
+            .is_err(),
+            "an unreadable named CA must refuse, not fall back to the system store"
+        );
+        assert!(
+            roots(r#"{"streamSettings": {"tlsSettings": {"pinnedPeerCertSha256": "00"}}}"#)
+                .is_err(),
+            "a pin this lane cannot carry must refuse, not dial unpinned"
+        );
+        let trust_nothing =
+            roots(r#"{"streamSettings": {"tlsSettings": {"disableSystemRoot": true}}}"#)
+                .expect("no named anchors and no system roots is trust-nothing, not an error here");
+        assert!(
+            trust_nothing.is_some_and(|roots| roots.is_empty()),
+            "disableSystemRoot without named anchors trusts nothing"
         );
     }
 

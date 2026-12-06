@@ -1075,6 +1075,8 @@ impl Client {
                 let block = strip_padding(flags, body, true);
                 if flags & h2::F_END_HEADERS != 0 {
                     self.head(block);
+                } else if block.len() > h2::HEAD_CAP {
+                    self.end = true;
                 } else {
                     self.continuation = Some((id, block.to_vec()));
                 }
@@ -1089,7 +1091,7 @@ impl Client {
                         return;
                     }
                     let data = strip_padding(flags, body, false);
-                    if block.len() + data.len() > FRAME_CAP {
+                    if block.len() + data.len() > h2::HEAD_CAP {
                         self.end = true;
                         return;
                     }
@@ -1521,7 +1523,7 @@ impl Session {
                         return;
                     }
                     let data = strip_padding(flags, body, false);
-                    if block.len() + data.len() > FRAME_CAP {
+                    if block.len() + data.len() > h2::HEAD_CAP {
                         self.end = true;
                         return;
                     }
@@ -1583,6 +1585,8 @@ impl Session {
                 let block = strip_padding(flags, body, true);
                 if flags & h2::F_END_HEADERS != 0 {
                     self.trailers(block);
+                } else if block.len() > h2::HEAD_CAP {
+                    self.end = true;
                 } else {
                     self.continuation = Some((id, block.to_vec(), flags, true));
                 }
@@ -1595,6 +1599,8 @@ impl Session {
                 if flags & h2::F_END != 0 {
                     self.half_close();
                 }
+            } else if block.len() > h2::HEAD_CAP {
+                self.end = true;
             } else {
                 self.continuation = Some((id, block.to_vec(), flags, true));
             }
@@ -1606,6 +1612,8 @@ impl Session {
             if flags & h2::F_END != 0 {
                 self.half_close();
             }
+        } else if block.len() > h2::HEAD_CAP {
+            self.end = true;
         } else {
             self.continuation = Some((id, block.to_vec(), flags, false));
         }
@@ -2862,7 +2870,7 @@ mod tests {
     }
 
     #[test]
-    fn a_continuation_block_cannot_grow_past_the_frame_cap() {
+    fn a_continuation_block_cannot_grow_past_the_head_cap() {
         let mut session = Session::new(masque::test_shared(), Arc::new(masque::test_spec()), None);
         let mut wire = Wire {
             stream: Box::new(std::io::Cursor::new(Vec::new())),
@@ -2872,7 +2880,7 @@ mod tests {
             closed: false,
             deadline: Deadline::default(),
         };
-        let half = vec![0u8; FRAME_CAP / 2 + 1];
+        let half = vec![0u8; h2::HEAD_CAP / 2 + 1];
         session.on(&mut wire, h2::T_HEADERS, 0, 1, &half);
         assert!(session.continuation.is_some(), "the header block is open");
         session.on(&mut wire, h2::T_CONT, 0, 1, &half);

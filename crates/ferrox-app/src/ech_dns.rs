@@ -301,7 +301,7 @@ fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, St
             .filter(|at| *at <= packet.len())
             .ok_or("ech: short question")?;
     }
-    let mut records = Vec::with_capacity(answers);
+    let mut records = Vec::new();
     for _ in 0..answers {
         let owner = read_name(packet, &mut at)?;
         let kind = take_u16(packet, &mut at)?;
@@ -506,6 +506,25 @@ mod tests {
         rdata.extend_from_slice(ech);
         packet.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         packet.extend_from_slice(&rdata);
+    }
+
+    #[test]
+    fn a_header_claiming_answers_allocates_nothing_for_them() {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&7u16.to_be_bytes());
+        packet.extend_from_slice(&0x8180u16.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&u16::MAX.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        let (got, counts) =
+            ferrox_core::alloc_count::measure(|| parse_answer(&packet, Some(7), "example.com"));
+        assert!(got.is_err(), "answers with no body refuse");
+        assert!(
+            counts.bytes < 64 * 1024,
+            "a 12-byte header claiming 65535 answers allocated {} bytes",
+            counts.bytes
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub(crate) const KEY_LENGTH: usize = 16;
 pub(crate) const MIN_PADDING: usize = 32;
 pub(crate) const MAX_PADDING: usize = 8192;
 const MAX_PACKET: usize = 256 * 1024;
+const WEB_REPLY_MAX: usize = 1024 * 1024;
 pub(crate) const DEFAULT_CHANNEL_WINDOW: u32 = 2 * 1024 * 1024;
 /// The control channels stay at the reference's window so readiness is not delayed.
 const API_CHANNEL_WINDOW: u32 = 2 * 1024 * 1024;
@@ -2706,8 +2707,15 @@ impl Session {
         tls.write_all(request.as_bytes())
             .map_err(|error| format!("psiphon web api request: {error}"))?;
         let mut response = Vec::new();
-        tls.read_to_end(&mut response)
+        tls.by_ref()
+            .take(WEB_REPLY_MAX as u64 + 1)
+            .read_to_end(&mut response)
             .map_err(|error| format!("psiphon web api response: {error}"))?;
+        if response.len() > WEB_REPLY_MAX {
+            return Err(format!(
+                "psiphon web api: reply above {WEB_REPLY_MAX} bytes"
+            ));
+        }
         let body = http_response_body(&response)?;
         let config = body
             .split(|byte| *byte == b'\n')
@@ -3342,6 +3350,12 @@ impl Read for Channel {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(liveness_timeout());
         }
         let started = self.session.burst_started();
         let mut adjust = 0u64;
@@ -6606,6 +6620,20 @@ mod tests {
             deadline: None,
             shutdown: None,
         }
+    }
+
+    #[test]
+    fn a_channel_past_its_deadline_refuses_queued_data() {
+        let mut channel = test_channel_with_chunks(&[b"queued"]);
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        channel.set_deadline(Some(past));
+        let mut out = [0u8; 16];
+        assert!(
+            channel.read(&mut out).is_err(),
+            "queued bytes must not outlive the channel deadline"
+        );
     }
 
     #[test]

@@ -414,7 +414,11 @@ pub(crate) fn connect_inproxy(
             } else {
                 std::sync::Arc::from([])
             },
-            pins: ferrox_core::foxy::pin::Pins::parse(meek.verify_pins.clone()),
+            pins: ferrox_core::foxy::pin::Pins::parse_checked(meek.verify_pins.clone())
+                .ok_or_else(|| {
+                    "psiphon meek: verifyPins names a pin that is not base64 over 32 bytes"
+                        .to_owned()
+                })?,
             resumption: true,
             fingerprint: Some(fingerprint),
             omit_session_id: meek.shape.omit_session_id(fingerprint),
@@ -490,7 +494,11 @@ pub(crate) fn connect_inproxy_quic(
             } else {
                 std::sync::Arc::from([])
             },
-            pins: ferrox_core::foxy::pin::Pins::parse(meek.verify_pins.clone()),
+            pins: ferrox_core::foxy::pin::Pins::parse_checked(meek.verify_pins.clone())
+                .ok_or_else(|| {
+                    "psiphon meek: verifyPins names a pin that is not base64 over 32 bytes"
+                        .to_owned()
+                })?,
             resumption: true,
             fingerprint: Some(fingerprint),
             omit_session_id: meek.shape.omit_session_id(fingerprint),
@@ -1369,7 +1377,11 @@ impl MeekHttp {
             } else {
                 std::sync::Arc::from([])
             },
-            pins: ferrox_core::foxy::pin::Pins::parse(self.meek.verify_pins.clone()),
+            pins: ferrox_core::foxy::pin::Pins::parse_checked(self.meek.verify_pins.clone())
+                .ok_or_else(|| {
+                    "psiphon meek: verifyPins names a pin that is not base64 over 32 bytes"
+                        .to_owned()
+                })?,
             resumption: true,
             fingerprint: Some(fingerprint),
             omit_session_id: self.meek.shape.omit_session_id(fingerprint),

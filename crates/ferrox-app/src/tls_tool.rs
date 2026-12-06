@@ -9,7 +9,7 @@ use crate::cli_util::fail;
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 use std::io::Write as _;
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
 const ECH_VERSION: u16 = 0xfe0d;
@@ -684,6 +684,22 @@ fn handshake(
     server_name: rustls::pki_types::ServerName<'static>,
     verify: bool,
 ) -> Result<PingReport, HandshakeError> {
+    handshake_bounded(
+        ip,
+        port,
+        server_name,
+        verify,
+        std::time::Duration::from_secs(10),
+    )
+}
+
+fn handshake_bounded(
+    ip: IpAddr,
+    port: u16,
+    server_name: rustls::pki_types::ServerName<'static>,
+    verify: bool,
+    timeout: std::time::Duration,
+) -> Result<PingReport, HandshakeError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -702,11 +718,20 @@ fn handshake(
             .with_no_client_auth()
     };
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let mut stream =
-        TcpStream::connect((ip, port)).map_err(|error| HandshakeError::Dial(error.to_string()))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout)
+        .map_err(|error| HandshakeError::Dial(error.to_string()))?;
     let mut connection = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|error| HandshakeError::Handshake(error.to_string()))?;
     while connection.is_handshaking() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(HandshakeError::Handshake("handshake timed out".to_owned()));
+        }
+        stream
+            .set_read_timeout(Some(left))
+            .and_then(|()| stream.set_write_timeout(Some(left)))
+            .map_err(|error| HandshakeError::Handshake(error.to_string()))?;
         connection
             .complete_io(&mut stream)
             .map_err(|error| HandshakeError::Handshake(error.to_string()))?;
@@ -1226,6 +1251,37 @@ mod tests {
         );
         assert!(matches!(insecure_only, Err(HandshakeError::Handshake(_))));
         server.join().expect("server");
+    }
+
+    #[test]
+    fn ping_against_a_silent_server_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let silent = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut buf = [0u8; 64];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        let ip: IpAddr = "127.0.0.1".parse().expect("ip");
+        let started = std::time::Instant::now();
+        let outcome = handshake_bounded(
+            ip,
+            port,
+            rustls::pki_types::ServerName::IpAddress(ip.into()),
+            false,
+            std::time::Duration::from_millis(200),
+        );
+        assert!(
+            matches!(outcome, Err(HandshakeError::Handshake(_))),
+            "a silent server must not hold the ping open"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the ping outlived its bound: {:?}",
+            started.elapsed()
+        );
+        silent.join().expect("silent server");
     }
 }
 

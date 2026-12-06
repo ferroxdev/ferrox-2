@@ -1006,7 +1006,7 @@ pub fn parse_answer(msg: &[u8]) -> Option<Answer> {
         skip_wire_name(msg, &mut at)?;
         at = at.checked_add(4).filter(|end| *end <= msg.len())?;
     }
-    let mut records = Vec::with_capacity(answers);
+    let mut records = Vec::new();
     for _ in 0..answers {
         skip_wire_name(msg, &mut at)?;
         let kind = read_u16(msg, at)?;
@@ -1175,6 +1175,19 @@ mod resolver_wire_tests {
         assert_eq!(parsed.records[0].rdata, vec![192, 0, 2, 1]);
         assert_eq!(parsed.records[1].kind, 28);
         assert_eq!(parsed.records[1].ttl, 60);
+    }
+
+    #[test]
+    fn a_header_claiming_answers_allocates_nothing_for_them() {
+        let mut message = vec![0u8; HEADER];
+        message[6..8].copy_from_slice(&u16::MAX.to_be_bytes());
+        let (got, counts) = crate::alloc_count::measure(|| parse_answer(&message));
+        assert!(got.is_none(), "answers with no body refuse");
+        assert!(
+            counts.bytes < 64 * 1024,
+            "a 12-byte header claiming 65535 answers allocated {} bytes",
+            counts.bytes
+        );
     }
 
     #[test]
