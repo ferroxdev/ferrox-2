@@ -2466,7 +2466,6 @@ mod tests {
 
 #[cfg(test)]
 mod math_order_cost {
-    use super::*;
     use std::hint::black_box;
 
     fn old_is_hop_by_hop(name: &str) -> bool {
@@ -2503,7 +2502,7 @@ mod math_order_cost {
     #[inline(never)]
     fn hop_fast(rounds: usize) -> usize {
         let headers = headers();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             for header in &headers {
                 total = total.wrapping_add(usize::from(super::is_hop_by_hop(black_box(*header))));
@@ -2515,7 +2514,7 @@ mod math_order_cost {
     #[inline(never)]
     fn hop_old(rounds: usize) -> usize {
         let headers = headers();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             for header in &headers {
                 total = total.wrapping_add(usize::from(old_is_hop_by_hop(black_box(*header))));

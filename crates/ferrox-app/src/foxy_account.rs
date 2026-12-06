@@ -5301,7 +5301,7 @@ mod math_order_cost {
             headers: Vec::new(),
             body: body(),
         };
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(
                 reply
@@ -5319,7 +5319,7 @@ mod math_order_cost {
             headers: Vec::new(),
             body: body(),
         };
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(
                 old_field(&reply, black_box("access_token")).map_or(0, |value| value.len()),
@@ -5331,7 +5331,7 @@ mod math_order_cost {
     #[inline(never)]
     fn usable_fast(rounds: usize) -> usize {
         let headers = headers();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             for (name, value) in &headers {
                 total = total.wrapping_add(usize::from(super::usable_header(name, value)));
@@ -5343,7 +5343,7 @@ mod math_order_cost {
     #[inline(never)]
     fn usable_old(rounds: usize) -> usize {
         let headers = headers();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             for (name, value) in &headers {
                 total = total.wrapping_add(usize::from(old_usable_header(name, value)));
@@ -5355,7 +5355,7 @@ mod math_order_cost {
     #[inline(never)]
     fn head_fast(rounds: usize) -> usize {
         let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(super::head_word(black_box(text)).len());
         }
@@ -5365,7 +5365,7 @@ mod math_order_cost {
     #[inline(never)]
     fn head_old(rounds: usize) -> usize {
         let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_head_word(black_box(text)).len());
         }
@@ -5375,7 +5375,7 @@ mod math_order_cost {
     #[inline(never)]
     fn status_fast(rounds: usize) -> usize {
         let line = stat_line();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(super::status_code(black_box(line)).unwrap_or(0) as usize);
         }
@@ -5385,7 +5385,7 @@ mod math_order_cost {
     #[inline(never)]
     fn status_old(rounds: usize) -> usize {
         let line = stat_line();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_status_code(black_box(line)).unwrap_or(0) as usize);
         }
@@ -5395,7 +5395,7 @@ mod math_order_cost {
     #[inline(never)]
     fn code_fast(rounds: usize) -> usize {
         let code = long_code();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
         }
@@ -5405,7 +5405,7 @@ mod math_order_cost {
     #[inline(never)]
     fn code_old(rounds: usize) -> usize {
         let code = long_code();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
         }
@@ -5416,7 +5416,7 @@ mod math_order_cost {
     fn url_fast(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(endpoint.url(black_box(path.as_str())).len());
         }
@@ -5427,7 +5427,7 @@ mod math_order_cost {
     fn url_old(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_url(&endpoint, black_box(path.as_str())).len());
         }

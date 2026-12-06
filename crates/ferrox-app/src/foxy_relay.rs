@@ -705,7 +705,7 @@ mod math_order_cost {
     fn candidate_fast(rounds: usize) -> usize {
         let roots = roots();
         let raw = long_url();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             let endpoint = super::candidate(black_box(raw.as_str()), &roots).expect("candidate");
             total = total
@@ -720,7 +720,7 @@ mod math_order_cost {
     fn candidate_old(rounds: usize) -> usize {
         let roots = roots();
         let raw = long_url();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             let endpoint = old_candidate(black_box(raw.as_str()), &roots).expect("old candidate");
             total = total
@@ -735,7 +735,7 @@ mod math_order_cost {
     fn encode_fast(rounds: usize) -> usize {
         let text = long_target();
         let mut out = String::with_capacity(text.len() * 3);
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             out.clear();
             super::encode_into(black_box(text.as_str()), &mut out);
@@ -748,7 +748,7 @@ mod math_order_cost {
     fn encode_old(rounds: usize) -> usize {
         let text = long_target();
         let mut out = String::with_capacity(text.len() * 3);
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             out.clear();
             old_encode_into(black_box(text.as_str()), &mut out);

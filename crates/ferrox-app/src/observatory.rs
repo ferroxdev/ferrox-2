@@ -1541,7 +1541,6 @@ mod tests {
 
 #[cfg(test)]
 mod math_order_cost {
-    use super::*;
     use std::hint::black_box;
 
     fn old_status_code(head: &[u8]) -> Option<u16> {
@@ -1594,7 +1593,7 @@ mod math_order_cost {
     #[inline(never)]
     fn status_fast(rounds: usize) -> usize {
         let head = head();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(super::status_code(black_box(&head)).unwrap_or(0) as usize);
         }
@@ -1604,7 +1603,7 @@ mod math_order_cost {
     #[inline(never)]
     fn status_old(rounds: usize) -> usize {
         let head = head();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_status_code(black_box(&head)).unwrap_or(0) as usize);
         }
@@ -1614,7 +1613,7 @@ mod math_order_cost {
     #[inline(never)]
     fn length_fast(rounds: usize) -> usize {
         let head = length_head();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(super::content_length(black_box(&head)).unwrap_or(0));
         }
@@ -1624,7 +1623,7 @@ mod math_order_cost {
     #[inline(never)]
     fn length_old(rounds: usize) -> usize {
         let head = length_head();
-        let mut total = 0;
+        let mut total: usize = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_content_length(black_box(&head)).unwrap_or(0));
         }
