@@ -1399,6 +1399,13 @@ tuic expiry-map-passes-per-sweep 2 ferrox-app-tuic::tests::every_expired_associa
 carrier-masque paced-write-clock-reads 1 ferrox-app-masque::tests::a_paced_write_reads_one_clock
 carrier-masque paced-sleep-clock-reads 2 ferrox-app-masque::tests::a_paced_sleep_reads_the_clock_again_to_charge_itself_once
 
+# --- cellular keepalive ------------------------------------------------------
+engine-keepalive ops-retired-instructions UNBLESSED scripts/count-ops.sh
+engine-keepalive unanswered-pings-before-retire 1 ferrox-app::foxy::loopback::an_unanswered_ping_retires_the_session
+engine-keepalive syscalls-per-megabyte UNBLESSED scripts/count-ops.sh
+engine-keepalive user-space-copies-per-megabyte UNBLESSED no copy checker yet
+engine-keepalive seconds-per-megabyte UNBLESSED CI bench.yml (gate 3)
+
 # --- config formats + lint ---------------------------------------------------
 engine-config ops-retired-instructions UNBLESSED scripts/count-ops.sh
 engine-config clean-text-strip-allocations 0 ferrox-app-json::tests::a_clean_text_is_never_copied
