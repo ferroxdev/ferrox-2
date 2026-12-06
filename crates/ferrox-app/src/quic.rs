@@ -9137,6 +9137,7 @@ mod tests {
     fn a_stream_write_copies_no_buffer_of_its_own() {
         let (mut client, mut server) = lane_pair();
         client.conn.stream_send(0, b"", false).expect("opens");
+        let client_addr = client.addr;
         let server_addr = server.addr;
         server
             .sock
@@ -9160,8 +9161,7 @@ mod tests {
         let payload = [0x5au8; 1024];
         let mut pkt = vec![0u8; 65535];
         let mut sink = [0u8; 1024];
-        for _ in 0..4 {
-            stream.write_all(&payload).expect("warms");
+        let mut pump = |stream: &mut QuicStream, server: &mut Lane| {
             while let Ok((n, peer)) = server.sock.recv_from(&mut pkt) {
                 let _ = server.conn.recv(
                     &mut pkt[..n],
@@ -9176,29 +9176,36 @@ mod tests {
                     break;
                 }
             }
-        }
-        let ((), counts) = ferrox_core::alloc_count::measure(|| {
-            for _ in 0..32 {
-                stream.write_all(&payload).expect("writes");
-                while let Ok((n, peer)) = server.sock.recv_from(&mut pkt) {
-                    let _ = server.conn.recv(
-                        &mut pkt[..n],
-                        quiche::RecvInfo {
-                            from: peer,
-                            to: server_addr,
-                        },
-                    );
-                }
-                while let Ok((n, _fin)) = server.conn.stream_recv(0, &mut sink) {
-                    if n == 0 {
-                        break;
-                    }
-                }
+            while let Ok((n, _)) = server.conn.send(&mut pkt) {
+                let _ = stream
+                    .sock
+                    .send_to(&pkt[..n], server_addr)
+                    .expect("acks leave");
+                let mut conn = stream.conn.lock().expect("client conn");
+                let _ = conn.recv(
+                    &mut pkt[..n],
+                    quiche::RecvInfo {
+                        from: server_addr,
+                        to: client_addr,
+                    },
+                );
             }
-        });
+        };
+        for _ in 0..4 {
+            stream.write_all(&payload).expect("warms");
+            pump(&mut stream, &mut server);
+        }
+        let mut bytes = 0usize;
+        for _ in 0..32 {
+            let ((), counts) = ferrox_core::alloc_count::measure(|| {
+                stream.write_all(&payload).expect("writes");
+            });
+            bytes += counts.bytes;
+            pump(&mut stream, &mut server);
+        }
         assert!(
-            counts.bytes < 32 * payload.len(),
-            "one write copied the caller's buffer into its own: {counts:?}"
+            bytes < 32 * payload.len(),
+            "writes allocated {bytes} B copying the caller's buffer into their own"
         );
     }
 
