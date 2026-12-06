@@ -550,7 +550,7 @@ fn exchange(
                 } else {
                     headers_open = true;
                 }
-                if flags & F_END != 0 {
+                if kind == T_HEADERS && flags & F_END != 0 {
                     end_stream = true;
                 }
                 if end_stream && !headers_open {
@@ -878,6 +878,31 @@ mod tests {
         )
         .expect_err("the trailing block is decoded before the answer returns");
         assert!(error.contains("headers"), "{error}");
+    }
+
+    #[test]
+    fn a_continuation_end_bit_does_not_truncate_the_answer() {
+        let status = block_encode(&[(":status", "200")]);
+        let (head, tail) = status.split_at(1);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(head.len(), T_HEADERS, 0, 1));
+        wire.extend_from_slice(head);
+        wire.extend_from_slice(&frame_head(tail.len(), T_CONT, F_END_HEADERS | F_END, 1));
+        wire.extend_from_slice(tail);
+        wire.extend_from_slice(&frame_head(6, T_DATA, F_END, 1));
+        wire.extend_from_slice(b"answer");
+        let body = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .expect("the continuation's undefined end bit is ignored");
+        assert_eq!(body, b"answer");
     }
 
     #[test]
