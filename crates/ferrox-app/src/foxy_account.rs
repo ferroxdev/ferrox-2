@@ -1748,7 +1748,7 @@ fn relayed(
         return direct;
     }
     for candidate in &relay.candidates {
-        let path = crate::foxy_relay::request_path(candidate, absolute);
+        let path = crate::foxy_relay::request_path(candidate, &absolute);
         // A relay is plain HTTP/1.1 even when the direct challenge would have ridden h2.
         match ask(candidate, method, &path, headers, body) {
             Ok(reply) => {
@@ -4687,7 +4687,9 @@ mod relay_loopback {
     type Script = Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>;
 
     fn scripted(answers: &[Vec<u8>]) -> Script {
-        Arc::new(std::sync::Mutex::new(answers.to_vec()))
+        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            answers.to_vec(),
+        )))
     }
 
     fn serve(
