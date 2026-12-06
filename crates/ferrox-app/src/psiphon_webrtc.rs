@@ -22,7 +22,6 @@ use str0m::{Candidate, Event, Input, Output, Rtc};
 
 const STUN_HEADER_LEN: usize = ferrox_core::stun::HEADER_LEN;
 const MAX_DATAGRAM: usize = 65_536;
-const PADDING_DONE: i64 = -1;
 const MESSAGE_TIMEOUT: Duration = Duration::from_millis(5);
 const STOP_POLL: Duration = Duration::from_millis(50);
 const STREAM_MESSAGE: usize = 16 * 1024;
@@ -449,7 +448,7 @@ impl WebRtc {
                         if !data.data.is_empty() {
                             backlog.push_back(Ok(data.data));
                         }
-                    } else if let Ok(Some(payload)) = unframe(data.data, padding_done)
+                    } else if let Some(payload) = unframe(data.data, padding_done)
                         && !payload.is_empty()
                     {
                         backlog.push_back(Ok(payload));
@@ -1065,10 +1064,10 @@ impl Shaping {
         (self.next() as f64) / (u64::MAX as f64) < probability
     }
 
-    /// Frame one application message; once the `-1` header has gone out, payloads pass through.
+    /// Frame one application message; every message carries a header, so any one of them decodes on its own.
     fn frame(&mut self, payload: &[u8], maximum: usize) -> Vec<u8> {
         if self.done {
-            return payload.to_vec();
+            return self.build(payload, 0, maximum);
         }
         let padding = if self.padded_messages > 0 {
             let padding = self.range(
@@ -1081,7 +1080,7 @@ impl Shaping {
             0
         } else {
             self.done = true;
-            -1
+            0
         };
         self.build(payload, padding, maximum)
     }
@@ -1191,7 +1190,6 @@ pub(crate) struct WebRtcStream {
     pending: Arc<Mutex<(Vec<u8>, usize)>>,
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
-    padding_sent: Arc<AtomicBool>,
     shaping: Option<Arc<Mutex<Shaping>>>,
     media: bool,
     read_timeout: Arc<Mutex<Option<Duration>>>,
@@ -1209,7 +1207,6 @@ impl Clone for WebRtcStream {
             pending: Arc::clone(&self.pending),
             stop: Arc::clone(&self.stop),
             failure: Arc::clone(&self.failure),
-            padding_sent: Arc::clone(&self.padding_sent),
             shaping: self.shaping.as_ref().map(Arc::clone),
             media: self.media,
             read_timeout: Arc::clone(&self.read_timeout),
@@ -1233,7 +1230,6 @@ impl WebRtcStream {
             .take()
             .map(|(parameters, secret)| Arc::new(Mutex::new(Shaping::new(parameters, secret))));
         let unframed = media;
-        let padding_sent = Arc::new(AtomicBool::new(unframed));
         let write_timeout = Arc::new(Mutex::new(Some(timeout)));
         let thread_write_timeout = Arc::clone(&write_timeout);
         let driver_shaping = shaping.as_ref().map(Arc::clone);
@@ -1263,7 +1259,6 @@ impl WebRtcStream {
             pending: Arc::new(Mutex::new((Vec::new(), 0))),
             stop,
             failure,
-            padding_sent,
             shaping,
             media,
             read_timeout: Arc::new(Mutex::new(Some(timeout))),
@@ -1415,32 +1410,22 @@ impl WebRtcStream {
             }
             return Ok(total);
         }
-        let first = !self.padding_sent.swap(true, Ordering::AcqRel);
-        let mut padding_committed = !first;
         let mut message = Vec::with_capacity(STREAM_MESSAGE + 2);
-        let mut header_len = 0;
+        put_varint(&mut message, 0);
+        let mut header_len = message.len();
         let mut queued = 0;
-        if first {
-            put_varint(&mut message, PADDING_DONE);
-            header_len = message.len();
-        }
         for buf in bufs {
             let mut at = 0;
             while at < buf.len() {
                 if message.len() - header_len >= STREAM_MESSAGE {
                     let have = message.len() - header_len;
                     if let Err(error) = self.send_until(std::mem::take(&mut message), deadline) {
-                        if first && !padding_committed {
-                            self.padding_sent.store(false, Ordering::Release);
-                        }
                         return if queued > 0 { Ok(queued) } else { Err(error) };
-                    }
-                    if first {
-                        padding_committed = true;
                     }
                     queued += have;
                     message.reserve(STREAM_MESSAGE + 2);
-                    header_len = 0;
+                    put_varint(&mut message, 0);
+                    header_len = message.len();
                 }
                 let room = STREAM_MESSAGE - (message.len() - header_len);
                 let take = room.min(buf.len() - at);
@@ -1451,9 +1436,6 @@ impl WebRtcStream {
         if message.len() > header_len {
             let have = message.len() - header_len;
             if let Err(error) = self.send_until(message, deadline) {
-                if first && !padding_committed {
-                    self.padding_sent.store(false, Ordering::Release);
-                }
                 return if queued > 0 { Ok(queued) } else { Err(error) };
             }
             queued += have;
@@ -1569,12 +1551,10 @@ fn drive(
                     if !data.is_empty() {
                         backlog.push_back(Ok(data));
                     }
-                } else {
-                    match unframe(data, &mut peer_padding_done) {
-                        Ok(Some(payload)) if !payload.is_empty() => backlog.push_back(Ok(payload)),
-                        Ok(_) => {}
-                        Err(error) => backlog.push_back(Err(error)),
-                    }
+                } else if let Some(payload) = unframe(data, &mut peer_padding_done)
+                    && !payload.is_empty()
+                {
+                    backlog.push_back(Ok(payload));
                 }
                 if let Some(shaping) = &shaping
                     && !wrote
@@ -1631,30 +1611,38 @@ fn take_varint(data: &[u8], at: &mut usize) -> Option<i64> {
 }
 
 /// Skip the peer's padding header and bytes, or return the message payload in the buffer it arrived in.
-fn unframe(mut data: Vec<u8>, done: &mut bool) -> Result<Option<Vec<u8>>, String> {
-    if *done {
-        return Ok(Some(data));
+fn unframe(mut data: Vec<u8>, done: &mut bool) -> Option<Vec<u8>> {
+    if *done || data.is_empty() {
+        return Some(data);
     }
     let mut at = 0;
-    let padding = take_varint(&data, &mut at)
-        .ok_or_else(|| "psiphon webrtc: invalid padding header".to_owned())?;
+    let Some(padding) = take_varint(&data, &mut at) else {
+        *done = true;
+        return Some(data);
+    };
     if padding < 0 {
         *done = true;
+        if padding != -1 {
+            return Some(data);
+        }
         if at >= data.len() {
-            return Ok(None);
+            return None;
         }
         data.drain(..at);
-        return Ok(Some(data));
+        return Some(data);
     }
-    let skip = at
+    let Some(skip) = at
         .checked_add(usize::try_from(padding).unwrap_or(usize::MAX))
         .filter(|skip| *skip <= data.len())
-        .ok_or_else(|| "psiphon webrtc: invalid padding length".to_owned())?;
+    else {
+        *done = true;
+        return Some(data);
+    };
     if skip >= data.len() {
-        return Ok(None);
+        return None;
     }
     data.drain(..skip);
-    Ok(Some(data))
+    Some(data)
 }
 
 /// Lock, recovering the data after a panic.
@@ -2303,12 +2291,9 @@ mod tests {
         );
     }
 
-    /// A marker is not sent just because a write tried: a failed queue leaves the padding owed.
     #[test]
-    fn a_failed_unpadded_write_keeps_the_padding_marker() {
-        let (out, out_rx) = mpsc::sync_channel(1);
-        drop(out_rx);
-        let padding = Arc::new(AtomicBool::new(false));
+    fn each_message_on_the_unreliable_path_decodes_without_a_prior_marker() {
+        let (out, out_rx) = mpsc::sync_channel(4);
         let stream = WebRtcStream {
             out,
             input: Arc::new(Mutex::new(mpsc::sync_channel(1).1)),
@@ -2316,14 +2301,40 @@ mod tests {
             pending: Arc::new(Mutex::new((Vec::new(), 0))),
             stop: Arc::new(AtomicBool::new(false)),
             failure: Arc::new(Mutex::new(None)),
-            padding_sent: Arc::clone(&padding),
             shaping: None,
             media: false,
             read_timeout: Arc::new(Mutex::new(None)),
             write_timeout: Arc::new(Mutex::new(None)),
         };
-        assert!(stream.write_parts(&[b"x"]).is_err());
-        assert!(!padding.load(Ordering::Acquire), "the marker was not sent");
+        let payload = vec![7u8; STREAM_MESSAGE * 2 + 3];
+        assert_eq!(
+            stream.write_parts(&[&payload]).expect("queued"),
+            payload.len()
+        );
+        let mut decoded = Vec::new();
+        let mut messages = 0usize;
+        while let Ok(message) = out_rx.try_recv() {
+            messages += 1;
+            let mut done = false;
+            let unframed = unframe(message, &mut done).expect("decodes alone");
+            decoded.extend_from_slice(&unframed);
+        }
+        assert_eq!(messages, 3);
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn a_raw_message_before_any_marker_is_accepted_whole() {
+        let raw = vec![0xffu8; 12];
+        let mut done = false;
+        assert_eq!(unframe(raw.clone(), &mut done), Some(raw));
+        assert!(done);
+        let mut neg = Vec::new();
+        put_varint(&mut neg, -5);
+        neg.extend_from_slice(b"payload");
+        let mut done = false;
+        assert_eq!(unframe(neg.clone(), &mut done), Some(neg));
+        assert!(done);
     }
 
     #[test]
@@ -2337,7 +2348,6 @@ mod tests {
             pending: Arc::new(Mutex::new((Vec::new(), 0))),
             stop: Arc::new(AtomicBool::new(false)),
             failure: Arc::new(Mutex::new(None)),
-            padding_sent: Arc::new(AtomicBool::new(false)),
             shaping: None,
             media: true,
             read_timeout: Arc::new(Mutex::new(None)),
@@ -2363,7 +2373,6 @@ mod tests {
             pending: Arc::new(Mutex::new((Vec::new(), 0))),
             stop: Arc::new(AtomicBool::new(false)),
             failure: Arc::new(Mutex::new(Some("failed".to_owned()))),
-            padding_sent: Arc::new(AtomicBool::new(false)),
             shaping: None,
             media: false,
             read_timeout: Arc::new(Mutex::new(Some(Duration::from_secs(1)))),
@@ -2480,14 +2489,14 @@ mod tests {
         let mut header = Vec::new();
         put_varint(&mut header, -1);
         header.extend_from_slice(b"hello");
-        assert_eq!(unframe(header, &mut done), Ok(Some(b"hello".to_vec())));
+        assert_eq!(unframe(header, &mut done), Some(b"hello".to_vec()));
         assert!(done);
 
         let mut done = false;
         let mut decoy = Vec::new();
         put_varint(&mut decoy, 3);
         decoy.extend_from_slice(b"xxx");
-        assert_eq!(unframe(decoy, &mut done), Ok(None));
+        assert_eq!(unframe(decoy, &mut done), None);
         assert!(!done);
     }
 
@@ -2500,7 +2509,7 @@ mod tests {
         let base = data.as_ptr();
         let capacity = data.capacity();
         let (payload, counts) = ferrox_core::alloc_count::measure(|| unframe(data, &mut done));
-        let payload = payload.expect("payload").expect("a kept message");
+        let payload = payload.expect("a kept message");
         assert_eq!(payload.as_slice(), b"payload");
         assert_eq!(counts.allocs, 0, "the header is skipped in place");
         assert_eq!(payload.as_ptr(), base, "the message buffer does not move");
@@ -2600,7 +2609,7 @@ mod tests {
     }
 
     #[test]
-    fn traffic_shaping_pads_then_ends_and_passes_payloads_through() {
+    fn traffic_shaping_headers_every_message_including_after_the_budget() {
         let parameters = TrafficShapingParameters {
             min_padded_messages: 1,
             max_padded_messages: 1,
@@ -2615,22 +2624,20 @@ mod tests {
         let mut shaping = Shaping::new(parameters, [7u8; 32]);
         let mut done = false;
         let first = shaping.frame(b"hello", MAX_DATAGRAM);
-        assert_eq!(
-            unframe(first, &mut done).expect("first"),
-            Some(b"hello".to_vec())
-        );
+        assert_eq!(unframe(first, &mut done).expect("first"), b"hello".to_vec());
         assert!(!done);
         let second = shaping.frame(b"world", MAX_DATAGRAM);
         assert_eq!(
             unframe(second, &mut done).expect("second"),
-            Some(b"world".to_vec())
+            b"world".to_vec()
         );
-        assert!(done, "the negative header ends framing");
+        assert!(!done, "every message carries its own header");
         let third = shaping.frame(b"raw", MAX_DATAGRAM);
-        assert_eq!(third, b"raw");
+        assert_eq!(third, b"\x00raw");
+        let mut fresh = false;
         assert_eq!(
-            unframe(third, &mut done).expect("third"),
-            Some(b"raw".to_vec())
+            unframe(third, &mut fresh).expect("third decodes alone"),
+            b"raw".to_vec()
         );
     }
 
@@ -2652,13 +2659,13 @@ mod tests {
         let carried = shaping.frame(b"hello", MAX_DATAGRAM);
         assert_eq!(
             unframe(carried, &mut done).expect("carried"),
-            Some(b"hello".to_vec())
+            b"hello".to_vec()
         );
         let decoy = shaping.decoy(MAX_DATAGRAM).expect("a decoy");
-        assert_eq!(unframe(decoy, &mut done).expect("decoy"), None);
+        assert_eq!(unframe(decoy, &mut done), None);
         let end = shaping.frame(b"bye", MAX_DATAGRAM);
-        assert_eq!(unframe(end, &mut done).expect("end"), Some(b"bye".to_vec()));
-        assert!(done);
+        assert_eq!(unframe(end, &mut done).expect("end"), b"bye".to_vec());
+        assert!(!done, "the header is per-message, never a terminal marker");
     }
 
     #[test]
