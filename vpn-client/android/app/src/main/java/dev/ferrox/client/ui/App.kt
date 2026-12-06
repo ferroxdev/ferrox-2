@@ -170,7 +170,18 @@ fun FerroxApp(client: FerroxClient) {
                         composable("traffic") { TrafficScreen(client, state) }
                         composable("routing") { RoutingScreen(client, state) }
                         composable("dns") { DnsScreen(client, state) }
-                        composable("logs") { LogsScreen(client, state) }
+                        composable("logs") {
+                            LogsScreen(
+                                client = client,
+                                state = state,
+                                onHome = {
+                                    nav.navigate("home") {
+                                        popUpTo(nav.graph.startDestinationId)
+                                        launchSingleTop = true
+                                    }
+                                },
+                            )
+                        }
                         composable("settings") { SettingsScreen(client, state) }
                         composable("lanes") { LanesScreen(client, state) }
                         composable("more") {

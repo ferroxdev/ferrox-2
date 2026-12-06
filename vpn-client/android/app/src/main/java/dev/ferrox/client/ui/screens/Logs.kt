@@ -17,6 +17,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Pause
@@ -35,7 +36,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -51,7 +54,7 @@ import dev.ferrox.client.ui.components.SearchField
 import dev.ferrox.client.ui.formatClock
 
 @Composable
-fun LogsScreen(client: FerroxClient, state: AppState) {
+fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
     val t: (String) -> String = { I18n.t(state.settings.language, it) }
     val context = LocalContext.current
     var level by remember { mutableStateOf<LogLevel?>(null) }
@@ -59,10 +62,12 @@ fun LogsScreen(client: FerroxClient, state: AppState) {
     var follow by remember { mutableStateOf(true) }
     var exportText by remember { mutableStateOf("") }
     var confirmingClear by remember { mutableStateOf(false) }
-    val filtered = state.logs.filter {
-        (level == null || it.level == level) &&
-            (query.isBlank() || it.message.contains(query, ignoreCase = true) ||
-                it.source.contains(query, ignoreCase = true))
+    val filtered = remember(state.logs, level, query) {
+        state.logs.filter {
+            (level == null || it.level == level) &&
+                (query.isBlank() || it.message.contains(query, ignoreCase = true) ||
+                    it.source.contains(query, ignoreCase = true))
+        }
     }
     val exportLogs = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
@@ -78,8 +83,15 @@ fun LogsScreen(client: FerroxClient, state: AppState) {
         }
     }
     val listState = rememberLazyListState()
+    val currentFiltered by rememberUpdatedState(filtered)
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex }.collect { index ->
+            val list = currentFiltered
+            if (follow && list.isNotEmpty() && index < list.lastIndex - 2) follow = false
+        }
+    }
     LaunchedEffect(filtered.size, follow) {
-        if (follow && filtered.isNotEmpty()) listState.animateScrollToItem(filtered.lastIndex)
+        if (follow && filtered.isNotEmpty()) listState.scrollToItem(filtered.lastIndex)
     }
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -89,6 +101,9 @@ fun LogsScreen(client: FerroxClient, state: AppState) {
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
+            IconButton(onClick = onHome) {
+                Icon(Icons.Filled.Home, contentDescription = "Home")
+            }
             IconButton(onClick = { follow = !follow }) {
                 Icon(
                     if (follow) Icons.Filled.Pause else Icons.Filled.PlayArrow,
