@@ -61,8 +61,14 @@ pub(crate) struct Msg {
 
 /// A reply's payload leaves the demux thread and returns from the downlink worker, so the same
 /// window is refilled for the next frame instead of asking the allocator for every one.
+/// The largest reply window the pool retains: one demux batch, so a batched reply's buffer
+/// returns for the next batch instead of asking the allocator per window.
 #[cfg(not(feature = "mux-zero-copy"))]
-const MSG_BUF_MAX: usize = mux::CHUNK_MAX;
+const MSG_BUF_MAX: usize = READ_ROOM;
+/// Retained batch-sized buffers: eight flows of the widest cell, never the 64 small windows'
+/// worth of resident bytes the count cap alone would allow at this size.
+#[cfg(not(feature = "mux-zero-copy"))]
+const MSG_POOL_LARGE_MAX: usize = 8;
 #[cfg(not(feature = "mux-zero-copy"))]
 const MSG_POOL_MAX: usize = 64;
 #[cfg(not(feature = "mux-zero-copy"))]
@@ -99,6 +105,12 @@ fn give_msg_buf_to(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
     buf.clear();
     if let Ok(mut pool) = pool.lock()
         && pool.len() < MSG_POOL_MAX
+        && (buf.capacity() <= mux::CHUNK_MAX
+            || pool
+                .iter()
+                .filter(|held| held.capacity() > mux::CHUNK_MAX)
+                .count()
+                < MSG_POOL_LARGE_MAX)
     {
         pool.push(buf);
     }
@@ -597,27 +609,109 @@ impl Carrier {
         self.finish_retire();
     }
 
+    /// Sends the batch one demux read accumulated for a flow, if there is anything to send:
+    /// consecutive DATA frames of one flow coalesce into one reply instead of a table lock,
+    /// a pooled buffer and a channel wakeup per 8 KiB frame.
+    #[cfg(not(feature = "mux-zero-copy"))]
+    fn flush_batch(
+        &self,
+        flow: &mut Option<(u16, SyncSender<Msg>, Arc<std::sync::atomic::AtomicBool>)>,
+        batch: &mut Vec<u8>,
+        end: bool,
+    ) {
+        let Some((id, sender, closed)) = flow.as_ref() else {
+            batch.clear();
+            return;
+        };
+        if batch.is_empty() && !end {
+            return;
+        }
+        let data = std::mem::take(batch);
+        *batch = take_msg_buf(0);
+        // A full channel is the app not draining yet: park the demux, so the carrier's own window carries the back-pressure instead of a dropped reply ending the download.
+        if sender.send(Msg { data, end }).is_err() {
+            closed.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.drop_sink(*id);
+            *flow = None;
+        } else if end {
+            *flow = None;
+        }
+    }
+
     #[cfg(not(feature = "mux-zero-copy"))]
     fn demux(self: Arc<Self>, mut read: Box<dyn Read + Send>) {
         let mut buf: Vec<u8> = Vec::with_capacity(READ_ROOM);
         let mut buf_init = 0usize;
         let mut at = 0;
+        let mut batch: Vec<u8> = take_msg_buf(0);
+        let mut batch_flow: Option<(u16, SyncSender<Msg>, Arc<std::sync::atomic::AtomicBool>)> =
+            None;
+        let mut last_sink: Option<(u16, Sink)> = None;
         loop {
             let mut progressed = false;
             loop {
                 match mux::decode(&buf[at..], NewTail::Forward) {
                     Err(mux::Error::Short { .. }) => break,
                     Err(_) => {
+                        self.flush_batch(&mut batch_flow, &mut batch, false);
                         self.retire();
                         return;
                     }
                     Ok((frame, used)) => {
                         at += used;
                         progressed = true;
-                        self.dispatch(&frame);
+                        let hit = matches!(&last_sink, Some((lid, _)) if *lid == frame.id);
+                        let sink = if hit {
+                            Some(last_sink.as_ref().expect("the cached sink").1.clone())
+                        } else {
+                            let found = self
+                                .table
+                                .lock()
+                                .ok()
+                                .and_then(|table| table.sinks.get(&frame.id).cloned());
+                            last_sink = found.as_ref().map(|sink| (frame.id, sink.clone()));
+                            found
+                        };
+                        let Some(sink) = sink else {
+                            self.flush_batch(&mut batch_flow, &mut batch, false);
+                            continue;
+                        };
+                        let target = frame.target.as_ref().and_then(sockaddr);
+                        match sink {
+                            Sink::Tcp(sender, closed) => {
+                                if batch_flow
+                                    .as_ref()
+                                    .is_none_or(|(bid, _, _)| *bid != frame.id)
+                                {
+                                    self.flush_batch(&mut batch_flow, &mut batch, false);
+                                    batch_flow = Some((frame.id, sender, closed));
+                                }
+                                batch.extend_from_slice(frame.data.unwrap_or(&[]));
+                                if frame.status == mux::Status::End {
+                                    self.flush_batch(&mut batch_flow, &mut batch, true);
+                                    last_sink = None;
+                                }
+                            }
+                            Sink::Udp(deliver, ended, gate) => {
+                                self.flush_batch(&mut batch_flow, &mut batch, false);
+                                if frame.status == mux::Status::End {
+                                    let _gate = gate
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    ended.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    self.release(frame.id);
+                                    last_sink = None;
+                                    continue;
+                                }
+                                if let Some(data) = frame.data {
+                                    deliver(data, target);
+                                }
+                            }
+                        }
                     }
                 }
             }
+            self.flush_batch(&mut batch_flow, &mut batch, false);
             if progressed {
                 if at >= buf.len() {
                     buf.clear();
@@ -631,56 +725,16 @@ impl Carrier {
                 crate::proxy::read_into_tail_room(&mut read, &mut buf, &mut buf_init, READ_ROOM)
             } {
                 Ok(0) => {
+                    self.flush_batch(&mut batch_flow, &mut batch, false);
                     self.retire();
                     return;
                 }
                 Ok(_) => {}
                 Err(error) if crate::proxy::is_timeout(&error) => {}
                 Err(_) => {
+                    self.flush_batch(&mut batch_flow, &mut batch, false);
                     self.retire();
                     return;
-                }
-            }
-        }
-    }
-
-    #[cfg(not(feature = "mux-zero-copy"))]
-    fn dispatch(&self, frame: &mux::Incoming<'_>) {
-        let sink = self
-            .table
-            .lock()
-            .ok()
-            .and_then(|table| table.sinks.get(&frame.id).cloned());
-        let Some(sink) = sink else {
-            return;
-        };
-        let target = frame.target.as_ref().and_then(sockaddr);
-        match sink {
-            Sink::Tcp(sender, closed) => {
-                let data = frame.data.unwrap_or(&[]);
-                let mut buf = take_msg_buf(data.len());
-                buf.extend_from_slice(data);
-                let msg = Msg {
-                    data: buf,
-                    end: frame.status == mux::Status::End,
-                };
-                // A full channel is the app not draining yet: park the demux, so the carrier's own window carries the back-pressure instead of a dropped reply ending the download.
-                if sender.send(msg).is_err() {
-                    closed.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.drop_sink(frame.id);
-                }
-            }
-            Sink::Udp(deliver, ended, gate) => {
-                if frame.status == mux::Status::End {
-                    let _gate = gate
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    ended.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.release(frame.id);
-                    return;
-                }
-                if let Some(data) = frame.data {
-                    deliver(data, target);
                 }
             }
         }
@@ -1219,6 +1273,51 @@ mod tests {
         assert!(end.data.is_empty(), "an end carries no payload");
     }
 
+    /// Consecutive DATA frames of one flow in one demux read arrive as one reply carrying
+    /// both payloads, instead of a channel wakeup and a pooled buffer per frame.
+    #[cfg(not(feature = "mux-zero-copy"))]
+    #[test]
+    fn consecutive_data_frames_arrive_as_one_batched_reply() {
+        let peers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::clone(&peers);
+        let manager = Manager::with_lifetime(2, LIFETIME, move || {
+            let (mine, peer) = UnixStream::pair().ok()?;
+            let read = mine.try_clone().ok()?;
+            held.lock().ok()?.push(peer);
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(mine),
+                close: Arc::new(|| {}),
+            })
+        });
+        let mut flow = manager.dial(&target()).expect("a flow");
+        let id = flow.id;
+        let replies = flow.take_replies().expect("the flow's replies");
+        let keep = mux::Outgoing::bare(id, mux::Status::Keep, mux::DATA);
+        let mut wire = Vec::new();
+        for byte in [1u8, 2] {
+            let mut frame = Vec::new();
+            let header = keep.encode_header_into(&mut frame);
+            keep.patch_payload_len(&mut frame, header, 64);
+            frame.extend_from_slice(&[byte; 64]);
+            wire.extend_from_slice(&frame);
+        }
+        peers
+            .lock()
+            .expect("the peer")
+            .last_mut()
+            .expect("a peer")
+            .write_all(&wire)
+            .expect("both frames in one window");
+        let reply = replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the batched reply never arrived");
+        assert!(!reply.end, "a keep batch is not an end");
+        let mut want = vec![1u8; 64];
+        want.extend_from_slice(&[2u8; 64]);
+        assert_eq!(&reply.data[..], &want[..], "both payloads in one reply");
+    }
+
     fn target() -> mux::Target<'static> {
         mux::Target {
             network: mux::Network::Tcp,
@@ -1714,13 +1813,19 @@ mod tests {
             .expect("a peer")
             .write_all(&wire)
             .expect("the reply burst");
-        for at in 0..over {
+        let mut crossed: Vec<u8> = Vec::new();
+        while crossed.len() < over {
             let msg = replies
                 .recv_timeout(Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("reply {at} of {over} never arrived"));
-            assert_eq!(&msg.data[..], &[at as u8], "reply {at} crossed in order");
+                .unwrap_or_else(|_| panic!("reply never arrived after {crossed:?}"));
             assert!(!msg.end, "a keep is not an end");
+            crossed.extend_from_slice(&msg.data);
         }
+        assert_eq!(
+            crossed,
+            (0..over).map(|at| at as u8).collect::<Vec<u8>>(),
+            "every reply crossed in order"
+        );
     }
 
     /// A downlink that gives up drops its receiver, and the demux parked on that flow's full channel
