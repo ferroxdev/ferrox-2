@@ -7547,16 +7547,9 @@ mod tests {
     #[test]
     fn a_dns_outbound_rule_refuses_an_action_outside_the_enum() {
         let rule = message(&[varint_field(1, 4)]);
-        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
-        assert!(error.contains("outside the int32 window"), "{error}");
-
-        let random = message(&[varint_field(2, 1), varint_field(3, 0), varint_field(4, 300)]);
-        let noise = typed(
-            "xray.transport.internet.finalmask.noise.Config",
-            &message(&[bytes_field(3, &random)]),
-        );
-        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
-        assert!(error.contains("randRange"), "{error}");
+        let error =
+            outbound(&dns_outbound_wire(&message(&[bytes_field(2, &rule)]))).expect_err("refused");
+        assert!(error.contains("action 4"), "{error}");
     }
 
     #[test]
@@ -7887,6 +7880,14 @@ mod tests {
         );
         let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
         assert!(error.contains("outside the int32 window"), "{error}");
+
+        let random = message(&[varint_field(2, 1), varint_field(3, 0), varint_field(4, 300)]);
+        let noise = typed(
+            "xray.transport.internet.finalmask.noise.Config",
+            &message(&[bytes_field(3, &random)]),
+        );
+        let error = stream_settings(&message(&[bytes_field(10, &noise)])).expect_err("refused");
+        assert!(error.contains("randRange"), "{error}");
     }
 
     #[test]
