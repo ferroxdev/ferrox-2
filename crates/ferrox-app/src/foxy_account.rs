@@ -1830,7 +1830,7 @@ const fn identity_table() -> [u8; 256] {
     let mut byte = 0u8;
     loop {
         if !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
-            table[byte as usize] = if matches!(byte, b'A'..=b'Z') {
+            table[byte as usize] = if byte.is_ascii_uppercase() {
                 byte + 32
             } else {
                 byte
