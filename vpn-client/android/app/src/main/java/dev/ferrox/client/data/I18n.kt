@@ -24,6 +24,7 @@ object I18n {
         "dns" to listOf("DNS", "دی‌ان‌اس", "DNS", "DNS", "DNS", "DNS"),
         "settings" to listOf("Settings", "تنظیمات", "设置", "Настройки", "Ajustes", "الإعدادات"),
         "logs" to listOf("Logs", "گزارش‌ها", "日志", "Журнал", "Registros", "السجلات"),
+        "more" to listOf("More", "بیشتر", "更多", "Ещё", "Más", "المزيد"),
         "add" to listOf("Add", "افزودن", "添加", "Добавить", "Añadir", "إضافة"),
         "edit" to listOf("Edit", "ویرایش", "编辑", "Изменить", "Editar", "تعديل"),
         "delete" to listOf("Delete", "حذف", "删除", "Удалить", "Eliminar", "حذف"),

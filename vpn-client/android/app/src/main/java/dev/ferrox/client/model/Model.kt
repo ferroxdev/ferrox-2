@@ -256,9 +256,9 @@ data class FoxyAccount(
 data class Settings(
     val language: Language = Language.ENGLISH,
     val theme: Theme = Theme.SYSTEM,
-    val mode: ProxyMode = ProxyMode.SYSTEM,
+    val mode: ProxyMode = ProxyMode.TUN,
     @SerialName("system_proxy") val systemProxy: Boolean = false,
-    val tun: Boolean = false,
+    val tun: Boolean = true,
     @SerialName("tun_exclude") val tunExclude: List<String> = emptyList(),
     @SerialName("local_socks_port") val localSocksPort: Int = 10808,
     @SerialName("local_http_port") val localHttpPort: Int = 10809,
@@ -289,6 +289,7 @@ data class Settings(
     @SerialName("tun_mtu") val tunMtu: Int = 1500,
     @SerialName("tun_ipv6") val tunIpv6: Boolean = false,
     val notify: Boolean = true,
+    @SerialName("vpn_default_migrated") val vpnDefaultMigrated: Boolean = false,
 )
 
 @Serializable

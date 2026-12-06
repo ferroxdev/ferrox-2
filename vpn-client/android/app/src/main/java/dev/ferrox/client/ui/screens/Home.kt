@@ -1,8 +1,11 @@
 package dev.ferrox.client.ui.screens
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -63,7 +66,6 @@ import dev.ferrox.client.ui.components.SectionCard
 import dev.ferrox.client.ui.components.Sparkline
 import dev.ferrox.client.ui.components.StatTile
 import dev.ferrox.client.ui.components.StatusPill
-import dev.ferrox.client.ui.components.ToggleRow
 import dev.ferrox.client.ui.formatClock
 import dev.ferrox.client.ui.formatDuration
 import dev.ferrox.client.ui.formatSpeed
@@ -84,10 +86,22 @@ fun HomeScreen(
         ?: state.profiles.firstOrNull { it.favorite && it.enabled }
         ?: state.profiles.firstOrNull { it.enabled }
     val wantsTun = settings.tun || settings.mode == ProxyMode.TUN
+    val requestNotifications: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            (context as? Activity)?.requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                7,
+            )
+        }
+    }
     val permission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            requestNotifications()
             ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))
         }
     }
@@ -96,6 +110,7 @@ fun HomeScreen(
         if (prepare != null) {
             permission.launch(prepare)
         } else {
+            requestNotifications()
             ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))
         }
     }
@@ -171,7 +186,7 @@ fun HomeScreen(
                             else -> client.connect()
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    modifier = Modifier.fillMaxWidth().height(64.dp),
                     shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (connected) {
@@ -202,6 +217,50 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.error,
                         textAlign = TextAlign.Center,
                     )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ModeButton(
+                        text = t("tun_mode"),
+                        selected = wantsTun,
+                        enabled = !connected && !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (!wantsTun) {
+                            client.updateSettings(settings.copy(tun = true, mode = ProxyMode.TUN))
+                        }
+                    }
+                    ModeButton(
+                        text = "Local proxy",
+                        selected = !wantsTun,
+                        enabled = !connected && !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (wantsTun) {
+                            client.updateSettings(settings.copy(tun = false, mode = ProxyMode.SYSTEM))
+                        }
+                    }
+                }
+                Text(
+                    when {
+                        connected || busy -> "Disconnect before changing the mode"
+                        wantsTun -> "Routes every app through the engine"
+                        else -> "Local proxy · no global system proxy on Android"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                if (state.connection.isConnected && !wantsTun) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        LabeledValue("SOCKS", "127.0.0.1:${state.socksPort}")
+                        LabeledValue("HTTP", "127.0.0.1:${state.httpPort}")
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatTile(t("up"), formatSpeed(state.stats.upSpeed), Modifier.weight(1f))
@@ -239,7 +298,7 @@ fun HomeScreen(
             }
         }
 
-        SectionCard(title = if (usingLane) "Lane" else "Quick connect") {
+        SectionCard(title = "Server") {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -255,9 +314,6 @@ fun HomeScreen(
                 }
             }
             OutlinedButton(onClick = { onNavigate("lanes") }) { Text("Change lane") }
-        }
-
-        SectionCard(title = t("profile")) {
             if (state.profiles.isEmpty()) {
                 Text(t("no_profiles"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(onClick = { onNavigate("profiles") }) { Text(t("add_profile")) }
@@ -317,43 +373,6 @@ fun HomeScreen(
             }
         }
 
-        SectionCard(title = t("connection")) {
-            ToggleRow(
-                title = t("tun_mode"),
-                checked = wantsTun,
-                onCheckedChange = { checked ->
-                    client.updateSettings(
-                        settings.copy(
-                            tun = checked,
-                            mode = if (checked) ProxyMode.TUN else ProxyMode.SYSTEM,
-                        ),
-                    )
-                },
-                subtitle = if (state.connection.isConnected || state.connection.isBusy) {
-                    "Disconnect before changing the mode"
-                } else {
-                    "Routes every app through the engine"
-                },
-                enabled = !state.connection.isConnected && !state.connection.isBusy,
-            )
-            if (!wantsTun) {
-                Text(
-                    "Local proxy · no global system proxy on Android",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (state.connection.isConnected && !wantsTun) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    LabeledValue("SOCKS", "127.0.0.1:${state.socksPort}")
-                    LabeledValue("HTTP", "127.0.0.1:${state.httpPort}")
-                }
-            }
-        }
-
         SectionCard(title = "Recent activity") {
             val recent = state.logs.takeLast(3)
             if (recent.isEmpty()) {
@@ -389,16 +408,34 @@ fun HomeScreen(
             }
             TextButton(onClick = { onNavigate("logs") }) { Text("Open logs") }
         }
+    }
+}
 
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            AssistChip(onClick = { onNavigate("subscriptions") }, label = { Text(t("subscriptions")) })
-            AssistChip(onClick = { onNavigate("routing") }, label = { Text(t("routing")) })
-            AssistChip(onClick = { onNavigate("dns") }, label = { Text(t("dns")) })
-            AssistChip(onClick = { onNavigate("traffic") }, label = { Text(t("traffic")) })
-            AssistChip(onClick = { onNavigate("lanes") }, label = { Text(t("lanes")) })
-        }
+@Composable
+private fun ModeButton(
+    text: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            },
+            contentColor = if (selected) {
+                MaterialTheme.colorScheme.onPrimary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        ),
+    ) {
+        Text(text)
     }
 }

@@ -82,7 +82,7 @@ class Engine(
         settings: Settings,
         tun: ParcelFileDescriptor?,
     ): EngineLaunch {
-        val binaries = resolveBinaries(settings)
+        val launches = resolveLaunches(settings)
         val configFile = store.writeConfig(
             "ferrox-client-${System.currentTimeMillis()}.json",
             config.json,
@@ -92,8 +92,8 @@ class Engine(
         var running: Process? = null
         var lastError: Exception? = null
         val timeoutMs = if (tun != null) 120_000L else 8_000L
-        for (binary in binaries) {
-            val builder = ProcessBuilder(binary.absolutePath, "run", "-c", configFile.absolutePath)
+        for ((label, argv) in launches) {
+            val builder = ProcessBuilder(argv + listOf("run", "-c", configFile.absolutePath))
             builder.directory(store.root)
             builder.redirectErrorStream(true)
             builder.environment()["FERROX_CONF_DIR"] = store.configDir.absolutePath
@@ -106,7 +106,10 @@ class Engine(
             val process = try {
                 startInheritingTunnel(builder, tun)
             } catch (error: Exception) {
-                lastError = error
+                onLog("engine launch via $label failed: ${error.message}")
+                if (lastError == null) {
+                    lastError = EngineException("engine via $label: ${error.message}")
+                }
                 continue
             }
             startLogPump(process)
@@ -114,9 +117,12 @@ class Engine(
                 running = process
                 break
             }
-            lastError = EngineException(
-                "the engine did not answer on 127.0.0.1:$socksPort within ${timeoutMs / 1000} s",
-            )
+            onLog("engine via $label did not become ready on 127.0.0.1:$socksPort")
+            if (lastError == null) {
+                lastError = EngineException(
+                    "the engine did not answer on 127.0.0.1:$socksPort within ${timeoutMs / 1000} s",
+                )
+            }
             stopProcess(process, stopFile)
         }
         val started = running
@@ -200,8 +206,8 @@ class Engine(
 
     fun command(settings: Settings, args: List<String>, timeoutMs: Long = 20_000L): String {
         var lastError: Exception? = null
-        for (binary in resolveBinaries(settings)) {
-            val builder = ProcessBuilder(listOf(binary.absolutePath) + args)
+        for ((label, argv) in resolveLaunches(settings)) {
+            val builder = ProcessBuilder(argv + args)
             builder.directory(store.root)
             builder.environment()["FERROX_CONF_DIR"] = store.configDir.absolutePath
             builder.environment()["FERROX_STATE_DIR"] = store.stateDir.absolutePath
@@ -212,7 +218,10 @@ class Engine(
             val process = try {
                 builder.start()
             } catch (error: Exception) {
-                lastError = error
+                onLog("engine command via $label failed: ${error.message}")
+                if (lastError == null) {
+                    lastError = EngineException("engine via $label: ${error.message}")
+                }
                 continue
             }
             var stdout = ""
@@ -317,20 +326,24 @@ class Engine(
         return ephemeralPort()
     }
 
-    private fun resolveBinaries(settings: Settings): List<File> {
+    private fun resolveLaunches(settings: Settings): List<Pair<String, List<String>>> {
         settings.enginePath?.let { path ->
             val configured = File(path)
             if (!configured.isFile) {
                 throw EngineException("configured engine path $path is not a file")
             }
             if (!configured.canExecute()) runCatching { configured.setExecutable(true, true) }
-            return listOf(configured)
+            return listOf("configured" to listOf(configured.absolutePath))
         }
-        val candidates = mutableListOf<File>()
+        val launches = mutableListOf<Pair<String, List<String>>>()
         val native = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
         if (native.isFile) {
             if (!native.canExecute()) runCatching { native.setExecutable(true, true) }
-            candidates += native
+            launches += "bundled" to listOf(native.absolutePath)
+            val linker = File("/system/bin/linker64")
+            if (linker.isFile) {
+                launches += "bundled via linker64" to listOf(linker.absolutePath, native.absolutePath)
+            }
             val target = File(context.filesDir, "engine/ferrox-app")
             val stale = !target.isFile ||
                 target.length() != native.length() ||
@@ -340,13 +353,15 @@ class Engine(
                 runCatching { native.copyTo(target, overwrite = true) }
                 runCatching { target.setExecutable(true, true) }
             }
-            if (target.isFile && target.canExecute()) candidates += target
+            if (target.isFile && target.canExecute()) {
+                launches += "extracted copy" to listOf(target.absolutePath)
+            }
         }
-        if (candidates.isEmpty()) {
+        if (launches.isEmpty()) {
             throw EngineException(
                 "ferrox-app is missing; run vpn-client/android/scripts/build-engine.sh first",
             )
         }
-        return candidates
+        return launches
     }
 }

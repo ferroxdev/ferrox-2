@@ -43,6 +43,7 @@ class FerroxVpnService : VpnService() {
     private var observing: Job? = null
     private var stopping = false
     private var starting = false
+    private var sawConnected = false
     private var startWatchdog: Job? = null
     private var retryJob: Job? = null
     private var retryAttempts = 0
@@ -118,6 +119,12 @@ class FerroxVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         this.startId = startId
         val action = intent?.action
+        if (starting && tunnel == null) {
+            val current = client.state.value
+            if (current.connection is ConnectionState.Disconnected && !current.restarting) {
+                starting = false
+            }
+        }
         if (action != ACTION_STOP && action != ACTION_RECONNECT && starting) return START_STICKY
         when (action) {
             ACTION_STOP -> {
@@ -338,6 +345,7 @@ class FerroxVpnService : VpnService() {
                 if (state.connection !is ConnectionState.Disconnected) active = true
                 if (state.connection is ConnectionState.Connected) {
                     sawBusy = false
+                    sawConnected = true
                     starting = false
                     startWatchdog?.cancel()
                     startWatchdog = null
@@ -365,7 +373,9 @@ class FerroxVpnService : VpnService() {
                     retryJob = null
                 }
                 if (state.connection is ConnectionState.Failed && !state.restarting) {
-                    if (state.settings.autoReconnect && retryAttempts < MAX_RESTARTS && tunnel != null) {
+                    if ((state.settings.autoReconnect || !sawConnected) &&
+                        retryAttempts < MAX_RESTARTS && tunnel != null
+                    ) {
                         retryAttempts++
                         closeTunnel()
                         starting = false
@@ -481,6 +491,7 @@ class FerroxVpnService : VpnService() {
         if (stopping) return
         stopping = true
         starting = false
+        sawConnected = false
         retryJob?.cancel()
         retryJob = null
         retryAttempts = 0
@@ -498,21 +509,27 @@ class FerroxVpnService : VpnService() {
 
     private fun startForegroundCompat(text: String) {
         val notification = buildNotification(text)
-        val started = runCatching {
-            when {
-                Build.VERSION.SDK_INT >= 34 -> startForeground(
+        val attempts = mutableListOf<() -> Unit>()
+        if (Build.VERSION.SDK_INT >= 34) {
+            attempts += {
+                startForeground(
                     NOTIFICATION_ID,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
                 )
-                Build.VERSION.SDK_INT >= 29 -> startForeground(
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            attempts += {
+                startForeground(
                     NOTIFICATION_ID,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE,
                 )
-                else -> startForeground(NOTIFICATION_ID, notification)
             }
-        }.isSuccess
+        }
+        attempts += { startForeground(NOTIFICATION_ID, notification) }
+        val started = attempts.any { runCatching { it() }.isSuccess }
         if (!started) stopVpn()
     }
 
