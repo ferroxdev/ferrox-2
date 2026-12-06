@@ -1183,7 +1183,7 @@ impl Client {
             })
             .is_some();
         if decoded {
-            if !status.is_some_and(|code| code < 200) {
+            if status.is_none_or(|code| code >= 200) {
                 self.status = status;
             }
         } else {

@@ -433,6 +433,7 @@ impl MasqueOut {
             .is_some_and(|options| options.route().is_some())
     }
 
+    #[cfg(test)]
     fn ensure(&self) -> Result<Arc<Inner>, String> {
         self.ensure_at(Instant::now(), || open(&self.spec, true))
     }
@@ -547,6 +548,7 @@ impl MasqueOut {
         )
     }
 
+    #[cfg(test)]
     fn ensure_at(
         &self,
         now: Instant,
