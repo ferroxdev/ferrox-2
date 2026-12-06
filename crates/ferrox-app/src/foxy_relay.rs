@@ -757,7 +757,7 @@ mod math_order_cost {
     fn candidate_fast(rounds: usize) -> usize {
         let roots = roots();
         let raw = long_url();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             let endpoint = super::candidate(black_box(raw.as_str()), &roots).expect("candidate");
             total = total
@@ -772,7 +772,7 @@ mod math_order_cost {
     fn candidate_old(rounds: usize) -> usize {
         let roots = roots();
         let raw = long_url();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             let endpoint = old_candidate(black_box(raw.as_str()), &roots).expect("old candidate");
             total = total
@@ -787,7 +787,7 @@ mod math_order_cost {
     fn encode_fast(rounds: usize) -> usize {
         let text = long_target();
         let mut out = String::with_capacity(text.len() * 3);
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             out.clear();
             super::encode_into(black_box(text.as_str()), &mut out);
@@ -800,7 +800,7 @@ mod math_order_cost {
     fn encode_old(rounds: usize) -> usize {
         let text = long_target();
         let mut out = String::with_capacity(text.len() * 3);
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             out.clear();
             old_encode_into(black_box(text.as_str()), &mut out);
@@ -813,7 +813,7 @@ mod math_order_cost {
     fn route_fast(rounds: usize) -> usize {
         let host = "vpn.mozilla.org";
         let path = long_route_path();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(usize::from(super::route_of(
                 black_box(host),
@@ -827,7 +827,7 @@ mod math_order_cost {
     fn route_old(rounds: usize) -> usize {
         let host = "vpn.mozilla.org";
         let path = long_route_path();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(usize::from(old_route_of(
                 black_box(host),

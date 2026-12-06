@@ -8652,7 +8652,7 @@ mod query_cost {
     fn query_fast(rounds: usize) -> usize {
         let query = long_query();
         let mut out = String::with_capacity(query.len() * 3);
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             out.clear();
             super::percent_encode_query(black_box(query.as_str()), &mut out);
@@ -8665,7 +8665,7 @@ mod query_cost {
     fn query_old(rounds: usize) -> usize {
         let query = long_query();
         let mut out = String::with_capacity(query.len() * 3);
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             out.clear();
             old_percent_encode_query(black_box(query.as_str()), &mut out);
@@ -8677,7 +8677,7 @@ mod query_cost {
     #[inline(never)]
     fn chunk_fast(rounds: usize) -> usize {
         let body = chunked_body();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total
                 .wrapping_add(super::decode_chunked(black_box(&body)).map_or(0, |body| body.len()));
@@ -8688,7 +8688,7 @@ mod query_cost {
     #[inline(never)]
     fn chunk_old(rounds: usize) -> usize {
         let body = chunked_body();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total
                 .wrapping_add(old_decode_chunked(black_box(&body)).map_or(0, |body| body.len()));

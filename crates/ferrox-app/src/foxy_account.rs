@@ -5336,7 +5336,7 @@ mod math_order_cost {
     #[inline(never)]
     fn code_fast(rounds: usize) -> usize {
         let code = long_code();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
         }
@@ -5346,7 +5346,7 @@ mod math_order_cost {
     #[inline(never)]
     fn code_old(rounds: usize) -> usize {
         let code = long_code();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
         }
@@ -5356,7 +5356,7 @@ mod math_order_cost {
     #[inline(never)]
     fn plain_fast(rounds: usize) -> usize {
         let code = long_code_plain();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
         }
@@ -5366,7 +5366,7 @@ mod math_order_cost {
     #[inline(never)]
     fn plain_old(rounds: usize) -> usize {
         let code = long_code_plain();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
         }
@@ -5376,7 +5376,7 @@ mod math_order_cost {
     #[inline(never)]
     fn identity_fast(rounds: usize) -> usize {
         let email = long_email();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(super::normalize_identity(black_box(email.as_str())).len());
         }
@@ -5386,7 +5386,7 @@ mod math_order_cost {
     #[inline(never)]
     fn identity_old(rounds: usize) -> usize {
         let email = long_email();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(old_normalize_identity(black_box(email.as_str())).len());
         }
@@ -5396,7 +5396,7 @@ mod math_order_cost {
     #[inline(never)]
     fn chunk_fast(rounds: usize) -> usize {
         let line = chunk_line();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(super::chunk_size(black_box(line)).unwrap_or(0));
         }
@@ -5406,7 +5406,7 @@ mod math_order_cost {
     #[inline(never)]
     fn chunk_old(rounds: usize) -> usize {
         let line = chunk_line();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(old_chunk_size(black_box(line)).unwrap_or(0));
         }
@@ -5416,7 +5416,7 @@ mod math_order_cost {
     #[inline(never)]
     fn host_fast(rounds: usize) -> usize {
         let endpoint = port_endpoint();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(endpoint.host_header().len());
         }
@@ -5426,7 +5426,7 @@ mod math_order_cost {
     #[inline(never)]
     fn host_old(rounds: usize) -> usize {
         let endpoint = port_endpoint();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(old_host_header(&endpoint).len());
         }
@@ -5437,7 +5437,7 @@ mod math_order_cost {
     fn url_fast(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(endpoint.url(black_box(path.as_str())).len());
         }
@@ -5448,7 +5448,7 @@ mod math_order_cost {
     fn url_old(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
-        let mut total = 0;
+        let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(old_url(&endpoint, black_box(path.as_str())).len());
         }
