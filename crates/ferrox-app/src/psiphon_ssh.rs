@@ -5808,7 +5808,9 @@ fn percent_encode_query(value: &str, out: &mut String) {
             }
             b' ' => out.push('+'),
             _ => {
-                let _ = write!(out, "%{byte:02X}");
+                out.push('%');
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte >> 4)]));
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte & 0x0f)]));
             }
         }
     }
@@ -5858,6 +5860,24 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+fn chunk_length(line: &str) -> Option<usize> {
+    let size = line.split(';').next().unwrap_or("").trim();
+    if size.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    for byte in size.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => usize::from(byte - b'0'),
+            b'a'..=b'f' => usize::from(byte - b'a') + 10,
+            b'A'..=b'F' => usize::from(byte - b'A') + 10,
+            _ => return usize::from_str_radix(size, 16).ok(),
+        };
+        value = value.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some(value)
+}
+
 fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -5870,9 +5890,7 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "psiphon web api: a chunk size is truncated".to_owned())?;
         let size = std::str::from_utf8(&body[at..line_end])
             .ok()
-            .and_then(|line| {
-                usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).ok()
-            })
+            .and_then(chunk_length)
             .ok_or_else(|| "psiphon web api: a chunk size is malformed".to_owned())?;
         at = line_end + 2;
         if size == 0 {
@@ -8558,5 +8576,141 @@ mod percent_cost {
         assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+    }
+}
+
+#[cfg(test)]
+mod query_cost {
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+
+    fn old_percent_encode_query(value: &str, out: &mut String) {
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(char::from(byte));
+                }
+                b' ' => out.push('+'),
+                _ => {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+        }
+    }
+
+    fn old_chunk_length(line: &str) -> Option<usize> {
+        usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).ok()
+    }
+
+    fn old_decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        loop {
+            let rest = body
+                .get(at..)
+                .ok_or_else(|| "psiphon web api: the chunked body ended early".to_owned())?;
+            let line_end = ferrox_core::foxy::line_end(rest)
+                .map(|offset| at + offset)
+                .ok_or_else(|| "psiphon web api: a chunk size is truncated".to_owned())?;
+            let size = std::str::from_utf8(&body[at..line_end])
+                .ok()
+                .and_then(old_chunk_length)
+                .ok_or_else(|| "psiphon web api: a chunk size is malformed".to_owned())?;
+            at = line_end + 2;
+            if size == 0 {
+                return Ok(out);
+            }
+            let end = at
+                .checked_add(size)
+                .ok_or_else(|| "psiphon web api: a chunk overflows".to_owned())?;
+            let chunk = body
+                .get(at..end)
+                .ok_or_else(|| "psiphon web api: a chunk is truncated".to_owned())?;
+            out.extend_from_slice(chunk);
+            at = end + 2;
+        }
+    }
+
+    fn long_query() -> String {
+        let mut query = String::new();
+        for _ in 0..128 {
+            query.push_str("a b/c%&=");
+        }
+        query
+    }
+
+    fn chunked_body() -> Vec<u8> {
+        let mut body = Vec::new();
+        for _ in 0..1024 {
+            body.extend_from_slice(b"5\r\nhello\r\n");
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        body
+    }
+
+    #[inline(never)]
+    fn query_fast(rounds: usize) -> usize {
+        let query = long_query();
+        let mut out = String::with_capacity(query.len() * 3);
+        let mut total = 0;
+        for _ in 0..rounds {
+            out.clear();
+            super::percent_encode_query(black_box(query.as_str()), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn query_old(rounds: usize) -> usize {
+        let query = long_query();
+        let mut out = String::with_capacity(query.len() * 3);
+        let mut total = 0;
+        for _ in 0..rounds {
+            out.clear();
+            old_percent_encode_query(black_box(query.as_str()), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_fast(rounds: usize) -> usize {
+        let body = chunked_body();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(super::decode_chunked(black_box(&body)).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_old(rounds: usize) -> usize {
+        let body = chunked_body();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(old_decode_chunked(black_box(&body)).map_or(0, |body| body.len()));
+        }
+        total
+    }
+
+    #[test]
+    fn the_query_encode_costs_the_format() {
+        let query = long_query();
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::percent_encode_query(&query, &mut fast);
+        old_percent_encode_query(&query, &mut old);
+        assert_eq!(fast, old);
+        assert_eq!(query_fast(8), query_old(8));
+    }
+
+    #[test]
+    fn the_chunk_decode_costs_the_radix_parse() {
+        let body = chunked_body();
+        assert_eq!(super::decode_chunked(&body), old_decode_chunked(&body));
+        assert_eq!(chunk_fast(8), chunk_old(8));
     }
 }

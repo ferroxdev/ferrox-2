@@ -1675,14 +1675,16 @@ impl MeekHttp {
 
 /// Whether a header is connection-specific and must not cross HTTP/3.
 fn is_hop_by_hop(name: &str) -> bool {
-    match name.len() {
-        4 => name.eq_ignore_ascii_case("host"),
-        7 => name.eq_ignore_ascii_case("upgrade"),
-        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
-        16 => name.eq_ignore_ascii_case("proxy-connection"),
-        17 => name.eq_ignore_ascii_case("transfer-encoding"),
-        _ => false,
-    }
+    [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+    ]
+    .into_iter()
+    .any(|hop| name.eq_ignore_ascii_case(hop))
 }
 
 /// The protocol name the meek cookie reports, with the CDN marker removed.
@@ -2461,78 +2463,5 @@ mod tests {
             cookie_protocol("UNFRONTED-MEEK-HTTPS-OSSH"),
             "UNFRONTED-MEEK-HTTPS-OSSH"
         );
-    }
-}
-
-#[cfg(test)]
-mod math_order_cost {
-    use std::hint::black_box;
-
-    fn old_is_hop_by_hop(name: &str) -> bool {
-        [
-            "connection",
-            "keep-alive",
-            "proxy-connection",
-            "transfer-encoding",
-            "upgrade",
-            "host",
-        ]
-        .into_iter()
-        .any(|hop| name.eq_ignore_ascii_case(hop))
-    }
-
-    fn headers() -> Vec<&'static str> {
-        let mut headers = Vec::new();
-        for _ in 0..64 {
-            headers.push("x-forwarded-for");
-            headers.push("accept-encoding");
-            headers.push("user-agent");
-        }
-        headers.extend([
-            "Host",
-            "Connection",
-            "Keep-Alive",
-            "Proxy-Connection",
-            "Transfer-Encoding",
-            "Upgrade",
-        ]);
-        headers
-    }
-
-    #[inline(never)]
-    fn hop_fast(rounds: usize) -> usize {
-        let headers = headers();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            for header in &headers {
-                total = total.wrapping_add(usize::from(super::is_hop_by_hop(black_box(*header))));
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn hop_old(rounds: usize) -> usize {
-        let headers = headers();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            for header in &headers {
-                total = total.wrapping_add(usize::from(old_is_hop_by_hop(black_box(*header))));
-            }
-        }
-        total
-    }
-
-    #[test]
-    fn the_hop_header_filter_costs_the_length_dispatch() {
-        let headers = headers();
-        for header in &headers {
-            assert_eq!(
-                super::is_hop_by_hop(header),
-                old_is_hop_by_hop(header),
-                "{header}"
-            );
-        }
-        assert_eq!(hop_fast(64), hop_old(64));
     }
 }

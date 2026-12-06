@@ -2,7 +2,9 @@
 
 use crate::foxy_account::Endpoint;
 use crate::json::Json;
+use aho_corasick::AhoCorasick;
 use ferrox_core::foxy::link::FoxyLink;
+use std::sync::OnceLock;
 
 /// The routes `FoxyVPN` relays by default: the account plane, its configuration and the catalogue.
 pub(crate) const ALL_ROUTES: u8 = GUARDIAN | FXA | CONFIG | SERVER_LIST;
@@ -151,25 +153,49 @@ pub(crate) fn request_path(candidate: &Endpoint, target: &str) -> String {
 }
 
 /// The category a host and origin-form path belong to, as a route bit.
+const PATH_NEEDLES: [&str; 5] = [
+    "/api/v1/fpn/",
+    "accounts.firefox.com",
+    "FoxyConfig",
+    "foxy_config",
+    "vpn-serverlist",
+];
+const HOST_NEEDLES: [&str; 3] = ["accounts.firefox.com", "FoxyConfig", "vpn-serverlist"];
+
+fn path_routes() -> &'static AhoCorasick {
+    static ROUTES: OnceLock<AhoCorasick> = OnceLock::new();
+    ROUTES.get_or_init(|| AhoCorasick::new(PATH_NEEDLES).expect("path routes are valid"))
+}
+
+fn host_routes() -> &'static AhoCorasick {
+    static ROUTES: OnceLock<AhoCorasick> = OnceLock::new();
+    ROUTES.get_or_init(|| AhoCorasick::new(HOST_NEEDLES).expect("host routes are valid"))
+}
+
 fn route_of(host: &str, path: &str) -> u8 {
     let hostname = host
         .rsplit_once(':')
         .filter(|(_, port)| port.parse::<u16>().is_ok())
         .map_or(host, |(host, _)| host);
     let mut route = 0;
-    if path.contains("/api/v1/fpn/") {
-        route |= GUARDIAN;
+    for found in path_routes().find_iter(path) {
+        route |= match found.pattern().as_usize() {
+            0 => GUARDIAN,
+            1 => FXA,
+            2 | 3 => CONFIG,
+            4 => SERVER_LIST,
+            _ => 0,
+        };
     }
-    if host.contains("accounts.firefox.com") || path.contains("accounts.firefox.com") {
-        route |= FXA;
+    for found in host_routes().find_iter(host) {
+        route |= match found.pattern().as_usize() {
+            0 => FXA,
+            1 => CONFIG,
+            2 => SERVER_LIST,
+            _ => 0,
+        };
     }
-    if host.contains("FoxyConfig") || path.contains("FoxyConfig") || path.contains("foxy_config") {
-        route |= CONFIG;
-    }
-    if hostname.eq_ignore_ascii_case("firefox.settings.services.mozilla.com")
-        || host.contains("vpn-serverlist")
-        || path.contains("vpn-serverlist")
-    {
+    if hostname.eq_ignore_ascii_case("firefox.settings.services.mozilla.com") {
         route |= SERVER_LIST;
     }
     route
@@ -233,21 +259,12 @@ fn routes(settings: Option<&Json>, link: &FoxyLink) -> u8 {
     }
     let mut routes = 0;
     for name in named {
-        if name.eq_ignore_ascii_case("guardian") {
-            routes |= GUARDIAN;
-        } else if name.eq_ignore_ascii_case("fxa") {
-            routes |= FXA;
-        } else if name.eq_ignore_ascii_case("config") {
-            routes |= CONFIG;
-        } else if name.eq_ignore_ascii_case("server_list")
-            || name.eq_ignore_ascii_case("server-list")
-        {
-            routes |= SERVER_LIST;
-        } else {
-            eprintln!(
-                "foxy: relayedEndpoints names an unknown route {:?}",
-                name.to_ascii_lowercase()
-            );
+        match name.to_ascii_lowercase().as_str() {
+            "guardian" => routes |= GUARDIAN,
+            "fxa" => routes |= FXA,
+            "config" => routes |= CONFIG,
+            "server_list" | "server-list" => routes |= SERVER_LIST,
+            other => eprintln!("foxy: relayedEndpoints names an unknown route {other:?}"),
         }
     }
     if routes == 0 {
@@ -319,22 +336,18 @@ fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &
     if authority.is_empty() || authority.contains('@') {
         return Err("the URL needs a host and no user information");
     }
-    let url = if rest.starts_with('/') {
-        format!("https://{body}")
-    } else if rest.is_empty() {
-        format!("https://{authority}")
-    } else {
-        format!("https://{authority}/{rest}")
-    };
     let base = if rest.starts_with('/') {
         rest.to_owned()
     } else if rest.is_empty() {
         String::new()
     } else {
-        format!("/{rest}")
+        let mut base = String::with_capacity(rest.len() + 1);
+        base.push('/');
+        base.push_str(rest);
+        base
     };
-    let mut endpoint = Endpoint::parse(&url, roots.clone()).ok_or("the URL is not an origin")?;
-    endpoint.base = base;
+    let endpoint = Endpoint::from_authority(authority, base, roots.clone())
+        .ok_or("the URL is not an origin")?;
     if endpoint.port == 0 {
         return Err("port 0 is not a relay");
     }
@@ -685,6 +698,33 @@ mod math_order_cost {
         }
     }
 
+    fn old_route_of(host: &str, path: &str) -> u8 {
+        let hostname = host
+            .rsplit_once(':')
+            .filter(|(_, port)| port.parse::<u16>().is_ok())
+            .map_or(host, |(host, _)| host);
+        let mut route = 0;
+        if path.contains("/api/v1/fpn/") {
+            route |= GUARDIAN;
+        }
+        if host.contains("accounts.firefox.com") || path.contains("accounts.firefox.com") {
+            route |= FXA;
+        }
+        if host.contains("FoxyConfig")
+            || path.contains("FoxyConfig")
+            || path.contains("foxy_config")
+        {
+            route |= CONFIG;
+        }
+        if hostname.eq_ignore_ascii_case("firefox.settings.services.mozilla.com")
+            || host.contains("vpn-serverlist")
+            || path.contains("vpn-serverlist")
+        {
+            route |= SERVER_LIST;
+        }
+        route
+    }
+
     fn long_url() -> String {
         let mut url = String::from("https://relay.example/worker?token=abc&url=x");
         for _ in 0..128 {
@@ -701,11 +741,20 @@ mod math_order_cost {
         target
     }
 
+    fn long_route_path() -> String {
+        let mut path = String::from("/");
+        for _ in 0..512 {
+            path.push_str("segment/");
+        }
+        path.push_str("vpn-serverlist");
+        path
+    }
+
     #[inline(never)]
     fn candidate_fast(rounds: usize) -> usize {
         let roots = roots();
         let raw = long_url();
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             let endpoint = super::candidate(black_box(raw.as_str()), &roots).expect("candidate");
             total = total
@@ -720,7 +769,7 @@ mod math_order_cost {
     fn candidate_old(rounds: usize) -> usize {
         let roots = roots();
         let raw = long_url();
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             let endpoint = old_candidate(black_box(raw.as_str()), &roots).expect("old candidate");
             total = total
@@ -735,7 +784,7 @@ mod math_order_cost {
     fn encode_fast(rounds: usize) -> usize {
         let text = long_target();
         let mut out = String::with_capacity(text.len() * 3);
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             out.clear();
             super::encode_into(black_box(text.as_str()), &mut out);
@@ -748,11 +797,39 @@ mod math_order_cost {
     fn encode_old(rounds: usize) -> usize {
         let text = long_target();
         let mut out = String::with_capacity(text.len() * 3);
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             out.clear();
             old_encode_into(black_box(text.as_str()), &mut out);
             total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn route_fast(rounds: usize) -> usize {
+        let host = "vpn.mozilla.org";
+        let path = long_route_path();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(super::route_of(
+                black_box(host),
+                black_box(path.as_str()),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn route_old(rounds: usize) -> usize {
+        let host = "vpn.mozilla.org";
+        let path = long_route_path();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_route_of(
+                black_box(host),
+                black_box(path.as_str()),
+            )));
         }
         total
     }
@@ -779,5 +856,13 @@ mod math_order_cost {
         old_encode_into(&text, &mut old);
         assert_eq!(fast, old);
         assert_eq!(encode_fast(64), encode_old(64));
+    }
+
+    #[test]
+    fn the_route_costs_the_contains_walk() {
+        let host = "vpn.mozilla.org";
+        let path = long_route_path();
+        assert_eq!(super::route_of(host, &path), old_route_of(host, &path));
+        assert_eq!(route_fast(64), route_old(64));
     }
 }

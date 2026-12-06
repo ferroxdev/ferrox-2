@@ -912,22 +912,13 @@ fn read_head(io: &mut dyn Read, head: &mut Vec<u8>, start: usize) -> Result<usiz
 }
 
 fn status_code(head: &[u8]) -> Option<u16> {
-    let line = head.split(|byte| *byte == b'\n').next()?;
-    let mut at = 0;
-    while at < line.len() && line[at].is_ascii_whitespace() {
-        at += 1;
-    }
-    while at < line.len() && !line[at].is_ascii_whitespace() {
-        at += 1;
-    }
-    while at < line.len() && line[at].is_ascii_whitespace() {
-        at += 1;
-    }
-    let start = at;
-    while at < line.len() && !line[at].is_ascii_whitespace() {
-        at += 1;
-    }
-    let code = &line[start..at];
+    let mut fields = head
+        .split(|byte| *byte == b'\n')
+        .next()?
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    fields.next()?;
+    let code = fields.next()?;
     if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
         return None;
     }
@@ -938,30 +929,13 @@ fn status_code(head: &[u8]) -> Option<u16> {
 
 fn content_length(head: &[u8]) -> Option<usize> {
     let text = std::str::from_utf8(head).ok()?;
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() {
-        let end = bytes[start..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(bytes.len(), |at| start + at);
-        let ended = end < bytes.len();
-        let line_end = if ended && end > start && bytes[end - 1] == b'\r' {
-            end - 1
-        } else {
-            end
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
         };
-        let line = &text[start..line_end];
-        if let Some(colon) = line.find(':') {
-            let name = &line[..colon];
-            if name.len() == 14 && name.eq_ignore_ascii_case("content-length") {
-                return line[colon + 1..].trim().parse().ok();
-            }
+        if name.eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().ok();
         }
-        if !ended {
-            break;
-        }
-        start = end + 1;
     }
     None
 }
@@ -1536,111 +1510,5 @@ mod tests {
         ring.put(10_000_000);
         let stats = ring.stats();
         assert_eq!(stats.deviation, 5_000_000);
-    }
-}
-
-#[cfg(test)]
-mod math_order_cost {
-    use std::hint::black_box;
-
-    fn old_status_code(head: &[u8]) -> Option<u16> {
-        let mut fields = head
-            .split(|byte| *byte == b'\n')
-            .next()?
-            .split(u8::is_ascii_whitespace)
-            .filter(|field| !field.is_empty());
-        fields.next()?;
-        let code = fields.next()?;
-        if code.len() != 3 || !code.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        code.iter().try_fold(0u16, |value, digit| {
-            value.checked_mul(10)?.checked_add(u16::from(*digit - b'0'))
-        })
-    }
-
-    fn head() -> Vec<u8> {
-        let mut head = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n".to_vec();
-        for index in 0..64 {
-            head.extend_from_slice(format!("X-Probe-{index}: value\r\n").as_bytes());
-        }
-        head.extend_from_slice(b"\r\n");
-        head
-    }
-
-    fn old_content_length(head: &[u8]) -> Option<usize> {
-        let text = std::str::from_utf8(head).ok()?;
-        for line in text.lines() {
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("content-length") {
-                return value.trim().parse().ok();
-            }
-        }
-        None
-    }
-
-    fn length_head() -> Vec<u8> {
-        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
-        for index in 0..64 {
-            head.extend_from_slice(format!("X-Probe-{index}: value\r\n").as_bytes());
-        }
-        head.extend_from_slice(b"Content-Length: 1024\r\n\r\n");
-        head
-    }
-
-    #[inline(never)]
-    fn status_fast(rounds: usize) -> usize {
-        let head = head();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::status_code(black_box(&head)).unwrap_or(0) as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn status_old(rounds: usize) -> usize {
-        let head = head();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_status_code(black_box(&head)).unwrap_or(0) as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn length_fast(rounds: usize) -> usize {
-        let head = length_head();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::content_length(black_box(&head)).unwrap_or(0));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn length_old(rounds: usize) -> usize {
-        let head = length_head();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_content_length(black_box(&head)).unwrap_or(0));
-        }
-        total
-    }
-
-    #[test]
-    fn the_observatory_status_costs_the_split() {
-        let head = head();
-        assert_eq!(super::status_code(&head), old_status_code(&head));
-        assert_eq!(status_fast(1024), status_old(1024));
-    }
-
-    #[test]
-    fn the_observatory_length_costs_the_line_walk() {
-        let head = length_head();
-        assert_eq!(super::content_length(&head), old_content_length(&head));
-        assert_eq!(length_fast(128), length_old(128));
     }
 }

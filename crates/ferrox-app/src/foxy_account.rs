@@ -371,21 +371,13 @@ impl Reply {
     #[must_use]
     pub(crate) fn field(&self, name: &str) -> Option<String> {
         let text = String::from_utf8_lossy(&self.body);
-        let wanted = name.as_bytes();
-        let bytes = text.as_bytes();
+        let needle = format!("\"{name}\"");
         let mut from = 0;
         let at = loop {
-            let quote = from + text[from..].find('"')?;
-            let start = quote + 1;
-            let end = start.checked_add(wanted.len())?;
-            if bytes.get(start..end) == Some(wanted) && bytes.get(end) == Some(&b'"') {
-                let after = end + 1;
-                if text[after..].trim_start().starts_with(':') {
-                    break after;
-                }
-                from = after;
-            } else {
-                from = start;
+            let found = text[from..].find(&needle)?;
+            from += found + needle.len();
+            if text[from..].trim_start().starts_with(':') {
+                break from;
             }
         };
         let rest = text[at..].trim_start();
@@ -422,13 +414,9 @@ impl Reply {
 
 /// Go's `net/http` writes `Host` and the framing headers itself and refuses a control byte, so a configured field must not duplicate or split the head.
 fn usable_header(name: &str, value: &str) -> bool {
-    let reserved = match name.len() {
-        4 => name.eq_ignore_ascii_case("host"),
-        10 => name.eq_ignore_ascii_case("connection"),
-        14 => name.eq_ignore_ascii_case("content-length"),
-        17 => name.eq_ignore_ascii_case("transfer-encoding"),
-        _ => false,
-    };
+    let reserved = ["host", "content-length", "transfer-encoding", "connection"]
+        .into_iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved));
     !reserved
         && !name
             .bytes()
@@ -438,7 +426,7 @@ fn usable_header(name: &str, value: &str) -> bool {
 
 /// Cut a configured word at its first control byte so a stray CR or LF cannot end the head early.
 fn head_word(text: &str) -> &str {
-    text.find(['\r', '\n']).map_or(text, |at| &text[..at])
+    text.split(['\r', '\n']).next().unwrap_or("")
 }
 
 /// Place the request line, `Host`, the caller's fields and the declared length of the body that follows.
@@ -580,10 +568,9 @@ pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
 
 /// The status line's code, as the reply head spells it.
 fn status_code(line: &str) -> Option<u16> {
-    let space = line.find(' ')?;
-    let version = &line[..space];
-    let rest = &line[space + 1..];
-    let code = rest.find(' ').map_or(rest, |at| &rest[..at]);
+    let mut parts = line.split(' ');
+    let version = parts.next()?;
+    let code = parts.next()?;
     (version.starts_with("HTTP/1.") && code.len() == 3)
         .then(|| code.parse::<u16>().ok())
         .flatten()
@@ -592,8 +579,24 @@ fn status_code(line: &str) -> Option<u16> {
 /// The size from a chunk line, ignoring any extension the sender appended.
 fn chunk_size(line: &str) -> Result<usize, Failure> {
     let text = line.trim_end_matches(['\r', '\n']);
-    let size = text.split_once(';').map_or(text, |(size, _)| size);
-    usize::from_str_radix(size.trim(), 16).map_err(|_| Failure::Frame)
+    let size = text.split_once(';').map_or(text, |(size, _)| size).trim();
+    if size.is_empty() {
+        return Err(Failure::Frame);
+    }
+    let mut value = 0usize;
+    for byte in size.bytes() {
+        let digit = match byte {
+            b'0'..=b'9' => usize::from(byte - b'0'),
+            b'a'..=b'f' => usize::from(byte - b'a') + 10,
+            b'A'..=b'F' => usize::from(byte - b'A') + 10,
+            _ => return usize::from_str_radix(size, 16).map_err(|_| Failure::Frame),
+        };
+        value = value
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or(Failure::Frame)?;
+    }
+    Ok(value)
 }
 
 /// Whether a response's `Connection` header names `close` as one option.
@@ -863,14 +866,29 @@ impl Endpoint {
     #[must_use]
     pub(crate) fn parse(url: &str, roots: ferrox_core::tls::Anchors) -> Option<Self> {
         let rest = url.strip_prefix("https://")?;
-        let (hostport, path) = match rest.find('/') {
+        let (authority, base) = match rest.find('/') {
             Some(at) => {
                 let path = rest[at..].trim_end_matches('/');
-                (&rest[..at], if path.is_empty() { "/" } else { path })
+                (
+                    &rest[..at],
+                    if path.is_empty() {
+                        "/".to_owned()
+                    } else {
+                        path.to_owned()
+                    },
+                )
             }
-            None => (rest, "/"),
+            None => (rest, "/".to_owned()),
         };
-        let (host, port) = match hostport.strip_prefix('[') {
+        Self::from_authority(authority, base, roots)
+    }
+
+    pub(crate) fn from_authority(
+        authority: &str,
+        base: String,
+        roots: ferrox_core::tls::Anchors,
+    ) -> Option<Self> {
+        let (host, port) = match authority.strip_prefix('[') {
             Some(rest) => {
                 let (host, after) = rest.split_once(']')?;
                 let port = match after {
@@ -879,9 +897,9 @@ impl Endpoint {
                 };
                 (host, port)
             }
-            None => match hostport.rsplit_once(':') {
+            None => match authority.rsplit_once(':') {
                 Some((host, port)) => (host, port.parse().ok()?),
-                None => (hostport, 443),
+                None => (authority, 443),
             },
         };
         if host.is_empty() {
@@ -890,7 +908,7 @@ impl Endpoint {
         Some(Self {
             host: host.to_owned(),
             port,
-            base: path.to_owned(),
+            base,
             // An origin that already is an address is read here, once, so an ask does not build the name and ask the resolver what it means.
             address: edge_peer(host, port),
             roots,
@@ -961,16 +979,22 @@ impl Endpoint {
             return Cow::Borrowed(header);
         }
         if self.host.contains(':') {
-            return Cow::Owned(if self.port == 443 {
-                format!("[{}]", self.host)
-            } else {
-                format!("[{}]:{}", self.host, self.port)
-            });
+            let mut out = String::with_capacity(self.host.len() + 8);
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+            if self.port != 443 {
+                push_port(&mut out, self.port);
+            }
+            return Cow::Owned(out);
         }
         if self.port == 443 {
             Cow::Borrowed(&self.host)
         } else {
-            Cow::Owned(format!("{}:{}", self.host, self.port))
+            let mut out = String::with_capacity(self.host.len() + 6);
+            out.push_str(&self.host);
+            push_port(&mut out, self.port);
+            Cow::Owned(out)
         }
     }
 
@@ -981,10 +1005,7 @@ impl Endpoint {
         if base.is_empty() && path.is_empty() {
             "/".to_owned()
         } else {
-            let mut out = String::with_capacity(base.len() + path.len());
-            out.push_str(base);
-            out.push_str(path);
-            out
+            format!("{base}{path}")
         }
     }
 
@@ -1799,7 +1820,7 @@ fn normalize_identity(email: &str) -> String {
     if email.is_ascii() {
         let mut out = String::with_capacity(email.len());
         for byte in email.bytes() {
-            if !char::from(byte).is_whitespace() {
+            if !is_ascii_padding(byte) {
                 out.push(char::from(byte.to_ascii_lowercase()));
             }
         }
@@ -1816,15 +1837,38 @@ fn normalize_identity(email: &str) -> String {
 #[must_use]
 fn sanitize_code(code: &str) -> String {
     if code.is_ascii() {
+        if !code.bytes().any(is_ascii_padding) {
+            return code.to_owned();
+        }
         let mut out = String::with_capacity(code.len());
         for byte in code.bytes() {
-            if !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            if !is_ascii_padding(byte) {
                 out.push(char::from(byte));
             }
         }
         return out;
     }
     code.chars().filter(|c| !is_padding(*c)).collect()
+}
+
+const fn is_ascii_padding(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+fn push_port(out: &mut String, port: u16) {
+    out.push(':');
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    let mut left = port;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or(""));
 }
 
 /// The Firefox Accounts hosts a password may be sent to: the OAuth origin today, the API origin the older client used, and each as the other's fallback.
@@ -5177,60 +5221,33 @@ mod reply_fields {
 #[cfg(test)]
 mod math_order_cost {
     use super::*;
-    use std::fmt::Write as _;
     use std::hint::black_box;
-
-    fn old_field(reply: &Reply, name: &str) -> Option<String> {
-        let text = String::from_utf8_lossy(&reply.body);
-        let needle = format!("\"{name}\"");
-        let mut from = 0;
-        let at = loop {
-            let found = text[from..].find(&needle)?;
-            from += found + needle.len();
-            if text[from..].trim_start().starts_with(':') {
-                break from;
-            }
-        };
-        let rest = text[at..].trim_start();
-        let rest = rest.strip_prefix(':')?;
-        let rest = rest.trim_start();
-        let value = match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next().unwrap_or_default(),
-            None => rest
-                .trim_start_matches([' ', '\n', '\r', '\t'])
-                .split(|c: char| c == ',' || c == '}' || c.is_whitespace())
-                .next()
-                .unwrap_or_default(),
-        };
-        (!value.is_empty() && value != "null").then(|| value.to_owned())
-    }
-
-    fn old_usable_header(name: &str, value: &str) -> bool {
-        let reserved = ["host", "content-length", "transfer-encoding", "connection"]
-            .into_iter()
-            .any(|reserved| name.eq_ignore_ascii_case(reserved));
-        !reserved
-            && !name
-                .bytes()
-                .chain(value.bytes())
-                .any(|byte| byte == b'\r' || byte == b'\n')
-    }
-
-    fn old_head_word(text: &str) -> &str {
-        text.split(['\r', '\n']).next().unwrap_or("")
-    }
-
-    fn old_status_code(line: &str) -> Option<u16> {
-        let mut parts = line.split(' ');
-        let version = parts.next()?;
-        let code = parts.next()?;
-        (version.starts_with("HTTP/1.") && code.len() == 3)
-            .then(|| code.parse::<u16>().ok())
-            .flatten()
-    }
 
     fn old_sanitize_code(code: &str) -> String {
         code.chars().filter(|c| !super::is_padding(*c)).collect()
+    }
+
+    fn old_normalize_identity(email: &str) -> String {
+        if email.is_ascii() {
+            let mut out = String::with_capacity(email.len());
+            for byte in email.bytes() {
+                if !char::from(byte).is_whitespace() {
+                    out.push(char::from(byte.to_ascii_lowercase()));
+                }
+            }
+            return out;
+        }
+        email
+            .chars()
+            .filter(|c| !super::is_padding(*c))
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    fn old_chunk_size(line: &str) -> Result<usize, Failure> {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let size = text.split_once(';').map_or(text, |(size, _)| size);
+        usize::from_str_radix(size.trim(), 16).map_err(|_| Failure::Frame)
     }
 
     fn old_url(endpoint: &Endpoint, path: &str) -> String {
@@ -5242,25 +5259,22 @@ mod math_order_cost {
         }
     }
 
-    fn body() -> Vec<u8> {
-        let mut body = String::from("{\"a\":1,\"ca\":true,\"expires_at\":1700000000");
-        for index in 0..64 {
-            write!(body, ",\"k{index}\":\"value{index}\"").expect("body");
+    fn old_host_header(endpoint: &Endpoint) -> Cow<'_, str> {
+        if let Some(header) = &endpoint.host_header {
+            return Cow::Borrowed(header);
         }
-        body.push_str(",\"access_token\":\"granted\"}");
-        body.into_bytes()
-    }
-
-    fn headers() -> Vec<(&'static str, String)> {
-        let mut headers = Vec::new();
-        for index in 0..24 {
-            headers.push(("x-ordinary-header", format!("value-{index}")));
+        if endpoint.host.contains(':') {
+            return Cow::Owned(if endpoint.port == 443 {
+                format!("[{}]", endpoint.host)
+            } else {
+                format!("[{}]:{}", endpoint.host, endpoint.port)
+            });
         }
-        headers.push(("Host", "cdn.example".to_owned()));
-        headers.push(("Content-Length", "0".to_owned()));
-        headers.push(("Transfer-Encoding", "chunked".to_owned()));
-        headers.push(("Connection", "close".to_owned()));
-        headers
+        if endpoint.port == 443 {
+            Cow::Borrowed(&endpoint.host)
+        } else {
+            Cow::Owned(format!("{}:{}", endpoint.host, endpoint.port))
+        }
     }
 
     fn long_code() -> String {
@@ -5271,8 +5285,24 @@ mod math_order_cost {
         code
     }
 
-    fn stat_line() -> &'static str {
-        "HTTP/1.1 204 No Content With A Long Enough Reason Phrase To Walk"
+    fn long_code_plain() -> String {
+        let mut code = String::new();
+        for _ in 0..4096 {
+            code.push('4');
+        }
+        code
+    }
+
+    fn long_email() -> String {
+        let mut email = String::new();
+        for _ in 0..512 {
+            email.push_str(" User Name@Example.COM\t");
+        }
+        email
+    }
+
+    fn chunk_line() -> &'static str {
+        "1a2b3c4d5e6f;ext=value\r\n"
     }
 
     fn endpoint() -> Endpoint {
@@ -5287,6 +5317,14 @@ mod math_order_cost {
         .expect("endpoint")
     }
 
+    fn port_endpoint() -> Endpoint {
+        let mut host = String::from("relay");
+        for _ in 0..64 {
+            host.push_str(".example");
+        }
+        Endpoint::parse(&format!("https://{host}:8443/"), Vec::new().into()).expect("endpoint")
+    }
+
     fn url_path() -> String {
         let mut path = String::from("/token?");
         for _ in 0..512 {
@@ -5296,107 +5334,9 @@ mod math_order_cost {
     }
 
     #[inline(never)]
-    fn field_fast(rounds: usize) -> usize {
-        let reply = Reply {
-            status: 200,
-            headers: Vec::new(),
-            body: body(),
-        };
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                reply
-                    .field(black_box("access_token"))
-                    .map_or(0, |value| value.len()),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn field_old(rounds: usize) -> usize {
-        let reply = Reply {
-            status: 200,
-            headers: Vec::new(),
-            body: body(),
-        };
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_field(&reply, black_box("access_token")).map_or(0, |value| value.len()),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn usable_fast(rounds: usize) -> usize {
-        let headers = headers();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            for (name, value) in &headers {
-                total = total.wrapping_add(usize::from(super::usable_header(name, value)));
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn usable_old(rounds: usize) -> usize {
-        let headers = headers();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            for (name, value) in &headers {
-                total = total.wrapping_add(usize::from(old_usable_header(name, value)));
-            }
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn head_fast(rounds: usize) -> usize {
-        let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::head_word(black_box(text)).len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn head_old(rounds: usize) -> usize {
-        let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_head_word(black_box(text)).len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn status_fast(rounds: usize) -> usize {
-        let line = stat_line();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(super::status_code(black_box(line)).unwrap_or(0) as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn status_old(rounds: usize) -> usize {
-        let line = stat_line();
-        let mut total: usize = 0;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_status_code(black_box(line)).unwrap_or(0) as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
     fn code_fast(rounds: usize) -> usize {
         let code = long_code();
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
         }
@@ -5406,9 +5346,89 @@ mod math_order_cost {
     #[inline(never)]
     fn code_old(rounds: usize) -> usize {
         let code = long_code();
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn plain_fast(rounds: usize) -> usize {
+        let code = long_code_plain();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn plain_old(rounds: usize) -> usize {
+        let code = long_code_plain();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn identity_fast(rounds: usize) -> usize {
+        let email = long_email();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::normalize_identity(black_box(email.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn identity_old(rounds: usize) -> usize {
+        let email = long_email();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_normalize_identity(black_box(email.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_fast(rounds: usize) -> usize {
+        let line = chunk_line();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::chunk_size(black_box(line)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_old(rounds: usize) -> usize {
+        let line = chunk_line();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_chunk_size(black_box(line)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn host_fast(rounds: usize) -> usize {
+        let endpoint = port_endpoint();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(endpoint.host_header().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn host_old(rounds: usize) -> usize {
+        let endpoint = port_endpoint();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_host_header(&endpoint).len());
         }
         total
     }
@@ -5417,7 +5437,7 @@ mod math_order_cost {
     fn url_fast(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(endpoint.url(black_box(path.as_str())).len());
         }
@@ -5428,7 +5448,7 @@ mod math_order_cost {
     fn url_old(rounds: usize) -> usize {
         let endpoint = endpoint();
         let path = url_path();
-        let mut total: usize = 0;
+        let mut total = 0;
         for _ in 0..rounds {
             total = total.wrapping_add(old_url(&endpoint, black_box(path.as_str())).len());
         }
@@ -5436,50 +5456,37 @@ mod math_order_cost {
     }
 
     #[test]
-    fn the_reply_field_costs_the_needle() {
-        let reply = Reply {
-            status: 200,
-            headers: Vec::new(),
-            body: body(),
-        };
-        assert_eq!(
-            reply.field("access_token"),
-            old_field(&reply, "access_token")
-        );
-        assert_eq!(field_fast(64), field_old(64));
-    }
-
-    #[test]
-    fn the_header_filter_costs_the_length_dispatch() {
-        let headers = headers();
-        for (name, value) in &headers {
-            assert_eq!(
-                super::usable_header(name, value),
-                old_usable_header(name, value)
-            );
-        }
-        assert_eq!(usable_fast(64), usable_old(64));
-    }
-
-    #[test]
-    fn the_head_word_costs_the_find() {
-        let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert_eq!(super::head_word(text), old_head_word(text));
-        assert_eq!(head_fast(4096), head_old(4096));
-    }
-
-    #[test]
-    fn the_reply_status_costs_the_split() {
-        let line = stat_line();
-        assert_eq!(super::status_code(line), old_status_code(line));
-        assert_eq!(status_fast(1024), status_old(1024));
-    }
-
-    #[test]
     fn the_code_sanitize_costs_the_ascii_fast_path() {
         let code = long_code();
         assert_eq!(super::sanitize_code(&code), old_sanitize_code(&code));
         assert_eq!(code_fast(8), code_old(8));
+        let plain = long_code_plain();
+        assert_eq!(super::sanitize_code(&plain), old_sanitize_code(&plain));
+        assert_eq!(plain_fast(8), plain_old(8));
+    }
+
+    #[test]
+    fn the_identity_costs_the_whitespace_lookup() {
+        let email = long_email();
+        assert_eq!(
+            super::normalize_identity(&email),
+            old_normalize_identity(&email)
+        );
+        assert_eq!(identity_fast(8), identity_old(8));
+    }
+
+    #[test]
+    fn the_chunk_size_costs_the_radix_parse() {
+        let line = chunk_line();
+        assert_eq!(super::chunk_size(line), old_chunk_size(line));
+        assert_eq!(chunk_fast(4096), chunk_old(4096));
+    }
+
+    #[test]
+    fn the_host_header_costs_the_format() {
+        let endpoint = port_endpoint();
+        assert_eq!(endpoint.host_header(), old_host_header(&endpoint));
+        assert_eq!(host_fast(64), host_old(64));
     }
 
     #[test]
