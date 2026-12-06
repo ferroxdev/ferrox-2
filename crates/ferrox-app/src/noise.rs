@@ -152,7 +152,9 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect()
 }
@@ -327,7 +329,7 @@ impl UserData for Plan {
 fn number_value(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => Some(*number),
-        Value::Integer(number) => Some(*number as f64),
+        Value::Integer(number) => i32::try_from(*number).ok().map(f64::from),
         _ => None,
     }
 }
@@ -453,6 +455,10 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     if let Ok(table) = lua.globals().get::<mlua::Table>("string") {
         table.set("dump", Value::Nil)?;
     }
+    sandbox(lua)
+}
+
+fn sandbox(lua: &Lua) -> mlua::Result<()> {
     lua.load(
         r##"
 local real_tostring = tostring
@@ -509,8 +515,7 @@ end
 math.randomseed = nil
 "##,
     )
-    .exec()?;
-    Ok(())
+    .exec()
 }
 
 #[derive(Debug)]
@@ -721,7 +726,7 @@ mod tests {
     #[test]
     fn missing_settings_build_an_empty_stage() {
         let config = parse(None).expect("noise");
-        assert!(config.source.packets("peer").is_empty());
+        assert_eq!(config.source.packets("peer").len(), 0);
     }
 
     #[test]
@@ -870,7 +875,7 @@ end
             "return",
             "function HandleNoise(plan, address)\nplan:Add(\"x\")\nreturn true\nend\n",
         );
-        assert!(packets.is_empty());
+        assert_eq!(packets.len(), 0);
     }
 
     #[test]
@@ -881,7 +886,7 @@ end
             "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").Random(\"4\") end",
             "function HandleNoise(plan, address) require(\"xray.finalmask.noise\").RandomBetween(1, \"2\") end",
         ] {
-            assert!(script_packets("strict", source).is_empty(), "{source}");
+            assert_eq!(script_packets("strict", source).len(), 0, "{source}");
         }
     }
 
@@ -906,7 +911,7 @@ end
         let text = format!(r#"{{"script":{:?}}}"#, path.to_string_lossy().into_owned());
         let config = parse(Some(&json(&text))).expect("noise script");
         assert_eq!(config.source.packets("peer")[0].bytes, b"ok");
-        assert!(config.source.packets("peer").is_empty());
+        assert_eq!(config.source.packets("peer").len(), 0);
         let _ = std::fs::remove_file(&path);
     }
 
