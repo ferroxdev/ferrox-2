@@ -896,7 +896,7 @@ fn authenticate(
     {
         return None;
     }
-    let short_id = std::array::from_fn(|i| plain[8 + i]);
+    let short_id: [u8; 8] = std::array::from_fn(|i| plain[8 + i]);
     let mut short_ok = false;
     for id in &cfg.short_ids {
         let mut diff = 0u8;
