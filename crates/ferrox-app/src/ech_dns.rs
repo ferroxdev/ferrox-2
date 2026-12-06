@@ -303,6 +303,26 @@ fn parse_response(packet: &[u8], id: Option<u16>, name: &str) -> Result<(Vec<u8>
     }
 }
 
+/// Walk the question section, requiring the first question to echo the name, HTTPS type and IN class that was asked; returns the offset just past it.
+fn check_echoed_question(packet: &[u8], name: &str) -> Result<usize, String> {
+    let questions = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if questions == 0 {
+        return Err("ech: DNS response carries no question".to_owned());
+    }
+    let mut at = 12;
+    for index in 0..questions {
+        let echoed = read_name(packet, &mut at)?;
+        let kind = take_u16(packet, &mut at)?;
+        let class = take_u16(packet, &mut at)?;
+        if index == 0
+            && (!echoed.eq_ignore_ascii_case(name) || kind != DNS_HTTPS || class != DNS_CLASS_IN)
+        {
+            return Err("ech: DNS question changed".to_owned());
+        }
+    }
+    Ok(at)
+}
+
 fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, String> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if packet.len() < 12 {
@@ -321,22 +341,8 @@ fn parse_answer(packet: &[u8], id: Option<u16>, name: &str) -> Result<Answer, St
     if flags & 0x000f != 0 {
         return Err(format!("ech: DNS rcode {}", flags & 0x000f));
     }
-    let questions = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
-    if questions == 0 {
-        return Err("ech: DNS response carries no question".to_owned());
-    }
     let answers = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
-    let mut at = 12;
-    for index in 0..questions {
-        let echoed = read_name(packet, &mut at)?;
-        let kind = take_u16(packet, &mut at)?;
-        let class = take_u16(packet, &mut at)?;
-        if index == 0
-            && (!echoed.eq_ignore_ascii_case(name) || kind != DNS_HTTPS || class != DNS_CLASS_IN)
-        {
-            return Err("ech: DNS question changed".to_owned());
-        }
-    }
+    let mut at = check_echoed_question(packet, name)?;
     let mut records = Vec::new();
     for _ in 0..answers {
         let owner = read_name(packet, &mut at)?;

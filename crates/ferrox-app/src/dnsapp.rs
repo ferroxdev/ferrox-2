@@ -2632,9 +2632,8 @@ mod resolver_tests {
         std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             for _ in 0..16 {
-                let (len, peer) = match socket.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(_) => return,
+                let Ok((len, peer)) = socket.recv_from(&mut buf) else {
+                    return;
                 };
                 recorded
                     .lock()
@@ -2674,9 +2673,8 @@ mod resolver_tests {
         std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             for _ in 0..8 {
-                let (len, peer) = match socket.recv_from(&mut buf) {
-                    Ok(pair) => pair,
-                    Err(_) => return,
+                let Ok((len, peer)) = socket.recv_from(&mut buf) else {
+                    return;
                 };
                 let mut at = 12;
                 while buf[at] != 0 {

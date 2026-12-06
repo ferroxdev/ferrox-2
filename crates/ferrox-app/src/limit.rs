@@ -19,7 +19,7 @@ impl Slots {
     }
 
     pub(crate) fn acquire(&self) -> Option<Slot<'_>> {
-        self.try_acquire().then_some(Slot(self))
+        self.try_acquire().then(|| Slot(self))
     }
 
     /// A slot a spawned thread can own: the `Arc` keeps the counter alive past the join.

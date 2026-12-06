@@ -3336,11 +3336,13 @@ impl Handler {
         let response_flow = Arc::clone(&flow);
         let (racer, displaced) = {
             let mut table = self.flows.table();
-            match table.get(&key).map(|flow| flow.isn) {
+            let known = table.get(&key).map(|flow| flow.isn);
+            if known.is_none() && table.len() >= TUN_FLOW_CAP {
+                return Ok(());
+            }
+            match known {
                 Some(isn) if isn == syn_seq => (true, None),
-                Some(_) => (false, table.insert(key, flow)),
-                None if table.len() >= TUN_FLOW_CAP => return Ok(()),
-                None => (false, table.insert(key, flow)),
+                _ => (false, table.insert(key, flow)),
             }
         };
         if racer {
