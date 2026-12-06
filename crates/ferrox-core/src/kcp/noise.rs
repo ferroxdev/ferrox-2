@@ -66,7 +66,7 @@ impl Items {
         Self { items }
     }
 
-    fn build(&self, item: &Item, counter: &AtomicU32) -> Vec<u8> {
+    fn build(item: &Item, counter: &AtomicU32) -> Vec<u8> {
         if !item.segments.is_empty() {
             let mut out = Vec::new();
             for segment in &item.segments {
@@ -146,7 +146,7 @@ impl NoiseSource for Items {
     fn emit(&self, _addr: &str, counter: &AtomicU32, send: &mut dyn FnMut(NoisePacket)) {
         for item in &self.items {
             send(NoisePacket {
-                bytes: self.build(item, counter),
+                bytes: Self::build(item, counter),
                 delay: millis(item.delay.pick().unwrap_or(0)),
             });
         }
