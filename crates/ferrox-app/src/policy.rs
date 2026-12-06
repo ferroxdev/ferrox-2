@@ -201,12 +201,12 @@ fn boolean(value: &Json, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("policy `{key}` is not a boolean"))
 }
 
-/// A timeout is a whole number of seconds in the reference's JSON; zero keeps the default.
+/// A timeout is a whole number of seconds in the reference's JSON; an explicit zero disables it.
 fn seconds(value: &Json, key: &str) -> Result<Option<Duration>, String> {
     let count = value
         .as_u32()
         .ok_or_else(|| format!("policy `{key}` is not a count of seconds"))?;
-    Ok((count > 0).then(|| Duration::from_secs(u64::from(count))))
+    Ok(Some(Duration::from_secs(u64::from(count))))
 }
 
 fn buffer_kib(value: &Json) -> Result<i32, String> {
@@ -283,6 +283,21 @@ mod tests {
         assert!(config.system.inbound_uplink);
         assert!(config.system.outbound_downlink);
         assert!(!config.system.inbound_downlink);
+    }
+
+    #[test]
+    fn an_explicit_zero_timeout_is_preserved() {
+        let _guard = crate::stats::test_lock();
+        let root = crate::json::parse(
+            r#"{"policy":{"levels":{"0":{"handshake":0,"connIdle":0,"uplinkOnly":0,"downlinkOnly":0}}}}"#,
+        )
+        .expect("parses");
+        let config = parse(&root).expect("policy parses");
+        let level = config.levels.get(&0).expect("level zero");
+        assert_eq!(level.handshake, Some(Duration::ZERO));
+        assert_eq!(level.conn_idle, Some(Duration::ZERO));
+        assert_eq!(level.uplink_only, Some(Duration::ZERO));
+        assert_eq!(level.downlink_only, Some(Duration::ZERO));
     }
 
     #[test]
