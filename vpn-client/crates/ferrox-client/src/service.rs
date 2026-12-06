@@ -752,7 +752,7 @@ impl Service {
     fn import_file(&mut self, path: &str) {
         let read = std::fs::File::open(path).and_then(|mut file| {
             let mut text = String::new();
-            file.by_ref()
+            std::io::Read::by_ref(&mut file)
                 .take(10 * 1024 * 1024 + 1)
                 .read_to_string(&mut text)?;
             if text.len() > 10 * 1024 * 1024 {

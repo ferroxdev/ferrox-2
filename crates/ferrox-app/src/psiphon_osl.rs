@@ -27,7 +27,7 @@ impl SlokStore {
             Some(path) => match std::fs::File::open(path).and_then(|mut file| {
                 use std::io::Read as _;
                 let mut text = String::new();
-                file.by_ref()
+                std::io::Read::by_ref(&mut file)
                     .take(16 * 1024 * 1024 + 1)
                     .read_to_string(&mut text)?;
                 if text.len() > 16 * 1024 * 1024 {

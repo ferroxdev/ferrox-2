@@ -2653,7 +2653,7 @@ privileged_lane_pid() {
 # zombie has already exited even though its pid is still visible.
 pid_alive() {
   local pid="$1" state
-  case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
   if kill -0 "$pid" 2>/dev/null; then
     state="$(ps -p "$pid" -o stat= 2>/dev/null || true)"
     case "$state" in

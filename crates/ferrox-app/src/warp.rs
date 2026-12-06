@@ -1497,7 +1497,7 @@ fn backup_corrupt(path: &Path) -> Result<(), String> {
         )
     })?;
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(MAX_IDENTITY_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| {
@@ -1961,7 +1961,7 @@ impl Identity {
             LoadError::Read(format!("warp: cannot read `{}`: {error}", path.display()))
         })?;
         let mut text = String::new();
-        file.by_ref()
+        std::io::Read::by_ref(&mut file)
             .take(MAX_IDENTITY_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|error| {
