@@ -202,13 +202,20 @@ pub(crate) struct Flow {
     replies: Option<Receiver<Msg>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     ended: std::sync::atomic::AtomicBool,
+    gate: Arc<std::sync::Mutex<()>>,
 }
 
 impl Flow {
     /// One bulk `Keep`; the carrier's writer lock keeps concurrent sessions from interleaving and
     /// the whole payload leaves in one vectored write.
     pub(crate) fn send(&self, data: &[u8]) -> bool {
-        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed)
+            || self.ended.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return false;
         }
         self.carrier.keep(self.id, data)
@@ -220,6 +227,10 @@ impl Flow {
     }
 
     pub(crate) fn end_upload(&self) {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.ended.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -996,6 +1007,7 @@ impl Manager {
             replies: Some(replies),
             closed,
             ended: std::sync::atomic::AtomicBool::new(false),
+            gate: Arc::new(std::sync::Mutex::new(())),
         })
     }
 
@@ -1245,6 +1257,7 @@ mod tests {
         let manager = Manager::with_idle(cap, lifetime, idle, move || {
             let (mine, peer) = UnixStream::pair().ok()?;
             let read = mine.try_clone().ok()?;
+            let close = mine.try_clone().ok()?;
             // The peer only has to stay open and drain, so a full socket buffer never parks a writer.
             let mut sink = peer.try_clone().ok()?;
             std::thread::spawn(move || std::io::copy(&mut sink, &mut std::io::sink()));
@@ -1252,7 +1265,9 @@ mod tests {
             Some(Uplink {
                 read: Box::new(read),
                 write: Box::new(mine),
-                close: Arc::new(|| {}),
+                close: Arc::new(move || {
+                    let _ = close.shutdown(std::net::Shutdown::Both);
+                }),
             })
         });
         (manager, peers)
@@ -1279,6 +1294,14 @@ mod tests {
     }
 
     #[test]
+    fn a_tcp_flow_refuses_a_send_after_end_upload() {
+        let (manager, _peers) = pooled(4, LIFETIME);
+        let flow = manager.dial(&target()).expect("a flow");
+        flow.end_upload();
+        assert!(!flow.send(b"late"), "an ended flow writes no Keep");
+    }
+
+    #[test]
     fn a_lifetime_retires_the_carrier_once_its_sessions_are_opened() {
         let (manager, _peers) = pooled(128, 3);
         let _flows: Vec<_> = (0..3)
@@ -1297,7 +1320,7 @@ mod tests {
     fn an_idle_carrier_retires_after_one_window() {
         assert_eq!(IDLE, Duration::from_secs(16), "the reference's tick");
         let idle = Duration::from_millis(50);
-        let (manager, _peers) = pooled_with_idle(4, LIFETIME, idle);
+        let (manager, peers) = pooled_with_idle(4, LIFETIME, idle);
         let flow = manager.dial(&target()).expect("a flow");
         std::thread::sleep(idle * 3);
         assert_eq!(manager.carrier_count(), 1, "a live flow keeps its carrier");
@@ -1307,6 +1330,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(manager.carrier_count(), 0, "the idle carrier retired");
+        let mut peer = peers
+            .lock()
+            .expect("the peer list")
+            .pop()
+            .expect("the retired carrier's peer");
+        peer.set_nonblocking(true).expect("a nonblocking peer");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut byte = [0u8; 64];
+        loop {
+            match peer.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("the peer did not observe EOF: {error}"),
+            }
+        }
         let _fresh = manager.dial(&target()).expect("a fresh carrier");
         assert_eq!(manager.carrier_count(), 1, "the next flow dials anew");
     }

@@ -414,6 +414,8 @@ pub(crate) fn counting() -> (Meter, Arc<Counter>, Arc<Counter>) {
 pub(crate) struct Traffic {
     pub(crate) uplink: i64,
     pub(crate) downlink: i64,
+    pub(crate) uplink_registered: bool,
+    pub(crate) downlink_registered: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -440,8 +442,14 @@ impl Snapshot {
         };
         let row = map.entry(tag.to_owned()).or_default();
         match direction {
-            "uplink" => row.uplink = value,
-            "downlink" => row.downlink = value,
+            "uplink" => {
+                row.uplink = value;
+                row.uplink_registered = true;
+            }
+            "downlink" => {
+                row.downlink = value;
+                row.downlink_registered = true;
+            }
             _ => {}
         }
     }
@@ -615,14 +623,18 @@ mod tests {
             snapshot.inbound.get("in"),
             Some(&Traffic {
                 uplink: 12,
-                downlink: 0
+                downlink: 0,
+                uplink_registered: true,
+                downlink_registered: false
             })
         );
         assert_eq!(
             snapshot.outbound.get("out"),
             Some(&Traffic {
                 uplink: 0,
-                downlink: 7
+                downlink: 7,
+                uplink_registered: false,
+                downlink_registered: true
             })
         );
         clear();

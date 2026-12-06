@@ -74,13 +74,13 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
     if let Some(listener) = listener {
         thread::Builder::new()
             .name("ferrox-metrics".to_owned())
-            .spawn(move || serve(&listener))
+            .spawn(move || serve(&listener, false))
             .map_err(|error| format!("cannot start metrics listener: {error}"))?;
     }
     if let Some((listener, address)) = tagged {
         thread::Builder::new()
             .name("ferrox-metrics-tag".to_owned())
-            .spawn(move || serve(&listener))
+            .spawn(move || serve(&listener, true))
             .map_err(|error| format!("cannot start metrics tag listener: {error}"))?;
         *TAGGED
             .lock()
@@ -127,17 +127,25 @@ fn bind(listen: &str) -> Result<TcpListener, String> {
 
 /// A scrape is short and bounded; a peer past this many concurrent sockets is refused rather than given another thread.
 const METRICS_WORKERS: usize = 8;
+const METRICS_DIRECT: usize = METRICS_WORKERS - 2;
+const METRICS_TAGGED: usize = 2;
 const METRICS_STACK: usize = 128 * 1024;
 const METRICS_IDLE: Duration = Duration::from_secs(5);
-static METRICS_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_WORKERS);
+static METRICS_DIRECT_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_DIRECT);
+static METRICS_TAGGED_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_TAGGED);
 static METRICS_REFUSED: AtomicBool = AtomicBool::new(false);
 
-fn serve(listener: &TcpListener) {
+fn serve(listener: &TcpListener, tagged: bool) {
+    let (slots, limit) = if tagged {
+        (&METRICS_TAGGED_SLOTS, METRICS_TAGGED)
+    } else {
+        (&METRICS_DIRECT_SLOTS, METRICS_DIRECT)
+    };
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let Some(slot) = METRICS_SLOTS.acquire() else {
+        let Some(slot) = slots.acquire() else {
             if !METRICS_REFUSED.swap(true, Ordering::Relaxed) {
-                eprintln!("metrics: {METRICS_WORKERS} scrapes are busy; refusing more");
+                eprintln!("metrics: {limit} scrapes are busy; refusing more");
             }
             continue;
         };
@@ -194,7 +202,17 @@ fn answer(mut stream: TcpStream) {
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    let mut sent = 0;
+    while sent < response.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.write(&response.as_bytes()[sent..]) {
+            Ok(0) | Err(_) => return,
+            Ok(write) => sent += write,
+        }
+    }
 }
 
 /// The reference serves Go's goroutine profile here. This runtime has OS threads, not
@@ -219,31 +237,43 @@ fn expvar() -> String {
     let snapshot = stats::snapshot();
     let mut rows = Vec::new();
     for (tag, traffic) in &snapshot.inbound {
-        rows.push((
-            format!("inbound>>>{tag}>>>traffic>>>uplink"),
-            traffic.uplink,
-        ));
-        rows.push((
-            format!("inbound>>>{tag}>>>traffic>>>downlink"),
-            traffic.downlink,
-        ));
+        if traffic.uplink_registered {
+            rows.push((
+                format!("inbound>>>{tag}>>>traffic>>>uplink"),
+                traffic.uplink,
+            ));
+        }
+        if traffic.downlink_registered {
+            rows.push((
+                format!("inbound>>>{tag}>>>traffic>>>downlink"),
+                traffic.downlink,
+            ));
+        }
     }
     for (tag, traffic) in &snapshot.outbound {
-        rows.push((
-            format!("outbound>>>{tag}>>>traffic>>>uplink"),
-            traffic.uplink,
-        ));
-        rows.push((
-            format!("outbound>>>{tag}>>>traffic>>>downlink"),
-            traffic.downlink,
-        ));
+        if traffic.uplink_registered {
+            rows.push((
+                format!("outbound>>>{tag}>>>traffic>>>uplink"),
+                traffic.uplink,
+            ));
+        }
+        if traffic.downlink_registered {
+            rows.push((
+                format!("outbound>>>{tag}>>>traffic>>>downlink"),
+                traffic.downlink,
+            ));
+        }
     }
     for (email, traffic) in &snapshot.user {
-        rows.push((format!("user>>>{email}>>>traffic>>>uplink"), traffic.uplink));
-        rows.push((
-            format!("user>>>{email}>>>traffic>>>downlink"),
-            traffic.downlink,
-        ));
+        if traffic.uplink_registered {
+            rows.push((format!("user>>>{email}>>>traffic>>>uplink"), traffic.uplink));
+        }
+        if traffic.downlink_registered {
+            rows.push((
+                format!("user>>>{email}>>>traffic>>>downlink"),
+                traffic.downlink,
+            ));
+        }
     }
     for (email, count) in &snapshot.online {
         rows.push((format!("user>>>{email}>>>online"), count.cast_signed()));
@@ -370,10 +400,16 @@ fn traffic_tree(out: &mut String, rows: &std::collections::BTreeMap<String, stat
             out.push(',');
         }
         write_string(out, tag);
-        out.push_str(":{\"uplink\":");
-        out.push_str(&traffic.uplink.to_string());
-        out.push_str(",\"downlink\":");
-        out.push_str(&traffic.downlink.to_string());
+        out.push_str(":{");
+        let mut first = true;
+        if traffic.uplink_registered {
+            field_start(out, &mut first, "uplink");
+            out.push_str(&traffic.uplink.to_string());
+        }
+        if traffic.downlink_registered {
+            field_start(out, &mut first, "downlink");
+            out.push_str(&traffic.downlink.to_string());
+        }
         out.push('}');
     }
     out.push('}');
@@ -383,46 +419,58 @@ fn prometheus() -> String {
     let snapshot = stats::snapshot();
     let mut out = String::new();
     for (tag, traffic) in &snapshot.inbound {
-        let _ = writeln!(
-            out,
-            "ferrox_inbound_traffic_uplink{{tag=\"{}\"}} {}",
-            escape(tag),
-            traffic.uplink
-        );
-        let _ = writeln!(
-            out,
-            "ferrox_inbound_traffic_downlink{{tag=\"{}\"}} {}",
-            escape(tag),
-            traffic.downlink
-        );
+        if traffic.uplink_registered {
+            let _ = writeln!(
+                out,
+                "ferrox_inbound_traffic_uplink{{tag=\"{}\"}} {}",
+                escape(tag),
+                traffic.uplink
+            );
+        }
+        if traffic.downlink_registered {
+            let _ = writeln!(
+                out,
+                "ferrox_inbound_traffic_downlink{{tag=\"{}\"}} {}",
+                escape(tag),
+                traffic.downlink
+            );
+        }
     }
     for (tag, traffic) in &snapshot.outbound {
-        let _ = writeln!(
-            out,
-            "ferrox_outbound_traffic_uplink{{tag=\"{}\"}} {}",
-            escape(tag),
-            traffic.uplink
-        );
-        let _ = writeln!(
-            out,
-            "ferrox_outbound_traffic_downlink{{tag=\"{}\"}} {}",
-            escape(tag),
-            traffic.downlink
-        );
+        if traffic.uplink_registered {
+            let _ = writeln!(
+                out,
+                "ferrox_outbound_traffic_uplink{{tag=\"{}\"}} {}",
+                escape(tag),
+                traffic.uplink
+            );
+        }
+        if traffic.downlink_registered {
+            let _ = writeln!(
+                out,
+                "ferrox_outbound_traffic_downlink{{tag=\"{}\"}} {}",
+                escape(tag),
+                traffic.downlink
+            );
+        }
     }
     for (email, traffic) in &snapshot.user {
-        let _ = writeln!(
-            out,
-            "ferrox_user_traffic_uplink{{email=\"{}\"}} {}",
-            escape(email),
-            traffic.uplink
-        );
-        let _ = writeln!(
-            out,
-            "ferrox_user_traffic_downlink{{email=\"{}\"}} {}",
-            escape(email),
-            traffic.downlink
-        );
+        if traffic.uplink_registered {
+            let _ = writeln!(
+                out,
+                "ferrox_user_traffic_uplink{{email=\"{}\"}} {}",
+                escape(email),
+                traffic.uplink
+            );
+        }
+        if traffic.downlink_registered {
+            let _ = writeln!(
+                out,
+                "ferrox_user_traffic_downlink{{email=\"{}\"}} {}",
+                escape(email),
+                traffic.downlink
+            );
+        }
     }
     for (email, count) in &snapshot.online {
         let _ = writeln!(
@@ -525,6 +573,10 @@ mod tests {
         crate::stats::inbound(Some("in")).read(12);
         let body = prometheus();
         assert!(body.contains(r#"ferrox_inbound_traffic_uplink{tag="in"} 12"#));
+        assert!(
+            !body.contains("ferrox_inbound_traffic_downlink"),
+            "an unregistered direction is absent: {body}"
+        );
         crate::stats::clear();
     }
 
@@ -553,9 +605,7 @@ mod tests {
         crate::stats::inbound(Some("in")).read(12);
         let body = expvar();
         assert!(
-            body.contains(
-                r#""stats":{"inbound":{"in":{"uplink":12,"downlink":0}},"outbound":{},"user":{}}"#
-            ),
+            body.contains(r#""stats":{"inbound":{"in":{"uplink":12}},"outbound":{},"user":{}}"#),
             "{body}"
         );
         assert!(body.ends_with(r#""observatory":null}"#), "{body}");
