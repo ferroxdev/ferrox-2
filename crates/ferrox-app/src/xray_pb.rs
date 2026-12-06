@@ -6807,6 +6807,13 @@ impl<'a> Reader<'a> {
             self.pos += 1;
             return Ok(u64::from(byte));
         }
+        if let Some(&first) = self.buf.get(self.pos)
+            && let Some(&second) = self.buf.get(self.pos + 1)
+            && second & 0x80 == 0
+        {
+            self.pos += 2;
+            return Ok(u64::from(first & 0x7f) | (u64::from(second) << 7));
+        }
         self.varint_long()
     }
 
@@ -13022,5 +13029,38 @@ mod varint_cost {
     fn the_single_byte_varint_costs_the_key() {
         let buf: Vec<u8> = (0..4096).map(|at| (at & 0x7f) as u8).collect();
         assert_eq!(fast(&buf, 4), old(&buf, 4));
+    }
+
+    #[inline(never)]
+    fn two_fast(buf: &[u8], rounds: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..rounds {
+            let mut reader = Reader::new(std::hint::black_box(buf), "probe");
+            while reader.more() {
+                total = total.wrapping_add(reader.varint().expect("a two-byte varint"));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn two_old(buf: &[u8], rounds: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..rounds {
+            let mut reader = Reader::new(std::hint::black_box(buf), "probe");
+            while reader.more() {
+                total = total.wrapping_add(reader.varint_long().expect("a two-byte varint"));
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_two_byte_varint_costs_one_branch() {
+        let buf: Vec<u8> = std::iter::repeat([0x80, 0x01])
+            .take(2048)
+            .flatten()
+            .collect();
+        assert_eq!(two_fast(&buf, 4), two_old(&buf, 4));
     }
 }
