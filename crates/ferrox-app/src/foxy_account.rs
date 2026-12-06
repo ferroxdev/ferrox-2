@@ -371,13 +371,21 @@ impl Reply {
     #[must_use]
     pub(crate) fn field(&self, name: &str) -> Option<String> {
         let text = String::from_utf8_lossy(&self.body);
-        let needle = format!("\"{name}\"");
+        let wanted = name.as_bytes();
+        let bytes = text.as_bytes();
         let mut from = 0;
         let at = loop {
-            let found = text[from..].find(&needle)?;
-            from += found + needle.len();
-            if text[from..].trim_start().starts_with(':') {
-                break from;
+            let quote = from + text[from..].find('"')?;
+            let start = quote + 1;
+            let end = start.checked_add(wanted.len())?;
+            if bytes.get(start..end) == Some(wanted) && bytes.get(end) == Some(&b'"') {
+                let after = end + 1;
+                if text[after..].trim_start().starts_with(':') {
+                    break after;
+                }
+                from = after;
+            } else {
+                from = start;
             }
         };
         let rest = text[at..].trim_start();
@@ -414,9 +422,13 @@ impl Reply {
 
 /// Go's `net/http` writes `Host` and the framing headers itself and refuses a control byte, so a configured field must not duplicate or split the head.
 fn usable_header(name: &str, value: &str) -> bool {
-    let reserved = ["host", "content-length", "transfer-encoding", "connection"]
-        .into_iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved));
+    let reserved = match name.len() {
+        4 => name.eq_ignore_ascii_case("host"),
+        10 => name.eq_ignore_ascii_case("connection"),
+        14 => name.eq_ignore_ascii_case("content-length"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        _ => false,
+    };
     !reserved
         && !name
             .bytes()
@@ -426,7 +438,7 @@ fn usable_header(name: &str, value: &str) -> bool {
 
 /// Cut a configured word at its first control byte so a stray CR or LF cannot end the head early.
 fn head_word(text: &str) -> &str {
-    text.split(['\r', '\n']).next().unwrap_or("")
+    text.find(['\r', '\n']).map_or(text, |at| &text[..at])
 }
 
 /// Place the request line, `Host`, the caller's fields and the declared length of the body that follows.
@@ -568,9 +580,10 @@ pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
 
 /// The status line's code, as the reply head spells it.
 fn status_code(line: &str) -> Option<u16> {
-    let mut parts = line.split(' ');
-    let version = parts.next()?;
-    let code = parts.next()?;
+    let space = line.find(' ')?;
+    let version = &line[..space];
+    let rest = &line[space + 1..];
+    let code = rest.find(' ').map_or(rest, |at| &rest[..at]);
     (version.starts_with("HTTP/1.") && code.len() == 3)
         .then(|| code.parse::<u16>().ok())
         .flatten()
@@ -968,7 +981,10 @@ impl Endpoint {
         if base.is_empty() && path.is_empty() {
             "/".to_owned()
         } else {
-            format!("{base}{path}")
+            let mut out = String::with_capacity(base.len() + path.len());
+            out.push_str(base);
+            out.push_str(path);
+            out
         }
     }
 
@@ -1799,6 +1815,15 @@ fn normalize_identity(email: &str) -> String {
 /// The two-factor code with its padding removed but its case untouched: only the digits reach the edge.
 #[must_use]
 fn sanitize_code(code: &str) -> String {
+    if code.is_ascii() {
+        let mut out = String::with_capacity(code.len());
+        for byte in code.bytes() {
+            if !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+                out.push(char::from(byte));
+            }
+        }
+        return out;
+    }
     code.chars().filter(|c| !is_padding(*c)).collect()
 }
 
@@ -5146,5 +5171,321 @@ mod reply_fields {
             body: br#"{"access_token" : "granted"}"#.to_vec(),
         };
         assert_eq!(reply.field("access_token").as_deref(), Some("granted"));
+    }
+}
+
+#[cfg(test)]
+mod math_order_cost {
+    use super::*;
+    use std::hint::black_box;
+
+    fn old_field(reply: &Reply, name: &str) -> Option<String> {
+        let text = String::from_utf8_lossy(&reply.body);
+        let needle = format!("\"{name}\"");
+        let mut from = 0;
+        let at = loop {
+            let found = text[from..].find(&needle)?;
+            from += found + needle.len();
+            if text[from..].trim_start().starts_with(':') {
+                break from;
+            }
+        };
+        let rest = text[at..].trim_start();
+        let rest = rest.strip_prefix(':')?;
+        let rest = rest.trim_start();
+        let value = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+            None => rest
+                .trim_start_matches([' ', '\n', '\r', '\t'])
+                .split(|c: char| c == ',' || c == '}' || c.is_whitespace())
+                .next()
+                .unwrap_or_default(),
+        };
+        (!value.is_empty() && value != "null").then(|| value.to_owned())
+    }
+
+    fn old_usable_header(name: &str, value: &str) -> bool {
+        let reserved = ["host", "content-length", "transfer-encoding", "connection"]
+            .into_iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        !reserved
+            && !name
+                .bytes()
+                .chain(value.bytes())
+                .any(|byte| byte == b'\r' || byte == b'\n')
+    }
+
+    fn old_head_word(text: &str) -> &str {
+        text.split(['\r', '\n']).next().unwrap_or("")
+    }
+
+    fn old_status_code(line: &str) -> Option<u16> {
+        let mut parts = line.split(' ');
+        let version = parts.next()?;
+        let code = parts.next()?;
+        (version.starts_with("HTTP/1.") && code.len() == 3)
+            .then(|| code.parse::<u16>().ok())
+            .flatten()
+    }
+
+    fn old_sanitize_code(code: &str) -> String {
+        code.chars().filter(|c| !super::is_padding(*c)).collect()
+    }
+
+    fn old_url(endpoint: &Endpoint, path: &str) -> String {
+        let base = endpoint.base.trim_end_matches('/');
+        if base.is_empty() && path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{base}{path}")
+        }
+    }
+
+    fn body() -> Vec<u8> {
+        let mut body = String::from("{\"a\":1,\"ca\":true,\"expires_at\":1700000000");
+        for index in 0..64 {
+            body.push_str(&format!(",\"k{index}\":\"value{index}\""));
+        }
+        body.push_str(",\"access_token\":\"granted\"}");
+        body.into_bytes()
+    }
+
+    fn headers() -> Vec<(&'static str, String)> {
+        let mut headers = Vec::new();
+        for index in 0..24 {
+            headers.push(("x-ordinary-header", format!("value-{index}")));
+        }
+        headers.push(("Host", "cdn.example".to_owned()));
+        headers.push(("Content-Length", "0".to_owned()));
+        headers.push(("Transfer-Encoding", "chunked".to_owned()));
+        headers.push(("Connection", "close".to_owned()));
+        headers
+    }
+
+    fn long_code() -> String {
+        let mut code = String::new();
+        for _ in 0..2048 {
+            code.push_str(" 42\t42\n");
+        }
+        code
+    }
+
+    fn stat_line() -> &'static str {
+        "HTTP/1.1 204 No Content With A Long Enough Reason Phrase To Walk"
+    }
+
+    fn endpoint() -> Endpoint {
+        let mut base = String::from("/oauth");
+        for _ in 0..512 {
+            base.push_str("/segment");
+        }
+        Endpoint::parse(
+            &format!("https://accounts.firefox.com{base}"),
+            Vec::new().into(),
+        )
+        .expect("endpoint")
+    }
+
+    fn url_path() -> String {
+        let mut path = String::from("/token?");
+        for _ in 0..512 {
+            path.push_str("scope=profile&");
+        }
+        path
+    }
+
+    #[inline(never)]
+    fn field_fast(rounds: usize) -> usize {
+        let reply = Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: body(),
+        };
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                reply
+                    .field(black_box("access_token"))
+                    .map_or(0, |value| value.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn field_old(rounds: usize) -> usize {
+        let reply = Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: body(),
+        };
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_field(&reply, black_box("access_token")).map_or(0, |value| value.len()),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn usable_fast(rounds: usize) -> usize {
+        let headers = headers();
+        let mut total = 0;
+        for _ in 0..rounds {
+            for (name, value) in &headers {
+                total = total.wrapping_add(usize::from(super::usable_header(name, value)));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn usable_old(rounds: usize) -> usize {
+        let headers = headers();
+        let mut total = 0;
+        for _ in 0..rounds {
+            for (name, value) in &headers {
+                total = total.wrapping_add(usize::from(old_usable_header(name, value)));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn head_fast(rounds: usize) -> usize {
+        let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::head_word(black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn head_old(rounds: usize) -> usize {
+        let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_head_word(black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_fast(rounds: usize) -> usize {
+        let line = stat_line();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::status_code(black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_old(rounds: usize) -> usize {
+        let line = stat_line();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_status_code(black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn code_fast(rounds: usize) -> usize {
+        let code = long_code();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn code_old(rounds: usize) -> usize {
+        let code = long_code();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn url_fast(rounds: usize) -> usize {
+        let endpoint = endpoint();
+        let path = url_path();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(endpoint.url(black_box(path.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn url_old(rounds: usize) -> usize {
+        let endpoint = endpoint();
+        let path = url_path();
+        let mut total = 0;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_url(&endpoint, black_box(path.as_str())).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_reply_field_costs_the_needle() {
+        let reply = Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: body(),
+        };
+        assert_eq!(
+            reply.field("access_token"),
+            old_field(&reply, "access_token")
+        );
+        assert_eq!(field_fast(64), field_old(64));
+    }
+
+    #[test]
+    fn the_header_filter_costs_the_length_dispatch() {
+        let headers = headers();
+        for (name, value) in &headers {
+            assert_eq!(
+                super::usable_header(name, value),
+                old_usable_header(name, value)
+            );
+        }
+        assert_eq!(usable_fast(64), usable_old(64));
+    }
+
+    #[test]
+    fn the_head_word_costs_the_find() {
+        let text = "GET /path HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(super::head_word(text), old_head_word(text));
+        assert_eq!(head_fast(4096), head_old(4096));
+    }
+
+    #[test]
+    fn the_reply_status_costs_the_split() {
+        let line = stat_line();
+        assert_eq!(super::status_code(line), old_status_code(line));
+        assert_eq!(status_fast(1024), status_old(1024));
+    }
+
+    #[test]
+    fn the_code_sanitize_costs_the_ascii_fast_path() {
+        let code = long_code();
+        assert_eq!(super::sanitize_code(&code), old_sanitize_code(&code));
+        assert_eq!(code_fast(8), code_old(8));
+    }
+
+    #[test]
+    fn the_endpoint_url_costs_the_capacity() {
+        let endpoint = endpoint();
+        let path = url_path();
+        assert_eq!(endpoint.url(&path), old_url(&endpoint, &path));
+        assert_eq!(url_fast(64), url_old(64));
     }
 }
