@@ -74,13 +74,13 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// The MTU is below the mask overhead plus one ACK, or above 65 535 bytes.
+    /// The MTU is below the mask overhead plus one ACK, or above the largest IPv4 UDP payload.
     pub fn validate(&self) -> Result<(), &'static str> {
         let minimum = 21u32.saturating_add(self.mask_overhead());
         if self.mtu < minimum {
             return Err("kcp mtu cannot carry one ack");
         }
-        if self.mtu > 65_535 {
+        if self.mtu > 65_507 {
             return Err("kcp mtu exceeds the datagram limit");
         }
         Ok(())
@@ -212,11 +212,21 @@ mod tests {
         );
         assert!(
             Config {
-                mtu: 65_536,
+                mtu: 65_507,
                 ..Config::default()
             }
             .validate()
-            .is_err()
+            .is_ok(),
+            "the largest IPv4 UDP payload fits"
+        );
+        assert!(
+            Config {
+                mtu: 65_508,
+                ..Config::default()
+            }
+            .validate()
+            .is_err(),
+            "one byte past the IPv4 UDP payload is refused"
         );
     }
 
