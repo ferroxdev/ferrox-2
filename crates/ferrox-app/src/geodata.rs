@@ -1213,7 +1213,9 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
                 return Ok(());
             }
             check_body_status(head)?;
-            answer = Some(read_body(head, body)?);
+            let mut bytes = Vec::new();
+            write_stream_body(head, body, &mut bytes)?;
+            answer = Some(bytes);
             Ok(())
         })?;
         if let Some(location) = redirect {
@@ -1714,6 +1716,7 @@ fn write_stream_body(
     Ok(())
 }
 
+#[cfg(test)]
 fn read_body(head: &ResponseHead, reader: &mut dyn BufRead) -> Result<Vec<u8>, String> {
     let mut source = body_reader(head, reader)?;
     let mut body = Vec::new();
@@ -2551,7 +2554,7 @@ mod tests {
         assert_eq!(body, b"ok");
     }
 
-    fn remote_response(reply: &'static [u8]) -> Result<Vec<u8>, String> {
+    fn remote_response(reply: Vec<u8>) -> Result<Vec<u8>, String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
@@ -2561,7 +2564,7 @@ mod tests {
             stream
                 .read_to_end(&mut request)
                 .expect("the request arrives whole");
-            stream.write_all(reply).expect("replies");
+            stream.write_all(&reply).expect("replies");
         });
         let answer = fetch_remote(&format!("http://127.0.0.1:{port}/rules"));
         server.join().expect("server");
@@ -2571,7 +2574,8 @@ mod tests {
     #[test]
     fn a_partial_remote_response_is_refused() {
         let error = remote_response(
-            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok"
+                .to_vec(),
         )
         .expect_err("partial content is refused");
         assert_eq!(error, "partial content is not the full body");
@@ -2580,10 +2584,34 @@ mod tests {
     #[test]
     fn a_full_body_206_is_still_refused() {
         let error = remote_response(
-            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\n\r\nok"
+                .to_vec(),
         )
         .expect_err("a 206 is refused even when the range covers the whole body");
         assert_eq!(error, "partial content is not the full body");
+    }
+
+    #[test]
+    fn a_remote_fetch_decodes_a_gzipped_body() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"rules").expect("gzip");
+        let gzip = encoder.finish().expect("gzip");
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gzip.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&gzip);
+        let body = remote_response(reply).expect("the gzip body is decoded");
+        assert_eq!(body, b"rules");
+    }
+
+    #[test]
+    fn a_remote_fetch_refuses_an_empty_body() {
+        let error = remote_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())
+            .expect_err("an empty rule set is refused");
+        assert_eq!(error, "empty response body");
     }
 
     #[test]
