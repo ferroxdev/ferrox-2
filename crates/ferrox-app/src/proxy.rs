@@ -85134,7 +85134,7 @@ mod tests {
         assert_eq!(&back, b"ping");
     }
 
-    /// A SOCKS4a name at the wire maximum (255 bytes plus its NUL) reaches the front instead of dying at the reader's buffer edge.
+    /// A `SOCKS4a` name at the wire maximum (255 bytes plus its NUL) reaches the front instead of dying at the reader's buffer edge.
     #[test]
     fn a_socks4a_name_at_the_wire_maximum_reaches_the_front() {
         let echo = echo_loop();

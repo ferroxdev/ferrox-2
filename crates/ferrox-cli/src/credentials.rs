@@ -257,7 +257,7 @@ pub fn login(options: &Options, paths: &Paths) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote, read, same_account, save, unquote};
+    use super::{quote, read, same_account, save, save_email, unquote};
     use crate::paths::Paths;
 
     fn scratch(name: &str) -> std::path::PathBuf {

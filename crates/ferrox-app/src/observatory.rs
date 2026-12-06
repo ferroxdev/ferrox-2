@@ -1358,7 +1358,7 @@ mod tests {
     fn burst_settings_clamp_an_absurd_sampling_count() {
         let settings = BurstSettings::parse(&Json::Obj(vec![(
             "sampling".to_owned(),
-            Json::Num(100000.0),
+            Json::Num(100_000.0),
         )]))
         .expect("parses");
         assert_eq!(settings.samples, 4096);

@@ -2587,7 +2587,10 @@ pid_exe_is() {
   case "$want" in /*) ;; *) return 1 ;; esac
   if [ -e "/proc/$pid/exe" ]; then
     exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
-    [ "$exe" = "$want" ]
+    [ "$exe" = "$want" ] && return 0
+    # A script-form binary runs under its interpreter, with itself as argv[1].
+    set -- $(ps -p "$pid" -ww -o command= 2>/dev/null)
+    [ "$2" = "$want" ]
     return
   fi
   first="$(ps -p "$pid" -ww -o command= 2>/dev/null | awk '{print $1}')"
@@ -2624,8 +2627,8 @@ privileged_lane_pid() {
   local first
   [ -n "$BIN" ] || return 1
   case "$BIN" in /*) ;; *) return 1 ;; esac
-  first="$(sudo_retry ps -p "$1" -ww -o command= 2>/dev/null | awk '{print $1}')"
-  [ "$first" = "$BIN" ]
+  set -- $(sudo_retry ps -p "$1" -ww -o command= 2>/dev/null)
+  [ "$1" = "$BIN" ] || [ "$2" = "$BIN" ]
 }
 
 # `kill -0` answers EPERM for a root-owned lane; `ps` still sees the pid. A
