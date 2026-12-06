@@ -5712,12 +5712,22 @@ impl Assets {
                     .contains_key(path)
             })
         };
-        let path = self
+        let found = self
             .dirs
             .iter()
             .map(|dir| dir.join(file))
-            .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path))
-            .ok_or_else(|| format!("asset `{file}` was not found under the asset directories"))?;
+            .find(|path| candidate_asset(path).is_some() || path.is_file() || shared_has(path));
+        let path = if let Some(path) = found {
+            path
+        } else {
+            #[cfg(not(test))]
+            let staged = crate::geodata::ensure_asset(file, &self.dirs);
+            #[cfg(test)]
+            let staged = Err::<PathBuf, String>("unit tests do not download assets".to_owned());
+            staged.map_err(|error| {
+                format!("asset `{file}` was not found under the asset directories: {error}")
+            })?
+        };
         if let Some(staged) = candidate_asset(&path) {
             // The candidate reads the staged bytes but keys them by the public entry publication will install, so a later pool miss reuses this snapshot.
             if let Some(bytes) = self.files.get(&path) {
@@ -5837,6 +5847,7 @@ pub(crate) fn is_local_asset(file: &str) -> bool {
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn asset_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push = |dir: PathBuf| {
@@ -5852,8 +5863,13 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
     {
         push(parent.clone());
+        push(parent.join("assets"));
         #[cfg(target_os = "macos")]
-        push(parent.join("../Resources"));
+        {
+            // A GUI bundle keeps its payload beside the dylib or in Contents/Resources.
+            push(parent.join("../Resources"));
+            push(parent.join("../Resources/assets"));
+        }
     }
     if let Some(dir) =
         std::env::var_os("xray.location.asset").or_else(|| std::env::var_os("XRAY_LOCATION_ASSET"))
@@ -5872,6 +5888,19 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
                 .join(".local")
                 .join("share")
                 .join("xray"),
+        );
+        push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("ferrox"),
+        );
+        push(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("ferrox")
+                .join("assets"),
         );
         #[cfg(target_os = "macos")]
         {
@@ -5912,9 +5941,15 @@ pub(crate) fn asset_dirs() -> Vec<PathBuf> {
         push(PathBuf::from(dir).join("ferrox"));
     }
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        push(PathBuf::from(dir).join("xray"));
+        let dir = PathBuf::from(dir);
+        push(dir.join("xray"));
+        push(dir.join("ferrox"));
+        push(dir.join("ferrox").join("assets"));
     }
     push(PathBuf::from("."));
+    push(PathBuf::from("assets"));
+    push(PathBuf::from("share").join("ferrox"));
+    push(PathBuf::from("dist"));
     for fallback in [
         "/opt/homebrew/share/xray/",
         "/opt/homebrew/etc/xray/",
@@ -6717,6 +6752,65 @@ mod tests {
         }
         assert_eq!(routing.route(&flow("example.com")), None);
         assert_eq!(routing.route(&flow("one.one.one.one")), None);
+    }
+
+    #[test]
+    fn a_geosite_file_override_still_wins_over_the_builtin_private_set() {
+        let dir = dir();
+        std::fs::write(
+            dir.join("geosite.dat"),
+            geosite("PRIVATE", vec![domain(3, "Custom.Test", &[])]),
+        )
+        .expect("writes");
+        let root = object(vec![(
+            "routing",
+            routing(vec![rule(
+                "direct",
+                vec![("domain", array(vec![text("geosite:private")]))],
+            )]),
+        )]);
+        let routing = Routing::parse_in(&root, vec![dir])
+            .expect("parses")
+            .expect("routing");
+        let flow = |domain| Flow {
+            network: Network::Tcp,
+            domain: Some(domain),
+            ip: None,
+            port: Some(443),
+            source: None,
+            source_port: 0,
+            local: None,
+            local_port: 0,
+            vless_route: 0,
+            inbound_tag: None,
+            protocol: None,
+            user: None,
+            attrs: None,
+            process: None,
+        };
+        assert_eq!(routing.route(&flow("custom.test")), Some("direct"));
+        assert_eq!(
+            routing.route(&flow("localhost")),
+            None,
+            "a downloaded or user private category replaces the built-in set"
+        );
+    }
+
+    #[test]
+    fn asset_dirs_offer_the_working_directory_and_stay_deduplicated() {
+        let dirs = asset_dirs();
+        for wanted in [
+            PathBuf::from("."),
+            PathBuf::from("assets"),
+            PathBuf::from("share").join("ferrox"),
+            PathBuf::from("dist"),
+        ] {
+            assert!(dirs.contains(&wanted), "{wanted:?} missing from {dirs:?}");
+        }
+        let mut unique = dirs.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), dirs.len(), "a directory is offered once");
     }
 
     #[test]

@@ -4058,7 +4058,7 @@ case "$ACTION" in
       # The file is served verbatim, so its ports win over the flags.
       SOCKS_SET=0; HTTP_SET=0; MIXED_SET=0
     else
-      [ -n "$INSTANCE" ] && scan=1
+      scan=1
     fi
     planned="$(plan_ports "$scan")" || die "the lane's ports could not be chosen; nothing was started."
     read -r SOCKS_PORT HTTP_PORT MIXED_PORT <<<"$planned"

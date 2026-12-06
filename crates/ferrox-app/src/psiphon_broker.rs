@@ -549,10 +549,12 @@ impl Client {
         offer_personal_timeout: Duration,
         relay_timeout: Duration,
     ) -> Result<Self, String> {
-        let sni = if front.disable_sni || front.dial.parse::<std::net::IpAddr>().is_ok() {
+        let sni = if front.disable_sni {
             String::new()
-        } else {
+        } else if front.host.is_empty() {
             front.dial.clone()
+        } else {
+            front.host.clone()
         };
         let meek = Meek {
             dial: front.dial.clone(),

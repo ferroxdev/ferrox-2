@@ -486,9 +486,25 @@ impl Service {
                 return;
             }
         };
+        let listeners = crate::front::Listeners {
+            socks: self
+                .store
+                .settings
+                .local_socks_enabled
+                .then_some(self.store.settings.local_socks_port),
+            http: self
+                .store
+                .settings
+                .local_http_enabled
+                .then_some(self.store.settings.local_http_port),
+            mixed: self
+                .store
+                .settings
+                .local_mixed_enabled
+                .then_some(self.store.settings.local_mixed_port),
+        };
         let front = match Front::start(
-            self.store.settings.local_socks_port,
-            self.store.settings.local_http_port,
+            listeners,
             self.store.settings.allow_lan,
             port,
             front_credentials(&self.store.settings),
@@ -502,6 +518,8 @@ impl Service {
         };
         let socks_port = front.socks_port();
         let http_port = front.http_port();
+        let mixed_port = front.mixed_port();
+        let proxy_http = front.proxy_http_port();
         self.meter = Some(front.meter());
         self.last_up = 0;
         self.last_down = 0;
@@ -520,12 +538,22 @@ impl Service {
         self.save();
         self.state = ConnectionState::Connected;
         self.events.emit(Event::State(self.state.clone()));
-        self.events.emit(Event::EngineReady { pid, socks_port });
+        self.events.emit(Event::EngineReady {
+            pid,
+            socks_port,
+            http_port,
+            mixed_port,
+        });
         self.sample();
-        if self.store.settings.system_proxy
-            && let Err(error) = system::enable_proxy(http_port, socks_port)
-        {
-            self.toast(ToastLevel::Warning, format!("system proxy: {error}"));
+        if self.store.settings.system_proxy {
+            if proxy_http == 0 {
+                self.toast(
+                    ToastLevel::Warning,
+                    "system proxy: no HTTP or mixed listener is enabled",
+                );
+            } else if let Err(error) = system::enable_proxy(proxy_http, socks_port) {
+                self.toast(ToastLevel::Warning, format!("system proxy: {error}"));
+            }
         }
         self.log(
             LogLevel::Info,
@@ -919,7 +947,8 @@ impl Service {
             .front
             .as_ref()
             .filter(|_| self.state.is_connected())
-            .map(Front::socks_port);
+            .map(Front::socks_port)
+            .filter(|port| *port != 0);
         let (tx, rx) = mpsc::channel();
         self.latency_results = Some(rx);
         thread::Builder::new()
@@ -954,6 +983,10 @@ impl Service {
         let restart = self.state.is_connected()
             && (previous.local_socks_port != settings.local_socks_port
                 || previous.local_http_port != settings.local_http_port
+                || previous.local_mixed_port != settings.local_mixed_port
+                || previous.local_socks_enabled != settings.local_socks_enabled
+                || previous.local_http_enabled != settings.local_http_enabled
+                || previous.local_mixed_enabled != settings.local_mixed_enabled
                 || previous.engine_socks_port != settings.engine_socks_port
                 || previous.allow_lan != settings.allow_lan
                 || previous.proxy_username != settings.proxy_username
@@ -1041,9 +1074,14 @@ impl Service {
         let Some(front) = &self.front else {
             return;
         };
-        let (http, socks) = (front.http_port(), front.socks_port());
+        let (http, socks) = (front.proxy_http_port(), front.socks_port());
         if self.store.settings.system_proxy {
-            if let Err(error) = system::enable_proxy(http, socks) {
+            if http == 0 {
+                self.toast(
+                    ToastLevel::Warning,
+                    "system proxy: no HTTP or mixed listener is enabled",
+                );
+            } else if let Err(error) = system::enable_proxy(http, socks) {
                 self.toast(ToastLevel::Warning, format!("system proxy: {error}"));
             }
         } else if let Err(error) = system::disable_proxy() {

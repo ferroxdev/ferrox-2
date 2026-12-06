@@ -96,6 +96,8 @@ pub enum Event {
     EngineReady {
         pid: u32,
         socks_port: u16,
+        http_port: u16,
+        mixed_port: u16,
     },
     ConfigValid {
         ok: bool,

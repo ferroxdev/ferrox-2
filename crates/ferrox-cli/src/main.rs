@@ -743,7 +743,15 @@ fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
     let host = front_host(paths, &front);
-    let answer = probe::probe_front(&front, &host, port, probe::trace_timeout());
+    // The listener opens before a slow meek dial ends; retry before calling it dead.
+    let mut answer = probe::probe_front(&front, &host, port, probe::trace_timeout());
+    for _ in 0..2 {
+        if probe::carries_trace(&answer) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        answer = probe::probe_front(&front, &host, port, probe::trace_timeout());
+    }
     if !probe::carries_trace(&answer) {
         if options.outbound == Some(Outbound::Veepn)
             && probe::probe_plain(&front, &host, port, probe::trace_timeout())
@@ -785,6 +793,45 @@ fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
     Flow::Carry
 }
 
+fn psiphon_diagnosis(log: &str, via_upstream: bool, proxy_env: Option<&str>) -> Vec<String> {
+    if log.contains("was not found under the asset directories") {
+        return vec![
+            "diagnosis: a routing rule names geosite.dat or geoip.dat and neither the executable, the asset directories, nor FERROX_ASSET_DIR carried it. Set FERROX_ASSET_DIR to a directory holding the rules, or drop that geosite/geoip rule.".to_owned(),
+        ];
+    }
+    if log.contains("psiphon meek connect")
+        && (log.contains("timed out") || log.contains("deadline"))
+    {
+        let mut lines = vec![
+            "diagnosis: every fronted-meek carrier this lane dialled timed out. The fronts are reachable only through the CDN host that resolves, not the origin IP: check that DNS answers the fronting domain, that no environment proxy intercepts the direct dial, and that --region names a served country.".to_owned(),
+        ];
+        if via_upstream {
+            lines.push(
+                "note: --upstream names a proxy, so the dial deliberately leaves direct; the lines above name which leg timed out.".to_owned(),
+            );
+        } else if let Some(key) = proxy_env {
+            lines.push(format!(
+                "note: {key} is set. Psiphon lanes dial direct unless --upstream names a proxy; unset it for a local no-proxy test."
+            ));
+        }
+        return lines;
+    }
+    if log.contains("no server accepted the tunnel") || log.contains("was not reachable") {
+        return vec![
+            "diagnosis: entries were found but no Psiphon server answered. That is this network reaching the server set: try another --psiphon-region, or a server-entry list captured where the lane already works.".to_owned(),
+        ];
+    }
+    if log.contains("no usable server entries") || log.contains("server list holds no SSH entries")
+    {
+        return vec![
+            "diagnosis: the list yielded no dialable entry. Name one with --psiphon-entries or --psiphon-server-list; the lines above name the fetch or parse failure.".to_owned(),
+        ];
+    }
+    vec![
+        "diagnosis: the Psiphon lane opened no tunnel this probe could use; the lines above are its own notices.".to_owned(),
+    ]
+}
+
 fn diagnose(options: &Options, paths: &Paths) {
     let log = read_tail(&paths.log, 64 * 1024).text;
     if log.trim().is_empty() {
@@ -802,6 +849,20 @@ fn diagnose(options: &Options, paths: &Paths) {
         println!(
             "diagnosis: the plane answered no list this lane can dial; the lines above name the region and the reason."
         );
+    } else if options.outbound == Some(Outbound::Psiphon) {
+        let proxy_env = [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+        .into_iter()
+        .find(|key| std::env::var_os(key).is_some());
+        for line in psiphon_diagnosis(&log, !options.upstream.is_empty(), proxy_env) {
+            println!("{line}");
+        }
     } else if log.contains("handshake with the edge failed") {
         println!(
             "diagnosis: TLS to the edge never completed. That is the network, not the account: chain the dial through a proxy this network does allow:"
@@ -1092,6 +1153,19 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
     }
     let tail = read_tail(&paths.log, 64 * 1024);
     let log = &tail.text;
+    let trouble: Vec<&str> = log
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            ["error", "failed", "timed out", "refused", "denied"]
+                .iter()
+                .any(|needle| lower.contains(needle))
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    for line in trouble.iter().rev().take(2).rev() {
+        println!("last notice: {line}");
+    }
     if let Some(carrier) = log
         .lines()
         .filter_map(|line| line.strip_prefix("foxy: carrier "))
@@ -1418,6 +1492,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_psiphon_asset_miss_names_the_asset_directory() {
+        let lines = psiphon_diagnosis("x was not found under the asset directories", false, None);
+        assert!(lines[0].contains("FERROX_ASSET_DIR"));
+    }
+
+    #[test]
+    fn an_asset_miss_outranks_a_later_timeout_notice() {
+        let lines = psiphon_diagnosis(
+            "was not found under the asset directories; psiphon meek connect timed out",
+            false,
+            Some("ALL_PROXY"),
+        );
+        assert!(lines[0].contains("FERROX_ASSET_DIR"));
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn a_meek_timeout_names_the_proxy_that_would_intercept_it() {
+        let lines = psiphon_diagnosis("psiphon meek connect timed out", false, Some("ALL_PROXY"));
+        assert!(lines.iter().any(|line| line.contains("ALL_PROXY")));
+    }
+
+    #[test]
+    fn an_upstream_dial_does_not_blame_the_environment() {
+        let lines = psiphon_diagnosis("psiphon meek connect deadline", true, Some("ALL_PROXY"));
+        assert!(lines.iter().any(|line| line.contains("--upstream")));
+        assert!(!lines.iter().any(|line| line.contains("ALL_PROXY is set")));
+    }
+
+    #[test]
+    fn a_refused_server_set_points_at_the_region() {
+        let lines = psiphon_diagnosis("no server accepted the tunnel", false, None);
+        assert!(lines[0].contains("--psiphon-region"));
+    }
+
+    #[test]
+    fn an_empty_entry_list_points_at_the_list_option() {
+        let lines = psiphon_diagnosis("server list holds no SSH entries", false, None);
+        assert!(lines[0].contains("--psiphon-entries"));
+    }
+
+    #[test]
+    fn an_unknown_notice_does_not_invent_a_cause() {
+        let lines = psiphon_diagnosis("something new happened", false, None);
+        assert!(lines[0].contains("opened no tunnel this probe could use"));
     }
 
     #[cfg(unix)]
