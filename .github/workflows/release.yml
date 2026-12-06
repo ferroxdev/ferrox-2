@@ -247,9 +247,127 @@ jobs:
           path: ferrox-*.apk
           if-no-files-found: error
 
+  gui:
+    name: gui ${{ matrix.pkg }}
+    needs: [plan, start]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            pkg: x86_64-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            pkg: aarch64-linux-gnu
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            pkg: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: choose the build directory
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "CARGO_TARGET_DIR=C:/t" >> "$GITHUB_ENV"
+            echo "CARGO_HOME=C:/c" >> "$GITHUB_ENV"
+          else
+            echo "CARGO_TARGET_DIR=target" >> "$GITHUB_ENV"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release-gui-${{ matrix.target }}-${{ matrix.os }}
+      - name: install the Slint build libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libegl1-mesa-dev
+      - name: enable long paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force | Out-Null
+      - name: select the Visual Studio LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $roots = @(& $vswhere -all -products * -property installationPath)
+          $llvm = $null
+          foreach ($root in $roots) {
+            $candidate = Join-Path $root 'VC\Tools\Llvm\x64'
+            if (Test-Path "$candidate\bin\clang-cl.exe") { $llvm = $candidate; break }
+          }
+          if (-not $llvm) { throw 'no Visual Studio LLVM installation' }
+          "LLVM_HOME=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LIBCLANG_PATH=$llvm\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$llvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$llvm\bin\clang-cl.exe" --version
+      - name: install the QUIC build tool
+        if: runner.os == 'Windows'
+        shell: bash
+        run: choco install nasm -y --no-progress || { choco list --local-only 2>/dev/null | grep -iq nasm; }
+      - name: build the engine and Slint frontend
+        shell: bash
+        env:
+          RUSTFLAGS: --cfg aes_armv8 --cfg polyval_armv8 ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+        run: |
+          cargo build --locked --release -p ferrox-app --target "${{ matrix.target }}"
+          cargo build --manifest-path vpn-client/Cargo.toml --locked --release -p ferrox-gui-slint --target "${{ matrix.target }}"
+      - name: package
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          NAME: ${{ matrix.pkg }}
+        run: |
+          app="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/ferrox-app"
+          gui="${CARGO_TARGET_DIR:-target}/${{ matrix.target }}/release/ferrox-gui-slint"
+          windows=0
+          if [ -f "$app.exe" ]; then
+            app="$app.exe"
+            gui="$gui.exe"
+            windows=1
+          fi
+          pkg="ferrox-${VERSION#v}-${NAME}-slint"
+          rm -rf "$pkg" && mkdir -p "$pkg"
+          cp "$app" "$gui" "$pkg/"
+          if [ "$windows" = 1 ]; then
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
+              -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+            rm -rf wintun && 7z x wintun.zip -y >/dev/null
+            dll="$(find wintun -path '*/bin/amd64/wintun.dll' -print -quit)"
+            [ -n "$dll" ] || { echo "::error::wintun.zip has no amd64 DLL"; exit 1; }
+            cp "$dll" "$pkg/"
+            rm -rf wintun wintun.zip
+            7z a -tzip "$pkg.zip" "$pkg" >/dev/null
+          else
+            COPYFILE_DISABLE=1 tar --no-xattrs -czf "$pkg.tar.gz" "$pkg"
+          fi
+          rm -rf "$pkg"
+          ls -l ferrox-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-gui-${{ matrix.target }}
+          path: ferrox-*-slint.*
+          if-no-files-found: error
+
   publish:
     name: attach ${{ needs.plan.outputs.version }}
-    needs: [plan, start, build, android]
+    needs: [plan, start, build, android, gui]
     if: always() && needs.start.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
