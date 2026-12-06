@@ -349,13 +349,8 @@ impl Hello {
         let configs = ech::parse_config_list(list).map_err(TlsError::Other)?;
         let mut picked = None;
         for config in configs {
-            let Ok(config) = config else {
-                continue;
-            };
+            let config = config.map_err(TlsError::Other)?;
             if picked.is_some() {
-                continue;
-            }
-            if config.public_key.len() != 32 {
                 continue;
             }
             if config.kem_id != ech::KEM_X25519 || config.has_unknown_mandatory_extension() {
