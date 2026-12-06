@@ -878,7 +878,6 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8) {
                     Ok(Some(_)) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(crate::budgets::RELAY_POLL);
-                        continue;
                     }
                     Ok(None) => break,
                     Err(_) => {
