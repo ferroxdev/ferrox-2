@@ -623,3 +623,19 @@ carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers 
 carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::encrypt_old
 carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::unshift_fast
 carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::unshift_old
+
+# math-deep: keystream in-place SIMD, protobuf and address parse fast paths, and allocation removals.
+carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::apply_fast
+carrier-hysteria  keystream::tests::the_keystream_xor_costs_the_words_it_covers  ferrox_core::keystream::tests::apply_old
+engine-config  xray_pb::varint_cost::the_single_byte_varint_costs_the_key  ferrox_app::xray_pb::varint_cost::fast
+engine-config  xray_pb::varint_cost::the_single_byte_varint_costs_the_key  ferrox_app::xray_pb::varint_cost::old
+http-proxy  conn::parse_target_cost::the_numeric_address_costs_the_parse  ferrox_app::conn::parse_target_cost::fast
+http-proxy  conn::parse_target_cost::the_numeric_address_costs_the_parse  ferrox_app::conn::parse_target_cost::old
+carrier-psiphon  psiphon_dns::random_in_cost::the_v6_host_draws_entropy_once  ferrox_app::psiphon_dns::random_in_cost::fast
+carrier-psiphon  psiphon_dns::random_in_cost::the_v6_host_draws_entropy_once  ferrox_app::psiphon_dns::random_in_cost::old
+dns-outbound  dns::action_cost::the_action_name_costs_its_comparison  ferrox_core::dns::action_cost::fast
+dns-outbound  dns::action_cost::the_action_name_costs_its_comparison  ferrox_core::dns::action_cost::old
+http-proxy  proxy::request_path_cost::the_get_path_costs_the_line_walk  ferrox_app::proxy::request_path_cost::fast
+http-proxy  proxy::request_path_cost::the_get_path_costs_the_line_walk  ferrox_app::proxy::request_path_cost::old
+naive  naive::padding_header_cost::the_padding_header_costs_the_string_it_builds  ferrox_app::naive::padding_header_cost::fast
+naive  naive::padding_header_cost::the_padding_header_costs_the_string_it_builds  ferrox_app::naive::padding_header_cost::old

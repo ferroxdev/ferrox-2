@@ -45195,6 +45195,14 @@ pub(crate) fn request_path(head: &[u8]) -> Option<&str> {
 
 pub(crate) fn request_path_in(text: &str) -> Option<&str> {
     let line = text.split("\r\n").next()?;
+    if line.is_ascii() {
+        let mut parts = line.split_ascii_whitespace();
+        if parts.next()? != "GET" {
+            return None;
+        }
+        let target = parts.next()?;
+        return Some(target.split_once('?').map_or(target, |(base, _)| base));
+    }
     let mut parts = line.split_whitespace();
     if parts.next()? != "GET" {
         return None;
@@ -100234,5 +100242,48 @@ mod direct_tag_cost {
             old_direct_tag(Some(&tag)).as_deref()
         );
         assert_eq!(tag_fast(Some(&tag), 4), tag_old(Some(&tag), 4));
+    }
+}
+
+#[cfg(test)]
+mod request_path_cost {
+    #[inline(never)]
+    fn fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::request_path_in(std::hint::black_box(text)).map_or(0, str::len),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let line = std::hint::black_box(text)
+                .split("\r\n")
+                .next()
+                .unwrap_or("");
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("GET") {
+                if let Some(target) = parts.next() {
+                    total = total.wrapping_add(
+                        target
+                            .split_once('?')
+                            .map_or(target, |(base, _)| base)
+                            .len(),
+                    );
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_get_path_costs_the_line_walk() {
+        let text = "GET /a/long/path?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        assert_eq!(fast(text, 4), old(text, 4));
     }
 }

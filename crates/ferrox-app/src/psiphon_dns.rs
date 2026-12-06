@@ -1058,17 +1058,22 @@ fn random_in(address: IpAddr, prefix: u8) -> IpAddr {
         }
         IpAddr::V6(address) => {
             let mut octets = address.octets();
+            let bytes = if prefix < 128 {
+                crate::psiphon_ssh::random::<16>()
+            } else {
+                [0u8; 16]
+            };
             let mut keep = usize::from(prefix.min(128));
-            for octet in &mut octets {
+            for (index, octet) in octets.iter_mut().enumerate() {
                 if keep >= 8 {
                     keep -= 8;
                 } else if keep > 0 {
                     let host_mask = 0xffu8 >> keep;
                     *octet &= !host_mask;
-                    *octet |= crate::psiphon_ssh::random::<1>()[0] & host_mask;
+                    *octet |= bytes[index] & host_mask;
                     keep = 0;
                 } else {
-                    *octet = crate::psiphon_ssh::random::<1>()[0];
+                    *octet = bytes[index];
                 }
             }
             IpAddr::V6(Ipv6Addr::from(octets))
@@ -2557,5 +2562,68 @@ mod casing_cost {
             bits.next();
         }
         assert_eq!(bits.at + usize::from(bits.bit > 0), label.len().div_ceil(8));
+    }
+}
+
+#[cfg(test)]
+mod random_in_cost {
+    use super::IpAddr;
+    use std::net::Ipv6Addr;
+
+    #[inline(never)]
+    fn fast(address: IpAddr, prefix: u8, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            std::hint::black_box(super::random_in(
+                std::hint::black_box(address),
+                std::hint::black_box(prefix),
+            ));
+            total = total.wrapping_add(1);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(address: IpAddr, prefix: u8, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            std::hint::black_box(old_random_in(
+                std::hint::black_box(address),
+                std::hint::black_box(prefix),
+            ));
+            total = total.wrapping_add(1);
+        }
+        total
+    }
+
+    fn old_random_in(address: IpAddr, prefix: u8) -> IpAddr {
+        let IpAddr::V6(address) = address else {
+            return address;
+        };
+        let mut octets = address.octets();
+        let mut keep = usize::from(prefix.min(128));
+        for octet in &mut octets {
+            if keep >= 8 {
+                keep -= 8;
+            } else if keep > 0 {
+                let host_mask = 0xffu8 >> keep;
+                *octet &= !host_mask;
+                *octet |= crate::psiphon_ssh::random::<1>()[0] & host_mask;
+                keep = 0;
+            } else {
+                *octet = crate::psiphon_ssh::random::<1>()[0];
+            }
+        }
+        IpAddr::V6(Ipv6Addr::from(octets))
+    }
+
+    #[test]
+    fn the_v6_host_draws_entropy_once() {
+        let base: Ipv6Addr = "2001:db8::1".parse().expect("address");
+        assert_eq!(fast(IpAddr::V6(base), 32, 4), old(IpAddr::V6(base), 32, 4));
+        let IpAddr::V6(drawn) = super::random_in(IpAddr::V6(base), 32) else {
+            panic!("the family is kept");
+        };
+        assert_eq!(&drawn.octets()[..4], &base.octets()[..4]);
     }
 }

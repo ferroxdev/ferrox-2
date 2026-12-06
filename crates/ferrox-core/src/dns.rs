@@ -71,13 +71,19 @@ impl Action {
     /// The action a JSON rule's own `action` value names; unknown is a config
     /// error in the reference, not an action this tree guesses.
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.to_ascii_lowercase().as_str() {
-            "direct" => Self::Direct,
-            "drop" => Self::Drop,
-            "return" => Self::Return,
-            "hijack" => Self::Hijack,
-            _ => return None,
-        })
+        if name.eq_ignore_ascii_case("direct") {
+            return Some(Self::Direct);
+        }
+        if name.eq_ignore_ascii_case("drop") {
+            return Some(Self::Drop);
+        }
+        if name.eq_ignore_ascii_case("return") {
+            return Some(Self::Return);
+        }
+        if name.eq_ignore_ascii_case("hijack") {
+            return Some(Self::Hijack);
+        }
+        None
     }
 
     fn applies_by_type(qtype: u16) -> bool {
@@ -1197,5 +1203,44 @@ mod resolver_wire_tests {
         answer[6..8].copy_from_slice(&1u16.to_be_bytes());
         answer.extend_from_slice(&[0, 0, 1, 0, 1]);
         assert!(parse_answer(&answer).is_none());
+    }
+}
+
+#[cfg(test)]
+mod action_cost {
+    use super::Action;
+
+    #[inline(never)]
+    fn fast(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(
+                std::hint::black_box(Action::from_name(std::hint::black_box(name))).is_some(),
+            ));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let action = match std::hint::black_box(name).to_ascii_lowercase().as_str() {
+                "direct" => Some(Action::Direct),
+                "drop" => Some(Action::Drop),
+                "return" => Some(Action::Return),
+                "hijack" => Some(Action::Hijack),
+                _ => None,
+            };
+            total = total.wrapping_add(usize::from(action.is_some()));
+        }
+        total
+    }
+
+    #[test]
+    fn the_action_name_costs_its_comparison() {
+        for name in ["direct", "DROP", "Return", "hijack", "other"] {
+            assert_eq!(fast(name, 4), old(name, 4));
+        }
     }
 }

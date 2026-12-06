@@ -57,14 +57,16 @@ fn random_below(limit: usize) -> usize {
 
 fn padding_header() -> String {
     let len = 30 + random_below(32);
-    let mut out = Vec::with_capacity(len);
+    let mut out = String::with_capacity(len);
     let mut bits = random_u64();
     for _ in 0..16 {
-        out.push(PADDING_ALPHABET[(bits & 15) as usize]);
+        out.push(char::from(PADDING_ALPHABET[(bits & 15) as usize]));
         bits >>= 4;
     }
-    out.resize(len, b'~');
-    String::from_utf8(out).expect("the padding alphabet is ASCII")
+    for _ in 16..len {
+        out.push('~');
+    }
+    out
 }
 
 #[derive(Default)]
@@ -4655,5 +4657,40 @@ mod tests {
         );
         let gzip = crate::json::parse(r#"{"TE": "gzip"}"#).expect("parses");
         assert!(header_pairs(&gzip).is_err());
+    }
+}
+
+#[cfg(test)]
+mod padding_header_cost {
+    #[inline(never)]
+    fn fast(rounds: usize) -> usize {
+        let mut last = 0usize;
+        for _ in 0..rounds {
+            last = std::hint::black_box(super::padding_header()).len();
+        }
+        last
+    }
+
+    #[inline(never)]
+    fn old(rounds: usize) -> usize {
+        let mut last = 0usize;
+        for _ in 0..rounds {
+            let len = 30 + super::random_below(32);
+            let mut out = Vec::with_capacity(len);
+            let mut bits = super::random_u64();
+            for _ in 0..16 {
+                out.push(super::PADDING_ALPHABET[(bits & 15) as usize]);
+                bits >>= 4;
+            }
+            out.resize(len, b'~');
+            last = std::hint::black_box(String::from_utf8(out).expect("ASCII")).len();
+        }
+        last
+    }
+
+    #[test]
+    fn the_padding_header_costs_the_string_it_builds() {
+        assert!((30..62).contains(&fast(4)));
+        assert!((30..62).contains(&old(4)));
     }
 }

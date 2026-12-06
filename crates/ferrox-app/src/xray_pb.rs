@@ -6658,6 +6658,16 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn varint(&mut self) -> Result<u64, String> {
+        if let Some(&byte) = self.buf.get(self.pos) {
+            if byte & 0x80 == 0 {
+                self.pos += 1;
+                return Ok(u64::from(byte));
+            }
+        }
+        self.varint_long()
+    }
+
+    fn varint_long(&mut self) -> Result<u64, String> {
         let mut value = 0u64;
         let mut shift = 0u32;
         loop {
@@ -12680,5 +12690,40 @@ mod header_line_cost {
             format!("{name}: {value}")
         );
         assert_eq!(line_fast(name, value, 4), line_old(name, value, 4));
+    }
+}
+
+#[cfg(test)]
+mod varint_cost {
+    use super::Reader;
+
+    #[inline(never)]
+    fn fast(buf: &[u8], rounds: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..rounds {
+            let mut reader = Reader::new(std::hint::black_box(buf), "probe");
+            while reader.more() {
+                total = total.wrapping_add(reader.varint().expect("a one-byte varint"));
+            }
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn old(buf: &[u8], rounds: usize) -> u64 {
+        let mut total = 0u64;
+        for _ in 0..rounds {
+            let mut reader = Reader::new(std::hint::black_box(buf), "probe");
+            while reader.more() {
+                total = total.wrapping_add(reader.varint_long().expect("a one-byte varint"));
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn the_single_byte_varint_costs_the_key() {
+        let buf: Vec<u8> = (0..4096).map(|at| (at & 0x7f) as u8).collect();
+        assert_eq!(fast(&buf, 4), old(&buf, 4));
     }
 }
