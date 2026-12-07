@@ -1256,10 +1256,10 @@ impl ShadowTlsOut {
         let tap = Tap::new(raw, self.version, self.password.clone());
         let mut session = ferrox_core::tls::connect(&self.tls, tap)
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
-        if let Some(timeout) = self.handshake_timeout {
-            if let Some(deadline) = Instant::now().checked_add(timeout) {
-                session.set_handshake_deadline(deadline);
-            }
+        if let Some(timeout) = self.handshake_timeout
+            && let Some(deadline) = Instant::now().checked_add(timeout)
+        {
+            session.set_handshake_deadline(deadline);
         }
         session
             .handshake()
@@ -2705,8 +2705,9 @@ mod tests {
             }"#,
         )
         .unwrap();
+        let first = &with.get("outbounds").unwrap().as_arr().unwrap()[0];
         assert_eq!(
-            outbound(&with).unwrap().unwrap().handshake_timeout,
+            handshake_timeout(first).unwrap(),
             Some(Duration::from_millis(250))
         );
         let default = crate::json::parse(
@@ -2722,8 +2723,9 @@ mod tests {
             }"#,
         )
         .unwrap();
+        let first = &default.get("outbounds").unwrap().as_arr().unwrap()[0];
         assert_eq!(
-            outbound(&default).unwrap().unwrap().handshake_timeout,
+            handshake_timeout(first).unwrap(),
             Some(DEFAULT_HANDSHAKE_TIMEOUT)
         );
     }
