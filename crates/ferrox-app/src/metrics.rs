@@ -188,9 +188,8 @@ fn answer(mut stream: TcpStream) {
             return;
         }
         match stream.read(&mut request[read..]) {
-            Ok(0) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(0) | Err(_) => return,
             Ok(n) => read += n,
         }
     }
@@ -219,9 +218,8 @@ fn answer(mut stream: TcpStream) {
             return;
         }
         match stream.write(&response.as_bytes()[sent..]) {
-            Ok(0) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(0) | Err(_) => return,
             Ok(write) => sent += write,
         }
     }

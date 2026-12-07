@@ -193,6 +193,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn the_mtu_must_carry_one_ack_and_fit_the_datagram_limit() {
         assert!(Config::default().validate().is_ok());
         assert!(

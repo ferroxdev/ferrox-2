@@ -3424,7 +3424,7 @@ mod tests {
             input: std::io::Cursor::new(input),
             output: Vec::new(),
         };
-        let long = "a".repeat(20_000);
+        let long = "a".repeat(40_000);
         let url = HttpUrl::parse(&format!("https://example.test/{long}")).expect("url");
         request_h2(&url, &mut stream, &mut |head, _| {
             assert_eq!(head.status, 200);
