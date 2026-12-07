@@ -492,7 +492,7 @@ const PUMP_POLL: Duration = Duration::from_millis(500);
 const PUMP_WINDOW: usize = 64 * 1024;
 
 /// How many downlink buffers a lane recycles: a stalled client holds at most one per stream, and the rest return here instead of the allocator.
-const PUMP_BUFFERS: usize = 8;
+const PUMP_BUFFERS: usize = 16;
 
 pub(crate) const SEND_WAIT: Duration = Duration::from_secs(10);
 

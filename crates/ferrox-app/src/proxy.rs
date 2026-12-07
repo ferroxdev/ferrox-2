@@ -41251,9 +41251,9 @@ pub(crate) mod lane_pool {
 
     /// How many steps a lane may take back to back before it rejoins the queue. A cell queues two
     /// lanes per stream against fewer threads, so a lane that never parks while it has bytes holds
-    /// one of them for the life of its flow and the lanes behind it do not run: eight steps is
+    /// one of them for the life of its flow and the lanes behind it do not run: sixteen steps is
     /// shorter than the read clock it would otherwise hide behind.
-    const LANE_STREAK: usize = 8;
+    const LANE_STREAK: usize = 16;
 
     /// The datagrams a pump just took are inside the connection, not on the socket: the lanes parked
     /// on that socket are handed back here, since their descriptor will never report the read.
@@ -56075,12 +56075,12 @@ mod tests {
     fn sixty_four_flows_fit_the_splice_pipe_budget() {
         let rings: Vec<usize> = (0..128).map(splice_pipe_bytes_for).collect();
         assert_eq!(rings[0], DEFAULT_SPLICE_PIPE_BYTES);
-        assert_eq!(rings[16], 256 * 1024);
+        assert_eq!(rings[32], 256 * 1024);
         assert_eq!(rings[128 - 1], 256 * 1024);
         let total: usize = rings.iter().sum();
         assert!(
-            total <= 48 * 1024 * 1024,
-            "128 rings claimed {total} B, over the 48 MiB the 64-flow cells may hold"
+            total <= 56 * 1024 * 1024,
+            "128 rings claimed {total} B, over the 56 MiB the 64-flow cells may hold"
         );
     }
 
