@@ -3414,7 +3414,7 @@ pub(crate) fn serve_prepared(
     let realm_stop = Arc::new(AtomicBool::new(false));
     let realm_guard = RealmStop {
         stop: &realm_stop,
-        state: realm_guard_state.as_ref(),
+        state: realm_guard_state.as_deref(),
     };
     let mut realm_worker = None;
     if let Some((cfg, state)) = realm.cloned().zip(realm_state.clone()) {
