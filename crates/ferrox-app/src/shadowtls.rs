@@ -1145,7 +1145,7 @@ fn dial_handshake(
 fn handle_client(
     client: &Connection,
     config: &ServerConfig,
-    halted: &AtomicBool,
+    halted: &Arc<AtomicBool>,
     route: Option<&Arc<proxy::RouteShared>>,
 ) -> io::Result<()> {
     let first = read_frame(&mut client.try_clone()?)?;
@@ -1271,20 +1271,20 @@ fn copy_until_ccs(
 fn relay_v1(
     client: &Connection,
     upstream: &Connection,
-    halted: &AtomicBool,
+    halted: &Arc<AtomicBool>,
 ) -> io::Result<Vec<u8>> {
     let stop = Arc::new(AtomicBool::new(false));
     let mut upstream_read = upstream.try_clone()?;
     let mut client_write = client.try_clone()?;
     let server_stop = Arc::clone(&stop);
-    let server_halted = halted;
+    let server_halted = Arc::clone(halted);
     let server = std::thread::Builder::new()
         .name("ferrox-shadowtls-v1-server".to_owned())
         .spawn(move || {
             let result = copy_until_ccs(
                 &mut upstream_read,
                 &mut client_write,
-                server_halted,
+                &server_halted,
                 &server_stop,
             );
             if result.is_err() {
