@@ -14257,6 +14257,7 @@ fn retire_bridge_lane(
     None
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_mux_udp_reader(
     session: &Arc<UdpMux>,
     stopped: std::sync::mpsc::Receiver<()>,
@@ -74021,19 +74022,13 @@ mod tests {
         };
         thread::spawn(move || serve_socks_udp_shadowsocks(&relay, &ss, None));
         let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        source
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("timeout");
+        source.connect(relay_addr).expect("the association relay");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         let mut datagram = vec![0u8, 0, 0];
         push_socks_addr(&mut datagram, &target);
         datagram.extend_from_slice(b"ping");
-        source.send_to(&datagram, relay_addr).expect("sends");
-        let mut back = vec![0u8; UDP_BUF];
-        let (n, _) = recv_echo_until(&source, &mut back, Duration::from_secs(60));
-        let (from, payload) = parse_socks_udp(&back[..n]).expect("splits");
+        let from = socks_udp_answer(&source, &datagram, b"ping", "shadowsocks mux");
         assert_eq!(from.port(), echo_port);
-        assert_eq!(payload, b"ping", "the mux frame's datagram echoes");
     }
 
     /// A repeated destination reuses its mux flow: both datagrams reach the echo from one server-side socket, on one session.
