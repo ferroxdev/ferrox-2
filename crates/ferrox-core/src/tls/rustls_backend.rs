@@ -396,7 +396,9 @@ impl rustls::client::danger::ServerCertVerifier for EitherPinned {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if self.spki_pins.holds(end_entity) || certificate_pinned(&self.cert_pins, end_entity) {
+        if (!self.spki_pins.is_empty() && self.spki_pins.holds(end_entity))
+            || certificate_pinned(&self.cert_pins, end_entity)
+        {
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         for intermediate in intermediates {
