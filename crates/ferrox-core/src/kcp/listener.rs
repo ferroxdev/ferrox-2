@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::config::Config;
 use super::hop::{Hop, HopSpec};
+use super::icmp::{Client as IcmpClient, Server as IcmpServer};
 
 /// The room a datagram is received into: the largest a KCP datagram can be.
 const DATAGRAM_MAX: usize = 65_536;
@@ -55,11 +56,13 @@ fn datagram_room() -> Vec<u8> {
     vec![0u8; DATAGRAM_MAX]
 }
 
-/// The socket a client dial sends and reads through: one fixed flow, or a
-/// `udphop` schedule that moves the source and/or destination.
+/// The socket a client dial sends and reads through: one fixed flow, a
+/// `udphop` schedule that moves the source and/or destination, or the `xicmp`
+/// ICMP carrier.
 enum ClientSock {
     Plain(UdpSocket),
     Hop(Arc<Hop>),
+    Icmp(Arc<IcmpClient>),
 }
 
 impl ClientSock {
@@ -67,6 +70,7 @@ impl ClientSock {
         match self {
             Self::Plain(sock) => sock.send(data).map(|_| ()),
             Self::Hop(hop) => hop.send(data).map(|_| ()),
+            Self::Icmp(icmp) => icmp.send(data),
         }
     }
 }
@@ -88,6 +92,7 @@ impl ClientSocket {
         match &self.sock {
             ClientSock::Plain(sock) => sock.recv(buf),
             ClientSock::Hop(hop) => hop.recv(buf, Duration::from_millis(50)).map(|(n, _)| n),
+            ClientSock::Icmp(icmp) => icmp.recv(buf),
         }
     }
 }
@@ -125,20 +130,25 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
     } else {
         "0.0.0.0:0"
     };
-    let sock = match config.hop.as_ref() {
-        Some(spec) if hop_active(spec) => {
-            ClientSock::Hop(Arc::new(Hop::open(spec.clone(), remote, bind)?))
-        }
-        _ => {
-            let sock = UdpSocket::bind(bind)?;
-            sock.connect(remote)?;
-            arm_timeouts(&sock)?;
-            ClientSock::Plain(sock)
+    let sock = if let Some(icmp) = config.icmp.as_ref() {
+        ClientSock::Icmp(Arc::new(IcmpClient::open(icmp, remote.ip())?))
+    } else {
+        match config.hop.as_ref() {
+            Some(spec) if hop_active(spec) => {
+                ClientSock::Hop(Arc::new(Hop::open(spec.clone(), remote, bind)?))
+            }
+            _ => {
+                let sock = UdpSocket::bind(bind)?;
+                sock.connect(remote)?;
+                arm_timeouts(&sock)?;
+                ClientSock::Plain(sock)
+            }
         }
     };
     let local = match &sock {
         ClientSock::Plain(sock) => sock.local_addr()?,
         ClientSock::Hop(hop) => hop.local_addr()?,
+        ClientSock::Icmp(icmp) => icmp.local_addr(),
     };
     let client = Arc::new(ClientSocket {
         sock,
@@ -224,6 +234,7 @@ fn start(
             }
         },
         ClientSock::Hop(hop) => ClientSock::Hop(Arc::clone(hop)),
+        ClientSock::Icmp(icmp) => ClientSock::Icmp(Arc::clone(icmp)),
     };
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
     let noise = config.noise.as_ref().map(|noise| noise.fork());
@@ -308,6 +319,13 @@ pub fn dial_with(
             "kcp dial peer rejected by source filter",
         ));
     }
+    if config.icmp.is_some() {
+        stop.store(true, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "kcp dial over a caller socket cannot ride xicmp",
+        ));
+    }
     let local = sock.local_addr().inspect_err(|_| {
         stop.store(true, Ordering::Relaxed);
     })?;
@@ -354,6 +372,30 @@ pub fn fresh_conversation() -> u16 {
     next_conversation()
 }
 
+/// The socket a listener feeds from: a bound UDP socket, or the `xicmp` server
+/// whose synthetic `fd00::` addresses the session table keys on.
+#[derive(Clone)]
+enum ServerSock {
+    Udp(Arc<UdpSocket>),
+    Icmp(Arc<IcmpServer>),
+}
+
+impl ServerSock {
+    fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Udp(sock) => sock.recv_from(buf),
+            Self::Icmp(icmp) => icmp.recv_from(buf),
+        }
+    }
+
+    fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Udp(sock) => sock.send_to(data, addr),
+            Self::Icmp(icmp) => icmp.send_to(data, addr),
+        }
+    }
+}
+
 pub struct Listener {
     inner: Arc<ListenerInner>,
 }
@@ -370,7 +412,7 @@ struct ListenerInner {
     feed_cv: Condvar,
     addr: SocketAddr,
     #[cfg(test)]
-    sock: Arc<UdpSocket>,
+    sock: ServerSock,
 }
 
 impl std::fmt::Debug for Listener {
@@ -385,7 +427,6 @@ impl Listener {
     }
 
     /// A listener over a socket the caller bound and armed, so an inbound's `sockopt` lands before the port is claimed.
-    #[allow(clippy::too_many_lines)]
     pub fn with_socket(sock: UdpSocket, config: Config) -> io::Result<Self> {
         let local = sock.local_addr()?;
         config
@@ -393,7 +434,18 @@ impl Listener {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         sock.set_nonblocking(false)?;
         arm_timeouts(&sock)?;
-        let sock = Arc::new(sock);
+        Ok(Self::spawn(ServerSock::Udp(Arc::new(sock)), local, config))
+    }
+
+    /// A listener over a `xicmp` server; accepted sessions key on the synthetic
+    /// address a client id maps to, so a reply finds the record it recorded.
+    pub fn with_icmp(icmp: Arc<IcmpServer>, config: Config) -> io::Result<Self> {
+        let local = icmp.local_addr();
+        Ok(Self::spawn(ServerSock::Icmp(icmp), local, config))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn(sock: ServerSock, local: SocketAddr, config: Config) -> Self {
         let inner = Arc::new(ListenerInner {
             sessions: Mutex::new(HashMap::new()),
             ready: Mutex::new(VecDeque::new()),
@@ -406,7 +458,7 @@ impl Listener {
             feed_cv: Condvar::new(),
             addr: local,
             #[cfg(test)]
-            sock: Arc::clone(&sock),
+            sock: sock.clone(),
         });
         let sock_r = sock;
         let weak = Arc::downgrade(&inner);
@@ -454,7 +506,7 @@ impl Listener {
                         if terminates {
                             continue;
                         }
-                        let sock_w = Arc::clone(&sock_r);
+                        let sock_w = sock_r.clone();
                         let noise = inner.config.noise.clone();
                         let writer: Writer = if inner.config.mask.is_empty() && noise.is_none() {
                             Box::new(move |data: &[u8]| sock_w.send_to(data, src).map(|_| ()))
@@ -550,7 +602,7 @@ impl Listener {
                 inner.feed_cv.notify_all();
             }
         });
-        Ok(Self { inner })
+        Self { inner }
     }
 
     #[must_use]
@@ -1170,13 +1222,11 @@ mod tests {
     fn the_listener_arms_a_send_timeout_on_its_socket() {
         let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let listener = Listener::with_socket(sock, Config::default()).expect("listener");
+        let ServerSock::Udp(sock) = &listener.inner.sock else {
+            panic!("with_socket wraps a UDP socket");
+        };
         assert!(
-            listener
-                .inner
-                .sock
-                .write_timeout()
-                .expect("timeout")
-                .is_some(),
+            sock.write_timeout().expect("timeout").is_some(),
             "the feed must not block the shared scheduler on a send"
         );
         listener.close();

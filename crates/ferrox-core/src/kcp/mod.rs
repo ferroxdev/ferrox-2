@@ -1,6 +1,7 @@
 mod config;
 mod connection;
 mod hop;
+mod icmp;
 mod listener;
 mod mask;
 mod noise;
@@ -15,6 +16,7 @@ mod oracle;
 pub use config::Config;
 pub use connection::{ConnError, ConnMetadata, Connection, State};
 pub use hop::{Hop, HopSpec, IpPrefix};
+pub use icmp::{Client as IcmpClient, IcmpConfig, Server as IcmpServer};
 pub use listener::{Listener, dial, dial_with, fresh_conversation};
 pub use mask::{Encoder, HeaderKind, Mask, Spec, SpecError};
 pub use noise::{Item, Items, NoisePacket, NoiseSegment, NoiseSource, NoiseStage, SegmentKind};

@@ -24,6 +24,8 @@ pub struct Config {
     /// The `udphop` schedule a client dial moves its socket and/or destination
     /// on, or `None` for one fixed flow.
     pub hop: Option<HopSpec>,
+    /// The `xicmp` carrier a dial or listener rides instead of a UDP socket.
+    pub icmp: Option<Arc<crate::kcp::icmp::IcmpConfig>>,
     /// The sessions one listener admits before it drops a new conversation.
     pub max_sessions: usize,
 }
@@ -41,6 +43,7 @@ impl Default for Config {
             noise: None,
             filters: Vec::new(),
             hop: None,
+            icmp: None,
             max_sessions: DEFAULT_MAX_SESSIONS,
         }
     }
@@ -58,6 +61,11 @@ impl PartialEq for Config {
             && self.filters == other.filters
             && self.hop == other.hop
             && self.max_sessions == other.max_sessions
+            && match (&self.icmp, &other.icmp) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
             && match (&self.noise, &other.noise) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),

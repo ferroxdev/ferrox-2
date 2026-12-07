@@ -107,7 +107,20 @@ These are rows the matrix marks partial or that code shows are incomplete:
   is refused by name on TCP; checkers are
   `xray_pb::tests::a_udp_noise_mask_decodes_its_items_and_segments` and
   `xray_pb::tests::a_tcp_noise_mask_and_an_out_of_window_noise_are_refused`.
-  Missing xray types: **`xdns`**, **`xicmp`**.
+  `xicmp` ships both roles: unprivileged `dgram` client sockets, raw
+  `ip4:icmp`/`ip6:ipv6-icmp` server sockets (root), `ips` filtering, the
+  eight-byte client id, synthetic `fd00::` server addresses and the `udphop`
+  exclusivity; checkers are
+  `ferrox-core::kcp::icmp::tests::the_echo_request_matches_the_reference_layout`,
+  `ferrox-core::kcp::icmp::tests::the_synthetic_address_is_the_clients_fd00_slot`,
+  `ferrox-app-config::tests::a_xicmp_stage_parses_dgram_and_ips`,
+  `xray_pb::tests::a_udp_xicmp_mask_decodes_dgram_and_ips` and
+  `xray_pb::tests::a_tcp_xicmp_mask_is_refused`.
+  Two divergences are named, not measured: it opens one family when the other
+  cannot where the reference needs both, and it does not read Linux
+  `IP_PKTINFO`, so a multi-homed server replies from the source the kernel
+  picks rather than the address the request arrived on.
+  Missing xray types: **`xdns`**.
   Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
@@ -207,12 +220,15 @@ Each item names the checker that proves it:
 2. **Reconciled: the prose and the protobuf table.** Checker:
    `scripts/check-method-superset.sh`, the `xray_pb.rs` tun tests and the
    `transport_internet.go` removed-feature verdict; no work remains.
-3. **finalmask `xdns`, `xicmp`.** `noise` ships both roles for item lists and Lua
-   scripts (`ferrox-app-noise::tests::a_script_gets_the_plan_and_address`), and
+3. **finalmask `xdns`.** `xicmp` ships both roles, with checkers
+   `ferrox-app-config::tests::a_xicmp_stage_parses_dgram_and_ips` and
+   `xray_pb::tests::a_udp_xicmp_mask_decodes_dgram_and_ips`; `noise` ships both
+   roles for item lists and Lua scripts
+   (`ferrox-app-noise::tests::a_script_gets_the_plan_and_address`), and
    `udphop` ships as a client-only KCP/masque stage; its checker is
    `ferrox-app-config::tests::a_udphop_stage_parses_its_modes_interval_and_destinations`
    plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
-   with reference conformance in CI.
+   with reference conformance in CI. Remaining: `xdns`.
 4. **Reconciled: the `mldsa65` oracle row.** Checker:
    `scripts/check-mldsa65-oracle.sh` and
    `ferrox-core-reality::tests::mldsa65_binding_matches_the_pinned_go_oracle`.

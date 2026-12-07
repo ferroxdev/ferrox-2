@@ -2,11 +2,11 @@
 //! round trip through a fronted-meek entry, and the broker specs it carries.
 
 use crate::json::{self, Json};
+use crate::psiphon_box::{CryptoBox, generate, parse_public, public};
 use crate::psiphon_meek::{self, Meek};
 use crate::psiphon_ssh::{Identity, MAGIC, Proxy, Rc4, SEED_LENGTH, derive_key, random};
-use crypto_box::aead::{Aead, OsRng};
-use crypto_box::{PublicKey, SalsaBox, SecretKey};
 use std::time::Duration;
+use x25519_dalek::StaticSecret;
 
 const MAX_PADDING: usize = 256;
 const MIN_PADDING: usize = SEED_LENGTH;
@@ -162,22 +162,17 @@ fn seal(
     public_key: &str,
     plaintext: &[u8],
     nonce_byte: u8,
-) -> Result<(Vec<u8>, SecretKey), String> {
+) -> Result<(Vec<u8>, StaticSecret), String> {
     let key = ferrox_core::b64::decode(public_key.as_bytes())
         .ok_or_else(|| "psiphon tactics: request key is not base64".to_owned())?;
-    let key = PublicKey::from_slice(&key)
-        .map_err(|_| "psiphon tactics: request key is not 32 bytes".to_owned())?;
-    let mut rng = OsRng;
-    let secret = SecretKey::generate(&mut rng);
-    let ephemeral = secret.public_key();
-    let boxed = SalsaBox::new(&key, &secret);
-    let nonce = nonce(nonce_byte);
+    let key = parse_public(&key)
+        .ok_or_else(|| "psiphon tactics: request key is not 32 bytes".to_owned())?;
+    let secret = generate();
+    let ephemeral = public(&secret);
+    let boxed = CryptoBox::new(&key, &secret);
     let cipher = boxed
-        .encrypt(
-            crypto_box::aead::Nonce::<SalsaBox>::from_slice(&nonce),
-            plaintext,
-        )
-        .map_err(|_| "psiphon tactics: request encryption".to_owned())?;
+        .encrypt(&nonce(nonce_byte), plaintext)
+        .ok_or_else(|| "psiphon tactics: request encryption".to_owned())?;
     let mut payload = Vec::with_capacity(ephemeral.as_bytes().len() + cipher.len());
     payload.extend_from_slice(ephemeral.as_bytes());
     payload.extend_from_slice(&cipher);
@@ -188,22 +183,18 @@ fn seal(
 /// the request.
 fn open(
     public_key: &str,
-    ephemeral: &SecretKey,
+    ephemeral: &StaticSecret,
     ciphertext: &[u8],
     nonce_byte: u8,
 ) -> Result<Vec<u8>, String> {
     let key = ferrox_core::b64::decode(public_key.as_bytes())
         .ok_or_else(|| "psiphon tactics: request key is not base64".to_owned())?;
-    let key = PublicKey::from_slice(&key)
-        .map_err(|_| "psiphon tactics: request key is not 32 bytes".to_owned())?;
-    let boxed = SalsaBox::new(&key, ephemeral);
-    let nonce = nonce(nonce_byte);
+    let key = parse_public(&key)
+        .ok_or_else(|| "psiphon tactics: request key is not 32 bytes".to_owned())?;
+    let boxed = CryptoBox::new(&key, ephemeral);
     boxed
-        .decrypt(
-            crypto_box::aead::Nonce::<SalsaBox>::from_slice(&nonce),
-            ciphertext,
-        )
-        .map_err(|_| "psiphon tactics: response encryption".to_owned())
+        .decrypt(&nonce(nonce_byte), ciphertext)
+        .ok_or_else(|| "psiphon tactics: response encryption".to_owned())
 }
 
 fn nonce(byte: u8) -> [u8; 24] {
@@ -579,24 +570,17 @@ mod tests {
 
     #[test]
     fn a_boxed_request_opens_into_a_boxed_response() {
-        let mut rng = OsRng;
-        let server_secret = SecretKey::generate(&mut rng);
-        let server_public = ferrox_core::b64::encode(server_secret.public_key().as_bytes());
+        let server_secret = generate();
+        let server_public = ferrox_core::b64::encode(public(&server_secret).as_bytes());
         let (request, client_secret) = seal(&server_public, b"hello", REQUEST_NONCE).expect("seal");
-        let client_public = PublicKey::from_slice(&request[..32]).expect("ephemeral");
-        let server_box = SalsaBox::new(&client_public, &server_secret);
+        let client_public = parse_public(&request[..32]).expect("ephemeral");
+        let server_box = CryptoBox::new(&client_public, &server_secret);
         let plain = server_box
-            .decrypt(
-                crypto_box::aead::Nonce::<SalsaBox>::from_slice(&nonce(REQUEST_NONCE)),
-                &request[32..],
-            )
+            .decrypt(&nonce(REQUEST_NONCE), &request[32..])
             .expect("request opens");
         assert_eq!(plain, b"hello");
         let response = server_box
-            .encrypt(
-                crypto_box::aead::Nonce::<SalsaBox>::from_slice(&nonce(RESPONSE_NONCE)),
-                &b"world"[..],
-            )
+            .encrypt(&nonce(RESPONSE_NONCE), b"world")
             .expect("response seals");
         assert_eq!(
             open(&server_public, &client_secret, &response, RESPONSE_NONCE).expect("open"),

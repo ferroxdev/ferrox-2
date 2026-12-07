@@ -1839,6 +1839,7 @@ pub(crate) fn kcp_config(settings: Option<&Json>) -> Option<ferrox_core::kcp::Co
         noise: base.noise,
         filters: base.filters,
         hop: base.hop,
+        icmp: base.icmp,
         max_sessions,
     })
 }
@@ -2401,6 +2402,7 @@ fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
     config.noise = chain.noise;
     config.filters = chain.filters;
     config.hop = chain.hop;
+    config.icmp = chain.icmp;
     if config.validate_shape().is_err() {
         return Carrier::Unknown {
             network: network.to_owned(),
@@ -2421,9 +2423,11 @@ pub(crate) struct KcpMask {
     pub(crate) mask: ferrox_core::kcp::Mask,
     pub(crate) filters: Vec<ferrox_core::finalmask::SourceFilter>,
     pub(crate) hop: Option<ferrox_core::kcp::HopSpec>,
+    pub(crate) icmp: Option<Arc<ferrox_core::kcp::IcmpConfig>>,
     pub(crate) noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
     use ferrox_core::kcp::{Mask, Spec};
 
@@ -2436,12 +2440,14 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
             mask: Mask::default(),
             filters: Vec::new(),
             hop: None,
+            icmp: None,
             noise: None,
         });
     };
     let mut stages = Vec::with_capacity(udp.len());
     let mut filters = Vec::new();
     let mut hop = None;
+    let mut icmp = None;
     for entry in udp {
         let conf = entry.get("settings");
         match entry
@@ -2455,10 +2461,16 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
             }
             Some("salamander") => stages.push(salamander_stage(conf)?),
             Some("udphop") => {
-                if hop.is_some() {
+                if hop.is_some() || icmp.is_some() {
                     return None;
                 }
                 hop = Some(udphop_spec(conf)?);
+            }
+            Some("xicmp") => {
+                if icmp.is_some() || hop.is_some() {
+                    return None;
+                }
+                icmp = Some(Arc::new(xicmp_config(conf)?));
             }
             Some("filter") => {
                 if let Some(stage) = source_filter(conf).ok()? {
@@ -2516,8 +2528,25 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
         mask,
         filters,
         hop,
+        icmp,
         noise,
     })
+}
+
+fn xicmp_config(conf: Option<&Json>) -> Option<ferrox_core::kcp::IcmpConfig> {
+    let dgram = match conf.and_then(|c| c.get("dgram")) {
+        None | Some(Json::Null) => false,
+        Some(value) => value.as_bool()?,
+    };
+    let ips = match conf.and_then(|c| c.get("ips")) {
+        None | Some(Json::Null) => Vec::new(),
+        Some(value) => value
+            .as_arr()?
+            .iter()
+            .map(|ip| ip.as_str()?.parse().ok())
+            .collect::<Option<Vec<std::net::IpAddr>>>()?,
+    };
+    Some(ferrox_core::kcp::IcmpConfig { dgram, ips })
 }
 
 fn salamander_stage(conf: Option<&Json>) -> Option<UdpStage> {
@@ -4768,6 +4797,51 @@ mod tests {
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remoteIPs":["192.0.2.0/33"]}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote","remotePorts":"70000"}}]}}"#,
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalRemote"}},{"type":"udphop","settings":{"mode":"intervalLocal"}}]}}"#,
+        ] {
+            let settings = crate::json::parse(refused).expect("parses");
+            assert!(
+                matches!(stream_carrier(Some(&settings)), Carrier::Unknown { .. }),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_xicmp_stage_parses_dgram_and_ips() {
+        let doc = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xicmp","settings":{"dgram":true,"ips":["192.0.2.1","2001:db8::1"]}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&doc)) else {
+            panic!("a xicmp kcp carrier");
+        };
+        let icmp = config.icmp.expect("the icmp carrier rides the config");
+        assert!(icmp.dgram);
+        assert_eq!(
+            icmp.ips,
+            vec![
+                "192.0.2.1".parse::<std::net::IpAddr>().expect("v4"),
+                "2001:db8::1".parse::<std::net::IpAddr>().expect("v6")
+            ]
+        );
+        assert!(config.mask.is_empty(), "xicmp writes no byte mask");
+        assert!(config.hop.is_none());
+
+        let bare =
+            crate::json::parse(r#"{"network":"kcp","finalmask":{"udp":[{"type":"xicmp"}]}}"#)
+                .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&bare)) else {
+            panic!("a bare xicmp carrier");
+        };
+        let icmp = config.icmp.expect("bare xicmp still rides");
+        assert!(!icmp.dgram);
+        assert_eq!(icmp.ips.len(), 0, "a bare xicmp names no address");
+
+        for refused in [
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xicmp","settings":{"ips":["not-an-ip"]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xicmp","settings":{"dgram":"yes"}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xicmp"},{"type":"udphop","settings":{"mode":"intervalLocal"}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal"}},{"type":"xicmp"}]}}"#,
         ] {
             let settings = crate::json::parse(refused).expect("parses");
             assert!(
