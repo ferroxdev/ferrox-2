@@ -5860,6 +5860,30 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+const fn hex_table() -> [u8; 256] {
+    let mut table = [0xff; 256];
+    let mut i = 0usize;
+    loop {
+        let byte = i as u8;
+        table[i] = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else if matches!(byte, b'a'..=b'f') {
+            byte - b'a' + 10
+        } else if matches!(byte, b'A'..=b'F') {
+            byte - b'A' + 10
+        } else {
+            0xff
+        };
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+    table
+}
+
+static HEX_TABLE: [u8; 256] = hex_table();
+
 fn chunk_length(line: &str) -> Option<usize> {
     let size = line.split(';').next().unwrap_or("").trim();
     if size.is_empty() {
@@ -5868,12 +5892,11 @@ fn chunk_length(line: &str) -> Option<usize> {
     let fast = size.len() <= usize::BITS as usize / 4;
     let mut value = 0usize;
     for byte in size.bytes() {
-        let digit = match byte {
-            b'0'..=b'9' => usize::from(byte - b'0'),
-            b'a'..=b'f' => usize::from(byte - b'a') + 10,
-            b'A'..=b'F' => usize::from(byte - b'A') + 10,
-            _ => return usize::from_str_radix(size, 16).ok(),
-        };
+        let digit = HEX_TABLE[usize::from(byte)];
+        if digit == 0xff {
+            return usize::from_str_radix(size, 16).ok();
+        }
+        let digit = usize::from(digit);
         if fast {
             value = (value << 4) | digit;
         } else {

@@ -583,6 +583,30 @@ fn status_code(line: &str) -> Option<u16> {
 }
 
 /// The size from a chunk line, ignoring any extension the sender appended.
+const fn hex_table() -> [u8; 256] {
+    let mut table = [0xff; 256];
+    let mut i = 0usize;
+    loop {
+        let byte = i as u8;
+        table[i] = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else if matches!(byte, b'a'..=b'f') {
+            byte - b'a' + 10
+        } else if matches!(byte, b'A'..=b'F') {
+            byte - b'A' + 10
+        } else {
+            0xff
+        };
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+    table
+}
+
+static HEX_TABLE: [u8; 256] = hex_table();
+
 fn chunk_size(line: &str) -> Result<usize, Failure> {
     let text = line.trim_end_matches(['\r', '\n']);
     let size = text.split_once(';').map_or(text, |(size, _)| size).trim();
@@ -592,12 +616,11 @@ fn chunk_size(line: &str) -> Result<usize, Failure> {
     let fast = size.len() <= usize::BITS as usize / 4;
     let mut value = 0usize;
     for byte in size.bytes() {
-        let digit = match byte {
-            b'0'..=b'9' => usize::from(byte - b'0'),
-            b'a'..=b'f' => usize::from(byte - b'a') + 10,
-            b'A'..=b'F' => usize::from(byte - b'A') + 10,
-            _ => return usize::from_str_radix(size, 16).map_err(|_| Failure::Frame),
-        };
+        let digit = HEX_TABLE[usize::from(byte)];
+        if digit == 0xff {
+            return usize::from_str_radix(size, 16).map_err(|_| Failure::Frame);
+        }
+        let digit = usize::from(digit);
         if fast {
             value = (value << 4) | digit;
         } else {
@@ -1016,7 +1039,10 @@ impl Endpoint {
         if base.is_empty() && path.is_empty() {
             "/".to_owned()
         } else {
-            format!("{base}{path}")
+            let mut url = String::with_capacity(base.len() + path.len());
+            url.push_str(base);
+            url.push_str(path);
+            url
         }
     }
 
