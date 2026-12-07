@@ -1358,7 +1358,20 @@ fn put_uvarint(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&bytes[..len]);
 }
 
-fn put_uvarint_into(out: &mut [u8], mut value: u64) -> usize {
+fn put_uvarint_into(out: &mut [u8], value: u64) -> usize {
+    if value < 0x80 {
+        out[0] = value as u8;
+        return 1;
+    }
+    if value < 0x4000 {
+        out[0] = value as u8 | 0x80;
+        out[1] = (value >> 7) as u8;
+        return 2;
+    }
+    put_uvarint_into_long(out, value)
+}
+
+fn put_uvarint_into_long(out: &mut [u8], mut value: u64) -> usize {
     let mut at = 0;
     while value >= 0x80 {
         out[at] = (value as u8) | 0x80;
@@ -2579,5 +2592,66 @@ mod tests {
         assert!(validate_offer_version(&offer, false).is_err());
         offer.limited = true;
         assert!(validate_offer_version(&offer, false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    fn old_put_uvarint_into(out: &mut [u8], mut value: u64) -> usize {
+        let mut at = 0;
+        while value >= 0x80 {
+            out[at] = (value as u8) | 0x80;
+            value >>= 7;
+            at += 1;
+        }
+        out[at] = value as u8;
+        at + 1
+    }
+
+    #[inline(never)]
+    fn put_fast(value: u64, rounds: usize) -> usize {
+        let mut out = [0u8; 10];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::put_uvarint_into(
+                &mut out,
+                std::hint::black_box(value),
+            ));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn put_old(value: u64, rounds: usize) -> usize {
+        let mut out = [0u8; 10];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_put_uvarint_into(&mut out, std::hint::black_box(value)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_broker_varint_costs_the_short_form() {
+        let value = 0x7f;
+        assert_eq!(put_fast(value, 4), put_old(value, 4));
+        let mut fast = [0u8; 10];
+        let mut old = [0u8; 10];
+        let fast_len = super::put_uvarint_into(&mut fast, value);
+        let old_len = old_put_uvarint_into(&mut old, value);
+        assert_eq!(fast_len, old_len);
+        assert_eq!(fast, old);
+    }
+
+    #[test]
+    fn the_broker_varint_costs_the_two_byte_form() {
+        let value = 0x3fff;
+        assert_eq!(put_fast(value, 4), put_old(value, 4));
+        let mut fast = [0u8; 10];
+        let mut old = [0u8; 10];
+        let fast_len = super::put_uvarint_into(&mut fast, value);
+        let old_len = old_put_uvarint_into(&mut old, value);
+        assert_eq!(fast_len, old_len);
+        assert_eq!(fast, old);
     }
 }

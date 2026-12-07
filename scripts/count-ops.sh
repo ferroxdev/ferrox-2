@@ -101,7 +101,8 @@ if executable:
     print(executable)'
 }
 
-app_bin="$(test_bin --bin ferrox-app)"
+# The app's probes live in the library; the bin harness carries none.
+app_bin="$(test_bin -p ferrox-app --lib)"
 core_bin="$(test_bin -p ferrox-core --lib)"
 [ -n "$app_bin" ] || { echo "count-ops: no ferrox-app test binary" >&2; exit 2; }
 [ -n "$core_bin" ] || { echo "count-ops: no ferrox-core test binary" >&2; exit 2; }

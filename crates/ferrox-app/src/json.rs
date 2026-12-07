@@ -193,7 +193,7 @@ pub(crate) fn write(value: &Json, out: &mut String) {
         Json::Bool(false) => out.push_str("false"),
         Json::Num(n) => {
             if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
-                let _ = write!(out, "{}", *n as i64);
+                push_i64(out, *n as i64);
             } else {
                 let _ = write!(out, "{n}");
             }
@@ -222,6 +222,26 @@ pub(crate) fn write(value: &Json, out: &mut String) {
             out.push('}');
         }
     }
+}
+
+fn push_i64(out: &mut String, value: i64) {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if negative {
+        at -= 1;
+        digits[at] = b'-';
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits are ascii"));
 }
 
 /// Go's `encoding/json` map order and HTML escaping, the shape a signed server entry is verified over.
@@ -2222,5 +2242,87 @@ mod canonical_cost {
         assert_eq!(canonical_fast(&plain, 4), canonical_old(&plain, 4));
         let escaped = "a\"b\\c<d>e&f\n".repeat(16);
         assert_eq!(canonical_fast(&escaped, 4), canonical_old(&escaped, 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    use std::fmt::Write as _;
+
+    fn old_write(value: &super::Json, out: &mut String) {
+        match value {
+            super::Json::Null => out.push_str("null"),
+            super::Json::Bool(true) => out.push_str("true"),
+            super::Json::Bool(false) => out.push_str("false"),
+            super::Json::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
+                    let _ = write!(out, "{}", *n as i64);
+                } else {
+                    let _ = write!(out, "{n}");
+                }
+            }
+            super::Json::Str(s) => super::write_string(s, out),
+            super::Json::Arr(items) => {
+                out.push('[');
+                for (at, item) in items.iter().enumerate() {
+                    if at > 0 {
+                        out.push(',');
+                    }
+                    old_write(item, out);
+                }
+                out.push(']');
+            }
+            super::Json::Obj(pairs) => {
+                out.push('{');
+                for (at, (key, item)) in pairs.iter().enumerate() {
+                    if at > 0 {
+                        out.push(',');
+                    }
+                    super::write_string(key, out);
+                    out.push(':');
+                    old_write(item, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn number_fast(value: &super::Json, rounds: usize) -> usize {
+        let mut out = String::with_capacity(256);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            super::write(std::hint::black_box(value), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn number_old(value: &super::Json, rounds: usize) -> usize {
+        let mut out = String::with_capacity(256);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            old_write(std::hint::black_box(value), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_api_integers_cost_the_decimal_write() {
+        let value = super::Json::Arr(
+            (0..32)
+                .map(|index| super::Json::Num((index * 7 - 11) as f64))
+                .collect(),
+        );
+        assert_eq!(number_fast(&value, 4), number_old(&value, 4));
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::write(&value, &mut fast);
+        old_write(&value, &mut old);
+        assert_eq!(fast, old);
     }
 }

@@ -2651,6 +2651,30 @@ fn http_check(
 }
 
 fn http_status_code(status_line: &[u8]) -> Option<u16> {
+    if let Some(code) = http_status_code_direct(status_line) {
+        return Some(code);
+    }
+    http_status_code_parse(status_line)
+}
+
+fn http_status_code_direct(status_line: &[u8]) -> Option<u16> {
+    let rest = status_line.strip_prefix(b"HTTP/")?;
+    let space = rest.iter().position(|byte| *byte == b' ')?;
+    let code = rest.get(space + 1..space + 4)?;
+    if !code.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if rest.get(space + 4).is_some_and(|byte| *byte != b' ') {
+        return None;
+    }
+    Some(
+        u16::from(code[0] - b'0') * 100
+            + u16::from(code[1] - b'0') * 10
+            + u16::from(code[2] - b'0'),
+    )
+}
+
+fn http_status_code_parse(status_line: &[u8]) -> Option<u16> {
     let mut parts = status_line.split(|byte| *byte == b' ');
     let version = parts.next()?;
     if !version.starts_with(b"HTTP/") {
@@ -2827,6 +2851,11 @@ impl Gateway {
 }
 
 fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Option<usize> {
+    if let crate::proxy::Destination::Name(host, port) = asked
+        && !host.contains(':')
+    {
+        return connect_name_authority(host, *port, out);
+    }
     let full = out.len();
     let mut cursor = &mut *out;
     match asked {
@@ -2834,37 +2863,67 @@ fn connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Optio
             write!(cursor, "{address}").ok()?;
         }
         crate::proxy::Destination::Name(host, port) => {
-            if host.contains(':') {
-                write!(cursor, "[{host}]:{port}").ok()?;
-                let len = full - cursor.len();
-                std::str::from_utf8(&out[..len])
-                    .ok()?
-                    .parse::<SocketAddr>()
-                    .ok()?;
-                return Some(len);
-            }
-            if *port == 0 && host.parse::<std::net::IpAddr>().is_err() {
-                return None;
-            }
-            let trimmed = host.trim_end_matches('.');
-            let valid = !trimmed.is_empty()
-                && trimmed.len() <= 253
-                && trimmed.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                        && label
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                });
-            if !valid {
-                return None;
-            }
-            write!(cursor, "{trimmed}:{port}").ok()?;
+            write!(cursor, "[{host}]:{port}").ok()?;
+            let len = full - cursor.len();
+            std::str::from_utf8(&out[..len])
+                .ok()?
+                .parse::<SocketAddr>()
+                .ok()?;
+            return Some(len);
         }
     }
     Some(full - cursor.len())
+}
+
+fn connect_name_authority(host: &str, port: u16, out: &mut [u8]) -> Option<usize> {
+    if port == 0 && host.parse::<std::net::IpAddr>().is_err() {
+        return None;
+    }
+    let trimmed = host.trim_end_matches('.');
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 253
+        && trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    if !valid {
+        return None;
+    }
+    let total = trimmed.len() + 1 + port_digits(port);
+    if total > out.len() {
+        return None;
+    }
+    out[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
+    out[trimmed.len()] = b':';
+    write_port(&mut out[trimmed.len() + 1..total], port);
+    Some(total)
+}
+
+fn port_digits(port: u16) -> usize {
+    1 + usize::from(port >= 10)
+        + usize::from(port >= 100)
+        + usize::from(port >= 1000)
+        + usize::from(port >= 10000)
+}
+
+fn write_port(out: &mut [u8], mut port: u16) {
+    if port == 0 {
+        out[0] = b'0';
+        return;
+    }
+    let mut digits = [0u8; 5];
+    let mut at = 5;
+    while port > 0 {
+        at -= 1;
+        digits[at] = b'0' + (port % 10) as u8;
+        port /= 10;
+    }
+    out[..5 - at].copy_from_slice(&digits[at..]);
 }
 
 fn connect_request(asked: &crate::proxy::Destination) -> Option<Vec<u8>> {
@@ -8294,5 +8353,126 @@ mod serial_cost {
     fn the_serial_old_costs_the_table() {
         let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
         assert_eq!(serial_old(&bytes, 4), 64);
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    use std::io::Write as _;
+
+    fn old_http_status_code(status_line: &[u8]) -> Option<u16> {
+        let mut parts = status_line.split(|byte| *byte == b' ');
+        let version = parts.next()?;
+        if !version.starts_with(b"HTTP/") {
+            return None;
+        }
+        std::str::from_utf8(parts.next()?).ok()?.trim().parse().ok()
+    }
+
+    fn old_connect_authority(asked: &crate::proxy::Destination, out: &mut [u8]) -> Option<usize> {
+        let full = out.len();
+        let mut cursor = &mut *out;
+        match asked {
+            crate::proxy::Destination::Address(address) => {
+                write!(cursor, "{address}").ok()?;
+            }
+            crate::proxy::Destination::Name(host, port) => {
+                if host.contains(':') {
+                    write!(cursor, "[{host}]:{port}").ok()?;
+                    let len = full - cursor.len();
+                    std::str::from_utf8(&out[..len])
+                        .ok()?
+                        .parse::<std::net::SocketAddr>()
+                        .ok()?;
+                    return Some(len);
+                }
+                if *port == 0 && host.parse::<std::net::IpAddr>().is_err() {
+                    return None;
+                }
+                let trimmed = host.trim_end_matches('.');
+                let valid = !trimmed.is_empty()
+                    && trimmed.len() <= 253
+                    && trimmed.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    });
+                if !valid {
+                    return None;
+                }
+                write!(cursor, "{trimmed}:{port}").ok()?;
+            }
+        }
+        Some(full - cursor.len())
+    }
+
+    #[inline(never)]
+    fn status_fast(line: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::http_status_code(std::hint::black_box(line)).expect("status") as usize,
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_old(line: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_http_status_code(std::hint::black_box(line)).expect("status") as usize,
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_fast(asked: &crate::proxy::Destination, rounds: usize) -> usize {
+        let mut out = [0u8; 300];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::connect_authority(std::hint::black_box(asked), &mut out).expect("authority"),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_old(asked: &crate::proxy::Destination, rounds: usize) -> usize {
+        let mut out = [0u8; 300];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_connect_authority(std::hint::black_box(asked), &mut out).expect("authority"),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_gateway_status_costs_the_three_digits() {
+        let line = b"HTTP/1.1 204 No Content\r\n";
+        assert_eq!(status_fast(line, 4), status_old(line, 4));
+        assert_eq!(super::http_status_code(line), old_http_status_code(line));
+    }
+
+    #[test]
+    fn the_gateway_authority_costs_the_name_and_port() {
+        let asked =
+            crate::proxy::Destination::Name("consumer-masque.cloudflareclient.com".to_owned(), 443);
+        assert_eq!(authority_fast(&asked, 4), authority_old(&asked, 4));
+        let mut fast = [0u8; 300];
+        let mut old = [0u8; 300];
+        let fast_len = super::connect_authority(&asked, &mut fast).expect("authority");
+        let old_len = old_connect_authority(&asked, &mut old).expect("authority");
+        assert_eq!(fast_len, old_len);
+        assert_eq!(&fast[..fast_len], &old[..old_len]);
     }
 }
