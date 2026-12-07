@@ -260,6 +260,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         }
         let exe_text: String = exe
             .display()
+            .to_string()
             .chars()
             .filter(|ch| !ch.is_control())
             .collect();
