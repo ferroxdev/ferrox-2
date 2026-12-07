@@ -4,8 +4,8 @@
 
 use ferrox_client::bus::{Command, Event};
 use ferrox_client::model::{
-    ConnectionState, FoxyAccount, LaneKind, LaneRegion, Language, LogEntry, LogLevel,
-    Profile, ProxyMode, RouteAction, RouteKind, RoutingRule, Settings, Stats, Subscription,
+    ConnectionState, FoxyAccount, LaneKind, LaneRegion, Language, LogEntry, LogLevel, Profile,
+    ProxyMode, RouteAction, RouteKind, RoutingRule, Settings, Stats, Subscription,
     SubscriptionFormat, Theme, ToastLevel,
 };
 use ferrox_client::service::Client;
@@ -13,8 +13,8 @@ use ferrox_client::{format_bytes, format_latency, format_speed};
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, DrawingArea, Entry,
-    HeaderBar, Label, ListBox, Orientation, Picture, ScrolledWindow, SearchEntry, SelectionMode,
-    SpinButton, Stack, StackSidebar, Switch, TextView, Window,
+    HeaderBar, Label, ListBox, ListBoxRow, Orientation, Picture, ScrolledWindow, SearchEntry,
+    SelectionMode, SpinButton, Stack, StackSidebar, Switch, TextView, Window,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -374,7 +374,7 @@ impl GuiState {
 type Shared = Rc<RefCell<GuiState>>;
 
 pub fn run() {
-    let client = match Client::start() {
+    let mut client = match Client::start() {
         Ok(client) => client,
         Err(error) => {
             eprintln!("Cannot start the service: {error}");
@@ -453,7 +453,7 @@ fn build_ui(app: &Application, state: &Shared) {
     let stack = Stack::new();
     stack.set_transition_type(gtk4::StackTransitionType::SlideLeftRight);
     let sidebar = StackSidebar::new();
-    sidebar.set_stack(Some(&stack));
+    sidebar.set_stack(&stack);
 
     let widgets = build_pages(state, &window, &stack);
     let main_box = GtkBox::new(Orientation::Horizontal, 0);
@@ -477,7 +477,7 @@ fn build_ui(app: &Application, state: &Shared) {
             }
             drop(state);
             let _ = &widgets;
-            false
+            gtk4::glib::Propagation::Proceed
         });
     }
     {
@@ -495,7 +495,7 @@ fn drain_and_refresh(state: &Shared, widgets: &Widgets) {
     let mut shutdown = false;
     {
         let mut state = state.borrow_mut();
-        let Some(events) = state.events.as_ref() else {
+        let Some(events) = state.events.take() else {
             return;
         };
         loop {
@@ -510,6 +510,7 @@ fn drain_and_refresh(state: &Shared, widgets: &Widgets) {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        state.events = Some(events);
         if shutdown {
             if let Some(client) = state.client.take() {
                 client.shutdown();
@@ -876,7 +877,7 @@ fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Profil
         let state = Rc::clone(state);
         let import_text = import_text.clone();
         import_text_btn.connect_clicked(move |_| {
-            let text = import_text.buffer().text();
+            let text = buffer_text(&import_text);
             if !text.trim().is_empty() {
                 state.borrow().send(Command::ImportText {
                     text: text.to_string(),
@@ -912,7 +913,7 @@ fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Profil
         let state = Rc::clone(state);
         let import_text = import_text.clone();
         validate_btn.connect_clicked(move |_| {
-            let text = import_text.buffer().text();
+            let text = buffer_text(&import_text);
             if !text.trim().is_empty() {
                 state.borrow().send(Command::ValidateConfig {
                     text: text.to_string(),
@@ -1085,7 +1086,7 @@ fn draw_sparkline(
     let step = f64::from(width) / (history.len() - 1) as f64;
     for (index, value) in history.iter().enumerate() {
         let x = index as f64 * step;
-        let y = f64::from(height) - (f64::from(*value) / peak) * f64::from(height);
+        let y = f64::from(height) - (*value as f64 / peak) * f64::from(height);
         if index == 0 {
             cr.move_to(x, y);
         } else {
@@ -1420,9 +1421,13 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
             if index == 0 {
                 state.settings.lane.region.clear();
                 region.set_text("");
-            } else if let Some(region_info) = state.lane_regions.get((index - 1) as usize) {
-                state.settings.lane.region = region_info.code.clone();
-                region.set_text(&region_info.code);
+            } else if let Some(code) = state
+                .lane_regions
+                .get((index - 1) as usize)
+                .map(|region_info| region_info.code.clone())
+            {
+                state.settings.lane.region = code.clone();
+                region.set_text(&code);
             }
         });
     }
@@ -1570,7 +1575,8 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
     {
         let state = Rc::clone(state);
         use_link.connect_clicked(move |_| {
-            paste_text_async(|text| {
+            let state = Rc::clone(&state);
+            paste_text_async(move |text| {
                 if let Some(text) = text {
                     if !text.trim().is_empty() {
                         state.borrow().send(Command::ConnectFoxyText(text));
@@ -1984,7 +1990,6 @@ fn read_settings_widgets(w: &SettingsWidgets, settings: &mut Settings) {
     settings.latency_url = w.latency_url.text().to_string();
     settings.update_url = w.update_url.text().to_string();
     settings.auto_update_minutes = u32::try_from(w.autoupdate_spin.value() as i32).unwrap_or(0);
-    settings.normalize_ports();
 }
 
 fn populate_settings(w: &Widgets, settings: &Settings) {
@@ -2086,11 +2091,12 @@ fn refresh_widgets(shared: &Shared, widgets: &Widgets) {
         widgets.home_sub.set_text(&subline);
         widgets.home_failed.set_text(&state.failed_message);
         widgets.home_diag.set_text(&state.diagnostics);
-        widgets.home_exit.set_text(if state.exit_info.is_empty() {
+        let exit_text = if state.exit_info.is_empty() {
             String::new()
         } else {
             format!("Exit {}", state.exit_info)
-        });
+        };
+        widgets.home_exit.set_text(&exit_text);
         widgets
             .connect_btn
             .set_label(if state.state.is_connected() || state.state.is_busy() {
@@ -2139,18 +2145,17 @@ fn refresh_widgets(shared: &Shared, widgets: &Widgets) {
             state.stats.active_connections,
             state.stats.total_connections
         ));
-        widgets
-            .home_uptime
-            .set_text(if state.stats.started_ms == 0 {
-                "Ready to connect".to_owned()
-            } else {
-                format!(
-                    "Session uptime {}",
-                    format_duration(
-                        ferrox_client::model::now_ms().saturating_sub(state.stats.started_ms)
-                    )
+        let uptime_text = if state.stats.started_ms == 0 {
+            "Ready to connect".to_owned()
+        } else {
+            format!(
+                "Session uptime {}",
+                format_duration(
+                    ferrox_client::model::now_ms().saturating_sub(state.stats.started_ms)
                 )
-            });
+            )
+        };
+        widgets.home_uptime.set_text(&uptime_text);
         widgets.up_area.queue_draw();
         widgets.down_area.queue_draw();
         rebuild_connections(&state, widgets);
@@ -2185,7 +2190,6 @@ fn rebuild_recent(state: &GuiState, widgets: &Widgets) {
         row.set_child(Some(&label));
         widgets.recent_list.append(&row);
     }
-    widgets.recent_list.model().map(|_| ()).unwrap_or(());
 }
 
 fn rebuild_profiles(shared: &Shared, widgets: &Widgets) {
@@ -2743,6 +2747,12 @@ fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
+fn buffer_text(view: &TextView) -> String {
+    let buffer = view.buffer();
+    let (start, end) = buffer.bounds();
+    buffer.text(&start, &end, true).to_string()
+}
+
 fn copy_text(text: &str) {
     if let Ok(mut clipboard) = arboard::Clipboard::new() {
         let _ = clipboard.set_text(text.to_owned());
@@ -2830,7 +2840,7 @@ fn open_edit_profile(shared: &Shared, parent: &ApplicationWindow, profile: &Prof
     {
         let shared = Rc::clone(shared);
         let window = window.clone();
-        let delete = delete.clone();
+        let delete_button = delete.clone();
         let id = profile.id;
         let confirm = Rc::new(std::cell::Cell::new(false));
         delete.connect_clicked(move |_| {
@@ -2839,7 +2849,7 @@ fn open_edit_profile(shared: &Shared, parent: &ApplicationWindow, profile: &Prof
                 window.close();
             } else {
                 confirm.set(true);
-                delete.set_label("Confirm delete?");
+                delete_button.set_label("Confirm delete?");
             }
         });
     }
@@ -2883,7 +2893,7 @@ fn open_qr_window(shared: &Shared, parent: &ApplicationWindow, profile: &Profile
                 i32::try_from(height).unwrap_or(0),
                 i32::try_from(width * 4).unwrap_or(0),
             );
-            let texture = gtk4::gdk::Texture::from_pixbuf(&pixbuf);
+            let texture = gtk4::gdk::Texture::for_pixbuf(&pixbuf);
             let picture = Picture::for_paintable(&texture);
             picture.set_size_request(220, 220);
             content.append(&picture);
@@ -2967,6 +2977,15 @@ fn open_sub_edit(shared: &Shared, parent: &ApplicationWindow, sub: &Subscription
     window.set_child(Some(&content));
     shared.borrow_mut().sub_window = Some(window.clone());
     window.present();
+}
+
+fn apply_theme(_state: &GuiState, theme: Theme) {
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_property(
+            "gtk-application-prefer-dark-theme",
+            matches!(theme, Theme::Dark),
+        );
+    }
 }
 
 fn format_index(format: SubscriptionFormat) -> usize {
