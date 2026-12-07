@@ -128,21 +128,22 @@ impl SinkWorker {
 
 static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 
-fn spawn_writer(mut writer: Box<dyn Write + Send>) -> SinkWorker {
+fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
+    if let Some(w) = writer.as_mut() {
+        if !batch.is_empty() {
+            let _ = w.write_all(batch.as_bytes());
+            batch.clear();
+        }
+        let _ = w.flush();
+    }
+}
+
+fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
     let (tx, rx) = mpsc::sync_channel(1024);
     let handle = std::thread::Builder::new()
         .name("ferrox-accesslog".to_owned())
         .spawn(move || {
             let mut batch = String::new();
-            let mut flush = |writer: &mut Option<Box<dyn Write + Send>>| {
-                if let Some(w) = writer.as_mut() {
-                    if !batch.is_empty() {
-                        let _ = w.write_all(batch.as_bytes());
-                        batch.clear();
-                    }
-                    let _ = w.flush();
-                }
-            };
             let mut current: Option<Box<dyn Write + Send>> = Some(writer);
             loop {
                 match rx.recv() {
@@ -152,34 +153,34 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>) -> SinkWorker {
                             match rx.try_recv() {
                                 Ok(SinkMsg::Line(next)) => batch.push_str(&next),
                                 Ok(SinkMsg::Barrier(ack)) => {
-                                    flush(&mut current);
+                                    flush_batch(&mut current, &mut batch);
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Swap(next, ack)) => {
-                                    flush(&mut current);
+                                    flush_batch(&mut current, &mut batch);
                                     current = next;
                                     let _ = ack.send(());
                                 }
                                 Ok(SinkMsg::Shutdown) => {
-                                    flush(&mut current);
+                                    flush_batch(&mut current, &mut batch);
                                     return;
                                 }
                                 Err(_) => break,
                             }
                         }
-                        flush(&mut current);
+                        flush_batch(&mut current, &mut batch);
                     }
                     Ok(SinkMsg::Barrier(ack)) => {
-                        flush(&mut current);
+                        flush_batch(&mut current, &mut batch);
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Swap(next, ack)) => {
-                        flush(&mut current);
+                        flush_batch(&mut current, &mut batch);
                         current = next;
                         let _ = ack.send(());
                     }
                     Ok(SinkMsg::Shutdown) | Err(_) => {
-                        flush(&mut current);
+                        flush_batch(&mut current, &mut batch);
                         return;
                     }
                 }

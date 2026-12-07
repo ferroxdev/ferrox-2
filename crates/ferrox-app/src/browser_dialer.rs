@@ -161,7 +161,11 @@ impl Bridge {
 
     #[cfg_attr(not(test), allow(dead_code, reason = "the opener URL is a test hook"))]
     pub(crate) fn opener(&self) -> String {
-        self.opener.lock().ok().flatten().unwrap_or_default()
+        self.opener
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     fn accept(self: Arc<Self>, listener: &TcpListener) {

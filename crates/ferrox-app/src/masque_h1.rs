@@ -735,7 +735,6 @@ impl Session {
                 break;
             }
             let mut sent = false;
-            let mut sent = false;
             for _ in 0..QUEUED_CAP {
                 if self.end || wire.closed {
                     break;

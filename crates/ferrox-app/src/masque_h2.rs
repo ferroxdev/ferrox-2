@@ -2375,6 +2375,7 @@ mod tests {
             send_window: DEFAULT_WINDOW,
             peer_window: DEFAULT_WINDOW,
             connection_window: DEFAULT_WINDOW,
+            recv_conn: i64::from(h2::WINDOW),
             queued: std::collections::VecDeque::new(),
             queued_at: 0,
             credit: 0,
