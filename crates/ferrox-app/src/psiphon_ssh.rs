@@ -2788,6 +2788,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.inner.close();
+        crate::psiphon::trim_heap();
     }
 }
 

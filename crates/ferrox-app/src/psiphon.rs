@@ -7643,7 +7643,7 @@ fn load_entries(settings: &Settings) -> Result<Vec<Server>, String> {
 
 /// Return the list-parse peak the allocator is still holding to the OS (glibc `malloc_trim`).
 #[cfg(target_os = "linux")]
-fn trim_heap() {
+pub(crate) fn trim_heap() {
     // SAFETY: malloc_trim takes no pointers; 0 asks for the largest reclaim.
     unsafe {
         libc::malloc_trim(0);
@@ -7651,7 +7651,7 @@ fn trim_heap() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn trim_heap() {}
+pub(crate) fn trim_heap() {}
 
 fn load_tactics_entries(settings: &Settings) -> Result<Vec<Server>, String> {
     let servers = load_source_entries(settings, false, true)?;

@@ -732,7 +732,23 @@ pub fn cli_main() {
     cli_main_with(std::env::args().skip(1));
 }
 
+/// Keep the allocator from retaining freed peaks across many thread arenas: one arena,
+/// mmap above 64KiB so large buffers return to the OS on free, trim above 64KiB.
+#[cfg(target_os = "linux")]
+fn tune_allocator() {
+    // SAFETY: mallopt takes plain ints; value ranges are the documented tunables.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tune_allocator() {}
+
 pub fn cli_main_with<I: Iterator<Item = String>>(args_in: I) {
+    tune_allocator();
     let _ = browser_dialer::active();
     let mut args = args_in;
     let Some(cmd) = args.next() else {
