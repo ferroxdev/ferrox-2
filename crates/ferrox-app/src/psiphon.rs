@@ -1086,6 +1086,7 @@ impl PsiphonOut {
             .local_addr()
             .map_err(|error| format!("psiphon: listen address: {error}"))?;
         let entries = load_entries(&settings)?;
+        trim_heap();
         if entries.is_empty() {
             return Err("psiphon: the server list holds no SSH entries".to_owned());
         }
@@ -7640,6 +7641,18 @@ fn load_entries(settings: &Settings) -> Result<Vec<Server>, String> {
     load_all_entries(settings, true)
 }
 
+/// Return the list-parse peak the allocator is still holding to the OS (glibc `malloc_trim`).
+#[cfg(target_os = "linux")]
+fn trim_heap() {
+    // SAFETY: malloc_trim takes no pointers; 0 asks for the largest reclaim.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trim_heap() {}
+
 fn load_tactics_entries(settings: &Settings) -> Result<Vec<Server>, String> {
     let servers = load_source_entries(settings, false, true)?;
     let mut servers = filter_region(servers, settings);
@@ -7936,7 +7949,9 @@ fn load_source_entries(
         );
     }
     apply_dial_parameters(settings, &mut servers);
-    Ok(limit_quic_versions(servers, settings))
+    let servers = limit_quic_versions(servers, settings);
+    trim_heap();
+    Ok(servers)
 }
 
 fn limit_quic_versions(mut servers: Vec<Server>, settings: &Settings) -> Vec<Server> {
