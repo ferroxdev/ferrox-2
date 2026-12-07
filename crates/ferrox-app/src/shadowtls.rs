@@ -6,8 +6,8 @@ use crate::proxy::{self, Destination};
 use ferrox_core::tls::{RecordAlignment, TlsConfig, TlsProvider as _};
 use ring::hmac;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_PLAIN: usize = 16_384;
@@ -313,7 +313,7 @@ impl Tap {
         let cipher = &frame[9..];
         let mut check = hash.clone();
         check.update(cipher);
-        if tag(&check)[..TAG] != frame[5..9] {
+        if !crate::proxy::constant_time_eq(&tag(&check)[..TAG], &frame[5..9]) {
             return Err(io::Error::other("shadowtls v3: handshake HMAC mismatch"));
         }
         hash.update(cipher);
@@ -471,7 +471,8 @@ impl Read for Reader {
                             if let Some(ignore) = self.ignore.as_mut() {
                                 let mut check = ignore.clone();
                                 check.update(&frame[9..]);
-                                if tag(&check)[..TAG] == frame[5..9] {
+                                if crate::proxy::constant_time_eq(&tag(&check)[..TAG], &frame[5..9])
+                                {
                                     ignore.update(&frame[9..]);
                                     continue;
                                 }
@@ -484,7 +485,7 @@ impl Read for Reader {
                             let mut check = hash.clone();
                             check.update(&frame[9..]);
                             let sum = tag(&check);
-                            if sum[..TAG] != frame[5..9] {
+                            if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
                                 send_alert(&mut self.io);
                                 return Err(io::Error::other(
                                     "shadowtls v3: application HMAC mismatch",
@@ -719,17 +720,18 @@ fn verify_client_hello<'a>(frame: &[u8], users: &'a [ServerUser]) -> Option<&'a 
     if body.len() < 71 || body[0] != 1 || body[38] != 32 {
         return None;
     }
+    let mut matched = None;
     for user in users {
         let mut hash = context(&user.password);
         hash.update(&body[..39]);
         hash.update(&body[39..67]);
         hash.update(&[0u8; 4]);
         hash.update(&body[71..]);
-        if tag(&hash)[..TAG] == body[67..71] {
-            return Some(user);
+        if crate::proxy::constant_time_eq(&tag(&hash)[..TAG], &body[67..71]) {
+            matched.get_or_insert(user);
         }
     }
-    None
+    matched
 }
 
 pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
@@ -960,6 +962,14 @@ fn pump(from: &mut impl Read, to: &mut impl Write) {
     let _ = to.flush();
 }
 
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub(crate) fn serve_inbound(
     address: &str,
     inbound: &Json,
@@ -992,6 +1002,7 @@ pub(crate) fn serve_inbound(
     let halted = stop.map_or_else(|| Arc::new(AtomicBool::new(false)), |stop| stop.shared());
     let route = route.cloned();
     let config = Arc::new(config);
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if halted.load(Ordering::SeqCst) {
@@ -1000,12 +1011,18 @@ pub(crate) fn serve_inbound(
             let Ok(client) = stream else {
                 continue;
             };
+            if active.load(Ordering::SeqCst) >= 1024 {
+                continue;
+            }
+            active.fetch_add(1, Ordering::SeqCst);
             let config = Arc::clone(&config);
             let halted = Arc::clone(&halted);
             let route = route.clone();
+            let active = Arc::clone(&active);
             let _ = std::thread::Builder::new()
                 .name("ferrox-shadowtls-in".to_owned())
                 .spawn(move || {
+                    let _guard = ActiveGuard(active);
                     let _ = handle_client(&client, &config, &halted, route.as_ref());
                 });
         }
@@ -1041,6 +1058,17 @@ fn server_config(inbound: &Json, root: &Json, path: &str) -> Result<ServerConfig
             password: password.clone(),
         });
     }
+    let mut password = password;
+    if password.is_empty() && version == Version::V2 {
+        match users.as_slice() {
+            [only] => password.clone_from(&only.password),
+            _ => {
+                return Err(format!(
+                    "{path} v2 names users without a top-level password"
+                ));
+            }
+        }
+    }
     if users.is_empty() && version == Version::V3 {
         return Err(format!("{path} names no password or users"));
     }
@@ -1069,6 +1097,25 @@ fn server_config(inbound: &Json, root: &Json, path: &str) -> Result<ServerConfig
         ),
         None => None,
     };
+    if version == Version::V1
+        && let Some(tag) = detour.as_deref()
+    {
+        let proto = root
+            .get("inbounds")
+            .and_then(Json::as_arr)
+            .and_then(|list| {
+                list.iter()
+                    .find(|inbound| inbound.get("tag").and_then(Json::as_str) == Some(tag))
+            })
+            .and_then(|inbound| inbound.get("protocol"))
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        if matches!(proto, "socks" | "http" | "mixed" | "dokodemo-door" | "tun") {
+            eprintln!(
+                "shadowtls v1 inbound in {path}: detour `{tag}` ({proto}) carries no credential check; anyone who completes the camouflage handshake can use it"
+            );
+        }
+    }
     Ok(ServerConfig {
         version,
         password,
@@ -1154,6 +1201,7 @@ fn handle_client(
     halted: &Arc<AtomicBool>,
     route: Option<&Arc<proxy::RouteShared>>,
 ) -> io::Result<()> {
+    let _ = client.set_read_timeout(Some(crate::budgets::handshake()));
     let first = read_frame(&mut client.try_clone()?)?;
     let version = config.version;
     let sni = client_hello_sni(&first);
@@ -1205,7 +1253,11 @@ fn handle_client(
     let Some(user) = verify_client_hello(&first, &config.users) else {
         let (handshake, wildcard) = if let Some(custom) = custom {
             (custom, None)
-        } else if config.wildcard == WildcardSni::All {
+        } else if config.wildcard == WildcardSni::All
+            && sni.as_deref().is_some_and(|name| {
+                name.parse::<IpAddr>().is_err() && !name.eq_ignore_ascii_case("localhost")
+            })
+        {
             (default, sni.as_deref())
         } else {
             (default, None)
@@ -1350,8 +1402,10 @@ fn relay_v2(
                 let snap = *snapshots.lock().unwrap_or_else(PoisonError::into_inner);
                 let head = &frame[5..5 + V2_TAG];
                 let matched = match snap.current {
-                    Some(sum) if sum.as_slice() == head => Some(sum),
-                    _ => snap.last.filter(|sum| sum.as_slice() == head),
+                    Some(sum) if crate::proxy::constant_time_eq(sum.as_slice(), head) => Some(sum),
+                    _ => snap
+                        .last
+                        .filter(|sum| crate::proxy::constant_time_eq(sum.as_slice(), head)),
                 };
                 if matched.is_some() {
                     stop.store(true, Ordering::SeqCst);
@@ -1432,7 +1486,7 @@ fn relay_v3(
             verify.update(&random);
             verify.update(b"C");
             verify.update(&frame[9..]);
-            if tag(&verify)[..TAG] == frame[5..9] {
+            if crate::proxy::constant_time_eq(&tag(&verify)[..TAG], &frame[5..9]) {
                 verify.update(&frame[5..9]);
                 stop.store(true, Ordering::SeqCst);
                 let mut frame = frame;
@@ -1573,6 +1627,7 @@ fn run_upstream(
 }
 
 fn relay_raw(client: &Connection, upstream: &Connection, halted: &AtomicBool) -> io::Result<()> {
+    let _ = client.set_read_timeout(None);
     let mut upstream_read = upstream.try_clone()?;
     let mut client_write = client.try_clone()?;
     let server = std::thread::Builder::new()
@@ -1636,6 +1691,7 @@ fn serve_inner(
         let _ = upstream.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
+    let _ = client.set_read_timeout(None);
     let target = crate::conn::parse_target(&if host.contains(':') {
         format!("[{host}]:{port}")
     } else {

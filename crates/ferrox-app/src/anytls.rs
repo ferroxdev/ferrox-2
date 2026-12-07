@@ -1589,10 +1589,12 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
         stream.close();
         return;
     }
-    let resolved = match destination {
-        Address::Name(host, port) => proxy::resolve_outbound_with(None, &host, port),
-        Address::Address(address) => Some(address),
+    let asked = match destination {
+        Address::Name(host, port) => crate::proxy::Destination::Name(host, port),
+        Address::Address(address) => crate::proxy::Destination::Address(address),
     };
+    let resolved = crate::proxy::direct_destination(&asked)
+        .filter(|address| !crate::proxy::direct_blocked(crate::router::Network::Tcp, *address));
     let Some(address) = resolved else {
         stream.synack(b"anytls: dial failed");
         stream.close();

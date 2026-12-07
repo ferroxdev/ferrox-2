@@ -1744,6 +1744,7 @@ fn run(
         sessions: 0,
         udp_sockets: Arc::new(AtomicUsize::new(0)),
         retry_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &retry_secret),
+        used_retry: HashMap::new(),
         touched: Vec::new(),
         touched_ids: HashSet::new(),
         dead: HashSet::new(),
@@ -1832,6 +1833,7 @@ struct Server {
     sessions: usize,
     udp_sockets: Arc<AtomicUsize>,
     retry_key: ring::hmac::Key,
+    used_retry: HashMap<Vec<u8>, Instant>,
     /// Sessions this worker owed a turn at the end of a batch, kept so each batch reuses one capacity.
     touched: Vec<Arc<Session>>,
     /// The identities in `touched`, so a burst's repeat visit is one hash, not a walk of the list.
@@ -2057,6 +2059,22 @@ impl Server {
         if header.dcid.as_ref() != retry_scid.as_slice() {
             return None;
         }
+        let used_at = Instant::now();
+        if self
+            .used_retry
+            .get(token)
+            .is_some_and(|at| used_at.duration_since(*at) < RETRY_TOKEN_TTL)
+        {
+            return None;
+        }
+        if self.used_retry.len() >= 8192 {
+            self.used_retry
+                .retain(|_, at| used_at.duration_since(*at) < RETRY_TOKEN_TTL);
+            if self.used_retry.len() >= 8192 {
+                self.used_retry.clear();
+            }
+        }
+        self.used_retry.insert(token.to_vec(), used_at);
         let odcid = quiche::ConnectionId::from_ref(&odcid);
         let retry_scid = quiche::ConnectionId::from_ref(&retry_scid);
         let mut scid = [0u8; SCID_LEN];
@@ -2564,7 +2582,9 @@ fn serve_tcp(mut stream: QuicStream, freedom: bool, worker: LiveWorker) {
         drop(stream);
         return;
     };
-    let Some(target) = proxy::resolve_outbound_with(None, &host, port) else {
+    let Some(target) = proxy::direct_destination(&crate::proxy::Destination::Name(host, port))
+        .filter(|address| !proxy::direct_blocked(crate::router::Network::Tcp, *address))
+    else {
         stream.close();
         drop(stream);
         return;
@@ -2852,6 +2872,9 @@ fn deliver_udp(
     payload: &[u8],
     now: Instant,
 ) {
+    if proxy::direct_blocked(crate::router::Network::Udp, target) {
+        return;
+    }
     let Some(entry) = inner.udp.get_mut(&association) else {
         return;
     };

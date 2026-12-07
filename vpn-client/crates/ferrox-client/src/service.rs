@@ -1476,6 +1476,13 @@ impl Service {
 
     fn check_update(&self) {
         let url = self.store.settings.update_url.trim().to_owned();
+        if !url.starts_with("https://") || crate::latency::parse_http(&url).is_none() {
+            self.toast(
+                ToastLevel::Error,
+                "the update URL must be a valid https:// URL",
+            );
+            return;
+        }
         if url.is_empty() {
             self.toast(
                 ToastLevel::Warning,
@@ -1499,10 +1506,18 @@ impl Service {
                     .call()
                     .map_err(|error| error.to_string())
                     .and_then(|mut response| {
+                        use std::io::Read as _;
+                        let mut body = String::new();
                         response
                             .body_mut()
-                            .read_to_string()
-                            .map_err(|error| error.to_string())
+                            .as_reader()
+                            .take(8192 + 1)
+                            .read_to_string(&mut body)
+                            .map_err(|error| error.to_string())?;
+                        if body.len() > 8192 {
+                            return Err("update response too large".to_owned());
+                        }
+                        Ok(body)
                     });
                 match result {
                     Ok(body) => events.emit(Event::Update {
@@ -1546,6 +1561,16 @@ impl Service {
                 }
                 store.profiles.truncate(4096);
                 store.subscriptions.truncate(4096);
+                store.settings.routing.truncate(256);
+                store.settings.tun_exclude.truncate(256);
+                store.settings.dns.servers.truncate(16);
+                store.settings.dns.doh_servers.truncate(16);
+                store.settings.dns.dot_servers.truncate(16);
+                if !store.settings.update_url.starts_with("https://")
+                    || crate::latency::parse_http(&store.settings.update_url).is_none()
+                {
+                    store.settings.update_url = crate::model::Settings::default().update_url;
+                }
                 self.disconnect();
                 self.store = store;
                 self.save();
@@ -1568,7 +1593,7 @@ impl Service {
                 out.push('\n');
             }
         }
-        match std::fs::File::create(&path).and_then(|mut file| file.write_all(out.as_bytes())) {
+        match crate::storage::write_atomic(&path, out.as_bytes()) {
             Ok(()) => self.toast(ToastLevel::Success, format!("exported {}", path.display())),
             Err(error) => self.toast(ToastLevel::Error, format!("export: {error}")),
         }
@@ -1749,10 +1774,19 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
         .get(&subscription.url)
         .call()
         .map_err(|error| format!("{}: {error}", subscription.url))?;
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| format!("{}: {error}", subscription.url))?;
+    let mut body = String::new();
+    {
+        use std::io::Read as _;
+        response
+            .body_mut()
+            .as_reader()
+            .take(10 * 1024 * 1024 + 1)
+            .read_to_string(&mut body)
+            .map_err(|error| format!("{}: {error}", subscription.url))?;
+    }
+    if body.len() > 10 * 1024 * 1024 {
+        return Err(format!("{}: subscription is too large", subscription.url));
+    }
     let format = if subscription.format == crate::model::SubscriptionFormat::V2ray {
         import::detect_format(&body)
     } else {

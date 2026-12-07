@@ -723,10 +723,12 @@ pub fn lane_regions(kind: LaneKind, settings: &Settings) -> Result<Vec<LaneRegio
 
 fn foxy_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {
     let binary = crate::engine::resolve_binary(EngineKind::Ferrox, settings)?;
-    let output = std::process::Command::new(binary)
-        .arg("edges")
-        .output()
-        .map_err(|error| format!("cannot read the Foxy catalogue: {error}"))?;
+    let output = crate::engine::output_bounded(
+        std::process::Command::new(binary).arg("edges"),
+        std::time::Duration::from_secs(20),
+        1024 * 1024,
+    )
+    .map_err(|error| format!("cannot read the Foxy catalogue: {error}"))?;
     if !output.status.success() {
         return Err("the Foxy catalogue did not answer".to_owned());
     }
@@ -761,10 +763,19 @@ fn veepn_regions() -> Result<Vec<LaneRegion>, String> {
         .get("https://antpeak.com/v3/location/extension/")
         .call()
         .map_err(|error| format!("cannot read the VeePN list: {error}"))?;
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| format!("cannot read the VeePN list: {error}"))?;
+    let mut text = String::new();
+    {
+        use std::io::Read as _;
+        response
+            .body_mut()
+            .as_reader()
+            .take(1024 * 1024 + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| format!("cannot read the VeePN list: {error}"))?;
+    }
+    if text.len() > 1024 * 1024 {
+        return Err("cannot read the VeePN list: response too large".to_owned());
+    }
     let document: Value =
         serde_json::from_str(&text).map_err(|_| "the VeePN list was not JSON".to_owned())?;
     let mut regions = Vec::new();
@@ -810,11 +821,14 @@ fn psiphon_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {
         &serde_json::to_vec(&document).map_err(|error| format!("config: {error}"))?,
     )
     .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    let output = std::process::Command::new(binary)
-        .arg("psiphon-regions")
-        .arg("-c")
-        .arg(&path)
-        .output();
+    let output = crate::engine::output_bounded(
+        std::process::Command::new(binary)
+            .arg("psiphon-regions")
+            .arg("-c")
+            .arg(&path),
+        std::time::Duration::from_secs(20),
+        1024 * 1024,
+    );
     let _ = std::fs::remove_file(&path);
     let output = output.map_err(|error| format!("cannot read the Psiphon list: {error}"))?;
     if !output.status.success() {

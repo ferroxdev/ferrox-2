@@ -1288,7 +1288,10 @@ fn serve_inbounds_counted(
                     handler_tag.clone(),
                     &networks,
                     portal_inbound(protocol),
-                    canonical_protocol(protocol) == "vless",
+                    matches!(
+                        canonical_protocol(protocol),
+                        "vless" | "naive" | "hysteria" | "tuic" | "anytls"
+                    ),
                 );
             }
             let handler_users = vmess_users;
@@ -5989,7 +5992,10 @@ fn route_shared_with_api(
                 tag: inbound_tag(inbound),
                 networks,
                 portal: portal_inbound(protocol),
-                redirects: canonical_protocol(protocol) == "vless",
+                redirects: matches!(
+                    canonical_protocol(protocol),
+                    "vless" | "naive" | "hysteria" | "tuic" | "anytls"
+                ),
             })
         })
         .collect();
@@ -6416,7 +6422,10 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
     let tag = inbound_tag(inbound);
     let protocol = inbound.get("protocol").and_then(Json::as_str).unwrap_or("");
     let portal = portal_inbound(protocol);
-    let redirects = canonical_protocol(protocol) == "vless";
+    let redirects = matches!(
+        canonical_protocol(protocol),
+        "vless" | "naive" | "hysteria" | "tuic" | "anytls"
+    );
     let routing = shared
         .routing
         .read()
@@ -18979,6 +18988,10 @@ fn serve_hysteria_flow(mut flow: crate::hysteria::Flow, freedom: bool) {
         flow.close();
         return;
     };
+    if direct_blocked(crate::router::Network::Tcp, target) {
+        flow.close();
+        return;
+    }
     let mut raw = [0u8; 2050];
     let padding = crate::hysteria::hysteria_padding(128, 1024, &mut raw);
     let mut ok = Vec::with_capacity(4 + padding.len());
@@ -19149,6 +19162,10 @@ fn serve_hysteria_v1_flow(mut flow: crate::hysteria::Flow, host: &str, port: u16
         flow.close();
         return;
     };
+    if direct_blocked(crate::router::Network::Tcp, target) {
+        flow.close();
+        return;
+    }
     let Some(uplink) = dial_or_report(&target) else {
         let mut reply = Vec::with_capacity(8);
         let _ = ferrox_core::hysteria_v1::encode_server_response(
@@ -33375,7 +33392,7 @@ fn blocks_direct(
 }
 
 /// Whether the default direct lane blocks this network and address.
-fn direct_blocked(network: crate::router::Network, target: SocketAddr) -> bool {
+pub(crate) fn direct_blocked(network: crate::router::Network, target: SocketAddr) -> bool {
     direct_freedom().is_some_and(|freedom| blocks_direct(freedom, network, target))
 }
 
@@ -33402,7 +33419,7 @@ fn direct_mux_address<R: Fn(&str, u16) -> Option<SocketAddr>>(
 }
 
 /// The address a direct sing-mux substream dials after its redirect.
-fn direct_destination(target: &Destination) -> Option<SocketAddr> {
+pub(crate) fn direct_destination(target: &Destination) -> Option<SocketAddr> {
     match target {
         Destination::Address(address) => direct_dial_target(*address),
         Destination::Name(host, port) => direct_request_resolve(host, *port),

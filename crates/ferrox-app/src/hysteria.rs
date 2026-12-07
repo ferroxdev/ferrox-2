@@ -2719,7 +2719,7 @@ struct Router<'a> {
 }
 
 /// A stateless reset token belongs to one connection, so the shared template is minted afresh before each accept; a failed mint refuses the connection rather than sharing one.
-fn mint_reset_token(template: &mut quiche::Config, enabled: bool) -> bool {
+pub(crate) fn mint_reset_token(template: &mut quiche::Config, enabled: bool) -> bool {
     if !enabled {
         template.set_stateless_reset_token(None);
         return true;
