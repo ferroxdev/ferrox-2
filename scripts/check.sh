@@ -79,6 +79,7 @@ if [[ $fast == 0 ]]; then
   ./scripts/check-fixture-safety.sh --selftest
   ./scripts/run-benchmark-matrix.sh --selftest
   ./scripts/release-plan.sh --selftest
+  python3 scripts/live_speedtest_redact.py --selftest
   python3 scripts/workflow-result.py --selftest
   python3 scripts/rewrite-depinfo.py --selftest
   python3 scripts/psiphon-target.py --selftest
