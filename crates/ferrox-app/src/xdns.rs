@@ -11,6 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ferrox_core::kcp::{Resolver, ResolverKind, XdnsConfig, XdnsDomain, XdnsResolver};
+
+use crate::dnsnet::{DohTlsSession, TcpSession, UdpSession};
 use ferrox_core::tls::TlsConfig;
 
 use crate::json::Json;
@@ -404,6 +406,7 @@ impl Shared {
     }
 
     fn run(&self) {
+        let mut carrier = Carrier::new(*self.addr.lock().unwrap());
         loop {
             let query = {
                 let mut queue = self.queries.lock().unwrap();
@@ -415,7 +418,7 @@ impl Shared {
                 }
                 queue.items.pop_front().unwrap()
             };
-            let Some(answer) = self.answer(&query) else {
+            let Some(answer) = carrier.answer(&self.spec, &query) else {
                 continue;
             };
             let mut reads = self.reads.lock().unwrap();
@@ -428,77 +431,164 @@ impl Shared {
             }
         }
     }
+}
 
-    fn answer(&self, query: &[u8]) -> Option<Vec<u8>> {
-        match self.spec.kind {
-            ResolverKind::Udp => crate::dnsnet::udp(
-                &self.spec.host,
-                self.spec.port,
-                query,
-                None,
-                None,
-                QUERY_TIMEOUT,
-                true,
-            )
-            .ok(),
-            ResolverKind::Tcp => crate::dnsnet::tcp(
-                &self.spec.host,
-                self.spec.port,
-                query,
-                None,
-                None,
-                QUERY_TIMEOUT,
-                true,
-            )
-            .ok(),
-            ResolverKind::Https => self.https(query),
+/// The resolver transports one worker keeps between queries. A UDP or TCP
+/// session, an HTTP/2 session and an HTTP/3 connection each survive a successful
+/// exchange; a failed exchange drops only that session so the next query dials
+/// again instead of reading a stale answer.
+struct Carrier {
+    fallback: SocketAddr,
+    udp: Option<UdpSession>,
+    tcp: Option<TcpSession>,
+    doh: Option<DohTlsSession>,
+    h3: Option<Arc<crate::xhttp_h3::H3Client>>,
+}
+
+impl Carrier {
+    fn new(fallback: SocketAddr) -> Self {
+        Self {
+            fallback,
+            udp: None,
+            tcp: None,
+            doh: None,
+            h3: None,
         }
     }
 
-    fn https(&self, query: &[u8]) -> Option<Vec<u8>> {
-        if self.spec.h3 {
-            let peer = crate::proxy::resolve_endpoint(&self.spec.host, self.spec.port)
-                .unwrap_or_else(|| *self.addr.lock().unwrap());
-            let tls = self.spec.tls.as_deref().cloned().unwrap_or_default();
-            let client = crate::xhttp_h3::H3Client::connect_tuned(
-                peer,
-                &self.spec.host,
-                &tls,
-                self.spec.quic.as_ref(),
-                false,
-            )?;
-            let authority = if self.spec.host.contains(':') {
-                format!("[{}]", self.spec.host)
-            } else {
-                self.spec.host.clone()
-            };
-            let authority = if self.spec.port == 443 {
-                authority
-            } else {
-                format!("{authority}:{}", self.spec.port)
-            };
-            let head = format!(
-                "POST {} HTTP/1.1\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\n",
-                self.spec.path
-            );
-            let (status, answer) = client
-                .ask(
-                    &head,
-                    &authority,
-                    Some(query),
-                    Some(ferrox_core::dns::MESSAGE_MAX),
-                )
-                .ok()?;
-            return (status == 200).then_some(answer);
+    fn answer(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
+        match spec.kind {
+            ResolverKind::Udp => {
+                if self.udp.is_none() {
+                    self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
+                }
+                let answer = self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT);
+                if answer.is_err() {
+                    self.udp = None;
+                }
+                answer.ok()
+            }
+            ResolverKind::Tcp => {
+                if self.tcp.is_none() {
+                    self.tcp =
+                        TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true)
+                            .ok();
+                }
+                let answer = self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT);
+                if answer.is_err() {
+                    self.tcp = None;
+                }
+                answer.ok()
+            }
+            ResolverKind::Https if spec.h3 => self.answer_h3(spec, query),
+            ResolverKind::Https => {
+                if self.doh.as_ref().is_none_or(|session| !session.reusable()) {
+                    self.doh = DohTlsSession::open(
+                        &spec.host,
+                        spec.port,
+                        &spec.path,
+                        spec.tls.as_deref(),
+                        QUERY_TIMEOUT,
+                    )
+                    .ok();
+                }
+                match self.doh.as_mut()?.exchange_status(query, QUERY_TIMEOUT) {
+                    Ok((200, answer)) => Some(answer),
+                    Ok(_) => None,
+                    Err(_) => {
+                        self.doh = None;
+                        None
+                    }
+                }
+            }
         }
-        crate::dnsnet::doh_tls(
-            &self.spec.host,
-            self.spec.port,
-            &self.spec.path,
-            query,
-            self.spec.tls.as_deref(),
-            QUERY_TIMEOUT,
-        )
-        .ok()
+    }
+
+    fn answer_h3(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
+        if self.h3.as_ref().is_none_or(|client| !client.reusable()) {
+            let peer =
+                crate::proxy::resolve_endpoint(&spec.host, spec.port).unwrap_or(self.fallback);
+            let tls = spec.tls.as_deref().cloned().unwrap_or_default();
+            self.h3 = crate::xhttp_h3::H3Client::connect_tuned(
+                peer,
+                &spec.host,
+                &tls,
+                spec.quic.as_ref(),
+                false,
+            );
+        }
+        let client = self.h3.as_ref()?;
+        let authority = if spec.host.contains(':') {
+            format!("[{}]", spec.host)
+        } else {
+            spec.host.clone()
+        };
+        let authority = if spec.port == 443 {
+            authority
+        } else {
+            format!("{authority}:{}", spec.port)
+        };
+        let head = format!(
+            "POST {} HTTP/1.1\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\n",
+            spec.path
+        );
+        let answer = client.ask(
+            &head,
+            &authority,
+            Some(query),
+            Some(ferrox_core::dns::MESSAGE_MAX),
+        );
+        match answer {
+            Ok((200, answer)) => Some(answer),
+            Ok(_) => None,
+            Err(_) => {
+                self.h3 = None;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Carrier, ResolverKind, ResolverSpec};
+    use std::net::{SocketAddr, UdpSocket};
+
+    #[test]
+    fn one_udp_worker_keeps_one_resolver_socket() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("the udp server binds");
+        let port = server.local_addr().expect("the udp address").port();
+        let server = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            for answer in [b"one".as_slice(), b"two".as_slice()] {
+                let mut query = [0u8; 64];
+                let (read, peer) = server.recv_from(&mut query).expect("the udp query");
+                peers.push(peer);
+                let mut reply = vec![query[0], query[1]];
+                reply.extend_from_slice(answer);
+                server.send_to(&reply, peer).expect("the udp answer");
+                assert!(read > 1, "the query carries an id");
+            }
+            peers
+        });
+        let spec = ResolverSpec {
+            kind: ResolverKind::Udp,
+            host: "127.0.0.1".to_owned(),
+            port,
+            path: "/".to_owned(),
+            worker: 1,
+            tls: None,
+            h3: false,
+            quic: None,
+        };
+        let mut carrier = Carrier::new(SocketAddr::from(([0, 0, 0, 0], 0)));
+        let first = carrier.answer(&spec, b"q1").expect("the first answer");
+        assert_eq!(&first[..2], b"q1");
+        assert_eq!(&first[2..], b"one");
+        let second = carrier.answer(&spec, b"q2").expect("the second answer");
+        assert_eq!(&second[..2], b"q2");
+        assert_eq!(&second[2..], b"two");
+        let peers = server.join().expect("the server finishes");
+        assert_eq!(peers[0], peers[1], "both queries ride one socket");
     }
 }
