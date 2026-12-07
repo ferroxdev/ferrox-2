@@ -1221,6 +1221,9 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
         Protocol::Http => Ok(server_outbound("http", &share)),
         Protocol::Hysteria | Protocol::Hysteria2 => Ok(hysteria_outbound(&share, protocol)),
         Protocol::Tuic => Ok(tuic_outbound(&share)),
+        Protocol::AnyTls => Ok(anytls_outbound(&share)),
+        Protocol::ShadowTls => Ok(shadowtls_outbound(&share)),
+        Protocol::Naive => Ok(naive_outbound(&share)),
         Protocol::Wireguard => wireguard_outbound(&share),
         Protocol::Unknown => Err("an unknown protocol needs a raw outbound".to_owned()),
     }
@@ -1537,6 +1540,78 @@ fn tuic_outbound(share: &Share) -> Value {
     json!({
         "protocol": "tuic",
         "settings": settings,
+        "streamSettings": {"security": "tls", "tlsSettings": tls}
+    })
+}
+
+fn anytls_outbound(share: &Share) -> Value {
+    let (user, rest) = userinfo(share);
+    let password = rest.unwrap_or(user);
+    let sni = get(share, "sni").unwrap_or(share.host.as_str());
+    let mut tls = json!({"serverName": sni});
+    if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    let mut settings = json!({
+        "servers": [{
+            "address": &share.host,
+            "port": share.port,
+            "password": password,
+        }]
+    });
+    if let Some(client) = get(share, "client").or_else(|| get(share, "client_metadata")) {
+        settings["client"] = Value::String(client.to_owned());
+    }
+    if let Some(padding) = get(share, "padding_scheme").or_else(|| get(share, "padding-scheme")) {
+        settings["padding_scheme"] = Value::String(padding.to_owned());
+    }
+    json!({
+        "protocol": "anytls",
+        "settings": settings,
+        "streamSettings": {"security": "tls", "tlsSettings": tls}
+    })
+}
+
+fn shadowtls_outbound(share: &Share) -> Value {
+    let (user, rest) = userinfo(share);
+    let password = rest.unwrap_or(user);
+    let sni = get(share, "sni").unwrap_or(share.host.as_str());
+    let mut server = json!({
+        "server": &share.host,
+        "server_port": share.port,
+        "password": password,
+    });
+    if let Some(version) = get(share, "version").and_then(|value| value.parse::<u32>().ok()) {
+        server["version"] = Value::from(version);
+    }
+    let mut tls = json!({"serverName": sni});
+    if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    json!({
+        "protocol": "shadowtls",
+        "settings": {"servers": [server]},
+        "streamSettings": {"security": "tls", "tlsSettings": tls}
+    })
+}
+
+fn naive_outbound(share: &Share) -> Value {
+    let (username, password) = userinfo(share);
+    let sni = get(share, "sni").unwrap_or(share.host.as_str());
+    let mut tls = json!({"serverName": sni});
+    if truthy(get(share, "insecure").or_else(|| get(share, "allow_insecure"))) {
+        tls["allowInsecure"] = Value::Bool(true);
+    }
+    json!({
+        "protocol": "naive",
+        "settings": {
+            "servers": [{
+                "address": &share.host,
+                "port": share.port,
+                "username": username,
+                "password": password.unwrap_or(""),
+            }]
+        },
         "streamSettings": {"security": "tls", "tlsSettings": tls}
     })
 }

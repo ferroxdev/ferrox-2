@@ -166,6 +166,9 @@ fun parseLink(rawLink: String): Profile? {
         "hysteria" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "anytls" -> Protocol.ANYTLS
+        "shadowtls" -> Protocol.SHADOWTLS
+        "naive+https", "naive+http", "naive" -> Protocol.NAIVE
         "wireguard", "wg" -> Protocol.WIREGUARD
         "socks", "socks5" -> Protocol.SOCKS
         "http", "https" -> Protocol.HTTP
@@ -443,6 +446,9 @@ private fun clashProtocol(type: String, cipher: String?): Protocol? = when (type
     "hysteria" -> Protocol.HYSTERIA
     "hysteria2", "hy2" -> Protocol.HYSTERIA2
     "tuic" -> Protocol.TUIC
+    "anytls" -> Protocol.ANYTLS
+    "shadowtls" -> Protocol.SHADOWTLS
+    "naive" -> Protocol.NAIVE
     "wireguard" -> Protocol.WIREGUARD
     "socks", "socks5" -> Protocol.SOCKS
     "http" -> Protocol.HTTP
@@ -579,6 +585,9 @@ private fun singBoxProtocol(type: String, method: String?): Protocol? = when (ty
     "hysteria" -> Protocol.HYSTERIA
     "hysteria2", "hy2" -> Protocol.HYSTERIA2
     "tuic" -> Protocol.TUIC
+    "anytls" -> Protocol.ANYTLS
+    "shadowtls" -> Protocol.SHADOWTLS
+    "naive" -> Protocol.NAIVE
     "wireguard" -> Protocol.WIREGUARD
     "socks" -> Protocol.SOCKS
     "http" -> Protocol.HTTP

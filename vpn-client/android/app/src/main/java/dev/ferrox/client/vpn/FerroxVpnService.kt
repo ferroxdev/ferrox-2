@@ -27,6 +27,7 @@ import dev.ferrox.client.model.LaneKind
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.model.Settings
 import java.net.InetAddress
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,7 +38,12 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
 class FerroxVpnService : VpnService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate +
+            CoroutineExceptionHandler { _, error ->
+                runCatching { updateNotification("Error: ${error.message}") }
+            },
+    )
     private val client by lazy { FerroxClient.get(this) }
 
     private var tunnel: ParcelFileDescriptor? = null
@@ -271,6 +277,9 @@ class FerroxVpnService : VpnService() {
                 }
                 starting = false
             }
+        } catch (error: Exception) {
+            updateNotification("Cannot start: ${error.message}")
+            stopVpn()
         } finally {
             if (tunnel == null) starting = false
         }

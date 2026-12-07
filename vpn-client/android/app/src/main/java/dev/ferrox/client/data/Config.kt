@@ -451,6 +451,8 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
             value.str("auth_str") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
+        Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.WIREGUARD -> value.str("private_key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
@@ -537,11 +539,15 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         "hysteria" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "anytls" -> Protocol.ANYTLS
+        "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
+        "naive" -> Protocol.NAIVE
         "wireguard" -> Protocol.WIREGUARD
         "socks", "socks5" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
         else -> return null
     }
+
 
     val userinfo = when (protocol) {
         Protocol.VLESS, Protocol.VMESS -> value.str("uuid") ?: return null
@@ -551,6 +557,8 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
             value.str("auth-str") ?: value.str("auth") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
+        Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.WIREGUARD -> value.str("private-key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
@@ -743,6 +751,9 @@ private fun outboundFromShare(share: Share, protocol: Protocol): JsonObject = wh
     Protocol.HTTP -> serverOutbound("http", share)
     Protocol.HYSTERIA, Protocol.HYSTERIA2 -> hysteriaOutbound(share, protocol)
     Protocol.TUIC -> tuicOutbound(share)
+    Protocol.ANYTLS -> anytlsOutbound(share)
+    Protocol.SHADOWTLS -> shadowtlsOutbound(share)
+    Protocol.NAIVE -> naiveOutbound(share)
     Protocol.WIREGUARD -> wireguardOutbound(share)
     Protocol.UNKNOWN -> throw ConfigException("an unknown protocol needs a raw outbound")
 }
@@ -978,6 +989,111 @@ private fun tuicOutbound(share: Share): JsonObject {
     }
     return buildJsonObject {
         put("protocol", "tuic")
+        put("settings", settings)
+        put("streamSettings", buildJsonObject {
+            put("security", "tls")
+            put("tlsSettings", tls)
+        })
+    }
+}
+
+private fun anytlsOutbound(share: Share): JsonObject {
+    val (user, rest) = userinfo(share)
+    val sni = get(share, "sni") ?: share.host
+    val tls = buildJsonObject {
+        put("serverName", sni)
+        if (truthy(get(share, "insecure") ?: get(share, "allow_insecure") ?: get(share, "allowInsecure"))) {
+            put("allowInsecure", true)
+        }
+    }
+    val settings = buildJsonObject {
+        put(
+            "servers",
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("address", share.host)
+                        put("port", share.port)
+                        put("password", rest ?: user)
+                    },
+                )
+            },
+        )
+        (get(share, "client") ?: get(share, "client_metadata"))?.let { put("client", it) }
+        (get(share, "padding_scheme") ?: get(share, "padding-scheme"))?.let { put("padding_scheme", it) }
+    }
+    return buildJsonObject {
+        put("protocol", "anytls")
+        put("settings", settings)
+        put("streamSettings", buildJsonObject {
+            put("security", "tls")
+            put("tlsSettings", tls)
+        })
+    }
+}
+
+private fun shadowtlsOutbound(share: Share): JsonObject {
+    val (user, rest) = userinfo(share)
+    val password = rest ?: user
+    val sni = get(share, "sni") ?: share.host
+    val version = get(share, "version")?.toIntOrNull()
+    val settings = buildJsonObject {
+        put(
+            "servers",
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("server", share.host)
+                        put("server_port", share.port)
+                        put("password", password)
+                        version?.let { put("version", it) }
+                    },
+                )
+            },
+        )
+    }
+    val tls = buildJsonObject {
+        put("serverName", sni)
+        if (truthy(get(share, "insecure") ?: get(share, "allow_insecure") ?: get(share, "allowInsecure"))) {
+            put("allowInsecure", true)
+        }
+    }
+    return buildJsonObject {
+        put("protocol", "shadowtls")
+        put("settings", settings)
+        put("streamSettings", buildJsonObject {
+            put("security", "tls")
+            put("tlsSettings", tls)
+        })
+    }
+}
+
+private fun naiveOutbound(share: Share): JsonObject {
+    val (username, password) = userinfo(share)
+    val sni = get(share, "sni") ?: share.host
+    val tls = buildJsonObject {
+        put("serverName", sni)
+        if (truthy(get(share, "insecure") ?: get(share, "allow_insecure") ?: get(share, "allowInsecure"))) {
+            put("allowInsecure", true)
+        }
+    }
+    val settings = buildJsonObject {
+        put(
+            "servers",
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("address", share.host)
+                        put("port", share.port)
+                        put("username", username)
+                        put("password", password ?: "")
+                    },
+                )
+            },
+        )
+    }
+    return buildJsonObject {
+        put("protocol", "naive")
         put("settings", settings)
         put("streamSettings", buildJsonObject {
             put("security", "tls")
