@@ -86,6 +86,7 @@ fn padding_cipher(
 struct PaddingSender {
     cipher: PaddingCipher,
     config: PaddingConfig,
+    padded: Vec<u8>,
 }
 
 impl PaddingSender {
@@ -98,33 +99,38 @@ impl PaddingSender {
         Ok(Self {
             cipher: padding_cipher(obfuscated_key, cookie, direction)?,
             config,
+            padded: Vec::new(),
         })
     }
 
     /// A non-empty payload gets the no-padding prefix; an empty one may be padded or omitted.
-    fn pad(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn padded(&mut self, body: &[u8]) -> Result<&[u8], String> {
+        self.padded.clear();
         if body.is_empty() {
             if coin_probability(self.config.omit) {
-                return Ok(Vec::new());
+                return Ok(&self.padded);
             }
             let span = self.config.max - self.config.min + 1;
             let size = self.config.min
                 + usize::try_from(random_below(u64::try_from(span).unwrap_or(1))).unwrap_or(0);
             let mut header = [1u8, (size >> 8) as u8, size as u8];
             self.cipher.apply_keystream(&mut header);
-            let mut out = Vec::with_capacity(header.len() + size);
-            out.extend_from_slice(&header);
-            out.resize(header.len() + size, 0);
-            getrandom::fill(&mut out[header.len()..])
+            self.padded.extend_from_slice(&header);
+            self.padded.resize(header.len() + size, 0);
+            getrandom::fill(&mut self.padded[header.len()..])
                 .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
-            return Ok(out);
+            return Ok(&self.padded);
         }
         let mut prefix = [0u8];
         self.cipher.apply_keystream(&mut prefix);
-        let mut out = Vec::with_capacity(1 + body.len());
-        out.push(prefix[0]);
-        out.extend_from_slice(body);
-        Ok(out)
+        self.padded.push(prefix[0]);
+        self.padded.extend_from_slice(body);
+        Ok(&self.padded)
+    }
+
+    #[cfg(test)]
+    fn pad(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(self.padded(body)?.to_vec())
     }
 }
 
@@ -1261,40 +1267,42 @@ impl MeekHttp {
             self.open()?;
         }
         let poll = body.is_empty();
-        let padded;
-        let body = if let Some(sender) = self.request_padding.as_mut() {
-            padded = sender.pad(body)?;
-            padded.as_slice()
-        } else {
-            body
-        };
-        let mut sink = CountingWriter {
-            inner: sink,
-            written: 0,
-        };
-        let mut attempts = 0u8;
-        loop {
-            match self.exchange_into(body, &mut sink, max_body) {
-                Ok(()) => break,
-                Err(failure) => {
-                    let retry = !self.preconnected
-                        && sink.written == 0
-                        && attempts < MAX_REQUEST_RETRIES
-                        && (poll || failure.rejected || self.stream.is_none());
-                    self.stream = None;
-                    if !retry {
-                        return Err(failure.message);
+        let mut sender = self.request_padding.take();
+        let result = (|| -> Result<usize, String> {
+            let body = match sender.as_mut() {
+                Some(sender) => sender.padded(body)?,
+                None => body,
+            };
+            let mut sink = CountingWriter {
+                inner: sink,
+                written: 0,
+            };
+            let mut attempts = 0u8;
+            loop {
+                match self.exchange_into(body, &mut sink, max_body) {
+                    Ok(()) => break,
+                    Err(failure) => {
+                        let retry = !self.preconnected
+                            && sink.written == 0
+                            && attempts < MAX_REQUEST_RETRIES
+                            && (poll || failure.rejected || self.stream.is_none());
+                        self.stream = None;
+                        if !retry {
+                            return Err(failure.message);
+                        }
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(50 * u64::from(attempts)));
+                        self.open()?;
                     }
-                    attempts += 1;
-                    std::thread::sleep(Duration::from_millis(50 * u64::from(attempts)));
-                    self.open()?;
                 }
             }
-        }
-        if coin_probability(self.profile.redial_tls) && !self.preconnected {
-            self.stream = None;
-        }
-        Ok(sink.written)
+            if coin_probability(self.profile.redial_tls) && !self.preconnected {
+                self.stream = None;
+            }
+            Ok(sink.written)
+        })();
+        self.request_padding = sender;
+        result
     }
 
     /// Try each front and each resolved address until one handshakes. A single
@@ -2617,5 +2625,85 @@ mod math_order_cost {
             }
         }
         assert_eq!(plaintext_fast(16), plaintext_old(16));
+    }
+}
+
+#[cfg(test)]
+mod pad_cost {
+    use super::*;
+
+    fn old_pad(sender: &mut PaddingSender, body: &[u8]) -> Result<Vec<u8>, String> {
+        if body.is_empty() {
+            if coin_probability(sender.config.omit) {
+                return Ok(Vec::new());
+            }
+            let span = sender.config.max - sender.config.min + 1;
+            let size = sender.config.min
+                + usize::try_from(random_below(u64::try_from(span).unwrap_or(1))).unwrap_or(0);
+            let mut header = [1u8, (size >> 8) as u8, size as u8];
+            sender.cipher.apply_keystream(&mut header);
+            let mut out = Vec::with_capacity(header.len() + size);
+            out.extend_from_slice(&header);
+            out.resize(header.len() + size, 0);
+            getrandom::fill(&mut out[header.len()..])
+                .map_err(|error| format!("psiphon meek padding entropy: {error}"))?;
+            return Ok(out);
+        }
+        let mut prefix = [0u8];
+        sender.cipher.apply_keystream(&mut prefix);
+        let mut out = Vec::with_capacity(1 + body.len());
+        out.push(prefix[0]);
+        out.extend_from_slice(body);
+        Ok(out)
+    }
+
+    fn sender() -> PaddingSender {
+        PaddingSender::new(
+            "obfuscated-key",
+            "cookie-value",
+            b"meek-payload-padding-requests",
+            PaddingConfig {
+                omit: 0.0,
+                min: 8,
+                max: 32,
+            },
+        )
+        .expect("sender")
+    }
+
+    #[inline(never)]
+    fn pad_fast(sender: &mut PaddingSender, body: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = sender.padded(std::hint::black_box(body)).unwrap();
+            total = total
+                .wrapping_add(out.len())
+                .wrapping_add(usize::from(out[0]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn pad_old(sender: &mut PaddingSender, body: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = old_pad(sender, std::hint::black_box(body)).unwrap();
+            total = total
+                .wrapping_add(out.len())
+                .wrapping_add(usize::from(out[0]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_reused_padding_buffer_matches_the_fresh_one() {
+        let body: Vec<u8> = (0..1400).map(|at| (at * 47) as u8).collect();
+        let mut fast = sender();
+        let mut old = sender();
+        assert_eq!(
+            fast.padded(&body).unwrap(),
+            old_pad(&mut old, &body).unwrap().as_slice()
+        );
+        assert_eq!(pad_fast(&mut fast, &body, 4), pad_old(&mut old, &body, 4));
     }
 }

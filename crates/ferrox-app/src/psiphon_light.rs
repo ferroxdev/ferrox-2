@@ -1113,6 +1113,7 @@ pub(crate) struct LightStream<T> {
     read_padding_done: bool,
     write_padding_done: bool,
     wire: Vec<u8>,
+    wire_len: usize,
     wire_at: usize,
     payload: std::ops::Range<usize>,
     pending: Vec<u8>,
@@ -1128,7 +1129,12 @@ impl<T> LightStream<T> {
             header_left: header.len(),
             read_padding_done: false,
             write_padding_done: false,
-            wire: Vec::with_capacity(BUFFER),
+            wire: {
+                let mut wire = Vec::with_capacity(BUFFER);
+                wire.resize(BUFFER, 0);
+                wire
+            },
+            wire_len: 0,
             wire_at: 0,
             payload: 0..0,
             pending: header,
@@ -1159,18 +1165,18 @@ impl<T: Read> Read for LightStream<T> {
             }
             self.compact();
             if self.read_padding_done {
-                if self.wire_at == self.wire.len() {
+                if self.wire_at == self.wire_len {
                     return self.inner.read(out);
                 }
-                let count = (self.wire.len() - self.wire_at).min(out.len());
+                let count = (self.wire_len - self.wire_at).min(out.len());
                 out[..count].copy_from_slice(&self.wire[self.wire_at..self.wire_at + count]);
                 self.wire_at += count;
                 return Ok(count);
             }
             let at = self.wire_at;
-            if self.wire.len() - at < 2 {
-                if !fill(&mut self.inner, &mut self.wire)? {
-                    return if at == self.wire.len() {
+            if self.wire_len - at < 2 {
+                if !self.refill()? {
+                    return if at == self.wire_len {
                         Ok(0)
                     } else {
                         Err(truncated_frame())
@@ -1184,8 +1190,8 @@ impl<T: Read> Read for LightStream<T> {
                 self.read_padding_done = true;
                 continue;
             }
-            if self.wire.len() - at < 4 {
-                if !fill(&mut self.inner, &mut self.wire)? {
+            if self.wire_len - at < 4 {
+                if !self.refill()? {
                     return Err(truncated_frame());
                 }
                 continue;
@@ -1198,8 +1204,8 @@ impl<T: Read> Read for LightStream<T> {
                 ));
             }
             let frame = 4 + usize::from(padding) + usize::from(payload);
-            if self.wire.len() - at < frame {
-                if !fill(&mut self.inner, &mut self.wire)? {
+            if self.wire_len - at < frame {
+                if !self.refill()? {
                     return Err(truncated_frame());
                 }
                 continue;
@@ -1211,24 +1217,42 @@ impl<T: Read> Read for LightStream<T> {
     }
 }
 
-impl<T> LightStream<T> {
-    /// Drop the consumed prefix once it is worth the move, so a long run of frames
+impl<T: Read> LightStream<T> {
+    /// Append one read to the wire's own room, returning whether more bytes arrived.
+    fn refill(&mut self) -> io::Result<bool> {
+        if self.wire_len == self.wire.len() {
+            self.compact();
+            if self.wire_len == self.wire.len() {
+                let grown = self.wire.len().saturating_add(BUFFER);
+                self.wire.resize(grown, 0);
+            }
+        }
+        let base = self.wire_len;
+        let count = fill(&mut self.inner, &mut self.wire, base)?;
+        if count == 0 {
+            return Ok(false);
+        }
+        self.wire_len = base + count;
+        Ok(true)
+    }
+
+    /// Drop the consumed prefix once the wire is full, so a long run of frames
     /// does not carry every byte it has already returned.
     fn compact(&mut self) {
         if self.wire_at == 0 {
             return;
         }
-        if self.wire_at == self.wire.len() {
-            self.wire.clear();
+        if self.wire_at == self.wire_len {
             self.wire_at = 0;
+            self.wire_len = 0;
             return;
         }
-        if self.wire_at < BUFFER / 2 && self.wire.len() < self.wire.capacity() {
+        if self.wire_len < self.wire.len() {
             return;
         }
-        let live = self.wire.len() - self.wire_at;
-        self.wire.copy_within(self.wire_at.., 0);
-        self.wire.truncate(live);
+        let live = self.wire_len - self.wire_at;
+        self.wire.copy_within(self.wire_at..self.wire_len, 0);
+        self.wire_len = live;
         self.wire_at = 0;
     }
 }
@@ -1241,31 +1265,9 @@ fn truncated_frame() -> io::Error {
     )
 }
 
-/// Read one frame into `wire`'s own tail, returning whether more frames remain.
-fn fill<T: Read>(inner: &mut T, wire: &mut Vec<u8>) -> io::Result<bool> {
-    let base = wire.len();
-    let spare = wire.capacity().saturating_sub(base);
-    let room = if spare == 0 {
-        wire.reserve(BUFFER);
-        BUFFER
-    } else {
-        spare.min(BUFFER)
-    };
-    wire.resize(base + room, 0);
-    match inner.read(&mut wire[base..]) {
-        Ok(0) => {
-            wire.truncate(base);
-            Ok(false)
-        }
-        Ok(count) => {
-            wire.truncate(base + count);
-            Ok(true)
-        }
-        Err(error) => {
-            wire.truncate(base);
-            Err(error)
-        }
-    }
+/// Read into the wire's own room at `base`, returning how many bytes arrived.
+fn fill<T: Read>(inner: &mut T, wire: &mut [u8], base: usize) -> io::Result<usize> {
+    inner.read(&mut wire[base..])
 }
 
 impl<T: Write> Write for LightStream<T> {
@@ -1744,8 +1746,8 @@ mod tests {
                 Ok(count)
             }
         }
-        let mut wire = Vec::with_capacity(BUFFER);
-        wire.extend_from_slice(b"head");
+        let mut wire = vec![0u8; BUFFER];
+        wire[..4].copy_from_slice(b"head");
         let capacity = wire.capacity();
         let tail = wire.as_ptr().wrapping_add(4);
         let mut probe = Once {
@@ -1753,7 +1755,7 @@ mod tests {
             sent: false,
             seen: std::ptr::null(),
         };
-        assert!(fill(&mut probe, &mut wire).expect("fills"));
+        assert_eq!(fill(&mut probe, &mut wire, 4).expect("fills"), 5);
         assert_eq!(&wire[..9], b"headframe");
         assert_eq!(probe.seen, tail, "the reader wrote the wire's own tail");
         assert_eq!(
@@ -2040,16 +2042,16 @@ mod tests {
                 Ok(count)
             }
         }
-        let mut wire = Vec::with_capacity(BUFFER);
+        let mut wire = vec![0u8; BUFFER];
         let capacity = wire.capacity();
         let base = wire.as_ptr();
         let mut probe = Probe {
             seen: std::ptr::null(),
             payload: b"frame",
         };
-        assert!(fill(&mut probe, &mut wire).expect("fills"));
+        assert_eq!(fill(&mut probe, &mut wire, 0).expect("fills"), 5);
         assert_eq!(probe.seen, base, "the reader wrote the wire's own room");
-        assert_eq!(wire, b"frame");
+        assert_eq!(&wire[..5], b"frame");
         assert_eq!(wire.capacity(), capacity, "the wire keeps its allocation");
     }
 
@@ -2675,6 +2677,7 @@ mod tests {
         stream.wire.extend_from_slice(b"hi");
         stream.wire.extend_from_slice(&STOP_PADDING.to_be_bytes());
         stream.wire.extend_from_slice(b"rest");
+        stream.wire_len = stream.wire.len();
         let mut out = [0u8; 2];
         stream.read_exact(&mut out).expect("padded");
         assert!(!stream.read_padding_done);
@@ -2747,5 +2750,105 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fill_cost {
+    use super::*;
+
+    fn old_fill<T: Read>(inner: &mut T, wire: &mut Vec<u8>) -> io::Result<bool> {
+        let base = wire.len();
+        let spare = wire.capacity().saturating_sub(base);
+        let room = if spare == 0 {
+            wire.reserve(BUFFER);
+            BUFFER
+        } else {
+            spare.min(BUFFER)
+        };
+        wire.resize(base + room, 0);
+        match inner.read(&mut wire[base..]) {
+            Ok(0) => {
+                wire.truncate(base);
+                Ok(false)
+            }
+            Ok(count) => {
+                wire.truncate(base + count);
+                Ok(true)
+            }
+            Err(error) => {
+                wire.truncate(base);
+                Err(error)
+            }
+        }
+    }
+
+    struct Once<'a> {
+        payload: &'a [u8],
+        sent: bool,
+    }
+
+    impl Read for Once<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent {
+                return Ok(0);
+            }
+            self.sent = true;
+            let count = self.payload.len().min(buf.len());
+            buf[..count].copy_from_slice(&self.payload[..count]);
+            Ok(count)
+        }
+    }
+
+    #[inline(never)]
+    fn fill_fast(payload: &[u8], rounds: usize) -> usize {
+        let mut wire = vec![0u8; BUFFER];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut probe = Once {
+                payload,
+                sent: false,
+            };
+            let count = super::fill(&mut probe, &mut wire, 0).unwrap();
+            total = total.wrapping_add(count).wrapping_add(usize::from(wire[0]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fill_old(payload: &[u8], rounds: usize) -> usize {
+        let mut wire = Vec::with_capacity(BUFFER);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            wire.clear();
+            let mut probe = Once {
+                payload,
+                sent: false,
+            };
+            old_fill(&mut probe, &mut wire).unwrap();
+            total = total
+                .wrapping_add(wire.len())
+                .wrapping_add(usize::from(wire[0]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_unzeroed_wire_matches_the_resized_one() {
+        let payload: Vec<u8> = (0..1400).map(|at| (at * 43) as u8).collect();
+        let mut fast = vec![0u8; BUFFER];
+        let mut slow = Vec::with_capacity(BUFFER);
+        let mut fast_probe = Once {
+            payload: &payload,
+            sent: false,
+        };
+        let mut slow_probe = Once {
+            payload: &payload,
+            sent: false,
+        };
+        let fast_count = super::fill(&mut fast_probe, &mut fast, 0).unwrap();
+        old_fill(&mut slow_probe, &mut slow).unwrap();
+        assert_eq!(&fast[..fast_count], &slow[..]);
+        assert_eq!(fill_fast(&payload, 4), fill_old(&payload, 4));
     }
 }

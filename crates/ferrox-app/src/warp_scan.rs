@@ -294,9 +294,21 @@ fn sample_cidr(cidr: &str, count: usize) -> Vec<Ipv4Addr> {
     let usable = size - 2;
     let want = (count as u64).min(usable);
     let mut out = Vec::with_capacity(want as usize);
-    for index in 0..want {
-        let offset = 1 + (index * usable / want);
+    if want == 0 {
+        return out;
+    }
+    let step = usable / want;
+    let remain = usable % want;
+    let mut offset = 1u64;
+    let mut carry = 0u64;
+    for _ in 0..want {
         out.push(Ipv4Addr::from((u64::from(base) + offset) as u32));
+        offset += step;
+        carry += remain;
+        if carry >= want {
+            carry -= want;
+            offset += 1;
+        }
     }
     out
 }
@@ -1076,5 +1088,78 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod sample_cost {
+    use super::*;
+
+    fn old_sample_cidr(cidr: &str, count: usize) -> Vec<Ipv4Addr> {
+        let Some((base, prefix)) = parse_cidr(cidr) else {
+            return Vec::new();
+        };
+        let host_bits = 32u32.saturating_sub(u32::from(prefix));
+        if host_bits >= 32 {
+            return Vec::new();
+        }
+        let size = 1u64 << host_bits;
+        if size <= 2 {
+            return vec![Ipv4Addr::from(base)];
+        }
+        let usable = size - 2;
+        let want = (count as u64).min(usable);
+        let mut out = Vec::with_capacity(want as usize);
+        for index in 0..want {
+            let offset = 1 + (index * usable / want);
+            out.push(Ipv4Addr::from((u64::from(base) + offset) as u32));
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn sample_fast(cidr: &str, count: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = super::sample_cidr(std::hint::black_box(cidr), std::hint::black_box(count));
+            total = total
+                .wrapping_add(out.len())
+                .wrapping_add(usize::from(out[0].octets()[3]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn sample_old(cidr: &str, count: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = old_sample_cidr(std::hint::black_box(cidr), std::hint::black_box(count));
+            total = total
+                .wrapping_add(out.len())
+                .wrapping_add(usize::from(out[0].octets()[3]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_remainder_walk_matches_the_multiply_and_divide() {
+        for (cidr, count) in [
+            ("10.0.0.0/16", 1024),
+            ("10.0.0.0/16", 0),
+            ("162.159.192.0/24", 250),
+            ("10.0.0.0/8", 4096),
+            ("192.0.2.0/30", 2),
+            ("192.0.2.0/31", 1),
+        ] {
+            assert_eq!(
+                super::sample_cidr(cidr, count),
+                old_sample_cidr(cidr, count),
+                "{cidr} {count}"
+            );
+        }
+        assert_eq!(
+            sample_fast("10.0.0.0/16", 1024, 2),
+            sample_old("10.0.0.0/16", 1024, 2)
+        );
     }
 }

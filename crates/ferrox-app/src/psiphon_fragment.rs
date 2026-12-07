@@ -575,14 +575,11 @@ fn split_client_hello(record: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn tls_record(content_type: u8, version: [u8; 2], payload: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(payload.len())
+        .unwrap_or(u16::MAX)
+        .to_be_bytes();
     let mut record = Vec::with_capacity(5 + payload.len());
-    record.push(content_type);
-    record.extend_from_slice(&version);
-    record.extend_from_slice(
-        &u16::try_from(payload.len())
-            .unwrap_or(u16::MAX)
-            .to_be_bytes(),
-    );
+    record.extend_from_slice(&[content_type, version[0], version[1], len[0], len[1]]);
     record.extend_from_slice(payload);
     record
 }
@@ -1051,5 +1048,60 @@ mod tests {
         ));
         let error = stream.write(b"ping").expect_err("an expired write");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
+#[cfg(test)]
+mod record_cost {
+    use super::*;
+
+    fn old_tls_record(content_type: u8, version: [u8; 2], payload: &[u8]) -> Vec<u8> {
+        let mut record = Vec::with_capacity(5 + payload.len());
+        record.push(content_type);
+        record.extend_from_slice(&version);
+        record.extend_from_slice(
+            &u16::try_from(payload.len())
+                .unwrap_or(u16::MAX)
+                .to_be_bytes(),
+        );
+        record.extend_from_slice(payload);
+        record
+    }
+
+    #[inline(never)]
+    fn record_fast(payload: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let record = super::tls_record(0x16, [3, 3], std::hint::black_box(payload));
+            total = total
+                .wrapping_add(record.len())
+                .wrapping_add(usize::from(record[4]));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn record_old(payload: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let record = old_tls_record(0x16, [3, 3], std::hint::black_box(payload));
+            total = total
+                .wrapping_add(record.len())
+                .wrapping_add(usize::from(record[4]));
+        }
+        total
+    }
+
+    #[test]
+    fn the_header_store_matches_the_field_appends() {
+        for len in [0usize, 1, 2, 5, 64, 1400] {
+            let payload: Vec<u8> = (0..len).map(|at| (at * 53) as u8).collect();
+            assert_eq!(
+                super::tls_record(0x16, [3, 3], &payload),
+                old_tls_record(0x16, [3, 3], &payload)
+            );
+        }
+        let payload: Vec<u8> = (0..1400).map(|at| (at * 53) as u8).collect();
+        assert_eq!(record_fast(&payload, 4), record_old(&payload, 4));
     }
 }

@@ -399,11 +399,7 @@ fn generate(node: &Node, out: &mut Vec<u8>, work: &mut usize) -> Result<(), Stri
         return Err("replacement too complex".to_owned());
     }
     match node {
-        Node::Literal(bytes) => {
-            for byte in bytes {
-                push(out, *byte)?;
-            }
-        }
+        Node::Literal(bytes) => append_literal(out, bytes)?,
         Node::Class(ranges) => {
             let total: usize = ranges
                 .iter()
@@ -457,6 +453,15 @@ fn push(out: &mut Vec<u8>, byte: u8) -> Result<(), String> {
     Ok(())
 }
 
+/// Copy one literal run, bounded by the replacement limit.
+fn append_literal(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    if out.len().saturating_add(bytes.len()) > REPLACEMENT_MAX {
+        return Err("replacement too long".to_owned());
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 /// Expand `$1`/`${name}` references into `out`, refusing to grow past the replacement bound.
 fn expand_into(
     out: &mut Vec<u8>,
@@ -465,10 +470,12 @@ fn expand_into(
 ) -> io::Result<()> {
     let mut at = 0;
     while at < replacement.len() {
-        let byte = replacement[at];
-        if byte != b'$' {
-            append_bounded(out, &replacement[at..=at])?;
-            at += 1;
+        if replacement[at] != b'$' {
+            let start = at;
+            while at < replacement.len() && replacement[at] != b'$' {
+                at += 1;
+            }
+            append_bounded(out, &replacement[start..at])?;
             continue;
         }
         at += 1;
@@ -2852,5 +2859,229 @@ mod random_in_cost {
             panic!("the family is kept");
         };
         assert_eq!(&drawn.octets()[..4], &base.octets()[..4]);
+    }
+}
+
+#[cfg(test)]
+mod literal_cost {
+    use super::*;
+
+    fn old_generate(node: &Node, out: &mut Vec<u8>, work: &mut usize) -> Result<(), String> {
+        *work = work.saturating_add(1);
+        if *work > EXPANSION_MAX {
+            return Err("replacement too complex".to_owned());
+        }
+        match node {
+            Node::Literal(bytes) => {
+                for byte in bytes {
+                    push(out, *byte)?;
+                }
+            }
+            Node::Class(ranges) => {
+                let total: usize = ranges
+                    .iter()
+                    .map(|(start, end)| usize::from(*end - *start) + 1)
+                    .sum();
+                let mut pick =
+                    usize::try_from(random_below(u64::try_from(total).unwrap_or(u64::MAX)))
+                        .unwrap_or(0);
+                for (start, end) in ranges {
+                    let span = usize::from(*end - *start) + 1;
+                    if pick < span {
+                        push(out, *start + u8::try_from(pick).unwrap_or(0))?;
+                        break;
+                    }
+                    pick -= span;
+                }
+            }
+            Node::Any => push(out, crate::psiphon_ssh::random::<1>()[0])?,
+            Node::Concat(nodes) => {
+                for child in nodes {
+                    old_generate(child, out, work)?;
+                }
+            }
+            Node::Alternate(branches) => {
+                let index = usize::try_from(random_below(
+                    u64::try_from(branches.len()).unwrap_or(u64::MAX),
+                ))
+                .unwrap_or(0);
+                old_generate(
+                    &branches[index.min(branches.len().saturating_sub(1))],
+                    out,
+                    work,
+                )?;
+            }
+            Node::Repeat(child, min, max) => {
+                let span = u64::try_from(max.saturating_sub(*min)).unwrap_or(0) + 1;
+                let count = min.saturating_add(usize::try_from(random_below(span)).unwrap_or(0));
+                for _ in 0..count {
+                    old_generate(child, out, work)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn old_expand_into(
+        out: &mut Vec<u8>,
+        replacement: &[u8],
+        captures: &regex::bytes::Captures<'_>,
+    ) -> io::Result<()> {
+        let mut at = 0;
+        while at < replacement.len() {
+            let byte = replacement[at];
+            if byte != b'$' {
+                append_bounded(out, &replacement[at..=at])?;
+                at += 1;
+                continue;
+            }
+            at += 1;
+            if replacement.get(at) == Some(&b'$') {
+                append_bounded(out, b"$")?;
+                at += 1;
+                continue;
+            }
+            let (name, next) = if replacement.get(at) == Some(&b'{') {
+                let start = at + 1;
+                let Some(end) = replacement[start..]
+                    .iter()
+                    .position(|byte| *byte == b'}')
+                    .map(|index| start + index)
+                else {
+                    append_bounded(out, b"$")?;
+                    continue;
+                };
+                (&replacement[start..end], end + 1)
+            } else {
+                let start = at;
+                while replacement
+                    .get(at)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                {
+                    at += 1;
+                }
+                if start == at {
+                    append_bounded(out, b"$")?;
+                    continue;
+                }
+                (&replacement[start..at], at)
+            };
+            let name = std::str::from_utf8(name).unwrap_or("");
+            let found = name
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| captures.get(index))
+                .or_else(|| captures.name(name));
+            if let Some(found) = found {
+                append_bounded(out, found.as_bytes())?;
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn generate_fast(node: &Node, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::new();
+            let mut work = 0usize;
+            super::generate(std::hint::black_box(node), &mut out, &mut work).unwrap();
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn generate_old(node: &Node, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::new();
+            let mut work = 0usize;
+            old_generate(std::hint::black_box(node), &mut out, &mut work).unwrap();
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn expand_fast(
+        replacement: &[u8],
+        captures: &regex::bytes::Captures<'_>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::new();
+            super::expand_into(
+                &mut out,
+                std::hint::black_box(replacement),
+                std::hint::black_box(captures),
+            )
+            .unwrap();
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn expand_old(
+        replacement: &[u8],
+        captures: &regex::bytes::Captures<'_>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = Vec::new();
+            old_expand_into(
+                &mut out,
+                std::hint::black_box(replacement),
+                std::hint::black_box(captures),
+            )
+            .unwrap();
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_literal_run_matches_the_byte_loop() {
+        let node = Node::Literal(b"a-literal-replacement-run-of-bytes".to_vec());
+        let mut fast = Vec::new();
+        let mut old = Vec::new();
+        super::generate(&node, &mut fast, &mut 0).unwrap();
+        old_generate(&node, &mut old, &mut 0).unwrap();
+        assert_eq!(fast, old);
+        assert_eq!(generate_fast(&node, 4), generate_old(&node, 4));
+    }
+
+    #[test]
+    fn the_literal_run_matches_the_byte_loop_on_a_prefix() {
+        let node = Node::Concat(vec![
+            Node::Literal(b"prefix-".to_vec()),
+            Node::Literal(b"suffix".to_vec()),
+        ]);
+        let mut fast = Vec::new();
+        let mut old = Vec::new();
+        super::generate(&node, &mut fast, &mut 0).unwrap();
+        old_generate(&node, &mut old, &mut 0).unwrap();
+        assert_eq!(fast, old);
+    }
+
+    #[test]
+    fn the_text_run_matches_the_byte_append() {
+        let regex = regex::bytes::Regex::new("(abc)").unwrap();
+        let value = b"abc";
+        let captures = regex.captures(value).unwrap();
+        let replacement = b"node-$1.example/with/a/long/literal/run";
+        let mut fast = Vec::new();
+        let mut old = Vec::new();
+        super::expand_into(&mut fast, replacement, &captures).unwrap();
+        old_expand_into(&mut old, replacement, &captures).unwrap();
+        assert_eq!(fast, old);
+        assert_eq!(
+            expand_fast(replacement, &captures, 4),
+            expand_old(replacement, &captures, 4)
+        );
     }
 }

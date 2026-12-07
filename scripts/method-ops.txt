@@ -727,3 +727,25 @@ engine-api  metrics::math_order3_cost::the_prometheus_label_costs_three_passes  
 engine-api  metrics::math_order3_cost::the_prometheus_label_costs_three_passes  ferrox_app::metrics::math_order3_cost::escape_old
 engine-observatory  observatory::math_order3_cost::the_probe_label_costs_the_format  ferrox_app::observatory::math_order3_cost::label_fast
 engine-observatory  observatory::math_order3_cost::the_probe_label_costs_the_format  ferrox_app::observatory::math_order3_cost::label_old
+
+# math-order4: zero-free ICMP buffers, quad checksums, remainder walks and literal runs.
+kcp  kcp::icmp::math_order4_cost::the_quad_checksum_matches_the_word_one  ferrox_core::kcp::icmp::math_order4_cost::checksum_fast
+kcp  kcp::icmp::math_order4_cost::the_quad_checksum_matches_the_word_one  ferrox_core::kcp::icmp::math_order4_cost::checksum_old
+kcp  kcp::icmp::math_order4_cost::the_zero_free_message_matches_the_filled_one  ferrox_core::kcp::icmp::math_order4_cost::message_fast
+kcp  kcp::icmp::math_order4_cost::the_zero_free_message_matches_the_filled_one  ferrox_core::kcp::icmp::math_order4_cost::message_old
+kcp  kcp::icmp::math_order4_cost::the_zero_free_request_matches_the_filled_one  ferrox_core::kcp::icmp::math_order4_cost::request_fast
+kcp  kcp::icmp::math_order4_cost::the_zero_free_request_matches_the_filled_one  ferrox_core::kcp::icmp::math_order4_cost::request_old
+kcp  kcp::icmp::math_order4_cost::the_single_store_header_matches_the_field_writes  ferrox_core::kcp::icmp::math_order4_cost::frame_fast
+kcp  kcp::icmp::math_order4_cost::the_single_store_header_matches_the_field_writes  ferrox_core::kcp::icmp::math_order4_cost::frame_old
+warp  warp_scan::sample_cost::the_remainder_walk_matches_the_multiply_and_divide  ferrox_app::warp_scan::sample_cost::sample_fast
+warp  warp_scan::sample_cost::the_remainder_walk_matches_the_multiply_and_divide  ferrox_app::warp_scan::sample_cost::sample_old
+carrier-psiphon  psiphon_dns::literal_cost::the_literal_run_matches_the_byte_loop  ferrox_app::psiphon_dns::literal_cost::generate_fast
+carrier-psiphon  psiphon_dns::literal_cost::the_literal_run_matches_the_byte_loop  ferrox_app::psiphon_dns::literal_cost::generate_old
+carrier-psiphon  psiphon_dns::literal_cost::the_text_run_matches_the_byte_append  ferrox_app::psiphon_dns::literal_cost::expand_fast
+carrier-psiphon  psiphon_dns::literal_cost::the_text_run_matches_the_byte_append  ferrox_app::psiphon_dns::literal_cost::expand_old
+carrier-psiphon  psiphon_light::fill_cost::the_unzeroed_wire_matches_the_resized_one  ferrox_app::psiphon_light::fill_cost::fill_fast
+carrier-psiphon  psiphon_light::fill_cost::the_unzeroed_wire_matches_the_resized_one  ferrox_app::psiphon_light::fill_cost::fill_old
+carrier-psiphon  psiphon_meek::pad_cost::the_reused_padding_buffer_matches_the_fresh_one  ferrox_app::psiphon_meek::pad_cost::pad_fast
+carrier-psiphon  psiphon_meek::pad_cost::the_reused_padding_buffer_matches_the_fresh_one  ferrox_app::psiphon_meek::pad_cost::pad_old
+carrier-psiphon  psiphon_fragment::record_cost::the_header_store_matches_the_field_appends  ferrox_app::psiphon_fragment::record_cost::record_fast
+carrier-psiphon  psiphon_fragment::record_cost::the_header_store_matches_the_field_appends  ferrox_app::psiphon_fragment::record_cost::record_old
