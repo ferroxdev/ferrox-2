@@ -1043,7 +1043,7 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
                         Ok(_) => match self.try_open_prefix() {
                             Ok(true) => {}
                             Ok(false) => break,
-                            Err(error) => {
+                            Err(_) => {
                                 self.at = before.0;
                                 self.left = before.1;
                                 self.chunk = before.2;
