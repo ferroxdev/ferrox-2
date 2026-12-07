@@ -4932,34 +4932,36 @@ fn dns_config(raw: Option<&Json>, dns_servers: &[SocketAddr]) -> crate::psiphon_
         protocol_transform_specs(raw, "DNSResolverProtocolTransformSpecs"),
         protocol_transform_scopes(raw, "DNSResolverProtocolTransformScopedSpecNames"),
     ));
-    config.preresolved_labels = if let Some(Json::Obj(labels)) =
-        raw.and_then(|settings| settings.get("DNSResolverPreresolvedIPAddressCIDRs"))
-    {
-        labels
-            .iter()
-            .filter_map(|(label, value)| {
-                let texts: Vec<String> = match value {
-                    Json::Arr(items) => items
-                        .iter()
-                        .filter_map(Json::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                    Json::Str(text) => vec![text.clone()],
-                    _ => return None,
-                };
-                let networks = crate::psiphon_dns::Config::cidrs(&texts);
-                (!networks.is_empty()).then(|| (label.to_ascii_lowercase(), networks))
-            })
-            .collect()
-    } else {
-        let networks =
-            crate::psiphon_dns::Config::cidrs(&list("DNSResolverPreresolvedIPAddressCIDRs"));
-        if networks.is_empty() {
-            HashMap::new()
+    config.preresolved_labels = std::sync::Arc::new(
+        if let Some(Json::Obj(labels)) =
+            raw.and_then(|settings| settings.get("DNSResolverPreresolvedIPAddressCIDRs"))
+        {
+            labels
+                .iter()
+                .filter_map(|(label, value)| {
+                    let texts: Vec<String> = match value {
+                        Json::Arr(items) => items
+                            .iter()
+                            .filter_map(Json::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        Json::Str(text) => vec![text.clone()],
+                        _ => return None,
+                    };
+                    let networks = crate::psiphon_dns::Config::cidrs(&texts);
+                    (!networks.is_empty()).then(|| (label.to_ascii_lowercase(), networks))
+                })
+                .collect()
         } else {
-            HashMap::from([(String::new(), networks)])
-        }
-    };
+            let networks =
+                crate::psiphon_dns::Config::cidrs(&list("DNSResolverPreresolvedIPAddressCIDRs"));
+            if networks.is_empty() {
+                HashMap::new()
+            } else {
+                HashMap::from([(String::new(), networks)])
+            }
+        },
+    );
     config.preresolved_probability = decimal(raw, "DNSResolverPreresolvedIPAddressProbability")
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
@@ -7666,6 +7668,9 @@ fn load_tactics_entries(settings: &Settings) -> Result<Vec<Server>, String> {
 
 /// Apply the settings that belong to every session rather than to one entry.
 fn apply_session_settings(servers: &mut [Server], settings: &Settings) {
+    let mut shape = settings.tls_shape.clone();
+    (shape.min_padding, shape.max_padding) = settings.meek_padding;
+    let shared_shape = std::sync::Arc::new(shape);
     for server in servers {
         server.channel_window = settings.ssh_channel_window;
         server.packet_tunnel_channel_window = settings.ssh_packet_tunnel_channel_window;
@@ -7681,8 +7686,7 @@ fn apply_session_settings(servers: &mut [Server], settings: &Settings) {
         {
             meek.headers.clone_from(&settings.meek_headers);
             meek.dns.clone_from(&settings.dns_servers);
-            meek.shape = settings.tls_shape.clone();
-            (meek.shape.min_padding, meek.shape.max_padding) = settings.meek_padding;
+            meek.shape = shared_shape.clone();
         }
     }
 }
@@ -9109,9 +9113,10 @@ fn push_fronted_variant(
     };
     if let Some(profile) = tls_profile.filter(|_| meek.https && !meek.quic) {
         if let Some(fingerprint) = meek.shape.named_profile(profile) {
-            meek.shape.forced_profile = Some(fingerprint);
-            meek.shape.profiles = vec![fingerprint];
-            meek.shape.randomized_probability = 0.0;
+            let shape = std::sync::Arc::make_mut(&mut meek.shape);
+            shape.forced_profile = Some(fingerprint);
+            shape.profiles = vec![fingerprint];
+            shape.randomized_probability = 0.0;
         } else {
             eprintln!("psiphon: unknown FrontedMeekDialOverrides TLSProfile {profile:?}");
         }
@@ -10455,7 +10460,7 @@ fn meek_entry(
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         });
     }
     let has_front = entry
@@ -10574,7 +10579,7 @@ fn meek_entry(
         dns: Vec::new(),
         verify_server_names: Vec::new(),
         verify_pins: Vec::new(),
-        shape: TlsShape::default(),
+        shape: std::sync::Arc::default(),
     })
 }
 
@@ -13614,7 +13619,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -13662,7 +13667,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -13715,7 +13720,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         server
     }
@@ -13895,7 +13900,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -13945,7 +13950,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -13998,7 +14003,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -14040,7 +14045,7 @@ mod tests {
                 provider_id: None,
                 verify_server_names: Vec::new(),
                 verify_pins: Vec::new(),
-                shape: TlsShape::default(),
+                shape: std::sync::Arc::default(),
             }));
             servers.push(server);
         }
@@ -14626,7 +14631,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -14683,7 +14688,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -14729,7 +14734,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -14954,7 +14959,7 @@ mod tests {
             provider_id: Some("fastly".to_owned()),
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -14998,7 +15003,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }
     }
 
@@ -15336,7 +15341,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -15405,7 +15410,7 @@ mod tests {
             provider_id: Some("provider".to_owned()),
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -15465,7 +15470,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -15522,7 +15527,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -15571,7 +15576,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_session_settings(&mut servers, &settings);
@@ -15623,7 +15628,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -15697,7 +15702,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
@@ -15740,7 +15745,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let selected = select_protocols(vec![test_server(false), fronted], &[], &[], 0, true);
         assert_eq!(selected.len(), 1);
@@ -15769,7 +15774,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         };
         let mut direct = test_server(true);
         direct.meek = Some(Box::new(meek()));
@@ -15806,7 +15811,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let selected = select_protocols_with(
             vec![test_server(false), front_only],
@@ -15846,7 +15851,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let selected = select_protocols(vec![test_server(false), unfronted], &[], &[], 0, false);
         assert_eq!(selected.len(), 2);
@@ -16513,7 +16518,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         let https = vec![(
             "All".to_owned(),
@@ -17057,7 +17062,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         assert!(entry_allowed(&fronted, &protocols, true));
     }
@@ -18221,7 +18226,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }));
         apply_session_settings(&mut servers, &settings);
         let padding = servers[0]
@@ -19379,7 +19384,7 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape::default(),
+            shape: std::sync::Arc::default(),
         }
     }
 
