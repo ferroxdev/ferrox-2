@@ -10,7 +10,6 @@ import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Settings
 import java.io.BufferedReader
 import java.io.File
-import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -43,32 +42,6 @@ class Engine(
 ) {
     @Volatile
     private var current: EngineLaunch? = null
-
-    private var jniLoaded: Boolean = false
-
-    init {
-        jniLoaded = runCatching { System.loadLibrary("ferrox_app") }.isSuccess
-        if (!jniLoaded) {
-            onLog("engine: libferrox_app.so failed to load; falling back to process launch")
-        }
-    }
-
-    private external fun nativeStart(
-        configPath: String,
-        stopFile: String,
-        confDir: String,
-        stateDir: String,
-        assetDir: String,
-        tunFd: Int,
-    ): Int
-
-    private external fun nativeTakeLogFd(): Int
-
-    private external fun nativeStop(pid: Int): Boolean
-
-    private external fun nativeIsRunning(pid: Int): Boolean
-
-    private external fun nativeRunCommand(args: Array<String>): String?
 
     private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
@@ -122,39 +95,6 @@ class Engine(
         var running: Process? = null
         var lastError: Exception? = null
         val timeoutMs = if (tun != null) 120_000L else 8_000L
-        if (jniLoaded) {
-            val pid = runCatching {
-                nativeStart(
-                    configFile.absolutePath,
-                    stopFile.absolutePath,
-                    store.configDir.absolutePath,
-                    store.stateDir.absolutePath,
-                    File(store.stateDir, "assets").apply { mkdirs() }.absolutePath,
-                    tun?.fd ?: -1,
-                )
-            }.getOrElse { error ->
-                onLog("engine native start failed: ${error.message}")
-                -1
-            }
-            if (pid > 0) {
-                startNativeLogPump()
-                if (awaitReady(socksPort, null, pid, timeoutMs)) {
-                    if (generation != startGeneration.get()) {
-                        runCatching { nativeStop(pid) }
-                        configFile.delete()
-                        throw EngineException("engine start was cancelled")
-                    }
-                    val launch = EngineLaunch(null, pid, socksPort, configFile, stopFile, metricsPort)
-                    current = launch
-                    onLog("engine serving as pid $pid on 127.0.0.1:$socksPort")
-                    return launch
-                }
-                onLog("native engine did not become ready on 127.0.0.1:$socksPort")
-                runCatching { nativeStop(pid) }
-            } else {
-                onLog("engine native start returned no pid")
-            }
-        }
         val launches = resolveLaunches(settings)
         for ((label, argv) in launches) {
             val builder = ProcessBuilder(argv + listOf("run", "-c", configFile.absolutePath))
@@ -177,7 +117,7 @@ class Engine(
                 continue
             }
             startLogPump(process)
-            if (awaitReady(socksPort, process, process.pid().toInt(), timeoutMs)) {
+            if (awaitReady(socksPort, process, timeoutMs)) {
                 if (generation != startGeneration.get()) {
                     stopProcess(process, stopFile)
                     configFile.delete()
@@ -210,31 +150,8 @@ class Engine(
         startGeneration.incrementAndGet()
         val launch = current ?: return
         current = null
-        val process = launch.process
-        if (process != null) {
-            stopProcess(process, launch.stopFile)
-        } else {
-            runCatching { launch.stopFile.writeText("stop") }
-            if (jniLoaded) runCatching { nativeStop(launch.pidValue) }
-            launch.stopFile.delete()
-        }
+        launch.process?.let { stopProcess(it, launch.stopFile) }
         launch.configFile.delete()
-    }
-
-    private fun startNativeLogPump() {
-        val fd = runCatching { nativeTakeLogFd() }.getOrDefault(-1)
-        if (fd < 0) return
-        val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: return
-        val thread = Thread {
-            runCatching {
-                FileInputStream(descriptor.fileDescriptor).bufferedReader().useLines { lines ->
-                    lines.forEach(onLog)
-                }
-            }
-        }
-        thread.name = "ferrox-engine-log"
-        thread.isDaemon = true
-        thread.start()
     }
 
     private fun stopProcess(process: Process, stopFile: File) {
@@ -247,12 +164,7 @@ class Engine(
         stopFile.delete()
     }
 
-    fun isRunning(): Boolean {
-        val launch = current ?: return false
-        val process = launch.process
-        if (process != null) return process.isAlive
-        return jniLoaded && runCatching { nativeIsRunning(launch.pidValue) }.getOrDefault(false)
-    }
+    fun isRunning(): Boolean = current?.process?.isAlive == true
 
     fun pid(): Int = current?.pidValue ?: 0
 
@@ -304,16 +216,6 @@ class Engine(
     }
 
     fun command(settings: Settings, args: List<String>, timeoutMs: Long = 20_000L): String {
-        if (jniLoaded) {
-            try {
-                return nativeRunCommand(args.toTypedArray())
-                    ?: throw EngineException("ferrox-app command failed")
-            } catch (error: EngineException) {
-                throw error
-            } catch (error: Exception) {
-                throw EngineException(error.message ?: "ferrox-app command failed")
-            }
-        }
         var lastError: Exception? = null
         for ((label, argv) in resolveLaunches(settings)) {
             val builder = ProcessBuilder(argv + args)
@@ -423,14 +325,11 @@ class Engine(
     private fun awaitReady(
         port: Int,
         process: Process?,
-        pidValue: Int,
         timeoutMs: Long,
     ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            val alive = process?.isAlive
-                ?: (jniLoaded && runCatching { nativeIsRunning(pidValue) }.getOrDefault(false))
-            if (!alive) return false
+            if (process?.isAlive != true) return false
             val connected = runCatching {
                 Socket().use { socket ->
                     socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
