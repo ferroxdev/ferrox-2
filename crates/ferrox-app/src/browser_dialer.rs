@@ -422,6 +422,7 @@ fn http_extra(parts: &HeadParts) -> Option<Json> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Ack {
     Ok,
     Fail,

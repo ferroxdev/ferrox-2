@@ -410,6 +410,10 @@ impl WireGuardNoize {
 }
 
 fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
+    const PROPOSAL: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x10, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00,
+        0x0c,
+    ];
     let mut initiator_spi = [0u8; 8];
     if payload.len() >= 8 {
         initiator_spi.copy_from_slice(&payload[..8]);
@@ -418,10 +422,6 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     }
     let mut responder_spi = [0u8; 8];
     let _ = getrandom::fill(&mut responder_spi);
-    const PROPOSAL: [u8; 16] = [
-        0x00, 0x00, 0x00, 0x10, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00,
-        0x0c,
-    ];
     let payload_length = u16::try_from(payload.len()).unwrap_or(u16::MAX);
     let sa_length = 20u32.saturating_add(u32::from(payload_length));
     let total_length = 28u32.saturating_add(sa_length);
@@ -521,15 +521,20 @@ mod tests {
 
     #[test]
     fn a_scan_does_not_retry_the_same_effective_profile() {
-        let mut settings = NoizeSettings::default();
-        settings.profile = Some("heavy".to_owned());
+        let heavy = NoizeSettings {
+            profile: Some("heavy".to_owned()),
+            ..NoizeSettings::default()
+        };
         assert_eq!(
-            settings.wireguard_candidates(),
+            heavy.wireguard_candidates(),
             vec!["heavy", "balanced", "light", "off"]
         );
-        settings.profile = Some("none".to_owned());
+        let none = NoizeSettings {
+            profile: Some("none".to_owned()),
+            ..NoizeSettings::default()
+        };
         assert_eq!(
-            settings.wireguard_candidates(),
+            none.wireguard_candidates(),
             vec!["none", "balanced", "aggressive", "light"]
         );
     }

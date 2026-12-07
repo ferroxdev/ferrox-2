@@ -1003,23 +1003,23 @@ impl SocketOptions {
     }
 
     fn apply(&self, socket: &Socket, addr: SocketAddr, tcp: bool, listen: bool) -> io::Result<()> {
-        if tcp && (!listen || self.keep_alive_set) {
-            match self.keep_alive {
-                Some(keep_alive) => match keep_alive.params(listen) {
-                    Some((idle, interval)) => {
-                        let mut params = TcpKeepalive::new();
-                        if let Some(idle) = idle {
-                            params = params.with_time(Duration::from_secs(idle));
-                        }
-                        if let Some(interval) = interval {
-                            params = params.with_interval(Duration::from_secs(interval));
-                        }
-                        socket.set_keepalive(true)?;
-                        socket.set_tcp_keepalive(&params)?;
+        if tcp
+            && (!listen || self.keep_alive_set)
+            && let Some(keep_alive) = self.keep_alive
+        {
+            match keep_alive.params(listen) {
+                Some((idle, interval)) => {
+                    let mut params = TcpKeepalive::new();
+                    if let Some(idle) = idle {
+                        params = params.with_time(Duration::from_secs(idle));
                     }
-                    None => socket.set_keepalive(false)?,
-                },
-                None => {}
+                    if let Some(interval) = interval {
+                        params = params.with_interval(Duration::from_secs(interval));
+                    }
+                    socket.set_keepalive(true)?;
+                    socket.set_tcp_keepalive(&params)?;
+                }
+                None => socket.set_keepalive(false)?,
             }
         }
         platform::apply(self, socket, addr, tcp, listen)?;
@@ -2350,7 +2350,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_device_bind_fails_before_the_mark_is_set() {
-        let options = parsed(r#"{"interface":"ferrox-no-such-interface","mark":1}"#);
+        let options = parsed(r#"{"interface":"ferrox-no-dev","mark":1}"#);
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
         let err = options
             .apply(&socket, "127.0.0.1:9".parse().expect("addr"), true, false)

@@ -2499,7 +2499,7 @@ mod tests {
             open: AtomicUsize::new(0),
             cut: AtomicUsize::new(0),
             pending: Mutex::new(Vec::new()),
-            masked: false,
+            masked: true,
         });
         let mut reader = WsReader {
             read: stream,
@@ -3277,7 +3277,7 @@ mod tests {
             Vec::new(),
             have,
             HEAD.len(),
-            false,
+            true,
         );
         let mut got = [0u8; 2];
         assert_eq!(reader.read(&mut got).expect("delivers"), 2);
