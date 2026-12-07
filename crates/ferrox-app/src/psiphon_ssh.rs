@@ -5860,52 +5860,6 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-const fn hex_table() -> [u8; 256] {
-    let mut table = [0xff; 256];
-    let mut i = 0usize;
-    loop {
-        let byte = i as u8;
-        table[i] = if byte.is_ascii_digit() {
-            byte - b'0'
-        } else if matches!(byte, b'a'..=b'f') {
-            byte - b'a' + 10
-        } else if matches!(byte, b'A'..=b'F') {
-            byte - b'A' + 10
-        } else {
-            0xff
-        };
-        if i == 255 {
-            break;
-        }
-        i += 1;
-    }
-    table
-}
-
-static HEX_TABLE: [u8; 256] = hex_table();
-
-fn chunk_length(line: &str) -> Option<usize> {
-    let size = line.split(';').next().unwrap_or("").trim();
-    if size.is_empty() {
-        return None;
-    }
-    let fast = size.len() <= usize::BITS as usize / 4;
-    let mut value = 0usize;
-    for byte in size.bytes() {
-        let digit = HEX_TABLE[usize::from(byte)];
-        if digit == 0xff {
-            return usize::from_str_radix(size, 16).ok();
-        }
-        let digit = usize::from(digit);
-        if fast {
-            value = (value << 4) | digit;
-        } else {
-            value = value.checked_mul(16)?.checked_add(digit)?;
-        }
-    }
-    Some(value)
-}
-
 fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -5918,7 +5872,9 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "psiphon web api: a chunk size is truncated".to_owned())?;
         let size = std::str::from_utf8(&body[at..line_end])
             .ok()
-            .and_then(chunk_length)
+            .and_then(|line| {
+                usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).ok()
+            })
             .ok_or_else(|| "psiphon web api: a chunk size is malformed".to_owned())?;
         at = line_end + 2;
         if size == 0 {
@@ -5935,7 +5891,6 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The JSON or CBOR handshake reply; an empty or malformed body leaves every field empty.
 fn parse_handshake(body: &[u8]) -> HandshakeState {
     let json = if body
         .iter()
@@ -8626,54 +8581,12 @@ mod query_cost {
         }
     }
 
-    fn old_chunk_length(line: &str) -> Option<usize> {
-        usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).ok()
-    }
-
-    fn old_decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        let mut at = 0;
-        loop {
-            let rest = body
-                .get(at..)
-                .ok_or_else(|| "psiphon web api: the chunked body ended early".to_owned())?;
-            let line_end = ferrox_core::foxy::line_end(rest)
-                .map(|offset| at + offset)
-                .ok_or_else(|| "psiphon web api: a chunk size is truncated".to_owned())?;
-            let size = std::str::from_utf8(&body[at..line_end])
-                .ok()
-                .and_then(old_chunk_length)
-                .ok_or_else(|| "psiphon web api: a chunk size is malformed".to_owned())?;
-            at = line_end + 2;
-            if size == 0 {
-                return Ok(out);
-            }
-            let end = at
-                .checked_add(size)
-                .ok_or_else(|| "psiphon web api: a chunk overflows".to_owned())?;
-            let chunk = body
-                .get(at..end)
-                .ok_or_else(|| "psiphon web api: a chunk is truncated".to_owned())?;
-            out.extend_from_slice(chunk);
-            at = end + 2;
-        }
-    }
-
     fn long_query() -> String {
         let mut query = String::new();
         for _ in 0..128 {
             query.push_str("a b/c%&=");
         }
         query
-    }
-
-    fn chunked_body() -> Vec<u8> {
-        let mut body = Vec::new();
-        for _ in 0..1024 {
-            body.extend_from_slice(b"5\r\nhello\r\n");
-        }
-        body.extend_from_slice(b"0\r\n\r\n");
-        body
     }
 
     #[inline(never)]
@@ -8702,28 +8615,6 @@ mod query_cost {
         total
     }
 
-    #[inline(never)]
-    fn chunk_fast(rounds: usize) -> usize {
-        let body = chunked_body();
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total
-                .wrapping_add(super::decode_chunked(black_box(&body)).map_or(0, |body| body.len()));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn chunk_old(rounds: usize) -> usize {
-        let body = chunked_body();
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total
-                .wrapping_add(old_decode_chunked(black_box(&body)).map_or(0, |body| body.len()));
-        }
-        total
-    }
-
     #[test]
     fn the_query_encode_costs_the_format() {
         let query = long_query();
@@ -8733,12 +8624,5 @@ mod query_cost {
         old_percent_encode_query(&query, &mut old);
         assert_eq!(fast, old);
         assert_eq!(query_fast(8), query_old(8));
-    }
-
-    #[test]
-    fn the_chunk_decode_costs_the_radix_parse() {
-        let body = chunked_body();
-        assert_eq!(super::decode_chunked(&body), old_decode_chunked(&body));
-        assert_eq!(chunk_fast(8), chunk_old(8));
     }
 }

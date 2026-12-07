@@ -677,8 +677,6 @@ carrier-foxy  foxy_account::math_order_cost::the_endpoint_url_costs_the_capacity
 carrier-foxy  foxy_account::math_order_cost::the_endpoint_url_costs_the_capacity  ferrox_app::foxy_account::math_order_cost::url_old
 carrier-psiphon  psiphon_ssh::query_cost::the_query_encode_costs_the_format  ferrox_app::psiphon_ssh::query_cost::query_fast
 carrier-psiphon  psiphon_ssh::query_cost::the_query_encode_costs_the_format  ferrox_app::psiphon_ssh::query_cost::query_old
-carrier-psiphon  psiphon_ssh::query_cost::the_chunk_decode_costs_the_radix_parse  ferrox_app::psiphon_ssh::query_cost::chunk_fast
-carrier-psiphon  psiphon_ssh::query_cost::the_chunk_decode_costs_the_radix_parse  ferrox_app::psiphon_ssh::query_cost::chunk_old
 carrier-foxy  foxy_account::math_order_cost::the_reply_status_costs_the_split  ferrox_app::foxy_account::math_order_cost::status_fast
 carrier-foxy  foxy_account::math_order_cost::the_reply_status_costs_the_split  ferrox_app::foxy_account::math_order_cost::status_old
 carrier-psiphon  psiphon_meek::math_order_cost::the_meek_plaintext_costs_the_format  ferrox_app::psiphon_meek::math_order_cost::plaintext_fast
