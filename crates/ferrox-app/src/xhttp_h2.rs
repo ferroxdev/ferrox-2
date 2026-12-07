@@ -56,6 +56,9 @@ const CONTROL_BATCH: usize = 8;
 /// A threaded connection returns the peer's credit in one pair per this many queued bytes: four
 /// default frames, so the control thread wakes once for four DATA frames instead of once each.
 const CREDIT_BATCH_BYTES: usize = 64 * 1024;
+
+/// Frame bodies retained for the next read of the same size, per connection.
+const SPARE_BODIES: usize = 8;
 /// The frames one idle settle reads before it hands the pool its answer: a stream's end leaves a
 /// handful at most, and a flooding peer cannot hold a lookup.
 const IDLE_FRAMES: usize = 16;
@@ -1003,7 +1006,7 @@ pub(crate) struct H2Conn {
     decryption: Option<Arc<ferrox_core::vless_encryption::Server>>,
     /// The body buffer the reader handed back, so the next frame reads into the room the last one
     /// left instead of a fresh allocation zeroed for it.
-    spare: Mutex<Vec<u8>>,
+    spare: Mutex<Vec<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for H2Conn {
@@ -2937,9 +2940,9 @@ impl H2Conn {
     /// long buffer would otherwise park sixteen kilobytes behind a one-byte charge.
     fn take_body(&self, len: usize) -> Vec<u8> {
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
-        let body = std::mem::take(&mut *spare);
-        drop(spare);
-        if body.len() == len && body.capacity() == len {
+        if let Some(at) = spare.iter().position(|body| body.capacity() == len) {
+            let mut body = spare.swap_remove(at);
+            body.resize(len, 0);
             body
         } else {
             vec![0u8; len]
@@ -2953,7 +2956,9 @@ impl H2Conn {
             return;
         }
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
-        *spare = body;
+        if spare.len() < SPARE_BODIES {
+            spare.push(body);
+        }
     }
 
     /// Whether another pump already holds the connection's read half.
@@ -5476,6 +5481,33 @@ mod tests {
             counts.zeroed_bytes, 8192,
             "a longer frame pays for its own zeroed room"
         );
+    }
+
+    #[test]
+    fn spare_bodies_keep_each_size_for_the_next_frame_of_that_size() {
+        let (conn, _, _) = bare_conn();
+        let small = conn.take_body(1000);
+        let small_ptr = small.as_ptr();
+        let large = conn.take_body(4096);
+        let large_ptr = large.as_ptr();
+        conn.spare_body(small);
+        conn.spare_body(large);
+        let (body, counts) = ferrox_core::alloc_count::measure(|| conn.take_body(4096));
+        assert_eq!(
+            body.as_ptr(),
+            large_ptr,
+            "the large spare came back for a large frame"
+        );
+        assert_eq!(counts.allocs, 0, "and allocated nothing");
+        conn.spare_body(body);
+        let (body, counts) = ferrox_core::alloc_count::measure(|| conn.take_body(1000));
+        assert_eq!(
+            body.as_ptr(),
+            small_ptr,
+            "the small spare survived the large take"
+        );
+        assert_eq!(body.capacity(), 1000);
+        assert_eq!(counts.allocs, 0, "and allocated nothing");
     }
 
     /// A dial head is already text: its fields go straight into the block, folded on the stack,
