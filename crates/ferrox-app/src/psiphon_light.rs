@@ -146,6 +146,8 @@ impl Write for EstablishmentTcp {
     }
 }
 
+impl ferrox_core::tls::RecordAlignment for EstablishmentTcp {}
+
 impl Client {
     /// Decode and validate the signed entry once, so a bad entry is one line at startup.
     pub(crate) fn new(config: Config) -> Result<Self, String> {
@@ -494,11 +496,11 @@ fn collect_names(der: &[u8], san_present: &mut bool, out: &mut Vec<String>) {
             return;
         };
         if tag == 0xa3 {
-            let Some((0x30, extensions, extensions_end)) = element(der, body) else {
+            let Some((0x30, seq, seq_end)) = element(der, body) else {
                 return;
             };
-            let mut at = extensions;
-            while at < extensions_end {
+            let mut at = seq;
+            while at < seq_end {
                 let Some((0x30, extension, extension_end)) = element(der, at) else {
                     return;
                 };
@@ -920,7 +922,59 @@ impl Peer for TcpStream {
     }
 }
 
+/// Flush the TLS writer; an idle timeout means upload is still pending, not failed.
+fn flush_upload<T: Write>(stream: &mut T) -> io::Result<bool> {
+    match stream.flush() {
+        Ok(()) => Ok(true),
+        Err(error) if idle(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Deliver EOF to the loopback peer once the downstream bytes are all handed over.
+fn note_downstream_eof<P: Peer>(peer: &P, drained: bool, sent: &mut bool) -> Option<Instant> {
+    if drained && !*sent {
+        let _ = peer.shutdown_write();
+        *sent = true;
+        return Some(Instant::now());
+    }
+    None
+}
+
+/// Write buffered downstream bytes to the peer; false means the relay should return.
+fn write_down<P: Peer>(
+    peer: &mut P,
+    down: &[u8],
+    at: &mut usize,
+    len: &mut usize,
+    last_upload: &mut Instant,
+    drained: &mut Instant,
+) -> bool {
+    if *at >= *len {
+        return true;
+    }
+    match peer.write(&down[*at..*len]) {
+        Ok(0) => false,
+        Ok(count) => {
+            *at += count;
+            *last_upload = Instant::now();
+            *drained = Instant::now();
+            if *at == *len {
+                *at = 0;
+                *len = 0;
+            }
+            true
+        }
+        Err(error) if idle(&error) => {
+            std::thread::sleep(POLL);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Service both directions over one framed TLS stream, keeping partial writes.
+#[allow(clippy::too_many_lines)]
 fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer: P) {
     let _ = peer.set_nodelay(true);
     let _ = peer.set_read_timeout(Some(POLL));
@@ -937,6 +991,7 @@ fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer:
     let mut draining = false;
     let mut half_closed = false;
     let mut down_eof_sent = false;
+    let mut down_eof_at = Instant::now();
     loop {
         let queued = stream.queued();
         if peer_eof && queued > 0 && last_upload.elapsed() >= DRAIN {
@@ -945,28 +1000,19 @@ fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer:
         if peer_eof && queued == 0 && draining && drained.elapsed() >= DRAIN {
             return;
         }
-        if down_at < down_len {
-            match peer.write(&down[down_at..down_len]) {
-                Ok(0) => return,
-                Ok(count) => {
-                    down_at += count;
-                    last_upload = Instant::now();
-                    drained = Instant::now();
-                }
-                Err(error) if idle(&error) => std::thread::sleep(POLL),
-                Err(_) => return,
-            }
-            if down_at == down_len {
-                down_at = 0;
-                down_len = 0;
-            }
+        if !write_down(
+            &mut peer,
+            &down,
+            &mut down_at,
+            &mut down_len,
+            &mut last_upload,
+            &mut drained,
+        ) {
+            return;
         }
-        let mut upload_flushed = false;
-        match stream.flush() {
-            Ok(()) => upload_flushed = true,
-            Err(error) if idle(&error) => {}
-            Err(_) => return,
-        }
+        let Ok(upload_flushed) = flush_upload(&mut stream) else {
+            return;
+        };
         if stream.queued() < queued {
             last_upload = Instant::now();
         }
@@ -1020,11 +1066,16 @@ fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer:
                 Err(_) => return,
             }
         }
-        if stream_eof && down_at == down_len && !down_eof_sent {
-            let _ = peer.shutdown_write();
-            down_eof_sent = true;
+        if let Some(at) =
+            note_downstream_eof(&peer, stream_eof && down_at == down_len, &mut down_eof_sent)
+        {
+            down_eof_at = at;
         }
-        if down_eof_sent && peer_eof && stream.queued() == 0 && upload_flushed {
+        if down_eof_sent
+            && stream.queued() == 0
+            && upload_flushed
+            && (peer_eof || down_eof_at.elapsed() >= DRAIN)
+        {
             return;
         }
     }
@@ -1733,6 +1784,7 @@ mod tests {
 
     /// A full peer write sleeps instead of spinning the relay at full speed.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_blocked_peer_does_not_spin_the_relay() {
         struct Blocked {
             down: Vec<u8>,
@@ -1771,6 +1823,7 @@ mod tests {
         struct BlockedPeer {
             writes: Arc<std::sync::atomic::AtomicUsize>,
             accept: Arc<std::sync::atomic::AtomicBool>,
+            shutdowns: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl Read for BlockedPeer {
             fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
@@ -1792,6 +1845,9 @@ mod tests {
         }
         impl Peer for BlockedPeer {
             fn peek(&self, _buf: &mut [u8]) -> io::Result<usize> {
+                if self.shutdowns.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    return Ok(0);
+                }
                 Err(io::Error::new(io::ErrorKind::WouldBlock, "empty"))
             }
             fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
@@ -1807,6 +1863,8 @@ mod tests {
                 Ok(())
             }
             fn shutdown_write(&self) -> io::Result<()> {
+                self.shutdowns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -1820,6 +1878,7 @@ mod tests {
         let peer = BlockedPeer {
             writes: Arc::clone(&writes),
             accept: Arc::clone(&accept),
+            shutdowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let handle = std::thread::spawn(move || relay(stream, peer));
         std::thread::sleep(Duration::from_millis(200));
@@ -1834,6 +1893,7 @@ mod tests {
 
     /// After the downstream EOF the relay half-closes the peer, then keeps draining upload.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn upload_continues_after_the_downstream_eof_half_close() {
         struct EofStream {
             down: Option<Vec<u8>>,
@@ -1864,11 +1924,7 @@ mod tests {
         }
         impl Queued for EofStream {
             fn queued(&self) -> usize {
-                if self.flushes.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
-                    0
-                } else {
-                    1
-                }
+                usize::from(self.flushes.load(std::sync::atomic::Ordering::Relaxed) < 2)
             }
         }
         impl HalfClose for EofStream {
@@ -2272,7 +2328,13 @@ mod tests {
         let decoy_subject = der_parts(
             0x30,
             &[
-                certificate_name("edge.example"),
+                der_parts(
+                    0x31,
+                    &[der_parts(
+                        0x30,
+                        &[der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, b"edge.example")],
+                    )],
+                ),
                 der_parts(
                     0x31,
                     &[der_parts(
