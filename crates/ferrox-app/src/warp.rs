@@ -8382,7 +8382,7 @@ mod math_order2_cost {
                     let len = full - cursor.len();
                     std::str::from_utf8(&out[..len])
                         .ok()?
-                        .parse::<SocketAddr>()
+                        .parse::<std::net::SocketAddr>()
                         .ok()?;
                     return Some(len);
                 }
