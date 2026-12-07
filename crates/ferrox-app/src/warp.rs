@@ -2140,6 +2140,21 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             eprintln!("[-] API WireGuard edge {edge} did not answer; scanning");
         }
     }
+    if masque.is_none()
+        && want_masque
+        && matches!(spec.mode, Mode::Auto)
+        && let Ok(ip) = spec.masque_address.parse::<IpAddr>()
+    {
+        let edge = SocketAddr::new(ip, spec.masque_port);
+        if check_masque(identity, spec, edge) {
+            masque = Some(edge);
+            println!("[+] selected API MASQUE gateway {edge}");
+        } else {
+            cooldowns.hold(edge, Instant::now());
+            scan.get_or_insert(ScanMode::Balanced);
+            eprintln!("[-] API MASQUE gateway {edge} did not answer; scanning");
+        }
+    }
     let excluded = exclusion_snapshot(&mut cooldowns);
     if let Some(mode) = scan {
         eprintln!("warp: scanning edges in {} mode", mode.label());
