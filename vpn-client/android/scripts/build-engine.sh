@@ -51,6 +51,9 @@ build() {
         --profile "$cargo_profile" --target "$target" --locked
     mkdir -p "$jni/$abi"
     cp "$root/target/$target/$profile/ferrox-app" "$jni/$abi/libferrox_app.so"
+    cargo build --manifest-path "$root/Cargo.toml" -p ferrox-spawn --lib \
+        --profile "$cargo_profile" --target "$target" --locked
+    cp "$root/target/$target/$profile/libferrox_spawn.so" "$jni/$abi/libferrox_spawn.so"
     libcxx="$prebuilt/sysroot/usr/lib/$target/libc++_shared.so"
     if [ ! -f "$libcxx" ]; then
         libcxx="$prebuilt/sysroot/usr/lib/$target/$api/libc++_shared.so"
