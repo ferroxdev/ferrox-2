@@ -1319,10 +1319,10 @@ fn send_mmsg(
     true
 }
 
-/// The datagrams one receive takes at a time: thirty-two coalesced slots are up to two thousand packets per call, and a
-/// plain peer still fills thirty-two per call. A slot is a whole `GRO_ROOM` burst, so this count is the batch's memory
+/// The datagrams one receive takes at a time: sixty-four coalesced slots are up to four thousand packets per call, and a
+/// plain peer still fills sixty-four per call. A slot is a whole `GRO_ROOM` burst, so this count is the batch's memory
 /// and is kept apart from the segment cap. A lane with no batched call reads one datagram at a time.
-pub(crate) const RECV_SLOTS: usize = 32;
+pub(crate) const RECV_SLOTS: usize = 64;
 
 /// The most segments one `UDP_GRO` datagram carries, a kernel constant independent of how many
 /// entries a batch reads per call.

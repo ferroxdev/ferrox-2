@@ -98,7 +98,7 @@ graph TD
 ./scripts/count-ops.sh report quic::tests::a_two_entry_identity_builds_every_context 'quic::tls_config'
 ```
 
-`UNBLESSED`: the carrier's ops row stays open until a Linux run reads `append_pem`; `scripts/count-ops.sh` needs valgrind, which has no macOS/aarch64 build. The other commands read `flush_egress` and `pump_once`, the pump thread, the per-lane `setsockopt`, `flush_burst`, `serve_loop` and `tls_config`. CI `ops` artefacts are informational, not blessed. The receive batch is 32 and the send batch is 64. `quic::serve_loop` moved 3,395,264 → 3,273,322 Ir with `recvfrom` 84 → 15 and `recvmmsg` 74 → 88; `quic::tls_config` read 520,125 Ir on a two-entry identity. No number here is a gate.
+`UNBLESSED`: the carrier's ops row stays open until a Linux run reads `append_pem`; `scripts/count-ops.sh` needs valgrind, which has no macOS/aarch64 build. The other commands read `flush_egress` and `pump_once`, the pump thread, the per-lane `setsockopt`, `flush_burst`, `serve_loop` and `tls_config`. CI `ops` artefacts are informational, not blessed. The receive batch is 64 and the send batch is 64. `quic::serve_loop` moved 3,395,264 → 3,273,322 Ir with `recvfrom` 84 → 15 and `recvmmsg` 74 → 88; `quic::tls_config` read 520,125 Ir on a two-entry identity. No number here is a gate.
 
 ## Time
 
