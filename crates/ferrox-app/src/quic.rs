@@ -2418,6 +2418,8 @@ fn set_buffer(sock: &UdpSocket, option: libc::c_int, bytes: i32) {
         )
     };
     // The kernel accounts twice the ask and clamps it at rmem_max/wmem_max: a grant read back below twice the ask was clamped, so retry once with the force option that bypasses the cap where the platform offers it.
+    #[cfg(not(target_os = "linux"))]
+    let _ = asked;
     #[cfg(target_os = "linux")]
     if asked == 0 && get_buffer(sock, option) < bytes.saturating_mul(2) {
         let force = if option == libc::SO_RCVBUF {
@@ -2452,7 +2454,7 @@ pub(crate) fn set_send_buffer(sock: &UdpSocket, bytes: i32) {
 }
 
 /// What the socket actually holds, as the kernel reports it.
-#[cfg(unix)]
+#[cfg(all(unix, any(test, target_os = "linux")))]
 fn get_buffer(sock: &UdpSocket, option: libc::c_int) -> i32 {
     use std::os::fd::AsRawFd as _;
     let mut got: libc::c_int = 0;
