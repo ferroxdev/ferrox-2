@@ -117,6 +117,11 @@ enum Walked {
     Refused(String),
 }
 
+#[cfg(test)]
+thread_local! {
+    static WALK_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl VeepnOut {
     /// The lane from a region name and the origins it may ask. A domain that does not parse is a refusal, not a skip: a typo in the config should say so at boot.
     pub(crate) fn new(
@@ -202,8 +207,8 @@ impl VeepnOut {
         let mut declined: Option<(usize, ferrox_core::foxy::Failure)> = None;
         let mut tried = 0usize;
         for sweep in 0..2 {
+            let mut probe = None;
             if sweep == 1 {
-                let mut probe: Option<usize> = None;
                 let mut soonest = u64::MAX;
                 let mut at = base;
                 for _ in 0..count {
@@ -217,13 +222,10 @@ impl VeepnOut {
                         at = 0;
                     }
                 }
-                if let Some(at) = probe {
-                    servers.silence[at].store(0, Ordering::Relaxed);
-                }
             }
             let mut at = base;
             for _ in 0..count {
-                if servers.silence[at].load(Ordering::Relaxed) > now {
+                if servers.silence[at].load(Ordering::Relaxed) > now && probe != Some(at) {
                     at += 1;
                     if at == count {
                         at = 0;
@@ -239,7 +241,12 @@ impl VeepnOut {
                     &dial.pass.token,
                     Some(veepn::FORBIDDEN_TARGET),
                 ) {
-                    Ok(lane) => return Ok(Tunnel::H1(Box::new(lane))),
+                    Ok(lane) => {
+                        if probe == Some(at) {
+                            servers.silence[at].store(0, Ordering::Relaxed);
+                        }
+                        return Ok(Tunnel::H1(Box::new(lane)));
+                    }
                     Err(ferrox_core::foxy::Failure::BlockedHost(status)) => {
                         return Err(Refusal {
                             why: format!("{target} is refused by the edge ({status})"),
@@ -255,8 +262,10 @@ impl VeepnOut {
                         )));
                     }
                     Err(failure) => {
-                        servers.silence[at]
-                            .store(now.saturating_add(veepn::EDGE_SILENCE), Ordering::Relaxed);
+                        servers.silence[at].store(
+                            foxy_account::epoch().saturating_add(veepn::EDGE_SILENCE),
+                            Ordering::Relaxed,
+                        );
                         declined = Some((at, failure));
                     }
                 }
@@ -405,6 +414,12 @@ impl VeepnOut {
         };
         let list = servers_of(&found, &self.roots, self.upstream.as_ref())?;
         if list.is_empty() {
+            if let Ok(mut plane) = self.plane.lock()
+                && plane.generation == generation
+            {
+                plane.lists.remove(region);
+                plane.generation = plane.generation.wrapping_add(1);
+            }
             return Err(format!("region {region:?} answers no usable upstream"));
         }
         let silence = (0..list.len()).map(|_| AtomicU64::new(0)).collect();
@@ -564,6 +579,8 @@ impl VeepnOut {
             }
             let wait = veepn::pause(attempt, attempts, patience);
             if wait != 0 {
+                #[cfg(test)]
+                WALK_WAITS.with(|waits| waits.set(waits.get() + 1));
                 std::thread::sleep(Duration::from_secs(wait));
             }
         }
@@ -1793,20 +1810,20 @@ mod tests {
             .map(|_| origin.as_str())
             .collect();
         let out = lane(&names).expect("lane");
-        let started = std::time::Instant::now();
+        WALK_WAITS.with(|waits| waits.set(0));
         let Err(why) = out.open("example.com:443") else {
             panic!("a plane that answers nothing fails the flow");
         };
-        let took = started.elapsed();
         assert_eq!(
             reached.load(Ordering::SeqCst),
             veepn::DEFAULT_DOMAINS.len(),
             "the walk rotated away from every origin it was given: {}",
             why.why
         );
-        assert!(
-            took < std::time::Duration::from_millis(700),
-            "the walk paused {took:?} in front of a plane that never answered: {}",
+        assert_eq!(
+            WALK_WAITS.with(|waits| waits.get()),
+            0,
+            "the walk paused in front of a plane that never answered: {}",
             why.why
         );
     }

@@ -285,7 +285,7 @@ fn usable(conn: &QuicheConnection) -> bool {
         && conn.peer_error().is_none()
 }
 
-fn candidates(key: &Server) -> Vec<(Session, u64)> {
+fn candidates(key: &Server) -> Vec<Session> {
     let Ok(mut pool) = pool().lock() else {
         return Vec::new();
     };
@@ -299,18 +299,33 @@ fn candidates(key: &Server) -> Vec<(Session, u64)> {
         });
         if server == key {
             found = entries
-                .iter_mut()
-                .map(|entry| {
-                    let stream = entry.next_stream;
-                    entry.next_stream += 4;
-                    entry.used = now;
-                    (entry.session.clone(), stream)
-                })
+                .iter()
+                .map(|entry| entry.session.clone())
                 .collect();
         }
         !entries.is_empty()
     });
     found
+}
+
+/// Reserve the next stream ID for one candidate under the pool lock, immediately before its attempt.
+fn reserve(key: &Server, session: &Session) -> Option<u64> {
+    let mut pool = pool().lock().ok()?;
+    let entries = pool.get_mut(key)?;
+    let now = Instant::now();
+    let entry = entries
+        .iter_mut()
+        .find(|entry| Arc::ptr_eq(&entry.session.shared, &session.shared))?;
+    if entry.next_stream / 4 >= crate::quic::MAX_STREAMS
+        || now.saturating_duration_since(entry.used) >= REUSE_WINDOW
+        || !entry.session.shared.lock().is_ok_and(|conn| usable(&conn))
+    {
+        return None;
+    }
+    let stream = entry.next_stream;
+    entry.next_stream += 4;
+    entry.used = now;
+    Some(stream)
 }
 
 fn evict(key: &Server, session: &Session) {
@@ -336,7 +351,10 @@ fn keep(key: Server, session: Session, next_stream: u64) {
 
 fn open_pooled(dial: &Dial, host: &str, port: u16) -> Option<Flow> {
     let key = server_of(dial);
-    for (session, stream) in candidates(&key) {
+    for session in candidates(&key) {
+        let Some(stream) = reserve(&key, &session) else {
+            continue;
+        };
         if let Some(flow) = open_flow(&session, stream, host, port) {
             return Some(flow);
         }
@@ -896,6 +914,8 @@ struct Inbound {
     conn: Arc<Mutex<QuicheConnection>>,
     authed: bool,
     auth_buf: Vec<u8>,
+    hello_pending: Vec<u8>,
+    hello_ok: bool,
     served: HashSet<u64>,
     wakes: HashMap<u64, Arc<StreamWake>>,
     send: Arc<StreamWake>,
@@ -923,13 +943,13 @@ fn answer_hello(
     conn: &mut QuicheConnection,
     hello: &wire::ClientHello<'_>,
     auths: &[String],
-) -> bool {
+) -> Option<(bool, Vec<u8>)> {
     let mut ok = false;
     for auth in auths {
         ok |= crate::proxy::constant_time_eq(auth.as_bytes(), hello.auth);
     }
     let mut reply = Vec::with_capacity(20);
-    wire::encode_server_hello(
+    if wire::encode_server_hello(
         &wire::ServerHello {
             ok,
             send_bps: hello.recv_bps,
@@ -938,9 +958,27 @@ fn answer_hello(
         },
         &mut reply,
     )
-    .is_ok()
-        && conn.stream_send(0, &reply, true).is_ok()
-        && ok
+    .is_err()
+    {
+        return Some((false, Vec::new()));
+    }
+    let pending = send_hello(conn, &reply)?;
+    Some((ok, pending))
+}
+
+/// Send as much of the server hello as the control stream's credit allows, returning the unsent
+/// suffix. `None` answers a stream the peer has closed.
+fn send_hello(conn: &mut QuicheConnection, reply: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    while at < reply.len() {
+        match conn.stream_send(0, &reply[at..], true) {
+            Ok(0) => break,
+            Ok(written) => at += written,
+            Err(quiche::Error::Done) => break,
+            Err(_) => return None,
+        }
+    }
+    Some(reply[at..].to_vec())
 }
 
 fn read_request(flow: &mut Flow, deadline: Instant) -> Option<(bool, String, u16)> {
@@ -1439,6 +1477,19 @@ fn authenticate(
     conn: &mut QuicheConnection,
     sock: &crate::quic::Datagram,
 ) -> Option<()> {
+    if !inbound.hello_pending.is_empty() {
+        inbound.hello_pending = send_hello(conn, &inbound.hello_pending)?;
+        crate::quic::flush_egress(conn, sock);
+        if !inbound.hello_pending.is_empty() {
+            return None;
+        }
+        if !accepted(&mut inbound.authed, inbound.hello_ok) {
+            let _ = conn.close(false, 2, b"auth error");
+            crate::quic::flush_egress(conn, sock);
+            return None;
+        }
+        return Some(());
+    }
     if inbound.authed {
         return Some(());
     }
@@ -1469,9 +1520,14 @@ fn authenticate(
             return None;
         }
     };
-    let ok = answer_hello(conn, &hello, auths);
+    let (ok, pending) = answer_hello(conn, &hello, auths)?;
     crate::quic::flush_egress(conn, sock);
     inbound.auth_buf.clear();
+    inbound.hello_ok = ok;
+    if !pending.is_empty() {
+        inbound.hello_pending = pending;
+        return None;
+    }
     if !accepted(&mut inbound.authed, ok) {
         let _ = conn.close(false, 2, b"auth error");
         crate::quic::flush_egress(conn, sock);
@@ -1545,6 +1601,8 @@ impl Router<'_> {
             conn: Arc::new(Mutex::new(conn)),
             authed: false,
             auth_buf: Vec::new(),
+            hello_pending: Vec::new(),
+            hello_ok: false,
             served: HashSet::new(),
             wakes: HashMap::new(),
             send: StreamWake::new(),
@@ -1757,8 +1815,37 @@ pub(crate) fn serve_loop(
         return;
     };
     let local = sock.local_addr().unwrap_or(bound);
+    serve_socket(sock, local, auths, identity, serve, config, None);
+}
+
+/// Serve a socket the caller already bound, so a test can name the port before the worker starts and
+/// wait until the listener has built its TLS and is ready to receive.
+#[cfg(test)]
+pub(crate) fn serve_bound(
+    sock: UdpSocket,
+    auths: &[String],
+    identity: &ferrox_core::tls::TlsServerConfig,
+    serve: &Serve,
+    config: &ferrox_core::hysteria::Config,
+    ready: Option<&dyn Fn()>,
+) {
+    let Ok(local) = sock.local_addr() else {
+        return;
+    };
+    serve_socket(sock, local, auths, identity, serve, config, ready);
+}
+
+fn serve_socket(
+    sock: UdpSocket,
+    local: SocketAddr,
+    auths: &[String],
+    identity: &ferrox_core::tls::TlsServerConfig,
+    serve: &Serve,
+    config: &ferrox_core::hysteria::Config,
+    ready: Option<&dyn Fn()>,
+) {
     let Some(mut template) = server_config(identity, config.cc, config.quic.as_ref()) else {
-        eprintln!("hysteria v1 inbound on {address} cannot build its quic tls: serves nothing");
+        eprintln!("hysteria v1 inbound on {local} cannot build its quic tls: serves nothing");
         return;
     };
     let sock = match XPlus::new(&config.obfs_password) {
@@ -1777,6 +1864,9 @@ pub(crate) fn serve_loop(
     let mut buf = Unfilled::<RECV_ROOM>::new();
     if router.sock.set_read_timeout(Some(ROUTE_POLL)).is_err() {
         return;
+    }
+    if let Some(ready) = ready {
+        ready();
     }
     #[cfg(target_os = "linux")]
     let mut batch = crate::quic::Batch::new();
@@ -2251,6 +2341,8 @@ mod tests {
                 conn: Arc::new(Mutex::new(conn)),
                 authed: true,
                 auth_buf: Vec::new(),
+                hello_pending: Vec::new(),
+                hello_ok: true,
                 served: HashSet::new(),
                 wakes: HashMap::new(),
                 send: StreamWake::new(),
@@ -2334,6 +2426,8 @@ mod tests {
                     conn: Arc::new(Mutex::new(conn)),
                     authed: true,
                     auth_buf: Vec::new(),
+                    hello_pending: Vec::new(),
+                    hello_ok: true,
                     served: HashSet::new(),
                     wakes: HashMap::new(),
                     send: StreamWake::new(),

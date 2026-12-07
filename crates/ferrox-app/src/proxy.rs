@@ -84741,17 +84741,19 @@ mod tests {
         identity: Arc<ferrox_core::tls::TlsServerConfig>,
         auth: &str,
     ) -> u16 {
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
-        let address = format!("127.0.0.1:{port}");
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = sock.local_addr().expect("addr").port();
         let auth = auth.to_owned();
         let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
             serve_hysteria_v1_flow(flow, &host, port, true);
         });
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            crate::hysteria_v1::serve_loop(
-                &address,
+            let ready = || {
+                let _ = ready_tx.send(());
+            };
+            crate::hysteria_v1::serve_bound(
+                sock,
                 std::slice::from_ref(&auth),
                 &identity,
                 &serve,
@@ -84761,9 +84763,12 @@ mod tests {
                     udp_idle: 60,
                     ..ferrox_core::hysteria::Config::default()
                 },
-                false,
+                Some(&ready),
             );
         });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("hysteria v1 serves");
         port
     }
 
@@ -84984,6 +84989,7 @@ mod tests {
     }
 
     fn hysteria_v1_loop_obfs(auth: &str, obfs: &str) -> (u16, Vec<Vec<u8>>) {
+        let auth = auth.to_owned();
         let minted =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("mints");
         let stamp = std::time::SystemTime::now()
@@ -84996,9 +85002,8 @@ mod tests {
         let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
         std::fs::write(&cert_path, minted.cert.pem().as_bytes()).expect("stages cert");
         std::fs::write(&key_path, &key_pem).expect("stages key");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let port = probe.local_addr().expect("addr").port();
-        drop(probe);
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let port = sock.local_addr().expect("addr").port();
         let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
         let cert_path = cert_path.to_str().expect("ascii").replace('\\', "/");
         let key_path = key_path.to_str().expect("ascii").replace('\\', "/");
@@ -85006,8 +85011,29 @@ mod tests {
             r#"{{"protocol":"hysteria","settings":{{"version":1,"users":[{{"auth":"{auth}"}}]}},"streamSettings":{{"network":"hysteria","security":"tls","tlsSettings":{{"obfs":"{obfs}","certificates":[{{"certificateFile":"{cert_path}","keyFile":"{key_path}"}}]}}}}}}"#
         ))
         .expect("parses");
-        let address = format!("127.0.0.1:{port}");
-        assert!(serve_hysteria_inbound(&address, &inbound, true, "test"));
+        let stream = inbound.get("streamSettings").expect("stream");
+        let identity = crate::config::tls_identity_from_settings(stream).expect("identity");
+        let config = crate::config::hysteria_v1_config(Some(stream)).expect("config");
+        let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
+            serve_hysteria_v1_flow(flow, &host, port, true);
+        });
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let ready = || {
+                let _ = ready_tx.send(());
+            };
+            crate::hysteria_v1::serve_bound(
+                sock,
+                std::slice::from_ref(&auth),
+                &identity,
+                &serve,
+                &config,
+                Some(&ready),
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("hysteria v1 obfs serves");
         (port, roots)
     }
 
