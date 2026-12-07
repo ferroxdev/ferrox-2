@@ -91,7 +91,8 @@ pub(crate) trait ServerRequests: Send + Sync {
 const PACKET_CHUNK: usize = CHANNEL_PACKET as usize + 1024;
 /// The pool holds a whole channel window plus the packets a flow is writing,
 /// so a saturated download recycles buffers instead of allocating one per packet.
-const PACKET_POOL: usize = (DEFAULT_CHANNEL_WINDOW / CHANNEL_PACKET) as usize + 8;
+/// Idle spares the reader pool retains; in-flight packets live in chunks, not here.
+const PACKET_POOL: usize = 32;
 const ENTROPY: usize = 4096;
 /// A Shadowsocks salt's length; a configured prefix may replace all but the fresh tail.
 const SHADOWSOCKS_SALT: usize = 32;
@@ -394,7 +395,7 @@ pub(crate) struct Server {
     pub(crate) meek: Option<Box<crate::psiphon_meek::Meek>>,
     pub(crate) unfronted_meek: Option<Box<crate::psiphon_meek::Meek>>,
     pub(crate) inproxy_meek: Option<Box<crate::psiphon_meek::Meek>>,
-    pub(crate) tactics: Option<crate::psiphon_tactics::Keys>,
+    pub(crate) tactics: Option<Box<crate::psiphon_tactics::Keys>>,
     pub(crate) inproxy: Option<crate::psiphon_broker::Destination>,
     pub(crate) tls_inproxy: Option<crate::psiphon_broker::Destination>,
     pub(crate) inproxy_shadowsocks_key: Option<String>,
