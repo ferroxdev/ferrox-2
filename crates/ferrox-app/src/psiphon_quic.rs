@@ -280,6 +280,7 @@ struct Remembered {
     data: u64,
     stream: u64,
     bidi: u64,
+    packet_limit: usize,
 }
 
 static QUIC_SESSIONS: OnceLock<Mutex<HashMap<String, Remembered>>> = OnceLock::new();
@@ -980,7 +981,7 @@ impl Write for QuicStream {
             return Err(io::Error::new(ErrorKind::BrokenPipe, error));
         }
         let deadline = state.write_timeout.map(|timeout| Instant::now() + timeout);
-        while state.send_bytes > 0 && state.send_bytes + buf.len() > MAX_SEND_QUEUE {
+        while state.send_bytes >= MAX_SEND_QUEUE {
             let (next, expired) = wait_writable(&self.shared, state, deadline);
             state = next;
             if expired {
@@ -999,11 +1000,12 @@ impl Write for QuicStream {
                 return Err(io::Error::new(ErrorKind::BrokenPipe, error));
             }
         }
-        state.send_bytes += buf.len();
-        state.send.push_back(buf.to_vec());
+        let take = buf.len().min(MAX_SEND_QUEUE - state.send_bytes);
+        state.send_bytes += take;
+        state.send.push_back(buf[..take].to_vec());
         drop(state);
         self.shared.writable.notify_one();
-        Ok(buf.len())
+        Ok(take)
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
@@ -1022,7 +1024,7 @@ impl Write for QuicStream {
             return Err(io::Error::new(ErrorKind::BrokenPipe, error));
         }
         let deadline = state.write_timeout.map(|timeout| Instant::now() + timeout);
-        while state.send_bytes > 0 && state.send_bytes + total > MAX_SEND_QUEUE {
+        while state.send_bytes >= MAX_SEND_QUEUE {
             let (next, expired) = wait_writable(&self.shared, state, deadline);
             state = next;
             if expired {
@@ -1041,15 +1043,22 @@ impl Write for QuicStream {
                 return Err(io::Error::new(ErrorKind::BrokenPipe, error));
             }
         }
+        let mut accepted = 0usize;
         for buf in bufs {
-            if !buf.is_empty() {
-                state.send_bytes += buf.len();
-                state.send.push_back(buf.to_vec());
+            let room = MAX_SEND_QUEUE - state.send_bytes;
+            let take = (*buf).len().min(room);
+            if take > 0 {
+                state.send_bytes += take;
+                state.send.push_back(buf[..take].to_vec());
+                accepted += take;
+            }
+            if take < buf.len() {
+                break;
             }
         }
         drop(state);
         self.shared.writable.notify_all();
-        Ok(total)
+        Ok(accepted)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1409,6 +1418,9 @@ impl Engine {
         } else {
             (0, 0, 0)
         };
+        let packet_limit = remembered.as_ref().map_or(packet_limit, |remembered| {
+            packet_limit.min(remembered.packet_limit)
+        });
         let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .and_then(rustls::Tls13CipherSuite::quic_suite)
@@ -1595,7 +1607,15 @@ impl Engine {
         if !map.contains_key(&self.session_name) && map.len() >= 256 {
             map.clear();
         }
-        map.insert(self.session_name.clone(), Remembered { data, stream, bidi });
+        map.insert(
+            self.session_name.clone(),
+            Remembered {
+                data,
+                stream,
+                bidi,
+                packet_limit: self.packet_limit,
+            },
+        );
         self.session_saved = true;
     }
 
@@ -1641,9 +1661,8 @@ impl Engine {
             }
             at = end;
         }
-        if let Some(max) = max_udp.map(|max| usize::try_from(max).unwrap_or(usize::MAX))
-            && max >= MAX_PAYLOAD
-        {
+        if let Some(max) = max_udp.map(|max| usize::try_from(max).unwrap_or(usize::MAX)) {
+            let max = max.max(MAX_PAYLOAD);
             self.packet_limit = self.packet_limit.min(max);
             self.max_datagram = self.max_datagram.min(self.packet_limit);
             self.probe_target = self
@@ -1894,11 +1913,19 @@ impl Engine {
                     window_frame = true;
                     ack_eliciting = true;
                 }
-                if let Some((offset, len)) = self.retx.pop_front()
-                    && let Some(frame) = self.write_stream_frame(&mut payload, offset, len)
-                {
-                    stream_frame = Some(frame);
-                    ack_eliciting = true;
+                if let Some(&(offset, len)) = self.retx.front() {
+                    let room = self.max_payload_room(space, payload.len() - head);
+                    if room > 0
+                        && let Some(frame) =
+                            self.write_stream_frame(&mut payload, offset, len.min(room as u64))
+                    {
+                        self.retx.pop_front();
+                        if frame.1 < len {
+                            self.retx.push_front((offset + frame.1, len - frame.1));
+                        }
+                        stream_frame = Some(frame);
+                        ack_eliciting = true;
+                    }
                 }
                 if stream_frame.is_none()
                     && self.opened
@@ -2546,7 +2573,7 @@ impl Engine {
                 self.bytes_in_flight = self.bytes_in_flight.saturating_sub(packet.size);
                 acked_bytes += packet.size;
                 if let Some(candidate) = packet.probe {
-                    self.max_datagram = self.max_datagram.max(candidate);
+                    self.max_datagram = self.max_datagram.max(candidate.min(self.packet_limit));
                     self.probe_acked();
                 }
                 if newest.is_none_or(|newest| packet.sent_at > newest.sent_at) {
@@ -2578,18 +2605,22 @@ impl Engine {
         self.compact_stream();
     }
 
-    fn compact_stream(&mut self) {
-        if self.early_attempted && !self.early_decided {
-            return;
-        }
-        let first = self
-            .sent
+    /// The first stream offset not yet known to be delivered; bytes before it can be discarded.
+    fn discardable_offset(&self) -> u64 {
+        self.sent
             .iter()
             .filter_map(|packet| packet.stream.map(|(offset, _)| offset))
             .chain(self.retx.iter().map(|(offset, _)| *offset))
             .min()
             .unwrap_or(self.stream_sent)
-            .min(self.stream_sent);
+            .min(self.stream_sent)
+    }
+
+    fn compact_stream(&mut self) {
+        if self.early_attempted && !self.early_decided {
+            return;
+        }
+        let first = self.discardable_offset();
         if first > self.stream_base {
             let advance = usize::try_from(first - self.stream_base).unwrap_or(usize::MAX);
             let advance = advance.min(self.stream_data.len());
@@ -2746,39 +2777,46 @@ fn discardable(error: &str) -> bool {
     error.starts_with("psiphon quic header:") || error.starts_with("psiphon quic decrypt:")
 }
 
+/// Hand capacity back to writers for stream bytes the engine has discarded since the last check.
+fn return_discarded_capacity(shared: &Shared, engine: &Engine, discarded: &mut u64) {
+    let current = engine.discardable_offset();
+    if current > *discarded {
+        let freed = usize::try_from(current - *discarded).unwrap_or(usize::MAX);
+        *discarded = current;
+        let mut state = lock(&shared.state);
+        state.send_bytes = state.send_bytes.saturating_sub(freed);
+        drop(state);
+        shared.writable.notify_all();
+    }
+}
+
 fn drive(shared: &Arc<Shared>, mut udp: Udp, mut engine: Engine) {
     let mut datagram = vec![0u8; 65535];
+    let mut discarded = engine.discardable_offset();
     loop {
         let now = Instant::now();
+        return_discarded_capacity(shared, &engine, &mut discarded);
         {
             let mut state = lock(&shared.state);
-            let mut wrote = false;
             loop {
-                let (empty, count) = {
+                let empty = {
                     let Some(front) = state.send.front_mut() else {
                         break;
                     };
                     if front.is_empty() {
-                        (true, 0)
+                        true
                     } else {
                         let count = engine.queue_stream(front);
                         if count == 0 {
                             break;
                         }
                         front.drain(..count);
-                        (front.is_empty(), count)
+                        front.is_empty()
                     }
                 };
-                if count > 0 {
-                    state.send_bytes = state.send_bytes.saturating_sub(count);
-                    wrote = true;
-                }
                 if empty {
                     state.send.pop_front();
                 }
-            }
-            if wrote {
-                shared.writable.notify_all();
             }
         }
 
@@ -4157,6 +4195,183 @@ mod tests {
         assert_eq!(engine.packet_limit, 1200);
         assert!(engine.max_datagram <= 1200);
         assert!(engine.probe_target.is_none_or(|target| target <= 1200));
+    }
+
+    #[test]
+    fn a_peer_payload_cap_below_the_minimum_still_clamps_to_the_minimum() {
+        let mut engine = test_engine();
+        engine.packet_limit = MAX_PACKET_SIZE;
+        engine.max_datagram = 1300;
+        let mut params = Vec::new();
+        super::put_parameter(&mut params, 0x03, &super::varint_bytes(800));
+        super::put_parameter(&mut params, 0x06, &super::varint_bytes(1));
+        super::put_parameter(&mut params, 0x08, &super::varint_bytes(1));
+        engine.apply_peer_params(&params).expect("params");
+        assert_eq!(engine.packet_limit, 1200);
+        assert!(engine.max_datagram <= 1200);
+    }
+
+    #[test]
+    fn a_remembered_packet_limit_clamps_the_next_engine() {
+        let stored = "remembered-limit-store.psiphon";
+        lock(sessions()).insert(
+            stored.to_owned(),
+            super::Remembered {
+                data: 1,
+                stream: 1,
+                bidi: 1,
+                packet_limit: 1200,
+            },
+        );
+        let engine = Engine::new(
+            "key",
+            false,
+            true,
+            true,
+            MAX_PACKET_SIZE,
+            stored.to_owned(),
+            false,
+            None,
+        )
+        .expect("engine");
+        assert_eq!(engine.packet_limit, 1200);
+        assert!(engine.max_datagram <= 1200);
+        lock(sessions()).remove(stored);
+
+        let mut engine = test_engine();
+        engine.session_name = "remembered-limit-save.psiphon".to_owned();
+        engine.packet_limit = 1200;
+        engine.initial_limits = (1, 1, 1);
+        engine.remember();
+        let saved = lock(sessions())
+            .get("remembered-limit-save.psiphon")
+            .expect("remembered")
+            .clone();
+        assert_eq!(saved.packet_limit, 1200);
+        lock(sessions()).remove("remembered-limit-save.psiphon");
+    }
+
+    #[test]
+    fn a_retransmit_is_split_to_fit_the_current_packet_limit() {
+        let mut engine = ready_engine();
+        engine.stream_data = vec![9u8; 4000];
+        engine.data = 4000;
+        engine.stream = 4000;
+        engine.bidi = 1;
+        engine.max_datagram = 1200;
+        engine.retx.push_back((0, 4000));
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
+        socket
+            .connect(receiver.local_addr().expect("receiver address"))
+            .expect("connect");
+        let mut udp = Udp::Plain(PacketIo::Socket(socket));
+        assert!(
+            engine
+                .send_space(ONE_RTT, &mut udp, Instant::now())
+                .expect("send")
+        );
+        let mut datagram = [0u8; MAX_PACKET_SIZE + 64];
+        let len = receiver.recv(&mut datagram).expect("datagram");
+        assert!(len <= 1200, "{len} exceeds the packet limit");
+        let (offset, sent_len) = engine
+            .sent
+            .last()
+            .expect("packet")
+            .stream
+            .expect("stream frame");
+        assert_eq!(offset, 0);
+        assert!(sent_len < 4000, "the retransmit was not split");
+        assert_eq!(engine.retx.front(), Some(&(sent_len, 4000 - sent_len)));
+    }
+
+    #[test]
+    fn acknowledged_stream_bytes_become_discardable() {
+        let mut engine = ready_engine();
+        engine.stream_data = vec![0u8; 4000];
+        engine.stream_sent = 4000;
+        engine.sent.push(SentPacket {
+            pn: 1,
+            space: ONE_RTT,
+            sent_at: Instant::now(),
+            size: 1200,
+            crypto: None,
+            stream: Some((0, 4000)),
+            window: false,
+            early: false,
+            probe: None,
+        });
+        assert_eq!(engine.discardable_offset(), 0);
+        engine.ack(ONE_RTT, &[(1, 1)], Instant::now());
+        assert_eq!(engine.discardable_offset(), 4000);
+        assert_eq!(engine.stream_data.len(), 0);
+    }
+
+    #[test]
+    fn retained_send_bytes_bound_both_queues() {
+        use std::io::Write as _;
+        let shared = Arc::new(super::Shared {
+            state: Mutex::new(super::State {
+                send: VecDeque::new(),
+                send_bytes: 0,
+                recv: Vec::new(),
+                read_at: 0,
+                error: None,
+                eof: false,
+                write_closed: false,
+                close_requested: false,
+                timeout: None,
+                write_timeout: None,
+            }),
+            readable: Condvar::new(),
+            writable: Condvar::new(),
+        });
+        let mut engine = ready_engine();
+        engine.data = 8 * 1024 * 1024;
+        engine.stream = 8 * 1024 * 1024;
+        engine.bidi = 1;
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("receiver");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
+        socket
+            .connect(receiver.local_addr().expect("receiver address"))
+            .expect("connect");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drain_stop = Arc::clone(&stop);
+        let drain = std::thread::spawn(move || {
+            let mut datagram = vec![0u8; 65535];
+            while !drain_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = receiver.recv(&mut datagram);
+            }
+        });
+        let udp = Udp::Plain(PacketIo::Socket(socket));
+        let driver_shared = Arc::clone(&shared);
+        let drive_thread = std::thread::spawn(move || super::drive(&driver_shared, udp, engine));
+        let mut stream = super::QuicStream {
+            shared: Arc::clone(&shared),
+        };
+        drop(shared);
+        stream.set_write_timeout(Some(Duration::from_millis(300)));
+        let first = vec![7u8; super::MAX_SEND_QUEUE + 100];
+        assert_eq!(
+            stream.write(&first).expect("first write"),
+            super::MAX_SEND_QUEUE,
+            "a write is accepted only up to the retained bound"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let error = stream
+            .write(b"x")
+            .expect_err("bytes moved into the engine stay counted until discarded");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(stream);
+        drive_thread.join().expect("drive thread");
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        drain.join().expect("drain thread");
     }
 
     #[test]
