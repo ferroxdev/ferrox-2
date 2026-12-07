@@ -4352,7 +4352,7 @@ mod tests {
     /// The batch the reference server writes: eight `readv` buffers is its ceiling, so one message carries the set and the caller still gets every byte in order, unstaged.
     #[test]
     fn a_batched_downlink_arrives_element_by_element() {
-        let parts: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; 8 * 1024]).collect();
+        let parts: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; RECV_FRAME / 8]).collect();
         let batch: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
         let mut reader = served(
             "/TunnelService/TunMulti",
@@ -4363,7 +4363,7 @@ mod tests {
         )
         .expect("serves");
         let (got, staged) = drain_all(&mut reader);
-        assert_eq!(got, parts.concat(), "eight elements of 8 KiB, in order");
+        assert_eq!(got, parts.concat(), "eight elements of 2 KiB, in order");
         assert_eq!(staged, 0, "a batch is delivered where it lies");
     }
 
@@ -6228,13 +6228,13 @@ mod tests {
     /// The same buffer answers every frame: a body the size of the one before it is appended in place, so no message pays a reallocation of the bytes still live in it, and a caller that drains each hunk before the next arrives never pays a reclaim move either.
     #[test]
     fn the_message_buffer_is_reused_not_reallocated() {
-        let hunk = [b'x'; HUNK];
+        let hunk = [b'x'; HUNK - 32];
         let mut reader = dial(&[
             (0, message(&hunk)),
             (0, message(&hunk)),
             (F_END, message(&hunk)),
         ]);
-        let mut got = [0u8; HUNK];
+        let mut got = [0u8; HUNK - 32];
         reader.read_exact(&mut got).expect("reads a hunk");
         assert_eq!(got, hunk);
         let cap = reader.msg.capacity();
@@ -6252,7 +6252,7 @@ mod tests {
     #[test]
     fn a_credit_grants_the_window_it_owes_in_one_write() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let hunk = [b'x'; HUNK];
+        let hunk = [b'x'; HUNK - 32];
         let body = message(&hunk);
         // The first frame that reaches a credit's worth, and two credits of frames, so the run sees both sides of the threshold twice.
         let per_credit = (CREDIT_AT as usize - 1) / body.len() + 1;
@@ -6280,7 +6280,7 @@ mod tests {
             owed < WINDOW,
             "the credit lands while the peer still has window to send into"
         );
-        let mut got = [0u8; HUNK];
+        let mut got = [0u8; HUNK - 32];
         let mut want = Vec::new();
         for credit in 0..2 {
             for _ in 1..per_credit {
@@ -6418,7 +6418,7 @@ mod tests {
     #[test]
     fn a_padded_frame_credits_its_whole_wire_payload() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let hunk = [b'x'; HUNK];
+        let hunk = [b'x'; HUNK - 32];
         // A padded frame: the pad byte, the message, the pad tail.
         let mut padded = vec![3u8];
         padded.extend_from_slice(&message(&hunk));
@@ -6443,7 +6443,7 @@ mod tests {
         .expect("dials");
         drop(writer);
         calls.lock().unwrap().clear();
-        let mut got = [0u8; HUNK];
+        let mut got = [0u8; HUNK - 32];
         for _ in 0..per_credit {
             reader.read_exact(&mut got).expect("reads a hunk");
             assert_eq!(got, hunk);

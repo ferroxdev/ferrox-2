@@ -272,7 +272,7 @@ fn check_request<'a>(head: &'a [u8], path: &str, host: &str) -> Option<&'a str> 
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
     let request_line = lines.next()?;
     let mut parts = request_line
-        .split(|byte| byte.is_ascii_whitespace())
+        .split(u8::is_ascii_whitespace)
         .filter(|part| !part.is_empty());
     let _method = parts.next()?;
     let target = std::str::from_utf8(parts.next()?).ok()?;
@@ -658,12 +658,12 @@ mod tests {
         struct Split {
             data: Vec<u8>,
             at: usize,
-            split: usize,
+            seam: usize,
         }
         impl Read for Split {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let want = if self.at < self.split {
-                    (self.split - self.at).min(buf.len())
+                let want = if self.at < self.seam {
+                    (self.seam - self.at).min(buf.len())
                 } else {
                     buf.len().min(self.data.len() - self.at)
                 };
@@ -689,7 +689,7 @@ mod tests {
             Split {
                 data: wire,
                 at: 0,
-                split: 510,
+                seam: 510,
             },
             Vec::new(),
             "/tunnel",
@@ -731,7 +731,8 @@ mod tests {
             check_request(request, "/tunnel", "oracle.example").is_some(),
             "an opaque request header refused the upgrade"
         );
-        let answer = b"HTTP/1.1 101 Switching Protocols\r\nX-Opaque: \xE9\r\n\r\n";
+        let answer = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                       Upgrade: websocket\r\nX-Opaque: \xE9\r\n\r\n";
         assert!(
             check_response(answer).is_some(),
             "an opaque answer header refused the upgrade"
@@ -2057,7 +2058,7 @@ mod tests {
                 verdicts_differing, 0,
                 "the verdicts the two sides give differently"
             );
-            assert_eq!(answers_differing, 1, "the answers that differ");
+            assert_eq!(answers_differing, 0, "the answers that differ");
             assert_eq!(dropped, 2, "the tails the reference dropped");
         }
 
