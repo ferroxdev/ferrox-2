@@ -5610,43 +5610,58 @@ impl Read for QuicStream {
         };
         let deadline = Instant::now() + quantum;
         loop {
-            match self.conn.lock() {
-                Ok(mut conn) => {
-                    let (n, fin) = match conn.stream_recv(self.id, buf) {
-                        Ok(got) => got,
-                        Err(quiche::Error::Done) => (0, false),
-                        Err(quiche::Error::StreamReset(code)) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionReset,
-                                format!("quic stream reset: {code}"),
-                            ));
-                        }
-                        Err(error) => {
-                            return Err(std::io::Error::other(format!(
-                                "quic stream read: {error:?}"
-                            )));
-                        }
-                    };
-                    if n > 0 {
-                        self.peer_fin.store(fin, Ordering::Relaxed);
-                        self.activity.touch();
-                        // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue (a relayed lane batches that credit per READ_FLUSH_BATCH).
-                        if !relayed || fin || self.activity.read_flush_due(n) {
-                            flush_egress(&mut conn, &self.sock);
-                        }
-                        self.meter.read(n);
-                        return Ok(n);
+            let mut conn = if relayed {
+                match self.conn.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        self.note_datagram_wait();
+                        crate::proxy::note_carrier_idle(STREAM_QUANTUM);
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
                     }
-                    if fin {
-                        self.peer_fin.store(true, Ordering::Relaxed);
-                        return Ok(0);
-                    }
-                    if conn.is_closed() {
-                        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(std::io::Error::other("quic connection lock poisoned"));
                     }
                 }
-                Err(_) => {
-                    return Err(std::io::Error::other("quic connection lock poisoned"));
+            } else {
+                match self.conn.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Err(std::io::Error::other("quic connection lock poisoned"));
+                    }
+                }
+            };
+            {
+                let (n, fin) = match conn.stream_recv(self.id, buf) {
+                    Ok(got) => got,
+                    Err(quiche::Error::Done) => (0, false),
+                    Err(quiche::Error::StreamReset(code)) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            format!("quic stream reset: {code}"),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(std::io::Error::other(format!(
+                            "quic stream read: {error:?}"
+                        )));
+                    }
+                };
+                if n > 0 {
+                    self.peer_fin.store(fin, Ordering::Relaxed);
+                    self.activity.touch();
+                    // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue (a relayed lane batches that credit per READ_FLUSH_BATCH).
+                    if !relayed || fin || self.activity.read_flush_due(n) {
+                        flush_egress(&mut conn, &self.sock);
+                    }
+                    self.meter.read(n);
+                    return Ok(n);
+                }
+                if fin {
+                    self.peer_fin.store(true, Ordering::Relaxed);
+                    return Ok(0);
+                }
+                if conn.is_closed() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
                 }
             }
             if relayed {
