@@ -7,11 +7,10 @@ use ferrox_core::tls::{RecordAlignment, TlsConfig, TlsProvider as _};
 use ring::hmac;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_PLAIN: usize = 16_384;
-const SESSION_LIMIT: usize = 256;
 const TAG: usize = 4;
 const V2_TAG: usize = 8;
 
@@ -24,11 +23,18 @@ enum Version {
 
 impl Version {
     fn parse(value: Option<&Json>) -> Result<Self, String> {
-        match value.and_then(Json::as_u32) {
-            Some(2) => Ok(Self::V2),
-            Some(3) => Ok(Self::V3),
-            Some(1) | None => Ok(Self::V1),
-            Some(other) => Err(format!("shadowtls version {other} is not carried")),
+        let Some(value) = value else {
+            return Ok(Self::V1);
+        };
+        match value {
+            Json::Null => Ok(Self::V1),
+            _ => match value.as_u32() {
+                Some(0 | 1) => Ok(Self::V1),
+                Some(2) => Ok(Self::V2),
+                Some(3) => Ok(Self::V3),
+                Some(other) => Err(format!("shadowtls version {other} is not carried")),
+                None => Err("shadowtls version must be 1, 2, or 3".to_owned()),
+            },
         }
     }
 }
@@ -56,13 +62,28 @@ enum WildcardSni {
 }
 
 impl WildcardSni {
-    fn parse(value: Option<&str>) -> Result<Self, String> {
+    fn parse(value: Option<&Json>) -> Result<Self, String> {
+        let Some(value) = value else {
+            return Ok(Self::Off);
+        };
         match value {
-            None | Some("off") => Ok(Self::Off),
-            Some("authed") => Ok(Self::Authed),
-            Some("all") => Ok(Self::All),
-            Some(other) => Err(format!("shadowtls wildcard_sni `{other}` is not carried")),
+            Json::Null => Ok(Self::Off),
+            _ => match value.as_str() {
+                Some("off" | "") => Ok(Self::Off),
+                Some("authed") => Ok(Self::Authed),
+                Some("all") => Ok(Self::All),
+                Some(other) => Err(format!("shadowtls wildcard_sni `{other}` is not carried")),
+                None => Err("shadowtls wildcard_sni must be a string".to_owned()),
+            },
         }
+    }
+}
+
+fn optional_bool(value: Option<&Json>, name: &str) -> Result<bool, String> {
+    match value {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("shadowtls {name} must be a boolean")),
     }
 }
 
@@ -80,7 +101,7 @@ struct ServerConfig {
     users: Vec<ServerUser>,
     strict: bool,
     wildcard: WildcardSni,
-    handshake: HandshakeServer,
+    handshake: Option<HandshakeServer>,
     handshake_for_name: Vec<(String, HandshakeServer)>,
     detour: Option<String>,
     detour_target: Option<(String, u16)>,
@@ -129,7 +150,7 @@ fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header)?;
     let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    let mut frame = Vec::with_capacity(5 + length);
+    let mut frame = Vec::with_capacity(5 + length + TAG);
     frame.extend_from_slice(&header);
     frame.resize(5 + length, 0);
     reader.read_exact(&mut frame[5..])?;
@@ -173,6 +194,24 @@ impl<R: Read> Read for Prefixed<R> {
         }
         self.inner.read(buf)
     }
+}
+
+impl<R: Read + Write> Write for Prefixed<R> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn send_alert(writer: &mut impl Write) {
+    let mut body = [0u8; 26];
+    if getrandom::fill(&mut body).is_err() {
+        return;
+    }
+    let _ = writer.write_all(&record(21, [3, 3], &body));
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -249,12 +288,17 @@ impl Tap {
         {
             self.random = Some(random);
             self.tls13 = tls13;
+            self.authorized = !tls13;
             let mut context = context(&self.password);
             context.update(&random);
             self.read_hmac = Some(context);
             self.mask = Some(kdf(&self.password, &random));
         }
-        if frame[0] != 23 || frame.len() < 9 {
+        if frame[0] != 23 {
+            return Ok(frame);
+        }
+        self.authorized = false;
+        if frame.len() <= 9 {
             return Ok(frame);
         }
         let Some(hash) = self.read_hmac.as_mut() else {
@@ -272,15 +316,15 @@ impl Tap {
             &mut frame[9..],
             self.mask.as_ref().expect("mask follows the random"),
         );
-        let mut out = frame[..5].to_vec();
-        out[3..5].copy_from_slice(
+        frame.copy_within(9.., 5);
+        frame.truncate(5 + plain_len);
+        frame[3..5].copy_from_slice(
             &u16::try_from(plain_len)
                 .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                 .to_be_bytes(),
         );
-        out.extend_from_slice(&frame[9..]);
         self.authorized = true;
-        Ok(out)
+        Ok(frame)
     }
 
     fn finish(self, leftover: Vec<u8>) -> io::Result<TlsState> {
@@ -373,38 +417,51 @@ struct Reader {
     version: Version,
     read: Option<Hmac>,
     ignore: Option<Hmac>,
+    pending: Vec<u8>,
+    at: usize,
 }
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.at < self.pending.len() {
+            let take = buf.len().min(self.pending.len() - self.at);
+            buf[..take].copy_from_slice(&self.pending[self.at..self.at + take]);
+            self.at += take;
+            return Ok(take);
+        }
         loop {
             match self.version {
                 Version::V1 => return self.io.read(buf),
                 Version::V2 => {
                     let frame = read_frame(&mut self.io)?;
-                    if frame[0] == 20 || frame[0] == 22 {
-                        continue;
-                    }
-                    if frame[0] == 21 {
-                        return Err(io::Error::other("shadowtls v2: remote alert"));
-                    }
                     if frame[0] != 23 {
-                        return Err(io::Error::other("shadowtls v2: unexpected record type"));
+                        return Err(io::Error::other(format!(
+                            "shadowtls v2: unexpected record type {}",
+                            frame[0]
+                        )));
                     }
                     let take = buf.len().min(frame.len() - 5);
                     buf[..take].copy_from_slice(&frame[5..5 + take]);
                     if take < frame.len() - 5 {
-                        self.io.prefix = frame[5 + take..].to_vec();
-                        self.io.at = 0;
+                        self.pending = frame[5 + take..].to_vec();
+                        self.at = 0;
                     }
                     return Ok(take);
                 }
                 Version::V3 => {
-                    let frame = read_frame(&mut self.io)?;
+                    let frame = match read_frame(&mut self.io) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            send_alert(&mut self.io);
+                            return Err(error);
+                        }
+                    };
                     match frame[0] {
-                        20 | 22 => {}
                         21 => return Err(io::Error::other("shadowtls v3: remote alert")),
-                        23 if frame.len() >= 9 => {
+                        23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
                             if let Some(ignore) = self.ignore.as_mut() {
                                 let mut check = ignore.clone();
                                 check.update(&frame[9..]);
@@ -415,27 +472,38 @@ impl Read for Reader {
                                 self.ignore = None;
                             }
                             let Some(hash) = self.read.as_mut() else {
+                                send_alert(&mut self.io);
                                 return Err(io::Error::other("shadowtls v3: no record key"));
                             };
                             let mut check = hash.clone();
                             check.update(&frame[9..]);
                             let sum = tag(&check);
                             if sum[..TAG] != frame[5..9] {
+                                send_alert(&mut self.io);
                                 return Err(io::Error::other(
                                     "shadowtls v3: application HMAC mismatch",
                                 ));
                             }
                             hash.update(&frame[9..]);
-                            hash.update(&sum);
+                            hash.update(&sum[..TAG]);
+                            if frame.len() == 9 {
+                                continue;
+                            }
                             let take = buf.len().min(frame.len() - 9);
                             buf[..take].copy_from_slice(&frame[9..9 + take]);
                             if take < frame.len() - 9 {
-                                self.io.prefix = frame[9 + take..].to_vec();
-                                self.io.at = 0;
+                                self.pending = frame[9 + take..].to_vec();
+                                self.at = 0;
                             }
                             return Ok(take);
                         }
-                        _ => return Err(io::Error::other("shadowtls v3: unexpected record type")),
+                        _ => {
+                            send_alert(&mut self.io);
+                            return Err(io::Error::other(format!(
+                                "shadowtls v3: unexpected record type {}",
+                                frame[0]
+                            )));
+                        }
                     }
                 }
             }
@@ -449,6 +517,7 @@ struct Writer {
     write: Option<Hmac>,
     v2_sum: Option<[u8; V2_TAG]>,
     pending: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
 impl Writer {
@@ -456,13 +525,24 @@ impl Writer {
         match self.version {
             Version::V1 => self.io.write_all(chunks),
             Version::V2 => {
-                let mut body = Vec::with_capacity(chunks.len() + V2_TAG);
-                if let Some(sum) = self.v2_sum.take() {
-                    body.extend_from_slice(&sum);
+                let prefix = self.v2_sum.take();
+                let body_len = chunks.len() + prefix.map_or(0, |_| V2_TAG);
+                let mut out = std::mem::take(&mut self.scratch);
+                out.clear();
+                out.reserve(5 + body_len);
+                out.extend_from_slice(&[23, 3, 3]);
+                out.extend_from_slice(
+                    &u16::try_from(body_len)
+                        .map_err(|_| io::Error::other("shadowtls v2: record too long"))?
+                        .to_be_bytes(),
+                );
+                if let Some(sum) = prefix {
+                    out.extend_from_slice(&sum);
                 }
-                body.extend_from_slice(chunks);
-                let out = record(23, [0x03, 0x03], &body);
-                self.io.write_all(&out)
+                out.extend_from_slice(chunks);
+                let result = self.io.write_all(&out);
+                self.scratch = out;
+                result
             }
             Version::V3 => {
                 let mut hash = self
@@ -471,22 +551,40 @@ impl Writer {
                     .ok_or_else(|| io::Error::other("shadowtls v3: no write key"))?;
                 hash.update(chunks);
                 let sum = tag(&hash);
-                hash.update(&sum);
+                hash.update(&sum[..TAG]);
                 self.write = Some(hash);
-                let mut body = Vec::with_capacity(TAG + chunks.len());
-                body.extend_from_slice(&sum[..TAG]);
-                body.extend_from_slice(chunks);
-                let out = record(23, [0x03, 0x03], &body);
-                self.io.write_all(&out)
+                let body_len = TAG + chunks.len();
+                let mut out = std::mem::take(&mut self.scratch);
+                out.clear();
+                out.reserve(5 + body_len);
+                out.extend_from_slice(&[23, 3, 3]);
+                out.extend_from_slice(
+                    &u16::try_from(body_len)
+                        .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
+                        .to_be_bytes(),
+                );
+                out.extend_from_slice(&sum[..TAG]);
+                out.extend_from_slice(chunks);
+                let result = self.io.write_all(&out);
+                self.scratch = out;
+                result
             }
         }
     }
 
     fn drain(&mut self, finish: bool) -> io::Result<()> {
-        while !self.pending.is_empty() {
-            let take = self.pending.len().min(MAX_PLAIN);
-            let chunk: Vec<u8> = self.pending.drain(..take).collect();
-            self.write_record(&chunk)?;
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            let mut result = Ok(());
+            for chunk in pending.chunks(MAX_PLAIN) {
+                if let Err(error) = self.write_record(chunk) {
+                    result = Err(error);
+                    break;
+                }
+            }
+            self.pending = pending;
+            self.pending.clear();
+            result?;
         }
         if finish {
             self.io.flush()?;
@@ -510,6 +608,9 @@ impl Write for Writer {
 }
 
 fn server_hello_info(frame: &[u8]) -> Option<([u8; 32], bool)> {
+    if frame.first() != Some(&22) {
+        return None;
+    }
     let body = frame.get(5..)?;
     if body.len() < 38 || body[0] != 2 {
         return None;
@@ -549,48 +650,65 @@ fn server_hello_info(frame: &[u8]) -> Option<([u8; 32], bool)> {
     Some((random, false))
 }
 
-fn client_hello_sni(frame: &[u8]) -> Option<String> {
-    let body = frame.get(5..)?;
+fn client_hello_sni(frame: &[u8]) -> Result<Option<String>, ()> {
+    if frame.first() != Some(&22) {
+        return Err(());
+    }
+    let body = frame.get(5..).ok_or(())?;
     if body.len() < 38 || body[0] != 1 {
-        return None;
+        return Err(());
     }
-    let sid = usize::from(*body.get(38)?);
-    let mut at = 39usize.checked_add(sid)?;
+    let sid = usize::from(*body.get(38).ok_or(())?);
+    let mut at = 39usize.checked_add(sid).ok_or(())?;
     if body.len() < at + 2 {
-        return None;
+        return Err(());
     }
-    let suites = usize::from(u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]));
+    let suites = usize::from(u16::from_be_bytes([
+        *body.get(at).ok_or(())?,
+        *body.get(at + 1).ok_or(())?,
+    ]));
     at += 2 + suites;
     if body.len() < at + 1 {
-        return None;
+        return Err(());
     }
-    let compression = usize::from(*body.get(at)?);
+    let compression = usize::from(*body.get(at).ok_or(())?);
     at += 1 + compression;
     if body.len() < at + 2 {
-        return None;
+        return Err(());
     }
-    let mut left = usize::from(u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]));
+    let mut left = usize::from(u16::from_be_bytes([
+        *body.get(at).ok_or(())?,
+        *body.get(at + 1).ok_or(())?,
+    ]));
     at += 2;
     while left >= 4 {
-        let kind = u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]);
-        let len = usize::from(u16::from_be_bytes([*body.get(at + 2)?, *body.get(at + 3)?]));
-        let next = at.checked_add(4 + len)?;
-        let data = body.get(at + 4..next)?;
-        if kind == 0 && data.len() >= 5 && data[2] == 0 {
-            let name = usize::from(u16::from_be_bytes([data[3], data[4]]));
-            if data.len() >= 5 + name {
-                return std::str::from_utf8(&data[5..5 + name])
-                    .ok()
-                    .map(str::to_owned);
+        let kind = u16::from_be_bytes([*body.get(at).ok_or(())?, *body.get(at + 1).ok_or(())?]);
+        let len = usize::from(u16::from_be_bytes([
+            *body.get(at + 2).ok_or(())?,
+            *body.get(at + 3).ok_or(())?,
+        ]));
+        let next = at.checked_add(4 + len).ok_or(())?;
+        let data = body.get(at + 4..next).ok_or(())?;
+        if kind == 0 {
+            if data.len() < 5 || data[2] != 0 {
+                return Err(());
             }
+            let name = usize::from(u16::from_be_bytes([data[3], data[4]]));
+            let name = data.get(5..5 + name).ok_or(())?;
+            return std::str::from_utf8(name)
+                .map(|name| Some(name.to_owned()))
+                .map_err(|_| ());
         }
         at = next;
-        left = left.checked_sub(4 + len)?;
+        left = left.checked_sub(4 + len).ok_or(())?;
     }
-    None
+    if left == 0 { Ok(None) } else { Err(()) }
 }
 
 fn verify_client_hello<'a>(frame: &[u8], users: &'a [ServerUser]) -> Option<&'a ServerUser> {
+    if frame.first() != Some(&22) {
+        return None;
+    }
     let body = frame.get(5..)?;
     if body.len() < 71 || body[0] != 1 || body[38] != 32 {
         return None;
@@ -638,13 +756,10 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
     let version = Version::parse(field("version"))?;
     let password = field("password")
         .and_then(Json::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or("shadowtls outbound has no password")?
+        .unwrap_or("")
         .to_owned();
-    let strict = field("strict_mode")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-    let tls = tls_config(first, address, &password)?;
+    let strict = optional_bool(field("strict_mode"), "strict_mode")?;
+    let tls = tls_config(first, address, &password, version)?;
     Ok(Some(ShadowTlsOut {
         address: address.to_owned(),
         port,
@@ -655,10 +770,22 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
     }))
 }
 
-fn tls_config(outbound: &Json, address: &str, password: &str) -> Result<Arc<TlsConfig>, String> {
+fn tls_config(
+    outbound: &Json,
+    address: &str,
+    password: &str,
+    version: Version,
+) -> Result<Arc<TlsConfig>, String> {
     if outbound.get("streamSettings").is_some() {
         let mut tls = crate::config::outbound_tls(outbound, address)?;
-        Arc::make_mut(&mut tls).session_id_hmac = Some(password.as_bytes().to_vec());
+        let config = Arc::make_mut(&mut tls);
+        if version == Version::V1 {
+            config.min_version = Some(0x0303);
+            config.max_version = Some(0x0303);
+        }
+        if version == Version::V3 {
+            config.session_id_hmac = Some(password.as_bytes().to_vec());
+        }
         return Ok(tls);
     }
     let tls = outbound.get("tls").ok_or("shadowtls outbound has no TLS")?;
@@ -682,7 +809,9 @@ fn tls_config(outbound: &Json, address: &str, password: &str) -> Result<Arc<TlsC
             crate::quic::system_roots()
         },
         fingerprint: Some(ferrox_core::tls::Fingerprint::default()),
-        session_id_hmac: Some(password.as_bytes().to_vec()),
+        min_version: (version == Version::V1).then_some(0x0303),
+        max_version: (version == Version::V1).then_some(0x0303),
+        session_id_hmac: (version == Version::V3).then(|| password.as_bytes().to_vec()),
         ..TlsConfig::default()
     }))
 }
@@ -765,6 +894,8 @@ impl ShadowTlsOut {
                     version,
                     read: read_hash,
                     ignore: read_ignore,
+                    pending: Vec::new(),
+                    at: 0,
                 };
                 let mut out = front_read;
                 pump(&mut reader, &mut out);
@@ -782,6 +913,7 @@ impl ShadowTlsOut {
                     write: write_hash,
                     v2_sum,
                     pending: Vec::new(),
+                    scratch: Vec::new(),
                 };
                 pump(&mut input, &mut writer);
                 let _ = writer.flush();
@@ -852,8 +984,8 @@ pub(crate) fn serve_inbound(
         }
     };
     let halted = stop.map_or_else(|| Arc::new(AtomicBool::new(false)), |stop| stop.shared());
-    let sessions = Arc::new(AtomicUsize::new(0));
     let route = route.cloned();
+    let config = Arc::new(config);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if halted.load(Ordering::SeqCst) {
@@ -862,61 +994,17 @@ pub(crate) fn serve_inbound(
             let Ok(client) = stream else {
                 continue;
             };
-            if sessions.fetch_add(1, Ordering::SeqCst) >= SESSION_LIMIT {
-                sessions.fetch_sub(1, Ordering::SeqCst);
-                let _ = client.shutdown(std::net::Shutdown::Both);
-                continue;
-            }
-            let config = Arc::new(config_for_thread(&config));
-            let sessions = Arc::clone(&sessions);
+            let config = Arc::clone(&config);
             let halted = Arc::clone(&halted);
             let route = route.clone();
             let _ = std::thread::Builder::new()
                 .name("ferrox-shadowtls-in".to_owned())
                 .spawn(move || {
                     let _ = handle_client(&client, &config, &halted, route.as_ref());
-                    sessions.fetch_sub(1, Ordering::SeqCst);
                 });
         }
     });
     true
-}
-
-fn config_for_thread(config: &ServerConfig) -> ServerConfig {
-    ServerConfig {
-        version: config.version,
-        password: config.password.clone(),
-        users: config
-            .users
-            .iter()
-            .map(|user| ServerUser {
-                password: user.password.clone(),
-            })
-            .collect(),
-        strict: config.strict,
-        wildcard: config.wildcard,
-        handshake: HandshakeServer {
-            address: config.handshake.address.clone(),
-            port: config.handshake.port,
-            detour: config.handshake.detour.clone(),
-        },
-        handshake_for_name: config
-            .handshake_for_name
-            .iter()
-            .map(|(name, server)| {
-                (
-                    name.clone(),
-                    HandshakeServer {
-                        address: server.address.clone(),
-                        port: server.port,
-                        detour: server.detour.clone(),
-                    },
-                )
-            })
-            .collect(),
-        detour: config.detour.clone(),
-        detour_target: config.detour_target.clone(),
-    }
 }
 
 fn server_config(inbound: &Json, root: &Json, path: &str) -> Result<ServerConfig, String> {
@@ -935,11 +1023,7 @@ fn server_config(inbound: &Json, root: &Json, path: &str) -> Result<ServerConfig
     let mut users = Vec::new();
     if let Some(list) = field("users").and_then(Json::as_arr) {
         for user in list {
-            if let Some(password) = user
-                .get("password")
-                .and_then(Json::as_str)
-                .filter(|value| !value.is_empty())
-            {
+            if let Some(password) = user.get("password").and_then(Json::as_str) {
                 users.push(ServerUser {
                     password: password.to_owned(),
                 });
@@ -951,15 +1035,15 @@ fn server_config(inbound: &Json, root: &Json, path: &str) -> Result<ServerConfig
             password: password.clone(),
         });
     }
-    if users.is_empty() {
+    if users.is_empty() && version == Version::V3 {
         return Err(format!("{path} names no password or users"));
     }
-    let strict = field("strict_mode")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-    let wildcard = WildcardSni::parse(field("wildcard_sni").and_then(Json::as_str))?;
-    let handshake =
-        handshake_server(field("handshake")).ok_or("shadowtls inbound has no handshake server")?;
+    let strict = optional_bool(field("strict_mode"), "strict_mode")?;
+    let wildcard = WildcardSni::parse(field("wildcard_sni"))?;
+    let handshake = handshake_server(field("handshake"));
+    if handshake.is_none() && (version != Version::V3 || wildcard == WildcardSni::Off) {
+        return Err("shadowtls inbound has no handshake server".to_owned());
+    }
     let mut handshake_for_name = Vec::new();
     if let Some(Json::Obj(entries)) = field("handshake_for_server_name") {
         for (name, value) in entries {
@@ -1038,11 +1122,13 @@ fn detour_address(root: &Json, tag: &str) -> Option<(String, u16)> {
 
 fn dial_handshake(
     server: &HandshakeServer,
-    wildcard: Option<&str>,
+    address: Option<&str>,
+    port: Option<u16>,
     route: Option<&Arc<proxy::RouteShared>>,
 ) -> io::Result<Connection> {
-    let address = wildcard.unwrap_or(&server.address);
-    let edge = proxy::resolve_outbound(address, server.port)
+    let address = address.unwrap_or(&server.address);
+    let port = port.unwrap_or(server.port);
+    let edge = proxy::resolve_outbound(address, port)
         .ok_or_else(|| io::Error::other(format!("shadowtls cannot resolve {address}")))?;
     if let Some(tag) = server.detour.as_deref() {
         let route =
@@ -1066,19 +1152,19 @@ fn handle_client(
     let version = config.version;
     let sni = client_hello_sni(&first);
     if version != Version::V3 {
+        let sni = sni.ok().flatten();
         let handshake = if version == Version::V2 {
             config
                 .handshake_for_name
                 .iter()
-                .find(|(name, _)| {
-                    sni.as_deref()
-                        .is_some_and(|sni| sni.eq_ignore_ascii_case(name))
-                })
-                .map_or(&config.handshake, |(_, server)| server)
+                .find(|(name, _)| sni.as_deref() == Some(name.as_str()))
+                .map_or(config.handshake.as_ref(), |(_, server)| Some(server))
         } else {
-            &config.handshake
+            config.handshake.as_ref()
         };
-        let upstream = dial_handshake(handshake, None, route)?;
+        let handshake = handshake
+            .ok_or_else(|| io::Error::other("shadowtls inbound has no handshake server"))?;
+        let upstream = dial_handshake(handshake, None, None, route)?;
         write_all(&mut upstream.try_clone()?, &first)?;
         return match version {
             Version::V1 => {
@@ -1098,32 +1184,37 @@ fn handle_client(
             Version::V3 => unreachable!(),
         };
     }
+    let sni = sni.map_err(|()| io::Error::other("shadowtls v3: invalid ClientHello"))?;
     let custom = config
         .handshake_for_name
         .iter()
-        .find(|(name, _)| {
-            sni.as_deref()
-                .is_some_and(|sni| sni.eq_ignore_ascii_case(name))
-        })
+        .find(|(name, _)| sni.as_deref() == Some(name.as_str()))
         .map(|(_, server)| server);
-    let handshake_server = custom.unwrap_or(&config.handshake);
+    let empty = HandshakeServer {
+        address: String::new(),
+        port: 443,
+        detour: None,
+    };
+    let default = config.handshake.as_ref().unwrap_or(&empty);
     let Some(user) = verify_client_hello(&first, &config.users) else {
-        let (fallback_server, wildcard) = if custom.is_some() {
-            (handshake_server, None)
+        let (handshake, wildcard) = if let Some(custom) = custom {
+            (custom, None)
         } else if config.wildcard == WildcardSni::All {
-            (handshake_server, sni.as_deref())
+            (default, sni.as_deref())
         } else {
-            (&config.handshake, None)
+            (default, None)
         };
-        let mut fallback = dial_handshake(fallback_server, wildcard, route)?;
+        let port = wildcard.map(|_| 443);
+        let mut fallback = dial_handshake(handshake, wildcard, port, route)?;
         fallback.write_all(&first)?;
         relay_raw(client, &fallback, halted)?;
         return Ok(());
     };
-    let wildcard = (config.wildcard != WildcardSni::Off && custom.is_none())
+    let wildcard = (custom.is_none() && config.wildcard != WildcardSni::Off)
         .then_some(sni.as_deref())
         .flatten();
-    let upstream = dial_handshake(handshake_server, wildcard, route)?;
+    let handshake = custom.unwrap_or(default);
+    let upstream = dial_handshake(handshake, wildcard, wildcard.map(|_| 443), route)?;
     write_all(&mut upstream.try_clone()?, &first)?;
     let sh = read_frame(&mut upstream.try_clone()?)?;
     write_all(&mut client.try_clone()?, &sh)?;
@@ -1139,33 +1230,80 @@ fn handle_client(
     serve_inner(client, &upstream, config, Some(done), &authorized)
 }
 
+fn copy_until_ccs(
+    from: &mut Connection,
+    to: &mut Connection,
+    halted: &AtomicBool,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut seen = false;
+    loop {
+        if halted.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let frame = match read_frame(from) {
+            Ok(frame) => frame,
+            Err(error) if is_timeout(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        to.write_all(&frame)?;
+        match frame[0] {
+            20 => {
+                if seen {
+                    return Ok(());
+                }
+                seen = true;
+            }
+            22 => {
+                if seen {
+                    return Ok(());
+                }
+            }
+            other => {
+                return Err(io::Error::other(format!(
+                    "shadowtls v1: unexpected record type {other}"
+                )));
+            }
+        }
+    }
+}
+
 fn relay_v1(
     client: &Connection,
     upstream: &Connection,
     halted: &AtomicBool,
 ) -> io::Result<Vec<u8>> {
     let stop = Arc::new(AtomicBool::new(false));
-    spawn_upstream(client, upstream, Arc::clone(&stop), Mode::V1)?;
-    let mut reader = client.try_clone()?;
-    let mut writer = upstream.try_clone()?;
-    let mut seen = false;
-    loop {
-        if halted.load(Ordering::SeqCst) {
-            break;
-        }
-        let frame = read_frame(&mut reader)?;
-        writer.write_all(&frame)?;
-        let kind = frame[0];
-        if kind == 20 {
-            if seen {
-                break;
+    let mut upstream_read = upstream.try_clone()?;
+    let mut client_write = client.try_clone()?;
+    let server_stop = Arc::clone(&stop);
+    let server_halted = halted;
+    let server = std::thread::Builder::new()
+        .name("ferrox-shadowtls-v1-server".to_owned())
+        .spawn(move || {
+            let result = copy_until_ccs(
+                &mut upstream_read,
+                &mut client_write,
+                server_halted,
+                &server_stop,
+            );
+            if result.is_err() {
+                server_stop.store(true, Ordering::SeqCst);
+                let _ = client_write.shutdown(std::net::Shutdown::Both);
             }
-            seen = true;
-        } else if seen {
-            break;
-        }
+            result
+        });
+    let mut client_read = client.try_clone()?;
+    let mut upstream_write = upstream.try_clone()?;
+    let result = copy_until_ccs(&mut client_read, &mut upstream_write, halted, &stop);
+    if result.is_err() {
+        stop.store(true, Ordering::SeqCst);
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
     }
-    stop.store(true, Ordering::SeqCst);
+    if let Ok(handle) = server {
+        let _ = handle.join();
+    }
+    result?;
     Ok(Vec::new())
 }
 
@@ -1193,42 +1331,57 @@ fn relay_v2(
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let frame = read_frame(&mut reader)?;
-        if frame[0] == 23 && frame.len() >= 5 + V2_TAG {
-            let snap = *snapshots.lock().unwrap_or_else(PoisonError::into_inner);
-            let head = &frame[5..5 + V2_TAG];
-            let matched = match snap.current {
-                Some(sum) if sum.as_slice() == head => Some(sum),
-                _ => snap.last.filter(|sum| sum.as_slice() == head),
-            };
-            if matched.is_some() {
+        let frame = match read_frame(&mut reader) {
+            Ok(frame) => frame,
+            Err(error) => {
                 stop.store(true, Ordering::SeqCst);
-                return Ok(Some(frame[5 + V2_TAG..].to_vec()));
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+                return Err(error);
+            }
+        };
+        if frame[0] == 23 {
+            if frame.len() >= 5 + V2_TAG {
+                let snap = *snapshots.lock().unwrap_or_else(PoisonError::into_inner);
+                let head = &frame[5..5 + V2_TAG];
+                let matched = match snap.current {
+                    Some(sum) if sum.as_slice() == head => Some(sum),
+                    _ => snap.last.filter(|sum| sum.as_slice() == head),
+                };
+                if matched.is_some() {
+                    stop.store(true, Ordering::SeqCst);
+                    let mut frame = frame;
+                    frame.copy_within(5 + V2_TAG.., 0);
+                    frame.truncate(frame.len() - 5 - V2_TAG);
+                    return Ok(Some(frame));
+                }
             }
             app += 1;
-            if app > 2 {
-                writer.write_all(&frame)?;
-                let mut buffer = vec![0u8; 16 * 1024];
-                loop {
-                    if halted.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    match reader.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(read) => {
-                            if writer.write_all(&buffer[..read]).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) if is_timeout(&error) => {}
-                        Err(_) => break,
-                    }
-                }
-                let _ = upstream.shutdown(std::net::Shutdown::Write);
-                return Ok(None);
-            }
         }
-        writer.write_all(&frame)?;
+        if let Err(error) = writer.write_all(&frame) {
+            stop.store(true, Ordering::SeqCst);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
+        if app > 2 {
+            let mut buffer = vec![0u8; 16 * 1024];
+            loop {
+                if halted.load(Ordering::SeqCst) {
+                    break;
+                }
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if writer.write_all(&buffer[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if is_timeout(&error) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = upstream.shutdown(std::net::Shutdown::Write);
+            return Ok(None);
+        }
     }
     stop.store(true, Ordering::SeqCst);
     Ok(None)
@@ -1260,7 +1413,14 @@ fn relay_v3(
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let frame = read_frame(&mut reader)?;
+        let frame = match read_frame(&mut reader) {
+            Ok(frame) => frame,
+            Err(error) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+                return Err(error);
+            }
+        };
         if frame[0] == 23 && frame.len() > 9 {
             let mut verify = context(password);
             verify.update(&random);
@@ -1269,8 +1429,11 @@ fn relay_v3(
             if tag(&verify)[..TAG] == frame[5..9] {
                 verify.update(&frame[5..9]);
                 stop.store(true, Ordering::SeqCst);
+                let mut frame = frame;
+                frame.copy_within(9.., 0);
+                frame.truncate(frame.len() - 9);
                 return Ok((
-                    frame[9..].to_vec(),
+                    frame,
                     Authorized {
                         password: Some(password.to_owned()),
                         server_random: Some(random),
@@ -1279,7 +1442,11 @@ fn relay_v3(
                 ));
             }
         }
-        writer.write_all(&frame)?;
+        if let Err(error) = writer.write_all(&frame) {
+            stop.store(true, Ordering::SeqCst);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
     }
     stop.store(true, Ordering::SeqCst);
     Err(io::Error::other("shadowtls v3: no authenticated record"))
@@ -1292,7 +1459,6 @@ struct Snapshots {
 }
 
 enum Mode {
-    V1,
     V2 {
         password: String,
         snapshots: Arc<Mutex<Snapshots>>,
@@ -1328,16 +1494,6 @@ fn run_upstream(
     mode: Mode,
 ) -> io::Result<()> {
     match mode {
-        Mode::V1 => loop {
-            if stop.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            match read_frame(reader) {
-                Ok(frame) => writer.write_all(&frame)?,
-                Err(error) if is_timeout(&error) => {}
-                Err(error) => return Err(error),
-            }
-        },
         Mode::V2 {
             password,
             snapshots,
@@ -1393,15 +1549,15 @@ fn run_upstream(
                     xor(&mut frame[5..], &mask);
                     hmac.update(&frame[5..]);
                     let sum = tag(&hmac);
+                    frame.resize(frame.len() + TAG, 0);
+                    frame.copy_within(5..5 + body_len, 9);
+                    frame[5..9].copy_from_slice(&sum[..TAG]);
                     frame[3..5].copy_from_slice(
                         &u16::try_from(body_len + TAG)
                             .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                             .to_be_bytes(),
                     );
-                    let mut out = frame[..5].to_vec();
-                    out.extend_from_slice(&sum[..TAG]);
-                    out.extend_from_slice(&frame[5..]);
-                    writer.write_all(&out)?;
+                    writer.write_all(&frame)?;
                 } else {
                     writer.write_all(&frame)?;
                 }
@@ -1411,28 +1567,42 @@ fn run_upstream(
 }
 
 fn relay_raw(client: &Connection, upstream: &Connection, halted: &AtomicBool) -> io::Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
-    spawn_upstream(client, upstream, Arc::clone(&stop), Mode::V1)?;
-    let mut reader = client.try_clone()?;
-    let mut writer = upstream.try_clone()?;
+    let mut upstream_read = upstream.try_clone()?;
+    let mut client_write = client.try_clone()?;
+    let server = std::thread::Builder::new()
+        .name("ferrox-shadowtls-raw-server".to_owned())
+        .spawn(move || {
+            pump(&mut upstream_read, &mut client_write);
+            let _ = client_write.shutdown(std::net::Shutdown::Write);
+        });
+    let mut client_read = client.try_clone()?;
+    let mut upstream_write = upstream.try_clone()?;
     let mut buffer = vec![0u8; 16 * 1024];
+    let mut failure = None;
     loop {
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let read = match reader.read(&mut buffer) {
+        let read = match client_read.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if is_timeout(&error) => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
         };
-        if writer.write_all(&buffer[..read]).is_err() {
+        if upstream_write.write_all(&buffer[..read]).is_err() {
             break;
         }
     }
-    stop.store(true, Ordering::SeqCst);
+    let _ = upstream_write.flush();
+    let _ = upstream_write.shutdown(std::net::Shutdown::Write);
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    Ok(())
+    if let Ok(handle) = server {
+        let _ = handle.join();
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn relay_raw_after(
@@ -1530,6 +1700,8 @@ fn serve_inner(
                 version,
                 read: read_hash,
                 ignore,
+                pending: Vec::new(),
+                at: 0,
             };
             pump(&mut reader, &mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
@@ -1544,6 +1716,7 @@ fn serve_inner(
                 write: write_hash,
                 v2_sum: None,
                 pending: Vec::new(),
+                scratch: Vec::new(),
             };
             pump(&mut source, &mut writer);
             let _ = writer.flush();
@@ -1595,7 +1768,17 @@ mod tests {
     #[test]
     fn reads_server_name_indication() {
         let frame = client_hello(Some("example.com"));
-        assert_eq!(client_hello_sni(&frame).as_deref(), Some("example.com"));
+        assert_eq!(
+            client_hello_sni(&frame).unwrap().as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn ignores_a_non_handshake_record_for_sni() {
+        let mut frame = client_hello(Some("example.com"));
+        frame[0] = 23;
+        assert!(client_hello_sni(&frame).is_err());
     }
 
     #[test]
@@ -1618,6 +1801,7 @@ mod tests {
             write: None,
             v2_sum: Some(sum),
             pending: Vec::new(),
+            scratch: Vec::new(),
         };
         writer.write_all(b"hello").unwrap();
         writer.flush().unwrap();
@@ -1673,6 +1857,7 @@ mod tests {
             write: Some(write),
             v2_sum: None,
             pending: Vec::new(),
+            scratch: Vec::new(),
         };
         writer.write_all(b"world").unwrap();
         writer.flush().unwrap();
@@ -1688,10 +1873,252 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
+            pending: Vec::new(),
+            at: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"world");
+    }
+
+    #[test]
+    fn v3_chains_multiple_application_records() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+        };
+        writer.write_all(b"first").unwrap();
+        writer.flush().unwrap();
+        writer.write_all(b"second").unwrap();
+        writer.flush().unwrap();
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            pending: Vec::new(),
+            at: 0,
+        };
+        let mut got = [0u8; 5];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"first");
+        let mut got = [0u8; 6];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"second");
+    }
+
+    #[test]
+    fn v3_reader_serves_a_record_larger_than_the_caller_buffer() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+        };
+        writer
+            .write_all(b"a payload split across two reads")
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            pending: Vec::new(),
+            at: 0,
+        };
+        let mut got = [0u8; 8];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"a payloa");
+        let mut rest = vec![0u8; b"d split across two reads".len()];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(rest, b"d split across two reads");
+    }
+
+    #[test]
+    fn accepts_an_empty_wildcard_sni_as_off() {
+        let wildcard = crate::json::parse(r#""""#).unwrap();
+        assert_eq!(
+            WildcardSni::parse(Some(&wildcard)).unwrap(),
+            WildcardSni::Off
+        );
+    }
+
+    #[test]
+    fn v1_accepts_empty_credentials_and_forces_tls12() {
+        let root = crate::json::parse(
+            r#"{
+                "inbounds": [{
+                    "type": "shadowtls",
+                    "tag": "st",
+                    "listen": "127.0.0.1",
+                    "port": 8443,
+                    "settings": {
+                        "version": 1,
+                        "handshake": {"server": "edge.example", "server_port": 443}
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let inbound = &root.get("inbounds").unwrap().as_arr().unwrap()[0];
+        let config = server_config(inbound, &root, "st").unwrap();
+        assert_eq!(config.version, Version::V1);
+        assert!(config.password.is_empty());
+        assert!(config.users.is_empty());
+        let outbound =
+            crate::json::parse(r#"{"tls": {"enabled": true, "insecure": true}}"#).unwrap();
+        let tls = tls_config(&outbound, "edge.example", "", Version::V1).unwrap();
+        assert_eq!(tls.min_version, Some(0x0303));
+        assert_eq!(tls.max_version, Some(0x0303));
+        assert!(tls.session_id_hmac.is_none());
+    }
+
+    #[test]
+    fn v3_sets_session_id_hmac_without_v1_versions() {
+        let outbound =
+            crate::json::parse(r#"{"tls": {"enabled": true, "insecure": true}}"#).unwrap();
+        let tls = tls_config(&outbound, "edge.example", "secret", Version::V3).unwrap();
+        assert_eq!(tls.min_version, None);
+        assert_eq!(tls.max_version, None);
+        assert_eq!(tls.session_id_hmac.as_deref(), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn v3_non_tls13_server_hello_authenticates_the_tap() {
+        let (tap_side, _peer) = tcp_pair();
+        let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
+        let mut body = vec![2, 0, 0, 0, 3, 3];
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x13, 0x01, 0, 0, 0]);
+        let length = u32::try_from(body.len() - 4).unwrap().to_be_bytes();
+        body[1..4].copy_from_slice(&length[1..]);
+        let mut frame = vec![22, 3, 3];
+        frame.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&body);
+        tap.process(frame).unwrap();
+        assert!(tap.authorized);
+    }
+
+    #[test]
+    fn v3_short_application_data_revokes_authorization() {
+        let (tap_side, _peer) = tcp_pair();
+        let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
+        tap.authorized = true;
+        tap.random = Some([3u8; 32]);
+        tap.read_hmac = Some(context("secret"));
+        tap.mask = Some([4u8; 32]);
+        tap.process(record(23, [3, 3], b"abc")).unwrap();
+        assert!(!tap.authorized);
+    }
+
+    #[test]
+    fn v3_application_data_without_a_record_key_revokes_authorization() {
+        let (tap_side, _peer) = tcp_pair();
+        let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
+        tap.authorized = true;
+        tap.process(record(23, [3, 3], b"a record without a tag"))
+            .unwrap();
+        assert!(!tap.authorized);
+    }
+
+    #[test]
+    fn v3_reader_skips_an_empty_application_record() {
+        let (mut writer, reader_side) = tcp_pair();
+        let mut hash = context("secret");
+        let empty = tag(&hash);
+        writer
+            .write_all(&record(23, [3, 3], &empty[..TAG]))
+            .unwrap();
+        hash.update(&empty[..TAG]);
+        let mut check = hash.clone();
+        check.update(b"x");
+        let sum = tag(&check);
+        let mut payload = sum[..TAG].to_vec();
+        payload.extend_from_slice(b"x");
+        writer.write_all(&record(23, [3, 3], &payload)).unwrap();
+        drop(writer);
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: reader_side,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(context("secret")),
+            ignore: None,
+            pending: Vec::new(),
+            at: 0,
+        };
+        let mut got = [0u8; 1];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"x");
+    }
+
+    #[test]
+    fn rejects_a_version_or_wildcard_of_the_wrong_type() {
+        let version = crate::json::parse(r#""3""#).unwrap();
+        assert!(Version::parse(Some(&version)).is_err());
+        let wildcard = crate::json::parse("3").unwrap();
+        assert!(WildcardSni::parse(Some(&wildcard)).is_err());
+    }
+
+    #[test]
+    fn v3_accepts_an_empty_user_password() {
+        let root = crate::json::parse(
+            r#"{
+                "inbounds": [{
+                    "type": "shadowtls",
+                    "tag": "st",
+                    "listen": "127.0.0.1",
+                    "port": 8443,
+                    "settings": {
+                        "version": 3,
+                        "users": [{"password": ""}],
+                        "handshake": {"server": "edge.example", "server_port": 443}
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let inbound = &root.get("inbounds").unwrap().as_arr().unwrap()[0];
+        let config = server_config(inbound, &root, "st").unwrap();
+        assert_eq!(config.users.len(), 1);
+        assert!(config.users[0].password.is_empty());
     }
 
     #[test]

@@ -8,6 +8,7 @@ HYSTERIA_AUTH="matrix-hysteria-auth"
 HYSTERIA_V1_OBFS="matrix-hysteria-v1-xplus"
 ANYTLS_PASSWORD="matrix-anytls-password"
 TUIC_PASSWORD="matrix-tuic-password"
+SHADOWTLS_PASSWORD="matrix-shadowtls-password"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
 VLESS_ENC_SERVER="mlkem768x25519plus.native.600.7SIPAtLwXE0BAcgnUkP8ERcxxHc0NMa-7GE0fcqjc4b8ckDaZ2WEGg7FvAbJs_0ovWXWLWz4CYwjGoqT9TaiMw"
 
@@ -106,7 +107,7 @@ matrix_warp_needs_external_reference() {
 # standalone protocols name the engine that carries them at this pin.
 matrix_reference_engine() {
   case "$1" in
-    hysteria-v1-* | anytls-* | tuic-*) printf '%s\n' sing-box ;;
+    hysteria-v1-* | anytls-* | tuic-* | shadowtls-*) printf '%s\n' sing-box ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
   esac
@@ -170,6 +171,7 @@ matrix_server_serves() {
     sing-box:wireguard-*) return 0 ;;
     sing-box:anytls-*) return 0 ;;
     sing-box:tuic-*) return 0 ;;
+    sing-box:shadowtls-*) return 0 ;;
     xray-core:*-quic-*) return 1 ;;
     sing-box:vless-quic-*) return 0 ;;
     sing-box:*) return 1 ;;
@@ -194,6 +196,16 @@ matrix_engine_skip_reason() {
         return 0
         ;;
     esac
+  fi
+  if [[ "$id" == shadowtls-* ]]; then
+    if [[ "$engine" != ferrox && "$engine" != sing-box ]]; then
+      if [[ "$role" == server ]]; then
+        printf '%s\n' "$engine cannot serve ShadowTLS at this pin"
+      else
+        printf '%s\n' "$engine has no ShadowTLS client at this pin"
+      fi
+      return 0
+    fi
   fi
   if [[ "$engine" == clash-rs || "$engine" == corduit ]]; then
     if [[ "$role" == server ]]; then
@@ -1297,6 +1309,73 @@ vmess_server() { echo "\"protocol\": \"vmess\", \"settings\": {\"clients\": [{\"
 vmess_client() { echo "\"tag\": \"proxy\", \"protocol\": \"vmess\", \"settings\": {\"vnext\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"users\": [{\"id\": \"$UUID\", \"security\": \"auto\"}]}]}" ; }
 anytls_server() { echo "\"protocol\": \"anytls\", \"settings\": {\"users\": [{\"password\": \"$ANYTLS_PASSWORD\"}]}"; }
 anytls_client() { echo "\"tag\": \"proxy\", \"protocol\": \"anytls\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"password\": \"$ANYTLS_PASSWORD\"}]}"; }
+shadowtls_variant() {
+  case "$1" in
+    shadowtls-v1-*) echo v1 ;;
+    shadowtls-v2-*) echo v2 ;;
+    shadowtls-strict-*) echo strict ;;
+    shadowtls-sni-*) echo sni ;;
+    shadowtls-detour-*) echo detour ;;
+    *) echo v3 ;;
+  esac
+}
+
+shadowtls_version() {
+  case "$1" in
+    v1) echo 1 ;;
+    v2) echo 2 ;;
+    *) echo 3 ;;
+  esac
+}
+
+shadowtls_server() {
+  local cover="$1" version="$2" variant="$3" settings handshake
+  settings="\"version\": $version"
+  if [[ "$version" == 2 ]]; then
+    settings+=", \"password\": \"$SHADOWTLS_PASSWORD\""
+  elif [[ "$version" == 3 ]]; then
+    settings+=", \"users\": [{\"password\": \"$SHADOWTLS_PASSWORD\"}]"
+  fi
+  if [[ "$variant" == strict ]]; then
+    settings+=", \"strict_mode\": true"
+  fi
+  handshake="\"server\": \"127.0.0.1\", \"server_port\": $cover"
+  if [[ "$variant" == detour ]]; then
+    handshake+=", \"detour\": \"direct\""
+  fi
+  settings+=", \"handshake\": {$handshake}"
+  if [[ "$variant" == sni ]]; then
+    settings+=", \"handshake_for_server_name\": {\"carrier.test\": {\"server\": \"127.0.0.1\", \"server_port\": $cover}}"
+  fi
+  echo "\"protocol\": \"shadowtls\", \"settings\": {$settings}"
+}
+
+shadowtls_proxy_client() { echo "\"tag\": \"proxy\", \"protocol\": \"socks\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1}]}, \"streamSettings\": {\"network\": \"tcp\", \"sockopt\": {\"dialerProxy\": \"shadowtls\"}}"; }
+
+shadowtls_client() {
+  local port="$1" version="$2" settings
+  settings="\"address\": \"127.0.0.1\", \"port\": $port, \"version\": $version"
+  if [[ "$version" != 1 ]]; then
+    settings+=", \"password\": \"$SHADOWTLS_PASSWORD\""
+  fi
+  echo "\"tag\": \"shadowtls\", \"protocol\": \"shadowtls\", \"settings\": {\"servers\": [{$settings}]}, $(tls_client_settings)"
+}
+
+shadowtls_server_config() {
+  local id="$1" port="$2" cover="$3" inner="$4" variant version cover_json
+  variant="$(shadowtls_variant "$id")"
+  version="$(shadowtls_version "$variant")"
+  cover_json="$(cover_inbound "$cover")"
+  cat <<EOF
+{"inbounds": [{"tag": "matrix-server", "listen": "127.0.0.1", "port": $port, $(shadowtls_server "$cover" "$version" "$variant"), "detour": "matrix-inner"},
+  {"tag": "matrix-inner", "listen": "127.0.0.1", "port": $inner, $(socks_server)},
+  $cover_json],
+ "outbounds": [{$(shadowtls_proxy_client "$inner")}, {$(shadowtls_client "$port" "$version")}, {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+ "routing": {"rules": [{"type": "field", "inboundTag": ["harness-socks"], "outboundTag": "proxy"},
+   {"type": "field", "inboundTag": ["matrix-inner"], "outboundTag": "direct"},
+   {"type": "field", "inboundTag": ["matrix-cover"], "outboundTag": "direct"}]}}
+EOF
+}
 tuic_server() { echo "\"protocol\": \"tuic\", \"settings\": {\"users\": [{\"uuid\": \"$UUID\", \"password\": \"$TUIC_PASSWORD\"}]}"; }
 tuic_client() { echo "\"tag\": \"proxy\", \"protocol\": \"tuic\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"uuid\": \"$UUID\", \"password\": \"$TUIC_PASSWORD\"}]}"; }
 trojan_server() { echo "\"protocol\": \"trojan\", \"settings\": {\"clients\": [{\"password\": \"$PASSWORD\"}]}"; }
@@ -1352,6 +1431,7 @@ scenario_config() {
   local port="$2" cover="${3:-}" inner="${4:-}" shards="${5:-1}" cover_json=""
   if [[ -n "$cover" ]]; then cover_json="$(cover_inbound "$cover")"; fi
   case "$1" in
+    shadowtls-*) shadowtls_server_config "$1" "$port" "$cover" "$inner" ;;
     anytls-tls-raw-*) server_config "$(anytls_server), $(tls_server_settings)" "$(anytls_client "$port"), $(tls_client_settings)" "$port" ;;
     tuic-raw-*) server_config "$(tuic_server), $(tuic_tls_server_settings)" "$(tuic_client "$port"), $(tuic_tls_client_settings)" "$port" ;;
     vless-raw-routed-*) routed_server_config "$(vless_server ', "streamSettings": {"network": "tcp"}')" "$(vless_client ', "streamSettings": {"network": "tcp"}' "$port")" "$port" ;;
@@ -1513,6 +1593,24 @@ standard_scenarios() {
   echo "tuic-raw-up-1 upload 1 2048 65536"
   echo "tuic-raw-duplex-8 full-duplex 8 128 65536"
   echo "tuic-raw-udp-8 udp 8 64 1200 0"
+  echo "shadowtls-tls-raw-down-1 download 1 2048 65536"
+  echo "shadowtls-tls-raw-down-8 download 8 256 65536"
+  echo "shadowtls-tls-raw-down-64 download 64 64 65536"
+  echo "shadowtls-tls-raw-up-1 upload 1 2048 65536"
+  echo "shadowtls-tls-raw-duplex-8 full-duplex 8 128 65536"
+  echo "shadowtls-tls-raw-idle-100 held-open 100 1 1 10000"
+  echo "shadowtls-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
+  echo "shadowtls-v1-tls-raw-down-1 download 1 2048 65536"
+  echo "shadowtls-v1-tls-raw-down-8 download 8 256 65536"
+  echo "shadowtls-v1-tls-raw-up-1 upload 1 2048 65536"
+  echo "shadowtls-v1-tls-raw-duplex-8 full-duplex 8 128 65536"
+  echo "shadowtls-v2-tls-raw-down-1 download 1 2048 65536"
+  echo "shadowtls-v2-tls-raw-down-8 download 8 256 65536"
+  echo "shadowtls-v2-tls-raw-up-1 upload 1 2048 65536"
+  echo "shadowtls-v2-tls-raw-duplex-8 full-duplex 8 128 65536"
+  echo "shadowtls-strict-tls-raw-down-8 download 8 256 65536"
+  echo "shadowtls-sni-tls-raw-down-8 download 8 256 65536"
+  echo "shadowtls-detour-tls-raw-down-8 download 8 256 65536"
   echo "wireguard-raw-down-8 download 8 256 65536"
   echo "wireguard-kernel-raw-down-8 download 8 256 65536"
   echo "shadowsocks2022-raw-down-8 download 8 256 65536"
@@ -1616,6 +1714,25 @@ scenarios() {
     full)
       standard_scenarios
       echo "vless-raw-down-16 download 16 128 65536"
+      echo "shadowtls-v1-tls-raw-down-16 download 16 128 65536"
+      echo "shadowtls-v1-tls-raw-down-64 download 64 64 65536"
+      echo "shadowtls-v1-tls-raw-up-1 upload 1 2048 65536"
+      echo "shadowtls-v1-tls-raw-duplex-8 full-duplex 8 128 65536"
+      echo "shadowtls-v1-tls-raw-idle-100 held-open 100 1 1 10000"
+      echo "shadowtls-v1-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
+      echo "shadowtls-v2-tls-raw-down-16 download 16 128 65536"
+      echo "shadowtls-v2-tls-raw-down-64 download 64 64 65536"
+      echo "shadowtls-v2-tls-raw-up-1 upload 1 2048 65536"
+      echo "shadowtls-v2-tls-raw-duplex-8 full-duplex 8 128 65536"
+      echo "shadowtls-v2-tls-raw-idle-100 held-open 100 1 1 10000"
+      echo "shadowtls-v2-tls-raw-tcp-latency-1 tcp-latency 1 1000 64 0"
+      echo "shadowtls-tls-raw-down-16 download 16 128 65536"
+      echo "shadowtls-strict-tls-raw-up-1 upload 1 2048 65536"
+      echo "shadowtls-strict-tls-raw-duplex-8 full-duplex 8 128 65536"
+      echo "shadowtls-sni-tls-raw-up-1 upload 1 2048 65536"
+      echo "shadowtls-sni-tls-raw-duplex-8 full-duplex 8 128 65536"
+      echo "shadowtls-detour-tls-raw-up-1 upload 1 2048 65536"
+      echo "shadowtls-detour-tls-raw-duplex-8 full-duplex 8 128 65536"
       echo "vless-ws-down-16 download 16 128 65536"
       echo "vless-raw-duplex-16 full-duplex 16 64 65536"
       echo "vless-tls-raw-duplex-16 full-duplex 16 64 65536"

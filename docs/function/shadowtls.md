@@ -50,4 +50,5 @@ No CI benchmark has measured ShadowTLS, so `nanoseconds-per-record` is `UNBLESSE
 <!-- scope:begin -->
 - paths: crates/ferrox-app/src/shadowtls.rs
 - symbols: shadowtls
+- scenarios: shadowtls
 <!-- scope:end -->
