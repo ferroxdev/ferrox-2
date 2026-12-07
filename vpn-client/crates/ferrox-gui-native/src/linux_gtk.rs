@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 const LOG_CAPACITY: usize = 1000;
 const HISTORY_CAP: usize = 72;
 
+#[allow(dead_code)]
 struct Widgets {
     window: gtk4::glib::object::WeakRef<ApplicationWindow>,
     header_status: Label,
@@ -108,6 +109,7 @@ struct Widgets {
     restore_path: Entry,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct GuiState {
     client: Option<Client>,
     handle: ferrox_client::ClientHandle,
@@ -139,9 +141,6 @@ struct GuiState {
     traffic_dirty: bool,
     home_dirty: bool,
     last_rebuild: Instant,
-    edit_profile: Option<Profile>,
-    edit_confirm_delete: bool,
-    sub_edit: Option<Subscription>,
     edit_window: Option<Window>,
     sub_window: Option<Window>,
     qr_window: Option<Window>,
@@ -172,20 +171,14 @@ impl GuiState {
         if self.state.is_connected() || self.state.is_busy() {
             self.send(Command::Disconnect);
         } else if self.settings.lane.kind.is_off() {
-            match self.selected_profile() {
-                Some(profile) => {
-                    self.send(Command::SelectProfile(profile.id));
-                    self.send(Command::Connect);
-                }
-                None => {
-                    self.diagnostics = "select a profile first".to_owned();
-                    self.logs.push_back(log_line(
-                        LogLevel::Warn,
-                        "client",
-                        "select a profile first",
-                    ));
-                    self.home_dirty = true;
-                }
+            if let Some(profile) = self.selected_profile() {
+                self.send(Command::SelectProfile(profile.id));
+                self.send(Command::Connect);
+            } else {
+                "select a profile first".clone_into(&mut self.diagnostics);
+                self.logs
+                    .push_back(log_line(LogLevel::Warn, "client", "select a profile first"));
+                self.home_dirty = true;
             }
         } else {
             self.send(Command::Connect);
@@ -194,7 +187,7 @@ impl GuiState {
 
     fn quick_lane(&mut self, kind: LaneKind) {
         if kind == LaneKind::Foxy && self.foxy_email.trim().is_empty() {
-            self.diagnostics = "enter your Foxy account on the Lanes page first".to_owned();
+            "enter your Foxy account on the Lanes page first".clone_into(&mut self.diagnostics);
             self.home_dirty = true;
             return;
         }
@@ -228,6 +221,7 @@ impl GuiState {
         visible
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply(&mut self, event: Event) {
         match event {
             Event::Ready => self.send(Command::RefreshStats),
@@ -278,7 +272,7 @@ impl GuiState {
             }
             Event::Toast { level, message } => {
                 if matches!(level, ToastLevel::Warning | ToastLevel::Error) {
-                    self.diagnostics = message.clone();
+                    self.diagnostics.clone_from(&message);
                     self.home_dirty = true;
                 }
                 self.push_log(log_line(level_label(level), "toast", &message));
@@ -326,7 +320,7 @@ impl GuiState {
                 } else {
                     format!("Update available: current {current}, latest {latest}.\n{url}")
                 };
-                self.diagnostics = text.clone();
+                self.diagnostics.clone_from(&text);
                 self.push_log(log_line(LogLevel::Info, "update", &text));
                 self.home_dirty = true;
             }
@@ -414,9 +408,6 @@ pub fn run() {
         traffic_dirty: false,
         home_dirty: false,
         last_rebuild: Instant::now(),
-        edit_profile: None,
-        edit_confirm_delete: false,
-        sub_edit: None,
         edit_window: None,
         sub_window: None,
         qr_window: None,
@@ -506,22 +497,17 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
                     }
                     state.apply(event);
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(_) => break,
             }
         }
         state.events = Some(events);
-        if shutdown {
-            if let Some(client) = state.client.take() {
-                client.shutdown();
-            }
+        if shutdown && let Some(client) = state.client.take() {
+            client.shutdown();
         }
     }
     refresh_widgets(state, widgets);
-    if shutdown {
-        if let Some(window) = widgets.window.upgrade() {
-            window.close();
-        }
+    if shutdown && let Some(window) = widgets.window.upgrade() {
+        window.close();
     }
 }
 
@@ -681,6 +667,7 @@ fn combo(options: &[&str], active: usize) -> ComboBoxText {
     combo
 }
 
+#[allow(clippy::too_many_lines)]
 fn home_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, HomeWidgets) {
     let page = page_box();
     let header_status = Label::new(Some("Disconnected"));
@@ -808,6 +795,7 @@ struct ProfilesWidgets {
     config_status: Label,
 }
 
+#[allow(clippy::too_many_lines)]
 fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, ProfilesWidgets) {
     let page = page_box();
     let search = SearchEntry::new();
@@ -880,7 +868,7 @@ fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Profil
             let text = buffer_text(&import_text);
             if !text.trim().is_empty() {
                 state.borrow().send(Command::ImportText {
-                    text: text.to_string(),
+                    text,
                     subscription: None,
                 });
                 import_text.buffer().set_text("");
@@ -915,7 +903,7 @@ fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Profil
             let text = buffer_text(&import_text);
             if !text.trim().is_empty() {
                 state.borrow().send(Command::ValidateConfig {
-                    text: text.to_string(),
+                    text,
                     format: "auto".to_owned(),
                 });
             }
@@ -1065,6 +1053,7 @@ fn traffic_page(
     )
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn draw_sparkline(
     cr: &gtk4::cairo::Context,
     width: i32,
@@ -1092,7 +1081,7 @@ fn draw_sparkline(
             cr.line_to(x, y);
         }
     }
-    cr.stroke();
+    let _ = cr.stroke().ok();
 }
 
 struct RoutingWidgets {
@@ -1363,6 +1352,7 @@ struct LanesWidgets {
     foxy_password: Entry,
 }
 
+#[allow(clippy::too_many_lines)]
 fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidgets) {
     let page = page_box();
     page.append(&section_title("Connection lanes"));
@@ -1425,7 +1415,7 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
                 .get((index - 1) as usize)
                 .map(|region_info| region_info.code.clone())
             {
-                state.settings.lane.region = code.clone();
+                code.clone_into(&mut state.settings.lane.region);
                 region.set_text(&code);
             }
         });
@@ -1480,25 +1470,24 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
         let state = Rc::clone(state);
         carrier.connect_changed(move |combo| {
             let index = combo.active().unwrap_or(0) as usize;
-            state.borrow_mut().settings.lane.carrier =
-                ["auto", "h2", "h1", "h3"][index.min(3)].to_owned();
+            ["auto", "h2", "h1", "h3"][index.min(3)]
+                .clone_into(&mut state.borrow_mut().settings.lane.carrier);
         });
     }
     {
         let state = Rc::clone(state);
         warp.connect_changed(move |combo| {
             let index = combo.active().unwrap_or(0) as usize;
-            state.borrow_mut().settings.lane.warp_mode =
-                ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"][index.min(5)]
-                    .to_owned();
+            ["auto", "wireguard", "masque", "gool", "gool-classic", "mim"][index.min(5)]
+                .clone_into(&mut state.borrow_mut().settings.lane.warp_mode);
         });
     }
     {
         let state = Rc::clone(state);
         udp.connect_changed(move |combo| {
             let index = combo.active().unwrap_or(0) as usize;
-            state.borrow_mut().settings.lane.udp_via =
-                ["", "direct", "block", "warp", "psiphon", "psiphon-cdn"][index.min(5)].to_owned();
+            ["", "direct", "block", "warp", "psiphon", "psiphon-cdn"][index.min(5)]
+                .clone_into(&mut state.borrow_mut().settings.lane.udp_via);
         });
     }
     let chain = Switch::new();
@@ -1576,10 +1565,10 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
         use_link.connect_clicked(move |_| {
             let state = Rc::clone(&state);
             paste_text_async(move |text| {
-                if let Some(text) = text {
-                    if !text.trim().is_empty() {
-                        state.borrow().send(Command::ConnectFoxyText(text));
-                    }
+                if let Some(text) = text
+                    && !text.trim().is_empty()
+                {
+                    state.borrow().send(Command::ConnectFoxyText(text));
                 }
             });
         });
@@ -1640,6 +1629,7 @@ struct SettingsWidgets {
     restore_path: Entry,
 }
 
+#[allow(clippy::too_many_lines)]
 fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, SettingsWidgets) {
     let page = page_box();
     page.append(&section_title("Connection"));
@@ -2046,6 +2036,7 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
         .set_text(&format!("Current: {}", settings.lane.kind.label()));
 }
 
+#[allow(clippy::too_many_lines)]
 fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
     let mut state = shared.borrow_mut();
     if state.settings_dirty {
@@ -2075,17 +2066,15 @@ fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
             state.settings.lane.kind.label().to_owned()
         };
         widgets.home_name.set_text(&heading);
-        let subline = if !state.settings.lane.kind.is_off() {
-            if state.settings.lane.chain_warp {
-                "Chained through WARP".to_owned()
-            } else {
-                "Direct lane".to_owned()
-            }
-        } else {
+        let subline = if state.settings.lane.kind.is_off() {
             state.selected_profile().map_or_else(
                 || "Import a profile or pick a free lane to begin.".to_owned(),
                 |p| format!("{} · {}", p.endpoint(), format_latency(p.latency_ms)),
             )
+        } else if state.settings.lane.chain_warp {
+            "Chained through WARP".to_owned()
+        } else {
+            "Direct lane".to_owned()
         };
         widgets.home_sub.set_text(&subline);
         widgets.home_failed.set_text(&state.failed_message);
@@ -2191,6 +2180,7 @@ fn rebuild_recent(state: &GuiState, widgets: &Widgets) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn rebuild_profiles(shared: &Shared, widgets: &Rc<Widgets>) {
     clear_list(&widgets.profiles_list);
     let (visible, count_text, selected_id) = {
@@ -2575,14 +2565,6 @@ fn mode_index(mode: ProxyMode) -> u32 {
         ProxyMode::System => 0,
         ProxyMode::Tun => 1,
         ProxyMode::Manual => 2,
-    }
-}
-
-fn theme_label(theme: Theme) -> &'static str {
-    match theme {
-        Theme::System => "System",
-        Theme::Light => "Light",
-        Theme::Dark => "Dark",
     }
 }
 
