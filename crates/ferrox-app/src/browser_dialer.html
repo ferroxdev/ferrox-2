@@ -3,8 +3,7 @@
 <title>Browser Dialer</title>
 <script>
 "use strict";
-const token = "csrfToken";
-const endpoint = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/websocket?token=${token}`;
+const endpoint = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/websocket`;
 const IDLE = 8;
 const LIVE_MAX = 64;
 const HIGH_WATER = 1 << 20;

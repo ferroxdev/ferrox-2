@@ -3083,6 +3083,11 @@ fn coin(probability: f64) -> bool {
 }
 
 fn transport_params(scid: &[u8], randomized: bool) -> Vec<u8> {
+    let mut reset_token = [0u8; 16];
+    crate::psiphon_ssh::dial_fill(&mut reset_token);
+    if reset_token.as_slice() == scid {
+        reset_token[0] ^= 1;
+    }
     let mut params = vec![
         (0x01, varint_bytes(60_000)),
         (0x03, varint_bytes(MAX_UDP_PAYLOAD)),
@@ -3091,7 +3096,7 @@ fn transport_params(scid: &[u8], randomized: bool) -> Vec<u8> {
         (0x06, varint_bytes(STREAM_WINDOW)),
         (0x08, varint_bytes(1)),
         (0x0e, varint_bytes(2)),
-        (0x0f, scid.to_vec()),
+        (0x0f, reset_token.to_vec()),
     ];
     if randomized {
         let mut grease = [0u8; 16];
@@ -3565,6 +3570,26 @@ mod tests {
         let second = transport_params(&[1u8; 16], true);
         drop(scope);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_stateless_reset_token_is_not_the_source_cid() {
+        let scid = [7u8; 16];
+        let encoded = transport_params(&scid, false);
+        let mut at = 0;
+        let mut token = None;
+        while at < encoded.len() {
+            let id = get_varint(&encoded, &mut at).expect("parameter id");
+            let length = usize::try_from(get_varint(&encoded, &mut at).expect("length"))
+                .expect("length fits");
+            if id == 0x0f {
+                token = Some(encoded[at..at + length].to_vec());
+            }
+            at += length;
+        }
+        let token = token.expect("a reset token parameter");
+        assert_eq!(token.len(), 16);
+        assert_ne!(token.as_slice(), scid.as_slice());
     }
 
     fn parameter_ids(encoded: &[u8]) -> Vec<u64> {

@@ -889,6 +889,9 @@ impl proxy::LaneWrite for AnyTlsStream {
                     return proxy::Push::Parked;
                 }
             }
+            if let Some(push) = self.try_fast_push(data) {
+                return push;
+            }
             let packet = self.data_packet(data);
             self.pending = self.session.shared.encode_packet(packet);
             self.pending_input = data.len();
@@ -927,6 +930,84 @@ impl proxy::LaneWrite for AnyTlsStream {
 }
 
 impl AnyTlsStream {
+    /// Sends one window straight from the caller's slice when the transport takes it whole:
+    /// no staging packet is built. Any partial take parks the unsent remainder as the owned
+    /// pending packet the flush path already drains, so ordering is unchanged.
+    fn try_fast_push(&mut self, data: &[u8]) -> Option<proxy::Push> {
+        if self.session.shared.send_padding.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut guard = self.session.shared.writer.try_lock().ok()?;
+        let writer = guard.as_mut()?;
+        {
+            let pending = self
+                .session
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.is_some() || self.session.shared.send_padding.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
+        let mut offset = 0;
+        for chunk in data.chunks(MAX_FRAME) {
+            let mut head = [0u8; HEADER];
+            head[0] = PSH;
+            head[1..5].copy_from_slice(&self.id.to_be_bytes());
+            head[5..7].copy_from_slice(&(chunk.len() as u16).to_be_bytes());
+            match writer.write_ready(&[&head, chunk]) {
+                Some(Ok(n)) if n >= HEADER + chunk.len() => {
+                    offset += chunk.len();
+                }
+                Some(Ok(n)) => {
+                    let consumed = n.saturating_sub(HEADER);
+                    let mut rest = Vec::new();
+                    if n <= HEADER {
+                        rest.extend_from_slice(&head[n..]);
+                        rest.extend_from_slice(chunk);
+                    } else {
+                        rest.extend_from_slice(&chunk[consumed..]);
+                    }
+                    if offset + chunk.len() < data.len() {
+                        rest.extend_from_slice(&self.data_packet(&data[offset + chunk.len()..]));
+                    }
+                    self.pending = rest;
+                    self.pending_input = data.len() - offset - consumed;
+                    self.pending_done.store(false, Ordering::SeqCst);
+                    drop(guard);
+                    return Some(self.flush_pending().0);
+                }
+                Some(Err(error)) if crate::proxy::is_timeout(&error) => {
+                    if offset == 0 {
+                        return None;
+                    }
+                    self.pending = self.data_packet(&data[offset..]);
+                    self.pending_input = data.len() - offset;
+                    self.pending_done.store(false, Ordering::SeqCst);
+                    drop(guard);
+                    return Some(self.flush_pending().0);
+                }
+                Some(Err(_)) => {
+                    drop(guard);
+                    self.session.shared.shutdown("anytls session write failed");
+                    return Some(proxy::Push::Lost);
+                }
+                None => {
+                    if offset == 0 {
+                        return None;
+                    }
+                    self.pending = self.data_packet(&data[offset..]);
+                    self.pending_input = data.len() - offset;
+                    self.pending_done.store(false, Ordering::SeqCst);
+                    drop(guard);
+                    return Some(self.flush_pending().0);
+                }
+            }
+        }
+        Some(proxy::Push::Took(data.len()))
+    }
+
     fn data_packet(&self, buf: &[u8]) -> Vec<u8> {
         let mut packet = Vec::with_capacity(buf.len() + HEADER);
         for chunk in buf.chunks(MAX_FRAME) {
@@ -1589,10 +1670,12 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
         stream.close();
         return;
     }
-    let resolved = match destination {
-        Address::Name(host, port) => proxy::resolve_outbound_with(None, &host, port),
-        Address::Address(address) => Some(address),
+    let asked = match destination {
+        Address::Name(host, port) => crate::proxy::Destination::Name(host, port),
+        Address::Address(address) => crate::proxy::Destination::Address(address),
     };
+    let resolved = crate::proxy::direct_destination(&asked)
+        .filter(|address| !crate::proxy::direct_blocked(crate::router::Network::Tcp, *address));
     let Some(address) = resolved else {
         stream.synack(b"anytls: dial failed");
         stream.close();
@@ -2174,6 +2257,70 @@ mod tests {
             crate::proxy::LaneWrite::settle(&mut stream),
             crate::proxy::Settle::Advanced
         ));
+    }
+
+    struct AllTaken {
+        out: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for AllTaken {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::proxy::FrameWrite for AllTaken {
+        fn write_slices(&mut self, parts: &[&[u8]]) -> bool {
+            parts.iter().all(|part| self.write_all(part).is_ok())
+        }
+
+        fn write_ready(&mut self, parts: &[&[u8]]) -> Option<std::io::Result<usize>> {
+            let total: usize = parts.iter().map(|part| part.len()).sum();
+            for part in parts {
+                self.out.lock().unwrap().extend_from_slice(part);
+            }
+            Some(Ok(total))
+        }
+    }
+
+    #[test]
+    fn a_complete_push_allocates_no_staging_packet() {
+        let written = Arc::new(Mutex::new(Vec::with_capacity(1 << 20)));
+        let padding = Padding::new(b"stop=0\n").expect("parses");
+        let shared = Arc::new(Shared::new(
+            Box::new(AllTaken {
+                out: Arc::clone(&written),
+            }),
+            padding,
+            false,
+        ));
+        let mut stream = test_stream(&shared, 1);
+        let payload = [0x5au8; 8192];
+        for _ in 0..4 {
+            assert!(matches!(
+                crate::proxy::LaneWrite::push(&mut stream, &payload),
+                crate::proxy::Push::Took(8192)
+            ));
+        }
+        let before = written.lock().unwrap().len();
+        let ((), counts) = ferrox_core::alloc_count::measure(|| {
+            assert!(matches!(
+                crate::proxy::LaneWrite::push(&mut stream, &payload),
+                crate::proxy::Push::Took(8192)
+            ));
+        });
+        assert_eq!(
+            counts.bytes, 0,
+            "push allocated a staging packet: {counts:?}"
+        );
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), before + HEADER + payload.len());
+        assert_eq!(&written[before + HEADER..], &payload[..]);
     }
 
     struct Stalled;

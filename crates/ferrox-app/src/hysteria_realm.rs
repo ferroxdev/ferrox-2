@@ -1212,6 +1212,7 @@ pub(crate) fn serve_registration(
         ) else {
             state.clear_events();
             end_registration_session(&mut active_stop, &mut heartbeat, &mut active_requests);
+            let _ = events_client.deregister(&config.id, &session);
             napping(backoff.min(Duration::from_secs(30)), || {
                 stop.load(std::sync::atomic::Ordering::Relaxed)
             });
@@ -1266,6 +1267,7 @@ pub(crate) fn serve_registration(
             break;
         }
         end_registration_session(&mut active_stop, &mut heartbeat, &mut active_requests);
+        let _ = events_client.deregister(&config.id, &session);
         napping(backoff.min(Duration::from_secs(30)), || {
             stop.load(std::sync::atomic::Ordering::Relaxed)
         });
@@ -1894,6 +1896,175 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)).expect("the waiter"),
             from
         );
+    }
+
+    /// Either events stream failure retires the session it just registered; the next registration
+    /// may not replace it without deregistering first.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn both_events_failures_deregister_before_registering_again() {
+        for (events_reply, what) in [
+            (
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "refused",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "finished",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().expect("addr").port();
+            let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server = {
+                let methods = std::sync::Arc::clone(&methods);
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        };
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader =
+                            std::io::BufReader::new(stream.try_clone().expect("clones"));
+                        let mut head = String::new();
+                        if reader.read_line(&mut head).is_err() {
+                            continue;
+                        }
+                        let mut content_length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err()
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; content_length];
+                        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                            continue;
+                        }
+                        let method = head.split_whitespace().next().unwrap_or_default();
+                        let path = head.split_whitespace().nth(1).unwrap_or_default();
+                        let register = method == "POST" && path == "/v1/realm-a";
+                        let events = method == "GET" && path == "/v1/realm-a/events";
+                        let delete = method == "DELETE" && path == "/v1/realm-a";
+                        if register {
+                            methods.lock().expect("locks").push("POST".to_owned());
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{{\"session_id\":\"\",\"ttl\":60}}"
+                            );
+                            let _ = stream.flush();
+                        } else if events {
+                            methods.lock().expect("locks").push("GET".to_owned());
+                            let _ = stream.write_all(events_reply.as_bytes());
+                            let _ = stream.flush();
+                        } else if delete {
+                            methods.lock().expect("locks").push("DELETE".to_owned());
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.flush();
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.flush();
+                        }
+                    }
+                })
+            };
+            let watchdog = {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                })
+            };
+            let state = RealmState::new();
+            let sock = std::sync::Arc::new(crate::quic::Datagram::plain(
+                UdpSocket::bind("127.0.0.1:0").expect("binds"),
+            ));
+            let mapping = "127.0.0.1:15000".parse().expect("address");
+            let stun = {
+                let state = std::sync::Arc::clone(&state);
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let waiting = state
+                            .stun
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.keys().next().copied())
+                            .and_then(|transaction| {
+                                state
+                                    .stun
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&transaction))
+                            });
+                        if let Some(sender) = waiting {
+                            let _ = sender.send(mapping);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+            };
+            let config = Config {
+                scheme: "http".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port,
+                token: String::new(),
+                id: "realm-a".to_owned(),
+                stun_servers: vec!["127.0.0.1:9".to_owned()],
+                family: Family::V4,
+                port_mapping: None,
+            };
+            serve_registration(
+                std::sync::Arc::clone(&sock),
+                &config,
+                std::sync::Arc::clone(&state),
+                std::sync::Arc::clone(&stop),
+            );
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = stun.join();
+            let _ = server.join();
+            let _ = watchdog.join();
+            let methods = methods.lock().expect("locks").clone();
+            let delete = methods.iter().position(|method| method == "DELETE");
+            let second_register = methods
+                .iter()
+                .enumerate()
+                .filter(|(_, method)| *method == "POST")
+                .nth(1)
+                .map(|(at, _)| at);
+            assert!(
+                delete.is_some(),
+                "the {what} events stream deregistered: {methods:?}"
+            );
+            assert!(
+                second_register.is_none_or(|at| delete.is_some_and(|delete| delete < at)),
+                "the session was retired before the retry after {what}: {methods:?}"
+            );
+        }
     }
 }
 

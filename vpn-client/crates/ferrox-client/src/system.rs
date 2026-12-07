@@ -196,6 +196,36 @@ fn mac_services() -> Result<Vec<String>, String> {
     Ok(services)
 }
 
+#[cfg(target_os = "macos")]
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(target_os = "linux")]
+fn exec_quote(exe: &std::path::Path) -> String {
+    let text: String = exe
+        .display()
+        .to_string()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if text.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@')
+    }) {
+        text
+    } else {
+        format!(
+            "\"{}\"",
+            text.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('`', "\\`")
+                .replace('$', "\\$")
+        )
+    }
+}
+
 /// Writes or removes the login item. The path is this executable, so the item
 /// starts the same build the user launched.
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -220,6 +250,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
+        let escaped = xml_escape(&exe.display().to_string());
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -229,7 +260,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 <key>RunAtLoad</key><true/>
 </dict></plist>
 "#,
-            exe.display()
+            escaped
         );
         fs::write(&path, plist).map_err(|error| format!("{}: {error}", path.display()))
     }
@@ -252,9 +283,9 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
+        let exec = exec_quote(&exe);
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Ferrox\nExec={} --minimized\nX-GNOME-Autostart-enabled=true\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=Ferrox\nExec={exec} --minimized\nX-GNOME-Autostart-enabled=true\n"
         );
         fs::write(&path, entry).map_err(|error| format!("{}: {error}", path.display()))
     }

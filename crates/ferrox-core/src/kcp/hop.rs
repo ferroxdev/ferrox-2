@@ -13,7 +13,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ const DATAGRAM_MAX: usize = 65_536;
 
 /// The most buffers one hop keeps for its readers.
 const POOL_MAX: usize = 8;
+const INGRESS_DEPTH: usize = 256;
 
 /// One prefix a `remoteIPs` entry names. A single address is a full-width
 /// prefix, so one type covers both spellings.
@@ -165,7 +166,7 @@ struct Inner {
     connected: AtomicBool,
     stop: AtomicBool,
     state: Mutex<State>,
-    tx: Sender<Packet>,
+    tx: SyncSender<Packet>,
     pool: Mutex<Vec<Vec<u8>>>,
 }
 
@@ -196,6 +197,14 @@ fn return_buffer(inner: &Inner, mut data: Vec<u8>) {
     }
 }
 
+fn source_allowed(spec: &HopSpec, from: SocketAddr) -> bool {
+    spec.remote_ips.is_empty()
+        || spec
+            .remote_ips
+            .iter()
+            .any(|prefix| prefix.contains(from.ip()))
+}
+
 fn reader(sock: &Arc<UdpSocket>, inner: &Arc<Inner>, stop: &Arc<AtomicBool>) {
     let mut buf = take_buffer(inner);
     loop {
@@ -205,9 +214,18 @@ fn reader(sock: &Arc<UdpSocket>, inner: &Arc<Inner>, stop: &Arc<AtomicBool>) {
         }
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
+                if !source_allowed(&inner.spec, from) {
+                    return_buffer(inner, buf);
+                    buf = take_buffer(inner);
+                    continue;
+                }
                 buf.truncate(n);
-                if inner.tx.send(Packet { data: buf, from }).is_err() {
-                    return;
+                match inner.tx.try_send(Packet { data: buf, from }) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(packet)) => {
+                        return_buffer(inner, packet.data);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
                 }
                 buf = take_buffer(inner);
             }
@@ -373,7 +391,7 @@ impl Hop {
         if connected {
             let _ = sock.connect(remote);
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(INGRESS_DEPTH);
         let until = Instant::now() + Duration::from_millis(stay_ms(spec.interval, entropy()));
         let current_stop = Arc::new(AtomicBool::new(false));
         let inner = Arc::new(Inner {
@@ -464,6 +482,34 @@ impl Drop for Hop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_from_outside_the_hopped_prefixes_is_not_allowed() {
+        let spec = HopSpec {
+            local: false,
+            remote: true,
+            remote_once: false,
+            interval: (0, 0),
+            remote_ips: vec![IpPrefix::parse("192.0.2.0/24").expect("prefix")],
+            remote_ports: Vec::new(),
+        };
+        assert!(!source_allowed(
+            &spec,
+            "127.0.0.1:51820".parse().expect("source")
+        ));
+        assert!(source_allowed(
+            &spec,
+            "192.0.2.9:51820".parse().expect("source")
+        ));
+        let open_spec = HopSpec {
+            remote_ips: Vec::new(),
+            ..spec
+        };
+        assert!(source_allowed(
+            &open_spec,
+            "127.0.0.1:51820".parse().expect("source")
+        ));
+    }
 
     #[test]
     fn a_zero_prefix_picks_without_shifting_by_the_full_width() {

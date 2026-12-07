@@ -585,7 +585,7 @@ impl Client {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: crate::psiphon_ssh::TlsShape::default(),
+            shape: std::sync::Arc::default(),
         };
         let http = psiphon_meek::MeekHttp::new_plain(meek, proxy.cloned(), timeout, BROKER_PATH)
             .with_dns(dns.clone());

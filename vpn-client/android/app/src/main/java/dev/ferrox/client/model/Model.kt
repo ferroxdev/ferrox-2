@@ -136,7 +136,7 @@ data class RoutingRule(
 @Serializable
 data class DnsSettings(
     val servers: List<String> = listOf("1.1.1.1", "8.8.8.8"),
-    @SerialName("doh_servers") val dohServers: List<String> = emptyList(),
+    @SerialName("doh_servers") val dohServers: List<String> = listOf("https://cloudflare-dns.com/dns-query"),
     @SerialName("dot_servers") val dotServers: List<String> = emptyList(),
     @SerialName("fake_dns") val fakeDns: Boolean = false,
     val cache: Boolean = true,

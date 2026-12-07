@@ -315,7 +315,7 @@ pub(crate) struct Meek {
     pub(crate) dns: Vec<SocketAddr>,
     pub(crate) verify_server_names: Vec<String>,
     pub(crate) verify_pins: Vec<String>,
-    pub(crate) shape: TlsShape,
+    pub(crate) shape: std::sync::Arc<TlsShape>,
 }
 
 impl Meek {
@@ -1853,11 +1853,11 @@ mod tests {
             provider_id: None,
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
-            shape: TlsShape {
+            shape: std::sync::Arc::new(TlsShape {
                 meek_alternate_cookie_name: 0.0,
                 meek_alternate_content_type: 0.0,
                 ..TlsShape::default()
-            },
+            }),
         }
     }
 

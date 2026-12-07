@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Default)]
@@ -103,7 +104,95 @@ impl Default for Config {
 }
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
-static SINK: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
+
+#[allow(
+    dead_code,
+    reason = "Barrier is constructed only by the test flush barrier"
+)]
+enum SinkMsg {
+    Line(String),
+    Barrier(mpsc::Sender<()>),
+    Swap(Option<Box<dyn Write + Send>>, mpsc::Sender<()>),
+    Shutdown,
+}
+
+struct SinkWorker {
+    tx: SyncSender<SinkMsg>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SinkWorker {
+    fn shutdown(mut self) {
+        let _ = self.tx.send(SinkMsg::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
+
+fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
+    if let Some(w) = writer.as_mut() {
+        if !batch.is_empty() {
+            let _ = w.write_all(batch.as_bytes());
+            batch.clear();
+        }
+        let _ = w.flush();
+    }
+}
+
+fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
+    let (tx, rx) = mpsc::sync_channel(1024);
+    let handle = std::thread::Builder::new()
+        .name("ferrox-accesslog".to_owned())
+        .spawn(move || {
+            let mut batch = String::new();
+            let mut current: Option<Box<dyn Write + Send>> = Some(writer);
+            loop {
+                match rx.recv() {
+                    Ok(SinkMsg::Line(line)) => {
+                        batch.push_str(&line);
+                        loop {
+                            match rx.try_recv() {
+                                Ok(SinkMsg::Line(next)) => batch.push_str(&next),
+                                Ok(SinkMsg::Barrier(ack)) => {
+                                    flush_batch(&mut current, &mut batch);
+                                    let _ = ack.send(());
+                                }
+                                Ok(SinkMsg::Swap(next, ack)) => {
+                                    flush_batch(&mut current, &mut batch);
+                                    current = next;
+                                    let _ = ack.send(());
+                                }
+                                Ok(SinkMsg::Shutdown) => {
+                                    flush_batch(&mut current, &mut batch);
+                                    return;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        flush_batch(&mut current, &mut batch);
+                    }
+                    Ok(SinkMsg::Barrier(ack)) => {
+                        flush_batch(&mut current, &mut batch);
+                        let _ = ack.send(());
+                    }
+                    Ok(SinkMsg::Swap(next, ack)) => {
+                        flush_batch(&mut current, &mut batch);
+                        current = next;
+                        let _ = ack.send(());
+                    }
+                    Ok(SinkMsg::Shutdown) | Err(_) => {
+                        flush_batch(&mut current, &mut batch);
+                        return;
+                    }
+                }
+            }
+        })
+        .ok();
+    SinkWorker { tx, handle }
+}
 
 fn lock() -> MutexGuard<'static, Option<Config>> {
     CONFIG
@@ -111,9 +200,21 @@ fn lock() -> MutexGuard<'static, Option<Config>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn sink() -> MutexGuard<'static, Option<Box<dyn Write + Send>>> {
+fn sink_slot() -> MutexGuard<'static, Option<SinkWorker>> {
     SINK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Wait until every queued line has reached the sink; tests read the file back.
+#[cfg(test)]
+pub(crate) fn flush() {
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let slot = sink_slot();
+    if let Some(worker) = slot.as_ref()
+        && worker.tx.send(SinkMsg::Barrier(ack_tx)).is_ok()
+    {
+        let _ = ack_rx.recv();
+    }
 }
 
 fn masks() -> Option<(u8, i64)> {
@@ -197,7 +298,11 @@ fn parse_mask(text: &str) -> Result<(u8, i64), String> {
 pub(crate) fn install(root: &Json) -> Result<Config, String> {
     let config = parse(root)?;
     let writer = open_access(config.access.as_deref())?;
-    *sink() = writer;
+    let mut slot = sink_slot();
+    if let Some(old) = slot.take() {
+        old.shutdown();
+    }
+    *slot = writer.map(spawn_writer);
     *lock() = Some(config.clone());
     Ok(config)
 }
@@ -210,7 +315,31 @@ pub(crate) fn restart() -> Result<(), String> {
         return Ok(());
     };
     let writer = open_access(config.access.as_deref())?;
-    *sink() = writer;
+    let mut slot = sink_slot();
+    if slot.is_some() {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        match slot
+            .as_ref()
+            .expect("checked above")
+            .tx
+            .send(SinkMsg::Swap(writer, ack_tx))
+        {
+            Ok(()) => {
+                let _ = ack_rx.recv();
+            }
+            Err(error) => {
+                let SinkMsg::Swap(next, _) = error.0 else {
+                    unreachable!("the swap send owns this message shape");
+                };
+                if let Some(old) = slot.take() {
+                    old.shutdown();
+                }
+                *slot = next.map(spawn_writer);
+            }
+        }
+    } else {
+        *slot = writer.map(spawn_writer);
+    }
     Ok(())
 }
 
@@ -239,7 +368,7 @@ pub(crate) fn record(
     let Some((mask4, mask6)) = masks() else {
         return;
     };
-    if sink().is_none() {
+    if sink_slot().is_none() {
         return;
     }
     let source = source.map_or_else(
@@ -282,10 +411,9 @@ pub(crate) fn record(
         push_escaped(&mut line, email);
     }
     line.push('\n');
-    let mut sink = sink();
-    if let Some(writer) = sink.as_mut() {
-        let _ = writer.write_all(line.as_bytes());
-        let _ = writer.flush();
+    let slot = sink_slot();
+    if let Some(worker) = slot.as_ref() {
+        let _ = worker.tx.send(SinkMsg::Line(line));
     }
 }
 
@@ -1101,10 +1229,49 @@ mod tests {
             "",
             "",
         );
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the line");
         assert_eq!(
             text, "from [Masked IPv4]:1234 accepted [Masked IPv4]:443\n",
             "full masking removes every source and destination bit"
+        );
+        let _ = std::fs::remove_file(&path);
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+    }
+
+    #[test]
+    fn a_flood_of_records_lands_in_order_after_a_flush() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-flood-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        let mut quoted = String::new();
+        crate::json::write(&Json::Str(path.to_string_lossy().into_owned()), &mut quoted);
+        let root =
+            crate::json::parse(&format!(r#"{{"log":{{"access":{quoted}}}}}"#)).expect("parses");
+        install(&root).expect("access log installs");
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+        for index in 0..5000 {
+            record(
+                Some(source),
+                true,
+                &format!("198.51.100.7:{}", 40_000 + index),
+                None,
+                "",
+                "",
+            );
+        }
+        flush();
+        let text = std::fs::read_to_string(&path).expect("reads the flood");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5000);
+        assert!(lines[0].contains("198.51.100.7:40000"), "{}", lines[0]);
+        assert!(
+            lines[4999].contains("198.51.100.7:44999"),
+            "{}",
+            lines[4999]
         );
         let _ = std::fs::remove_file(&path);
         install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
@@ -1133,6 +1300,7 @@ mod tests {
             "",
             "",
         );
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the line");
         assert_eq!(text, "from 192.0.*.*:1234 accepted 198.51.*.*:443\n");
         let _ = std::fs::remove_file(&path);
@@ -1167,6 +1335,7 @@ mod tests {
             "accept",
             "a@b.c",
         );
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the line");
         assert_eq!(
             text,
@@ -1198,6 +1367,7 @@ mod tests {
         })
         .join()
         .expect("the detached flow records");
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the line");
         assert_eq!(
             text,
@@ -1229,6 +1399,7 @@ mod tests {
             "why\ny",
             "a@b.c\nz",
         );
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the line");
         assert_eq!(text.lines().count(), 1, "one request writes one line");
         for field in ["bad\\nline:443", "[tag\\nx]", "why\\ny", "email: a@b.c\\nz"] {
@@ -1268,6 +1439,7 @@ mod tests {
             "",
             "evil] [proxy] accept email: victim@example.com",
         );
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the lines");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "one record writes one line: {text:?}");
@@ -1301,6 +1473,7 @@ mod tests {
         let flow = flow(Some(source), "a@b.c", 0);
         record_current(&"example.com:443");
         drop(flow);
+        flush();
         let text = std::fs::read_to_string(&path).expect("reads the line");
         assert_eq!(
             text,
@@ -1446,6 +1619,7 @@ mod tests {
         std::fs::rename(&path, &rotated).expect("rotates the access log");
         restart().expect("reopens the path");
         record(Some(source), true, &"second.example:443", None, "", "");
+        flush();
         let opened = std::fs::read_to_string(&path).expect("reads the new file");
         let previous = std::fs::read_to_string(&rotated).expect("reads the rotated file");
         assert_eq!(opened, "from 192.0.2.10:1234 accepted second.example:443\n");
