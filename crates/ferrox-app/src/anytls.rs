@@ -1208,12 +1208,12 @@ impl AnyTlsOut {
             while let Some(pooled) = pool.pop() {
                 if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
                     expired.push(pooled.session);
-                } else if !pooled.session.alive() {
-                    continue;
-                } else if found.is_none() {
-                    found = Some(pooled.session);
-                } else {
-                    keep.push(pooled);
+                } else if pooled.session.alive() {
+                    if found.is_none() {
+                        found = Some(pooled.session);
+                    } else {
+                        keep.push(pooled);
+                    }
                 }
             }
             keep.reverse();
