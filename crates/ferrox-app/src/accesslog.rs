@@ -1619,6 +1619,7 @@ mod tests {
         std::fs::rename(&path, &rotated).expect("rotates the access log");
         restart().expect("reopens the path");
         record(Some(source), true, &"second.example:443", None, "", "");
+        flush();
         let opened = std::fs::read_to_string(&path).expect("reads the new file");
         let previous = std::fs::read_to_string(&rotated).expect("reads the rotated file");
         assert_eq!(opened, "from 192.0.2.10:1234 accepted second.example:443\n");
