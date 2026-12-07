@@ -65,6 +65,7 @@ mod pq_keys;
 mod process;
 mod proxy;
 mod psiphon;
+mod psiphon_box;
 mod psiphon_broker;
 mod psiphon_burst;
 mod psiphon_cdn;

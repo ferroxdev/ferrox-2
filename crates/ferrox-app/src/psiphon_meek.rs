@@ -1,14 +1,13 @@
 //! The meek relay the native `Psiphon` lane rides for unfronted and CDN-fronted
 //! entries: a loopback TCP stream whose bytes are carried in `POST /` requests.
 
+use crate::psiphon_box::{CryptoBox, generate, parse_public, public};
 use crate::psiphon_ssh::{
     MAGIC, Proxy, Rc4, SEED_LENGTH, TlsShape, current_dial_seed, derive_key, dial_fill,
     dial_random, dial_seed_scope, random,
 };
 use crate::psiphon_webrtc::WebRtcStream;
 use aes::cipher::{KeyIvInit, StreamCipher};
-use crypto_box::aead::{Aead, OsRng};
-use crypto_box::{PublicKey, SalsaBox, SecretKey};
 use ferrox_core::tls::{ClientSession, RecordAlignment as _, TlsConfig, TlsProvider as _};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -1753,17 +1752,15 @@ fn make_cookie(
 ) -> Result<(String, String), String> {
     let key = ferrox_core::b64::decode(meek.public_key.as_bytes())
         .ok_or_else(|| "psiphon meek cookie key is not base64".to_owned())?;
-    let key = PublicKey::from_slice(&key)
-        .map_err(|_| "psiphon meek cookie key is not 32 bytes".to_owned())?;
-    let mut rng = OsRng;
-    let secret = SecretKey::generate(&mut rng);
-    let ephemeral = secret.public_key();
-    let boxed = SalsaBox::new(&key, &secret);
-    let nonce = crypto_box::aead::Nonce::<SalsaBox>::from_slice(&[0u8; 24]);
+    let key =
+        parse_public(&key).ok_or_else(|| "psiphon meek cookie key is not 32 bytes".to_owned())?;
+    let secret = generate();
+    let ephemeral = public(&secret);
+    let boxed = CryptoBox::new(&key, &secret);
     let plaintext = cookie_plaintext(meek.protocol, endpoint, padding);
     let sealed = boxed
-        .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|_| "psiphon meek cookie encryption".to_owned())?;
+        .encrypt(&[0u8; 24], plaintext.as_bytes())
+        .ok_or_else(|| "psiphon meek cookie encryption".to_owned())?;
     let seed = random::<SEED_LENGTH>();
     let mut client = Rc4::new(&derive_key(
         &seed,
