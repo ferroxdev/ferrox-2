@@ -3,3 +3,5 @@ build/
 local.properties
 app/build/
 app/src/main/jniLibs/**/*.so
+app/src/main/assets/geo/*.dat
+app/src/main/assets/geo/*.tmp

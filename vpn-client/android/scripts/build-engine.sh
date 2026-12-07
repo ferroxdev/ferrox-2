@@ -54,6 +54,26 @@ build() {
     cargo build --manifest-path "$root/Cargo.toml" -p ferrox-spawn --lib \
         --profile "$cargo_profile" --target "$target" --locked
     cp "$root/target/$target/$profile/libferrox_spawn.so" "$jni/$abi/libferrox_spawn.so"
+    geo_dir="$client/app/src/main/assets/geo"
+    mkdir -p "$geo_dir"
+    for f in geosite.dat geoip.dat; do
+        if [ ! -s "$geo_dir/$f" ]; then
+            ok=0
+            for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
+                if curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
+                    -o "$geo_dir/$f.tmp" "https://github.com/$src/releases/latest/download/$f" \
+                    && [ -s "$geo_dir/$f.tmp" ]; then
+                    mv "$geo_dir/$f.tmp" "$geo_dir/$f"
+                    ok=1
+                    break
+                fi
+            done
+            rm -f "$geo_dir/$f.tmp"
+            if [ "$ok" != 1 ]; then
+                echo "warning: geo asset $f unavailable; the engine will stage it at runtime" >&2
+            fi
+        fi
+    done
     libcxx="$prebuilt/sysroot/usr/lib/$target/libc++_shared.so"
     if [ ! -f "$libcxx" ]; then
         libcxx="$prebuilt/sysroot/usr/lib/$target/$api/libc++_shared.so"
