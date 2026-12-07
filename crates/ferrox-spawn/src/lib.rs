@@ -124,40 +124,32 @@ fn spawn(
     argv_ptrs.push(std::ptr::null());
     let mut env_ptrs: Vec<*const c_char> = c_env.iter().map(CString::as_ptr).collect();
     env_ptrs.push(std::ptr::null());
-    let mut actions = std::mem::MaybeUninit::<libc::posix_spawn_file_actions_t>::uninit();
-    let mut pid: libc::pid_t = 0;
-    let rc = unsafe {
-        libc::posix_spawn_file_actions_init(actions.as_mut_ptr());
-        if capture {
-            libc::posix_spawn_file_actions_adddup2(actions.as_mut_ptr(), write_fd, 1);
-            libc::posix_spawn_file_actions_adddup2(actions.as_mut_ptr(), write_fd, 2);
-            libc::posix_spawn_file_actions_addclose(actions.as_mut_ptr(), read_fd);
-            if write_fd > 2 {
-                libc::posix_spawn_file_actions_addclose(actions.as_mut_ptr(), write_fd);
+    let pid = unsafe { libc::vfork() };
+    if pid == 0 {
+        unsafe {
+            if capture {
+                libc::dup2(write_fd, 1);
+                libc::dup2(write_fd, 2);
+                libc::close(read_fd);
+                if write_fd > 2 {
+                    libc::close(write_fd);
+                }
             }
+            if tun_fd >= 0 {
+                libc::dup2(tun_fd, 3);
+            }
+            libc::execve(c_argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+            libc::_exit(127);
         }
-        if tun_fd >= 0 {
-            libc::posix_spawn_file_actions_adddup2(actions.as_mut_ptr(), tun_fd, 3);
-        }
-        let spawned = libc::posix_spawn(
-            &raw mut pid,
-            c_argv[0].as_ptr(),
-            actions.as_ptr(),
-            std::ptr::null(),
-            argv_ptrs.as_ptr(),
-            env_ptrs.as_ptr(),
-        );
-        libc::posix_spawn_file_actions_destroy(actions.as_mut_ptr());
-        spawned
-    };
+    }
     if capture {
         unsafe { libc::close(write_fd) };
     }
-    if rc != 0 {
+    if pid < 0 {
         if capture {
             unsafe { libc::close(read_fd) };
         }
-        return Err(rc);
+        return Err(-1);
     }
     Ok((pid, if capture { read_fd } else { -1 }))
 }
