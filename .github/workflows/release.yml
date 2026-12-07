@@ -132,15 +132,39 @@ jobs:
           rm -rf "$PKG" && mkdir -p "$PKG"
           # GeoIP/GeoSite data assets ship beside the binary: the engine
           # searches its own directory first, so a geosite rule works from
-          # the extracted kit with no setup.
-          curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
-            -o geosite.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geosite.dat.gz
-          curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
-            -o geoip.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geoip-lite.dat.gz
-          gzip -dc geosite.dat.gz > "$PKG/geosite.dat"
-          gzip -dc geoip.dat.gz > "$PKG/geoip.dat"
+          # the extracted kit with no setup. Sources in PattNG's order:
+          # the Iran rules fork first, then the upstream dat build, then
+          # the Russia dat build. A source that cannot be reached hands
+          # over to the next; all three down ships without the dat files
+          # (the engine then falls back to system asset paths) instead of
+          # sinking the whole package.
+          GEO_OK=0
+          for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
+            if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o geosite.dat.gz "https://github.com/$src/releases/latest/download/geosite.dat.gz" \
+               && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o geoip.dat.gz "https://github.com/$src/releases/latest/download/geoip.dat.gz" \
+               && gzip -dc geosite.dat.gz > "$PKG/geosite.dat" \
+               && gzip -dc geoip.dat.gz > "$PKG/geoip.dat" \
+               && [ -s "$PKG/geosite.dat" ] && [ -s "$PKG/geoip.dat" ]; then
+              GEO_OK=1
+            elif curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o "$PKG/geosite.dat" "https://github.com/$src/releases/latest/download/geosite.dat" \
+               && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o "$PKG/geoip.dat" "https://github.com/$src/releases/latest/download/geoip.dat" \
+               && [ -s "$PKG/geosite.dat" ] && [ -s "$PKG/geoip.dat" ]; then
+              GEO_OK=1
+            fi
+            if [ "$GEO_OK" = 1 ]; then
+              echo "geo assets from $src"
+              break
+            fi
+          done
           rm -f geosite.dat.gz geoip.dat.gz
-          [ -s "$PKG/geosite.dat" ] && [ -s "$PKG/geoip.dat" ] || { echo "::error::downloaded geo assets are empty"; exit 1; }
+          if [ "$GEO_OK" != 1 ]; then
+            echo "::warning::geo assets unavailable from every source; shipping without geosite.dat/geoip.dat"
+            rm -f "$PKG/geosite.dat" "$PKG/geoip.dat"
+          fi
           if [ "$WINDOWS" = 1 ]; then
             # The TUN front loads wintun.dll dynamically; ship the signed DLL
             # beside the binary so `--vpn` works without a separate install.
