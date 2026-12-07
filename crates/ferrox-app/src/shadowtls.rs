@@ -1997,7 +1997,7 @@ mod tests {
         let inbound = &root.get("inbounds").unwrap().as_arr().unwrap()[0];
         let config = server_config(inbound, &root, "st").unwrap();
         assert_eq!(config.version, Version::V1);
-        assert!(config.password.is_empty());
+        assert_eq!(config.password, "");
         assert!(config.users.is_empty());
         let outbound =
             crate::json::parse(r#"{"tls": {"enabled": true, "insecure": true}}"#).unwrap();
@@ -2118,7 +2118,7 @@ mod tests {
         let inbound = &root.get("inbounds").unwrap().as_arr().unwrap()[0];
         let config = server_config(inbound, &root, "st").unwrap();
         assert_eq!(config.users.len(), 1);
-        assert!(config.users[0].password.is_empty());
+        assert_eq!(config.users[0].password, "");
     }
 
     #[test]

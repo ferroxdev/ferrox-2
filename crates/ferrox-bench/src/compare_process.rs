@@ -1507,6 +1507,7 @@ const SCENARIO_PROTOCOLS: &[&str] = &[
     "warp",
     "anytls",
     "tuic",
+    "shadowtls",
 ];
 
 fn protocol_of(scenario: &str) -> Option<&str> {
