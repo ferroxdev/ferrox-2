@@ -413,6 +413,7 @@ fn parse_foxy_settings(settings: &Value) -> Result<FoxyImport, String> {
         password: field(settings, "password").unwrap_or_default(),
     };
     let token = field(settings, "tokenFile")
+        .as_deref()
         .and_then(foxy_token_file)
         .filter(|text| !text.trim().is_empty());
     if account.email.is_empty() {
