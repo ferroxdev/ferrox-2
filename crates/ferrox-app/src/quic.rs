@@ -5578,8 +5578,7 @@ pub(crate) struct QuicStream {
 /// How long one stream read polls quiche before idling: FIN and close land inside the next quantum.
 const STREAM_QUANTUM: Duration = Duration::from_millis(100);
 
-/// Relayed reads flush egress credit once this many bytes were consumed, not on every short
-/// read: the stream window is 4 MiB, so a quarter-megabyte of unflushed credit cannot stall a peer.
+/// Relayed reads flush egress credit once this many bytes were consumed, not on every short read.
 const READ_FLUSH_BATCH: usize = 256 * 1024;
 
 /// What a flow-control-blocked writer waits before it asks quiche again: the window reopens on an ack that lands in microseconds, and a quantum of 5 ms caps a stream at window/quantum.
@@ -5628,11 +5627,8 @@ impl Read for QuicStream {
                     if n > 0 {
                         self.peer_fin.store(fin, Ordering::Relaxed);
                         self.activity.touch();
-                        // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue.
-                        // A relayed lane instead batches that credit: one egress sweep per batch, not per read.
-                        if !relayed {
-                            flush_egress(&mut conn, &self.sock);
-                        } else if fin || self.activity.read_flush_due(n) {
+                        // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue (a relayed lane batches that credit per READ_FLUSH_BATCH).
+                        if !relayed || fin || self.activity.read_flush_due(n) {
                             flush_egress(&mut conn, &self.sock);
                         }
                         self.meter.read(n);
