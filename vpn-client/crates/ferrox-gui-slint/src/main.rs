@@ -433,7 +433,9 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
                     show_toast(&ui, format!("qr: {error}"), 2, &s.toast_seq);
                     return;
                 }
-                match slint::Image::load_from_path(&path) {
+                let loaded = slint::Image::load_from_path(&path);
+                let _ = std::fs::remove_file(&path);
+                match loaded {
                     Ok(image) => {
                         ui.set_qr_name(profile.name.into());
                         ui.set_qr_image(image);
@@ -619,8 +621,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         settings.tun_exclude = split_list(form.tun_exclude.as_str());
         settings.tun_mtu = normalize_tun_mtu(u16::try_from(form.tun_mtu).unwrap_or(0));
         settings.local_socks_port = u16::try_from(form.socks_port).unwrap_or(10808);
-        settings.local_http_port = u16::try_from(form.http_port).unwrap_or(8080);
-        settings.local_mixed_port = u16::try_from(form.mixed_port).unwrap_or(10809);
+        settings.local_http_port = u16::try_from(form.http_port).unwrap_or(10809);
+        settings.local_mixed_port = u16::try_from(form.mixed_port).unwrap_or(10810);
         settings.local_socks_enabled = form.socks_enabled;
         settings.local_http_enabled = form.http_enabled;
         settings.local_mixed_enabled = form.mixed_enabled;
@@ -1067,6 +1069,9 @@ fn apply_event(ui: &AppWindow, event: Event, state: &State) -> bool {
                 http_port
             };
             ui.set_status(format!("Engine ready on 127.0.0.1:{front}").into());
+        }
+        Event::Diagnostics(text) => {
+            ui.set_diagnostics_message(text.into());
         }
         Event::ConfigValid { ok, message } => {
             ui.set_config_status(if ok { "valid".to_owned() } else { message }.into());

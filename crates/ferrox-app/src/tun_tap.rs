@@ -715,7 +715,7 @@ mod tests {
         let spec = crate::tun::Spec::new(Some(&name), Some(1500))
             .with_addresses(vec![("198.18.0.1".parse().unwrap(), 15)])
             .with_tap(true, Some(&peer));
-        let (device, _, _) =
+        let (device, _, _, _) =
             crate::tun_stack::build(&spec, false, false).expect("open a real feth pair");
         let device_name = device.name().expect("the device names its half");
         let bridge = Bridge::new(

@@ -68,6 +68,7 @@ struct ControllerIvars {
     refresh_traffic: Retained<NSButton>,
     traffic_spark: Retained<NSTextField>,
     down_history: RefCell<VecDeque<u64>>,
+    up_history: RefCell<VecDeque<u64>>,
     home_status: Retained<NSTextField>,
     home_profile: Retained<NSTextField>,
     home_endpoint: Retained<NSTextField>,
@@ -174,6 +175,8 @@ struct ControllerIvars {
     visible_profiles: RefCell<Vec<u64>>,
     copy_link: Retained<NSButton>,
     edit_profile: Retained<NSButton>,
+    delete_profile: Retained<NSButton>,
+    profile_details: Retained<NSTextField>,
     test_profile: Retained<NSButton>,
     import: Retained<NSTextField>,
     paste_import: Retained<NSButton>,
@@ -243,7 +246,30 @@ define_class!(
             let port =
                 NSTextField::textFieldWithString(&NSString::from_str(&profile.port.to_string()), mtm);
             port.setFrame(rect(90.0, 30.0, 100.0, 26.0));
-            for view in [&name_label as &NSView, &name, &address_label, &address, &port_label, &port] {
+            let enabled = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str("Enabled"),
+                    None,
+                    None,
+                    mtm,
+                )
+            };
+            enabled.setButtonType(NSButtonType::Switch);
+            enabled.setFrame(rect(210.0, 32.0, 120.0, 24.0));
+            enabled.setState(if profile.enabled {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            for view in [
+                &name_label as &NSView,
+                &name,
+                &address_label,
+                &address,
+                &port_label,
+                &port,
+                &enabled,
+            ] {
                 accessory.addSubview(view);
             }
             let alert = NSAlert::new(mtm);
@@ -279,6 +305,7 @@ define_class!(
             if let Ok(value) = port.stringValue().to_string().parse() {
                 updated.port = value;
             }
+            updated.enabled = enabled.state() == NSControlStateValueOn;
             let _ = self
                 .ivars()
                 .handle
@@ -548,6 +575,8 @@ define_class!(
             if let Ok(port) = self.ivars().http_port.stringValue().to_string().parse() {
                 settings.local_http_port = port;
             }
+            settings.engine_socks_port =
+                self.ivars().engine_port.stringValue().to_string().trim().parse().unwrap_or(0);
             if let Ok(port) = self.ivars().mixed_port.stringValue().to_string().parse() {
                 settings.local_mixed_port = port;
             }
@@ -662,13 +691,20 @@ define_class!(
 
         #[unsafe(method(quickLane:))]
         fn quick_lane(&self, sender: &NSButton) {
-            let title = sender.title().to_string();
-            let kind = match title.as_str() {
-                "WARP" => LaneKind::Warp,
-                "Psiphon" => LaneKind::Psiphon,
-                "Psiphon CDN" => LaneKind::PsiphonCdn,
-                "VeePN" => LaneKind::Veepn,
-                "Foxy" => LaneKind::Foxy,
+            let Some(index) = self
+                .ivars()
+                .quick_lanes
+                .iter()
+                .position(|button| std::ptr::eq(button.as_ref(), sender))
+            else {
+                return;
+            };
+            let kind = match index {
+                0 => LaneKind::Warp,
+                1 => LaneKind::Psiphon,
+                2 => LaneKind::PsiphonCdn,
+                3 => LaneKind::Veepn,
+                4 => LaneKind::Foxy,
                 _ => return,
             };
             if kind.needs_region() {
@@ -723,20 +759,62 @@ define_class!(
 
         #[unsafe(method(saveDns:))]
         fn save_dns(&self, _sender: &AnyObject) {
-            let mut settings = self.ivars().settings.borrow().clone();
-            settings.dns.servers =
-                split_list(&self.ivars().dns_servers.stringValue().to_string());
-            settings.dns.doh_servers =
-                split_list(&self.ivars().dns_doh.stringValue().to_string());
-            settings.dns.dot_servers =
-                split_list(&self.ivars().dns_dot.stringValue().to_string());
-            settings.dns.fake_dns = self.ivars().dns_fake.state() == NSControlStateValueOn;
-            settings.dns.cache = self.ivars().dns_cache.state() == NSControlStateValueOn;
-            settings.dns.split = self.ivars().dns_split.state() == NSControlStateValueOn;
+            let mut dns = self.ivars().settings.borrow().dns.clone();
+            dns.servers = split_list(&self.ivars().dns_servers.stringValue().to_string());
+            dns.doh_servers = split_list(&self.ivars().dns_doh.stringValue().to_string());
+            dns.dot_servers = split_list(&self.ivars().dns_dot.stringValue().to_string());
+            dns.fake_dns = self.ivars().dns_fake.state() == NSControlStateValueOn;
+            dns.cache = self.ivars().dns_cache.state() == NSControlStateValueOn;
+            dns.split = self.ivars().dns_split.state() == NSControlStateValueOn;
+            let _ = self.ivars().handle.send(Command::SetDns(dns));
+        }
+
+        #[unsafe(method(languageChanged:))]
+        fn language_changed(&self, sender: &NSPopUpButton) {
             let _ = self
                 .ivars()
                 .handle
-                .send(Command::UpdateSettings(Box::new(settings)));
+                .send(Command::SetLanguage(language_from_index(
+                    sender.indexOfSelectedItem(),
+                )));
+        }
+
+        #[unsafe(method(themeChanged:))]
+        fn theme_changed(&self, sender: &NSPopUpButton) {
+            let _ = self
+                .ivars()
+                .handle
+                .send(Command::SetTheme(theme_from_index(sender.indexOfSelectedItem())));
+        }
+
+        #[unsafe(method(modeChanged:))]
+        fn mode_changed(&self, sender: &NSPopUpButton) {
+            let _ = self
+                .ivars()
+                .handle
+                .send(Command::SetMode(mode_from_index(sender.indexOfSelectedItem())));
+        }
+
+
+        #[unsafe(method(removeProfile:))]
+        fn remove_profile(&self, _sender: &AnyObject) {
+            let Some(profile) = self.selected_profile() else {
+                return;
+            };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(&format!("Delete {}?", profile.name)));
+            alert.setInformativeText(&NSString::from_str("This cannot be undone."));
+            alert.addButtonWithTitle(&NSString::from_str("Delete"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                let _ = self
+                    .ivars()
+                    .handle
+                    .send(Command::RemoveProfile(profile.id));
+            }
         }
 
         #[unsafe(method(addSubscription:))]
@@ -1644,7 +1722,18 @@ impl Controller {
         let edit_profile = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Edit"), None, None, mtm)
         };
-        edit_profile.setFrame(rect(742.0, 460.0, 96.0, 32.0));
+        edit_profile.setFrame(rect(700.0, 460.0, 70.0, 32.0));
+
+        let delete_profile = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Delete"), None, None, mtm)
+        };
+        delete_profile.setFrame(rect(776.0, 460.0, 80.0, 32.0));
+
+        let profile_details = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        profile_details.setFrame(rect(20.0, 398.0, 880.0, 14.0));
+        stretch_width(&profile_details);
+        profile_details.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        profile_details.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let import = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
         import.setFrame(rect(20.0, 414.0, 420.0, 28.0));
@@ -1859,7 +1948,7 @@ impl Controller {
         log_search.setSendsSearchStringImmediately(true);
         let log_filter_level = NSPopUpButton::new(mtm);
         log_filter_level.setFrame(rect(510.0, 528.0, 120.0, 30.0));
-        for level in ["All", "Debug", "Info", "Warn", "Error"] {
+        for level in ["All", "Trace", "Debug", "Info", "Warn", "Error"] {
             log_filter_level.addItemWithTitle(&NSString::from_str(level));
         }
         log_filter_level.selectItemAtIndex(0);
@@ -1908,16 +1997,23 @@ impl Controller {
         tun_exclude_label.setFrame(rect(20.0, 312.0, 400.0, 16.0));
         tun_exclude_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_exclude = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-        tun_exclude.setFrame(rect(20.0, 318.0, 620.0, 26.0));
-        tun_exclude.setPlaceholderString(Some(&NSString::from_str("192.168.0.0/16, 10.0.0.0/8")));
+        tun_exclude.setFrame(rect(20.0, 306.0, 620.0, 26.0));
+        tun_exclude.setPlaceholderString(Some(&NSString::from_str(
+            "TUN bypass CIDR — 192.168.0.0/16, 10.0.0.0/8",
+        )));
 
-        let tun_mtu_label =
-            NSTextField::labelWithString(&NSString::from_str("TUN MTU (0 = AUTO)"), mtm);
-        tun_mtu_label.setFrame(rect(660.0, 344.0, 220.0, 16.0));
-        tun_mtu_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         let tun_mtu = NSTextField::textFieldWithString(&NSString::from_str("0"), mtm);
-        tun_mtu.setFrame(rect(660.0, 318.0, 120.0, 26.0));
-        tun_mtu.setPlaceholderString(Some(&NSString::from_str("0")));
+        tun_mtu.setFrame(rect(660.0, 306.0, 120.0, 26.0));
+        tun_mtu.setPlaceholderString(Some(&NSString::from_str("TUN MTU (0 = auto)")));
+
+        let engine_path = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        engine_path.setFrame(rect(20.0, 346.0, 430.0, 24.0));
+        engine_path.setPlaceholderString(Some(&NSString::from_str(
+            "Engine path — auto-detected if empty",
+        )));
+        let singbox_path = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        singbox_path.setFrame(rect(460.0, 346.0, 430.0, 24.0));
+        singbox_path.setPlaceholderString(Some(&NSString::from_str("Sing-box path (optional)")));
 
         let socks_label = NSTextField::labelWithString(&NSString::from_str("SOCKS PORT"), mtm);
         socks_label.setFrame(rect(20.0, 400.0, 140.0, 16.0));
@@ -2081,6 +2177,24 @@ impl Controller {
         preset_priority.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         preset_priority.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
+        let dns_presets: Vec<Retained<NSButton>> = ["Cloudflare", "Google", "Quad9", "Clear"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, title)| {
+                let button = unsafe {
+                    NSButton::buttonWithTitle_target_action(
+                        &NSString::from_str(title),
+                        None,
+                        None,
+                        mtm,
+                    )
+                };
+                #[allow(clippy::cast_precision_loss)]
+                button.setFrame(rect(430.0 + 84.0 * index as f64, 102.0, 76.0, 28.0));
+                button
+            })
+            .collect();
+
         let autostart = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Autostart"),
@@ -2233,7 +2347,7 @@ impl Controller {
         home_uptime.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let home_log = NSTextField::labelWithString(&NSString::from_str("No activity yet."), mtm);
-        home_log.setFrame(rect(20.0, 344.0, 880.0, 18.0));
+        home_log.setFrame(rect(20.0, 348.0, 880.0, 18.0));
         stretch_width(&home_log);
         home_log.setFont(Some(&NSFont::systemFontOfSize(11.0)));
         home_log.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -2402,6 +2516,8 @@ impl Controller {
         profiles_panel.addSubview(&test);
         profiles_panel.addSubview(&copy_link);
         profiles_panel.addSubview(&edit_profile);
+        profiles_panel.addSubview(&delete_profile);
+        profiles_panel.addSubview(&profile_details);
         profiles_panel.addSubview(&import);
         profiles_panel.addSubview(&paste_import);
         profiles_panel.addSubview(&import_button);
@@ -2465,10 +2581,11 @@ impl Controller {
 
         settings_panel.addSubview(&proxy);
         settings_panel.addSubview(&tun);
-        settings_panel.addSubview(&tun_exclude_label);
         settings_panel.addSubview(&tun_exclude);
-        settings_panel.addSubview(&tun_mtu_label);
         settings_panel.addSubview(&tun_mtu);
+        settings_panel.addSubview(&mixed_port);
+        settings_panel.addSubview(&engine_path);
+        settings_panel.addSubview(&singbox_path);
         settings_panel.addSubview(&socks_label);
         settings_panel.addSubview(&socks_port);
         settings_panel.addSubview(&http_label);
@@ -2480,6 +2597,8 @@ impl Controller {
         settings_panel.addSubview(&mixed_enabled);
         settings_panel.addSubview(&latency_label);
         settings_panel.addSubview(&latency_url);
+        settings_panel.addSubview(&engine_port_label);
+        settings_panel.addSubview(&engine_port);
         settings_panel.addSubview(&save_settings);
         settings_panel.addSubview(&engine_title);
         settings_panel.addSubview(&engine_path_label);
@@ -2581,6 +2700,7 @@ impl Controller {
             refresh_traffic,
             traffic_spark,
             down_history: RefCell::new(VecDeque::with_capacity(72)),
+            up_history: RefCell::new(VecDeque::with_capacity(72)),
             home_status,
             home_profile,
             home_endpoint,
@@ -2687,6 +2807,8 @@ impl Controller {
             visible_profiles: RefCell::new(Vec::new()),
             copy_link,
             edit_profile,
+            delete_profile,
+            profile_details,
             test_profile,
             import,
             paste_import,
@@ -2801,19 +2923,46 @@ impl Controller {
                 .setAction(Some(sel!(saveSettings:)));
             self.ivars().save_dns.setTarget(Some(target));
             self.ivars().save_dns.setAction(Some(sel!(saveDns:)));
+            self.ivars().lane_refresh.setTarget(Some(target));
             self.ivars()
                 .lane_refresh
                 .setAction(Some(sel!(fetchLaneRegions:)));
+            self.ivars().lane_apply.setTarget(Some(target));
             self.ivars().lane_apply.setAction(Some(sel!(applyLane:)));
+            self.ivars().foxy_save.setTarget(Some(target));
             self.ivars()
                 .foxy_save
                 .setAction(Some(sel!(saveFoxyAccount:)));
+            self.ivars().foxy_clipboard.setTarget(Some(target));
             self.ivars()
                 .foxy_clipboard
                 .setAction(Some(sel!(useFoxyClipboard:)));
+            self.ivars().lane_regions.setTarget(Some(target));
             self.ivars()
                 .lane_regions
                 .setAction(Some(sel!(selectLaneRegion:)));
+            self.ivars().lane_kind.setTarget(Some(target));
+            self.ivars()
+                .lane_kind
+                .setAction(Some(sel!(fetchLaneRegions:)));
+            self.ivars().language_popup.setTarget(Some(target));
+            self.ivars()
+                .language_popup
+                .setAction(Some(sel!(languageChanged:)));
+            self.ivars().theme_popup.setTarget(Some(target));
+            self.ivars()
+                .theme_popup
+                .setAction(Some(sel!(themeChanged:)));
+            self.ivars().mode_popup.setTarget(Some(target));
+            self.ivars().mode_popup.setAction(Some(sel!(modeChanged:)));
+            for button in &self.ivars().dns_presets {
+                button.setTarget(Some(target));
+                button.setAction(Some(sel!(dnsPreset:)));
+            }
+            self.ivars().delete_profile.setTarget(Some(target));
+            self.ivars()
+                .delete_profile
+                .setAction(Some(sel!(removeProfile:)));
             self.ivars().check_update.setTarget(Some(target));
             self.ivars()
                 .check_update
@@ -3381,16 +3530,17 @@ impl Controller {
                     .stats
                     .setStringValue(&NSString::from_str(&header));
                 let spark = {
-                    let mut history = self.ivars().down_history.borrow_mut();
-                    if history.len() == 72 {
-                        history.pop_front();
+                    let mut down = self.ivars().down_history.borrow_mut();
+                    if down.len() == 72 {
+                        down.pop_front();
                     }
-                    history.push_back(snapshot.down_speed);
-                    if self.ivars().active_panel.get() == 3 {
-                        Some(sparkline(&history))
-                    } else {
-                        None
+                    down.push_back(snapshot.down_speed);
+                    let mut up = self.ivars().up_history.borrow_mut();
+                    if up.len() == 72 {
+                        up.pop_front();
                     }
+                    up.push_back(snapshot.up_speed);
+                    format!("{}\n{}", sparkline("UP  ", &up), sparkline("DOWN", &down))
                 };
                 if self.ivars().active_panel.get() == 0 {
                     let home = format!(
@@ -3415,20 +3565,18 @@ impl Controller {
                         .home_uptime
                         .setStringValue(&NSString::from_str(&uptime));
                 }
-                if let Some(spark) = spark {
-                    let totals = format!(
-                        "{} uploaded   ·   {} downloaded   ·   {} connections",
-                        format_bytes(snapshot.up_bytes),
-                        format_bytes(snapshot.down_bytes),
-                        snapshot.total_connections,
-                    );
-                    self.ivars()
-                        .traffic_totals
-                        .setStringValue(&NSString::from_str(&totals));
-                    self.ivars()
-                        .traffic_spark
-                        .setStringValue(&NSString::from_str(&spark));
-                }
+                let totals = format!(
+                    "{} uploaded   ·   {} downloaded   ·   {} connections",
+                    format_bytes(snapshot.up_bytes),
+                    format_bytes(snapshot.down_bytes),
+                    snapshot.total_connections,
+                );
+                self.ivars()
+                    .traffic_totals
+                    .setStringValue(&NSString::from_str(&totals));
+                self.ivars()
+                    .traffic_spark
+                    .setStringValue(&NSString::from_str(&spark));
                 if self.ivars().active_panel.get() == 3 {
                     let mut text = String::new();
                     for connection in &snapshot.connections {
@@ -3478,7 +3626,17 @@ impl Controller {
                     ToastLevel::Warning => "warn",
                     ToastLevel::Error => "error",
                 };
+                if matches!(level, ToastLevel::Warning | ToastLevel::Error) {
+                    self.ivars()
+                        .home_diagnostics
+                        .setStringValue(&NSString::from_str(&message));
+                }
                 self.push_log(format!("{prefix}: {message}"));
+            }
+            Event::Diagnostics(text) => {
+                self.ivars()
+                    .home_diagnostics
+                    .setStringValue(&NSString::from_str(&text));
             }
             Event::FoxyAccount { email } => {
                 self.ivars()
@@ -3523,7 +3681,12 @@ impl Controller {
                     alert.runModal();
                 }
             }
-            Event::Error(message) => self.push_log(format!("error: {message}")),
+            Event::Error(message) => {
+                self.ivars()
+                    .home_diagnostics
+                    .setStringValue(&NSString::from_str(&format!("last error: {message}")));
+                self.push_log(format!("error: {message}"));
+            }
             Event::EngineReady {
                 pid,
                 socks_port,
@@ -3592,6 +3755,29 @@ impl Controller {
             }
             Event::Shutdown => {}
         }
+        self.refresh_enablement();
+    }
+
+    fn refresh_enablement(&self) {
+        let has_profile = self.selected_profile().is_some();
+        for button in [
+            &self.ivars().copy_link,
+            &self.ivars().edit_profile,
+            &self.ivars().delete_profile,
+            &self.ivars().test_profile,
+            &self.ivars().show_qr,
+            &self.ivars().favorite,
+        ] {
+            button.setEnabled(has_profile);
+        }
+        let busy_or_connected = {
+            let state = self.ivars().state.borrow();
+            state.is_connected() || state.is_busy()
+        };
+        let can_connect =
+            busy_or_connected || has_profile || !self.ivars().settings.borrow().lane.kind.is_off();
+        self.ivars().connect.setEnabled(can_connect);
+        self.ivars().home_connect.setEnabled(can_connect);
     }
 
     fn push_log(&self, line: String) {
@@ -3636,7 +3822,10 @@ impl Controller {
 
     fn render_logs(&self) {
         let query = self.ivars().log_filter.borrow().to_lowercase();
-        let min_rank = self.ivars().log_level_filter.get().saturating_sub(1);
+        let min_rank = match self.ivars().log_level_filter.get() {
+            0 | 1 => 0,
+            index => index - 1,
+        };
         let text = self
             .ivars()
             .logs
@@ -3867,6 +4056,26 @@ impl Controller {
                 favorites,
                 visible.len(),
             )));
+        let effective = selected.or(if visible.is_empty() { None } else { Some(0) });
+        let details = effective.and_then(|index| visible.get(index)).map_or_else(
+            || "No profile selected".to_owned(),
+            |profile| {
+                format!(
+                    "{} · {} · {} · {}",
+                    profile.endpoint(),
+                    profile.protocol.label(),
+                    format_latency(profile.latency_ms),
+                    if profile.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                )
+            },
+        );
+        self.ivars()
+            .profile_details
+            .setStringValue(&NSString::from_str(&details));
     }
 
     fn selected_profile(&self) -> Option<Profile> {
@@ -4120,11 +4329,12 @@ fn format_log(entry: &LogEntry) -> String {
     )
 }
 
-fn sparkline(values: &VecDeque<u64>) -> String {
+fn sparkline(label: &str, values: &VecDeque<u64>) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let peak = values.iter().copied().max().unwrap_or(0).max(1);
-    let mut line = String::with_capacity(values.len() + 5);
-    line.push_str("DOWN ");
+    let mut line = String::with_capacity(values.len() + label.len() + 1);
+    line.push_str(label);
+    line.push(' ');
     for value in values {
         let index = usize::try_from(value * 7 / peak).unwrap_or(0).min(7);
         line.push(BARS[index]);
@@ -4134,11 +4344,13 @@ fn sparkline(values: &VecDeque<u64>) -> String {
 
 fn log_rank(line: &str) -> usize {
     if line.starts_with("[error]") {
-        3
+        4
     } else if line.starts_with("[warn]") {
+        3
+    } else if line.starts_with("[info]") {
         2
     } else {
-        usize::from(line.starts_with("[info]"))
+        usize::from(line.starts_with("[debug]"))
     }
 }
 
@@ -4547,7 +4759,7 @@ pub fn run() {
             false,
         )
     };
-    window.setContentMinSize(NSSize::new(980.0, 680.0));
+    window.setContentMinSize(NSSize::new(1120.0, 680.0));
     window.setContentMaxSize(NSSize::new(1600.0, 1200.0));
     window.setTitle(&NSString::from_str("Ferrox VPN"));
     let Some(content) = window.contentView() else {

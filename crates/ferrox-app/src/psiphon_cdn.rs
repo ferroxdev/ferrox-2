@@ -3,7 +3,8 @@
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The reference keeps a successful candidate for a week and a failed one on
 /// cooldown for two hours.
@@ -1433,13 +1434,14 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 /// candidates, so the hints are bounded the way the reference's persisted cache is.
 const SCAN_ENTRY_CAP: usize = 4096;
 
-/// The process-local result cache. The reference persists it in its datastore;
-/// the native lane has no datastore and keeps it for the life of the settings.
+/// The result cache, persisted under the lane state directory so a restart
+/// does not re-probe candidates it already knows are dead.
 #[derive(Debug)]
 pub(crate) struct ScanState {
     entries: HashMap<String, ScanEntry>,
     shuffle_seed: String,
     key: String,
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -1447,6 +1449,8 @@ struct ScanEntry {
     candidate: ScanCandidate,
     last_success: Option<Instant>,
     last_failure: Option<Instant>,
+    last_success_unix: Option<u64>,
+    last_failure_unix: Option<u64>,
     success_count: u64,
     failure_count: u64,
 }
@@ -1490,6 +1494,97 @@ impl ScanState {
             entries: HashMap::new(),
             shuffle_seed,
             key: String::new(),
+            path: None,
+        }
+    }
+
+    /// A cache backed by `cdn-scan.tsv` under the state directory.
+    pub(crate) fn persisted(state_dir: &Path) -> Self {
+        let mut state = Self::new();
+        state.path = Some(state_dir.join("cdn-scan.tsv"));
+        state.load();
+        state
+    }
+
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |age| age.as_secs())
+    }
+
+    fn load(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let now_unix = Self::unix_now();
+        let now = Instant::now();
+        for line in text.lines() {
+            let mut fields = line.split('\t');
+            let Some(ip) = fields.next() else { continue };
+            let Some(sni) = fields.next() else { continue };
+            let stamp = |text: Option<&str>| text.and_then(|value| value.parse::<u64>().ok());
+            let (success_unix, failure_unix) = (stamp(fields.next()), stamp(fields.next()));
+            let live = |unix: Option<u64>, ttl: Duration| {
+                unix.filter(|at| Duration::from_secs(now_unix.saturating_sub(*at)) < ttl)
+            };
+            let success = live(success_unix, SCAN_SUCCESS_TTL);
+            let failure = live(failure_unix, SCAN_FAILURE_COOLDOWN);
+            if success.is_none() && failure.is_none() {
+                continue;
+            }
+            let parse = |text: Option<&str>| {
+                text.and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let candidate = ScanCandidate {
+                ip: ip.to_owned(),
+                sni: sni.to_owned(),
+            };
+            let key = candidate.key();
+            self.entries.insert(
+                key,
+                ScanEntry {
+                    candidate,
+                    last_success: success.map(|_| now),
+                    last_failure: failure.map(|_| now),
+                    last_success_unix: success,
+                    last_failure_unix: failure,
+                    success_count: parse(fields.next()),
+                    failure_count: parse(fields.next()),
+                },
+            );
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let mut text = String::new();
+        for entry in self.entries.values() {
+            let stamp = |unix: Option<u64>| unix.map_or_else(String::new, |at| at.to_string());
+            text.push_str(&entry.candidate.ip);
+            text.push('\t');
+            text.push_str(&entry.candidate.sni);
+            text.push('\t');
+            text.push_str(&stamp(entry.last_success_unix));
+            text.push('\t');
+            text.push_str(&stamp(entry.last_failure_unix));
+            text.push('\t');
+            text.push_str(&entry.success_count.to_string());
+            text.push('\t');
+            text.push_str(&entry.failure_count.to_string());
+            text.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temp = path.with_extension("tsv.tmp");
+        if std::fs::write(&temp, text).is_ok() {
+            let _ = std::fs::rename(&temp, path);
         }
     }
 
@@ -1550,51 +1645,82 @@ impl ScanState {
     }
 
     fn record_at(&mut self, candidate: &ScanCandidate, success: bool, now: Instant) {
-        let Self { entries, key, .. } = self;
-        candidate.key_into(key);
-        if entries.len() >= SCAN_ENTRY_CAP && !entries.contains_key(key.as_str()) {
-            entries.retain(|_, entry| entry.is_live(now));
-            while entries.len() >= SCAN_ENTRY_CAP {
-                let oldest = entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.touched())
-                    .map(|(key, _)| key.clone());
-                let Some(oldest) = oldest else {
-                    break;
-                };
-                entries.remove(&oldest);
+        let unix_now = Self::unix_now();
+        {
+            let Self { entries, key, .. } = self;
+            candidate.key_into(key);
+            if entries.len() >= SCAN_ENTRY_CAP && !entries.contains_key(key.as_str()) {
+                entries.retain(|_, entry| entry.is_live(now));
+                while entries.len() >= SCAN_ENTRY_CAP {
+                    let oldest = entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.touched())
+                        .map(|(key, _)| key.clone());
+                    let Some(oldest) = oldest else {
+                        break;
+                    };
+                    entries.remove(&oldest);
+                }
             }
-        }
-        if let Some(entry) = entries.get_mut(key.as_str()) {
+            let entry = entries.entry(key.clone()).or_insert_with(|| ScanEntry {
+                candidate: candidate.clone(),
+                last_success: None,
+                last_failure: None,
+                last_success_unix: None,
+                last_failure_unix: None,
+                success_count: 0,
+                failure_count: 0,
+            });
             if success {
                 entry.last_success = Some(now);
+                entry.last_success_unix = Some(unix_now);
                 entry.success_count += 1;
             } else {
                 entry.last_failure = Some(now);
+                entry.last_failure_unix = Some(unix_now);
                 entry.failure_count += 1;
             }
-            return;
         }
-        let entry = entries.entry(key.clone()).or_insert_with(|| ScanEntry {
-            candidate: candidate.clone(),
-            last_success: None,
-            last_failure: None,
-            success_count: 0,
-            failure_count: 0,
-        });
-        if success {
-            entry.last_success = Some(now);
-            entry.success_count += 1;
-        } else {
-            entry.last_failure = Some(now);
-            entry.failure_count += 1;
-        }
+        self.save();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CDN_SETS, CdnSet, select, snis};
+
+    #[test]
+    fn a_persisted_scan_state_reloads_its_outcomes() {
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |age| age.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("ferrox-scan-state-{}-{serial}", std::process::id()));
+        let good = super::ScanCandidate {
+            ip: "192.0.2.10".to_owned(),
+            sni: "good.example".to_owned(),
+        };
+        let bad = super::ScanCandidate {
+            ip: "192.0.2.11".to_owned(),
+            sni: "bad.example".to_owned(),
+        };
+        {
+            let mut state = super::ScanState::persisted(&dir);
+            state.record(&good, true);
+            state.record(&bad, false);
+        }
+        let reloaded = super::ScanState::persisted(&dir);
+        let (preferred, skipped, _) = reloaded.hints();
+        assert!(
+            preferred.iter().any(|candidate| candidate.ip == good.ip),
+            "the successful candidate did not survive the restart"
+        );
+        assert!(
+            skipped.contains(&bad.key()),
+            "the failed candidate did not survive the restart"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn recording_the_same_candidate_reuses_its_key_buffer() {

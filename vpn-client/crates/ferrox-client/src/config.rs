@@ -13,6 +13,7 @@ use crate::model::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineKind {
@@ -1551,6 +1552,60 @@ pub fn ephemeral_port() -> u16 {
 
 pub fn config_filename() -> String {
     format!("ferrox-client-{}.json", now_ms())
+}
+
+/// The data assets enabled routing rules need but no asset directory holds,
+/// so a connect can refuse before the engine starts instead of inside it.
+pub fn missing_assets(settings: &Settings, engine_binary: Option<&Path>) -> Vec<String> {
+    let mut wanted: Vec<&str> = Vec::new();
+    for rule in &settings.routing {
+        if !rule.enabled || rule.value.is_empty() {
+            continue;
+        }
+        let code = rule.value.split('@').next().unwrap_or(&rule.value);
+        if code.eq_ignore_ascii_case("private") {
+            continue;
+        }
+        let file = match rule.kind {
+            RouteKind::Geosite => "geosite.dat",
+            RouteKind::GeoIp => "geoip.dat",
+            _ => continue,
+        };
+        if !wanted.contains(&file) {
+            wanted.push(file);
+        }
+    }
+    wanted
+        .into_iter()
+        .filter(|file| !asset_found(file, engine_binary))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn asset_found(file: &str, engine_binary: Option<&Path>) -> bool {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("FERROX_ASSET_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    let mut push_beside = |path: &Path| {
+        if let Some(parent) = path.parent() {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("../Resources"));
+        }
+    };
+    if let Some(binary) = engine_binary {
+        push_beside(binary);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        push_beside(&exe);
+    }
+    let data_dir = crate::storage::data_dir();
+    dirs.push(data_dir.join("assets"));
+    dirs.push(data_dir);
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".config").join("ferrox"));
+    }
+    dirs.iter().any(|dir| dir.join(file).is_file())
 }
 
 #[cfg(test)]

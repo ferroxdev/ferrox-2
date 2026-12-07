@@ -2487,11 +2487,19 @@ mod resolver_tests {
     fn a_truncated_udp_reply_retries_over_tcp() {
         use std::io::{Read as _, Write as _};
 
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+        // Windows runners intermittently reserve ephemeral ranges, so a same-port TCP bind can be denied; retry on a fresh port.
+        let mut bound = None;
+        for _ in 0..16 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+            let candidate = udp.local_addr().expect("addr").port();
+            if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+                bound = Some((udp, tcp, candidate));
+                break;
+            }
+        }
+        let (udp, tcp, port) = bound.expect("tcp on the same port as udp");
         udp.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
-        let port = udp.local_addr().expect("addr").port();
-        let tcp = std::net::TcpListener::bind(("127.0.0.1", port)).expect("tcp on the same port");
         let udp_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             let (len, peer) = udp.recv_from(&mut buf).expect("query");

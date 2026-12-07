@@ -766,7 +766,9 @@ fn verify_flow(options: &Options, ports: Ports, paths: &Paths) -> Flow {
             );
             return Flow::Skip;
         }
-        println!("NOT CONNECTED: the fronts are up, but no flow got through them.");
+        println!(
+            "NOT CONNECTED: the {front} front is listening on {port}, but no flow got through it."
+        );
         diagnose(options, paths);
         return Flow::Fail;
     }
@@ -871,6 +873,14 @@ fn diagnose(options: &Options, paths: &Paths) {
     } else if log.contains("did not sign in") || log.contains("token was refused") {
         println!(
             "diagnosis: the lane never signed in. Check the account, or pass --code 123456 for two-factor."
+        );
+    } else if log.contains("psiphon meek connect") {
+        println!(
+            "diagnosis: every Psiphon front timed out before TLS. This lane dials direct (no *_PROXY, no upstream chain): retry with a fresh lane and no --warp/--upstream, or the network is dropping the front addresses and only a chained dial can pass."
+        );
+    } else if log.contains("has overflowed its stack") {
+        println!(
+            "diagnosis: an engine thread overflowed its stack and aborted. Rebuild or update the binary; the lane log names the thread."
         );
     } else if log.contains("no quota left") || log.contains("answered 429") {
         println!(

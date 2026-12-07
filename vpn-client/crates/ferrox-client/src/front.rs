@@ -317,7 +317,7 @@ fn accept_loop(
             Kind::Http => "ferrox-front-http".to_owned(),
             Kind::Mixed => "ferrox-front-mixed".to_owned(),
         })
-        .stack_size(256 * 1024)
+        .stack_size(512 * 1024)
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -330,7 +330,7 @@ fn accept_loop(
                         let credentials = Arc::clone(&credentials);
                         let _ = thread::Builder::new()
                             .name("ferrox-front-flow".to_owned())
-                            .stack_size(64 * 1024)
+                            .stack_size(512 * 1024)
                             .spawn(move || {
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_nodelay(true);
@@ -712,7 +712,7 @@ fn relay(
     let up_counters = Arc::clone(&counters);
     let up = thread::Builder::new()
         .name("ferrox-front-up".to_owned())
-        .stack_size(64 * 1024)
+        .stack_size(512 * 1024)
         .spawn(move || {
             let moved = pump(
                 &mut client_read,
@@ -1120,5 +1120,34 @@ mod tests {
         let mut verdict = [0u8; 2];
         client.read_exact(&mut verdict).expect("verdict");
         assert_eq!(verdict, [1, 1]);
+    }
+
+    #[test]
+    fn a_mixed_port_answers_a_socks_greeting_when_it_is_the_only_listener() {
+        let front = Front::start(
+            Listeners {
+                socks: None,
+                http: None,
+                mixed: Some(0),
+            },
+            false,
+            1,
+            None,
+        )
+        .expect("front");
+        assert_eq!(front.socks_port(), 0);
+        assert_eq!(front.proxy_http_port(), front.mixed_port());
+        let mut client = TcpStream::connect(("127.0.0.1", front.mixed_port())).expect("client");
+        client.write_all(&[5, 1, 0]).expect("greeting");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(reply, [5, 0]);
+    }
+
+    #[test]
+    fn a_front_with_no_listeners_is_refused() {
+        let error =
+            Front::start(Listeners::default(), false, 1, None).expect_err("no listeners enabled");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

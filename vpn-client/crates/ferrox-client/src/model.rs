@@ -466,26 +466,25 @@ pub struct Settings {
     pub window: WindowState,
 }
 
-impl Settings {
-    /// Keep the three front ports distinct when an older document predates the
-    /// mixed listener: that document stored HTTP on the mixed default.
-    pub(crate) fn normalize_ports(&mut self) {
-        if self.local_mixed_port == self.local_http_port && self.local_http_port == 10809 {
-            self.local_http_port = 8080;
-        }
-        if self.local_mixed_port == self.local_socks_port {
-            self.local_mixed_port = 0;
-            self.local_mixed_enabled = false;
-        }
-    }
+fn default_mixed_port() -> u16 {
+    10810
 }
 
 fn default_listener_enabled() -> bool {
     true
 }
 
-fn default_mixed_port() -> u16 {
-    10809
+impl Settings {
+    /// A mixed port that collides with an enabled sibling stays closed rather than failing the front.
+    pub(crate) fn normalize_ports(&mut self) {
+        if self.local_mixed_enabled
+            && self.local_mixed_port != 0
+            && (self.local_mixed_port == self.local_socks_port && self.local_socks_enabled
+                || self.local_mixed_port == self.local_http_port && self.local_http_enabled)
+        {
+            self.local_mixed_enabled = false;
+        }
+    }
 }
 
 impl Default for Settings {
@@ -499,8 +498,8 @@ impl Default for Settings {
             tun_exclude: Vec::new(),
             tun_mtu: 0,
             local_socks_port: 10808,
-            local_http_port: 8080,
-            local_mixed_port: 10809,
+            local_http_port: 10809,
+            local_mixed_port: 10810,
             local_socks_enabled: true,
             local_http_enabled: true,
             local_mixed_enabled: true,
@@ -641,11 +640,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_three_front_ports_are_distinct_by_default() {
+    fn the_three_front_ports_are_distinct_and_enabled_by_default() {
         let settings = Settings::default();
         assert_eq!(settings.local_socks_port, 10808);
-        assert_eq!(settings.local_http_port, 8080);
-        assert_eq!(settings.local_mixed_port, 10809);
+        assert_eq!(settings.local_http_port, 10809);
+        assert_eq!(settings.local_mixed_port, 10810);
         assert!(settings.local_socks_enabled);
         assert!(settings.local_http_enabled);
         assert!(settings.local_mixed_enabled);
@@ -696,7 +695,7 @@ mod tests {
         assert!(back.local_http_enabled);
         assert_eq!(back.local_http_port, 18080);
         assert!(!back.local_mixed_enabled);
-        assert_eq!(back.local_mixed_port, 10809);
+        assert_eq!(back.local_mixed_port, 10810);
     }
 
     #[test]
@@ -728,21 +727,21 @@ mod tests {
     fn an_old_document_gains_the_mixed_port_without_losing_http() {
         let mut settings: Settings =
             serde_json::from_str(r#"{"local_http_port":10809}"#).expect("settings");
-        assert_eq!(settings.local_mixed_port, 10809);
+        assert_eq!(settings.local_mixed_port, 10810);
         settings.normalize_ports();
-        assert_eq!(settings.local_http_port, 8080);
-        assert_eq!(settings.local_mixed_port, 10809);
+        assert_eq!(settings.local_http_port, 10809);
+        assert_eq!(settings.local_mixed_port, 10810);
     }
 
     #[test]
-    fn a_mixed_port_that_collides_with_http_moves_http_back() {
+    fn a_mixed_port_that_collides_with_http_stays_closed() {
         let mut settings = Settings {
-            local_http_port: 10809,
+            local_mixed_port: 10809,
             ..Settings::default()
         };
         settings.normalize_ports();
-        assert_eq!(settings.local_http_port, 8080);
-        assert_eq!(settings.local_mixed_port, 10809);
+        assert!(!settings.local_mixed_enabled);
+        assert_eq!(settings.local_http_port, 10809);
         assert!(settings.local_http_enabled);
     }
 
@@ -751,7 +750,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.local_mixed_port = settings.local_socks_port;
         settings.normalize_ports();
-        assert_eq!(settings.local_mixed_port, 0);
+        assert_eq!(settings.local_mixed_port, 10808);
         assert_eq!(settings.local_socks_port, 10808);
         assert!(!settings.local_mixed_enabled);
     }

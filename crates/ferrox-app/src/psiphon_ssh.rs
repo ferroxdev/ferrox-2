@@ -2328,8 +2328,7 @@ impl Session {
             handshake: initial_handshake_cell(web_api, handshake),
         });
         let read_inner = Arc::clone(&inner);
-        std::thread::Builder::new()
-            .name("psiphon-ssh".to_owned())
+        crate::psiphon::dial_thread("psiphon-ssh")
             .spawn(move || read_loop(read_inner, input))
             .map_err(|error| format!("psiphon ssh reader: {error}"))?;
         let close_inner = Arc::downgrade(&inner);
@@ -3999,8 +3998,7 @@ fn tls_tunnel(
     let expected = local
         .local_addr()
         .map_err(|error| format!("psiphon tls loopback: {error}"))?;
-    std::thread::Builder::new()
-        .name("psiphon-tls".to_owned())
+    crate::psiphon::dial_thread("psiphon-tls")
         .spawn(move || {
             loop {
                 match listener.accept() {

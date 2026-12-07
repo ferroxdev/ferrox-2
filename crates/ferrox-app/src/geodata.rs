@@ -1262,9 +1262,22 @@ fn full_content_range(value: &str) -> bool {
     start == 0 && end.checked_add(1) == Some(total)
 }
 
+/// A stable, bounded listing of the directories a lookup searched, for an actionable error.
+fn searched(dirs: &[PathBuf]) -> String {
+    const MAX: usize = 8;
+    let mut shown = dirs
+        .iter()
+        .take(MAX)
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>();
+    if dirs.len() > MAX {
+        shown.push(format!("and {} more", dirs.len() - MAX));
+    }
+    shown.join(", ")
+}
+
 /// Stage a missing `geosite.dat` or `geoip.dat` once, from the pinned rules dataset, into the
 /// first asset directory this process can write; the caller retries its lookup afterwards.
-#[cfg(not(test))]
 pub(crate) fn ensure_asset(file: &str, dirs: &[PathBuf]) -> Result<PathBuf, String> {
     static STAGED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
         std::sync::OnceLock::new();
@@ -1275,13 +1288,9 @@ pub(crate) fn ensure_asset(file: &str, dirs: &[PathBuf]) -> Result<PathBuf, Stri
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("asset `{file}` is not a file name"))?;
-    let url = match name {
-        "geosite.dat" => {
-            "https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geosite.dat"
-        }
-        "geoip.dat" => "https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip.dat",
-        _ => return Err(format!("asset `{file}` has no pinned download source")),
-    };
+    if name != "geosite.dat" && name != "geoip.dat" {
+        return Err(format!("asset `{file}` has no pinned download source"));
+    }
     let staged = STAGED.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(path) = staged
         .lock()
@@ -1291,12 +1300,23 @@ pub(crate) fn ensure_asset(file: &str, dirs: &[PathBuf]) -> Result<PathBuf, Stri
     {
         return Ok(path);
     }
-    let bytes = fetch_remote(url).map_err(|error| {
+    let base = std::env::var("FERROX_GEO_BASE_URL_PREFIX")
+        .ok()
+        .filter(|base| !base.trim().is_empty())
+        .unwrap_or_else(|| {
+            "https://github.com/XTLS/Xray-rules-dat/releases/latest/download".to_owned()
+        });
+    let url = format!("{base}/{name}.gz");
+    // fetch_remote already streams the gzip body decompressed.
+    let bytes = fetch_remote(&url).map_err(|error| {
         format!(
             "could not download `{name}`: {error}; place it in one of {} or set FERROX_ASSET_DIR",
             searched(dirs)
         )
     })?;
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(format!("downloaded `{name}` exceeds the size bound"));
+    }
     if bytes.len() < 1024 {
         return Err(format!(
             "downloaded `{name}` is too small to be a geo asset"
@@ -1333,21 +1353,6 @@ pub(crate) fn ensure_asset(file: &str, dirs: &[PathBuf]) -> Result<PathBuf, Stri
             )
         },
     ))
-}
-
-/// A stable, bounded listing of the directories a lookup searched, for an actionable error.
-#[cfg(not(test))]
-fn searched(dirs: &[PathBuf]) -> String {
-    const MAX: usize = 8;
-    let mut shown = dirs
-        .iter()
-        .take(MAX)
-        .map(|dir| dir.display().to_string())
-        .collect::<Vec<_>>();
-    if dirs.len() > MAX {
-        shown.push(format!("and {} more", dirs.len() - MAX));
-    }
-    shown.join(", ")
 }
 
 /// Publish a cache only after its bytes have been validated, and never leave a half-written file:

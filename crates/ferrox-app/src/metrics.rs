@@ -127,7 +127,7 @@ fn bind(listen: &str) -> Result<TcpListener, String> {
 
 /// A scrape is short and bounded; a peer past this many concurrent sockets is refused rather than given another thread.
 const METRICS_WORKERS: usize = 8;
-const METRICS_STACK: usize = 128 * 1024;
+const METRICS_STACK: usize = 512 * 1024;
 const METRICS_IDLE: Duration = Duration::from_secs(5);
 static METRICS_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_WORKERS);
 static METRICS_REFUSED: AtomicBool = AtomicBool::new(false);
