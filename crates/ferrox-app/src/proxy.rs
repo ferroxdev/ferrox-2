@@ -39351,7 +39351,16 @@ pub(crate) fn relay_upgraded(
     }
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
-    relay_handoff(client, target);
+    // Diag only: copy lanes instead of the splice pump, to price the pump's burst pattern.
+    let (Ok(cr), Ok(tr), Ok(tw), Ok(cw)) = (
+        client.try_clone(),
+        target.try_clone(),
+        target.try_clone(),
+        client.try_clone(),
+    ) else {
+        return;
+    };
+    relay_lanes(cr, tw, tr, cw, None, None);
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
