@@ -124,7 +124,7 @@ fn spawn(
         .collect();
     let mut c_env = envp(env_pairs);
     if tun_fd >= 0
-        && let Ok(value) = CString::new("FERROX_TUN_FD=3")
+        && let Ok(value) = CString::new(format!("FERROX_TUN_FD={tun_fd}"))
     {
         c_env.push(value);
     }
@@ -150,7 +150,10 @@ fn spawn(
                 }
             }
             if tun_fd >= 0 {
-                libc::dup2(tun_fd, 3);
+                let flags = libc::fcntl(tun_fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(tun_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
             }
             libc::execve(c_argv[0].as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
             libc::_exit(127);
