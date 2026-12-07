@@ -1959,21 +1959,12 @@ mod tests {
                         let events = method == "GET" && path == "/v1/realm-a/events";
                         let delete = method == "DELETE" && path == "/v1/realm-a";
                         if register {
-                            let posts = {
-                                let mut methods = methods.lock().expect("locks");
-                                methods.push("POST".to_owned());
-                                methods.iter().filter(|method| *method == "POST").count()
-                            };
-                            if !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = write!(
-                                    stream,
-                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{{\"session_id\":\"\",\"ttl\":60}}"
-                                );
-                                let _ = stream.flush();
-                            }
-                            if posts >= 2 {
-                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
+                            methods.lock().expect("locks").push("POST".to_owned());
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{{\"session_id\":\"\",\"ttl\":60}}"
+                            );
+                            let _ = stream.flush();
                         } else if events {
                             methods.lock().expect("locks").push("GET".to_owned());
                             let _ = stream.write_all(events_reply.as_bytes());
