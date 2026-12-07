@@ -382,6 +382,7 @@ fn foxy_grant(text: &str, value: &Value) -> Option<FoxyImport> {
 }
 
 fn foxy_token_file(path: &str) -> Option<String> {
+    use std::io::Read as _;
     let canonical = std::fs::canonicalize(path).ok()?;
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(dir) = lane_dir() {
@@ -397,7 +398,6 @@ fn foxy_token_file(path: &str) -> Option<String> {
     {
         return None;
     }
-    use std::io::Read as _;
     let mut text = String::new();
     let mut file = std::fs::File::open(&canonical).ok()?;
     std::io::Read::by_ref(&mut file)
