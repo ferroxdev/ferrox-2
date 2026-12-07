@@ -2203,6 +2203,25 @@ impl Connection {
         }
     }
 
+    /// Diag only: raise both kernel buffers to 4 MiB so autotuning cannot pace a burst reader.
+    #[cfg(unix)]
+    pub(crate) fn wide_buffers(&self) {
+        use std::os::fd::AsRawFd;
+        let fd = self.as_raw_fd();
+        let mib: libc::__c_int = 4 * 1024 * 1024;
+        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&raw const mib).cast(),
+                    std::mem::size_of_val(&mib) as libc::socklen_t,
+                );
+            }
+        }
+    }
+
     /// Wait for this socket to have something to read, without taking a byte or blocking the
     /// caller's own reads: a relay leg parks here so it can hold nothing while it waits. `Ok(true)`
     /// is readiness, the peer's end included, which the next read then reports; `Ok(false)` is the
