@@ -1177,11 +1177,11 @@ impl Resolver {
             };
         }
         let mut stale = None;
-        let cache_key: Cow<str> = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            Cow::Owned(name.to_ascii_lowercase())
-        } else {
-            let borrowed: &str = &name;
-            Cow::Borrowed(borrowed)
+        let cache_key: Cow<str> = match &name {
+            owned if owned.bytes().any(|byte| byte.is_ascii_uppercase()) => {
+                Cow::Owned(owned.to_ascii_lowercase())
+            }
+            borrowed => Cow::Borrowed(borrowed),
         };
         if !server.cache.disable {
             let Ok(held) = self.cache[index].lock() else {
