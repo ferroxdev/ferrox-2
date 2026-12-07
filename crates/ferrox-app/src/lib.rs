@@ -121,6 +121,7 @@ mod wg_keys;
 mod wg_stack;
 mod wireguard;
 mod ws;
+mod xdns;
 mod xdrive;
 mod xhttp;
 mod xhttp_h2;

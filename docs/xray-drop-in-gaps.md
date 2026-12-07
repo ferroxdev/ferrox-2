@@ -120,7 +120,7 @@ These are rows the matrix marks partial or that code shows are incomplete:
   cannot where the reference needs both, and it does not read Linux
   `IP_PKTINFO`, so a multi-homed server replies from the source the kernel
   picks rather than the address the request arrived on.
-  Missing xray types: **`xdns`**.
+  `xdns` ships both roles on KCP over UDP/TCP/DoH-H2/H3 resolvers.
   Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
@@ -220,7 +220,10 @@ Each item names the checker that proves it:
 2. **Reconciled: the prose and the protobuf table.** Checker:
    `scripts/check-method-superset.sh`, the `xray_pb.rs` tun tests and the
    `transport_internet.go` removed-feature verdict; no work remains.
-3. **finalmask `xdns`.** `xicmp` ships both roles, with checkers
+3. **Reconciled: finalmask `xdns`.** `xdns` ships both roles, with checkers
+   `ferrox-core-kcp::xdns::tests::a_datagram_rides_as_a_dns_query_and_answer`
+   and `ferrox-app-config::tests::a_xdns_stage_parses_domains_resolvers_and_rides_any_position`;
+   `xicmp` ships both roles, with checkers
    `ferrox-app-config::tests::a_xicmp_stage_parses_dgram_and_ips` and
    `xray_pb::tests::a_udp_xicmp_mask_decodes_dgram_and_ips`; `noise` ships both
    roles for item lists and Lua scripts
@@ -228,7 +231,7 @@ Each item names the checker that proves it:
    `udphop` ships as a client-only KCP/masque stage; its checker is
    `ferrox-app-config::tests::a_udphop_stage_parses_its_modes_interval_and_destinations`
    plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
-   with reference conformance in CI. Remaining: `xdns`.
+   with reference conformance in CI. Still open: masks after `xdns` on the client and resolver pooling.
 4. **Reconciled: the `mldsa65` oracle row.** Checker:
    `scripts/check-mldsa65-oracle.sh` and
    `ferrox-core-reality::tests::mldsa65_binding_matches_the_pinned_go_oracle`.

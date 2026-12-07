@@ -205,6 +205,48 @@ pub(crate) fn doh(
     exchange(Unbounded(tls), &authority, scheme, path, query, deadline)
 }
 
+/// One HTTP/2 DNS exchange over the caller's TLS settings, so a resolver can
+/// name its own roots, pins or SNI instead of the system's.
+pub(crate) fn doh_tls(
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &[u8],
+    tls: Option<&ferrox_core::tls::TlsConfig>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let authority = doh_authority(host, port, 443);
+    let deadline = Instant::now() + timeout;
+    let stream = connect(host, port, None, None, deadline, true)?;
+    let config = match tls {
+        Some(tls) => {
+            let mut tls = tls.clone();
+            if tls.alpn.is_empty() {
+                tls.alpn = vec![b"h2".to_vec()].into();
+            }
+            std::sync::Arc::new(tls)
+        }
+        None => std::sync::Arc::new(ferrox_core::tls::TlsConfig {
+            server_name: host.to_owned(),
+            alpn: vec![b"h2".to_vec()].into(),
+            roots: crate::quic::system_roots(),
+            resumption: true,
+            ..Default::default()
+        }),
+    };
+    let mut tls = ferrox_core::tls::RustlsProvider::connect(
+        &config,
+        Timed {
+            inner: stream,
+            deadline,
+        },
+    )
+    .map_err(|error| format!("dns doh tls: {error}"))?;
+    tls.handshake()
+        .map_err(|error| format!("dns doh handshake: {error}"))?;
+    exchange(Unbounded(tls), &authority, "https", path, query, deadline)
+}
+
 pub(crate) fn doq(
     host: &str,
     port: u16,

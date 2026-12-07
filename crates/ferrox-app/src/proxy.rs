@@ -19679,11 +19679,18 @@ fn kcp_dial_session(
     address: &str,
     port: u16,
 ) -> Option<Arc<ferrox_core::kcp::Connection>> {
-    let Carrier::Kcp(config) = carrier else {
+    let Carrier::Kcp(carrier) = carrier else {
         return None;
     };
-    let server = resolve_outbound(address, port)?;
+    let config = &carrier.config;
     let conv = ferrox_core::kcp::fresh_conversation();
+    if let Some(xdns) = carrier.xdns.as_ref() {
+        let resolvers = xdns.resolvers().ok()?;
+        let server = SocketAddr::from(([0, 0, 0, 0], port));
+        let stop = Arc::new(AtomicBool::new(false));
+        return ferrox_core::kcp::dial_xdns(server, config.clone(), conv, resolvers, stop).ok();
+    }
+    let server = resolve_outbound(address, port)?;
     if config.icmp.is_some() {
         return ferrox_core::kcp::dial(server, config.clone(), conv).ok();
     }
@@ -20436,11 +20443,12 @@ fn serve_ss_xdrive(
 /// Bind before answering, so a port already taken is the listener's refusal and not a thread's later accident.
 fn serve_kcp_bound(
     address: &str,
-    config: ferrox_core::kcp::Config,
+    carrier: crate::config::KcpCarrier,
     serve: &KcpServe,
     inbound: &Json,
     stop: Option<&Arc<Stop>>,
 ) -> bool {
+    let crate::config::KcpCarrier { config, xdns } = carrier;
     let Some(server) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
         return false;
     };
@@ -20462,7 +20470,11 @@ fn serve_kcp_bound(
         let Ok(sock) = crate::sockopt::bind_datagram_inbound(sockopt.as_ref(), server) else {
             return false;
         };
-        ferrox_core::kcp::Listener::with_socket(sock, config)
+        if xdns.is_some() {
+            ferrox_core::kcp::Listener::with_xdns(sock, config)
+        } else {
+            ferrox_core::kcp::Listener::with_socket(sock, config)
+        }
     };
     let Ok(listener) = listener else {
         return false;
@@ -22249,7 +22261,7 @@ fn inbound_ss_destinations(inbound: &Json, method: &str) -> Vec<(Vec<u8>, Socket
 fn serve_ss_kcp_listener(
     address: &str,
     inbound: &Json,
-    config: ferrox_core::kcp::Config,
+    config: crate::config::KcpCarrier,
     accounts: &Arc<crate::shadowsocks::SsAccounts>,
     freedom: bool,
     email: &str,
@@ -61483,7 +61495,7 @@ mod tests {
                 credential: crate::socks::Credential::default(),
                 version: crate::socks::Version::V5,
                 tls: Some(Arc::new(client_config)),
-                carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+                carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
                 host: "carrier.test".to_owned(),
                 carrier_headers: Vec::new(),
                 heartbeat: 0,
@@ -61537,7 +61549,7 @@ mod tests {
                 address: "127.0.0.1".to_owned(),
                 port: kcp_port,
                 tls: Some(Arc::new(client_config)),
-                carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+                carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
                 host: "carrier.test".to_owned(),
                 carrier_headers: Vec::new(),
                 heartbeat: 0,
@@ -67180,7 +67192,7 @@ mod tests {
             address: "127.0.0.1".to_owned(),
             port: kcp_port,
             key,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             tls: Some(Arc::new(client_config)),
             headers: Vec::new(),
@@ -67256,7 +67268,7 @@ mod tests {
             port,
             method: "aes-256-gcm".to_owned(),
             password: "ss-password".to_owned(),
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             mux: Mux::default(),
             pool: Pools::default(),
@@ -67414,7 +67426,7 @@ mod tests {
             port,
             method: "aes-256-gcm".to_owned(),
             password: "an-example-shared-password".to_owned(),
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             mux: Mux::default(),
             pool: Pools::default(),
@@ -67714,7 +67726,7 @@ mod tests {
             cipher: crate::vmess::Cipher::Auto,
             auth_len: false,
             no_termination: false,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             tls: Some(client),
             reality: None,
@@ -68937,7 +68949,7 @@ mod tests {
         let out = vmess_test_out(
             port,
             id,
-            Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            Carrier::Kcp(crate::config::KcpCarrier::default()),
             tls,
         );
         vmess_udp_association(&out, echo_port);
@@ -81114,7 +81126,7 @@ mod tests {
             address: "127.0.0.1".to_owned(),
             port: kcp_port,
             id,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             mux: Mux::default(),
             pool: Pools::default(),
@@ -81208,7 +81220,7 @@ mod tests {
             address: "127.0.0.1".to_owned(),
             port: kcp_port,
             id,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             mux: Mux::default(),
             pool: Pools::default(),
@@ -81313,7 +81325,7 @@ mod tests {
                 address: "127.0.0.1".to_owned(),
                 port: kcp_port,
                 id,
-                carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+                carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
                 host: "127.0.0.1".to_owned(),
                 mux: Mux::default(),
                 pool: Pools::default(),
@@ -81484,7 +81496,7 @@ mod tests {
     fn kcp_settings_parse_in_both_casings_with_the_reference_bounds() {
         let base = ferrox_core::kcp::Config::default();
         let plain = crate::json::parse(r#"{"network":"kcp"}"#).expect("parses");
-        assert!(matches!(stream_carrier(Some(&plain)), Carrier::Kcp(cfg) if cfg == base));
+        assert!(matches!(stream_carrier(Some(&plain)), Carrier::Kcp(cfg) if cfg.config == base));
         let camel = crate::json::parse(
             r#"{"network":"mkcp","kcpSettings":{"mtu":1400,"tti":20,"uplinkCapacity":10,"downlinkCapacity":50,"cwndMultiplier":2,"maxSendingWindow":1048576}}"#,
         )
@@ -81605,7 +81617,7 @@ mod tests {
         let serve: KcpServe = Arc::new(|conn| conn.close());
         assert!(serve_kcp_bound(
             &format!("127.0.0.1:{port}"),
-            ferrox_core::kcp::Config::default(),
+            crate::config::KcpCarrier::default(),
             &serve,
             &inbound,
             Some(&stop)
@@ -81626,7 +81638,7 @@ mod tests {
         .expect("names a source");
         let _guard = SendThroughGuard::enter(Some(source));
         let conn = kcp_dial_session(
-            &Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            &Carrier::Kcp(crate::config::KcpCarrier::default()),
             "127.0.0.1",
             peer.local_addr().expect("address").port(),
         )
@@ -89606,7 +89618,7 @@ mod tests {
             address: "127.0.0.1".to_owned(),
             port: kcp_port,
             id,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             mux: Mux::default(),
             pool: Pools::default(),
@@ -89696,7 +89708,7 @@ mod tests {
             address: "127.0.0.1".to_owned(),
             port: kcp_port,
             key,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             tls: None,
             headers: Vec::new(),
@@ -89732,7 +89744,7 @@ mod tests {
             cipher: crate::vmess::Cipher::Auto,
             auth_len: false,
             no_termination: false,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             tls: None,
             reality: None,
@@ -90263,8 +90275,12 @@ mod tests {
         .expect("options");
         options.install_route(&shared);
         let _opts = DialSockoptsGuard::enter(Some(Arc::new(options)));
-        let conn =
-            kcp_dial_session(&Carrier::Kcp(config), "127.0.0.1", closed_port).expect("tagged dial");
+        let conn = kcp_dial_session(
+            &Carrier::Kcp(crate::config::KcpCarrier { config, xdns: None }),
+            "127.0.0.1",
+            closed_port,
+        )
+        .expect("tagged dial");
         conn.write(b"tagged kcp").expect("write");
         let (accepted, session) = std::sync::mpsc::channel();
         let _acceptor = {
@@ -93822,7 +93838,7 @@ end
             port: kcp_port,
             method,
             password,
-            carrier: Carrier::Kcp(ferrox_core::kcp::Config::default()),
+            carrier: Carrier::Kcp(crate::config::KcpCarrier::default()),
             host: "127.0.0.1".to_owned(),
             mux: Mux::default(),
             pool: Pools::default(),
