@@ -102,9 +102,16 @@ struct CertPinned {
 
 impl CertPinned {
     fn holds(&self, certificate: &rustls::pki_types::CertificateDer<'_>) -> bool {
-        let digest: [u8; 32] = sha2::Sha256::digest(certificate.as_ref()).into();
-        self.cert_pins.contains(&digest)
+        certificate_pinned(&self.cert_pins, certificate)
     }
+}
+
+fn certificate_pinned(
+    pins: &[[u8; 32]],
+    certificate: &rustls::pki_types::CertificateDer<'_>,
+) -> bool {
+    let digest: [u8; 32] = sha2::Sha256::digest(certificate.as_ref()).into();
+    pins.contains(&digest)
 }
 
 /// A chain verified against one name: the connection's server name, or each `verifyPeerCertByName`
@@ -333,6 +340,88 @@ impl rustls::client::danger::ServerCertVerifier for SpkiPinned {
                 rustls::CertificateError::ApplicationVerificationFailure,
             ))
         }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The reference's `VerifyPinnedCertificate`: a leaf digest in either list is the identity, so a
+/// config naming both a certificate pin and a public-key pin accepts either. A certificate pin on
+/// an intermediate still anchors the chain as `CertPinned` does.
+#[derive(Debug)]
+struct EitherPinned {
+    cert_pins: Arc<[[u8; 32]]>,
+    spki_pins: crate::foxy::pin::Pins,
+    names: Arc<[String]>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for EitherPinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if (!self.spki_pins.is_empty() && self.spki_pins.holds(end_entity))
+            || certificate_pinned(&self.cert_pins, end_entity)
+        {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        for intermediate in intermediates {
+            if !certificate_pinned(&self.cert_pins, intermediate) {
+                continue;
+            }
+            let anchor = anchored(intermediate)?;
+            return named(
+                anchor.as_ref(),
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+                &self.names,
+            )
+            .or(Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            )));
+        }
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::ApplicationVerificationFailure,
+        ))
     }
 
     fn verify_tls12_signature(
@@ -613,7 +702,14 @@ fn build_material(cfg: &TlsConfig) -> Result<Material, TlsError> {
 
     let chain = OnceLock::new();
     let names = Arc::clone(&cfg.verify_names);
-    let verifier = if !cfg.spki_pins.is_empty() {
+    let verifier = if !cfg.spki_pins.is_empty() && !cfg.cert_pins.is_empty() {
+        Some(Arc::new(EitherPinned {
+            cert_pins: Arc::clone(&cfg.cert_pins),
+            spki_pins: cfg.spki_pins.clone(),
+            names,
+        })
+            as Arc<dyn rustls::client::danger::ServerCertVerifier>)
+    } else if !cfg.spki_pins.is_empty() {
         Some(Arc::new(SpkiPinned {
             pins: cfg.spki_pins.clone(),
         })
@@ -4795,6 +4891,43 @@ mod tests {
         assert!(
             !attempt("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "another key is refused"
+        );
+    }
+
+    /// A config naming both a certificate pin and a public-key pin accepts either leaf digest,
+    /// as sing-box's `VerifyPinnedCertificate` does, and refuses a leaf in neither list.
+    #[test]
+    fn both_pin_kinds_accept_either_leaf_digest() {
+        use rustls::client::danger::ServerCertVerifier as _;
+
+        let leaf = rustls::pki_types::CertificateDer::from(ANCHOR);
+        let name = rustls::pki_types::ServerName::try_from("tls.test".to_owned()).expect("name");
+        let cert_pin: [u8; 32] = sha2::Sha256::digest(ANCHOR).into();
+        let wrong = [0u8; 32];
+        let spki =
+            crate::foxy::pin::Pins::parse([crate::foxy::pin::spki_pin(ANCHOR).expect("pin")]);
+        let accepts = |cert_pins: Arc<[[u8; 32]]>, spki_pins| {
+            let verifier = EitherPinned {
+                cert_pins,
+                spki_pins,
+                names: Arc::default(),
+            };
+            verifier
+                .verify_server_cert(&leaf, &[], &name, &[], rustls::pki_types::UnixTime::now())
+                .is_ok()
+        };
+
+        assert!(
+            accepts(Arc::from(vec![cert_pin]), crate::foxy::pin::Pins::default()),
+            "the certificate pin alone accepts"
+        );
+        assert!(
+            accepts(Arc::from(vec![wrong]), spki.clone()),
+            "the public-key pin alone accepts"
+        );
+        assert!(
+            !accepts(Arc::from(vec![wrong]), crate::foxy::pin::Pins::default()),
+            "a leaf in neither list is refused"
         );
     }
 

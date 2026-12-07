@@ -9,10 +9,12 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const MAX_PLAIN: usize = 16_384;
 const TAG: usize = 4;
 const V2_TAG: usize = 8;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Version {
@@ -46,6 +48,7 @@ pub(crate) struct ShadowTlsOut {
     password: String,
     version: Version,
     strict: bool,
+    handshake_timeout: Option<Duration>,
     tls: Arc<TlsConfig>,
 }
 
@@ -152,14 +155,21 @@ fn kdf(password: &str, random: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
+fn read_frame_into<R: Read>(reader: &mut R, frame: &mut Vec<u8>) -> io::Result<()> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header)?;
     let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    let mut frame = Vec::with_capacity(5 + length + TAG);
+    frame.clear();
+    frame.reserve(5 + length + TAG);
     frame.extend_from_slice(&header);
     frame.resize(5 + length, 0);
     reader.read_exact(&mut frame[5..])?;
+    Ok(())
+}
+
+fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut frame = Vec::new();
+    read_frame_into(reader, &mut frame)?;
     Ok(frame)
 }
 
@@ -360,7 +370,8 @@ impl Tap {
 impl Read for Tap {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.out_at >= self.out.len() {
-            let frame = read_frame(&mut self.io)?;
+            let mut frame = std::mem::take(&mut self.out);
+            read_frame_into(&mut self.io, &mut frame)?;
             self.out = self.process(frame)?;
             self.out_at = 0;
         }
@@ -424,6 +435,7 @@ struct Reader {
     read: Option<Hmac>,
     ignore: Option<Hmac>,
     pending: Vec<u8>,
+    frame: Vec<u8>,
     at: usize,
 }
 
@@ -442,7 +454,8 @@ impl Read for Reader {
             match self.version {
                 Version::V1 => return self.io.read(buf),
                 Version::V2 => {
-                    let frame = read_frame(&mut self.io)?;
+                    read_frame_into(&mut self.io, &mut self.frame)?;
+                    let frame = &self.frame;
                     if frame[0] != 23 {
                         return Err(io::Error::other(format!(
                             "shadowtls v2: unexpected record type {}",
@@ -458,13 +471,11 @@ impl Read for Reader {
                     return Ok(take);
                 }
                 Version::V3 => {
-                    let frame = match read_frame(&mut self.io) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            send_alert(&mut self.io);
-                            return Err(error);
-                        }
-                    };
+                    if let Err(error) = read_frame_into(&mut self.io, &mut self.frame) {
+                        send_alert(&mut self.io);
+                        return Err(error);
+                    }
+                    let frame = &self.frame;
                     match frame[0] {
                         21 => return Err(io::Error::other("shadowtls v3: remote alert")),
                         23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
@@ -767,6 +778,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
         .unwrap_or("")
         .to_owned();
     let strict = optional_bool(field("strict_mode"), "strict_mode")?;
+    let handshake_timeout = handshake_timeout(first)?;
     let tls = tls_config(first, address, &password, version)?;
     Ok(Some(ShadowTlsOut {
         address: address.to_owned(),
@@ -774,8 +786,32 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
         password,
         version,
         strict,
+        handshake_timeout,
         tls,
     }))
+}
+
+/// sing-box bounds its TLS handshake by `handshake_timeout`, defaulting to `TCPTimeout`; xray's
+/// `tlsSettings` has no such field and keeps its own socket timeout.
+fn handshake_timeout(outbound: &Json) -> Result<Option<Duration>, String> {
+    if outbound.get("streamSettings").is_some() {
+        return Ok(None);
+    }
+    let Some(tls) = outbound.get("tls") else {
+        return Ok(None);
+    };
+    match tls.get("handshake_timeout") {
+        None | Some(Json::Null) => Ok(Some(DEFAULT_HANDSHAKE_TIMEOUT)),
+        Some(node) => {
+            let millis = crate::config::duration_ms(node)
+                .ok_or("shadowtls handshake_timeout must be a non-negative duration")?;
+            Ok(Some(if millis == 0 {
+                DEFAULT_HANDSHAKE_TIMEOUT
+            } else {
+                Duration::from_millis(millis)
+            }))
+        }
+    }
 }
 
 fn tls_config(
@@ -800,28 +836,312 @@ fn tls_config(
     if !tls.get("enabled").and_then(Json::as_bool).unwrap_or(true) {
         return Err("shadowtls outbound requires TLS".to_owned());
     }
-    let server_name = tls
+    sing_box_tls(outbound, tls, address, password, version)
+}
+
+#[allow(clippy::too_many_lines)]
+fn sing_box_tls(
+    outbound: &Json,
+    options: &Json,
+    address: &str,
+    password: &str,
+    version: Version,
+) -> Result<Arc<TlsConfig>, String> {
+    let server_name = options
         .get("server_name")
-        .or_else(|| tls.get("serverName"))
+        .or_else(|| options.get("serverName"))
         .and_then(Json::as_str)
         .filter(|value| !value.is_empty())
         .unwrap_or(address)
         .to_owned();
-    let insecure = tls.get("insecure").and_then(Json::as_bool).unwrap_or(false);
-    Ok(Arc::new(TlsConfig {
-        server_name,
-        insecure,
-        roots: if insecure {
-            std::sync::Arc::from([])
-        } else {
-            crate::quic::system_roots()
-        },
-        fingerprint: Some(ferrox_core::tls::Fingerprint::default()),
-        min_version: (version == Version::V1).then_some(0x0303),
-        max_version: (version == Version::V1).then_some(0x0303),
-        session_id_hmac: (version == Version::V3).then(|| password.as_bytes().to_vec()),
-        ..TlsConfig::default()
-    }))
+    let cert_pins = pins(options.get("certificate_sha256"), "certificate_sha256")?;
+    let spki_pins = ferrox_core::foxy::pin::Pins::parse_checked(listable_strings(
+        options.get("certificate_public_key_sha256"),
+    ))
+    .ok_or("shadowtls certificate_public_key_sha256 is not base64 over 32 bytes")?;
+    let pinned = !cert_pins.is_empty() || !spki_pins.is_empty();
+    let names_roots = !listable_strings(options.get("certificate")).is_empty()
+        || options
+            .get("certificate_path")
+            .and_then(Json::as_str)
+            .is_some_and(|path| !path.is_empty());
+    if pinned && names_roots {
+        return Err(
+            "shadowtls certificate_sha256 or certificate_public_key_sha256 is conflict with \
+             certificate or certificate_path"
+                .to_owned(),
+        );
+    }
+    let insecure = options
+        .get("insecure")
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+        || pinned;
+    let mut settings = vec![
+        ("serverName", Json::Str(server_name.clone())),
+        ("allowInsecure", Json::Bool(insecure)),
+    ];
+    if let Some(alpn) = options.get("alpn") {
+        settings.push(("alpn", alpn.clone()));
+    }
+    if let Some(value) = options
+        .get("min_version")
+        .or_else(|| options.get("minVersion"))
+    {
+        settings.push(("minVersion", value.clone()));
+    }
+    if let Some(value) = options
+        .get("max_version")
+        .or_else(|| options.get("maxVersion"))
+    {
+        settings.push(("maxVersion", value.clone()));
+    }
+    if let Some(fingerprint) = utls_fingerprint(options) {
+        settings.push(("fingerprint", Json::Str(fingerprint)));
+    }
+    if let Some(value) = options
+        .get("cipher_suites")
+        .or_else(|| options.get("cipherSuites"))
+    {
+        let suites = listable_strings(Some(value)).join(",");
+        if !suites.is_empty() {
+            settings.push(("cipherSuites", Json::Str(suites)));
+        }
+    }
+    if let Some(value) = options
+        .get("curve_preferences")
+        .or_else(|| options.get("curvePreferences"))
+    {
+        let curves = listable_strings(Some(value))
+            .into_iter()
+            .map(|name| {
+                let curve = match curve_name(&name) {
+                    Some(known) => known,
+                    None => name.as_str(),
+                };
+                Json::Str(curve.to_ascii_lowercase())
+            })
+            .collect::<Vec<_>>();
+        if !curves.is_empty() {
+            settings.push(("curvePreferences", Json::Arr(curves)));
+        }
+    }
+    let mut certificates = Vec::new();
+    for pem in listable_strings(options.get("certificate")) {
+        certificates.push(object(vec![("certificate", Json::Str(pem))]));
+    }
+    if let Some(path) = options
+        .get("certificate_path")
+        .and_then(Json::as_str)
+        .filter(|path| !path.is_empty())
+    {
+        certificates.push(object(vec![(
+            "certificateFile",
+            Json::Str(path.to_owned()),
+        )]));
+    }
+    if let Some(entry) = client_certificate(options)? {
+        certificates.push(entry);
+    }
+    if !certificates.is_empty() {
+        settings.push(("certificates", Json::Arr(certificates)));
+    }
+    for (key, field) in [
+        ("fragment", "fragment"),
+        ("record_fragment", "recordFragment"),
+        ("fragment_fallback_delay", "fragmentFallbackDelay"),
+        ("kernel_tx", "kernel_tx"),
+        ("kernel_rx", "kernel_rx"),
+    ] {
+        if let Some(value) = options.get(key) {
+            settings.push((field, value.clone()));
+        }
+    }
+    if let Some(ech) = options.get("ech") {
+        if ech.get("enabled").and_then(Json::as_bool).unwrap_or(false) {
+            let configs = listable_strings(ech.get("config"));
+            if let Some(config) = configs.first() {
+                settings.push(("echConfigList", Json::Str(config.clone())));
+            }
+            if configs.len() > 1 {
+                eprintln!("shadowtls: only the first ech.config entry is carried");
+            }
+            if ech
+                .get("config_path")
+                .and_then(Json::as_str)
+                .is_some_and(|path| !path.is_empty())
+            {
+                eprintln!(
+                    "shadowtls: ech.config_path is not carried; the dial uses no ECH config from that file"
+                );
+            }
+            if ech
+                .get("query_server_name")
+                .and_then(Json::as_str)
+                .is_some_and(|name| !name.is_empty())
+            {
+                eprintln!(
+                    "shadowtls: ech.query_server_name is not carried; the ECH config is used as given"
+                );
+            }
+        } else if ech.get("config").is_some() || ech.get("config_path").is_some() {
+            eprintln!("shadowtls: ech is present but disabled; the setting is ignored");
+        }
+    }
+    if options
+        .get("reality")
+        .and_then(|reality| reality.get("enabled"))
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+    {
+        eprintln!("shadowtls: reality is not carried by this transport; the setting is ignored");
+    }
+    if options
+        .get("engine")
+        .and_then(Json::as_str)
+        .is_some_and(|engine| !engine.is_empty() && engine != "go")
+    {
+        eprintln!("shadowtls: the tls engine is chosen by this build; the setting is ignored");
+    }
+    for field in ["spoof", "spoof_method"] {
+        if options
+            .get(field)
+            .and_then(Json::as_str)
+            .is_some_and(|value| !value.is_empty())
+        {
+            eprintln!("shadowtls: {field} is not carried; the setting is ignored");
+        }
+    }
+    let synthetic = object(vec![
+        (
+            "streamSettings",
+            object(vec![
+                ("security", Json::Str("tls".to_owned())),
+                ("tlsSettings", object(settings)),
+            ]),
+        ),
+        (
+            "evasion",
+            outbound.get("evasion").cloned().unwrap_or(Json::Null),
+        ),
+    ]);
+    let mut tls = crate::config::outbound_tls(&synthetic, &server_name)?;
+    let config = Arc::make_mut(&mut tls);
+    if version == Version::V1 {
+        config.min_version = Some(0x0303);
+        config.max_version = Some(0x0303);
+    }
+    if version == Version::V3 {
+        config.session_id_hmac = Some(password.as_bytes().to_vec());
+    }
+    if options
+        .get("disable_sni")
+        .or_else(|| options.get("disableSNI"))
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+    {
+        config.omit_sni = true;
+    }
+    if !cert_pins.is_empty() {
+        config.cert_pins = std::sync::Arc::from(cert_pins);
+    }
+    if !spki_pins.is_empty() {
+        config.spki_pins = spki_pins;
+    }
+    Ok(tls)
+}
+
+fn object(pairs: Vec<(&str, Json)>) -> Json {
+    Json::Obj(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+fn listable_strings(value: Option<&Json>) -> Vec<String> {
+    match value {
+        Some(Json::Str(text)) if !text.is_empty() => vec![text.clone()],
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(Json::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn pins(value: Option<&Json>, field: &str) -> Result<Vec<[u8; 32]>, String> {
+    let mut pins = Vec::new();
+    for text in listable_strings(value) {
+        let bytes = ferrox_core::b64::decode(text.as_bytes())
+            .ok_or_else(|| format!("shadowtls {field} `{text}` is not base64"))?;
+        let pin = <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| format!("shadowtls {field} `{text}` is not 32 bytes"))?;
+        pins.push(pin);
+    }
+    Ok(pins)
+}
+
+fn utls_fingerprint(options: &Json) -> Option<String> {
+    let utls = options.get("utls")?;
+    if !utls.get("enabled").and_then(Json::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let name = utls
+        .get("fingerprint")
+        .and_then(Json::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("chrome");
+    Some(name.to_owned())
+}
+
+fn curve_name(name: &str) -> Option<&'static str> {
+    Some(match name.trim().to_ascii_uppercase().as_str() {
+        "P256" | "CURVEP256" => "curvep256",
+        "P384" | "CURVEP384" => "curvep384",
+        "P521" | "CURVEP521" => "curvep521",
+        "X25519" => "x25519",
+        "X25519MLKEM768" => "x25519mlkem768",
+        _ => return None,
+    })
+}
+
+fn client_certificate(options: &Json) -> Result<Option<Json>, String> {
+    let certificate = listable_strings(options.get("client_certificate"));
+    let key = listable_strings(options.get("client_key"));
+    let certificate_path = options
+        .get("client_certificate_path")
+        .and_then(Json::as_str)
+        .filter(|path| !path.is_empty());
+    let key_path = options
+        .get("client_key_path")
+        .and_then(Json::as_str)
+        .filter(|path| !path.is_empty());
+    let certificate_present = !certificate.is_empty() || certificate_path.is_some();
+    let key_present = !key.is_empty() || key_path.is_some();
+    if !certificate_present && !key_present {
+        return Ok(None);
+    }
+    if !certificate_present || !key_present {
+        return Err(
+            "shadowtls client certificate and client key must be provided together".to_owned(),
+        );
+    }
+    let mut entry = vec![("usage", Json::Str("encipherment".to_owned()))];
+    if !certificate.is_empty() {
+        entry.push(("certificate", Json::Str(certificate.join("\n"))));
+    } else if let Some(path) = certificate_path {
+        entry.push(("certificateFile", Json::Str(path.to_owned())));
+    }
+    if !key.is_empty() {
+        entry.push(("key", Json::Str(key.join("\n"))));
+    } else if let Some(path) = key_path {
+        entry.push(("keyFile", Json::Str(path.to_owned())));
+    }
+    Ok(Some(object(entry)))
 }
 
 impl ShadowTlsOut {
@@ -903,6 +1223,7 @@ impl ShadowTlsOut {
                     read: read_hash,
                     ignore: read_ignore,
                     pending: Vec::new(),
+                    frame: Vec::new(),
                     at: 0,
                 };
                 let mut out = front_read;
@@ -935,6 +1256,11 @@ impl ShadowTlsOut {
         let tap = Tap::new(raw, self.version, self.password.clone());
         let mut session = ferrox_core::tls::connect(&self.tls, tap)
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
+        if let Some(timeout) = self.handshake_timeout
+            && let Some(deadline) = Instant::now().checked_add(timeout)
+        {
+            session.set_handshake_deadline(deadline);
+        }
         session
             .handshake()
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
@@ -946,7 +1272,7 @@ impl ShadowTlsOut {
 }
 
 fn pump(from: &mut impl Read, to: &mut impl Write) {
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = [0u8; 16 * 1024];
     loop {
         match from.read(&mut buffer) {
             Ok(0) => break,
@@ -1295,15 +1621,16 @@ fn copy_until_ccs(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut seen = false;
+    let mut frame = Vec::new();
     loop {
         if halted.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let frame = match read_frame(from) {
-            Ok(frame) => frame,
+        match read_frame_into(from, &mut frame) {
+            Ok(()) => {}
             Err(error) if is_timeout(&error) => continue,
             Err(error) => return Err(error),
-        };
+        }
         to.write_all(&frame)?;
         match frame[0] {
             20 => {
@@ -1358,10 +1685,14 @@ fn relay_v1(
         stop.store(true, Ordering::SeqCst);
         let _ = upstream.shutdown(std::net::Shutdown::Both);
     }
-    if let Ok(handle) = server {
-        let _ = handle.join();
-    }
+    let server = match server {
+        Ok(handle) => handle
+            .join()
+            .map_err(|_| io::Error::other("shadowtls v1: server thread panicked")),
+        Err(error) => Err(error),
+    };
     result?;
+    server??;
     Ok(Vec::new())
 }
 
@@ -1385,18 +1716,16 @@ fn relay_v2(
     let mut reader = client.try_clone()?;
     let mut writer = upstream.try_clone()?;
     let mut app = 0usize;
+    let mut frame = Vec::new();
     loop {
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let frame = match read_frame(&mut reader) {
-            Ok(frame) => frame,
-            Err(error) => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = upstream.shutdown(std::net::Shutdown::Both);
-                return Err(error);
-            }
-        };
+        if let Err(error) = read_frame_into(&mut reader, &mut frame) {
+            stop.store(true, Ordering::SeqCst);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
         if frame[0] == 23 {
             if frame.len() >= 5 + V2_TAG {
                 let snap = *snapshots.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1409,7 +1738,6 @@ fn relay_v2(
                 };
                 if matched.is_some() {
                     stop.store(true, Ordering::SeqCst);
-                    let mut frame = frame;
                     frame.copy_within(5 + V2_TAG.., 0);
                     frame.truncate(frame.len() - 5 - V2_TAG);
                     return Ok(Some(frame));
@@ -1423,7 +1751,8 @@ fn relay_v2(
             return Err(error);
         }
         if app > 2 {
-            let mut buffer = vec![0u8; 16 * 1024];
+            let mut buffer = [0u8; 16 * 1024];
+            let mut failure = None;
             loop {
                 if halted.load(Ordering::SeqCst) {
                     break;
@@ -1431,16 +1760,21 @@ fn relay_v2(
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(read) => {
-                        if writer.write_all(&buffer[..read]).is_err() {
+                        if let Err(error) = writer.write_all(&buffer[..read]) {
+                            failure = Some(error);
                             break;
                         }
                     }
                     Err(error) if is_timeout(&error) => {}
-                    Err(_) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
             }
+            let _ = writer.flush();
             let _ = upstream.shutdown(std::net::Shutdown::Write);
-            return Ok(None);
+            return failure.map_or(Ok(None), Err);
         }
     }
     stop.store(true, Ordering::SeqCst);
@@ -1469,18 +1803,16 @@ fn relay_v3(
     )?;
     let mut reader = client.try_clone()?;
     let mut writer = upstream.try_clone()?;
+    let mut frame = Vec::new();
     loop {
         if halted.load(Ordering::SeqCst) {
             break;
         }
-        let frame = match read_frame(&mut reader) {
-            Ok(frame) => frame,
-            Err(error) => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = upstream.shutdown(std::net::Shutdown::Both);
-                return Err(error);
-            }
-        };
+        if let Err(error) = read_frame_into(&mut reader, &mut frame) {
+            stop.store(true, Ordering::SeqCst);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
         if frame[0] == 23 && frame.len() > 9 {
             let mut verify = context(password);
             verify.update(&random);
@@ -1489,7 +1821,6 @@ fn relay_v3(
             if crate::proxy::constant_time_eq(&tag(&verify)[..TAG], &frame[5..9]) {
                 verify.update(&frame[5..9]);
                 stop.store(true, Ordering::SeqCst);
-                let mut frame = frame;
                 frame.copy_within(9.., 0);
                 frame.truncate(frame.len() - 9);
                 return Ok((
@@ -1541,7 +1872,10 @@ fn spawn_upstream(
     std::thread::Builder::new()
         .name("ferrox-shadowtls-handshake".to_owned())
         .spawn(move || {
-            let _ = run_upstream(&mut reader, &mut writer, &stop, mode);
+            if run_upstream(&mut reader, &mut writer, &stop, mode).is_err() {
+                stop.store(true, Ordering::SeqCst);
+                let _ = writer.shutdown(std::net::Shutdown::Both);
+            }
             let _ = writer.flush();
         })?;
     Ok(())
@@ -1553,6 +1887,7 @@ fn run_upstream(
     stop: &AtomicBool,
     mode: Mode,
 ) -> io::Result<()> {
+    let mut frame = Vec::new();
     match mode {
         Mode::V2 {
             password,
@@ -1566,11 +1901,11 @@ fn run_upstream(
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let frame = match read_frame(reader) {
-                    Ok(frame) => frame,
+                match read_frame_into(reader, &mut frame) {
+                    Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
                     Err(error) => return Err(error),
-                };
+                }
                 if has_content {
                     last = current;
                 }
@@ -1599,11 +1934,11 @@ fn run_upstream(
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let mut frame = match read_frame(reader) {
-                    Ok(frame) => frame,
+                match read_frame_into(reader, &mut frame) {
+                    Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
                     Err(error) => return Err(error),
-                };
+                }
                 if frame[0] == 23 {
                     let body_len = frame.len() - 5;
                     xor(&mut frame[5..], &mask);
@@ -1638,7 +1973,7 @@ fn relay_raw(client: &Connection, upstream: &Connection, halted: &AtomicBool) ->
         });
     let mut client_read = client.try_clone()?;
     let mut upstream_write = upstream.try_clone()?;
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer = [0u8; 16 * 1024];
     let mut failure = None;
     loop {
         if halted.load(Ordering::SeqCst) {
@@ -1763,6 +2098,7 @@ fn serve_inner(
                 read: read_hash,
                 ignore,
                 pending: Vec::new(),
+                frame: Vec::new(),
                 at: 0,
             };
             pump(&mut reader, &mut detour);
@@ -1936,6 +2272,7 @@ mod tests {
             read: Some(read),
             ignore: None,
             pending: Vec::new(),
+            frame: Vec::new(),
             at: 0,
         };
         let mut got = [0u8; 5];
@@ -1976,6 +2313,7 @@ mod tests {
             read: Some(read),
             ignore: None,
             pending: Vec::new(),
+            frame: Vec::new(),
             at: 0,
         };
         let mut got = [0u8; 5];
@@ -2020,6 +2358,7 @@ mod tests {
             read: Some(read),
             ignore: None,
             pending: Vec::new(),
+            frame: Vec::new(),
             at: 0,
         };
         let mut got = [0u8; 8];
@@ -2144,6 +2483,7 @@ mod tests {
             read: Some(context("secret")),
             ignore: None,
             pending: Vec::new(),
+            frame: Vec::new(),
             at: 0,
         };
         let mut got = [0u8; 1];
@@ -2216,6 +2556,177 @@ mod tests {
         assert_eq!(
             config.detour_target.as_ref(),
             Some(&("127.0.0.1".to_owned(), 1080))
+        );
+    }
+
+    #[test]
+    fn read_frame_into_reuses_the_frame_buffer() {
+        let first = record(23, [3, 3], b"one");
+        let second = record(23, [3, 3], b"two");
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second);
+        let mut cursor = Cursor::new(bytes);
+        let mut frame = Vec::new();
+        read_frame_into(&mut cursor, &mut frame).unwrap();
+        let capacity = frame.capacity();
+        let pointer = frame.as_ptr();
+        assert_eq!(frame, first);
+        read_frame_into(&mut cursor, &mut frame).unwrap();
+        assert_eq!(frame, second);
+        assert_eq!(frame.capacity(), capacity);
+        assert_eq!(frame.as_ptr(), pointer);
+    }
+
+    #[test]
+    fn sing_box_tls_reads_the_whole_tls_object() {
+        let cert_pin = ferrox_core::b64::encode(&[5u8; 32]);
+        let spki_pin = ferrox_core::b64::encode(&[7u8; 32]);
+        let root = crate::json::parse(&format!(
+            r#"{{
+                "outbounds": [{{
+                    "type": "shadowtls",
+                    "tag": "st",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {{
+                        "enabled": true,
+                        "server_name": "cover.example",
+                        "alpn": ["h2", "http/1.1"],
+                        "min_version": "1.2",
+                        "max_version": "1.3",
+                        "utls": {{"enabled": true, "fingerprint": "firefox"}},
+                        "certificate_sha256": ["{cert_pin}"],
+                        "certificate_public_key_sha256": ["{spki_pin}"],
+                        "disable_sni": true,
+                        "kernel_tx": true,
+                        "kernel_rx": true,
+                        "fragment": true,
+                        "record_fragment": true,
+                        "fragment_fallback_delay": "10ms"
+                    }}
+                }}]
+            }}"#
+        ))
+        .unwrap();
+        let outbound = &root.get("outbounds").unwrap().as_arr().unwrap()[0];
+        let tls = tls_config(outbound, "edge.example", "secret", Version::V2).unwrap();
+        assert_eq!(tls.server_name, "cover.example");
+        assert_eq!(
+            tls.alpn.as_ref(),
+            [b"h2".to_vec(), b"http/1.1".to_vec()].as_slice()
+        );
+        assert_eq!(tls.min_version, Some(0x0303));
+        assert_eq!(tls.max_version, Some(0x0304));
+        assert_eq!(
+            tls.fingerprint
+                .and_then(ferrox_core::tls::Fingerprint::name),
+            Some("firefox")
+        );
+        assert!(tls.omit_sni);
+        assert!(tls.insecure);
+        assert!(tls.kernel_tx);
+        assert!(tls.kernel_rx);
+        assert!(tls.fragment.is_some());
+        assert_eq!(tls.cert_pins.as_ref(), &[[5u8; 32]][..]);
+        assert_eq!(tls.spki_pins.len(), 1);
+    }
+
+    #[test]
+    fn sing_box_tls_refuses_pins_with_roots() {
+        let cert_pin = ferrox_core::b64::encode(&[5u8; 32]);
+        let root = crate::json::parse(&format!(
+            r#"{{
+                "outbounds": [{{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {{
+                        "enabled": true,
+                        "certificate": ["CERT"],
+                        "certificate_sha256": ["{cert_pin}"]
+                    }}
+                }}]
+            }}"#
+        ))
+        .unwrap();
+        let outbound = &root.get("outbounds").unwrap().as_arr().unwrap()[0];
+        let Err(error) = tls_config(outbound, "edge.example", "secret", Version::V2) else {
+            panic!("a certificate pin and a root must conflict");
+        };
+        assert!(error.contains("conflict"), "{error}");
+    }
+
+    #[test]
+    fn sing_box_tls_refuses_a_half_client_certificate() {
+        let root = crate::json::parse(
+            r#"{
+                "outbounds": [{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {
+                        "enabled": true,
+                        "insecure": true,
+                        "client_certificate": ["CERT"]
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let outbound = &root.get("outbounds").unwrap().as_arr().unwrap()[0];
+        let Err(error) = tls_config(outbound, "edge.example", "secret", Version::V2) else {
+            panic!("a client certificate without a key must be refused");
+        };
+        assert!(error.contains("provided together"), "{error}");
+    }
+
+    #[test]
+    fn sing_box_tls_reads_and_defaults_handshake_timeout() {
+        let with = crate::json::parse(
+            r#"{
+                "outbounds": [{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {
+                        "enabled": true,
+                        "insecure": true,
+                        "handshake_timeout": "250ms"
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let first = &with.get("outbounds").unwrap().as_arr().unwrap()[0];
+        assert_eq!(
+            handshake_timeout(first).unwrap(),
+            Some(Duration::from_millis(250))
+        );
+        let default = crate::json::parse(
+            r#"{
+                "outbounds": [{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {"enabled": true, "insecure": true}
+                }]
+            }"#,
+        )
+        .unwrap();
+        let first = &default.get("outbounds").unwrap().as_arr().unwrap()[0];
+        assert_eq!(
+            handshake_timeout(first).unwrap(),
+            Some(DEFAULT_HANDSHAKE_TIMEOUT)
         );
     }
 }
