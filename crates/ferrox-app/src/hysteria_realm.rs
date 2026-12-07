@@ -657,7 +657,7 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     reader.get_mut().deadline = Some(deadline);
-    let bodyless = status == 204 || status == 304;
+    let bodyless = status == 204 || status == 205 || status == 304 || (100..200).contains(&status);
     let body = if bodyless {
         String::new()
     } else if chunked {
@@ -1786,6 +1786,51 @@ mod tests {
             read_http_body(&mut std::io::Cursor::new(response.to_vec()), false).as_deref(),
             Some("hello")
         );
+    }
+
+    /// A status that cannot carry a body ends at the blank line, so a peer that holds the
+    /// connection open is not read until the deadline.
+    #[test]
+    fn a_bodyless_status_does_not_wait_for_one() {
+        struct HeadThenStall {
+            head: Vec<u8>,
+        }
+        impl Read for HeadThenStall {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.head.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "body read after a bodyless status",
+                    ));
+                }
+                let at = buf.len().min(self.head.len());
+                buf[..at].copy_from_slice(&self.head[..at]);
+                self.head.drain(..at);
+                Ok(at)
+            }
+        }
+        impl Write for HeadThenStall {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for (status, expected) in [
+            ("205 Reset Content", Some("")),
+            ("101 Switching Protocols", None),
+            ("304 Not Modified", None),
+        ] {
+            let mut stream = HeadThenStall {
+                head: format!("HTTP/1.1 {status}\r\n\r\n").into_bytes(),
+            };
+            assert_eq!(
+                read_http_body(&mut stream, false).as_deref(),
+                expected,
+                "{status} read a body"
+            );
+        }
     }
 
     /// A loopback gateway whose description has no `URLBase`, so its relative control URL resolves

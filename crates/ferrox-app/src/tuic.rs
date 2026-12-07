@@ -2802,9 +2802,13 @@ fn drain_resolved(inner: &mut Inner, now: Instant, timeout: Duration) {
             inner.resolving.remove(&key);
             continue;
         };
-        if assoc.generation != done.generation || now.duration_since(assoc.last) >= timeout {
-            inner.udp.remove(&done.association);
+        if assoc.generation != done.generation {
             inner.resolving.remove(&key);
+            continue;
+        }
+        if now.duration_since(assoc.last) >= timeout {
+            inner.udp.remove(&done.association);
+            inner.resolving.retain(|key, _| key.0 != done.association);
             continue;
         }
         let Some(pending) = inner.resolving.remove(&key) else {
@@ -3488,6 +3492,39 @@ mod tests {
         assert!(
             inner.udp.is_empty(),
             "a stale result does not recreate the association"
+        );
+    }
+
+    #[test]
+    fn a_stale_resolution_leaves_a_recreated_association_alone() {
+        let (mut inner, done) = empty_inner();
+        let old = select_assoc(&mut inner, 11, false).expect("the association is recorded");
+        let key = (11u16, "example.test".to_owned(), 53u16);
+        inner.resolving.insert(
+            key.clone(),
+            Resolving {
+                generation: old,
+                payloads: vec![vec![1]],
+            },
+        );
+        inner.udp.remove(&11);
+        let fresh = select_assoc(&mut inner, 11, false).expect("the association is recreated");
+        assert_ne!(old, fresh, "a recreated association has a new generation");
+        done.send(ResolveDone {
+            association: 11,
+            host: "example.test".to_owned(),
+            port: 53,
+            target: None,
+            payload: vec![2],
+            generation: old,
+        })
+        .expect("the channel is open");
+        drain_resolved(&mut inner, Instant::now(), Duration::from_secs(1));
+        assert!(!inner.resolving.contains_key(&key));
+        assert_eq!(
+            inner.udp.get(&11).map(|assoc| assoc.generation),
+            Some(fresh),
+            "a stale result does not evict the recreated association"
         );
     }
 
