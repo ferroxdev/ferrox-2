@@ -3090,9 +3090,10 @@ start_lane() {
   if [ "$use_sudo" = 1 ]; then
     : > "$PID_FILE" || { proxy_unlock; return 1; }
     local -a envs=(FERROX_STOP_FILE="$STOP_FILE" RUST_BACKTRACE="${RUST_BACKTRACE:-1}")
-    local key
+    local key value
     for key in HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME FERROX_ASSET_DIR FERROX_CONF_DIR FERROX_STATE_DIR xray.location.asset XRAY_LOCATION_ASSET; do
-      [ -n "${!key:-}" ] && envs+=("$key=${!key}")
+      value="$(printenv "$key" || true)"
+      [ -n "$value" ] && envs+=("$key=$value")
     done
     for key in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy; do
       envs+=("$key=")
