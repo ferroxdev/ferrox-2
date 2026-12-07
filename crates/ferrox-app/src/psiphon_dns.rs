@@ -1045,7 +1045,11 @@ pub(crate) fn resolve_fronting(
     deadline: Option<Instant>,
 ) -> io::Result<Vec<SocketAddr>> {
     if let Some(address) = provider.and_then(|provider| config.steering_get(provider)) {
-        return Ok(vec![SocketAddr::new(address, port)]);
+        return Ok(crate::proxy::with_system_fallback(
+            host,
+            port,
+            vec![SocketAddr::new(address, port)],
+        ));
     }
     let mut addresses = Vec::new();
     if coin(config.preresolved_probability) {
@@ -1058,8 +1062,13 @@ pub(crate) fn resolve_fronting(
     }
     if addresses.is_empty() {
         resolve_with_deadline(config, host, port, deadline)
+            .map(|addrs| crate::proxy::with_system_fallback(host, port, addrs))
     } else {
-        Ok(with_port(&addresses, port))
+        Ok(crate::proxy::with_system_fallback(
+            host,
+            port,
+            with_port(&addresses, port),
+        ))
     }
 }
 

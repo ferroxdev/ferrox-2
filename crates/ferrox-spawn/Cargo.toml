@@ -1,0 +1,18 @@
+[package]
+name = "ferrox-spawn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Android spawn shim: posix_spawn the engine with its TUN descriptor dup2'd to a fixed number"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -17866,6 +17866,14 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
     for addr in &addrs {
         crate::tun_route::pin_dialled(addr.ip());
     }
+    Some(with_system_fallback(host, port, addrs))
+}
+
+pub(crate) fn with_system_fallback(
+    host: &str,
+    port: u16,
+    addrs: Vec<std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
     let last_label = host.rsplit('.').next().unwrap_or("");
     let localish = ["local", "lan", "home", "internal", "intranet"]
@@ -17882,9 +17890,9 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
                 merged.push(addr);
             }
         }
-        return Some(global_first(merged));
+        return global_first(merged);
     }
-    Some(ranked)
+    ranked
 }
 
 pub(crate) fn with_system_fallback(

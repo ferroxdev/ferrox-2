@@ -10,6 +10,7 @@ import dev.ferrox.client.model.Profile
 import dev.ferrox.client.model.Settings
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -44,6 +45,30 @@ class Engine(
     private var current: EngineLaunch? = null
 
     private val startGeneration = java.util.concurrent.atomic.AtomicLong(0)
+
+    private var spawnLoaded: Boolean = false
+
+    init {
+        spawnLoaded = runCatching { System.loadLibrary("ferrox_spawn") }.isSuccess
+        if (!spawnLoaded) {
+            onLog("engine: libferrox_spawn.so failed to load; using process launch")
+        }
+    }
+
+    private external fun nativeSpawn(argv: Array<String>, envPairs: Array<String>, tunFd: Int): Int
+
+    private external fun nativeTakeLogFd(): Int
+
+    private external fun nativeStop(pid: Int): Boolean
+
+    private external fun nativeIsRunning(pid: Int): Boolean
+
+    private external fun nativeRunCommand(argv: Array<String>, envPairs: Array<String>): String?
+
+    private fun processPid(process: Process): Int =
+        runCatching {
+            (process.javaClass.getMethod("pid").invoke(process) as? Number)?.toInt() ?: 0
+        }.getOrDefault(0)
 
     fun start(profile: Profile, settings: Settings, tun: ParcelFileDescriptor?): EngineLaunch {
         stop()
@@ -95,6 +120,46 @@ class Engine(
         var running: Process? = null
         var lastError: Exception? = null
         val timeoutMs = if (tun != null) 120_000L else 60_000L
+        if (spawnLoaded) {
+            val envPairs = arrayOf(
+                "FERROX_CONF_DIR=${store.configDir.absolutePath}",
+                "FERROX_STATE_DIR=${store.stateDir.absolutePath}",
+                "FERROX_ASSET_DIR=${File(store.stateDir, "assets").apply { mkdirs() }.absolutePath}",
+                "FERROX_STOP_FILE=${stopFile.absolutePath}",
+                "LD_LIBRARY_PATH=${context.applicationInfo.nativeLibraryDir}",
+            )
+            val binary = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
+            val pid = if (binary.isFile) {
+                runCatching {
+                    nativeSpawn(
+                        arrayOf(binary.absolutePath, "run", "-c", configFile.absolutePath),
+                        envPairs,
+                        tun?.fd ?: -1,
+                    )
+                }.getOrElse { error ->
+                    onLog("engine spawn failed: ${error.message}")
+                    -1
+                }
+            } else {
+                -1
+            }
+            if (pid > 0) {
+                startNativeLogPump()
+                if (awaitReady(socksPort, null, pid, timeoutMs)) {
+                    if (generation != startGeneration.get()) {
+                        runCatching { nativeStop(pid) }
+                        configFile.delete()
+                        throw EngineException("engine start was cancelled")
+                    }
+                    val launch = EngineLaunch(null, pid, socksPort, configFile, stopFile, metricsPort)
+                    current = launch
+                    onLog("engine serving as pid $pid on 127.0.0.1:$socksPort")
+                    return launch
+                }
+                onLog("spawned engine did not become ready on 127.0.0.1:$socksPort")
+                runCatching { nativeStop(pid) }
+            }
+        }
         val launches = resolveLaunches(settings)
         for ((label, argv) in launches) {
             val builder = ProcessBuilder(argv + listOf("run", "-c", configFile.absolutePath))
@@ -117,7 +182,7 @@ class Engine(
                 continue
             }
             startLogPump(process)
-            if (awaitReady(socksPort, process, timeoutMs)) {
+            if (awaitReady(socksPort, process, processPid(process), timeoutMs)) {
                 if (generation != startGeneration.get()) {
                     stopProcess(process, stopFile)
                     configFile.delete()
@@ -140,9 +205,9 @@ class Engine(
             stopFile.delete()
             throw EngineException(lastError?.message ?: "cannot start ferrox-app")
         }
-        val launch = EngineLaunch(started, started.pid().toInt(), socksPort, configFile, stopFile, metricsPort)
+        val launch = EngineLaunch(started, processPid(started), socksPort, configFile, stopFile, metricsPort)
         current = launch
-        onLog("engine serving as pid ${started.pid()} on 127.0.0.1:$socksPort")
+        onLog("engine serving as pid ${launch.pidValue} on 127.0.0.1:$socksPort")
         return launch
     }
 
@@ -150,8 +215,31 @@ class Engine(
         startGeneration.incrementAndGet()
         val launch = current ?: return
         current = null
-        launch.process?.let { stopProcess(it, launch.stopFile) }
+        val process = launch.process
+        if (process != null) {
+            stopProcess(process, launch.stopFile)
+        } else {
+            runCatching { launch.stopFile.writeText("stop") }
+            if (spawnLoaded) runCatching { nativeStop(launch.pidValue) }
+            launch.stopFile.delete()
+        }
         launch.configFile.delete()
+    }
+
+    private fun startNativeLogPump() {
+        val fd = runCatching { nativeTakeLogFd() }.getOrDefault(-1)
+        if (fd < 0) return
+        val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: return
+        val thread = Thread {
+            runCatching {
+                FileInputStream(descriptor.fileDescriptor).bufferedReader().useLines { lines ->
+                    lines.forEach(onLog)
+                }
+            }
+        }
+        thread.name = "ferrox-engine-log"
+        thread.isDaemon = true
+        thread.start()
     }
 
     private fun stopProcess(process: Process, stopFile: File) {
@@ -164,7 +252,12 @@ class Engine(
         stopFile.delete()
     }
 
-    fun isRunning(): Boolean = current?.process?.isAlive == true
+    fun isRunning(): Boolean {
+        val launch = current ?: return false
+        val process = launch.process
+        if (process != null) return process.isAlive
+        return spawnLoaded && runCatching { nativeIsRunning(launch.pidValue) }.getOrDefault(false)
+    }
 
     fun pid(): Int = current?.pidValue ?: 0
 
@@ -216,6 +309,28 @@ class Engine(
     }
 
     fun command(settings: Settings, args: List<String>, timeoutMs: Long = 20_000L): String {
+        if (spawnLoaded) {
+            val binary = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
+            if (binary.isFile) {
+                val envPairs = arrayOf(
+                    "FERROX_CONF_DIR=${store.configDir.absolutePath}",
+                    "FERROX_STATE_DIR=${store.stateDir.absolutePath}",
+                    "FERROX_ASSET_DIR=${File(store.stateDir, "assets").apply { mkdirs() }.absolutePath}",
+                    "FERROX_STOP_FILE=",
+                    "LD_LIBRARY_PATH=${context.applicationInfo.nativeLibraryDir}",
+                )
+                try {
+                    val out = nativeRunCommand(
+                        arrayOf(binary.absolutePath) + args.toTypedArray(),
+                        envPairs,
+                    )
+                    if (out != null) return out
+                    onLog("engine command via spawn returned nothing; falling back")
+                } catch (error: Exception) {
+                    onLog("engine command via spawn failed: ${error.message}; falling back")
+                }
+            }
+        }
         var lastError: Exception? = null
         for ((label, argv) in resolveLaunches(settings)) {
             val builder = ProcessBuilder(argv + args)
@@ -325,11 +440,14 @@ class Engine(
     private fun awaitReady(
         port: Int,
         process: Process?,
+        pidValue: Int,
         timeoutMs: Long,
     ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (process?.isAlive != true) return false
+            val alive = process?.isAlive
+                ?: (spawnLoaded && runCatching { nativeIsRunning(pidValue) }.getOrDefault(false))
+            if (!alive) return false
             val connected = runCatching {
                 Socket().use { socket ->
                     socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
