@@ -635,7 +635,7 @@ pub(crate) struct Config {
     pub(crate) transform_probability: f64,
     pub(crate) qname_must_match_probability: f64,
     pub(crate) transforms: Arc<Transforms>,
-    pub(crate) preresolved_labels: HashMap<String, Vec<(IpAddr, u8)>>,
+    pub(crate) preresolved_labels: Arc<HashMap<String, Vec<(IpAddr, u8)>>>,
     pub(crate) preresolved_probability: f64,
     pub(crate) steering_ttl: Duration,
     pub(crate) steering_probability: f64,
@@ -662,7 +662,7 @@ impl Config {
             transform_probability: 0.0,
             qname_must_match_probability: 0.0,
             transforms: Arc::new(Transforms::default()),
-            preresolved_labels: HashMap::new(),
+            preresolved_labels: Arc::default(),
             preresolved_probability: 0.0,
             steering_ttl: Duration::from_secs(3600),
             steering_probability: 1.0,
@@ -1995,8 +1995,10 @@ mod tests {
     /// A preresolved CIDR answers without a query.
     fn a_preresolved_cidr_answers_without_a_query() {
         let mut config = Config::from_servers(&[]);
-        config.preresolved_labels =
-            HashMap::from([(String::new(), Config::cidrs(&["203.0.113.0/24".to_owned()]))]);
+        config.preresolved_labels = std::sync::Arc::new(HashMap::from([(
+            String::new(),
+            Config::cidrs(&["203.0.113.0/24".to_owned()]),
+        )]));
         config.preresolved_probability = 1.0;
         let addresses =
             resolve_fronting(&config, None, "psiphon.test", 443, None).expect("preresolved");
@@ -2026,10 +2028,10 @@ mod tests {
     /// A labelled preresolved CIDR only answers that provider.
     fn a_preresolved_label_only_answers_its_provider() {
         let mut config = Config::from_servers(&[]);
-        config.preresolved_labels = HashMap::from([(
+        config.preresolved_labels = std::sync::Arc::new(HashMap::from([(
             "provider-a".to_owned(),
             Config::cidrs(&["203.0.113.0/24".to_owned()]),
-        )]);
+        )]));
         config.preresolved_probability = 1.0;
         assert!(
             config
@@ -2048,8 +2050,10 @@ mod tests {
     /// already lowercase, and the family filter is counted and walked rather than collected.
     fn a_preresolved_pick_takes_no_heap() {
         let mut config = Config::from_servers(&[]);
-        config.preresolved_labels =
-            HashMap::from([(String::new(), Config::cidrs(&["203.0.113.0/24".to_owned()]))]);
+        config.preresolved_labels = std::sync::Arc::new(HashMap::from([(
+            String::new(),
+            Config::cidrs(&["203.0.113.0/24".to_owned()]),
+        )]));
         assert!(config.preresolve(None, "PSIPHON.TEST.", true).is_some());
         let ((), counts) = ferrox_core::alloc_count::measure(|| {
             for _ in 0..4096 {
