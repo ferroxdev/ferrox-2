@@ -1574,9 +1574,7 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
                 password: password.text().to_string(),
             };
             password.set_text("");
-            state
-                .borrow()
-                .send(Command::ConnectFoxy(Box::new(account)));
+            state.borrow().send(Command::ConnectFoxy(Box::new(account)));
         });
     }
     {
