@@ -11,11 +11,11 @@
 //! by a synthetic address built from the client id, the same `fd00::/8` address
 //! the reference hands its session table.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -137,6 +137,8 @@ struct Record {
 
 /// How long an idle client id stays addressable before its record is pruned.
 const RECORD_TTL: Duration = Duration::from_secs(60);
+const MAX_RECORDS: usize = 4096;
+const INGRESS_DEPTH: usize = 256;
 
 /// The client half: one raw or DGRAM socket per family, a reader each, and the
 /// identifier, sequence and client id every request shares.
@@ -148,6 +150,7 @@ pub struct Client {
     tag: [u8; 8],
     id: u16,
     seq: AtomicU16,
+    outstanding: Arc<Mutex<HashSet<u16>>>,
     roll: Mutex<Roll>,
     rx: Mutex<Receiver<Vec<u8>>>,
     stop: Arc<AtomicBool>,
@@ -195,7 +198,8 @@ impl Client {
                 "xicmp has no socket for any configured address",
             ));
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(INGRESS_DEPTH);
+        let outstanding = Arc::new(Mutex::new(HashSet::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
         if let Some(sock) = v4.as_ref() {
@@ -207,6 +211,7 @@ impl Client {
                 tag,
                 id,
                 tx.clone(),
+                Arc::clone(&outstanding),
                 Arc::clone(&stop),
             ));
         }
@@ -219,6 +224,7 @@ impl Client {
                 tag,
                 id,
                 tx,
+                Arc::clone(&outstanding),
                 Arc::clone(&stop),
             ));
         }
@@ -230,6 +236,7 @@ impl Client {
             tag,
             id,
             seq: AtomicU16::new(1),
+            outstanding,
             roll: Mutex::new(Roll(u64::from_be_bytes(entropy) | 1)),
             rx: Mutex::new(rx),
             stop,
@@ -266,6 +273,12 @@ impl Client {
             return Ok(());
         };
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut outstanding) = self.outstanding.lock() {
+            if outstanding.len() >= 8192 {
+                outstanding.clear();
+            }
+            outstanding.insert(seq);
+        }
         let v4 = ip.is_ipv4();
         let kind = if v4 {
             ICMP_ECHO_REQUEST
@@ -330,7 +343,8 @@ fn spawn_client_reader(
     dgram: bool,
     tag: [u8; 8],
     id: u16,
-    tx: Sender<Vec<u8>>,
+    tx: SyncSender<Vec<u8>>,
+    outstanding: Arc<Mutex<HashSet<u16>>>,
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
@@ -356,17 +370,22 @@ fn spawn_client_reader(
                     continue;
                 }
                 let msg = without_ip_header(&buf[..n], raw_v4);
-                let Some((kind, got_id, _, data)) = parse(msg, v4) else {
+                let Some((kind, got_id, got_seq, data)) = parse(msg, v4) else {
                     continue;
                 };
                 if kind != want || (!dgram && got_id != id) {
                     continue;
                 }
+                let accepted = outstanding.lock().is_ok_and(|mut set| set.remove(&got_seq));
+                if !accepted {
+                    continue;
+                }
                 if data.len() > 8 && data[..8] == tag {
                     continue;
                 }
-                if tx.send(data.to_vec()).is_err() {
-                    return;
+                match tx.try_send(data.to_vec()) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
                 }
             }
         })
@@ -399,7 +418,7 @@ impl Server {
             ));
         }
         let ips = config.ips.clone();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(INGRESS_DEPTH);
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
         if let Some(sock) = v4.as_ref() {
@@ -444,6 +463,12 @@ impl Server {
             .is_multiple_of(64)
         {
             records.retain(|_, record| now.duration_since(record.last) < RECORD_TTL);
+        }
+        if records.len() >= MAX_RECORDS {
+            records.retain(|_, record| now.duration_since(record.last) < RECORD_TTL);
+            if records.len() >= MAX_RECORDS {
+                records.clear();
+            }
         }
         records.insert(
             addr,
@@ -555,7 +580,7 @@ fn spawn_server_reader(
     sock: Arc<UdpSocket>,
     v4: bool,
     stop: Arc<AtomicBool>,
-    tx: Sender<Received>,
+    tx: SyncSender<Received>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("xicmp-server".to_owned())
@@ -588,17 +613,15 @@ fn spawn_server_reader(
                 }
                 let mut client_id = [0u8; 8];
                 client_id.copy_from_slice(&data[..8]);
-                if tx
-                    .send(Received {
-                        data: data[8..].to_vec(),
-                        client_id,
-                        id,
-                        seq,
-                        from,
-                    })
-                    .is_err()
-                {
-                    return;
+                match tx.try_send(Received {
+                    data: data[8..].to_vec(),
+                    client_id,
+                    id,
+                    seq,
+                    from,
+                }) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
                 }
             }
         })
@@ -641,6 +664,34 @@ fn open_socket(_v4: bool, _dgram: bool) -> io::Result<UdpSocket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_record_table_is_capped() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let server = Server {
+            v4: None,
+            v6: None,
+            ips: Vec::new(),
+            records: Mutex::new(HashMap::new()),
+            inserts: AtomicU32::new(0),
+            rx: Mutex::new(rx),
+            stop: Arc::new(AtomicBool::new(false)),
+            readers: Mutex::new(Vec::new()),
+        };
+        for k in 0..(MAX_RECORDS as u64 + 1000) {
+            let mut client_id = [0u8; 8];
+            client_id.copy_from_slice(&k.to_be_bytes());
+            server.remember(&Received {
+                data: Vec::new(),
+                client_id,
+                id: 7,
+                seq: 1,
+                from: "192.0.2.7:51820".parse().expect("source"),
+            });
+        }
+        let records = server.records.lock().expect("records");
+        assert!(records.len() <= MAX_RECORDS, "{}", records.len());
+    }
 
     #[test]
     fn the_echo_request_matches_the_reference_layout() {

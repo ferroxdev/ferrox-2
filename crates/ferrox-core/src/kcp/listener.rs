@@ -543,6 +543,14 @@ impl Listener {
                                 inner.sessions.lock().unwrap().remove(&key);
                             }
                         });
+                        {
+                            let sessions = inner.sessions.lock().unwrap();
+                            if inner.closed.load(Ordering::SeqCst)
+                                || sessions.len() >= inner.config.max_sessions
+                            {
+                                continue;
+                            }
+                        }
                         let local = inner.addr;
                         let session = Connection::new(
                             ConnMetadata {

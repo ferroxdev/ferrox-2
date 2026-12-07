@@ -18,6 +18,7 @@ use crate::quic::{Mask, QuicheConnection, RECV_ROOM, Unfilled};
 const FIRST_FLOW_STREAM: u64 = 4;
 
 const SCID_LEN: usize = 16;
+const MAX_ROUTES: usize = 1024;
 
 const STREAM_POLL: Duration = Duration::from_millis(5);
 
@@ -1511,8 +1512,12 @@ impl Router<'_> {
         template: &mut quiche::Config,
         initial_dcid: &[u8],
     ) {
+        if self.routes.len() >= MAX_ROUTES {
+            return;
+        }
         let mut scid = [0u8; SCID_LEN];
-        if getrandom::fill(&mut scid).is_err() {
+        if getrandom::fill(&mut scid).is_err() || !crate::hysteria::mint_reset_token(template, true)
+        {
             return;
         }
         let cid = quiche::ConnectionId::from_ref(&scid);
@@ -1528,6 +1533,8 @@ impl Router<'_> {
         if conn.recv(packet, info).is_err() {
             return;
         }
+        let mut out = [0u8; crate::quic::MAX_DATAGRAM];
+        crate::quic::issue_spare_scids(&mut conn, &self.sock, &mut out);
         crate::quic::flush_egress(&mut conn, &self.sock);
         let key = scid.to_vec();
         let inbound = Inbound {

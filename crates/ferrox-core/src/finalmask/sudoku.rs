@@ -1470,6 +1470,21 @@ mod tests {
     }
 
     #[test]
+    fn a_peek_stops_after_bounded_empty_fills() {
+        let config = stage("hunter2", "", &[]);
+        for candidate in 0..=255u8 {
+            let mut reader = config.open_read(MaskRole::Server);
+            let mut source = std::io::repeat(candidate).take(40_000_000);
+            let mut buf = [0u8; 16];
+            match reader.peek_from(&mut source, &mut buf) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                _ => {}
+            }
+        }
+        panic!("some byte value must decode to nothing in the default table");
+    }
+
+    #[test]
     fn a_peek_does_not_consume_the_plaintext() {
         let config = stage("hunter2", "", &[]);
         let plain: Vec<u8> = (0..32).collect();

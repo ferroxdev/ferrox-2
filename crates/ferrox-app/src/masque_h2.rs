@@ -50,6 +50,7 @@ const MAX_FRAME_BODY: usize = 16 * 1024;
 const BATCH_BODY: usize = MAX_FRAME_BODY / 2;
 const CREDIT_BATCH: usize = 64 * 1024;
 const DEFAULT_WINDOW: i64 = 65_535;
+const WINDOW_CEILING: i64 = (1 << 31) - 1;
 const H2_CONNECTIONS: usize = 256;
 
 #[derive(Clone, Debug, Default)]
@@ -671,6 +672,7 @@ pub(crate) struct Client {
     send_window: i64,
     peer_window: i64,
     connection_window: i64,
+    recv_conn: i64,
     queued: VecDeque<Vec<u8>>,
     queued_at: usize,
     credit: usize,
@@ -775,6 +777,7 @@ fn handshake(
         send_window: DEFAULT_WINDOW,
         peer_window: DEFAULT_WINDOW,
         connection_window: DEFAULT_WINDOW,
+        recv_conn: i64::from(h2::WINDOW),
         queued: VecDeque::new(),
         queued_at: 0,
         credit: 0,
@@ -1086,6 +1089,10 @@ impl Client {
         }
         match kind {
             h2::T_SETTINGS if flags & h2::F_ACK == 0 => {
+                if id != 0 || body.len() % 6 != 0 {
+                    self.end = true;
+                    return;
+                }
                 let mut at = 0;
                 while at + 6 <= body.len() {
                     let setting = u16::from_be_bytes([body[at], body[at + 1]]);
@@ -1096,8 +1103,13 @@ impl Client {
                         body[at + 5],
                     ]);
                     if setting == SETTINGS_INITIAL_WINDOW {
+                        if u64::from(value) > h2::WINDOW_MAX {
+                            self.end = true;
+                            return;
+                        }
                         let next = i64::from(value);
-                        self.send_window += next - self.peer_window;
+                        self.send_window =
+                            (self.send_window + next - self.peer_window).min(WINDOW_CEILING);
                         self.peer_window = next;
                     }
                     at += 6;
@@ -1108,13 +1120,23 @@ impl Client {
                 let increment =
                     u32::from_be_bytes(body.try_into().expect("four bytes")) & 0x7fff_ffff;
                 if id == 0 {
-                    self.connection_window += i64::from(increment);
+                    self.connection_window = self
+                        .connection_window
+                        .saturating_add(i64::from(increment))
+                        .min(WINDOW_CEILING);
                 } else if id == self.stream {
-                    self.send_window += i64::from(increment);
+                    self.send_window = self
+                        .send_window
+                        .saturating_add(i64::from(increment))
+                        .min(WINDOW_CEILING);
                 }
             }
-            h2::T_PING if flags & h2::F_ACK == 0 => {
-                self.wire.send(h2::T_PING, h2::F_ACK, 0, body);
+            h2::T_PING => {
+                if body.len() != 8 || id != 0 {
+                    self.end = true;
+                } else if flags & h2::F_ACK == 0 {
+                    self.wire.send(h2::T_PING, h2::F_ACK, 0, body);
+                }
             }
             h2::T_HEADERS if id == self.stream => {
                 let block = strip_padding(flags, body, true);
@@ -1145,10 +1167,17 @@ impl Client {
                     } else {
                         self.continuation = Some((id, block));
                     }
+                } else {
+                    self.end = true;
                 }
             }
-            h2::T_DATA if id == self.stream => {
+            h2::T_DATA => {
                 let length = body.len();
+                if id != self.stream || i64::try_from(length).unwrap_or(i64::MAX) > self.recv_conn {
+                    self.end = true;
+                    return;
+                }
+                self.recv_conn -= i64::try_from(length).unwrap_or(i64::MAX);
                 let data = strip_padding(flags, body, false);
                 self.credit += length;
                 if self.credit >= CREDIT_BATCH {
@@ -1174,6 +1203,10 @@ impl Client {
     }
 
     fn head(&mut self, block: &[u8]) {
+        if block.len() > h2::HEAD_CAP {
+            self.end = true;
+            return;
+        }
         if self.status.is_some() {
             return;
         }
@@ -1201,6 +1234,9 @@ impl Client {
         if length == 0 {
             return;
         }
+        self.recv_conn = self
+            .recv_conn
+            .saturating_add(i64::try_from(length).unwrap_or(i64::MAX));
         let inc = u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes();
         let mut pair = [0u8; 26];
         pair[..FRAME_HEAD].copy_from_slice(&h2::frame_head(4, h2::T_WINDOW, 0, 0));
@@ -1403,6 +1439,8 @@ struct Session {
     send_window: i64,
     connection_window: i64,
     peer_window: i64,
+    recv_conn: i64,
+    recv_stream: i64,
     granted: Option<Granted>,
     addrs: Vec<IpAddr>,
     udp: Option<masque::UdpLane>,
@@ -1432,6 +1470,8 @@ impl Session {
             send_window: DEFAULT_WINDOW,
             connection_window: DEFAULT_WINDOW,
             peer_window: DEFAULT_WINDOW,
+            recv_conn: DEFAULT_WINDOW,
+            recv_stream: DEFAULT_WINDOW,
             granted: None,
             addrs: Vec::new(),
             udp: None,
@@ -1445,6 +1485,10 @@ impl Session {
 
     /// A trailer block ends the request body; decoding it keeps the HPACK table the next field block reads.
     fn trailers(&mut self, block: &[u8]) {
+        if block.len() > h2::HEAD_CAP {
+            self.end = true;
+            return;
+        }
         if self.decoder.decode(block, &mut |_, _| {}).is_none() {
             self.end = true;
         }
@@ -1547,6 +1591,10 @@ impl Session {
         }
         match kind {
             h2::T_SETTINGS if flags & h2::F_ACK == 0 => {
+                if id != 0 || body.len() % 6 != 0 {
+                    self.protocol_error(wire);
+                    return;
+                }
                 let mut at = 0;
                 while at + 6 <= body.len() {
                     let setting = u16::from_be_bytes([body[at], body[at + 1]]);
@@ -1557,8 +1605,13 @@ impl Session {
                         body[at + 5],
                     ]);
                     if setting == SETTINGS_INITIAL_WINDOW {
+                        if u64::from(value) > h2::WINDOW_MAX {
+                            self.protocol_error(wire);
+                            return;
+                        }
                         let next = i64::from(value);
-                        self.send_window += next - self.peer_window;
+                        self.send_window =
+                            (self.send_window + next - self.peer_window).min(WINDOW_CEILING);
                         self.peer_window = next;
                     }
                     at += 6;
@@ -1569,13 +1622,25 @@ impl Session {
                 let increment =
                     u32::from_be_bytes(body.try_into().expect("four bytes")) & 0x7fff_ffff;
                 if id == 0 {
-                    self.connection_window += i64::from(increment);
+                    self.connection_window = self
+                        .connection_window
+                        .saturating_add(i64::from(increment))
+                        .min(WINDOW_CEILING);
                 } else if Some(id) == self.request {
-                    self.send_window += i64::from(increment);
+                    self.send_window = self
+                        .send_window
+                        .saturating_add(i64::from(increment))
+                        .min(WINDOW_CEILING);
                 }
             }
-            h2::T_PING if flags & h2::F_ACK == 0 => {
-                wire.send(h2::T_PING, h2::F_ACK, 0, body);
+            h2::T_PING => {
+                if body.len() != 8 || id != 0 {
+                    self.protocol_error(wire);
+                    return;
+                }
+                if flags & h2::F_ACK == 0 {
+                    wire.send(h2::T_PING, h2::F_ACK, 0, body);
+                }
             }
             h2::T_HEADERS => self.headers(wire, flags, id, body),
             h2::T_CONT => {
@@ -1601,6 +1666,8 @@ impl Session {
                     } else {
                         self.continuation = Some((id, block, head_flags, trailers));
                     }
+                } else {
+                    self.end = true;
                 }
             }
             h2::T_DATA => {
@@ -1621,6 +1688,13 @@ impl Session {
                     self.reject_data(wire, id, length);
                     return;
                 }
+                let granted = i64::try_from(length).unwrap_or(i64::MAX);
+                if granted > self.recv_conn || granted > self.recv_stream {
+                    self.protocol_error(wire);
+                    return;
+                }
+                self.recv_conn -= granted;
+                self.recv_stream -= granted;
                 let data = strip_padding(flags, body, false);
                 self.window(wire, length);
                 self.capsules(wire, data);
@@ -1851,6 +1925,8 @@ impl Session {
             return;
         }
         let length = u32::try_from(length).expect("a frame fits four bytes");
+        self.recv_conn = self.recv_conn.saturating_add(i64::from(length));
+        self.recv_stream = self.recv_stream.saturating_add(i64::from(length));
         wire.send(h2::T_WINDOW, 0, 0, &length.to_be_bytes());
         wire.send(h2::T_WINDOW, 0, request, &length.to_be_bytes());
     }

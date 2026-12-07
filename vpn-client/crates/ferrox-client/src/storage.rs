@@ -50,6 +50,11 @@ pub fn store_path() -> PathBuf {
 pub fn runtime_dir() -> PathBuf {
     let dir = data_dir().join("run");
     let _ = fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
@@ -130,7 +135,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic(path, bytes)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let stamp = now_ms();

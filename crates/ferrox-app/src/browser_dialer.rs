@@ -100,6 +100,7 @@ pub(crate) struct Bridge {
     #[cfg_attr(not(test), allow(dead_code, reason = "the page port is a test hook"))]
     addr: SocketAddr,
     token: String,
+    opener: Mutex<Option<String>>,
     page: String,
     queue: Mutex<VecDeque<Slot>>,
     ready: Condvar,
@@ -134,14 +135,17 @@ impl Bridge {
             return None;
         };
         let token = uuid_v4()?;
+        let opener_secret = uuid_v4()?;
         let bridge = Arc::new(Self {
             addr: local,
-            page: PAGE.replace("csrfToken", &token),
+            page: PAGE.to_owned(),
             token,
+            opener: Mutex::new(Some(opener_secret.clone())),
             queue: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             live: AtomicUsize::new(0),
         });
+        eprintln!("browser dialer: open http://{local}/?open={opener_secret}");
         let worker = Arc::clone(&bridge);
         std::thread::Builder::new()
             .name("browser-dialer".to_owned())
@@ -153,6 +157,11 @@ impl Bridge {
     #[cfg_attr(not(test), allow(dead_code, reason = "the page port is a test hook"))]
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "the opener URL is a test hook"))]
+    pub(crate) fn opener(&self) -> String {
+        self.opener.lock().ok().flatten().unwrap_or_default()
     }
 
     fn accept(self: Arc<Self>, listener: &TcpListener) {
@@ -206,7 +215,7 @@ impl Bridge {
             }
         }
         if target.split('?').next() == Some("/websocket") {
-            if !has_token(target, &self.token) {
+            if !self.has_session(&head[..at]) {
                 let _ = stream.write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
@@ -220,6 +229,35 @@ impl Bridge {
             self.push(live, reader, writer);
             return;
         }
+        if let Some(given) = opener_param(target) {
+            if self.redeem_opener(given) {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; connect-src http: https: ws: wss:\r\nSet-Cookie: bd={}; HttpOnly; Path=/; SameSite=Strict\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    self.token,
+                    self.page.len(),
+                    self.page
+                );
+                let _ = stream.write_all(response.as_bytes());
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        if !self.has_session(&head[..at]) {
+            let body = "browser dialer: open the one-time URL printed by ferrox to use this page\n";
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; connect-src http: https: ws: wss:\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.page.len(),
@@ -227,6 +265,32 @@ impl Bridge {
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn redeem_opener(&self, given: &str) -> bool {
+        let Ok(mut opener) = self.opener.lock() else {
+            return false;
+        };
+        let Some(expected) = opener.as_deref() else {
+            return false;
+        };
+        if constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+            opener.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn has_session(&self, head: &[u8]) -> bool {
+        let Some(cookie) = request_header(head, "cookie") else {
+            return false;
+        };
+        cookie.split(';').any(|part| {
+            part.trim()
+                .strip_prefix("bd=")
+                .is_some_and(|value| constant_time_eq(value.as_bytes(), self.token.as_bytes()))
+        })
     }
 
     fn push(&self, live: Live, reader: WsReader<Connection>, writer: WsWriter) {
@@ -630,20 +694,20 @@ fn host_is_loopback(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-fn has_token(target: &str, token: &str) -> bool {
-    let Some((_, query)) = target.split_once('?') else {
-        return false;
-    };
-    let mut found = 0u8;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if name == "token" {
-            found |= u8::from(constant_time_eq(value.as_bytes(), token.as_bytes()));
-        }
-    }
-    found != 0
+fn opener_param(target: &str) -> Option<&str> {
+    let (_, query) = target.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == "open").then_some(value)
+    })
+}
+
+fn request_header<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
+    let text = std::str::from_utf8(head).ok()?;
+    text.split("\r\n").skip(1).find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field.eq_ignore_ascii_case(name).then_some(value.trim())
+    })
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -677,15 +741,45 @@ mod tests {
     use super::*;
     use std::thread;
 
-    fn connect_page(bridge: &Bridge, token: &str) -> (WsReader<Connection>, WsWriter) {
+    fn raw_get(bridge: &Bridge, target: &str, headers: &str) -> String {
+        let mut stream =
+            Connection::Tcp(std::net::TcpStream::connect(bridge.addr()).expect("connects"));
+        stream
+            .write_all(
+                format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}\r\n").as_bytes(),
+            )
+            .expect("writes");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).expect("reads");
+        response
+    }
+
+    fn connect_page(bridge: &Bridge) -> (WsReader<Connection>, WsWriter) {
+        let redeemed = raw_get(bridge, &format!("/?open={}", bridge.opener()), "");
+        assert!(redeemed.starts_with("HTTP/1.1 200 OK"), "{redeemed}");
+        let cookie = redeemed
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("set-cookie:")
+                    .then(|| line.split(';').next().expect("cookie pair"))
+                    .map(|pair| {
+                        pair.split(':')
+                            .nth(1)
+                            .expect("cookie value")
+                            .trim()
+                            .to_owned()
+                    })
+            })
+            .expect("session cookie");
         let stream = std::net::TcpStream::connect(bridge.addr()).expect("connects");
         crate::ws::connect(
             Connection::Tcp(stream),
             "127.0.0.1",
-            &format!("/websocket?token={token}"),
+            "/websocket",
             0,
             &[],
-            &[],
+            &[("Cookie".to_owned(), cookie)],
             0,
         )
         .expect("upgrades")
@@ -724,16 +818,53 @@ mod tests {
     }
 
     #[test]
-    fn the_page_carries_the_token_and_the_socket_refuses_another() {
+    fn the_page_requires_the_one_time_opener_and_hides_its_secrets() {
         let bridge = Bridge::start("127.0.0.1:0").expect("starts");
-        let page = std::net::TcpStream::connect(bridge.addr()).expect("connects");
-        let mut page = Connection::Tcp(page);
-        page.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .expect("writes");
-        let mut response = String::new();
-        page.read_to_string(&mut response).expect("reads");
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains(bridge.token.as_str()));
+        assert!(
+            raw_get(&bridge, "/", "").starts_with("HTTP/1.1 403"),
+            "a bare page fetch is refused"
+        );
+        assert!(
+            raw_get(&bridge, "/?open=nope", "").starts_with("HTTP/1.1 403"),
+            "a wrong opener is refused"
+        );
+
+        let opener = bridge.opener();
+        let redeemed = raw_get(&bridge, &format!("/?open={opener}"), "");
+        assert!(redeemed.starts_with("HTTP/1.1 200 OK"), "{redeemed}");
+        assert!(redeemed.contains("Set-Cookie: bd="), "{redeemed}");
+        assert!(
+            !redeemed.contains(&opener),
+            "the opener never rides the page"
+        );
+        assert!(
+            !redeemed.contains(bridge.token.as_str()),
+            "the session secret never rides the page"
+        );
+        assert!(
+            raw_get(&bridge, &format!("/?open={opener}"), "").starts_with("HTTP/1.1 403"),
+            "the opener is single-use"
+        );
+
+        let cookie = redeemed
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("set-cookie:")
+                    .then(|| line.split(';').next().expect("cookie pair"))
+                    .map(|pair| {
+                        pair.split(':')
+                            .nth(1)
+                            .expect("cookie value")
+                            .trim()
+                            .to_owned()
+                    })
+            })
+            .expect("session cookie");
+        assert!(
+            raw_get(&bridge, "/", &format!("Cookie: {cookie}\r\n")).starts_with("HTTP/1.1 200 OK"),
+            "the session cookie reloads the page"
+        );
 
         let mut wrong = std::net::TcpStream::connect(bridge.addr()).expect("connects");
         wrong
@@ -797,8 +928,7 @@ mod tests {
         });
 
         let bridge = Bridge::start("127.0.0.1:0").expect("starts");
-        let token = bridge.token.clone();
-        let (mut browser, browser_writer) = connect_page(&bridge, &token);
+        let (mut browser, browser_writer) = connect_page(&bridge);
         let worker = thread::spawn(move || {
             let mut task = [0u8; 1024];
             let n = browser.read(&mut task).expect("task");

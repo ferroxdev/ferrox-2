@@ -3033,9 +3033,11 @@ impl Handler {
             return self.accept_flow(ip, &tcp, key);
         }
         if tcp.flags & FLAG_RST != 0 {
-            let id = self.flows.table().get(&key).map(|flow| flow.id);
-            if let Some(id) = id {
-                self.close_flow(key, id, None);
+            let flow = self.flows.table().get(&key).cloned();
+            if let Some(flow) = flow
+                && tcp.seq == flow.rcv_nxt.load(Relaxed)
+            {
+                self.close_flow(key, flow.id, None);
             }
             return Ok(());
         }
@@ -3245,7 +3247,7 @@ impl Handler {
         let peer_shift = window_shift(tcp.options);
         let existing = self.flows.table().get(&key).cloned();
         if let Some(flow) = existing {
-            // A retransmitted SYN keeps its flow and only needs the SYN-ACK again; a new SYN on a live tuple ends the old flow first, so its threads and lane cannot outlive it.
+            // A retransmitted SYN keeps its flow and only needs the SYN-ACK again; a SYN with a different ISN on a live tuple is ignored, so a forged one cannot tear the flow down.
             if flow.isn == tcp.seq {
                 // A lane still dialing has no SYN-ACK to replay: the device's next retransmission finds one.
                 if flow
@@ -3652,7 +3654,7 @@ impl Handler {
             if let Some(mtu) = reported_mtu(ip.protocol, body) {
                 Self::shrink_flow(&flow, mtu);
             } else {
-                self.close_flow(key, flow.id, Some(FLAG_RST | FLAG_ACK));
+                return Ok(());
             }
         }
         Ok(())

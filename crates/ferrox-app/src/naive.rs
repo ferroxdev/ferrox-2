@@ -772,9 +772,9 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8) {
     };
     let fixed = (version == 2).then_some(fixed);
     let connected = if connect {
-        fixed.as_ref().and_then(|target| match target {
-            Destination::Address(address) => Some(*address),
-            Destination::Name(host, port) => proxy::resolve_outbound(host, *port),
+        fixed.as_ref().and_then(|target| {
+            proxy::direct_destination(target)
+                .filter(|address| !proxy::direct_blocked(crate::router::Network::Udp, *address))
         })
     } else {
         None
@@ -855,10 +855,17 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8) {
                 }
                 let read =
                     packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
-                        let Some(target) = fixed_peer.or_else(|| match target {
-                            Destination::Address(address) => Some(*address),
-                            Destination::Name(host, port) => proxy::resolve_outbound(host, *port),
-                        }) else {
+                        let Some(target) = fixed_peer
+                            .or_else(|| match target {
+                                Destination::Address(address) => Some(*address),
+                                Destination::Name(host, port) => {
+                                    proxy::resolve_outbound(host, *port)
+                                }
+                            })
+                            .filter(|address| {
+                                !proxy::direct_blocked(crate::router::Network::Udp, *address)
+                            })
+                        else {
                             return;
                         };
                         let socket = if target.is_ipv4() {
@@ -1872,10 +1879,8 @@ impl H2Service for NaiveH2Service {
 }
 
 fn dial_naive_target(target: &Destination) -> Option<Connection> {
-    let resolved = match target {
-        Destination::Address(address) => Some(*address),
-        Destination::Name(host, port) => proxy::resolve_outbound(host, *port),
-    };
+    let resolved = proxy::direct_destination(target)
+        .filter(|address| !proxy::direct_blocked(crate::router::Network::Tcp, *address));
     resolved.and_then(|address| proxy::dial_or_report(&address))
 }
 

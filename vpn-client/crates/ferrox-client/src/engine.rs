@@ -422,10 +422,14 @@ fn pump<R: std::io::Read + Send + 'static>(
             let mut line = String::new();
             loop {
                 line.clear();
-                match reader.read_line(&mut line) {
+                let mut limited = reader.by_ref().take(8192);
+                match limited.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let text = line.trim_end().to_owned();
+                        let mut text = line.trim_end().to_owned();
+                        if line.len() >= 8192 && !line.ends_with('\n') {
+                            text.push_str("…[truncated]");
+                        }
                         if text.is_empty() {
                             continue;
                         }
@@ -543,13 +547,68 @@ pub fn resolve_binary(kind: EngineKind, settings: &Settings) -> Result<PathBuf, 
     ))
 }
 
+pub(crate) fn output_bounded(
+    command: &mut Command,
+    timeout: std::time::Duration,
+    cap: usize,
+) -> Result<std::process::Output, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let status = status?;
+    if stdout.len() > cap || stderr.len() > cap {
+        return Err("output too large".to_owned());
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs a ferrox-app utility subcommand (`uuid`, `wg`) and returns its stdout.
 pub fn run_tool(args: &[&str], settings: &Settings) -> Result<String, String> {
     let binary = resolve_binary(EngineKind::Ferrox, settings)?;
-    let output = Command::new(&binary)
-        .args(args)
-        .output()
-        .map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
+    let output = output_bounded(
+        Command::new(&binary).args(args),
+        std::time::Duration::from_secs(20),
+        1024 * 1024,
+    )
+    .map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if output.status.success() {
@@ -578,7 +637,11 @@ pub fn validate(
             command.arg("check").arg("-c").arg(&path);
         }
     }
-    let output = command.output();
+    let output = output_bounded(
+        &mut command,
+        std::time::Duration::from_secs(20),
+        1024 * 1024,
+    );
     let _ = fs::remove_file(&path);
     let output = output.map_err(|error| format!("cannot run {}: {error}", binary.display()))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();

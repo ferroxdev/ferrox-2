@@ -220,6 +220,12 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
+        let escaped = exe
+            .display()
+            .to_string()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -229,7 +235,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 <key>RunAtLoad</key><true/>
 </dict></plist>
 "#,
-            exe.display()
+            escaped
         );
         fs::write(&path, plist).map_err(|error| format!("{}: {error}", path.display()))
     }
@@ -252,9 +258,27 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
+        let exe_text: String = exe
+            .display()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let exec = if exe_text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@')
+        }) {
+            exe_text
+        } else {
+            format!(
+                "\"{}\"",
+                exe_text
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('`', "\\`")
+                    .replace('$', "\\$")
+            )
+        };
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Ferrox\nExec={} --minimized\nX-GNOME-Autostart-enabled=true\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=Ferrox\nExec={exec} --minimized\nX-GNOME-Autostart-enabled=true\n"
         );
         fs::write(&path, entry).map_err(|error| format!("{}: {error}", path.display()))
     }

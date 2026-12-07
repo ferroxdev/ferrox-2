@@ -628,18 +628,20 @@ impl Tunnel {
     /// Run the timers: retry a handshake, abandon one that outlived the
     /// attempt budget, expire a session, or send a keepalive.
     pub fn poll(&mut self, now: u64, out: &mut Vec<Event>) {
-        if self.handshake.is_some() && now.saturating_sub(self.handshake_sent) >= REKEY_TIMEOUT {
-            if now.saturating_sub(self.handshake_started) >= HANDSHAKE_ATTEMPT {
-                self.handshake = None;
-                self.pending_mac1 = None;
-                self.queue.clear();
-                self.queued_bytes = 0;
-            } else {
-                let started = self.handshake_started;
-                self.handshake = None;
-                if self.initiate(now, out) {
-                    self.handshake_started = started;
-                }
+        if self.handshake.is_some()
+            && now.saturating_sub(self.handshake_started) >= HANDSHAKE_ATTEMPT
+        {
+            self.handshake = None;
+            self.pending_mac1 = None;
+            self.queue.clear();
+            self.queued_bytes = 0;
+        } else if self.handshake.is_some()
+            && now.saturating_sub(self.handshake_sent) >= REKEY_TIMEOUT
+        {
+            let started = self.handshake_started;
+            self.handshake = None;
+            if self.initiate(now, out) {
+                self.handshake_started = started;
             }
         }
         if self
@@ -1302,5 +1304,42 @@ mod tests {
             "a forged-source cookie is not stored"
         );
         assert!(retry.is_empty(), "no re-initiation is spent on it");
+    }
+
+    #[test]
+    fn cookie_replies_do_not_extend_the_handshake_attempt() {
+        let (mut alice, _bob) = pair();
+        let mut out = Vec::new();
+        alice.send(NOW, b"x", &mut out);
+        let mut initiation = packet(&out);
+        let secret = [0x77; 32];
+        let src = b"203.0.113.7:51820";
+        let encryption_key = transport::cookie_encryption_key(&public_key(&[0x22; 32]));
+        let mut now = NOW;
+        while now < NOW + 200_000 {
+            now += 4_000;
+            let index = u32::from_le_bytes(initiation[4..8].try_into().unwrap());
+            let reply = transport::create_reply(
+                &initiation,
+                index,
+                &secret,
+                src,
+                &encryption_key,
+                &[0x55; transport::COOKIE_NONCE_SIZE],
+            )
+            .unwrap();
+            let mut reply = reply.to_vec();
+            let mut retry = Vec::new();
+            alice.receive(now, BOB.parse().unwrap(), &mut reply, &mut retry);
+            if !retry.is_empty() {
+                initiation = packet(&retry);
+            }
+            let mut polled = Vec::new();
+            alice.poll(now, &mut polled);
+        }
+        assert!(
+            alice.handshake.is_none(),
+            "the attempt dies at its budget even when cookie replies keep arriving"
+        );
     }
 }
