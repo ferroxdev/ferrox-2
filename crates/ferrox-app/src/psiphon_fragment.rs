@@ -1053,8 +1053,6 @@ mod tests {
 
 #[cfg(test)]
 mod record_cost {
-    use super::*;
-
     fn old_tls_record(content_type: u8, version: [u8; 2], payload: &[u8]) -> Vec<u8> {
         let mut record = Vec::with_capacity(5 + payload.len());
         record.push(content_type);

@@ -2671,6 +2671,7 @@ mod tests {
     #[test]
     fn reads_and_writes_stop_padding_independently() {
         let mut stream = LightStream::new(io::Cursor::new(Vec::new()), Vec::new());
+        stream.wire.clear();
         stream.wire.extend_from_slice(&1u16.to_be_bytes());
         stream.wire.extend_from_slice(&2u16.to_be_bytes());
         stream.wire.push(0);

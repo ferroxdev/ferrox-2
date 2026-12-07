@@ -84,7 +84,7 @@ fn message(kind: u8, id: u16, seq: u16, body: &[u8], v4: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     // SAFETY: capacity is `len`, the header is zeroed and the body copied before `len` is exposed.
     unsafe {
-        let dst = out.as_mut_ptr();
+        let dst: *mut u8 = out.as_mut_ptr();
         std::ptr::write_bytes(dst, 0, 8);
         std::ptr::copy_nonoverlapping(body.as_ptr(), dst.add(8), body.len());
         out.set_len(len);
@@ -99,7 +99,7 @@ fn request(tag: &[u8; 8], id: u16, seq: u16, data: &[u8], v4: bool) -> Vec<u8> {
     let mut wire = Vec::with_capacity(len);
     // SAFETY: capacity is `len`, the prefix is zeroed and the bytes written before `len` is exposed.
     unsafe {
-        let dst = wire.as_mut_ptr();
+        let dst: *mut u8 = wire.as_mut_ptr();
         std::ptr::write_bytes(dst, 0, 16);
         std::ptr::copy_nonoverlapping(data.as_ptr(), dst.add(16), data.len());
         wire.set_len(len);
