@@ -1727,14 +1727,21 @@ fn cookie_protocol(protocol: &str) -> String {
 /// The JSON a meek cookie carries before encryption.
 fn cookie_plaintext(protocol: &str, endpoint: Option<&str>, padding: bool) -> String {
     let protocol = cookie_protocol(protocol);
-    match (padding, endpoint) {
-        (true, Some(endpoint)) => {
-            format!(r#"{{"v":4,"p":true,"t":"{protocol}","e":"{endpoint}"}}"#)
-        }
-        (true, None) => format!(r#"{{"v":4,"p":true,"t":"{protocol}"}}"#),
-        (false, Some(endpoint)) => format!(r#"{{"v":4,"t":"{protocol}","e":"{endpoint}"}}"#),
-        (false, None) => format!(r#"{{"v":4,"t":"{protocol}"}}"#),
+    let mut out = String::with_capacity(32 + protocol.len() + endpoint.map_or(0, str::len));
+    out.push_str(r#"{"v":4,"#);
+    if padding {
+        out.push_str(r#""p":true,"#);
     }
+    out.push_str(r#""t":""#);
+    out.push_str(&protocol);
+    out.push('"');
+    if let Some(endpoint) = endpoint {
+        out.push_str(r#","e":""#);
+        out.push_str(endpoint);
+        out.push('"');
+    }
+    out.push('}');
+    out
 }
 
 /// Build the cookie header for a meek request with the profile's cookie name.
@@ -2521,5 +2528,89 @@ mod tests {
             cookie_protocol("UNFRONTED-MEEK-HTTPS-OSSH"),
             "UNFRONTED-MEEK-HTTPS-OSSH"
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order_cost {
+    use std::hint::black_box;
+
+    fn old_cookie_plaintext(protocol: &str, endpoint: Option<&str>, padding: bool) -> String {
+        let protocol = super::cookie_protocol(protocol);
+        match (padding, endpoint) {
+            (true, Some(endpoint)) => {
+                format!(r#"{{"v":4,"p":true,"t":"{protocol}","e":"{endpoint}"}}"#)
+            }
+            (true, None) => format!(r#"{{"v":4,"p":true,"t":"{protocol}"}}"#),
+            (false, Some(endpoint)) => format!(r#"{{"v":4,"t":"{protocol}","e":"{endpoint}"}}"#),
+            (false, None) => format!(r#"{{"v":4,"t":"{protocol}"}}"#),
+        }
+    }
+
+    fn long_protocol() -> String {
+        let mut protocol = String::from("FRONTED-MEEK-CDN-OSSH");
+        for _ in 0..64 {
+            protocol.push_str("-SEGMENT");
+        }
+        protocol
+    }
+
+    fn long_endpoint() -> String {
+        let mut endpoint = String::from("https://meek.example/");
+        for _ in 0..64 {
+            endpoint.push_str("segment/");
+        }
+        endpoint
+    }
+
+    #[inline(never)]
+    fn plaintext_fast(rounds: usize) -> usize {
+        let protocol = long_protocol();
+        let endpoint = long_endpoint();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::cookie_plaintext(
+                    black_box(protocol.as_str()),
+                    Some(black_box(endpoint.as_str())),
+                    true,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn plaintext_old(rounds: usize) -> usize {
+        let protocol = long_protocol();
+        let endpoint = long_endpoint();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_cookie_plaintext(
+                    black_box(protocol.as_str()),
+                    Some(black_box(endpoint.as_str())),
+                    true,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_meek_plaintext_costs_the_format() {
+        let protocol = long_protocol();
+        let endpoint = long_endpoint();
+        for padding in [false, true] {
+            for endpoint in [None, Some(endpoint.as_str())] {
+                assert_eq!(
+                    super::cookie_plaintext(&protocol, endpoint, padding),
+                    old_cookie_plaintext(&protocol, endpoint, padding)
+                );
+            }
+        }
+        assert_eq!(plaintext_fast(16), plaintext_old(16));
     }
 }

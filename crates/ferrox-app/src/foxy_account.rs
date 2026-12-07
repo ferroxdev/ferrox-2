@@ -568,19 +568,69 @@ pub(crate) fn read_head<S: BufRead>(io: &mut S) -> Result<Reply, Failure> {
 
 /// The status line's code, as the reply head spells it.
 fn status_code(line: &str) -> Option<u16> {
-    let mut parts = line.split(' ');
-    let version = parts.next()?;
-    let code = parts.next()?;
-    (version.starts_with("HTTP/1.") && code.len() == 3)
-        .then(|| code.parse::<u16>().ok())
-        .flatten()
+    let rest = line.strip_prefix("HTTP/1.")?;
+    let space = rest.find(' ')?;
+    let code = rest.as_bytes().get(space + 1..space + 4)?;
+    let end = rest.as_bytes().get(space + 4);
+    if end.is_some_and(|byte| *byte != b' ') {
+        return None;
+    }
+    let hundreds = code[0].checked_sub(b'0')?;
+    let tens = code[1].checked_sub(b'0')?;
+    let ones = code[2].checked_sub(b'0')?;
+    (hundreds <= 9 && tens <= 9 && ones <= 9)
+        .then(|| u16::from(hundreds) * 100 + u16::from(tens) * 10 + u16::from(ones))
 }
 
 /// The size from a chunk line, ignoring any extension the sender appended.
+const fn hex_table() -> [u8; 256] {
+    let mut table = [0xff; 256];
+    let mut i = 0usize;
+    loop {
+        let byte = i as u8;
+        table[i] = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else if matches!(byte, b'a'..=b'f') {
+            byte - b'a' + 10
+        } else if matches!(byte, b'A'..=b'F') {
+            byte - b'A' + 10
+        } else {
+            0xff
+        };
+        if i == 255 {
+            break;
+        }
+        i += 1;
+    }
+    table
+}
+
+static HEX_TABLE: [u8; 256] = hex_table();
+
 fn chunk_size(line: &str) -> Result<usize, Failure> {
     let text = line.trim_end_matches(['\r', '\n']);
-    let size = text.split_once(';').map_or(text, |(size, _)| size);
-    usize::from_str_radix(size.trim(), 16).map_err(|_| Failure::Frame)
+    let size = text.split_once(';').map_or(text, |(size, _)| size).trim();
+    if size.is_empty() {
+        return Err(Failure::Frame);
+    }
+    let fast = size.len() <= usize::BITS as usize / 4;
+    let mut value = 0usize;
+    for byte in size.bytes() {
+        let digit = HEX_TABLE[usize::from(byte)];
+        if digit == 0xff {
+            return usize::from_str_radix(size, 16).map_err(|_| Failure::Frame);
+        }
+        let digit = usize::from(digit);
+        if fast {
+            value = (value << 4) | digit;
+        } else {
+            value = value
+                .checked_mul(16)
+                .and_then(|value| value.checked_add(digit))
+                .ok_or(Failure::Frame)?;
+        }
+    }
+    Ok(value)
 }
 
 /// Whether a response's `Connection` header names `close` as one option.
@@ -850,14 +900,29 @@ impl Endpoint {
     #[must_use]
     pub(crate) fn parse(url: &str, roots: ferrox_core::tls::Anchors) -> Option<Self> {
         let rest = url.strip_prefix("https://")?;
-        let (hostport, path) = match rest.find('/') {
+        let (authority, base) = match rest.find('/') {
             Some(at) => {
                 let path = rest[at..].trim_end_matches('/');
-                (&rest[..at], if path.is_empty() { "/" } else { path })
+                (
+                    &rest[..at],
+                    if path.is_empty() {
+                        "/".to_owned()
+                    } else {
+                        path.to_owned()
+                    },
+                )
             }
-            None => (rest, "/"),
+            None => (rest, "/".to_owned()),
         };
-        let (host, port) = match hostport.strip_prefix('[') {
+        Self::from_authority(authority, base, roots)
+    }
+
+    pub(crate) fn from_authority(
+        authority: &str,
+        base: String,
+        roots: ferrox_core::tls::Anchors,
+    ) -> Option<Self> {
+        let (host, port) = match authority.strip_prefix('[') {
             Some(rest) => {
                 let (host, after) = rest.split_once(']')?;
                 let port = match after {
@@ -866,9 +931,9 @@ impl Endpoint {
                 };
                 (host, port)
             }
-            None => match hostport.rsplit_once(':') {
+            None => match authority.rsplit_once(':') {
                 Some((host, port)) => (host, port.parse().ok()?),
-                None => (hostport, 443),
+                None => (authority, 443),
             },
         };
         if host.is_empty() {
@@ -877,7 +942,7 @@ impl Endpoint {
         Some(Self {
             host: host.to_owned(),
             port,
-            base: path.to_owned(),
+            base,
             // An origin that already is an address is read here, once, so an ask does not build the name and ask the resolver what it means.
             address: edge_peer(host, port),
             roots,
@@ -948,16 +1013,22 @@ impl Endpoint {
             return Cow::Borrowed(header);
         }
         if self.host.contains(':') {
-            return Cow::Owned(if self.port == 443 {
-                format!("[{}]", self.host)
-            } else {
-                format!("[{}]:{}", self.host, self.port)
-            });
+            let mut out = String::with_capacity(self.host.len() + 8);
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+            if self.port != 443 {
+                push_port(&mut out, self.port);
+            }
+            return Cow::Owned(out);
         }
         if self.port == 443 {
             Cow::Borrowed(&self.host)
         } else {
-            Cow::Owned(format!("{}:{}", self.host, self.port))
+            let mut out = String::with_capacity(self.host.len() + 6);
+            out.push_str(&self.host);
+            push_port(&mut out, self.port);
+            Cow::Owned(out)
         }
     }
 
@@ -968,7 +1039,10 @@ impl Endpoint {
         if base.is_empty() && path.is_empty() {
             "/".to_owned()
         } else {
-            format!("{base}{path}")
+            let mut url = String::with_capacity(base.len() + path.len());
+            url.push_str(base);
+            url.push_str(path);
+            url
         }
     }
 
@@ -1777,14 +1851,36 @@ fn is_padding(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}')
 }
 
+const fn identity_table() -> [u8; 256] {
+    let mut table = [0xff; 256];
+    let mut byte = 0u8;
+    loop {
+        if !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+            table[byte as usize] = if byte.is_ascii_uppercase() {
+                byte + 32
+            } else {
+                byte
+            };
+        }
+        if byte == u8::MAX {
+            break;
+        }
+        byte += 1;
+    }
+    table
+}
+
+static IDENTITY_TABLE: [u8; 256] = identity_table();
+
 /// The identity as `FxA` accepts it: padding removed wherever it sits, then lower-cased to the form the stretch salt and the login body must agree on.
 #[must_use]
 fn normalize_identity(email: &str) -> String {
     if email.is_ascii() {
         let mut out = String::with_capacity(email.len());
         for byte in email.bytes() {
-            if !char::from(byte).is_whitespace() {
-                out.push(char::from(byte.to_ascii_lowercase()));
+            let mapped = IDENTITY_TABLE[usize::from(byte)];
+            if mapped != 0xff {
+                out.push(char::from(mapped));
             }
         }
         return out;
@@ -1799,7 +1895,35 @@ fn normalize_identity(email: &str) -> String {
 /// The two-factor code with its padding removed but its case untouched: only the digits reach the edge.
 #[must_use]
 fn sanitize_code(code: &str) -> String {
+    if code.is_ascii() {
+        if !code.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return code.to_owned();
+        }
+        let mut out = String::with_capacity(code.len());
+        for byte in code.bytes() {
+            if !byte.is_ascii_whitespace() {
+                out.push(char::from(byte));
+            }
+        }
+        return out;
+    }
     code.chars().filter(|c| !is_padding(*c)).collect()
+}
+
+fn push_port(out: &mut String, port: u16) {
+    out.push(':');
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    let mut left = port;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + u8::try_from(left % 10).unwrap_or(0);
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or(""));
 }
 
 /// The Firefox Accounts hosts a password may be sent to: the OAuth origin today, the API origin the older client used, and each as the other's fallback.
@@ -5146,5 +5270,328 @@ mod reply_fields {
             body: br#"{"access_token" : "granted"}"#.to_vec(),
         };
         assert_eq!(reply.field("access_token").as_deref(), Some("granted"));
+    }
+}
+
+#[cfg(test)]
+mod math_order_cost {
+    use super::*;
+    use std::hint::black_box;
+
+    fn old_sanitize_code(code: &str) -> String {
+        code.chars().filter(|c| !super::is_padding(*c)).collect()
+    }
+
+    fn old_normalize_identity(email: &str) -> String {
+        if email.is_ascii() {
+            let mut out = String::with_capacity(email.len());
+            for byte in email.bytes() {
+                if !char::from(byte).is_whitespace() {
+                    out.push(char::from(byte.to_ascii_lowercase()));
+                }
+            }
+            return out;
+        }
+        email
+            .chars()
+            .filter(|c| !super::is_padding(*c))
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    fn old_chunk_size(line: &str) -> Result<usize, Failure> {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let size = text.split_once(';').map_or(text, |(size, _)| size);
+        usize::from_str_radix(size.trim(), 16).map_err(|_| Failure::Frame)
+    }
+
+    fn old_status_code(line: &str) -> Option<u16> {
+        let mut parts = line.split(' ');
+        let version = parts.next()?;
+        let code = parts.next()?;
+        (version.starts_with("HTTP/1.") && code.len() == 3)
+            .then(|| code.parse::<u16>().ok())
+            .flatten()
+    }
+
+    fn old_url(endpoint: &Endpoint, path: &str) -> String {
+        let base = endpoint.base.trim_end_matches('/');
+        if base.is_empty() && path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{base}{path}")
+        }
+    }
+
+    fn old_host_header(endpoint: &Endpoint) -> Cow<'_, str> {
+        if let Some(header) = &endpoint.host_header {
+            return Cow::Borrowed(header);
+        }
+        if endpoint.host.contains(':') {
+            return Cow::Owned(if endpoint.port == 443 {
+                format!("[{}]", endpoint.host)
+            } else {
+                format!("[{}]:{}", endpoint.host, endpoint.port)
+            });
+        }
+        if endpoint.port == 443 {
+            Cow::Borrowed(&endpoint.host)
+        } else {
+            Cow::Owned(format!("{}:{}", endpoint.host, endpoint.port))
+        }
+    }
+
+    fn long_code() -> String {
+        let mut code = String::new();
+        for _ in 0..2048 {
+            code.push_str(" 42\t42\n");
+        }
+        code
+    }
+
+    fn long_code_plain() -> String {
+        let mut code = String::new();
+        for _ in 0..4096 {
+            code.push('4');
+        }
+        code
+    }
+
+    fn long_email() -> String {
+        let mut email = String::new();
+        for _ in 0..512 {
+            email.push_str(" User Name@Example.COM\t");
+        }
+        email
+    }
+
+    fn chunk_line() -> &'static str {
+        "1a2b3c4d5e6f;ext=value\r\n"
+    }
+
+    fn stat_line() -> &'static str {
+        "HTTP/1.1 204 No Content With A Long Enough Reason Phrase To Walk"
+    }
+
+    fn endpoint() -> Endpoint {
+        let mut base = String::from("/oauth");
+        for _ in 0..512 {
+            base.push_str("/segment");
+        }
+        Endpoint::parse(
+            &format!("https://accounts.firefox.com{base}"),
+            Vec::new().into(),
+        )
+        .expect("endpoint")
+    }
+
+    fn port_endpoint() -> Endpoint {
+        let mut host = String::from("relay");
+        for _ in 0..64 {
+            host.push_str(".example");
+        }
+        Endpoint::parse(&format!("https://{host}:8443/"), Vec::new().into()).expect("endpoint")
+    }
+
+    fn url_path() -> String {
+        let mut path = String::from("/token?");
+        for _ in 0..512 {
+            path.push_str("scope=profile&");
+        }
+        path
+    }
+
+    #[inline(never)]
+    fn code_fast(rounds: usize) -> usize {
+        let code = long_code();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn code_old(rounds: usize) -> usize {
+        let code = long_code();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn plain_fast(rounds: usize) -> usize {
+        let code = long_code_plain();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn plain_old(rounds: usize) -> usize {
+        let code = long_code_plain();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_sanitize_code(black_box(code.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn identity_fast(rounds: usize) -> usize {
+        let email = long_email();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::normalize_identity(black_box(email.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn identity_old(rounds: usize) -> usize {
+        let email = long_email();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_normalize_identity(black_box(email.as_str())).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_fast(rounds: usize) -> usize {
+        let line = chunk_line();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::chunk_size(black_box(line)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn chunk_old(rounds: usize) -> usize {
+        let line = chunk_line();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_chunk_size(black_box(line)).unwrap_or(0));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn host_fast(rounds: usize) -> usize {
+        let endpoint = port_endpoint();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(endpoint.host_header().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn host_old(rounds: usize) -> usize {
+        let endpoint = port_endpoint();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_host_header(&endpoint).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_fast(rounds: usize) -> usize {
+        let line = stat_line();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::status_code(black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_old(rounds: usize) -> usize {
+        let line = stat_line();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_status_code(black_box(line)).unwrap_or(0) as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn url_fast(rounds: usize) -> usize {
+        let endpoint = endpoint();
+        let mut path = url_path();
+        path.replace_range(..1, "!");
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(black_box(endpoint.url(black_box(path.as_str())).len()));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn url_old(rounds: usize) -> usize {
+        let endpoint = endpoint();
+        let path = url_path();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(black_box(
+                old_url(&endpoint, black_box(path.as_str())).len(),
+            ));
+        }
+        total
+    }
+
+    #[test]
+    fn the_code_sanitize_costs_the_ascii_fast_path() {
+        let code = long_code();
+        assert_eq!(super::sanitize_code(&code), old_sanitize_code(&code));
+        assert_eq!(code_fast(8), code_old(8));
+        let plain = long_code_plain();
+        assert_eq!(super::sanitize_code(&plain), old_sanitize_code(&plain));
+        assert_eq!(plain_fast(8), plain_old(8));
+    }
+
+    #[test]
+    fn the_identity_costs_the_whitespace_lookup() {
+        let email = long_email();
+        assert_eq!(
+            super::normalize_identity(&email),
+            old_normalize_identity(&email)
+        );
+        assert_eq!(identity_fast(8), identity_old(8));
+    }
+
+    #[test]
+    fn the_chunk_size_costs_the_radix_parse() {
+        let line = chunk_line();
+        assert_eq!(super::chunk_size(line), old_chunk_size(line));
+        assert_eq!(chunk_fast(4096), chunk_old(4096));
+    }
+
+    #[test]
+    fn the_host_header_costs_the_format() {
+        let endpoint = port_endpoint();
+        assert_eq!(endpoint.host_header(), old_host_header(&endpoint));
+        assert_eq!(host_fast(64), host_old(64));
+    }
+
+    #[test]
+    fn the_reply_status_costs_the_split() {
+        let line = stat_line();
+        assert_eq!(super::status_code(line), old_status_code(line));
+        assert_eq!(status_fast(1024), status_old(1024));
+    }
+
+    #[test]
+    fn the_endpoint_url_costs_the_capacity() {
+        let endpoint = endpoint();
+        let path = url_path();
+        assert_eq!(endpoint.url(&path), old_url(&endpoint, &path));
+        assert_eq!(url_fast(64), url_old(64));
     }
 }

@@ -5875,7 +5875,9 @@ fn percent_encode_query(value: &str, out: &mut String) {
             }
             b' ' => out.push('+'),
             _ => {
-                let _ = write!(out, "%{byte:02X}");
+                out.push('%');
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte >> 4)]));
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte & 0x0f)]));
             }
         }
     }
@@ -5977,7 +5979,6 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The JSON or CBOR handshake reply; an empty or malformed body leaves every field empty.
 fn parse_handshake(body: &[u8]) -> HandshakeState {
     let json = if body
         .iter()
@@ -8873,5 +8874,70 @@ mod percent_cost {
         assert_eq!(percent_fast(&plain, 4), percent_old(&plain, 4));
         let escaped = "a%20b%2Fc%3Dd".repeat(16);
         assert_eq!(percent_fast(&escaped, 4), percent_old(&escaped, 4));
+    }
+}
+
+#[cfg(test)]
+mod query_cost {
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+
+    fn old_percent_encode_query(value: &str, out: &mut String) {
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(char::from(byte));
+                }
+                b' ' => out.push('+'),
+                _ => {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+        }
+    }
+
+    fn long_query() -> String {
+        let mut query = String::new();
+        for _ in 0..128 {
+            query.push_str("a b/c%&=");
+        }
+        query
+    }
+
+    #[inline(never)]
+    fn query_fast(rounds: usize) -> usize {
+        let query = long_query();
+        let mut out = String::with_capacity(query.len() * 3);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            super::percent_encode_query(black_box(query.as_str()), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn query_old(rounds: usize) -> usize {
+        let query = long_query();
+        let mut out = String::with_capacity(query.len() * 3);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            old_percent_encode_query(black_box(query.as_str()), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_query_encode_costs_the_format() {
+        let query = long_query();
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::percent_encode_query(&query, &mut fast);
+        old_percent_encode_query(&query, &mut old);
+        assert_eq!(fast, old);
+        assert_eq!(query_fast(8), query_old(8));
     }
 }

@@ -286,17 +286,19 @@ fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &
     if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err("a URL cannot carry whitespace");
     }
-    let lower = raw.to_ascii_lowercase();
-    if let Some(scheme) = lower.find("://") {
-        let delimiter = lower.find(['/', '?']).unwrap_or(lower.len());
-        if scheme < delimiter && &lower[..scheme] != "https" {
+    if let Some(scheme) = raw.find("://") {
+        let delimiter = raw.find(['/', '?']).unwrap_or(raw.len());
+        if scheme < delimiter && !raw[..scheme].eq_ignore_ascii_case("https") {
             return Err("only https:// relays carry the account credentials");
         }
     }
     if raw.contains('#') {
         return Err("a URL cannot carry a fragment");
     }
-    let body = if lower.starts_with("https://") {
+    let body = if raw
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
         &raw[8..]
     } else {
         raw
@@ -308,22 +310,18 @@ fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &
     if authority.is_empty() || authority.contains('@') {
         return Err("the URL needs a host and no user information");
     }
-    let url = if rest.starts_with('/') {
-        format!("https://{body}")
-    } else if rest.is_empty() {
-        format!("https://{authority}")
-    } else {
-        format!("https://{authority}/{rest}")
-    };
     let base = if rest.starts_with('/') {
         rest.to_owned()
     } else if rest.is_empty() {
         String::new()
     } else {
-        format!("/{rest}")
+        let mut base = String::with_capacity(rest.len() + 1);
+        base.push('/');
+        base.push_str(rest);
+        base
     };
-    let mut endpoint = Endpoint::parse(&url, roots.clone()).ok_or("the URL is not an origin")?;
-    endpoint.base = base;
+    let endpoint = Endpoint::from_authority(authority, base, roots.clone())
+        .ok_or("the URL is not an origin")?;
     if endpoint.port == 0 {
         return Err("port 0 is not a relay");
     }
@@ -332,8 +330,24 @@ fn candidate(raw: &str, roots: &ferrox_core::tls::Anchors) -> Result<Endpoint, &
 
 /// Percent-encode the target so the worker's `url` query parameter reads it back whole.
 fn encode_into(text: &str, out: &mut String) {
+    const fn unreserved() -> [bool; 256] {
+        let mut table = [false; 256];
+        let mut byte = 0u8;
+        loop {
+            table[byte as usize] = matches!(
+                byte,
+                b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~'
+            );
+            if byte == u8::MAX {
+                break;
+            }
+            byte += 1;
+        }
+        table
+    }
+    const UNRESERVED: [bool; 256] = unreserved();
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+        if UNRESERVED[usize::from(byte)] {
             out.push(char::from(byte));
         } else {
             out.push('%');
@@ -585,5 +599,175 @@ mod tests {
             request_path(&endpoint, "https://vpn.mozilla.org/api/v1/fpn/token"),
             "/worker?token=x&url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order_cost {
+    use super::*;
+    use std::hint::black_box;
+
+    fn roots() -> ferrox_core::tls::Anchors {
+        Vec::new().into()
+    }
+
+    fn old_candidate(
+        raw: &str,
+        roots: &ferrox_core::tls::Anchors,
+    ) -> Result<Endpoint, &'static str> {
+        let raw = raw.trim();
+        if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err("a URL cannot carry whitespace");
+        }
+        let lower = raw.to_ascii_lowercase();
+        if let Some(scheme) = lower.find("://") {
+            let delimiter = lower.find(['/', '?']).unwrap_or(lower.len());
+            if scheme < delimiter && &lower[..scheme] != "https" {
+                return Err("only https:// relays carry the account credentials");
+            }
+        }
+        if raw.contains('#') {
+            return Err("a URL cannot carry a fragment");
+        }
+        let body = if lower.starts_with("https://") {
+            &raw[8..]
+        } else {
+            raw
+        };
+        let end = body.find(['/', '?']).unwrap_or(body.len());
+        let authority = &body[..end];
+        let rest = &body[end..];
+        if authority.is_empty() || authority.contains('@') {
+            return Err("the URL needs a host and no user information");
+        }
+        let url = if rest.starts_with('/') {
+            format!("https://{body}")
+        } else if rest.is_empty() {
+            format!("https://{authority}")
+        } else {
+            format!("https://{authority}/{rest}")
+        };
+        let base = if rest.starts_with('/') {
+            rest.to_owned()
+        } else if rest.is_empty() {
+            String::new()
+        } else {
+            format!("/{rest}")
+        };
+        let mut endpoint =
+            Endpoint::parse(&url, roots.clone()).ok_or("the URL is not an origin")?;
+        endpoint.base = base;
+        if endpoint.port == 0 {
+            return Err("port 0 is not a relay");
+        }
+        Ok(endpoint)
+    }
+
+    fn old_encode_into(text: &str, out: &mut String) {
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(byte));
+            } else {
+                out.push('%');
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte >> 4)]));
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte & 0x0f)]));
+            }
+        }
+    }
+
+    fn long_url() -> String {
+        let mut url = String::from("https://relay.example/worker?token=abc&url=x");
+        for _ in 0..128 {
+            url.push_str("/segment");
+        }
+        url
+    }
+
+    fn long_target() -> String {
+        let mut target = String::from("https://vpn.mozilla.org/api/v1/fpn/token?q=");
+        for _ in 0..160 {
+            target.push_str("a b/c%");
+        }
+        target
+    }
+
+    #[inline(never)]
+    fn candidate_fast(rounds: usize) -> usize {
+        let roots = roots();
+        let raw = long_url();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let endpoint = super::candidate(black_box(raw.as_str()), &roots).expect("candidate");
+            total = total
+                .wrapping_add(endpoint.host.len())
+                .wrapping_add(endpoint.base.len())
+                .wrapping_add(usize::from(endpoint.port));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn candidate_old(rounds: usize) -> usize {
+        let roots = roots();
+        let raw = long_url();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let endpoint = old_candidate(black_box(raw.as_str()), &roots).expect("old candidate");
+            total = total
+                .wrapping_add(endpoint.host.len())
+                .wrapping_add(endpoint.base.len())
+                .wrapping_add(usize::from(endpoint.port));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn encode_fast(rounds: usize) -> usize {
+        let text = long_target();
+        let mut out = String::with_capacity(text.len() * 3);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            super::encode_into(black_box(text.as_str()), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn encode_old(rounds: usize) -> usize {
+        let text = long_target();
+        let mut out = String::with_capacity(text.len() * 3);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            old_encode_into(black_box(text.as_str()), &mut out);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_relay_candidate_costs_the_lowercase() {
+        let roots = roots();
+        let raw = long_url();
+        let fast = super::candidate(&raw, &roots).expect("candidate");
+        let old = old_candidate(&raw, &roots).expect("old candidate");
+        assert_eq!(
+            (&fast.host, fast.port, &fast.base),
+            (&old.host, old.port, &old.base)
+        );
+        assert_eq!(candidate_fast(128), candidate_old(128));
+    }
+
+    #[test]
+    fn the_target_encode_costs_the_table() {
+        let text = long_target();
+        let mut fast = String::new();
+        let mut old = String::new();
+        super::encode_into(&text, &mut fast);
+        old_encode_into(&text, &mut old);
+        assert_eq!(fast, old);
+        assert_eq!(encode_fast(64), encode_old(64));
     }
 }
