@@ -1558,25 +1558,61 @@ fn fqdn(name: &str) -> String {
     if name.ends_with('.') {
         name.to_owned()
     } else {
-        format!("{name}.")
+        let mut out = String::with_capacity(name.len() + 1);
+        out.push_str(name);
+        out.push('.');
+        out
     }
 }
 
 fn parse_strategy(text: Option<&str>) -> Strategy {
-    match text.map(str::to_ascii_lowercase).as_deref() {
-        Some(
-            "useip4" | "useipv4" | "use_ip4" | "use_ipv4" | "use_ip_v4" | "use-ip4" | "use-ipv4"
-            | "use-ip-v4",
-        ) => Strategy::V4,
-        Some(
-            "useip6" | "useipv6" | "use_ip6" | "use_ipv6" | "use_ip_v6" | "use-ip6" | "use-ipv6"
-            | "use-ip-v6",
-        ) => Strategy::V6,
-        Some("usesys" | "usesystem" | "use_sys" | "use_system" | "use-sys" | "use-system") => {
-            Strategy::System
-        }
-        _ => Strategy::Both,
+    let Some(text) = text else {
+        return Strategy::Both;
+    };
+    if [
+        "useip4",
+        "useipv4",
+        "use_ip4",
+        "use_ipv4",
+        "use_ip_v4",
+        "use-ip4",
+        "use-ipv4",
+        "use-ip-v4",
+    ]
+    .iter()
+    .any(|name| text.eq_ignore_ascii_case(name))
+    {
+        return Strategy::V4;
     }
+    if [
+        "useip6",
+        "useipv6",
+        "use_ip6",
+        "use_ipv6",
+        "use_ip_v6",
+        "use-ip6",
+        "use-ipv6",
+        "use-ip-v6",
+    ]
+    .iter()
+    .any(|name| text.eq_ignore_ascii_case(name))
+    {
+        return Strategy::V6;
+    }
+    if [
+        "usesys",
+        "usesystem",
+        "use_sys",
+        "use_system",
+        "use-sys",
+        "use-system",
+    ]
+    .iter()
+    .any(|name| text.eq_ignore_ascii_case(name))
+    {
+        return Strategy::System;
+    }
+    Strategy::Both
 }
 
 fn flag(dns: &Json, key: &str) -> bool {
@@ -3669,5 +3705,97 @@ mod math_more_cost {
     fn the_doh_padding_draws_once_per_buffer() {
         assert!(padding_fast(64) >= 6400);
         assert!(padding_old(64) >= 6400);
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    fn old_fqdn(name: &str) -> String {
+        if name.ends_with('.') {
+            name.to_owned()
+        } else {
+            format!("{name}.")
+        }
+    }
+
+    fn old_parse_strategy(text: Option<&str>) -> super::Strategy {
+        match text.map(str::to_ascii_lowercase).as_deref() {
+            Some(
+                "useip4" | "useipv4" | "use_ip4" | "use_ipv4" | "use_ip_v4" | "use-ip4"
+                | "use-ipv4" | "use-ip-v4",
+            ) => super::Strategy::V4,
+            Some(
+                "useip6" | "useipv6" | "use_ip6" | "use_ipv6" | "use_ip_v6" | "use-ip6"
+                | "use-ipv6" | "use-ip-v6",
+            ) => super::Strategy::V6,
+            Some("usesys" | "usesystem" | "use_sys" | "use_system" | "use-sys" | "use-system") => {
+                super::Strategy::System
+            }
+            _ => super::Strategy::Both,
+        }
+    }
+
+    fn strategy_tag(strategy: super::Strategy) -> usize {
+        match strategy {
+            super::Strategy::Both => 0,
+            super::Strategy::V4 => 1,
+            super::Strategy::V6 => 2,
+            super::Strategy::System => 3,
+        }
+    }
+
+    #[inline(never)]
+    fn fqdn_fast(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::fqdn(std::hint::black_box(name)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn fqdn_old(name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_fqdn(std::hint::black_box(name)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn strategy_fast(text: Option<&str>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                strategy_tag(super::parse_strategy(std::hint::black_box(text))).wrapping_add(total);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn strategy_old(text: Option<&str>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                strategy_tag(old_parse_strategy(std::hint::black_box(text))).wrapping_add(total);
+        }
+        total
+    }
+
+    #[test]
+    fn the_dns_query_name_costs_one_string() {
+        let name = "example.org";
+        assert_eq!(fqdn_fast(name, 4), fqdn_old(name, 4));
+        assert_eq!(super::fqdn(name), old_fqdn(name));
+    }
+
+    #[test]
+    fn the_dns_strategy_costs_no_fold() {
+        let text = Some("UseIPv4");
+        assert_eq!(strategy_fast(text, 4), strategy_old(text, 4));
+        assert_eq!(
+            strategy_tag(super::parse_strategy(text)),
+            strategy_tag(old_parse_strategy(text))
+        );
     }
 }

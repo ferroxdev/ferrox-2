@@ -937,21 +937,31 @@ fn hex_bytes(text: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(text.len() / 2);
     for pair in text.as_bytes().as_chunks::<2>().0 {
-        let high = hex_digit(pair[0])?;
-        let low = hex_digit(pair[1])?;
+        let high = HEX_NIBBLE[usize::from(pair[0])];
+        let low = HEX_NIBBLE[usize::from(pair[1])];
+        if high == 0xff || low == 0xff {
+            return None;
+        }
         out.push((high << 4) | low);
     }
     Some(out)
 }
 
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+const HEX_NIBBLE: [u8; 256] = {
+    let mut table = [0xff; 256];
+    let mut digit = 0;
+    while digit < 10 {
+        table[b'0' as usize + digit] = digit as u8;
+        digit += 1;
     }
-}
+    let mut letter = 0;
+    while letter < 6 {
+        table[b'a' as usize + letter] = 10 + letter as u8;
+        table[b'A' as usize + letter] = 10 + letter as u8;
+        letter += 1;
+    }
+    table
+};
 
 fn client_offer_request(
     destination: &Destination,
@@ -1358,7 +1368,20 @@ fn put_uvarint(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&bytes[..len]);
 }
 
-fn put_uvarint_into(out: &mut [u8], mut value: u64) -> usize {
+fn put_uvarint_into(out: &mut [u8], value: u64) -> usize {
+    if value < 0x80 {
+        out[0] = value as u8;
+        return 1;
+    }
+    if value < 0x4000 {
+        out[0] = value as u8 | 0x80;
+        out[1] = (value >> 7) as u8;
+        return 2;
+    }
+    put_uvarint_into_long(out, value)
+}
+
+fn put_uvarint_into_long(out: &mut [u8], mut value: u64) -> usize {
     let mut at = 0;
     while value >= 0x80 {
         out[at] = (value as u8) | 0x80;
@@ -2579,5 +2602,121 @@ mod tests {
         assert!(validate_offer_version(&offer, false).is_err());
         offer.limited = true;
         assert!(validate_offer_version(&offer, false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    fn old_hex_digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn old_hex_bytes(text: &str) -> Option<Vec<u8>> {
+        if !text.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(text.len() / 2);
+        for pair in text.as_bytes().as_chunks::<2>().0 {
+            let high = old_hex_digit(pair[0])?;
+            let low = old_hex_digit(pair[1])?;
+            out.push((high << 4) | low);
+        }
+        Some(out)
+    }
+
+    fn old_put_uvarint_into(out: &mut [u8], mut value: u64) -> usize {
+        let mut at = 0;
+        while value >= 0x80 {
+            out[at] = (value as u8) | 0x80;
+            value >>= 7;
+            at += 1;
+        }
+        out[at] = value as u8;
+        at + 1
+    }
+
+    #[inline(never)]
+    fn hex_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::hex_bytes(std::hint::black_box(text))
+                    .expect("hex")
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hex_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_hex_bytes(std::hint::black_box(text))
+                    .expect("hex")
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn put_fast(value: u64, rounds: usize) -> usize {
+        let mut out = [0u8; 10];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::put_uvarint_into(
+                &mut out,
+                std::hint::black_box(value),
+            ));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn put_old(value: u64, rounds: usize) -> usize {
+        let mut out = [0u8; 10];
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_put_uvarint_into(&mut out, std::hint::black_box(value)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_broker_hex_costs_the_table() {
+        let text = "00112233445566778899aabbccddeeff";
+        assert_eq!(hex_fast(text, 4), hex_old(text, 4));
+        assert_eq!(super::hex_bytes(text), old_hex_bytes(text));
+    }
+
+    #[test]
+    fn the_broker_varint_costs_the_short_form() {
+        let value = 0x7f;
+        assert_eq!(put_fast(value, 4), put_old(value, 4));
+        let mut fast = [0u8; 10];
+        let mut old = [0u8; 10];
+        let fast_len = super::put_uvarint_into(&mut fast, value);
+        let old_len = old_put_uvarint_into(&mut old, value);
+        assert_eq!(fast_len, old_len);
+        assert_eq!(fast, old);
+    }
+
+    #[test]
+    fn the_broker_varint_costs_the_two_byte_form() {
+        let value = 0x3fff;
+        assert_eq!(put_fast(value, 4), put_old(value, 4));
+        let mut fast = [0u8; 10];
+        let mut old = [0u8; 10];
+        let fast_len = super::put_uvarint_into(&mut fast, value);
+        let old_len = old_put_uvarint_into(&mut old, value);
+        assert_eq!(fast_len, old_len);
+        assert_eq!(fast, old);
     }
 }
