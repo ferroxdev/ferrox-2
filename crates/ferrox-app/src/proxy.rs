@@ -17963,22 +17963,22 @@ pub(crate) fn with_system_fallback(
         }
         return global_first(merged);
     }
-    if is_public_hostname(host) && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip())) {
-        if let Some(resolver) = crate::dnsapp::installed() {
-            if let Some((ips, _)) = resolver.lookup_local(host) {
-                let mut merged = ranked;
-                for addr in global_first(
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect(),
-                ) {
-                    if !merged.contains(&addr) {
-                        merged.push(addr);
-                    }
-                }
-                return global_first(merged);
+    if is_public_hostname(host)
+        && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && let Some(resolver) = crate::dnsapp::installed()
+        && let Some((ips, _)) = resolver.lookup_local(host)
+    {
+        let mut merged = ranked;
+        for addr in global_first(
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        ) {
+            if !merged.contains(&addr) {
+                merged.push(addr);
             }
         }
+        return global_first(merged);
     }
     ranked
 }

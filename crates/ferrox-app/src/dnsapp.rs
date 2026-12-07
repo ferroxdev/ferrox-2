@@ -670,14 +670,14 @@ impl Resolver {
             {
                 Some((ips, ttl))
             }
-            other => self.doh_bootstrap(name).or(other),
+            other => Self::doh_bootstrap(name).or(other),
         }
     }
 
-    fn doh_bootstrap(&self, name: &str) -> Option<(Vec<IpAddr>, u32)> {
+    fn doh_bootstrap(name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let mut ips: Vec<IpAddr> = Vec::new();
         let mut ttl = u32::MAX;
-        for host in ["1.1.1.1", "8.8.8.8", "9.9.9.9"] {
+        for host in ["1.1.1.1", "8.8.8.8"] {
             for family in [Family::A, Family::Aaaa] {
                 let qname = fqdn(name);
                 let Some(query) = build_query(0, qname.as_bytes(), family.qtype(), None) else {
