@@ -298,7 +298,7 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
           QUEUES: ${{ inputs.queues }}
           VARIANTS: ${{ inputs.raw_variants }}
-        run: sudo -E sh scripts/tun-raw-bench.sh
+        run: sudo -E bash scripts/tun-raw-bench.sh
 
       - name: summary
         if: always()

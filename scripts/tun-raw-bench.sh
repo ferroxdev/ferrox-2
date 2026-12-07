@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # Raw TUN device benchmark: a forwarder between two TUN devices, with iperf3
 # crossing it. This isolates the device layer (open/read/write, offload,
 # multi-queue) from any tun2socks stack. Run as root in CI; it creates two

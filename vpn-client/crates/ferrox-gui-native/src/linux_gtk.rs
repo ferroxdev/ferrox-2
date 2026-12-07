@@ -443,6 +443,13 @@ fn build_ui(app: &Application, state: &Shared) {
 
     let stack = Stack::new();
     stack.set_transition_type(gtk4::StackTransitionType::SlideLeftRight);
+    {
+        let state = Rc::clone(state);
+        stack.connect_visible_child_name_notify(move |stack| {
+            let detail = stack.visible_child_name().as_deref() == Some("traffic");
+            state.borrow().send(Command::SetStatsDetail(detail));
+        });
+    }
     let sidebar = StackSidebar::new();
     sidebar.set_stack(&stack);
 
@@ -1536,8 +1543,10 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
     page.append(&foxy_row);
     let foxy_buttons = GtkBox::new(Orientation::Horizontal, 8);
     let save_account = Button::with_label("Save account");
+    let connect_account = Button::with_label("Connect");
     let use_link = Button::with_label("Use copied link");
     foxy_buttons.append(&save_account);
+    foxy_buttons.append(&connect_account);
     foxy_buttons.append(&use_link);
     page.append(&foxy_buttons);
     {
@@ -1553,6 +1562,21 @@ fn lanes_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, LanesWidg
             state
                 .borrow()
                 .send(Command::SaveFoxyAccount(Box::new(account)));
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        let email = foxy_email.clone();
+        let password = foxy_password.clone();
+        connect_account.connect_clicked(move |_| {
+            let account = FoxyAccount {
+                email: email.text().to_string(),
+                password: password.text().to_string(),
+            };
+            password.set_text("");
+            state
+                .borrow()
+                .send(Command::ConnectFoxy(Box::new(account)));
         });
     }
     {
