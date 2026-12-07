@@ -202,6 +202,7 @@ fn sink_slot() -> MutexGuard<'static, Option<SinkWorker>> {
 }
 
 /// Wait until every queued line has reached the sink; tests read the file back.
+#[cfg(test)]
 pub(crate) fn flush() {
     let (ack_tx, ack_rx) = mpsc::channel();
     let slot = sink_slot();
