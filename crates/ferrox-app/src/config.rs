@@ -1811,7 +1811,7 @@ pub(crate) fn kcp_config(settings: Option<&Json>) -> Option<ferrox_core::kcp::Co
         "max_sending_window",
         base.max_sending_window,
     )?;
-    if !(21..=65_535).contains(&mtu)
+    if !(21..=65_527).contains(&mtu)
         || !(10..=1000).contains(&tti)
         || cwnd_multiplier < 1
         || max_sending_window / mtu == 0
@@ -2401,6 +2401,11 @@ fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
     config.noise = chain.noise;
     config.filters = chain.filters;
     config.hop = chain.hop;
+    if config.validate_shape().is_err() {
+        return Carrier::Unknown {
+            network: network.to_owned(),
+        };
+    }
     Carrier::Kcp(config)
 }
 
@@ -4366,13 +4371,25 @@ mod tests {
     }
 
     #[test]
-    fn an_mtu_above_the_u16_payload_ceiling_is_refused() {
+    fn an_mtu_above_the_udp_payload_ceiling_is_refused() {
         let settings =
-            crate::json::parse(r#"{"kcpSettings":{"mtu":70000,"maxSendingWindow":70000}}"#)
+            crate::json::parse(r#"{"kcpSettings":{"mtu":65528,"maxSendingWindow":70000}}"#)
                 .expect("parses");
         assert!(
             kcp_config(Some(&settings)).is_none(),
-            "an MTU whose payload cannot fit the u16 length field was accepted"
+            "an MTU whose payload cannot fit any UDP datagram was accepted"
+        );
+    }
+
+    #[test]
+    fn a_masked_mtu_past_the_mask_buffer_is_refused() {
+        let settings = crate::json::parse(
+            r#"{"network":"kcp","kcpSettings":{"mtu":5000},"finalmask":{"udp":[{"type":"mkcp-legacy","settings":{"value":"pw"}}]}}"#,
+        )
+        .expect("parses");
+        assert!(
+            matches!(stream_carrier(Some(&settings)), Carrier::Unknown { .. }),
+            "a masked MTU the encoder cannot wrap was accepted and would drop every full segment"
         );
     }
 

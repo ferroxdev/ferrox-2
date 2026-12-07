@@ -306,7 +306,7 @@ impl UdpFlow {
             .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.ended.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.ended.swap(true, std::sync::atomic::Ordering::Relaxed) {
             self.carrier
                 .frame(self.id, mux::Status::End, 0, None, None, &[]);
         }
@@ -1370,6 +1370,7 @@ mod tests {
         let manager = Manager::with_idle(cap, lifetime, idle, move || {
             let (mine, peer) = UnixStream::pair().ok()?;
             let read = mine.try_clone().ok()?;
+            let close = mine.try_clone().ok()?;
             // The peer only has to stay open and drain, so a full socket buffer never parks a writer.
             let mut sink = peer.try_clone().ok()?;
             std::thread::spawn(move || std::io::copy(&mut sink, &mut std::io::sink()));
@@ -1377,7 +1378,9 @@ mod tests {
             Some(Uplink {
                 read: Box::new(read),
                 write: Box::new(mine),
-                close: Arc::new(|| {}),
+                close: Arc::new(move || {
+                    let _ = close.shutdown(std::net::Shutdown::Both);
+                }),
             })
         });
         (manager, peers)
@@ -1404,6 +1407,14 @@ mod tests {
     }
 
     #[test]
+    fn a_tcp_flow_refuses_a_send_after_end_upload() {
+        let (manager, _peers) = pooled(4, LIFETIME);
+        let flow = manager.dial(&target()).expect("a flow");
+        flow.end_upload();
+        assert!(!flow.send(b"late"), "an ended flow writes no Keep");
+    }
+
+    #[test]
     fn a_lifetime_retires_the_carrier_once_its_sessions_are_opened() {
         let (manager, _peers) = pooled(128, 3);
         let _flows: Vec<_> = (0..3)
@@ -1422,7 +1433,7 @@ mod tests {
     fn an_idle_carrier_retires_after_one_window() {
         assert_eq!(IDLE, Duration::from_secs(16), "the reference's tick");
         let idle = Duration::from_millis(50);
-        let (manager, _peers) = pooled_with_idle(4, LIFETIME, idle);
+        let (manager, peers) = pooled_with_idle(4, LIFETIME, idle);
         let flow = manager.dial(&target()).expect("a flow");
         std::thread::sleep(idle * 3);
         assert_eq!(manager.carrier_count(), 1, "a live flow keeps its carrier");
@@ -1432,6 +1443,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(manager.carrier_count(), 0, "the idle carrier retired");
+        let mut peer = peers
+            .lock()
+            .expect("the peer list")
+            .pop()
+            .expect("the retired carrier's peer");
+        peer.set_nonblocking(true).expect("a nonblocking peer");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut byte = [0u8; 64];
+        loop {
+            match peer.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("the peer did not observe EOF: {error}"),
+            }
+        }
         let _fresh = manager.dial(&target()).expect("a fresh carrier");
         assert_eq!(manager.carrier_count(), 1, "the next flow dials anew");
     }
@@ -1667,6 +1699,37 @@ mod tests {
             peers.lock().map_or(0, |peers| peers.len()),
             1,
             "the carrier's peer stays open so its demux does not retire"
+        );
+    }
+
+    #[test]
+    fn a_udp_close_writes_one_end() {
+        let seen: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let manager = Manager::with_idle(4, LIFETIME, IDLE, move || {
+            let (mine, _peer) = UnixStream::pair().ok()?;
+            let read = mine.try_clone().ok()?;
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(Recorder(Arc::clone(&sink))),
+                close: Arc::new(|| {}),
+            })
+        });
+        let deliver: Deliver = Arc::new(|_, _| {});
+        let flow = manager
+            .udp(&datagram(), None, b"first", &deliver)
+            .expect("a session");
+        let id = flow.id;
+        flow.close();
+        let written = frames(&seen.lock().expect("the recorded stream"));
+        assert_eq!(written.last(), Some(&(id, mux::Status::End)));
+        assert_eq!(
+            written
+                .iter()
+                .filter(|(_, status)| *status == mux::Status::End)
+                .count(),
+            1,
+            "close and drop write one End"
         );
     }
 

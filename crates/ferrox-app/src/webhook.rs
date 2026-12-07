@@ -64,6 +64,7 @@ pub(crate) struct Webhook {
     socket: Option<String>,
     headers: Vec<(String, String)>,
     deduplication: u32,
+    roots: ferrox_core::tls::Anchors,
     seen: Mutex<Seen>,
     in_flight: Mutex<InFlight>,
 }
@@ -150,6 +151,7 @@ pub(crate) fn parse(field: &Json) -> Result<Option<Arc<Webhook>>, String> {
         socket,
         headers,
         deduplication,
+        roots: crate::quic::system_roots(),
         seen: Mutex::new(Seen {
             emails: HashMap::new(),
             swept: Instant::now(),
@@ -168,7 +170,21 @@ fn split_socket(raw: &str) -> (String, Option<String>) {
     if !(raw.starts_with('@') || std::path::Path::new(raw).is_absolute()) {
         return (raw.to_owned(), None);
     }
-    match raw.find(":/") {
+    let mut from = 0;
+    let at = loop {
+        match raw[from..].find(":/") {
+            Some(offset) => {
+                let at = from + offset;
+                if at == 1 && raw.as_bytes()[0].is_ascii_alphabetic() {
+                    from = at + 2;
+                } else {
+                    break Some(at);
+                }
+            }
+            None => break None,
+        }
+    };
+    match at {
         Some(at) => (
             format!("http://localhost{}", &raw[at + 1..]),
             Some(raw[..at].to_owned()),
@@ -250,11 +266,11 @@ impl Webhook {
             return Mark::Ignore;
         }
         let ttl = Duration::from_secs(u64::from(self.deduplication));
-        let now = Instant::now();
         let mut seen = self
             .seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
         if now.duration_since(seen.swept) >= ttl {
             seen.emails
                 .retain(|_, (at, _)| now.duration_since(*at) < ttl);
@@ -341,7 +357,7 @@ impl Webhook {
                 let config = ferrox_core::tls::TlsConfig {
                     server_name: url.host.clone(),
                     alpn: Vec::new().into(),
-                    roots: crate::quic::system_roots(),
+                    roots: self.roots.clone(),
                     cert_pins: std::sync::Arc::default(),
                     verify_names: std::sync::Arc::default(),
                     pins: ferrox_core::foxy::pin::Pins::default(),
@@ -759,6 +775,9 @@ fn exchange_status(
                 .and_then(|code| std::str::from_utf8(code).ok())
                 .and_then(|code| code.parse::<u16>().ok())
                 .ok_or("the reply carries no status")?;
+            if !(100..=599).contains(&status) {
+                return Err(format!("the reply carries an invalid status {status}"));
+            }
             if (100..200).contains(&status) {
                 // An informational reply (103 Early Hints) is a whole head before the final one.
                 head.drain(..end);
@@ -1105,6 +1124,13 @@ mod tests {
                 ("/tmp/hook.sock".to_owned(), None)
             );
             assert_eq!(
+                split_socket(r"C:/tmp/hook.sock:/post"),
+                (
+                    "http://localhost/post".to_owned(),
+                    Some("C:/tmp/hook.sock".to_owned())
+                )
+            );
+            assert_eq!(
                 split_socket(r"C:\tmp\hook.sock:/post"),
                 (
                     "http://localhost/post".to_owned(),
@@ -1247,6 +1273,10 @@ mod tests {
             exchange_status(&mut valid, b"").expect("a status line"),
             (302, Some("/next".to_owned()))
         );
+        for code in ["099", "600"] {
+            let mut out = std::io::Cursor::new(format!("HTTP/1.1 {code} Odd\r\n\r\n").into_bytes());
+            assert!(exchange_status(&mut out, b"").is_err(), "{code}");
+        }
     }
 
     #[test]

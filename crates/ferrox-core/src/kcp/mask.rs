@@ -178,6 +178,12 @@ impl Mask {
                 )),
             });
         }
+        let prefix = entries.iter().try_fold(0usize, |total, entry| {
+            total.checked_add(entry.size()).ok_or(SpecError)
+        })?;
+        if prefix > usize::from(u16::MAX) {
+            return Err(SpecError);
+        }
         Ok(Self {
             entries: entries.into_boxed_slice(),
         })
@@ -274,6 +280,8 @@ pub struct Encoder {
     /// The datagram's fixed overhead beyond the framer's bytes: every gap
     /// plus every AES tag the chain will append.
     reserve: usize,
+    #[cfg(test)]
+    txid: Option<[u8; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -305,6 +313,8 @@ impl Encoder {
             counters,
             scratch: Vec::new(),
             reserve: off + tag_extra,
+            #[cfg(test)]
+            txid: None,
         }
     }
 
@@ -338,7 +348,16 @@ impl Encoder {
                         Fill::None => {}
                         Fill::DnsTxid => {
                             let mut two = [0u8; 2];
+                            #[cfg(test)]
+                            if let Some(id) = self.txid {
+                                two = id;
+                            }
+                            #[cfg(not(test))]
                             if getrandom::fill(&mut two).is_err() {
+                                return None; // never reuse the template's zero id
+                            }
+                            #[cfg(test)]
+                            if self.txid.is_none() && getrandom::fill(&mut two).is_err() {
                                 return None; // never reuse the template's zero id
                             }
                             gap[..2].copy_from_slice(&two);
@@ -773,16 +792,29 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_beyond_the_encoder_offset_is_refused() {
+        let specs: Vec<Spec> = (0..1_000)
+            .map(|_| Spec::HeaderDns {
+                domain: "a".repeat(63),
+            })
+            .collect();
+        assert_eq!(Mask::from_spec(&specs), Err(SpecError));
+    }
+
+    #[test]
     fn the_dns_transaction_id_moves_every_datagram() {
         let mask = Mask::from_spec(&[Spec::HeaderDns {
             domain: "www.baidu.com".to_owned(),
         }])
         .expect("builds");
         let mut enc = Encoder::new(&mask);
+        enc.txid = Some([0x12, 0x34]);
         let f1 = enc.encode(b"k").expect("encodes").to_vec();
+        enc.txid = Some([0xab, 0xcd]);
         let f2 = enc.encode(b"k").expect("encodes").to_vec();
         assert_eq!(&f1[2..], &f2[2..], "only the id may differ");
-        assert_ne!(&f1[..2], &f2[..2], "the id repeats within two frames");
+        assert_eq!(&f1[..2], &[0x12, 0x34], "the first draw is written");
+        assert_eq!(&f2[..2], &[0xab, 0xcd], "the second draw is written");
         assert_eq!(mask.decode_in_place(&mut f1.clone()).expect("skips"), b"k");
     }
 

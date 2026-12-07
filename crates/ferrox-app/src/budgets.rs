@@ -165,7 +165,10 @@ pub(crate) struct HandshakeCap(Option<std::time::Instant>);
 
 pub(crate) fn cap_handshake(remaining: Duration) -> HandshakeCap {
     let until = std::time::Instant::now() + remaining;
-    let previous = HANDSHAKE_CAP.with(|cell| cell.replace(Some(until)));
+    let previous = HANDSHAKE_CAP.with(|cell| {
+        let until = cell.get().map_or(until, |earlier| earlier.min(until));
+        cell.replace(Some(until))
+    });
     HandshakeCap(previous)
 }
 
@@ -224,15 +227,15 @@ pub(crate) fn carrier_probe() -> Duration {
     wait(Named::CarrierProbe)
 }
 
-/// Write every budget the config named; a name it did not write stays the constant above.
+/// Write every budget the config named; a name it did not write goes back to the constant above.
 pub(crate) fn apply_config(overrides: &crate::config::Budgets) {
     for (slot, value) in SLOTS.iter().zip(as_table(overrides)) {
-        if let Some(value) = value {
-            slot.store(
-                u64::try_from(value.as_millis()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-        }
+        slot.store(
+            value.map_or(0, |value| {
+                u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
+            }),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -372,6 +375,17 @@ mod tests {
         assert_eq!(handshake(), Duration::ZERO);
         drop(cap);
         assert_eq!(handshake(), full);
+    }
+
+    /// A longer inner cap cannot loosen the shorter outer one.
+    #[test]
+    fn a_nested_cap_keeps_the_earlier_deadline() {
+        let outer = cap_handshake(Duration::from_millis(50));
+        let inner = cap_handshake(Duration::from_secs(5));
+        assert!(handshake() <= Duration::from_millis(50));
+        drop(inner);
+        assert!(handshake() <= Duration::from_millis(50));
+        drop(outer);
     }
 
     /// A thread a test starts reads the table it armed, so a flow that runs off the test's own thread is still measured against the named wait.

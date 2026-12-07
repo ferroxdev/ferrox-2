@@ -15,6 +15,7 @@ use ferrox_core::tls::{TlsConfig, TlsProvider as _};
 
 use crate::httpupgrade::HEAD_LIMIT;
 use crate::masque::{self, AUTH_REALM, ServerSpec, Shared, deliver, withdrawn};
+use crate::masque_h2::Deadline;
 use crate::wg_stack::{Packet, UdpRoutes};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -31,6 +32,7 @@ struct Wire {
     pending: Vec<u8>,
     scanned: usize,
     closed: bool,
+    deadline: Deadline,
 }
 
 impl Wire {
@@ -54,9 +56,15 @@ impl Wire {
         }
     }
 
-    /// Write the whole buffer, marking the wire closed on failure.
+    /// Write the whole buffer under one total deadline, marking the wire closed on failure.
     fn send(&mut self, bytes: &[u8]) -> bool {
-        if self.closed || self.stream.write_all(bytes).is_err() {
+        if self.closed {
+            return false;
+        }
+        self.deadline.arm(Instant::now() + HANDSHAKE);
+        let sent = self.stream.write_all(bytes);
+        self.deadline.clear();
+        if sent.is_err() {
             self.closed = true;
             return false;
         }
@@ -86,6 +94,58 @@ fn absolute(path: &str) -> bool {
         let scheme = &path[..at];
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
+}
+
+/// The scheme and authority of an absolute request target.
+fn absolute_parts(path: &str) -> Option<(&str, &str)> {
+    if !absolute(path) {
+        return None;
+    }
+    let at = path.find("://")?;
+    let rest = &path[at + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some((&path[..at], &rest[..end]))
+}
+
+/// The authority of an absolute request target, if it carries one.
+fn absolute_authority(path: &str) -> Option<&str> {
+    absolute_parts(path).map(|(_, authority)| authority)
+}
+
+/// The host and effective port of an authority, defaulting a missing port.
+fn authority_parts(authority: &str, default: u16) -> (&str, u16) {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let host = &authority[..close + 2];
+        let port = rest[close + 1..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(default);
+        return (host, port);
+    }
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port.parse()
+    {
+        return (host, port);
+    }
+    (authority, default)
+}
+
+/// True when the absolute target and the configured authority name the same origin.
+fn same_authority(path: &str, authority: &str) -> bool {
+    let Some((scheme, uri)) = absolute_parts(path) else {
+        return true;
+    };
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let (uri_host, uri_port) = authority_parts(uri, default);
+    let (host, port) = authority_parts(authority, default);
+    uri_host.eq_ignore_ascii_case(host) && uri_port == port
 }
 
 /// The RFC 9484 §4.2 upgrade: an absolute URI, the authority, and the tokens.
@@ -137,13 +197,14 @@ fn refusal_proxy(status: u16) -> Vec<u8> {
 fn refusal_with(status: u16, proxy: bool) -> Vec<u8> {
     let reason = match status {
         401 => "Unauthorized",
+        407 => "Proxy Authentication Required",
         404 => "Not Found",
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
     let mut out =
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
-    if status == 401 {
+    if status == 401 || status == 407 {
         out.push_str(if proxy {
             "Proxy-Authenticate: "
         } else {
@@ -154,6 +215,17 @@ fn refusal_with(status: u16, proxy: bool) -> Vec<u8> {
     }
     out.push_str("\r\n");
     out.into_bytes()
+}
+
+/// Whether a 101 answer carries the connect-ip switch and none of the
+/// content fields RFC 9297 forbids on a capsule response.
+fn switching_response(text: &str) -> bool {
+    header_has(text, "connection", "upgrade")
+        && header_has(text, "upgrade", "connect-ip")
+        && capsules_ok(text)
+        && crate::proxy::header_value_in(text, "content-length").is_none()
+        && crate::proxy::header_value_in(text, "content-type").is_none()
+        && crate::proxy::header_value_in(text, "transfer-encoding").is_none()
 }
 
 /// True when a comma-separated header names the token in any case.
@@ -214,6 +286,12 @@ impl Client {
         mask: Option<&ferrox_core::finalmask::Chain>,
         sockopt: Option<&crate::sockopt::SocketOptions>,
     ) -> Result<Self, String> {
+        if !same_authority(path, authority) {
+            return Err(format!(
+                "the absolute request target names `{}`, not `{authority}`",
+                absolute_authority(path).unwrap_or_default()
+            ));
+        }
         let tcp = connect_edge(edge, sockopt)?;
         let _ = tcp.set_read_timeout(Some(HANDSHAKE));
         let _ = tcp.set_write_timeout(Some(HANDSHAKE));
@@ -239,6 +317,7 @@ impl Client {
                 pending: Vec::new(),
                 scanned: 0,
                 closed: false,
+                deadline: Deadline::default(),
             },
             capsules: Vec::new(),
             capsule_at: 0,
@@ -268,10 +347,7 @@ impl Client {
         if version != "HTTP/1.1" || status != 101 {
             return Err(format!("the edge answered {status}"));
         }
-        if !header_has(text, "connection", "upgrade")
-            || !header_has(text, "upgrade", "connect-ip")
-            || !capsules_ok(text)
-        {
+        if !switching_response(text) {
             return Err("the edge did not accept connect-ip".to_owned());
         }
         client.wire.pending.drain(..at);
@@ -468,12 +544,14 @@ pub(crate) fn serve(
     shared: Arc<Shared>,
     spec: Arc<ServerSpec>,
     stop: Option<Arc<AtomicBool>>,
+    deadline: Deadline,
 ) {
     let mut wire = Wire {
         stream: Box::new(stream),
         pending: Vec::new(),
         scanned: 0,
         closed: false,
+        deadline,
     };
     let Some(at) = wire.head(HANDSHAKE) else {
         return;
@@ -536,7 +614,7 @@ pub(crate) fn serve(
     };
     if !authorized {
         let answer = if udp {
-            refusal_proxy(401)
+            refusal_proxy(407)
         } else {
             refusal(401)
         };
@@ -746,6 +824,7 @@ mod tests {
             pending: Vec::new(),
             scanned: 0,
             closed: false,
+            deadline: Deadline::default(),
         };
         session.run(&mut wire);
         assert!(session.end, "a stopped session keeps serving");
@@ -760,6 +839,47 @@ mod tests {
         );
         let absolute = request("example.org", "HTTPS://example.org/ip", &[]);
         assert!(absolute.starts_with(b"GET HTTPS://example.org/ip HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn an_h1_switch_rejects_forbidden_content_fields() {
+        let good = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n\r\n";
+        assert!(switching_response(good));
+        let bad = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\nContent-Type: application/octet-stream\r\n\r\n";
+        assert!(!switching_response(bad));
+    }
+
+    #[test]
+    fn an_absolute_target_authority_is_exposed_for_matching() {
+        assert_eq!(
+            absolute_authority("HTTPS://Edge.Example:443/ip?x=1"),
+            Some("Edge.Example:443")
+        );
+        assert_eq!(absolute_authority("/.well-known/masque/ip/*/*/"), None);
+    }
+
+    #[test]
+    fn an_absolute_target_matches_its_authority_at_the_default_port() {
+        assert!(same_authority(
+            "https://Edge.Example:443/ip",
+            "edge.example"
+        ));
+        assert!(same_authority(
+            "https://Edge.Example/ip",
+            "edge.example:443"
+        ));
+        assert!(same_authority("http://edge.example:80/ip", "edge.example"));
+        assert!(same_authority("https://[::1]:443/ip", "[::1]"));
+        assert!(same_authority("https://[::1]/ip", "[::1]:443"));
+        assert!(same_authority(
+            "/.well-known/masque/ip/*/*/",
+            "edge.example"
+        ));
+        assert!(!same_authority(
+            "https://edge.example:8443/ip",
+            "edge.example"
+        ));
+        assert!(!same_authority("https://other.example/ip", "edge.example"));
     }
 
     #[test]
@@ -796,6 +916,7 @@ mod tests {
                 pending: Vec::new(),
                 scanned: 0,
                 closed: false,
+                deadline: Deadline::default(),
             },
             capsules: Vec::new(),
             capsule_at: 0,
@@ -932,6 +1053,7 @@ mod tests {
             masque::test_shared(),
             Arc::new(masque::test_spec()),
             None,
+            Deadline::default(),
         );
         let written = out
             .lock()
@@ -963,6 +1085,7 @@ mod tests {
             pending: Vec::new(),
             scanned: 0,
             closed: false,
+            deadline: Deadline::default(),
         };
         session.run(&mut wire);
         assert!(session.end, "the closed lane left the session running");

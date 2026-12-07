@@ -889,6 +889,7 @@ fn read_final_head(io: &mut dyn Read) -> Result<(Vec<u8>, usize, usize), String>
 /// just arrived, so a head that drips in is walked once rather than once per window, and it
 /// reaches the tree's one `\r\n\r\n` scan rather than a second byte-window loop.
 fn read_head(io: &mut dyn Read, head: &mut Vec<u8>, start: usize) -> Result<usize, String> {
+    const HEAD_MAX: usize = 65_536;
     let mut buf = [0u8; 4096];
     let mut scanned = start;
     loop {
@@ -896,8 +897,14 @@ fn read_head(io: &mut dyn Read, head: &mut Vec<u8>, start: usize) -> Result<usiz
         if let Some(at) = ferrox_core::foxy::head_end(&head[from..]) {
             let end = from + at + 4;
             if end > start {
+                if end > HEAD_MAX {
+                    return Err("the response head is over 64 KiB".to_owned());
+                }
                 return Ok(end);
             }
+        }
+        if head.len() > HEAD_MAX {
+            return Err("the response head is over 64 KiB".to_owned());
         }
         scanned = head.len();
         let read = io.read(&mut buf).map_err(|error| error.to_string())?;
@@ -905,9 +912,6 @@ fn read_head(io: &mut dyn Read, head: &mut Vec<u8>, start: usize) -> Result<usiz
             return Err("the peer closed before a response head".to_owned());
         }
         head.extend_from_slice(&buf[..read]);
-        if head.len() > 65_536 {
-            return Err("the response head is over 64 KiB".to_owned());
-        }
     }
 }
 
@@ -1192,6 +1196,44 @@ mod tests {
     }
 
     #[test]
+    fn a_head_under_the_cap_ignores_body_bytes_in_the_same_read() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        answer.resize(65_526, b'a');
+        answer.extend_from_slice(b"\r\n\r\n");
+        let end = answer.len();
+        answer.extend_from_slice(&[b'b'; 100]);
+        let mut head = Vec::new();
+        let at = read_head(
+            &mut Trickle {
+                bytes: &answer,
+                window: 3_000,
+            },
+            &mut head,
+            0,
+        )
+        .expect("the head ends under the cap");
+        assert_eq!(at, end);
+    }
+
+    #[test]
+    fn a_head_past_the_cap_is_refused_even_with_a_terminator() {
+        let mut answer = b"HTTP/1.1 200 OK\r\nX-Fill: ".to_vec();
+        answer.resize(65_540, b'a');
+        answer.extend_from_slice(b"\r\n\r\n");
+        let mut head = Vec::new();
+        let error = read_head(
+            &mut Trickle {
+                bytes: &answer,
+                window: answer.len(),
+            },
+            &mut head,
+            0,
+        )
+        .expect_err("the head is over the cap");
+        assert!(error.contains("64 KiB"), "{error}");
+    }
+
+    #[test]
     fn an_informational_head_is_skipped_until_the_final_response() {
         let chunks: &[&[u8]] = &[
             b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n",
@@ -1356,7 +1398,8 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].1.stats().all, 1);
+        let stats = results[0].1.stats();
+        assert_eq!((stats.all, stats.fail), (1, 0));
     }
 
     #[test]

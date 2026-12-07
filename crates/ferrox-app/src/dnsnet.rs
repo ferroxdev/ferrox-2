@@ -155,11 +155,7 @@ pub(crate) fn doh(
     local: bool,
 ) -> Result<Vec<u8>, String> {
     let default_port = if cleartext { 80 } else { 443 };
-    let authority = if port == default_port {
-        host.to_owned()
-    } else {
-        format!("{host}:{port}")
-    };
+    let authority = doh_authority(host, port, default_port);
     let scheme = if cleartext { "http" } else { "https" };
     let deadline = Instant::now() + timeout;
     let stream = connect(host, port, tag, options, deadline, local)?;
@@ -385,6 +381,19 @@ impl<S: Write> Write for Bounded<S> {
     }
 }
 
+fn doh_authority(host: &str, port: u16, default_port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn send_doh(
     stream: &mut impl Write,
     authority: &str,
@@ -500,6 +509,8 @@ fn exchange(
     let mut block = Vec::new();
     let mut body = Vec::new();
     let mut status = None;
+    let mut headers_open = false;
+    let mut end_stream = false;
     loop {
         if Instant::now() >= deadline {
             return Err("dns doh deadline".to_owned());
@@ -535,8 +546,14 @@ fn exchange(
                         })
                         .ok_or("dns doh headers")?;
                     block.clear();
+                    headers_open = false;
+                } else {
+                    headers_open = true;
                 }
-                if flags & F_END != 0 {
+                if kind == T_HEADERS && flags & F_END != 0 {
+                    end_stream = true;
+                }
+                if end_stream && !headers_open {
                     break;
                 }
             }
@@ -549,6 +566,9 @@ fn exchange(
                     body.extend_from_slice(payload);
                 }
                 if flags & F_END != 0 {
+                    end_stream = true;
+                }
+                if end_stream && !headers_open {
                     break;
                 }
             }
@@ -607,10 +627,10 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{exchange, read_frame};
+    use super::{doh_authority, exchange, read_frame};
     use crate::h2::{
-        F_END, F_END_HEADERS, F_PADDED, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS, block_encode,
-        frame_head,
+        F_END, F_END_HEADERS, F_PADDED, T_CONT, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS,
+        block_encode, frame_head,
     };
     use std::io::{Cursor, Read, Write};
 
@@ -825,6 +845,64 @@ mod tests {
             (3, expected_zeroed),
             "each frame body is zeroed once: {counts:?}"
         );
+    }
+
+    #[test]
+    fn an_ipv6_authority_is_bracketed() {
+        assert_eq!(doh_authority("::1", 443, 443), "[::1]");
+        assert_eq!(doh_authority("::1", 8443, 443), "[::1]:8443");
+        assert_eq!(doh_authority("dns.example", 8443, 443), "dns.example:8443");
+        assert_eq!(doh_authority("[::1]", 443, 443), "[::1]");
+    }
+
+    #[test]
+    fn an_end_stream_waits_for_trailing_headers_to_decode() {
+        let status = block_encode(&[(":status", "200")]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(4, T_DATA, 0, 1));
+        wire.extend_from_slice(b"body");
+        wire.extend_from_slice(&frame_head(0, T_HEADERS, F_END, 1));
+        wire.extend_from_slice(&frame_head(1, T_CONT, F_END_HEADERS, 1));
+        wire.extend_from_slice(&[0xff]);
+        let error = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .expect_err("the trailing block is decoded before the answer returns");
+        assert!(error.contains("headers"), "{error}");
+    }
+
+    #[test]
+    fn a_continuation_end_bit_does_not_truncate_the_answer() {
+        let status = block_encode(&[(":status", "200")]);
+        let (head, tail) = status.split_at(1);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(head.len(), T_HEADERS, 0, 1));
+        wire.extend_from_slice(head);
+        wire.extend_from_slice(&frame_head(tail.len(), T_CONT, F_END_HEADERS | F_END, 1));
+        wire.extend_from_slice(tail);
+        wire.extend_from_slice(&frame_head(6, T_DATA, F_END, 1));
+        wire.extend_from_slice(b"answer");
+        let body = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .expect("the continuation's undefined end bit is ignored");
+        assert_eq!(body, b"answer");
     }
 
     #[test]

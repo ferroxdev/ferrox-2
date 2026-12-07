@@ -280,6 +280,9 @@ fn start(
 }
 
 pub fn dial(addr: SocketAddr, config: Config, conv: u16) -> io::Result<Arc<Connection>> {
+    config
+        .validate_for(addr.is_ipv6())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let client = client_for(addr, &config)?;
     start(&client, addr, config, conv, None)
 }
@@ -294,6 +297,10 @@ pub fn dial_with(
     conv: u16,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Arc<Connection>> {
+    if let Err(error) = config.validate_for(addr.is_ipv6()) {
+        stop.store(true, Ordering::Relaxed);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
     if peer_rejected(&config, addr) {
         stop.store(true, Ordering::Relaxed);
         return Err(io::Error::new(
@@ -381,6 +388,9 @@ impl Listener {
     #[allow(clippy::too_many_lines)]
     pub fn with_socket(sock: UdpSocket, config: Config) -> io::Result<Self> {
         let local = sock.local_addr()?;
+        config
+            .validate_for(local.is_ipv6())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         sock.set_nonblocking(false)?;
         arm_timeouts(&sock)?;
         let sock = Arc::new(sock);
@@ -654,6 +664,32 @@ mod tests {
         .expect_err("refused");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(stop.load(Ordering::Relaxed), "the carrier is stopped");
+    }
+
+    #[test]
+    fn a_listener_refuses_an_mtu_that_cannot_carry_one_ack() {
+        let error = Listener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            Config {
+                mtu: 20,
+                ..Config::default()
+            },
+        )
+        .expect_err("the listener must refuse the MTU");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_listener_refuses_an_mtu_past_the_datagram_limit() {
+        let error = Listener::bind(
+            ([127, 0, 0, 1], 0).into(),
+            Config {
+                mtu: 65_536,
+                ..Config::default()
+            },
+        )
+        .expect_err("the listener must refuse the MTU");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[cfg_attr(miri, ignore = "binds loopback UDP sockets and waits")]

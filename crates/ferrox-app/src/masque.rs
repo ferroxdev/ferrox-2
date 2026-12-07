@@ -433,6 +433,7 @@ impl MasqueOut {
             .is_some_and(|options| options.route().is_some())
     }
 
+    #[cfg(test)]
     fn ensure(&self) -> Result<Arc<Inner>, String> {
         self.ensure_at(Instant::now(), || open(&self.spec, true))
     }
@@ -441,6 +442,11 @@ impl MasqueOut {
     /// relay or fixed-target forwarder runs on it.
     fn ensure_leased(&self) -> Result<(Arc<Inner>, crate::wg_stack::FlowLease), String> {
         self.ensure_flow_at(Instant::now(), || open(&self.spec, false))
+    }
+
+    /// A probe lane keeps the scan's shorter QUIC v2 bait, then serves the real dial that reuses it.
+    fn ensure_probed(&self) -> Result<(Arc<Inner>, crate::wg_stack::FlowLease), String> {
+        self.ensure_flow_at(Instant::now(), || open(&self.spec, true))
     }
 
     /// Drop every lane whose stack ended or whose reuse window closed, and roll the reconnect
@@ -547,6 +553,7 @@ impl MasqueOut {
         )
     }
 
+    #[cfg(test)]
     fn ensure_at(
         &self,
         now: Instant,
@@ -755,7 +762,7 @@ impl MasqueOut {
     /// A data-plane probe for the auto race: the tunnel answers a DNS name
     /// before it is trusted with a flow.
     pub(crate) fn probe(&self, host: &str, port: u16) -> bool {
-        let Ok(inner) = self.ensure() else {
+        let Ok((inner, _lease)) = self.ensure_probed() else {
             return false;
         };
         self.resolve_name(&inner, host, port).is_some()
@@ -770,7 +777,7 @@ impl MasqueOut {
         if deadline.saturating_duration_since(Instant::now()) < setup {
             return false;
         }
-        let Ok(inner) = self.ensure() else {
+        let Ok((inner, _lease)) = self.ensure_probed() else {
             return false;
         };
         let left = deadline.saturating_duration_since(Instant::now());
@@ -2216,8 +2223,12 @@ fn stage_private(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = options
         .open(path)
         .map_err(|error| format!("masque warp staging: {error}"))?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|error| format!("masque warp staging: {error}"))
+    if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("masque warp staging: {error}"));
+    }
+    Ok(())
 }
 
 fn establish(
@@ -4998,13 +5009,13 @@ fn reject(tunnel: &mut Tunnel, status: u16) {
 }
 
 fn reject_auth(tunnel: &mut Tunnel, proxy: bool) {
-    let challenge = if proxy {
-        "proxy-authenticate"
+    let (status, challenge) = if proxy {
+        ("407", "proxy-authenticate")
     } else {
-        "www-authenticate"
+        ("401", "www-authenticate")
     };
     let mut block = Vec::new();
-    hpack::qpack_literal_many(&[(":status", "401"), (challenge, AUTH_REALM)], &mut block);
+    hpack::qpack_literal_many(&[(":status", status), (challenge, AUTH_REALM)], &mut block);
     let mut head = Vec::with_capacity(16 + block.len());
     frames::quic_varint(&mut head, frames::H3_HEADERS);
     frames::quic_varint(&mut head, block.len() as u64);
@@ -6341,7 +6352,7 @@ mod tests {
     #[test]
     fn an_h1_connect_udp_tunnel_refuses_a_wrong_bearer_with_a_proxy_challenge() {
         let (_, head) = connect_udp_h1("127.0.0.1", 9, "wrong");
-        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+        assert!(head.starts_with("HTTP/1.1 407"), "{head}");
         assert!(head.contains("Proxy-Authenticate: Basic"), "{head}");
     }
 
@@ -7553,7 +7564,7 @@ mod tests {
         assert_eq!(
             answer_fields(&wrong),
             vec![
-                (":status".to_owned(), "401".to_owned()),
+                (":status".to_owned(), "407".to_owned()),
                 ("proxy-authenticate".to_owned(), AUTH_REALM.to_owned()),
             ]
         );

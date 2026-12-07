@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IDLE: Duration = Duration::from_secs(30);
@@ -17,11 +17,16 @@ const IDLE: Duration = Duration::from_secs(30);
 /// below the idle timeout cannot hold startup open.
 const FETCH_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
+/// Chunk framing and trailers may add this much to the wire without letting a peer spend it without bound.
+const MAX_WIRE: u64 = MAX_DOWNLOAD + 16 * 1024 * 1024;
 /// One decompressed asset is written in chunks of this size, never as one buffer.
 const COPY_BUFFER: usize = 64 * 1024;
 const MAX_HEAD_LINE: usize = 8192;
 const MAX_HEADERS: usize = 128;
 const MAX_TRAILERS: usize = 128;
+/// The peer's frame size until a SETTINGS names another; we advertise none, so the default holds.
+const H2_FRAME_MAX: usize = 16_384;
+const H2_STREAM: u32 = 1;
 const LUA_GUARD: &[u8] = b"\x12\x01\x00";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144 Safari/537.36";
 
@@ -689,6 +694,7 @@ fn run(
     tag: &str,
     root: &Json,
 ) -> Result<(), String> {
+    retry_pending_restores()?;
     let remote = route.map_or_else(std::collections::HashMap::new, |_| {
         crate::router::Routing::prefetch_remote_sets(root)
     });
@@ -988,6 +994,68 @@ fn clean(staged: &[Stage]) {
     }
 }
 
+static PENDING_RESTORES: OnceLock<Mutex<Vec<(PathBuf, PathBuf)>>> = OnceLock::new();
+
+fn pending_restores() -> &'static Mutex<Vec<(PathBuf, PathBuf)>> {
+    PENDING_RESTORES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn remember_restore(target: PathBuf, backup: PathBuf) {
+    let Ok(mut pending) = pending_restores().lock() else {
+        return;
+    };
+    pending.retain(|(known_target, _)| known_target != &target);
+    pending.push((target, backup));
+}
+
+fn forget_restore(target: &Path) {
+    let Ok(mut pending) = pending_restores().lock() else {
+        return;
+    };
+    pending.retain(|(known_target, _)| known_target != target);
+}
+
+/// A failed rollback leaves the backup in place; retry it before a refresh moves the asset again,
+/// refuse while a backup still cannot be restored, and forget one that is gone for good.
+fn retry_pending_restores() -> Result<(), String> {
+    let Ok(mut pending) = pending_restores().lock() else {
+        return Err("geodata pending restore lock is poisoned".to_owned());
+    };
+    let mut failures = Vec::new();
+    pending.retain(|(target, backup)| match replace_file(backup, target) {
+        Ok(()) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            failures.push(format!(
+                "cannot restore {} from {}: {error}",
+                target.display(),
+                backup.display()
+            ));
+            true
+        }
+    });
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "geodata pending restore failed: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+fn pending_restore_count() -> usize {
+    pending_restores().lock().map_or(0, |pending| pending.len())
+}
+
+#[cfg(test)]
+fn clear_pending_restores() {
+    if let Ok(mut pending) = pending_restores().lock() {
+        pending.clear();
+    }
+}
+
 struct Transaction {
     swaps: Vec<Swap>,
 }
@@ -1135,6 +1203,9 @@ impl Transaction {
                             swap.target.display(),
                             backup.display()
                         ));
+                        remember_restore(swap.target.clone(), backup);
+                    } else {
+                        forget_restore(&swap.target);
                     }
                 }
                 None => {
@@ -1156,16 +1227,16 @@ impl Transaction {
     }
 
     fn cleanup(self) -> Option<String> {
-        let mut failure = None;
+        let mut failures = Vec::new();
         for swap in self.swaps {
             if let Some(backup) = swap.backup
                 && let Err(error) = std::fs::remove_file(&backup)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                failure.get_or_insert(error);
+                failures.push(format!("{}: {error}", backup.display()));
             }
         }
-        failure.map(|error| error.to_string())
+        (!failures.is_empty()).then(|| failures.join("; "))
     }
 }
 
@@ -1173,20 +1244,25 @@ fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), 
     let mut current = url.to_owned();
     let mut redirects = 0;
     loop {
-        let response = request(&current, outbound)?;
-        if (300..400).contains(&response.status) {
+        let mut redirect: Option<Option<String>> = None;
+        request_any(&current, Some(outbound), None, &mut |head, body| {
+            if (300..400).contains(&head.status) {
+                redirect = Some(head.header("location").map(str::to_owned));
+                return Ok(());
+            }
+            check_body_status(head)?;
+            write_stream_body(head, body, writer)
+        })?;
+        if let Some(location) = redirect {
             if redirects >= 20 {
                 return Err("stopped after 20 redirects".to_owned());
             }
             redirects += 1;
-            let location = response
-                .header("location")
-                .ok_or_else(|| "redirected without a Location header".to_owned())?;
-            current = resolve_location(&current, location)?;
+            let location =
+                location.ok_or_else(|| "redirected without a Location header".to_owned())?;
+            current = resolve_location(&current, &location)?;
             continue;
         }
-        check_body_status(&response)?;
-        write_body(&response, writer)?;
         return Ok(());
     }
 }
@@ -1200,26 +1276,34 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
     let mut current = url.to_owned();
     let mut redirects = 0;
     loop {
-        let response = request_any(&current, None, Some(deadline))?;
-        if (300..400).contains(&response.status) {
+        let mut redirect: Option<Option<String>> = None;
+        let mut answer = None;
+        request_any(&current, None, Some(deadline), &mut |head, body| {
+            if (300..400).contains(&head.status) {
+                redirect = Some(head.header("location").map(str::to_owned));
+                return Ok(());
+            }
+            check_body_status(head)?;
+            let mut bytes = Vec::new();
+            write_stream_body(head, body, &mut bytes)?;
+            answer = Some(bytes);
+            Ok(())
+        })?;
+        if let Some(location) = redirect {
             if redirects >= 20 {
                 return Err("stopped after 20 redirects".to_owned());
             }
             redirects += 1;
-            let location = response
-                .header("location")
-                .ok_or_else(|| "redirected without a Location header".to_owned())?;
-            current = resolve_remote_location(&current, location)?;
+            let location =
+                location.ok_or_else(|| "redirected without a Location header".to_owned())?;
+            current = resolve_remote_location(&current, &location)?;
             continue;
         }
-        check_body_status(&response)?;
-        let mut body = Vec::new();
-        write_body(&response, &mut body)?;
-        return Ok(body);
+        return answer.ok_or_else(|| "the fetch answered no body".to_owned());
     }
 }
 
-fn check_body_status(response: &Response) -> Result<(), String> {
+fn check_body_status(response: &ResponseHead) -> Result<(), String> {
     if response.status == 206 {
         let range = response
             .header("content-range")
@@ -1465,6 +1549,7 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct Response {
     status: u16,
@@ -1472,6 +1557,7 @@ struct Response {
     body: Vec<u8>,
 }
 
+#[cfg(test)]
 impl Response {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -1481,15 +1567,27 @@ impl Response {
     }
 }
 
-fn request(url: &str, outbound: &Outbound) -> Result<Response, String> {
-    request_any(url, Some(outbound), None)
+#[derive(Debug)]
+struct ResponseHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl ResponseHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 fn request_any(
     url: &str,
     outbound: Option<&Outbound>,
     deadline: Option<Instant>,
-) -> Result<Response, String> {
+    consume: &mut dyn FnMut(&ResponseHead, &mut dyn BufRead) -> Result<(), String>,
+) -> Result<(), String> {
     let url = HttpUrl::parse(url)?;
     if outbound.is_some() && !url.tls {
         return Err("geodata asset url must be https".to_owned());
@@ -1506,11 +1604,13 @@ fn request_any(
     if !url.tls {
         write_request(&url, &mut stream)?;
         stream.end_request();
-        return read_response(&mut stream);
+        let mut reader = BufReader::new(stream);
+        let head = read_head(&mut reader)?;
+        return consume(&head, &mut reader);
     }
     let config = ferrox_core::tls::TlsConfig {
         server_name: url.host.clone(),
-        alpn: vec![b"http/1.1".to_vec()].into(),
+        alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()].into(),
         roots: crate::quic::system_roots(),
         resumption: true,
         ..ferrox_core::tls::TlsConfig::default()
@@ -1518,8 +1618,412 @@ fn request_any(
     let mut session = ferrox_core::tls::RustlsProvider::connect(&config, stream)
         .map_err(|error| error.to_string())?;
     session.handshake().map_err(|error| error.to_string())?;
+    if session.alpn() == Some(b"h2") {
+        return request_h2(&url, &mut session, consume);
+    }
     write_request(&url, &mut session)?;
-    read_response(&mut session)
+    let mut reader = BufReader::new(session);
+    let head = read_head(&mut reader)?;
+    consume(&head, &mut reader)
+}
+
+struct H2Frame {
+    len: usize,
+    kind: u8,
+    flags: u8,
+    id: u32,
+    body: Vec<u8>,
+}
+
+fn read_h2_frame(stream: &mut impl Read) -> io::Result<H2Frame> {
+    let mut head = [0u8; 9];
+    stream.read_exact(&mut head)?;
+    let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
+    if len > H2_FRAME_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "geodata h2 frame exceeds the frame size",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok(H2Frame {
+        len,
+        kind: head[3],
+        flags: head[4],
+        id: u32::from_be_bytes(head[5..9].try_into().unwrap()) & 0x7FFF_FFFF,
+        body,
+    })
+}
+
+fn write_h2_frame(
+    stream: &mut impl Write,
+    kind: u8,
+    flags: u8,
+    id: u32,
+    body: &[u8],
+) -> io::Result<()> {
+    stream.write_all(&crate::h2::frame_head(body.len(), kind, flags, id))?;
+    stream.write_all(body)
+}
+
+fn h2_window(stream: &mut impl Write, id: u32, increment: u32) -> io::Result<()> {
+    write_h2_frame(stream, crate::h2::T_WINDOW, 0, id, &increment.to_be_bytes())
+}
+
+/// Strip the padding a frame's flags add, and a HEADERS frame's priority field, without copying.
+fn h2_payload(flags: u8, body: &[u8], headers: bool) -> Option<&[u8]> {
+    let mut rest = body;
+    if flags & crate::h2::F_PADDED != 0 {
+        let (&pad, tail) = rest.split_first()?;
+        let pad = usize::from(pad);
+        if pad > tail.len() {
+            return None;
+        }
+        rest = &tail[..tail.len() - pad];
+    }
+    if headers && flags & crate::h2::F_PRIORITY != 0 {
+        if rest.len() < 5 {
+            return None;
+        }
+        rest = &rest[5..];
+    }
+    Some(rest)
+}
+
+fn decode_h2_headers(
+    decoder: &mut crate::h2::Decoder,
+    block: &[u8],
+    status: &mut Option<u16>,
+    headers: &mut Vec<(String, String)>,
+    fields: &mut usize,
+) -> Result<(), String> {
+    let mut refused = None;
+    let complete = decoder.decode(block, &mut |name, value| {
+        if refused.is_some() {
+            return;
+        }
+        if name == b":status" {
+            let code = std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok());
+            if code.is_some_and(|code| (100..=999).contains(&code)) {
+                *status = code;
+            } else {
+                refused = Some("geodata h2 response carries an invalid :status".to_owned());
+            }
+            return;
+        }
+        if name.starts_with(b":") {
+            return;
+        }
+        *fields += 1;
+        if *fields > MAX_HEADERS {
+            refused = Some(format!(
+                "geodata h2 response carries more than {MAX_HEADERS} headers"
+            ));
+            return;
+        }
+        headers.push((
+            String::from_utf8_lossy(name).to_ascii_lowercase(),
+            String::from_utf8_lossy(value).into_owned(),
+        ));
+    });
+    if complete.is_none() && refused.is_none() {
+        refused = Some("geodata h2 response has malformed headers".to_owned());
+    }
+    refused.map_or(Ok(()), Err)
+}
+
+#[allow(clippy::too_many_lines)]
+fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool, u64), String> {
+    let mut decoder = crate::h2::Decoder::default();
+    let mut block = Vec::new();
+    let mut status = None;
+    let mut headers = Vec::new();
+    let mut fields = 0;
+    let mut end_stream = false;
+    let mut wire = 0u64;
+    loop {
+        let frame =
+            read_h2_frame(stream).map_err(|error| format!("geodata h2 response: {error}"))?;
+        wire = wire.saturating_add((frame.len + 9) as u64);
+        if wire > MAX_WIRE {
+            return Err("geodata h2 response exceeds the wire limit".to_owned());
+        }
+        match frame.kind {
+            crate::h2::T_SETTINGS => {
+                if frame.flags & crate::h2::F_ACK == 0 {
+                    write_h2_frame(stream, crate::h2::T_SETTINGS, crate::h2::F_ACK, 0, &[])
+                        .map_err(|error| error.to_string())?;
+                    stream.flush().map_err(|error| error.to_string())?;
+                }
+            }
+            crate::h2::T_PING => {
+                if frame.flags & crate::h2::F_ACK == 0 {
+                    write_h2_frame(stream, crate::h2::T_PING, crate::h2::F_ACK, 0, &frame.body)
+                        .map_err(|error| error.to_string())?;
+                    stream.flush().map_err(|error| error.to_string())?;
+                }
+            }
+            crate::h2::T_HEADERS | crate::h2::T_CONT => {
+                if frame.id != H2_STREAM {
+                    continue;
+                }
+                if frame.kind == crate::h2::T_HEADERS {
+                    end_stream = frame.flags & crate::h2::F_END != 0;
+                }
+                let payload = if frame.kind == crate::h2::T_HEADERS {
+                    h2_payload(frame.flags, &frame.body, true)
+                        .ok_or_else(|| "geodata h2 response has malformed headers".to_owned())?
+                } else {
+                    &frame.body
+                };
+                if block.len() + payload.len() > crate::h2::HEAD_CAP {
+                    return Err(format!(
+                        "geodata h2 response headers exceed {} bytes",
+                        crate::h2::HEAD_CAP
+                    ));
+                }
+                block.extend_from_slice(payload);
+                if frame.flags & crate::h2::F_END_HEADERS == 0 {
+                    continue;
+                }
+                decode_h2_headers(&mut decoder, &block, &mut status, &mut headers, &mut fields)?;
+                match status {
+                    Some(code) if (100..200).contains(&code) => {
+                        if end_stream {
+                            return Err(
+                                "geodata h2 response ended on an informational response".to_owned()
+                            );
+                        }
+                        status = None;
+                        headers.clear();
+                        fields = 0;
+                        block.clear();
+                        end_stream = false;
+                    }
+                    Some(code) => {
+                        return Ok((
+                            ResponseHead {
+                                status: code,
+                                headers,
+                            },
+                            end_stream,
+                            wire,
+                        ));
+                    }
+                    None => {
+                        return Err("geodata h2 response headers carry no :status".to_owned());
+                    }
+                }
+            }
+            crate::h2::T_RST => {
+                if frame.id == H2_STREAM {
+                    return Err("geodata h2 stream was reset".to_owned());
+                }
+            }
+            crate::h2::T_GOAWAY if frame.body.len() >= 8 => {
+                let last = u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
+                if last < H2_STREAM {
+                    return Err("geodata h2 connection closed before the response".to_owned());
+                }
+            }
+            crate::h2::T_DATA if frame.id == H2_STREAM => {
+                return Err("geodata h2 response body arrived before its headers".to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn request_h2(
+    url: &HttpUrl,
+    stream: &mut (impl Read + Write),
+    consume: &mut dyn FnMut(&ResponseHead, &mut dyn BufRead) -> Result<(), String>,
+) -> Result<(), String> {
+    stream
+        .write_all(crate::h2::MAGIC)
+        .map_err(|error| error.to_string())?;
+    let mut settings = Vec::with_capacity(6);
+    settings.extend_from_slice(&crate::h2::S_PUSH.to_be_bytes());
+    settings.extend_from_slice(&0u32.to_be_bytes());
+    write_h2_frame(stream, crate::h2::T_SETTINGS, 0, 0, &settings)
+        .map_err(|error| error.to_string())?;
+    let block = crate::h2::block_encode(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", url.path.as_str()),
+        (":authority", url.authority.as_str()),
+        ("user-agent", USER_AGENT),
+        ("accept", "*/*"),
+        ("accept-encoding", "gzip"),
+    ]);
+    if block.len() > crate::h2::HEAD_CAP {
+        return Err(format!(
+            "geodata h2 request headers exceed {} bytes",
+            crate::h2::HEAD_CAP
+        ));
+    }
+    let first = block.len().min(H2_FRAME_MAX);
+    let (head, mut rest) = block.split_at(first);
+    write_h2_frame(
+        stream,
+        crate::h2::T_HEADERS,
+        crate::h2::F_END
+            | if rest.is_empty() {
+                crate::h2::F_END_HEADERS
+            } else {
+                0
+            },
+        H2_STREAM,
+        head,
+    )
+    .map_err(|error| error.to_string())?;
+    while !rest.is_empty() {
+        let take = rest.len().min(H2_FRAME_MAX);
+        let (chunk, tail) = rest.split_at(take);
+        write_h2_frame(
+            stream,
+            crate::h2::T_CONT,
+            if tail.is_empty() {
+                crate::h2::F_END_HEADERS
+            } else {
+                0
+            },
+            H2_STREAM,
+            chunk,
+        )
+        .map_err(|error| error.to_string())?;
+        rest = tail;
+    }
+    stream.flush().map_err(|error| error.to_string())?;
+    let (head, done, wire) = read_h2_head(&mut *stream)?;
+    let mut body = BufReader::new(H2Body::new(stream, done, wire));
+    consume(&head, &mut body)
+}
+
+struct H2Body<'a, S> {
+    stream: &'a mut S,
+    pending: Vec<u8>,
+    at: usize,
+    wire: u64,
+    done: bool,
+}
+
+impl<'a, S: Read + Write> H2Body<'a, S> {
+    fn new(stream: &'a mut S, done: bool, wire: u64) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+            at: 0,
+            wire,
+            done,
+        }
+    }
+}
+
+impl<S: Read + Write> Read for H2Body<'_, S> {
+    #[allow(clippy::too_many_lines)]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.at < self.pending.len() {
+                let len = (self.pending.len() - self.at).min(buffer.len());
+                buffer[..len].copy_from_slice(&self.pending[self.at..self.at + len]);
+                self.at += len;
+                return Ok(len);
+            }
+            self.pending.clear();
+            self.at = 0;
+            if self.done {
+                return Ok(0);
+            }
+            let frame = read_h2_frame(self.stream)?;
+            self.wire = self.wire.saturating_add((frame.len + 9) as u64);
+            if self.wire > MAX_WIRE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "geodata h2 body exceeds the wire limit",
+                ));
+            }
+            match frame.kind {
+                crate::h2::T_SETTINGS => {
+                    if frame.flags & crate::h2::F_ACK == 0 {
+                        write_h2_frame(
+                            self.stream,
+                            crate::h2::T_SETTINGS,
+                            crate::h2::F_ACK,
+                            0,
+                            &[],
+                        )?;
+                        self.stream.flush()?;
+                    }
+                }
+                crate::h2::T_PING => {
+                    if frame.flags & crate::h2::F_ACK == 0 {
+                        write_h2_frame(
+                            self.stream,
+                            crate::h2::T_PING,
+                            crate::h2::F_ACK,
+                            0,
+                            &frame.body,
+                        )?;
+                        self.stream.flush()?;
+                    }
+                }
+                crate::h2::T_DATA => {
+                    if frame.id != H2_STREAM {
+                        continue;
+                    }
+                    let payload = h2_payload(frame.flags, &frame.body, false).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "geodata h2 body has malformed padding",
+                        )
+                    })?;
+                    if frame.flags & crate::h2::F_END != 0 {
+                        self.done = true;
+                    }
+                    if frame.len > 0 {
+                        if !self.done {
+                            h2_window(self.stream, H2_STREAM, frame.len as u32)?;
+                        }
+                        h2_window(self.stream, 0, frame.len as u32)?;
+                        self.stream.flush()?;
+                    }
+                    self.pending = payload.to_vec();
+                    self.at = 0;
+                }
+                crate::h2::T_HEADERS | crate::h2::T_CONT => {
+                    if frame.id == H2_STREAM && frame.flags & crate::h2::F_END != 0 {
+                        self.done = true;
+                    }
+                }
+                crate::h2::T_RST => {
+                    if frame.id == H2_STREAM {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "geodata h2 stream was reset",
+                        ));
+                    }
+                }
+                crate::h2::T_GOAWAY if frame.body.len() >= 8 => {
+                    let last =
+                        u32::from_be_bytes(frame.body[..4].try_into().unwrap()) & 0x7FFF_FFFF;
+                    if last < H2_STREAM {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "geodata h2 connection closed before the body",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn fetch_budget(deadline: Option<Instant>) -> Result<Duration, String> {
@@ -1692,14 +2196,13 @@ fn write_request(url: &HttpUrl, stream: &mut impl Write) -> Result<(), String> {
 /// server pads a status, header, chunk-size or trailer line until the process is out
 /// of memory. The take caps the bytes the read may consume, and a line that does not
 /// end inside them is refused; a clean end of stream reads as an empty line, as before.
-fn capped_line(reader: &mut impl BufRead, what: &str) -> Result<String, String> {
+fn capped_line(reader: &mut dyn BufRead, what: &str) -> Result<String, String> {
     Ok(capped_line_eof(reader, what)?.unwrap_or_default())
 }
 
-fn capped_line_eof(reader: &mut impl BufRead, what: &str) -> Result<Option<String>, String> {
+fn capped_line_eof(reader: &mut dyn BufRead, what: &str) -> Result<Option<String>, String> {
     let mut buf = Vec::new();
-    let read = reader
-        .by_ref()
+    let read = (&mut *reader)
         .take((MAX_HEAD_LINE + 2) as u64)
         .read_until(b'\n', &mut buf)
         .map_err(|error| error.to_string())?;
@@ -1724,9 +2227,8 @@ fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn read_response(reader: &mut impl Read) -> Result<Response, String> {
-    let mut reader = BufReader::new(reader);
-    let line = capped_line(&mut reader, "status line")?;
+fn read_head(reader: &mut impl BufRead) -> Result<ResponseHead, String> {
+    let line = capped_line(reader, "status line")?;
     let mut status = line.split_whitespace();
     let version = status.next().unwrap_or_default();
     let code = status
@@ -1737,13 +2239,15 @@ fn read_response(reader: &mut impl Read) -> Result<Response, String> {
         return Err(format!("invalid HTTP status line: {line}"));
     }
     let mut headers: Vec<(String, String)> = Vec::new();
+    let mut lines = 0usize;
     loop {
-        let line = capped_line(&mut reader, "header line")?;
+        let line = capped_line(reader, "header line")?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
         }
-        if headers.len() >= MAX_HEADERS {
+        lines += 1;
+        if lines > MAX_HEADERS {
             return Err(format!("geodata response headers exceed {MAX_HEADERS}"));
         }
         if line.starts_with(' ') || line.starts_with('\t') {
@@ -1759,70 +2263,268 @@ fn read_response(reader: &mut impl Read) -> Result<Response, String> {
         };
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(header, _)| header == name)
-            .map(|(_, value)| value.as_str())
-    };
-    let mut body = Vec::new();
-    if header("transfer-encoding").is_some_and(|value| contains_ignore_ascii_case(value, "chunked"))
-    {
-        read_chunked(&mut reader, &mut body)?;
-    } else if let Some(length) =
-        header("content-length").and_then(|value| value.parse::<u64>().ok())
-    {
-        if length > MAX_DOWNLOAD {
-            return Err("geodata download exceeds 256 MiB".to_owned());
-        }
-        body.reserve(usize::try_from(length).unwrap_or(0));
-        reader
-            .take(length)
-            .read_to_end(&mut body)
-            .map_err(|error| error.to_string())?;
-        if body.len() as u64 != length {
-            return Err("response body is shorter than Content-Length".to_owned());
-        }
-    } else {
-        reader
-            .take(MAX_DOWNLOAD + 1)
-            .read_to_end(&mut body)
-            .map_err(|error| error.to_string())?;
-        if body.len() as u64 > MAX_DOWNLOAD {
-            return Err("geodata download exceeds 256 MiB".to_owned());
-        }
-    }
-    Ok(Response {
+    Ok(ResponseHead {
         status: code,
         headers,
+    })
+}
+
+#[cfg(test)]
+fn read_response(reader: &mut impl Read) -> Result<Response, String> {
+    let mut reader = BufReader::new(reader);
+    let head = read_head(&mut reader)?;
+    let body = read_body(&head, &mut reader)?;
+    Ok(Response {
+        status: head.status,
+        headers: head.headers,
         body,
     })
 }
 
 /// Write the staged asset, decompressing a gzip body as it is read so the whole
 /// decompressed set is never held beside the archive.
+#[cfg(test)]
 fn write_body(response: &Response, writer: &mut impl Write) -> Result<(), String> {
-    if response.body.is_empty() {
-        return Err("empty response body".to_owned());
+    let mut headers = response.headers.clone();
+    headers.retain(|(name, _)| name != "transfer-encoding" && name != "content-length");
+    let head = ResponseHead {
+        status: response.status,
+        headers,
+    };
+    let mut reader = BufReader::new(response.body.as_slice());
+    write_stream_body(&head, &mut reader, writer)
+}
+
+fn write_stream_body(
+    head: &ResponseHead,
+    reader: &mut dyn BufRead,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let mut source = body_reader(head, reader)?;
+    let mut prefix = [0u8; 2];
+    let mut got = 0usize;
+    while got < prefix.len() {
+        let read = source
+            .read(&mut prefix[got..])
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        got += read;
     }
-    let gzip = response.header("content-encoding").is_some_and(|value| {
+    let gzip = head.header("content-encoding").is_some_and(|value| {
         value
             .split(',')
             .any(|encoding| encoding.trim().eq_ignore_ascii_case("gzip"))
-    }) || response.body.starts_with(&[0x1f, 0x8b]);
+    }) || (got == 2 && prefix == [0x1f, 0x8b]);
+    let mut chained = std::io::Cursor::new(prefix[..got].to_vec()).chain(source);
     let written = if gzip {
-        let mut decoder = flate2::read::MultiGzDecoder::new(response.body.as_slice());
+        let mut decoder = flate2::read::MultiGzDecoder::new(&mut chained);
         copied(&mut decoder, writer)?
     } else {
-        writer
-            .write_all(&response.body)
-            .map_err(|error| error.to_string())?;
-        response.body.len()
+        copied(&mut chained, writer)?
     };
     if written == 0 {
         return Err("empty response body".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn read_body(head: &ResponseHead, reader: &mut dyn BufRead) -> Result<Vec<u8>, String> {
+    let mut source = body_reader(head, reader)?;
+    let mut body = Vec::new();
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let mut total = 0u64;
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_DOWNLOAD {
+            return Err("geodata download exceeds 256 MiB".to_owned());
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Ok(body)
+}
+
+fn body_reader<'a>(
+    head: &ResponseHead,
+    reader: &'a mut dyn BufRead,
+) -> Result<BodyReader<'a>, String> {
+    if head
+        .header("transfer-encoding")
+        .is_some_and(|value| contains_ignore_ascii_case(value, "chunked"))
+    {
+        return Ok(BodyReader::Chunked(Chunked {
+            reader,
+            left: 0,
+            total: 0,
+            wire: 0,
+            done: false,
+        }));
+    }
+    if let Some(length) = head
+        .header("content-length")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        if length > MAX_DOWNLOAD {
+            return Err("geodata download exceeds 256 MiB".to_owned());
+        }
+        return Ok(BodyReader::Exact(Exact {
+            reader,
+            left: length,
+        }));
+    }
+    Ok(BodyReader::UntilEof(reader.take(MAX_DOWNLOAD + 1)))
+}
+
+enum BodyReader<'a> {
+    Exact(Exact<'a>),
+    Chunked(Chunked<'a>),
+    UntilEof(std::io::Take<&'a mut dyn BufRead>),
+}
+
+struct Exact<'a> {
+    reader: &'a mut dyn BufRead,
+    left: u64,
+}
+
+impl Read for Exact<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let take = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let read = self.reader.read(&mut buf[..take])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "response body is shorter than Content-Length",
+            ));
+        }
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+impl Read for BodyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Exact(reader) => reader.read(buf),
+            Self::UntilEof(reader) => reader.read(buf),
+            Self::Chunked(reader) => reader.read(buf),
+        }
+    }
+}
+
+struct Chunked<'a> {
+    reader: &'a mut dyn BufRead,
+    left: u64,
+    total: u64,
+    wire: u64,
+    done: bool,
+}
+
+impl Chunked<'_> {
+    fn charge(&mut self, bytes: usize) -> io::Result<()> {
+        self.wire = self.wire.saturating_add(bytes as u64);
+        if self.wire > MAX_WIRE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "geodata download exceeds the wire limit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for Chunked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.left == 0 {
+            let line = capped_line(&mut *self.reader, "chunk size line")
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            self.charge(line.len())?;
+            let size = line
+                .trim()
+                .split(';')
+                .next()
+                .and_then(|size| u64::from_str_radix(size, 16).ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid chunk size: {line}"),
+                    )
+                })?;
+            if size == 0 {
+                let mut trailers = 0;
+                loop {
+                    let Some(trailer) = capped_line_eof(&mut *self.reader, "chunk trailer")
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "geodata chunk trailer is truncated",
+                        ));
+                    };
+                    self.charge(trailer.len())?;
+                    if trailer.trim().is_empty() {
+                        break;
+                    }
+                    trailers += 1;
+                    if trailers > MAX_TRAILERS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("geodata chunk trailers exceed {MAX_TRAILERS}"),
+                        ));
+                    }
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.total = self.total.saturating_add(size);
+            if self.total > MAX_DOWNLOAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "geodata download exceeds 256 MiB",
+                ));
+            }
+            self.left = size;
+        }
+        let take = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let read = self.reader.read(&mut buf[..take])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "geodata chunk is truncated",
+            ));
+        }
+        self.charge(read)?;
+        self.left -= read as u64;
+        if self.left == 0 {
+            let mut terminator = [0u8; 2];
+            self.reader.read_exact(&mut terminator)?;
+            self.charge(terminator.len())?;
+            if terminator != *b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid chunk terminator",
+                ));
+            }
+        }
+        Ok(read)
+    }
 }
 
 fn copied(reader: &mut impl Read, writer: &mut impl Write) -> Result<usize, String> {
@@ -1843,53 +2545,6 @@ fn copied(reader: &mut impl Read, writer: &mut impl Write) -> Result<usize, Stri
         writer
             .write_all(&buffer[..read])
             .map_err(|error| error.to_string())?;
-    }
-}
-
-fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>) -> Result<(), String> {
-    loop {
-        let line = capped_line(reader, "chunk size line")?;
-        let size = line
-            .trim()
-            .split(';')
-            .next()
-            .and_then(|size| usize::from_str_radix(size, 16).ok())
-            .ok_or_else(|| format!("invalid chunk size: {line}"))?;
-        if size == 0 {
-            let mut trailers = 0;
-            loop {
-                let Some(trailer) = capped_line_eof(reader, "chunk trailer")? else {
-                    return Err("geodata chunk trailer is truncated".to_owned());
-                };
-                if trailer.trim().is_empty() {
-                    break;
-                }
-                trailers += 1;
-                if trailers > MAX_TRAILERS {
-                    return Err(format!("geodata chunk trailers exceed {MAX_TRAILERS}"));
-                }
-            }
-            return Ok(());
-        }
-        let length = body
-            .len()
-            .checked_add(size)
-            .ok_or_else(|| "geodata download exceeds 256 MiB".to_owned())?;
-        if length as u64 > MAX_DOWNLOAD {
-            return Err("geodata download exceeds 256 MiB".to_owned());
-        }
-        let start = body.len();
-        body.resize(length, 0);
-        reader
-            .read_exact(&mut body[start..])
-            .map_err(|error| error.to_string())?;
-        let mut terminator = [0u8; 2];
-        reader
-            .read_exact(&mut terminator)
-            .map_err(|error| error.to_string())?;
-        if terminator != *b"\r\n" {
-            return Err("invalid chunk terminator".to_owned());
-        }
     }
 }
 
@@ -1969,6 +2624,34 @@ mod tests {
         crate::json::parse(&format!(r#"{{"geodata": {geodata}}}"#)).expect("parses")
     }
 
+    struct H2Wire {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for H2Wire {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for H2Wire {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn h2_wire_frame(kind: u8, flags: u8, id: u32, body: &[u8]) -> Vec<u8> {
+        let mut frame = crate::h2::frame_head(body.len(), kind, flags, id).to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
     /// CWE-400: the downloader read status, header and chunk lines with an unbounded
     /// `read_line`, so one malicious geo server grew a line or header run without limit.
     #[test]
@@ -2014,6 +2697,21 @@ mod tests {
         );
         let mut cursor = std::io::Cursor::new(wire.into_bytes());
         let error = read_response(&mut cursor).expect_err("a header run is refused");
+        assert!(error.contains("128"), "{error}");
+    }
+
+    /// CWE-400: continuation lines were exempt from the field-count cap, so one field could carry an unbounded run of lines.
+    #[test]
+    fn a_geodata_response_over_a_header_line_run_including_continuations_is_refused() {
+        let heads: Vec<String> = (0..126)
+            .map(|index| format!("X-Head-{index}: v\r\n"))
+            .collect();
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\n{}X-Test: one\r\n two\r\n two\r\n two\r\n two\r\n two\r\nContent-Length: 3\r\n\r\nabc",
+            heads.join("")
+        );
+        let mut cursor = std::io::Cursor::new(wire.into_bytes());
+        let error = read_response(&mut cursor).expect_err("the continuation is counted");
         assert!(error.contains("128"), "{error}");
     }
 
@@ -2239,6 +2937,22 @@ mod tests {
         assert_eq!(decoded, b"geosite");
     }
 
+    #[test]
+    fn a_chunked_body_past_the_wire_limit_is_refused() {
+        let mut wire = std::io::Cursor::new(b"1\r\nx\r\n".to_vec());
+        let mut body = Chunked {
+            reader: &mut wire,
+            left: 0,
+            total: 0,
+            wire: MAX_WIRE,
+            done: false,
+        };
+        let error = body
+            .read(&mut [0u8; 1])
+            .expect_err("the framing cannot spend past the wire limit");
+        assert!(error.to_string().contains("wire"), "{error}");
+    }
+
     struct Recording {
         bytes: Vec<u8>,
         largest: usize,
@@ -2275,6 +2989,27 @@ mod tests {
         assert!(
             sink.largest <= COPY_BUFFER,
             "the decoded asset was staged whole: a {} byte write",
+            sink.largest
+        );
+    }
+
+    #[test]
+    fn a_plain_asset_is_written_in_bounded_chunks() {
+        let payload = vec![0x41u8; COPY_BUFFER * 2 + 7];
+        let response = Response {
+            status: 200,
+            headers: Vec::new(),
+            body: payload.clone(),
+        };
+        let mut sink = Recording {
+            bytes: Vec::new(),
+            largest: 0,
+        };
+        write_body(&response, &mut sink).expect("streams");
+        assert_eq!(sink.bytes, payload);
+        assert!(
+            sink.largest <= COPY_BUFFER,
+            "the plain asset was written whole: a {} byte write",
             sink.largest
         );
     }
@@ -2510,7 +3245,7 @@ mod tests {
         assert_eq!(body, b"ok");
     }
 
-    fn remote_response(reply: &'static [u8]) -> Result<Vec<u8>, String> {
+    fn remote_response(reply: Vec<u8>) -> Result<Vec<u8>, String> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
@@ -2520,7 +3255,7 @@ mod tests {
             stream
                 .read_to_end(&mut request)
                 .expect("the request arrives whole");
-            stream.write_all(reply).expect("replies");
+            stream.write_all(&reply).expect("replies");
         });
         let answer = fetch_remote(&format!("http://127.0.0.1:{port}/rules"));
         server.join().expect("server");
@@ -2530,7 +3265,8 @@ mod tests {
     #[test]
     fn a_partial_remote_response_is_refused() {
         let error = remote_response(
-            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-2/3\r\nContent-Length: 2\r\n\r\nok"
+                .to_vec(),
         )
         .expect_err("partial content is refused");
         assert_eq!(error, "partial content is not the full body: bytes 1-2/3");
@@ -2539,10 +3275,312 @@ mod tests {
     #[test]
     fn a_full_body_206_still_reads() {
         let body = remote_response(
-            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\n\r\nok",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\nContent-Length: 2\r\n\r\nok"
+                .to_vec(),
         )
         .expect("a full-body 206 reads");
         assert_eq!(body, b"ok");
+    }
+
+    #[test]
+    fn a_remote_fetch_decodes_a_gzipped_body() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"rules").expect("gzip");
+        let gzip = encoder.finish().expect("gzip");
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gzip.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&gzip);
+        let body = remote_response(reply).expect("the gzip body is decoded");
+        assert_eq!(body, b"rules");
+    }
+
+    #[test]
+    fn an_h2_asset_is_decoded_and_its_windows_are_replenished() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"geosite").expect("gzip");
+        let gzip = encoder.finish().expect("gzip");
+        let length = gzip.len().to_string();
+        let block = crate::h2::block_encode(&[
+            (":status", "200"),
+            ("content-encoding", "gzip"),
+            ("content-length", length.as_str()),
+        ]);
+        let mut wire = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            &block,
+        ));
+        let chunks: Vec<&[u8]> = gzip.chunks(7).collect();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let flags = if index + 1 == chunks.len() {
+                crate::h2::F_END
+            } else {
+                0
+            };
+            wire.extend_from_slice(&h2_wire_frame(crate::h2::T_DATA, flags, H2_STREAM, chunk));
+        }
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(wire),
+            output: Vec::new(),
+        };
+        let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
+        let mut decoded = Vec::new();
+        request_h2(&url, &mut stream, &mut |head, body| {
+            check_body_status(head)?;
+            write_stream_body(head, body, &mut decoded)
+        })
+        .expect("the h2 asset is decoded");
+        assert_eq!(decoded, b"geosite");
+        let mut at = crate::h2::MAGIC.len();
+        let mut connection = 0u64;
+        let mut streamed = 0u64;
+        while at + 9 <= stream.output.len() {
+            let len = usize::from(stream.output[at]) << 16
+                | usize::from(stream.output[at + 1]) << 8
+                | usize::from(stream.output[at + 2]);
+            if at + 9 + len > stream.output.len() {
+                break;
+            }
+            if stream.output[at + 3] == crate::h2::T_WINDOW {
+                let id = u32::from_be_bytes(stream.output[at + 5..at + 9].try_into().unwrap())
+                    & 0x7FFF_FFFF;
+                let increment =
+                    u32::from_be_bytes(stream.output[at + 9..at + 13].try_into().unwrap());
+                if id == 0 {
+                    connection += u64::from(increment);
+                } else if id == H2_STREAM {
+                    streamed += u64::from(increment);
+                }
+            }
+            at += 9 + len;
+        }
+        assert_eq!(
+            connection,
+            gzip.len() as u64,
+            "the connection window is replenished for every DATA byte"
+        );
+        assert_eq!(
+            streamed,
+            (gzip.len() - chunks.last().expect("a chunk").len()) as u64,
+            "the stream window is replenished until the last DATA frame"
+        );
+    }
+
+    #[test]
+    fn an_h2_informational_response_waits_for_the_final_head() {
+        let interim = crate::h2::block_encode(&[(":status", "103"), ("link", "</x>; rel=preload")]);
+        let final_head = crate::h2::block_encode(&[(":status", "200"), ("content-length", "2")]);
+        let mut wire = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            &interim,
+        ));
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            &final_head,
+        ));
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_DATA,
+            crate::h2::F_END,
+            H2_STREAM,
+            b"ok",
+        ));
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(wire),
+            output: Vec::new(),
+        };
+        let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
+        let mut decoded = Vec::new();
+        request_h2(&url, &mut stream, &mut |head, body| {
+            check_body_status(head)?;
+            write_stream_body(head, body, &mut decoded)
+        })
+        .expect("the final response follows the informational one");
+        assert_eq!(decoded, b"ok");
+    }
+
+    #[test]
+    fn an_h2_request_head_is_split_across_frames() {
+        let response = crate::h2::block_encode(&[(":status", "200")]);
+        let mut input = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        input.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS | crate::h2::F_END,
+            H2_STREAM,
+            &response,
+        ));
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        };
+        let long = "a".repeat(40_000);
+        let url = HttpUrl::parse(&format!("https://example.test/{long}")).expect("url");
+        request_h2(&url, &mut stream, &mut |head, _| {
+            assert_eq!(head.status, 200);
+            Ok(())
+        })
+        .expect("the fragmented request is answered");
+        let mut at = crate::h2::MAGIC.len();
+        let mut head = None;
+        let mut continuations = 0;
+        let mut last = false;
+        while at + 9 <= stream.output.len() {
+            let len = usize::from(stream.output[at]) << 16
+                | usize::from(stream.output[at + 1]) << 8
+                | usize::from(stream.output[at + 2]);
+            if at + 9 + len > stream.output.len() {
+                break;
+            }
+            let kind = stream.output[at + 3];
+            let flags = stream.output[at + 4];
+            if kind == crate::h2::T_HEADERS {
+                head = Some((len, flags));
+            } else if kind == crate::h2::T_CONT {
+                continuations += 1;
+                last = flags & crate::h2::F_END_HEADERS != 0;
+            }
+            at += 9 + len;
+        }
+        let (first, flags) = head.expect("a request head");
+        assert_eq!(first, H2_FRAME_MAX);
+        assert_eq!(flags & crate::h2::F_END, crate::h2::F_END);
+        assert_eq!(flags & crate::h2::F_END_HEADERS, 0);
+        assert!(continuations >= 1);
+        assert!(last, "the last continuation ends the header block");
+    }
+
+    #[test]
+    fn an_h2_end_stream_split_across_a_continuation_is_kept() {
+        let block = crate::h2::block_encode(&[(":status", "200")]);
+        let (first, second) = block.split_at(1);
+        let mut wire = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END,
+            H2_STREAM,
+            first,
+        ));
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_CONT,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            second,
+        ));
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(wire),
+            output: Vec::new(),
+        };
+        let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
+        let error = request_h2(&url, &mut stream, &mut |head, body| {
+            check_body_status(head)?;
+            write_stream_body(head, body, &mut Vec::new())
+        })
+        .expect_err("an empty body is refused");
+        assert_eq!(error, "empty response body");
+    }
+
+    #[test]
+    fn pending_restores_retry_transient_failures_and_forget_missing_backups() {
+        clear_pending_restores();
+        let dir =
+            std::env::temp_dir().join(format!("ferrox-geodata-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("creates the pending directory");
+        let target = dir.join("geosite.dat");
+        let backup = dir.join("geosite.dat.bak");
+
+        std::fs::write(&target, b"new").expect("writes the published asset");
+        let transaction = Transaction {
+            swaps: vec![Swap {
+                target: target.clone(),
+                backup: Some(backup.clone()),
+            }],
+        };
+        let error = transaction
+            .rollback()
+            .expect_err("the missing backup cannot restore");
+        assert!(error.contains("cannot restore"), "{error}");
+        assert_eq!(pending_restore_count(), 1);
+        retry_pending_restores().expect("a missing backup is forgotten, not retried forever");
+        assert_eq!(pending_restore_count(), 0);
+        assert_eq!(std::fs::read(&target).expect("reads the asset"), b"new");
+
+        let old = dir.join("geosite.dat.old");
+        let newer = dir.join("geosite.dat.newer");
+        std::fs::write(&target, b"newer").expect("writes the newer asset");
+        std::fs::write(&old, b"old").expect("writes the oldest backup");
+        let transaction = Transaction {
+            swaps: vec![
+                Swap {
+                    target: target.clone(),
+                    backup: Some(old),
+                },
+                Swap {
+                    target: target.clone(),
+                    backup: Some(newer),
+                },
+            ],
+        };
+        transaction
+            .rollback()
+            .expect_err("the newer backup is missing");
+        assert_eq!(
+            std::fs::read(&target).expect("reads the asset"),
+            b"old",
+            "the older, authoritative backup wins"
+        );
+        assert_eq!(
+            pending_restore_count(),
+            0,
+            "a failed newer restore cannot later overwrite the older one"
+        );
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&target, b"new").expect("writes the published asset");
+            std::fs::write(&backup, b"old").expect("writes the backup");
+            let original = std::fs::metadata(&dir).expect("metadata").permissions();
+            let mut readonly = original.clone();
+            readonly.set_mode(0o555);
+            std::fs::set_permissions(&dir, readonly).expect("read-only directory");
+            let transaction = Transaction {
+                swaps: vec![Swap {
+                    target: target.clone(),
+                    backup: Some(backup.clone()),
+                }],
+            };
+            transaction
+                .rollback()
+                .expect_err("a read-only directory refuses the restore");
+            assert_eq!(pending_restore_count(), 1);
+            std::fs::set_permissions(&dir, original).expect("writable directory");
+            retry_pending_restores().expect("the retry restores the backup");
+            assert_eq!(std::fs::read(&target).expect("reads the asset"), b"old");
+            assert!(!backup.exists(), "the restored backup is consumed");
+            assert_eq!(pending_restore_count(), 0);
+        }
+
+        clear_pending_restores();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_remote_fetch_refuses_an_empty_body() {
+        let error = remote_response(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec())
+            .expect_err("an empty rule set is refused");
+        assert_eq!(error, "empty response body");
     }
 
     #[test]
