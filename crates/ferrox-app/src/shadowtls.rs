@@ -9,10 +9,12 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 const MAX_PLAIN: usize = 16_384;
 const TAG: usize = 4;
 const V2_TAG: usize = 8;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Version {
@@ -46,6 +48,7 @@ pub(crate) struct ShadowTlsOut {
     password: String,
     version: Version,
     strict: bool,
+    handshake_timeout: Option<Duration>,
     tls: Arc<TlsConfig>,
 }
 
@@ -775,6 +778,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
         .unwrap_or("")
         .to_owned();
     let strict = optional_bool(field("strict_mode"), "strict_mode")?;
+    let handshake_timeout = handshake_timeout(first)?;
     let tls = tls_config(first, address, &password, version)?;
     Ok(Some(ShadowTlsOut {
         address: address.to_owned(),
@@ -782,8 +786,32 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<ShadowTlsOut>, String> {
         password,
         version,
         strict,
+        handshake_timeout,
         tls,
     }))
+}
+
+/// sing-box bounds its TLS handshake by `handshake_timeout`, defaulting to `TCPTimeout`; xray's
+/// `tlsSettings` has no such field and keeps its own socket timeout.
+fn handshake_timeout(outbound: &Json) -> Result<Option<Duration>, String> {
+    if outbound.get("streamSettings").is_some() {
+        return Ok(None);
+    }
+    let Some(tls) = outbound.get("tls") else {
+        return Ok(None);
+    };
+    match tls.get("handshake_timeout") {
+        None | Some(Json::Null) => Ok(Some(DEFAULT_HANDSHAKE_TIMEOUT)),
+        Some(node) => {
+            let millis = crate::config::duration_ms(node)
+                .ok_or("shadowtls handshake_timeout must be a non-negative duration")?;
+            Ok(Some(if millis == 0 {
+                DEFAULT_HANDSHAKE_TIMEOUT
+            } else {
+                Duration::from_millis(millis)
+            }))
+        }
+    }
 }
 
 fn tls_config(
@@ -832,6 +860,18 @@ fn sing_box_tls(
     ))
     .ok_or("shadowtls certificate_public_key_sha256 is not base64 over 32 bytes")?;
     let pinned = !cert_pins.is_empty() || !spki_pins.is_empty();
+    let names_roots = !listable_strings(options.get("certificate")).is_empty()
+        || options
+            .get("certificate_path")
+            .and_then(Json::as_str)
+            .is_some_and(|path| !path.is_empty());
+    if pinned && names_roots {
+        return Err(
+            "shadowtls certificate_sha256 or certificate_public_key_sha256 is conflict with \
+             certificate or certificate_path"
+                .to_owned(),
+        );
+    }
     let insecure = options
         .get("insecure")
         .and_then(Json::as_bool)
@@ -900,7 +940,7 @@ fn sing_box_tls(
             Json::Str(path.to_owned()),
         )]));
     }
-    if let Some(entry) = client_certificate(options) {
+    if let Some(entry) = client_certificate(options)? {
         certificates.push(entry);
     }
     if !certificates.is_empty() {
@@ -1069,7 +1109,7 @@ fn curve_name(name: &str) -> Option<&'static str> {
     })
 }
 
-fn client_certificate(options: &Json) -> Option<Json> {
+fn client_certificate(options: &Json) -> Result<Option<Json>, String> {
     let certificate = listable_strings(options.get("client_certificate"));
     let key = listable_strings(options.get("client_key"));
     let certificate_path = options
@@ -1083,26 +1123,25 @@ fn client_certificate(options: &Json) -> Option<Json> {
     let certificate_present = !certificate.is_empty() || certificate_path.is_some();
     let key_present = !key.is_empty() || key_path.is_some();
     if !certificate_present && !key_present {
-        return None;
+        return Ok(None);
+    }
+    if !certificate_present || !key_present {
+        return Err(
+            "shadowtls client certificate and client key must be provided together".to_owned(),
+        );
     }
     let mut entry = vec![("usage", Json::Str("encipherment".to_owned()))];
     if !certificate.is_empty() {
         entry.push(("certificate", Json::Str(certificate.join("\n"))));
     } else if let Some(path) = certificate_path {
         entry.push(("certificateFile", Json::Str(path.to_owned())));
-    } else {
-        eprintln!("shadowtls: client_key is set without client_certificate; the pair is ignored");
-        return None;
     }
     if !key.is_empty() {
         entry.push(("key", Json::Str(key.join("\n"))));
     } else if let Some(path) = key_path {
         entry.push(("keyFile", Json::Str(path.to_owned())));
-    } else {
-        eprintln!("shadowtls: client_certificate is set without client_key; the pair is ignored");
-        return None;
     }
-    Some(object(entry))
+    Ok(Some(object(entry)))
 }
 
 impl ShadowTlsOut {
@@ -1217,6 +1256,11 @@ impl ShadowTlsOut {
         let tap = Tap::new(raw, self.version, self.password.clone());
         let mut session = ferrox_core::tls::connect(&self.tls, tap)
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
+        if let Some(timeout) = self.handshake_timeout {
+            if let Some(deadline) = Instant::now().checked_add(timeout) {
+                session.set_handshake_deadline(deadline);
+            }
+        }
         session
             .handshake()
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
@@ -2587,6 +2631,101 @@ mod tests {
         assert!(tls.fragment.is_some());
         assert_eq!(tls.cert_pins.as_ref(), &[[5u8; 32]][..]);
         assert_eq!(tls.spki_pins.len(), 1);
+    }
+
+    #[test]
+    fn sing_box_tls_refuses_pins_with_roots() {
+        let cert_pin = ferrox_core::b64::encode(&[5u8; 32]);
+        let root = crate::json::parse(&format!(
+            r#"{{
+                "outbounds": [{{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {{
+                        "enabled": true,
+                        "certificate": ["CERT"],
+                        "certificate_sha256": ["{cert_pin}"]
+                    }}
+                }}]
+            }}"#
+        ))
+        .unwrap();
+        let outbound = &root.get("outbounds").unwrap().as_arr().unwrap()[0];
+        let Err(error) = tls_config(outbound, "edge.example", "secret", Version::V2) else {
+            panic!("a certificate pin and a root must conflict");
+        };
+        assert!(error.contains("conflict"), "{error}");
+    }
+
+    #[test]
+    fn sing_box_tls_refuses_a_half_client_certificate() {
+        let root = crate::json::parse(
+            r#"{
+                "outbounds": [{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {
+                        "enabled": true,
+                        "insecure": true,
+                        "client_certificate": ["CERT"]
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let outbound = &root.get("outbounds").unwrap().as_arr().unwrap()[0];
+        let Err(error) = tls_config(outbound, "edge.example", "secret", Version::V2) else {
+            panic!("a client certificate without a key must be refused");
+        };
+        assert!(error.contains("provided together"), "{error}");
+    }
+
+    #[test]
+    fn sing_box_tls_reads_and_defaults_handshake_timeout() {
+        let with = crate::json::parse(
+            r#"{
+                "outbounds": [{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {
+                        "enabled": true,
+                        "insecure": true,
+                        "handshake_timeout": "250ms"
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            outbound(&with).unwrap().unwrap().handshake_timeout,
+            Some(Duration::from_millis(250))
+        );
+        let default = crate::json::parse(
+            r#"{
+                "outbounds": [{
+                    "type": "shadowtls",
+                    "server": "edge.example",
+                    "server_port": 443,
+                    "version": 2,
+                    "password": "secret",
+                    "tls": {"enabled": true, "insecure": true}
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            outbound(&default).unwrap().unwrap().handshake_timeout,
+            Some(DEFAULT_HANDSHAKE_TIMEOUT)
+        );
     }
 }
 
