@@ -4,6 +4,8 @@ ShadowTLS v1–v3 is a TLS handshake used as camouflage, followed by a record la
 
 The outbound is a transport hop, not a target connector: it ignores the destination, returns the decrypted tunnel, and is useful as a `dialerProxy` or `detour` for another outbound. Used as the default outbound it would forward raw tunnel bytes. UDP is not carried, so the protocol advertises TCP only and `udp_lane_supported` is false. A server needs `detour` to name a served inbound: the inner stream is relayed to that inbound's `listen`/`port`, because this tree has no in-process inbound injection seam. The handshake edge is a separate `handshake` object, and `handshake.detour` names an outbound that the handshake dial is carried through.
 
+A sing-box `tls` object is read through the same `outbound_tls` parser as xray: `server_name`, `insecure`, `alpn`, `min_version`/`max_version`, `utls.fingerprint` (enabled defaults false), `cipher_suites`, `curve_preferences`, `certificate`/`certificate_path`, `client_certificate`/`client_key` with their paths, `fragment`/`record_fragment`/`fragment_fallback_delay`, `kernel_tx`/`kernel_rx`, `ech.config` when `ech.enabled`, and the base64 `certificate_sha256`/`certificate_public_key_sha256` pins. `reality`, a non-`go` `engine`, `spoof`/`spoof_method`, `ech.config_path` and `ech.query_server_name` are warned and ignored. The test `sing_box_tls_reads_the_whole_tls_object` reads a populated object.
+
 ## Versions
 
 - **v1** dials a TLS 1.2-shaped handshake, then relays raw records. The server forwards the client's records until it sees ChangeCipherSpec followed by the first post-CCS record.
@@ -41,7 +43,9 @@ graph TD
 
 ShadowTLS is new here, so there is no earlier ShadowTLS path to remove. Against sing-box's `protocol/shadowtls/` and the pinned `sing-shadowtls` module, this is a rewrite: one `Reader`/`Writer` pair carries both roles, the TLS handshake is the existing shaped client instead of a second TLS stack, and the v3 ClientHello is patched in the record already being written instead of rebuilt as a second hello. The v2 snapshot is the counter the hash reader already keeps, not a reconstructed test value. The inner relay reuses the same record codec for client and server.
 
-What was not removed: every mode still runs the TLS handshake, every v3 record still pays one HMAC over its payload, the handshake records still XOR the payload, v1 still forwards records unchanged, and the listener detour still uses a loopback TCP hop to the named inbound. The handshake detour owns an outbound dial through the route table rather than bypassing it. No operation, syscall, copy or duration has been blessed yet; the four rows above stay `UNBLESSED` until `scripts/count-ops.sh`, `bench.yml` or a named test measures them.
+The record reader reuses one frame buffer across records; `read_frame_into_reuses_the_frame_buffer` asserts the pointer and capacity hold over two frames. The `Tap` reuses its output buffer, the relay loops reuse a local frame, and the three 16 KiB relay buffers are stack arrays rather than per-connection heap allocations.
+
+What was not removed: every mode still runs the TLS handshake, every v3 record still pays one HMAC over its payload, the handshake records still XOR the payload, v1 still forwards records unchanged, the first `read_frame` caller still allocates a fresh frame, and the listener detour still uses a loopback TCP hop to the named inbound. The handshake detour owns an outbound dial through the route table rather than bypassing it. No operation, syscall, copy or duration has been blessed yet; the four rows above stay `UNBLESSED` until `scripts/count-ops.sh`, `bench.yml` or a named test measures them.
 
 ## Time
 
