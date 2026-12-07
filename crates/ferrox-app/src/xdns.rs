@@ -470,16 +470,15 @@ impl Carrier {
         if !reused {
             self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
         }
-        match self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT) {
-            Ok(answer) => Some(answer),
-            Err(_) => {
-                self.udp = None;
-                if !reused {
-                    return None;
-                }
-                self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
-                self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT).ok()
+        if let Ok(answer) = self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT) {
+            Some(answer)
+        } else {
+            self.udp = None;
+            if !reused {
+                return None;
             }
+            self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
+            self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT).ok()
         }
     }
 
@@ -489,27 +488,26 @@ impl Carrier {
             self.tcp =
                 TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true).ok();
         }
-        match self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT) {
-            Ok(answer) => Some(answer),
-            Err(_) => {
-                self.tcp = None;
-                if !reused {
-                    return None;
-                }
-                self.tcp =
-                    TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true).ok();
-                self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT).ok()
+        if let Ok(answer) = self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT) {
+            Some(answer)
+        } else {
+            self.tcp = None;
+            if !reused {
+                return None;
             }
+            self.tcp =
+                TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true).ok();
+            self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT).ok()
         }
     }
 
     fn answer_doh(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
-        let reused = self.doh.as_ref().is_some_and(|session| session.reusable());
+        let reused = self.doh.as_ref().is_some_and(DohTlsSession::reusable);
         if !reused {
             self.doh = None;
         }
         if self.doh.is_none() {
-            self.doh = self.open_doh(spec);
+            self.doh = Self::open_doh(spec);
         }
         match self.doh.as_mut()?.exchange_status(query, QUERY_TIMEOUT) {
             Ok((200, answer)) => Some(answer),
@@ -519,7 +517,7 @@ impl Carrier {
                 if !reused {
                     return None;
                 }
-                self.doh = self.open_doh(spec);
+                self.doh = Self::open_doh(spec);
                 match self.doh.as_mut()?.exchange_status(query, QUERY_TIMEOUT) {
                     Ok((200, answer)) => Some(answer),
                     Ok(_) => None,
@@ -532,7 +530,7 @@ impl Carrier {
         }
     }
 
-    fn open_doh(&self, spec: &ResolverSpec) -> Option<DohTlsSession> {
+    fn open_doh(spec: &ResolverSpec) -> Option<DohTlsSession> {
         DohTlsSession::open(
             &spec.host,
             spec.port,
@@ -548,15 +546,14 @@ impl Carrier {
         if !reused {
             self.h3 = None;
         }
-        match self.ask_h3(spec, query) {
-            Ok(answer) => answer,
-            Err(_) => {
-                self.h3 = None;
-                if !reused {
-                    return None;
-                }
-                self.ask_h3(spec, query).ok().flatten()
+        if let Ok(answer) = self.ask_h3(spec, query) {
+            answer
+        } else {
+            self.h3 = None;
+            if !reused {
+                return None;
             }
+            self.ask_h3(spec, query).ok().flatten()
         }
     }
 
