@@ -33,6 +33,7 @@ pub(crate) struct Activity {
     base: Instant,
     last_ms: AtomicU64,
     read_since_flush: AtomicUsize,
+    write_since_flush: AtomicUsize,
 }
 
 impl Activity {
@@ -42,6 +43,7 @@ impl Activity {
             base: Instant::now(),
             last_ms: AtomicU64::new(0),
             read_since_flush: AtomicUsize::new(0),
+            write_since_flush: AtomicUsize::new(0),
         }
     }
 
@@ -51,6 +53,18 @@ impl Activity {
             .saturating_duration_since(self.base)
             .as_millis();
         self.last_ms.store(millis as u64, Ordering::Relaxed);
+    }
+
+    /// Writes since the last egress flush, in bytes: true (and reset) once a batch is due.
+    pub(crate) fn write_flush_due(&self, n: usize) -> bool {
+        let total = self.write_since_flush.fetch_add(n, Ordering::Relaxed) + n;
+        if total >= READ_FLUSH_BATCH {
+            self.write_since_flush
+                .store(total - READ_FLUSH_BATCH, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     /// Reads since the last egress flush, in bytes: true (and reset) once a batch is due.
@@ -5887,7 +5901,10 @@ impl QuicStream {
         }
         match conn.stream_send(self.id, buf, false) {
             Ok(n) => {
-                flush_egress(&mut conn, &self.sock);
+                // A lane push batches its egress sweep per READ_FLUSH_BATCH like the read side; a partial or small send still sweeps now, so an interactive write never waits for a batch to fill.
+                if wait || n < buf.len() || buf.len() < 8192 || self.activity.write_flush_due(n) {
+                    flush_egress(&mut conn, &self.sock);
+                }
                 Ok(n)
             }
             Err(quiche::Error::Done) if conn.is_closed() || conn.is_draining() => {
@@ -6683,6 +6700,15 @@ pub(crate) fn issue_spare_scids_len(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_writes_flush_egress_once_per_batch() {
+        let activity = Activity::new();
+        assert!(!activity.write_flush_due(100 * 1024));
+        assert!(!activity.write_flush_due(100 * 1024));
+        assert!(activity.write_flush_due(100 * 1024));
+        assert!(!activity.write_flush_due(10 * 1024));
+    }
 
     #[test]
     fn relayed_reads_flush_credit_once_per_batch() {
