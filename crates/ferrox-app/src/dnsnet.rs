@@ -1029,8 +1029,10 @@ mod math_order3_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             let mut digits = [0u8; 20];
-            total =
-                total.wrapping_add(super::decimal(&mut digits, std::hint::black_box(value)).len());
+            let text = super::decimal(&mut digits, std::hint::black_box(value));
+            total = total
+                .wrapping_add(text.len())
+                .wrapping_add(usize::from(text.as_bytes()[0]));
         }
         total
     }
@@ -1039,7 +1041,10 @@ mod math_order3_cost {
     fn length_old(value: usize, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(std::hint::black_box(value).to_string().len());
+            let text = std::hint::black_box(std::hint::black_box(value).to_string());
+            total = total
+                .wrapping_add(text.len())
+                .wrapping_add(usize::from(text.as_bytes()[0]));
         }
         total
     }
