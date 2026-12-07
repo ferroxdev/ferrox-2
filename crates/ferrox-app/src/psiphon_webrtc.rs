@@ -1584,19 +1584,6 @@ fn put_varint(out: &mut Vec<u8>, value: i64) {
     if value < 0 {
         word = !word;
     }
-    if word < 0x80 {
-        out.push(word as u8);
-        return;
-    }
-    if word < 0x4000 {
-        out.push(word as u8 | 0x80);
-        out.push((word >> 7) as u8);
-        return;
-    }
-    put_varint_long(out, word);
-}
-
-fn put_varint_long(out: &mut Vec<u8>, mut word: u64) {
     loop {
         let byte = (word & 0x7f) as u8;
         word >>= 7;
@@ -1608,22 +1595,23 @@ fn put_varint_long(out: &mut Vec<u8>, mut word: u64) {
     }
 }
 
+fn zigzag(word: u64) -> i64 {
+    ((word >> 1) as i64) ^ -((word & 1) as i64)
+}
+
 /// Decode one signed zigzag varint and advance `at`.
 fn take_varint(data: &[u8], at: &mut usize) -> Option<i64> {
-    let first = *data.get(*at)?;
+    let (&first, rest) = data.get(*at..)?.split_first()?;
     if first & 0x80 == 0 {
         *at += 1;
-        let word = u64::from(first);
-        let value = (word >> 1).cast_signed();
-        return Some(if word & 1 == 0 { value } else { !value });
+        return Some(zigzag(u64::from(first)));
     }
-    if let Some(&second) = data.get(*at + 1)
+    if let Some(&second) = rest.first()
         && second & 0x80 == 0
     {
         let word = u64::from(first & 0x7f) | (u64::from(second) << 7);
         *at += 2;
-        let value = (word >> 1).cast_signed();
-        return Some(if word & 1 == 0 { value } else { !value });
+        return Some(zigzag(word));
     }
     take_varint_long(data, at)
 }
@@ -1638,8 +1626,7 @@ fn take_varint_long(data: &[u8], at: &mut usize) -> Option<i64> {
         word |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             *at += offset + 1;
-            let value = (word >> 1).cast_signed();
-            return Some(if word & 1 == 0 { value } else { !value });
+            return Some(zigzag(word));
         }
         shift += 7;
     }
@@ -2904,22 +2891,6 @@ mod hex_cost {
 
 #[cfg(test)]
 mod math_order2_cost {
-    fn old_put_varint(out: &mut Vec<u8>, value: i64) {
-        let mut word = (value as u64) << 1;
-        if value < 0 {
-            word = !word;
-        }
-        loop {
-            let byte = (word & 0x7f) as u8;
-            word >>= 7;
-            if word == 0 {
-                out.push(byte);
-                return;
-            }
-            out.push(byte | 0x80);
-        }
-    }
-
     fn old_take_varint(data: &[u8], at: &mut usize) -> Option<i64> {
         let mut word = 0u64;
         let mut shift = 0u32;
@@ -2962,30 +2933,6 @@ mod math_order2_cost {
         total
     }
 
-    #[inline(never)]
-    fn put_fast(value: i64, rounds: usize) -> usize {
-        let mut out = Vec::with_capacity(10);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            super::put_varint(&mut out, std::hint::black_box(value));
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn put_old(value: i64, rounds: usize) -> usize {
-        let mut out = Vec::with_capacity(10);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            old_put_varint(&mut out, std::hint::black_box(value));
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
     #[test]
     fn the_webrtc_padding_varint_costs_the_first_byte() {
         let data = [0x2a];
@@ -3009,28 +2956,6 @@ mod math_order2_cost {
             super::take_varint(&data, &mut fast),
             old_take_varint(&data, &mut old)
         );
-        assert_eq!(fast, old);
-    }
-
-    #[test]
-    fn the_webrtc_varint_write_costs_the_short_form() {
-        let value = -5;
-        assert_eq!(put_fast(value, 4), put_old(value, 4));
-        let mut fast = Vec::new();
-        let mut old = Vec::new();
-        super::put_varint(&mut fast, value);
-        old_put_varint(&mut old, value);
-        assert_eq!(fast, old);
-    }
-
-    #[test]
-    fn the_webrtc_varint_write_costs_the_two_byte_form() {
-        let value = 300;
-        assert_eq!(put_fast(value, 4), put_old(value, 4));
-        let mut fast = Vec::new();
-        let mut old = Vec::new();
-        super::put_varint(&mut fast, value);
-        old_put_varint(&mut old, value);
         assert_eq!(fast, old);
     }
 }

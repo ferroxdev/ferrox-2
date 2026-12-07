@@ -2303,17 +2303,13 @@ impl<'a> Pb<'a> {
 }
 
 fn varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let first = *bytes.first()?;
+    let (&first, rest) = bytes.split_first()?;
     if first & 0x80 == 0 {
-        return Some((u64::from(first), &bytes[1..]));
+        return Some((u64::from(first), rest));
     }
-    if let Some(&second) = bytes.get(1)
-        && second & 0x80 == 0
-    {
-        return Some((
-            u64::from(first & 0x7F) | (u64::from(second) << 7),
-            &bytes[2..],
-        ));
+    let (&second, rest) = rest.split_first()?;
+    if second & 0x80 == 0 {
+        return Some((u64::from(first & 0x7F) | (u64::from(second) << 7), rest));
     }
     varint_long(bytes)
 }
@@ -2334,20 +2330,7 @@ fn varint_long(bytes: &[u8]) -> Option<(u64, &[u8])> {
     None
 }
 
-fn put_varint(out: &mut Vec<u8>, value: u64) {
-    if value < 0x80 {
-        out.push(value as u8);
-        return;
-    }
-    if value < 0x4000 {
-        out.push(value as u8 | 0x80);
-        out.push((value >> 7) as u8);
-        return;
-    }
-    put_varint_long(out, value);
-}
-
-fn put_varint_long(out: &mut Vec<u8>, mut value: u64) {
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
         value >>= 7;
@@ -4547,14 +4530,6 @@ mod math_order2_cost {
         None
     }
 
-    fn old_put_varint(out: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            out.push(value as u8 | 0x80);
-            value >>= 7;
-        }
-        out.push(value as u8);
-    }
-
     #[inline(never)]
     fn decode_fast(input: &[u8], rounds: usize) -> usize {
         let mut total = 0usize;
@@ -4575,30 +4550,6 @@ mod math_order2_cost {
         total
     }
 
-    #[inline(never)]
-    fn encode_fast(value: u64, rounds: usize) -> usize {
-        let mut out = Vec::with_capacity(10);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            super::put_varint(&mut out, std::hint::black_box(value));
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn encode_old(value: u64, rounds: usize) -> usize {
-        let mut out = Vec::with_capacity(10);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            out.clear();
-            old_put_varint(&mut out, std::hint::black_box(value));
-            total = total.wrapping_add(out.len());
-        }
-        total
-    }
-
     #[test]
     fn the_api_key_varint_costs_the_first_byte() {
         let input = [0x2a];
@@ -4611,27 +4562,5 @@ mod math_order2_cost {
         let input = [0xac, 0x02];
         assert_eq!(decode_fast(&input, 4), decode_old(&input, 4));
         assert_eq!(super::varint(&input), old_varint(&input));
-    }
-
-    #[test]
-    fn the_api_varint_write_costs_the_short_form() {
-        let value = 0x7f;
-        assert_eq!(encode_fast(value, 4), encode_old(value, 4));
-        let mut fast = Vec::new();
-        let mut old = Vec::new();
-        super::put_varint(&mut fast, value);
-        old_put_varint(&mut old, value);
-        assert_eq!(fast, old);
-    }
-
-    #[test]
-    fn the_api_varint_write_costs_the_two_byte_form() {
-        let value = 0x3fff;
-        assert_eq!(encode_fast(value, 4), encode_old(value, 4));
-        let mut fast = Vec::new();
-        let mut old = Vec::new();
-        super::put_varint(&mut fast, value);
-        old_put_varint(&mut old, value);
-        assert_eq!(fast, old);
     }
 }
