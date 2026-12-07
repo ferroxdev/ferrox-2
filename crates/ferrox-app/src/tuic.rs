@@ -3443,7 +3443,7 @@ mod tests {
         );
         let last = pending.last().expect("the dissociate was queued");
         assert_eq!(last.data[1], wire::DISSOCIATE);
-        assert_eq!(&last.data[2..4], &7u16.to_be_bytes());
+        assert_eq!(&last.data[2..4], &7u16.to_be_bytes()[..]);
     }
 
     #[test]

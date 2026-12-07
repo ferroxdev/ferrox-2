@@ -71,7 +71,7 @@ impl TlsCell {
 
     fn update<R>(&mut self, f: impl FnOnce(&mut Tls) -> R) -> R {
         match self {
-            Self::Owned(tls) => f(&mut **tls),
+            Self::Owned(tls) => f(tls),
             Self::Shared(tls) => f(&mut tls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)),
