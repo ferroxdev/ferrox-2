@@ -3654,7 +3654,8 @@ impl Handler {
             if let Some(mtu) = reported_mtu(ip.protocol, body) {
                 Self::shrink_flow(&flow, mtu);
             } else {
-                return Ok(());
+                let id = flow.id;
+                self.close_flow(key, id, None);
             }
         }
         Ok(())

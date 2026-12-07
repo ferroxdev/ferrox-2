@@ -1055,7 +1055,7 @@ fn server_config(inbound: &Json, root: &Json, path: &str) -> Result<ServerConfig
     let mut password = password;
     if password.is_empty() && version == Version::V2 {
         match users.as_slice() {
-            [only] => password = only.password.clone(),
+            [only] => password.clone_from(&only.password),
             _ => {
                 return Err(format!(
                     "{path} v2 names users without a top-level password"

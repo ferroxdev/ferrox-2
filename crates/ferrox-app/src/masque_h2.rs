@@ -856,6 +856,31 @@ fn handshake(
     Ok(client)
 }
 
+fn apply_settings_window(
+    body: &[u8],
+    send_window: &mut i64,
+    peer_window: &mut i64,
+) -> Result<(), ()> {
+    if !body.len().is_multiple_of(6) {
+        return Err(());
+    }
+    let mut at = 0;
+    while at + 6 <= body.len() {
+        let setting = u16::from_be_bytes([body[at], body[at + 1]]);
+        let value = u32::from_be_bytes([body[at + 2], body[at + 3], body[at + 4], body[at + 5]]);
+        if setting == SETTINGS_INITIAL_WINDOW {
+            if u64::from(value) > h2::WINDOW_MAX {
+                return Err(());
+            }
+            let next = i64::from(value);
+            *send_window = (*send_window + next - *peer_window).min(WINDOW_CEILING);
+            *peer_window = next;
+        }
+        at += 6;
+    }
+    Ok(())
+}
+
 impl Client {
     /// Dial the edge over TLS, negotiate h2, and handshake.
     #[allow(clippy::too_many_arguments)]
@@ -1089,30 +1114,12 @@ impl Client {
         }
         match kind {
             h2::T_SETTINGS if flags & h2::F_ACK == 0 => {
-                if id != 0 || body.len() % 6 != 0 {
+                if id != 0
+                    || apply_settings_window(body, &mut self.send_window, &mut self.peer_window)
+                        .is_err()
+                {
                     self.end = true;
                     return;
-                }
-                let mut at = 0;
-                while at + 6 <= body.len() {
-                    let setting = u16::from_be_bytes([body[at], body[at + 1]]);
-                    let value = u32::from_be_bytes([
-                        body[at + 2],
-                        body[at + 3],
-                        body[at + 4],
-                        body[at + 5],
-                    ]);
-                    if setting == SETTINGS_INITIAL_WINDOW {
-                        if u64::from(value) > h2::WINDOW_MAX {
-                            self.end = true;
-                            return;
-                        }
-                        let next = i64::from(value);
-                        self.send_window =
-                            (self.send_window + next - self.peer_window).min(WINDOW_CEILING);
-                        self.peer_window = next;
-                    }
-                    at += 6;
                 }
                 self.wire.send(h2::T_SETTINGS, h2::F_ACK, 0, &[]);
             }
@@ -1591,30 +1598,12 @@ impl Session {
         }
         match kind {
             h2::T_SETTINGS if flags & h2::F_ACK == 0 => {
-                if id != 0 || body.len() % 6 != 0 {
+                if id != 0
+                    || apply_settings_window(body, &mut self.send_window, &mut self.peer_window)
+                        .is_err()
+                {
                     self.protocol_error(wire);
                     return;
-                }
-                let mut at = 0;
-                while at + 6 <= body.len() {
-                    let setting = u16::from_be_bytes([body[at], body[at + 1]]);
-                    let value = u32::from_be_bytes([
-                        body[at + 2],
-                        body[at + 3],
-                        body[at + 4],
-                        body[at + 5],
-                    ]);
-                    if setting == SETTINGS_INITIAL_WINDOW {
-                        if u64::from(value) > h2::WINDOW_MAX {
-                            self.protocol_error(wire);
-                            return;
-                        }
-                        let next = i64::from(value);
-                        self.send_window =
-                            (self.send_window + next - self.peer_window).min(WINDOW_CEILING);
-                        self.peer_window = next;
-                    }
-                    at += 6;
                 }
                 wire.send(h2::T_SETTINGS, h2::F_ACK, 0, &[]);
             }
