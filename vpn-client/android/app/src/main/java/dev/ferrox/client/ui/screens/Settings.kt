@@ -627,6 +627,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     }
     if (showApps) {
         AppPickerDialog(
+            language = language,
             selected = draft.perAppPackages.toSet(),
             onDismiss = { showApps = false },
             onSave = { selected ->
@@ -687,6 +688,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     }
     if (showRawConfig) {
         RawConfigDialog(
+            language = language,
             valid = state.configValid,
             onValidate = client::validateConfig,
             onClearValidate = client::clearConfigValid,
@@ -699,6 +701,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     }
     if (showFoxy) {
         FoxyDialog(
+            language = language,
             currentEmail = state.foxyEmail,
             onDismiss = { showFoxy = false },
             onSave = { email, password ->
@@ -715,6 +718,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
 
 @Composable
 private fun RawConfigDialog(
+    language: Language,
     valid: dev.ferrox.client.model.ConfigValid?,
     onValidate: (String) -> Unit,
     onClearValidate: () -> Unit,
@@ -723,6 +727,7 @@ private fun RawConfigDialog(
 ) {
     var text by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf(ImportHint.AUTO) }
+    val t: (String) -> String = { I18n.t(language, it) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(t("raw_config_editor")) },
@@ -782,11 +787,13 @@ private fun RawConfigDialog(
 
 @Composable
 private fun AppPickerDialog(
+    language: Language,
     selected: Set<String>,
     onDismiss: () -> Unit,
     onSave: (Set<String>) -> Unit,
 ) {
     val context = LocalContext.current
+    val t: (String) -> String = { I18n.t(language, it) }
     val apps = remember {
         val manager = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -864,6 +871,7 @@ private fun AppPickerDialog(
 
 @Composable
 private fun FoxyDialog(
+    language: Language,
     currentEmail: String,
     onDismiss: () -> Unit,
     onSave: (String, String) -> Unit,
@@ -871,6 +879,7 @@ private fun FoxyDialog(
 ) {
     var email by remember { mutableStateOf(currentEmail) }
     var password by remember { mutableStateOf("") }
+    val t: (String) -> String = { I18n.t(language, it) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(t("foxy_account")) },

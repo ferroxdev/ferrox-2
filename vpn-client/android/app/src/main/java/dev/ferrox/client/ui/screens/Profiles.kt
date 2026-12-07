@@ -250,12 +250,13 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
         )
     }
     sharing?.let { profile ->
-        QrDialog(profile = profile, onDismiss = { sharing = null })
+        QrDialog(profile = profile, language = language, onDismiss = { sharing = null })
     }
     previewing?.let { profile ->
         ConfigPreviewDialog(
             profile = profile,
             config = client.previewConfig(profile),
+            language = language,
             onDismiss = { previewing = null },
         )
     }
@@ -471,6 +472,7 @@ private fun ProfileEditorDialog(
     onDismiss: () -> Unit,
     onSave: (Profile) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     var name by remember(profile) { mutableStateOf(profile?.name.orEmpty()) }
     var protocol by remember(profile) { mutableStateOf(profile?.protocol ?: Protocol.VLESS) }
     var address by remember(profile) { mutableStateOf(profile?.address.orEmpty()) }
@@ -602,6 +604,7 @@ private fun ImportDialog(
     val context = LocalContext.current
     var text by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf(ImportHint.AUTO) }
+    val t: (String) -> String = { I18n.t(language, it) }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
@@ -699,7 +702,8 @@ private fun ImportDialog(
 }
 
 @Composable
-private fun ConfigPreviewDialog(profile: Profile, config: String, onDismiss: () -> Unit) {
+private fun ConfigPreviewDialog(profile: Profile, config: String, language: Language, onDismiss: () -> Unit) {
+    val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -733,7 +737,8 @@ private fun ConfigPreviewDialog(profile: Profile, config: String, onDismiss: () 
 }
 
 @Composable
-private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
+private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit) {
+    val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     val text = profile.link ?: profile.raw
     AlertDialog(

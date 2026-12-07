@@ -227,6 +227,7 @@ private fun SubscriptionDialog(
     onDismiss: () -> Unit,
     onSave: (Subscription) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     var name by remember(subscription) { mutableStateOf(subscription?.name.orEmpty()) }
     var url by remember(subscription) { mutableStateOf(subscription?.url.orEmpty()) }
     var format by remember(subscription) {

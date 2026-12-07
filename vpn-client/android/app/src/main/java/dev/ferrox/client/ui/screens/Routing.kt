@@ -308,6 +308,7 @@ private fun RuleDialog(
     onDismiss: () -> Unit,
     onSave: (RoutingRule) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     var kind by remember(rule) { mutableStateOf(rule?.kind ?: RouteKind.DOMAIN_SUFFIX) }
     var value by remember(rule) { mutableStateOf(rule?.value.orEmpty()) }
     var action by remember(rule) { mutableStateOf(rule?.action ?: RouteAction.PROXY) }
