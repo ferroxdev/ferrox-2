@@ -1463,7 +1463,7 @@ mod tests {
             let mut buf = [0u8; 16];
             match reader.peek_from(&mut source, &mut buf) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                _ => continue,
+                _ => {}
             }
         }
         panic!("some byte value must decode to nothing in the default table");

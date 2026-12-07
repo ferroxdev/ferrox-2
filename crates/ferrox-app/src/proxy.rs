@@ -11139,7 +11139,7 @@ fn fallback_write_head(peer: &mut FallbackPeer, head: &[u8]) -> bool {
         }
         FallbackPeer::Udp(socket) => {
             let _ = socket.set_write_timeout(Some(budget));
-            let ok = socket.write_all(head).is_ok();
+            let ok = socket.send(head).is_ok();
             let _ = socket.set_write_timeout(None);
             ok
         }
