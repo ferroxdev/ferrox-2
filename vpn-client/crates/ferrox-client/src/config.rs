@@ -381,13 +381,40 @@ fn foxy_grant(text: &str, value: &Value) -> Option<FoxyImport> {
     })
 }
 
+fn foxy_token_file(path: &str) -> Option<String> {
+    use std::io::Read as _;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dir) = lane_dir() {
+        roots.push(dir);
+    }
+    if let Some(dir) = cli_conf_dir() {
+        roots.push(dir);
+    }
+    if !roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .any(|root| canonical.starts_with(&root))
+    {
+        return None;
+    }
+    let mut text = String::new();
+    let mut file = std::fs::File::open(&canonical).ok()?;
+    std::io::Read::by_ref(&mut file)
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= 1024 * 1024).then_some(text)
+}
+
 fn parse_foxy_settings(settings: &Value) -> Result<FoxyImport, String> {
     let mut account = FoxyAccount {
         email: field(settings, "email").unwrap_or_default(),
         password: field(settings, "password").unwrap_or_default(),
     };
     let token = field(settings, "tokenFile")
-        .and_then(|path| std::fs::read_to_string(path).ok())
+        .as_deref()
+        .and_then(foxy_token_file)
         .filter(|text| !text.trim().is_empty());
     if account.email.is_empty() {
         account.email = token.as_deref().and_then(token_email).unwrap_or_default();
@@ -778,9 +805,9 @@ fn psiphon_regions(settings: &Settings) -> Result<Vec<LaneRegion>, String> {
     let document = json!({"inbounds": [], "outbounds": [outbound]});
     let path =
         crate::storage::runtime_dir().join(format!("psiphon-regions-{}.json", std::process::id()));
-    std::fs::write(
+    crate::storage::write_private(
         &path,
-        serde_json::to_vec(&document).map_err(|error| format!("config: {error}"))?,
+        &serde_json::to_vec(&document).map_err(|error| format!("config: {error}"))?,
     )
     .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     let output = std::process::Command::new(binary)
@@ -1615,6 +1642,24 @@ mod tests {
 
     fn settings() -> Settings {
         Settings::default()
+    }
+
+    #[test]
+    fn a_token_file_outside_the_client_roots_is_not_read() {
+        let secret =
+            std::env::temp_dir().join(format!("ferrox-tokenfile-test-{}.txt", std::process::id()));
+        std::fs::write(&secret, "s3cr3t-token").expect("writes secret");
+        let import = parse_foxy_account(&format!(
+            "{{\"email\":\"lane@example.com\",\"password\":\"pw\",\"tokenFile\":\"{}\"}}",
+            secret.display()
+        ))
+        .expect("parses")
+        .expect("a foxy import");
+        let _ = std::fs::remove_file(&secret);
+        assert!(
+            import.token.is_none(),
+            "an outside token file must not be read"
+        );
     }
 
     #[test]

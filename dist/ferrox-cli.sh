@@ -1167,7 +1167,7 @@ write_lane_meta() {
 
 load_lane_meta() {
   [ -f "$META_FILE" ] || return 1
-  local line
+  local line filtered="" rest tok
   GENERATED=0
   while IFS= read -r line; do
     case "$line" in
@@ -1176,6 +1176,26 @@ load_lane_meta() {
       generated=*) GENERATED="${line#generated=}" ;;
     esac
   done <"$META_FILE"
+  case "$GENERATED" in 0|1) ;; *) GENERATED=0 ;; esac
+  if [ "$GENERATED" = 1 ]; then
+    case "$CFG" in
+      "$CONF_DIR"/lane.json) ;;
+      "$CONF_DIR"/lane-*.json)
+        case "${CFG##*/}" in *[!A-Za-z0-9._-]*) GENERATED=0 ;; esac ;;
+      *) GENERATED=0 ;;
+    esac
+  fi
+  rest="$FRONTS"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) tok="${rest%%,*}"; rest="${rest#*,}" ;;
+      *) tok="$rest"; rest="" ;;
+    esac
+    case "$tok" in
+      socks|http|mixed) filtered="${filtered:+$filtered,}$tok" ;;
+    esac
+  done
+  FRONTS="$filtered"
 }
 
 foxy_outbound() {
@@ -2031,10 +2051,10 @@ proxy_service_snapshot() {
   [ -n "$x_server" ] || x_server=-
   [ -n "$x_port" ] || x_port=-
   printf '0\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$(proxy_snapshot_escape "$svc")" "$s_on" "$s_server" "$s_port" "$s_auth" \
-    "$w_on" "$w_server" "$w_port" "$w_auth" \
-    "$x_on" "$x_server" "$x_port" "$x_auth" \
-    "$p_on" "$p_url" "$a_on" "$bypass"
+    "$(proxy_snapshot_escape "$svc")" "$s_on" "$(proxy_snapshot_escape "$s_server")" "$s_port" "$s_auth" \
+    "$w_on" "$(proxy_snapshot_escape "$w_server")" "$w_port" "$w_auth" \
+    "$x_on" "$(proxy_snapshot_escape "$x_server")" "$x_port" "$x_auth" \
+    "$p_on" "$(proxy_snapshot_escape "$p_url")" "$a_on" "$(proxy_snapshot_escape "$bypass")"
 }
 
 proxy_snapshot_escape() {
@@ -2110,6 +2130,11 @@ proxy_restore_service() {
   IFS=$'\t' read -r armed svc s_on s_server s_port s_auth w_on w_server w_port w_auth \
     x_on x_server x_port x_auth p_on p_url a_on bypass <<< "$line"
   svc="$(proxy_snapshot_unescape "$svc")"
+  s_server="$(proxy_snapshot_unescape "$s_server")"
+  w_server="$(proxy_snapshot_unescape "$w_server")"
+  x_server="$(proxy_snapshot_unescape "$x_server")"
+  p_url="$(proxy_snapshot_unescape "$p_url")"
+  bypass="$(proxy_snapshot_unescape "$bypass")"
   [ "$armed" = 1 ] || return 0
   proxy_service_exists "$svc" || return 0
   proxy_restore_one "$svc" socks "$s_on" "$s_server" "$s_port" "$s_auth" ||
@@ -2168,6 +2193,11 @@ proxy_lock() {
   dir="$(absolute_path "$STATE_DIR")/system-proxy.lock.d"
   ( umask 077; mkdir -p "$dir" ) 2>/dev/null ||
     { say "system proxy: cannot create $STATE_DIR." >&2; return 1; }
+  if [ -L "$dir" ] || [ ! -O "$dir" ]; then
+    say "system proxy: lock directory is not owned by this user; refusing." >&2
+    return 1
+  fi
+  chmod 700 "$dir" 2>/dev/null || true
   ready="$dir/ready.$$"
   release="$dir/release.$$"
   rm -f "$ready" "$release"
@@ -2617,6 +2647,7 @@ pid_exe_is() {
 
 lane_pid_runs() {
   local pid="$1" cfg="$2" command
+  [ "${#cfg}" -ge 8 ] || return 1
   pid_exe_is "$pid" "$BIN" || return 1
   command="$(ps -p "$pid" -ww -o command= 2>/dev/null)" || return 1
   case "$command" in
@@ -3152,6 +3183,9 @@ supervise_lane() {
 
 stop_lane() {
   local clear="${1:-1}" supervisor waited=0 pid stopped=1 command
+  if [ "$clear" = 1 ]; then
+    bump_stop_epoch || true
+  fi
   load_lane_meta || true
   if lane_running; then
     pid="$(lane_pid)"
@@ -3244,10 +3278,11 @@ forget_lane_config() {
 }
 
 bump_stop_epoch() {
-  local n
+  local n tmp="$STATE_DIR/.stop-epoch.$$"
   n="$(cat "$STATE_DIR/stop-epoch" 2>/dev/null || echo 0)"
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
-  printf '%s\n' "$((n + 1))" >"$STATE_DIR/stop-epoch"
+  printf '%s\n' "$((n + 1))" >"$tmp" || return 1
+  mv -f "$tmp" "$STATE_DIR/stop-epoch"
 }
 
 # The account is shared, so signing out ends every lane; each owns its pid and config.

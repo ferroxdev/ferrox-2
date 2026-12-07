@@ -1177,11 +1177,17 @@ impl Resolver {
             };
         }
         let mut stale = None;
+        let cache_key: Cow<str> = match &name {
+            owned if owned.bytes().any(|byte| byte.is_ascii_uppercase()) => {
+                Cow::Owned(owned.to_ascii_lowercase())
+            }
+            borrowed => Cow::Borrowed(borrowed),
+        };
         if !server.cache.disable {
             let Ok(held) = self.cache[index].lock() else {
                 return Lookup::Failed;
             };
-            if let Some(entry) = held.get(name)
+            if let Some(entry) = held.get(cache_key.as_ref())
                 && let Some(record) = family.cached(entry)
             {
                 if record.expires > Instant::now() {
@@ -1218,7 +1224,7 @@ impl Resolver {
                         held.clear();
                     }
                 }
-                let entry = held.entry(name.to_owned()).or_default();
+                let entry = held.entry(cache_key.into_owned()).or_default();
                 family.store(
                     entry,
                     CacheRecord {
@@ -2174,6 +2180,8 @@ struct FakePool {
     tail: Option<usize>,
 }
 
+const MAX_PLACE_PROBES: u128 = 4096;
+
 impl FakePool {
     fn allocate(&mut self, name: &str) -> Option<IpAddr> {
         let lowered;
@@ -2199,7 +2207,7 @@ impl FakePool {
     fn place(&mut self, name: &str, now: u128) -> Option<IpAddr> {
         let span = 1u128.checked_shl(self.rooms).unwrap_or(u128::MAX);
         let mut offset = now % span;
-        for _ in 0..span {
+        for _ in 0..span.min(MAX_PLACE_PROBES) {
             let ip = self.ip(self.base.wrapping_add(offset));
             if !self.by_ip.contains_key(&ip) {
                 // The oldest name makes room before the new one is linked, so the pool holds exactly `lru_size` names and evicts the one the queue's front would have.
@@ -2221,7 +2229,15 @@ impl FakePool {
                 offset = 0;
             }
         }
-        None
+        let old = self.head?;
+        let ip = self.slots[old].as_ref()?.ip;
+        self.unlink(old);
+        let slot = self.slots[old].take()?;
+        self.by_name.remove(&slot.name);
+        self.by_ip.remove(&slot.ip);
+        self.free.push(old);
+        self.hold(name, ip);
+        Some(ip)
     }
 
     fn ip(&self, value: u128) -> IpAddr {
@@ -2700,6 +2716,8 @@ mod resolver_tests {
         assert_eq!(first.len(), 2);
         let (second, _) = resolver.lookup("example.com").expect("cached");
         assert_eq!(second, first);
+        let (variant, _) = resolver.lookup("EXAMPLE.COM").expect("case variant cached");
+        assert_eq!(variant, first);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
     }
 
@@ -3105,6 +3123,18 @@ mod resolver_tests {
                 u32::from_be_bytes([a, b, c, d])
             }
         }
+    }
+
+    #[test]
+    fn a_nearly_full_pool_evicts_instead_of_scanning_the_whole_span() {
+        let mut pool = a_pool(131_071);
+        for k in 0..131_071u128 {
+            assert!(pool.place(&format!("n{k}.test"), k).is_some());
+        }
+        let placed = pool.place("new.test", 0).expect("bounded eviction places");
+        assert_eq!(placed, pool.ip(pool.base));
+        assert!(!pool.by_name.contains_key("n0.test"));
+        assert_eq!(pool.by_name.len(), 131_071);
     }
 
     /// The highest `/126` has `base + span` wrapping to zero; a fixed loop must advance inside the

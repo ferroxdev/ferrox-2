@@ -20,6 +20,7 @@ use super::go_rand::GoRand;
 
 /// One read asks for this many wire octets at a time; the reference's own reader buffer.
 const READ_CHUNK: usize = 32 * 1024;
+const MAX_EMPTY_FILLS: u32 = 1024;
 
 /// The number of nondecreasing four-tuples of six-bit groups: `C(67, 4)`.
 const RANK_SPACE: usize = 766_480;
@@ -611,12 +612,20 @@ impl Reader {
         if buf.is_empty() {
             return Ok(0);
         }
+        let mut empty_fills = 0u32;
         loop {
             if let Some(n) = self.take(buf) {
                 return Ok(n);
             }
             if !self.fill(inner)? {
                 return Ok(0);
+            }
+            empty_fills += 1;
+            if empty_fills > MAX_EMPTY_FILLS {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "sudoku: too many chunks without decodable bytes",
+                ));
             }
         }
     }
@@ -625,6 +634,7 @@ impl Reader {
         if buf.is_empty() {
             return Ok(0);
         }
+        let mut empty_fills = 0u32;
         loop {
             if self.pending.len() > self.at {
                 let n = (self.pending.len() - self.at).min(buf.len());
@@ -635,6 +645,13 @@ impl Reader {
             self.at = 0;
             if !self.fill(inner)? {
                 return Ok(0);
+            }
+            empty_fills += 1;
+            if empty_fills > MAX_EMPTY_FILLS {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "sudoku: too many chunks without decodable bytes",
+                ));
             }
         }
     }
@@ -1435,6 +1452,21 @@ mod tests {
             got += n;
         }
         assert_eq!(decoded, plain);
+    }
+
+    #[test]
+    fn a_peek_stops_after_bounded_empty_fills() {
+        let config = stage("hunter2", "", &[]);
+        for candidate in 0..=255u8 {
+            let mut reader = config.open_read(MaskRole::Server);
+            let mut source = std::io::repeat(candidate).take(40_000_000);
+            let mut buf = [0u8; 16];
+            match reader.peek_from(&mut source, &mut buf) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                _ => {}
+            }
+        }
+        panic!("some byte value must decode to nothing in the default table");
     }
 
     #[test]

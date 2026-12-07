@@ -87,7 +87,10 @@ pub fn http_delay(proxy_port: u16, url: &str, timeout: Duration) -> Option<u32> 
     Some(millis(started.elapsed()))
 }
 
-fn parse_http(url: &str) -> Option<(String, u16, String)> {
+pub(crate) fn parse_http(url: &str) -> Option<(String, u16, String)> {
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return None;
+    }
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))?;
@@ -95,13 +98,31 @@ fn parse_http(url: &str) -> Option<(String, u16, String)> {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_owned()),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host.to_owned(), port.parse().ok()?),
-        None => (
-            authority.to_owned(),
-            if url.starts_with("https://") { 443 } else { 80 },
-        ),
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return None;
+    }
+    let default_port = if url.starts_with("https://") { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']')?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse().ok()?
+        };
+        (host.to_owned(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host.to_owned(), port.parse().ok()?),
+            None => (authority.to_owned(), default_port),
+        }
     };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
     Some((host, port, path))
 }
 
@@ -135,6 +156,23 @@ mod tests {
         });
         let ms = tcp_ping("127.0.0.1", port, TCP_TIMEOUT);
         assert!(ms.is_some());
+    }
+
+    #[test]
+    fn a_probe_url_with_controls_userinfo_or_no_port_is_refused() {
+        assert!(parse_http("http://127.0.0.1:18080/x\r\nX-Injected: 1").is_none());
+        assert!(parse_http("http://127.0.0.1:18080/x y").is_none());
+        assert!(parse_http("http://user:pass@127.0.0.1:18080/").is_none());
+        assert!(parse_http("http://127.0.0.1:0/").is_none());
+        assert!(parse_http("http://127.0.0.1?x=1").is_none());
+        assert_eq!(
+            parse_http("http://[::1]:8443/p?q=1"),
+            Some(("::1".to_owned(), 8443, "/p?q=1".to_owned()))
+        );
+        assert_eq!(
+            parse_http("https://example.com"),
+            Some(("example.com".to_owned(), 443, "/".to_owned()))
+        );
     }
 
     #[test]

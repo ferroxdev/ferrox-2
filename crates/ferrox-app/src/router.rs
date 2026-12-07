@@ -4159,6 +4159,7 @@ const SUFFIX_LABEL: u8 = 0x08;
 const ANY_LABEL: u8 = b'*';
 const MAX_DOMAIN_KEY: usize = 4096;
 const MAX_EXPANDED_DOMAIN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ASSET_ENTRIES: usize = 1_000_000;
 
 /// A `sing-box` succinct domain trie, kept only for `AdGuard` rule items; ordinary domain items are
 /// flattened into the hash tables above so a match never walks a trie.
@@ -5187,10 +5188,17 @@ fn add_geosite(
         Err(_) if private_fallback => return add_private_sites(matcher, assets),
         Err(error) => return Err(error),
     };
+    let mut bad_regex = 0usize;
     for entry in entries.iter() {
         if let Err(error) = matcher.add(entry.kind, Arc::clone(&entry.value)) {
-            eprintln!("routing: ignoring an invalid geosite regex: {error}");
+            bad_regex += 1;
+            if bad_regex <= 8 {
+                eprintln!("routing: ignoring an invalid geosite regex: {error}");
+            }
         }
+    }
+    if bad_regex > 8 {
+        eprintln!("routing: ignoring {bad_regex} invalid geosite regexes in total");
     }
     Ok(())
 }
@@ -5994,6 +6002,9 @@ fn geosite_entry(
                     deferred.push(raw);
                 } else if matched && let Some(entry) = domain_entry(raw, wanted)? {
                     entries.push(entry);
+                    if entries.len() > MAX_ASSET_ENTRIES {
+                        return Err("geosite asset is too large".to_owned());
+                    }
                 }
             }
             _ => reader.skip(wire)?,
@@ -6003,6 +6014,9 @@ fn geosite_entry(
         for raw in deferred {
             if let Some(entry) = domain_entry(raw, wanted)? {
                 entries.push(entry);
+                if entries.len() > MAX_ASSET_ENTRIES {
+                    return Err("geosite asset is too large".to_owned());
+                }
             }
         }
     } else {
@@ -6099,6 +6113,9 @@ fn geoip_entry(bytes: &[u8], code: &str, cidrs: &mut Vec<(IpAddr, u32)>) -> Resu
                     deferred.push(raw);
                 } else if matched && let Some(cidr) = geoip_cidr(raw)? {
                     cidrs.push(cidr);
+                    if cidrs.len() > MAX_ASSET_ENTRIES {
+                        return Err("geoip asset is too large".to_owned());
+                    }
                 }
             }
             _ => reader.skip(wire)?,
@@ -6108,6 +6125,9 @@ fn geoip_entry(bytes: &[u8], code: &str, cidrs: &mut Vec<(IpAddr, u32)>) -> Resu
         for raw in deferred {
             if let Some(cidr) = geoip_cidr(raw)? {
                 cidrs.push(cidr);
+                if cidrs.len() > MAX_ASSET_ENTRIES {
+                    return Err("geoip asset is too large".to_owned());
+                }
             }
         }
     } else {
@@ -6421,6 +6441,16 @@ mod tests {
 
     fn geoip_code(path: &Path, code: &str, cidrs: &[(IpAddr, u32)]) {
         std::fs::write(path, geoip(code, cidrs)).expect("writes geoip");
+    }
+
+    #[test]
+    fn a_geosite_entry_past_the_entry_cap_is_refused() {
+        let mut entry = bytes_field(1, b"TEST");
+        for _ in 0..=MAX_ASSET_ENTRIES {
+            entry.extend(bytes_field(2, &domain(3, "a", &[])));
+        }
+        let mut entries = Vec::new();
+        assert!(geosite_entry(&entry, "TEST", &[], &mut entries).is_err());
     }
 
     #[test]

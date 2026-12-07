@@ -1386,6 +1386,13 @@ impl Service {
     }
 
     fn validate_config(&mut self, text: &str, format: &str) {
+        if text.len() > 10 * 1024 * 1024 || (format == "yaml" && import::yaml_unsafe_shape(text)) {
+            self.events.emit(Event::ConfigValid {
+                ok: false,
+                message: format!("{format}: unsupported or oversized document"),
+            });
+            return;
+        }
         let value: serde_json::Value = if format == "yaml" {
             match serde_yaml_ng::from_str(text) {
                 Ok(value) => value,
@@ -1526,7 +1533,19 @@ impl Service {
     fn restore(&mut self, path: String) {
         let path = PathBuf::from(path);
         match storage::Store::import(&path) {
-            Ok(store) => {
+            Ok(mut store) => {
+                store.settings.engine_path = None;
+                store.settings.singbox_path = None;
+                if crate::latency::parse_http(&store.settings.latency_url).is_none() {
+                    store.settings.latency_url = crate::model::Settings::default().latency_url;
+                }
+                if store.settings.proxy_username.is_empty()
+                    || store.settings.proxy_password.is_empty()
+                {
+                    store.settings.allow_lan = false;
+                }
+                store.profiles.truncate(4096);
+                store.subscriptions.truncate(4096);
                 self.disconnect();
                 self.store = store;
                 self.save();

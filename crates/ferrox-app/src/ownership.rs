@@ -1,12 +1,10 @@
 #[cfg(unix)]
 fn invoking_uid() -> Option<u32> {
-    (unsafe { libc::geteuid() } == 0)
-        .then(|| {
-            std::env::var("SUDO_UID")
-                .ok()
-                .and_then(|uid| uid.parse::<u32>().ok())
-        })
-        .flatten()
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let uid: u32 = std::env::var("SUDO_UID").ok()?.parse().ok()?;
+    (uid != 0 && uid as libc::uid_t == unsafe { libc::getuid() }).then_some(uid)
 }
 
 #[cfg(unix)]
@@ -24,9 +22,17 @@ pub(crate) fn hand_back(path: &std::path::Path) {
     let Some(uid) = invoking_uid() else {
         return;
     };
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        ancestor = dir.parent();
+    }
     let gid = std::env::var("SUDO_GID")
         .ok()
-        .and_then(|gid| gid.parse::<u32>().ok());
+        .and_then(|gid| gid.parse::<u32>().ok())
+        .filter(|gid| *gid as libc::gid_t == unsafe { libc::getgid() });
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
         return;
     };

@@ -27,10 +27,23 @@ class StoreRepository(context: Context) {
     var loadError: String? = null
         private set
 
+    private var knownGood: Pair<Long, Long>? = null
+
+    private fun rememberGood() {
+        knownGood = if (storeFile.isFile) {
+            storeFile.length() to storeFile.lastModified()
+        } else {
+            null
+        }
+    }
+
     fun load(): Store {
         loadError = null
         val primary = decode(storeFile)
-        if (primary.first != null) return primary.first!!
+        if (primary.first != null) {
+            rememberGood()
+            return primary.first!!
+        }
         val backup = decode(backupFile)
         if (backup.first != null) {
             if (primary.second) quarantine(storeFile)
@@ -45,9 +58,23 @@ class StoreRepository(context: Context) {
         return Store()
     }
 
+    private fun readCapped(file: File, cap: Int = 64 * 1024 * 1024): String? {
+        val out = java.io.ByteArrayOutputStream()
+        file.inputStream().use { input ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (out.size() + read > cap) return null
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun decode(file: File): Pair<Store?, Boolean> {
         if (!file.isFile) return null to false
-        val text = runCatching { file.readText() }.getOrNull() ?: return null to true
+        val text = runCatching { readCapped(file) }.getOrNull() ?: return null to true
         val store = runCatching {
             json.decodeFromString(Store.serializer(), text)
         }.getOrNull()
@@ -69,12 +96,26 @@ class StoreRepository(context: Context) {
                 output.write(text.toByteArray(Charsets.UTF_8))
                 output.fd.sync()
             }
-            val currentValid = storeFile.isFile &&
+            val unchanged = knownGood != null && storeFile.isFile &&
+                knownGood == (storeFile.length() to storeFile.lastModified())
+            val currentValid = unchanged || (storeFile.isFile &&
                 runCatching {
-                    json.decodeFromString(Store.serializer(), storeFile.readText())
-                }.isSuccess
+                    val current = readCapped(storeFile) ?: return@runCatching false
+                    json.decodeFromString(Store.serializer(), current)
+                }.isSuccess)
             if (currentValid) {
-                runCatching { storeFile.copyTo(backupFile, overwrite = true) }
+                runCatching {
+                    val backupTemp = File(root, "store.json.bak.tmp")
+                    backupTemp.delete()
+                    FileOutputStream(backupTemp).use { output ->
+                        storeFile.inputStream().use { input -> input.copyTo(output) }
+                        output.fd.sync()
+                    }
+                    if (!backupTemp.renameTo(backupFile)) {
+                        storeFile.copyTo(backupFile, overwrite = true)
+                        backupTemp.delete()
+                    }
+                }
             }
             if (!temp.renameTo(storeFile)) {
                 FileOutputStream(storeFile).use { output ->
@@ -82,6 +123,7 @@ class StoreRepository(context: Context) {
                     output.fd.sync()
                 }
             }
+            rememberGood()
         } finally {
             temp.delete()
         }

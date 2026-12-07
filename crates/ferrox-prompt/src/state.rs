@@ -185,6 +185,10 @@ pub fn is_implemented(state: &str) -> bool {
     lower.contains("both roles")
 }
 
+fn strip_controls(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 /// Strip the Markdown a method name is wrapped in: links become their text, emphasis and ticks drop.
 fn clean_cell(cell: &str) -> String {
     let mut out = String::with_capacity(cell.len());
@@ -214,7 +218,8 @@ fn clean_cell(cell: &str) -> String {
                 out.push('|');
             }
             '*' | '`' => {}
-            other => out.push(other),
+            other if !other.is_control() => out.push(other),
+            _ => {}
         }
     }
     out.trim().to_owned()
@@ -420,7 +425,7 @@ pub fn pins_from_text(text: &str) -> Vec<Pin> {
                 pins.push(pin);
             }
             current = Some(Pin {
-                name: name.trim_end_matches(']').to_owned(),
+                name: strip_controls(name.trim_end_matches(']')),
                 repo: String::new(),
                 test_enabled: false,
                 always: false,
@@ -433,7 +438,7 @@ pub fn pins_from_text(text: &str) -> Vec<Pin> {
         };
         if let Some(value) = trimmed.strip_prefix("repo") {
             if let Some(value) = value.trim_start().strip_prefix('=') {
-                pin.repo = unquote(value.trim());
+                pin.repo = strip_controls(&unquote(value.trim()));
             }
         } else if let Some(value) = trimmed.strip_prefix("test_enabled") {
             if let Some(value) = value.trim_start().strip_prefix('=') {
@@ -448,7 +453,7 @@ pub fn pins_from_text(text: &str) -> Vec<Pin> {
         {
             pin.topics = unquote(value.trim())
                 .split(',')
-                .map(|topic| topic.trim().to_ascii_lowercase())
+                .map(|topic| strip_controls(topic.trim()).to_ascii_lowercase())
                 .filter(|topic| !topic.is_empty())
                 .collect();
         }
@@ -617,6 +622,14 @@ mod tests {
                 .iter()
                 .any(|row| row.section == 'G' || row.section == 'H')
         );
+    }
+
+    #[test]
+    fn control_bytes_are_stripped_from_cells_and_pins() {
+        assert_eq!(clean_cell("a\u{1b}]52;x\u{7}b"), "a]52;xb");
+        let pins = pins_from_text("[sources.ev\u{1b}il]\nrepo = \"https://x.test/\u{1b}[31m\"\n");
+        assert_eq!(pins[0].name, "evil");
+        assert_eq!(pins[0].repo, "https://x.test/[31m");
     }
 
     #[test]

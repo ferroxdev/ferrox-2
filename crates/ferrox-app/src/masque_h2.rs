@@ -503,7 +503,13 @@ impl Wire {
                 self.closed = true;
                 false
             }
-            Ok(_) => true,
+            Ok(_) => {
+                if self.deadline.remaining().is_some() {
+                    self.deadline
+                        .arm(Instant::now() + Duration::from_millis(crate::quic::IDLE_TIMEOUT_MS));
+                }
+                true
+            }
             Err(error) if ferrox_core::tls::TlsError::is_timeout(&error) => {
                 if self.deadline.remaining().is_some_and(|left| left.is_zero()) {
                     self.closed = true;
@@ -1788,7 +1794,8 @@ impl Session {
         connectip::route_advert_encode(&masque::routes(&self.addrs), &mut control);
         self.capsule(wire, &control);
         if !wire.closed && self.queued.is_empty() {
-            wire.deadline.clear();
+            wire.deadline
+                .arm(Instant::now() + Duration::from_millis(crate::quic::IDLE_TIMEOUT_MS));
         }
     }
 

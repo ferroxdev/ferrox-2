@@ -709,6 +709,16 @@ impl Ring {
     }
 }
 
+fn probe_target_label(target: &str) -> String {
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return target.split('?').next().unwrap_or(target).to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
+}
+
 pub(crate) fn probe(
     outbound: &ProbeTarget,
     target: &str,
@@ -721,12 +731,13 @@ pub(crate) fn probe(
     let url = HttpUrl::parse(target)?;
     let destination = Destination::Name(url.host.clone(), url.port);
     let left = deadline.saturating_duration_since(Instant::now());
+    let label = probe_target_label(target);
     if left.is_zero() {
-        return Err(format!("cannot dial {target}: the probe deadline expired"));
+        return Err(format!("cannot dial {label}: the probe deadline expired"));
     }
     let mut stream = outbound
         .probe_stream(&destination, left)
-        .ok_or_else(|| format!("cannot dial {target}"))?;
+        .ok_or_else(|| format!("cannot dial {label}"))?;
     let mut io = DeadlineIo {
         io: &mut stream,
         deadline,
@@ -977,6 +988,14 @@ fn random_below(limit: u64) -> u64 {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_probe_target_label_hides_credentials_and_query() {
+        let label =
+            probe_target_label("https://user:s3cr3t@127.0.0.1:9/generate_204?token=s3cr3t2");
+        assert_eq!(label, "https://127.0.0.1:9");
+        assert!(!label.contains("s3cr3t"));
+    }
 
     #[test]
     fn a_failed_legacy_probe_keeps_the_reference_delay() {

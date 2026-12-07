@@ -428,11 +428,15 @@ impl Masked {
         }
         // The relay arms a one-millisecond poll clock; the handshake's reads run to one absolute deadline instead, so a dribbled byte cannot restart the budget, and the clock comes back.
         let prior = self.stream.read_timeout().ok();
+        let budget = crate::budgets::handshake();
+        let cap = prior
+            .flatten()
+            .filter(|wait| *wait >= Duration::from_millis(50) && *wait < budget);
         let mut source = HeaderWire {
             chain: &self.chain,
             read_chain: self.read_chain.as_deref(),
             stream: &self.stream,
-            until: Instant::now() + crate::budgets::handshake(),
+            until: Instant::now() + cap.unwrap_or(budget),
         };
         let result = run.handshake_with(&mut source, mask_clock);
         if let Some(prior) = prior {

@@ -274,7 +274,7 @@ const MAX_RAW_PROFILE_BYTES: usize = 64 * 1024;
 const MAX_YAML_FLOW_DEPTH: usize = 64;
 
 /// Shapes the YAML deserializer cannot be trusted with: aliases used before their anchor (or as a mapping key) and flow nesting past the depth a Clash document needs. Detected without parsing, so the guard itself never recurses.
-fn yaml_unsafe_shape(text: &str) -> bool {
+pub(crate) fn yaml_unsafe_shape(text: &str) -> bool {
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
     let bytes = text.as_bytes();

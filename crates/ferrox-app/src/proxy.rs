@@ -11114,8 +11114,13 @@ impl Duplicate for FallbackPeer {
 /// failure, more on the one before, and no peer at all when the whole round fails. A 0x28
 /// spelled but unreachable dest burns the same round the reference's dialer throws.
 fn fallback_dial(network: &FallbackNetwork) -> Option<FallbackPeer> {
+    let addr = match network {
+        FallbackNetwork::Tcp { family, host, port }
+        | FallbackNetwork::Udp { family, host, port } => family_addr(*family, host, *port),
+        _ => None,
+    };
     for attempt in 0..5u32 {
-        if let Some(peer) = dial_network(network) {
+        if let Some(peer) = dial_network(network, addr) {
             return Some(peer);
         }
         thread::sleep(Duration::from_millis(u64::from(attempt) * 100));
@@ -11123,18 +11128,36 @@ fn fallback_dial(network: &FallbackNetwork) -> Option<FallbackPeer> {
     None
 }
 
+fn fallback_write_head(peer: &mut FallbackPeer, head: &[u8]) -> bool {
+    let budget = budgets::dial();
+    match peer {
+        FallbackPeer::Socket(conn) => {
+            let _ = conn.set_write_timeout(Some(budget));
+            let ok = conn.write_all(head).is_ok();
+            let _ = conn.set_write_timeout(None);
+            ok
+        }
+        FallbackPeer::Udp(socket) => {
+            let _ = socket.set_write_timeout(Some(budget));
+            let ok = socket.send(head).is_ok();
+            let _ = socket.set_write_timeout(None);
+            ok
+        }
+    }
+}
+
 /// One dial the row's network spells, the family filter the reference's own resolver takes.
-fn dial_network(network: &FallbackNetwork) -> Option<FallbackPeer> {
+fn dial_network(network: &FallbackNetwork, addr: Option<SocketAddr>) -> Option<FallbackPeer> {
     match network {
-        FallbackNetwork::Tcp { family, host, port } => {
-            let addr = family_addr(*family, host, *port)?;
+        FallbackNetwork::Tcp { .. } => {
+            let addr = addr?;
             let stream =
                 crate::conn::connect(&crate::conn::Target::Ip(addr), budgets::dial()).ok()?;
             no_delay(&stream);
             Some(FallbackPeer::Socket(stream))
         }
-        FallbackNetwork::Udp { family, host, port } => {
-            let addr = family_addr(*family, host, *port)?;
+        FallbackNetwork::Udp { .. } => {
+            let addr = addr?;
             let bind = if addr.is_ipv6() {
                 "[::]:0"
             } else {
@@ -11270,7 +11293,7 @@ fn seize_fallback(front: Connection, rows: &[Fallback], window: &[u8], carried: 
     let Some(mut peer) = fallback_dial(&row.network) else {
         return;
     };
-    if peer.write_all(&head).is_err() {
+    if !fallback_write_head(&mut peer, &head) {
         return;
     }
     let Ok(shutdown) = front.try_clone() else {
@@ -11300,7 +11323,7 @@ fn seize_fallback_tls<S>(
     let Some(mut peer) = fallback_dial(&row.network) else {
         return;
     };
-    if peer.write_all(&head).is_err() {
+    if !fallback_write_head(&mut peer, &head) {
         return;
     }
     let Ok(shutdown) = raw.try_clone() else {
@@ -46938,13 +46961,20 @@ impl Destination {
     }
 
     /// The family byte and its body: `v6` is what this protocol numbers IPv6 and `domain` what it numbers a name, and the two conventions in the tree differ.
-    pub(crate) fn push_addr(&self, out: &mut Vec<u8>, v6: u8, domain: u8) {
+    pub(crate) fn push_addr(&self, out: &mut Vec<u8>, v6: u8, domain: u8) -> bool {
         match self {
-            Self::Address(address) => push_addr(out, address, v6),
+            Self::Address(address) => {
+                push_addr(out, address, v6);
+                true
+            }
             Self::Name(host, _) => {
+                if host.len() > u8::MAX as usize {
+                    return false;
+                }
                 out.push(domain);
                 out.push(host.len() as u8);
                 out.extend_from_slice(host.as_bytes());
+                true
             }
         }
     }
@@ -62797,6 +62827,14 @@ mod tests {
         want.extend_from_slice(&8443u16.to_be_bytes());
         want.extend_from_slice(b"\r\n");
         assert_eq!(&head[tail + 2..], want, "and the port after the address");
+    }
+
+    #[test]
+    fn a_name_past_the_one_byte_length_is_refused_by_push_addr() {
+        let asked = Destination::Name("a".repeat(300), 443);
+        let mut out = Vec::new();
+        assert!(!asked.push_addr(&mut out, 4, 3));
+        assert!(out.is_empty(), "nothing is written for a refused name");
     }
 
     /// The header's stack path must not move a byte: for IPv4 (68) and IPv6 (80) the

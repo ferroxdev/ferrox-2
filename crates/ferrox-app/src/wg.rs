@@ -2077,7 +2077,6 @@ fn receive_datagram(
         if packet.len() != INITIATION_SIZE {
             return;
         }
-        let under_load = cookies.observe(now);
         clear_reserved(packet);
         handle_initiation(
             peers,
@@ -2087,7 +2086,6 @@ fn receive_datagram(
             transport,
             to_stack,
             cookies,
-            under_load,
             ipv6_socket,
             sends,
         );
@@ -2145,7 +2143,6 @@ fn receive_datagram_owned(
         if packet.len() != INITIATION_SIZE {
             return Some(packet);
         }
-        let under_load = cookies.observe(now);
         clear_reserved(&mut packet);
         handle_initiation(
             peers,
@@ -2155,7 +2152,6 @@ fn receive_datagram_owned(
             transport,
             to_stack,
             cookies,
-            under_load,
             ipv6_socket,
             sends,
         );
@@ -2365,7 +2361,6 @@ fn handle_initiation(
     transport: &Transport,
     to_stack: &Sender<Packet>,
     cookies: &mut CookieGuard,
-    under_load: bool,
     ipv6: bool,
     sends: &mut Vec<Vec<u8>>,
 ) {
@@ -2375,7 +2370,7 @@ fn handle_initiation(
     if !check_mac1(packet, &peer.tunnel.public()) {
         return;
     }
-    if under_load {
+    if cookies.observe(now) {
         let (source_bytes, source_width) = endpoint_bytes(source);
         let source_bytes = &source_bytes[..source_width];
         if !cookies.check(now, packet, source_bytes) {
@@ -3628,7 +3623,6 @@ mod tests {
             &to_stack,
             &mut cookies,
             false,
-            false,
             &mut Vec::new(),
         );
         let mut response = [0u8; 128];
@@ -4797,6 +4791,9 @@ mod tests {
         let mut events = Vec::new();
         assert!(initiator.initiate(0, &mut events));
         let first = sent(&events);
+        for _ in 0..200 {
+            guard.observe(0);
+        }
         handle_initiation(
             &mut peer,
             0,
@@ -4805,7 +4802,6 @@ mod tests {
             &wire(&server),
             &to_stack,
             &mut guard,
-            true,
             false,
             &mut Vec::new(),
         );
@@ -4833,11 +4829,91 @@ mod tests {
             &wire(&server),
             &to_stack,
             &mut guard,
-            true,
             false,
             &mut Vec::new(),
         );
 
+        let mut answer = [0u8; 128];
+        let (n, _) = client.recv_from(&mut answer).expect("handshake response");
+        assert_eq!(u32::from(answer[0]), TYPE_RESPONSE);
+        assert_eq!(n, 92);
+    }
+
+    #[test]
+    fn junk_initiations_do_not_latch_cookie_load() {
+        let client_private = [0x11; 32];
+        let server_private = [0x22; 32];
+        let client_public = ferrox_core::wireguard::device::public_key(&client_private);
+        let server_public = ferrox_core::wireguard::device::public_key(&server_private);
+        let config = DeviceConfig {
+            secret: server_private,
+            addresses: vec!["10.0.0.1".parse().unwrap()],
+            peers: vec![PeerConfig {
+                public: client_public,
+                preshared: [0; 32],
+                endpoint: None,
+                endpoints: Vec::new(),
+                keepalive: 0,
+                allowed: vec![("10.0.0.2".parse().unwrap(), 32)],
+            }],
+            mtu: 1420,
+            reserved: [0; 3],
+            is_client: Some(false),
+            no_kernel_tun: true,
+            large_segments: false,
+            dns: Vec::new(),
+        };
+        let server = UdpSocket::bind("127.0.0.1:0").expect("server");
+        let server_address = server.local_addr().expect("server address");
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let client = UdpSocket::bind("127.0.0.1:0").expect("client");
+        let client_address = client.local_addr().expect("client address");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let mut peer = peers(&config, [0; 12], crate::noize::WireGuardNoize::off());
+        let (to_stack, _) = mpsc::channel();
+        let mut guard = CookieGuard::default();
+        let mut junk = [0u8; INITIATION_SIZE];
+        junk[0] = 1;
+        for _ in 0..200 {
+            handle_initiation(
+                &mut peer,
+                0,
+                client_address,
+                &junk,
+                &wire(&server),
+                &to_stack,
+                &mut guard,
+                false,
+                &mut Vec::new(),
+            );
+        }
+        let mut initiator = Tunnel::new(
+            client_private,
+            server_public,
+            [0; 32],
+            server_address,
+            0,
+            [0; 3],
+            [0; 12],
+        );
+        let mut events = Vec::new();
+        assert!(initiator.initiate(0, &mut events));
+        let first = sent(&events);
+        handle_initiation(
+            &mut peer,
+            0,
+            client_address,
+            &first,
+            &wire(&server),
+            &to_stack,
+            &mut guard,
+            false,
+            &mut Vec::new(),
+        );
         let mut answer = [0u8; 128];
         let (n, _) = client.recv_from(&mut answer).expect("handshake response");
         assert_eq!(u32::from(answer[0]), TYPE_RESPONSE);

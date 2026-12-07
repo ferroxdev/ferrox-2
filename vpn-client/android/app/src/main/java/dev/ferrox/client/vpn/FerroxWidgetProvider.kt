@@ -41,21 +41,34 @@ class FerroxWidgetProvider : AppWidgetProvider() {
             open(context)
             return
         }
+        val busy = state.connection.isConnected || state.connection.isBusy
+        var optimistic: ConnectionState? = null
         when {
-            state.connection.isConnected || state.connection.isBusy -> client.disconnect()
+            busy -> {
+                client.disconnect()
+                optimistic = ConnectionState.Disconnecting
+            }
             state.settings.tun || state.settings.mode == ProxyMode.TUN -> {
                 if (VpnService.prepare(context) == null) {
                     ContextCompat.startForegroundService(
                         context,
                         Intent(context, FerroxVpnService::class.java),
                     )
+                    optimistic = ConnectionState.Connecting
                 } else {
                     open(context)
                 }
             }
-            else -> client.connect()
+            else -> {
+                client.connect()
+                optimistic = ConnectionState.Connecting
+            }
         }
-        refresh(context, client.state.value)
+        refresh(
+            context,
+            optimistic?.let { client.state.value.copy(connection = it) }
+                ?: client.state.value,
+        )
     }
 
     private fun open(context: Context) {

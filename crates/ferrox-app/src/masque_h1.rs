@@ -716,6 +716,7 @@ impl Session {
     /// Pump capsules both ways until the wire or the session ends.
     fn run(&mut self, wire: &mut Wire) {
         let mut capsule = Vec::new();
+        let mut idle_since = Instant::now();
         while !wire.closed && !self.end {
             if self
                 .stop
@@ -725,10 +726,15 @@ impl Session {
                 self.end = true;
                 break;
             }
+            if idle_since.elapsed() > Duration::from_millis(crate::quic::IDLE_TIMEOUT_MS) {
+                break;
+            }
+            let had_wire = !wire.pending.is_empty();
             self.pump(wire);
             if wire.closed || self.end {
                 break;
             }
+            let mut sent = false;
             for _ in 0..QUEUED_CAP {
                 if self.end || wire.closed {
                     break;
@@ -753,6 +759,10 @@ impl Session {
                 capsule.clear();
                 datagram(&packet, &mut capsule);
                 wire.send(&capsule);
+                sent = true;
+            }
+            if had_wire || sent {
+                idle_since = Instant::now();
             }
             if !wire.fill() {
                 break;

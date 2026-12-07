@@ -68,7 +68,8 @@ valid_name() {
 
 valid_repo() {
   [[ -n "$1" && "$1" != -* && "$1" != *$'\n'* ]] || return 1
-  case "$1" in ext::*) return 1 ;; esac
+  [[ "$1" =~ ^[A-Za-z][A-Za-z0-9+.-]*:: ]] && return 1
+  return 0
 }
 
 valid_rev() {
@@ -76,7 +77,12 @@ valid_rev() {
 }
 
 preflight() {
-  local name repo rev primary fallback
+  local name repo rev primary fallback dup
+  dup="$(printf '%s\n' "$plan" | cut -f1 | sort | uniq -d)"
+  if [[ -n "$dup" ]]; then
+    echo "::error::duplicate [sources.*] entries in pins: $dup"
+    return 1
+  fi
   while IFS=$'\t' read -r name repo rev primary fallback; do
     [[ -n "$name" ]] || continue
     valid_name "$name" || {
@@ -244,7 +250,7 @@ run_all() {
   fi
   preflight || return 1
 
-  manifest_tmp="$manifest.part"
+  manifest_tmp="$(mktemp "${manifest}.part.XXXXXX")" || return 1
   {
     echo "# Derived artifact. Do not edit: rerun scripts/fetch-upstream.sh."
     echo "# Each entry is the exact commit the named checkout holds."
