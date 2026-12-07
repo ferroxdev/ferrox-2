@@ -402,7 +402,7 @@ done
   echo "engines skipped: ${skipped[*]:-<none>}" >&2
 } || true
 ordered=()
-for want in xray-core ferrox ferrox-splice aether xray-core-rust sing-box xray-rust clash-rs corduit; do
+for want in xray-core ferrox ferrox-splice aether xray-core-rust zeronet sing-box xray-rust clash-rs corduit; do
   for have in ${built[@]+"${built[@]}"}; do
     [[ "${have%%=*}" == "$want" ]] && ordered+=("$have")
   done

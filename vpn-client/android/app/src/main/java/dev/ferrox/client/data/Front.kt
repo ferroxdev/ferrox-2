@@ -122,10 +122,10 @@ class Front private constructor(
 ) {
     fun stop() {
         if (!stop.compareAndSet(false, true)) return
-        runCatching { socksListener.close() }
-        runCatching { httpListener.close() }
-        for (client in flows) runCatching { client.close() }
-        for (thread in threads) runCatching { thread.join(1000) }
+        bestEffort { socksListener.close() }
+        bestEffort { httpListener.close() }
+        for (client in flows) bestEffort { client.close() }
+        for (thread in threads) bestEffort { thread.join(1000) }
     }
 
     companion object {
@@ -156,7 +156,7 @@ class Front private constructor(
                     bind(InetSocketAddress(bind, httpPort))
                 }
             } catch (error: IOException) {
-                runCatching { socks.close() }
+                bestEffort { socks.close() }
                 throw error
             }
             val stop = AtomicBoolean(false)
@@ -191,7 +191,7 @@ private fun acceptLoop(
                 if (stop.get()) break else continue
             }
             if (!slots.tryAcquire()) {
-                runCatching { client.close() }
+                bestEffort { client.close() }
                 continue
             }
             flows += client
@@ -203,7 +203,7 @@ private fun acceptLoop(
                 } catch (_: Exception) {
                 } finally {
                     flows -= client
-                    runCatching { client.close() }
+                    bestEffort { client.close() }
                     slots.release()
                 }
             }
@@ -330,7 +330,7 @@ private fun serveSocksUdp(client: Socket, upstreamPort: Int, meter: Meter) {
     val clientUdp = try {
         DatagramSocket(0, local)
     } catch (_: IOException) {
-        runCatching { control.close() }
+        bestEffort { control.close() }
         output.write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0))
         output.flush()
         return
@@ -341,8 +341,8 @@ private fun serveSocksUdp(client: Socket, upstreamPort: Int, meter: Meter) {
             soTimeout = 500
         }
     } catch (_: IOException) {
-        runCatching { clientUdp.close() }
-        runCatching { control.close() }
+        bestEffort { clientUdp.close() }
+        bestEffort { control.close() }
         output.write(byteArrayOf(5, 1, 0, 1, 0, 0, 0, 0, 0, 0))
         output.flush()
         return
@@ -367,13 +367,13 @@ private fun serveSocksUdp(client: Socket, upstreamPort: Int, meter: Meter) {
     client.soTimeout = 0
     control.soTimeout = 0
     val controlWatch = Thread {
-        runCatching {
+        bestEffort {
             while (control.getInputStream().read() >= 0) {
             }
         }
         stopped.set(true)
-        runCatching { clientUdp.close() }
-        runCatching { upstreamUdp.close() }
+        bestEffort { clientUdp.close() }
+        bestEffort { upstreamUdp.close() }
     }
     controlWatch.isDaemon = true
     controlWatch.start()
@@ -389,7 +389,7 @@ private fun serveSocksUdp(client: Socket, upstreamPort: Int, meter: Meter) {
             }
             val to = peer.get() ?: continue
             meter.addDown(counter, packet.length.toLong())
-            runCatching {
+            bestEffort {
                 clientUdp.send(DatagramPacket(packet.data, packet.length, to))
             }
         }
@@ -413,15 +413,15 @@ private fun serveSocksUdp(client: Socket, upstreamPort: Int, meter: Meter) {
             lastSeen = System.currentTimeMillis()
             peer.set(packet.socketAddress as? InetSocketAddress)
             meter.addUp(counter, packet.length.toLong())
-            runCatching {
+            bestEffort {
                 upstreamUdp.send(DatagramPacket(packet.data, packet.length))
             }
         }
     } finally {
         stopped.set(true)
-        runCatching { clientUdp.close() }
-        runCatching { upstreamUdp.close() }
-        runCatching { control.close() }
+        bestEffort { clientUdp.close() }
+        bestEffort { upstreamUdp.close() }
+        bestEffort { control.close() }
         upstreamThread.join(500)
         meter.end(flowId)
     }
@@ -463,7 +463,7 @@ private fun socksUdpAssociate(upstreamPort: Int): Pair<Socket, InetSocketAddress
         val host = if (address.isAnyLocalAddress) socket.inetAddress else address
         return socket to InetSocketAddress(host, port)
     } catch (error: Exception) {
-        runCatching { socket.close() }
+        bestEffort { socket.close() }
         throw error
     }
 }
@@ -563,7 +563,7 @@ private fun socksConnect(upstreamPort: Int, target: Target): Socket {
         }
         return socket
     } catch (error: Exception) {
-        runCatching { socket.close() }
+        bestEffort { socket.close() }
         throw error
     }
 }
@@ -749,7 +749,7 @@ private fun relay(client: Socket, upstream: Socket, label: String, meter: Meter)
 
     val up = Thread {
         pump(clientInput, upstreamOutput) { meter.addUp(counter, it) }
-        runCatching { upstream.shutdownOutput() }
+        bestEffort { upstream.shutdownOutput() }
     }
     up.name = "ferrox-front-up"
     up.isDaemon = true
@@ -757,11 +757,11 @@ private fun relay(client: Socket, upstream: Socket, label: String, meter: Meter)
 
     try {
         pump(upstreamInput, clientOutput) { meter.addDown(counter, it) }
-        runCatching { client.shutdownOutput() }
-        runCatching { up.join(2000) }
+        bestEffort { client.shutdownOutput() }
+        bestEffort { up.join(2000) }
     } finally {
         meter.end(id)
-        runCatching { upstream.close() }
+        bestEffort { upstream.close() }
     }
 }
 

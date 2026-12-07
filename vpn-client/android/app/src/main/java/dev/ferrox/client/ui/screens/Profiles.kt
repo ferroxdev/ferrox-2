@@ -29,7 +29,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileUpload
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.Speed
@@ -182,7 +182,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
             ) { Text(t("fastest")) }
         }
         if (filtered.isEmpty()) {
-            EmptyState(Icons.Filled.List, t("no_profiles"), t("add_profile"))
+            EmptyState(Icons.AutoMirrored.Filled.List, t("no_profiles"), t("add_profile"))
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
@@ -420,7 +420,7 @@ private fun ProfileRow(
                     )
                     DropdownMenuItem(
                         text = { Text(t("preview_config")) },
-                        leadingIcon = { Icon(Icons.Filled.List, contentDescription = null) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
                         onClick = {
                             menu = false
                             onPreview()

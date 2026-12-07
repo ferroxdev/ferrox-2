@@ -311,7 +311,7 @@ private fun stableUdid(laneDir: File): String {
     val existing = runCatching { path.readText().trim() }.getOrNull().orEmpty()
     if (existing.isNotEmpty()) return existing
     val value = UUID.randomUUID().toString()
-    runCatching {
+    bestEffort {
         path.parentFile?.mkdirs()
         path.writeText(value)
     }

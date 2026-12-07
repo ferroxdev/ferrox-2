@@ -51,8 +51,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.data.ImportHint
@@ -75,6 +77,11 @@ private data class AppEntry(val packageName: String, val label: String)
 
 private enum class BackupExport { CLIPBOARD, SHARE, FILE }
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+
+// Value-based fields keep PasswordVisualTransformation until they migrate to SecureTextField.
+@Suppress("DEPRECATION")
+@Composable
+private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
 
 @Composable
 fun SettingsScreen(client: FerroxClient, state: AppState) {
@@ -275,7 +282,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     onValueChange = { draft = draft.copy(proxyPassword = it) },
                     label = { Text(t("proxy_password")) },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = passwordTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val authMissing = draft.proxyUsername.isBlank() || draft.proxyPassword.isEmpty()
@@ -382,7 +389,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 )
             }
             TextButton(onClick = {
-                runCatching {
+                bestEffort {
                     context.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
                 }
             }) { Text(t("open_vpn_settings")) }
@@ -398,7 +405,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         Uri.parse("package:${context.packageName}"),
                     )
                     runCatching { context.startActivity(request) }.onFailure {
-                        runCatching {
+                        bestEffort {
                             context.startActivity(
                                 Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
                             )
@@ -539,7 +546,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 )
                 if (update.url.startsWith("http://", true) || update.url.startsWith("https://", true)) {
                     TextButton(onClick = {
-                        runCatching {
+                        bestEffort {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
                         }
                     }) { Text(t("open_release_page")) }
@@ -898,7 +905,7 @@ private fun FoxyDialog(
                     onValueChange = { password = it },
                     label = { Text(t("password")) },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = passwordTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth(),
                 )

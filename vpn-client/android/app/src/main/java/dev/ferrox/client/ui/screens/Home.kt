@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -88,6 +89,11 @@ import dev.ferrox.client.ui.formatDuration
 import dev.ferrox.client.ui.formatSpeed
 import dev.ferrox.client.vpn.FerroxVpnService
 import kotlinx.coroutines.delay
+
+// Value-based fields keep PasswordVisualTransformation until they migrate to SecureTextField.
+@Suppress("DEPRECATION")
+@Composable
+private fun passwordTransformation(): VisualTransformation = PasswordVisualTransformation()
 
 @Composable
 fun HomeScreen(
@@ -399,7 +405,7 @@ fun HomeScreen(
                         onValueChange = { foxyPasswordInput = it },
                         label = { Text(t("password")) },
                         singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = passwordTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(

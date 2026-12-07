@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import androidx.core.content.ContextCompat
+import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.model.ProxyMode
 
@@ -17,7 +18,7 @@ class BootReceiver : BroadcastReceiver() {
         if (!settings.autoConnect) return
         if (!settings.tun && settings.mode != ProxyMode.TUN) return
         if (VpnService.prepare(context) != null) return
-        runCatching {
+        bestEffort {
             ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))
         }
     }

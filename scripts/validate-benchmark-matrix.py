@@ -47,6 +47,7 @@ THROUGHPUT_ENGINES = [
     "ferrox-splice",
     "aether",
     "xray-core-rust",
+    "zeronet",
     "sing-box",
     "xray-rust",
     "clash-rs",
@@ -448,8 +449,16 @@ def check_readme(readme_path, charts_dir, results):
             item.get("engine") for item in scenario.get("failures", [])
             if item.get("engine")
         )
-    engines = [name for name in THROUGHPUT_ENGINES if name in seen]
-    engines += sorted(seen - set(engines))
+    # The README merges ferrox copy and splice into one `ferrox` column, so the
+    # splice variant never appears as its own header cell.
+    display_seen = seen - {"ferrox-splice"}
+    if "ferrox-splice" in seen:
+        display_seen.add("ferrox")
+    engines = [
+        name for name in THROUGHPUT_ENGINES
+        if name != "ferrox-splice" and name in display_seen
+    ]
+    engines += sorted(display_seen - set(THROUGHPUT_ENGINES))
     header = None
     for line in block.splitlines():
         if line.startswith("| scenario | server |") and "leader" in line:
@@ -488,6 +497,33 @@ def check_readme(readme_path, charts_dir, results):
             f"column(s), expected {len(engines)}",
         )
         for engine, raw in zip(engines, values, strict=False):
+            if engine == "ferrox":
+                import re as _re
+
+                printed = sorted(
+                    int(n) for n in _re.findall(r"[0-9][0-9,]*", raw.replace("*", ""))
+                )
+                expected_numbers = sorted(
+                    round(medians[variant]["throughput_mib_s"])
+                    for variant in ("ferrox", "ferrox-splice")
+                    if medians.get(variant, {}).get("throughput_mib_s") is not None
+                )
+                check(
+                    printed == expected_numbers,
+                    f"README row for {scenario['id']}/ferrox prints {raw!r} "
+                    f"but matrix-results.json re-derives {expected_numbers}",
+                )
+                any_failed = any(
+                    any(f.get("engine") == variant for f in scenario.get("failures", []))
+                    and medians.get(variant, {}).get("throughput_mib_s") is None
+                    for variant in ("ferrox", "ferrox-splice")
+                )
+                check(
+                    ("failed" in raw) == any_failed,
+                    f"README row for {scenario['id']}/ferrox prints {raw!r}; "
+                    f"a failed ferrox implementation must be named in the cell",
+                )
+                continue
             value = medians.get(engine, {}).get("throughput_mib_s")
             number = readme_number(raw)
             expected = None if value is None else round(value)

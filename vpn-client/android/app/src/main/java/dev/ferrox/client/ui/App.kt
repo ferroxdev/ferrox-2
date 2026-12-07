@@ -10,14 +10,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AltRoute
+import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,10 +67,10 @@ private data class Route(val route: String, val key: String, val icon: ImageVect
 
 private val routes = listOf(
     Route("home", "home", Icons.Filled.Home),
-    Route("profiles", "profiles", Icons.Filled.List),
+    Route("profiles", "profiles", Icons.AutoMirrored.Filled.List),
     Route("subscriptions", "subscriptions", Icons.Filled.Cloud),
     Route("traffic", "traffic", Icons.Filled.BarChart),
-    Route("routing", "routing", Icons.Filled.AltRoute),
+    Route("routing", "routing", Icons.AutoMirrored.Filled.AltRoute),
     Route("dns", "dns", Icons.Filled.Dns),
     Route("logs", "logs", Icons.Filled.Article),
     Route("settings", "settings", Icons.Filled.Settings),

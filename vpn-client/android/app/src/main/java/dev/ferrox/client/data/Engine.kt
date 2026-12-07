@@ -155,12 +155,12 @@ class Engine(
     }
 
     private fun stopProcess(process: Process, stopFile: File) {
-        runCatching { stopFile.writeText("stop") }
+        bestEffort { stopFile.writeText("stop") }
         if (!process.waitFor(4, TimeUnit.SECONDS)) {
             process.destroy()
             if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
         }
-        runCatching { process.waitFor(1, TimeUnit.SECONDS) }
+        bestEffort { process.waitFor(1, TimeUnit.SECONDS) }
         stopFile.delete()
     }
 
@@ -278,7 +278,7 @@ class Engine(
         } catch (error: Exception) {
             throw EngineException("cannot hand the tunnel to the engine: ${error.message}")
         } finally {
-            runCatching { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
+            bestEffort { Os.fcntlInt(fd, OsConstants.F_SETFD, flags) }
         }
     }
 
@@ -293,7 +293,7 @@ class Engine(
 
     private fun startLogPump(process: Process) {
         val thread = Thread {
-            runCatching {
+            bestEffort {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                     val line = StringBuilder()
                     var truncated = false
@@ -361,13 +361,13 @@ class Engine(
             if (!configured.isFile) {
                 throw EngineException("configured engine path $path is not a file")
             }
-            if (!configured.canExecute()) runCatching { configured.setExecutable(true, true) }
+            if (!configured.canExecute()) bestEffort { configured.setExecutable(true, true) }
             return listOf("configured" to listOf(configured.absolutePath))
         }
         val launches = mutableListOf<Pair<String, List<String>>>()
         val native = File(context.applicationInfo.nativeLibraryDir, "libferrox_app.so")
         if (native.isFile) {
-            if (!native.canExecute()) runCatching { native.setExecutable(true, true) }
+            if (!native.canExecute()) bestEffort { native.setExecutable(true, true) }
             launches += "bundled" to listOf(native.absolutePath)
             val linker = File("/system/bin/linker64")
             if (linker.isFile) {
@@ -379,8 +379,8 @@ class Engine(
                 target.lastModified() < native.lastModified()
             if (stale) {
                 target.parentFile?.mkdirs()
-                runCatching { native.copyTo(target, overwrite = true) }
-                runCatching { target.setExecutable(true, true) }
+                bestEffort { native.copyTo(target, overwrite = true) }
+                bestEffort { target.setExecutable(true, true) }
             }
             if (target.isFile && target.canExecute()) {
                 launches += "extracted copy" to listOf(target.absolutePath)

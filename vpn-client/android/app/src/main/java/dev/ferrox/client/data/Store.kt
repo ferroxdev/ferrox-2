@@ -47,7 +47,7 @@ class StoreRepository(context: Context) {
         val backup = decode(backupFile)
         if (backup.first != null) {
             if (primary.second) quarantine(storeFile)
-            runCatching { backupFile.copyTo(storeFile, overwrite = true) }
+            bestEffort { backupFile.copyTo(storeFile, overwrite = true) }
             return backup.first!!
         }
         if (primary.second || backup.second) {
@@ -83,7 +83,7 @@ class StoreRepository(context: Context) {
 
     private fun quarantine(file: File) {
         val target = File(root, "${file.name}.corrupt-${System.currentTimeMillis()}")
-        runCatching { file.renameTo(target) }
+        bestEffort { file.renameTo(target) }
     }
 
     @Synchronized
@@ -104,7 +104,7 @@ class StoreRepository(context: Context) {
                     json.decodeFromString(Store.serializer(), current)
                 }.isSuccess)
             if (currentValid) {
-                runCatching {
+                bestEffort {
                     val backupTemp = File(root, "store.json.bak.tmp")
                     backupTemp.delete()
                     FileOutputStream(backupTemp).use { output ->
@@ -142,10 +142,10 @@ class StoreRepository(context: Context) {
     fun writePrivate(file: File, text: String) {
         file.parentFile?.mkdirs()
         file.writeText(text)
-        runCatching { file.setReadable(false, false) }
-        runCatching { file.setReadable(true, true) }
-        runCatching { file.setWritable(false, false) }
-        runCatching { file.setWritable(true, true) }
+        bestEffort { file.setReadable(false, false) }
+        bestEffort { file.setReadable(true, true) }
+        bestEffort { file.setWritable(false, false) }
+        bestEffort { file.setWritable(true, true) }
     }
 
     fun readPrivate(file: File): String? =

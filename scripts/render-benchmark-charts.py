@@ -107,6 +107,7 @@ ENGINE_ORDER = [
     "ferrox-splice",
     "aether",
     "xray-core-rust",
+    "zeronet",
     "sing-box",
     "xray-rust",
     "clash-rs",
@@ -118,6 +119,7 @@ PALETTE = {
     "ferrox-splice": "#D4520A",
     "aether": "#9467BD",
     "xray-core-rust": "#72B7B2",
+    "zeronet": "#17BECF",
     "sing-box": "#B279A2",
     "xray-rust": "#E45756",
     "clash-rs": "#54A24B",
@@ -239,16 +241,34 @@ def fail_reason(cell, engine):
     return "never attempted"
 
 
+_BOOTSTRAP_INDICES = {}
+
+
+def _bootstrap_indices(count, seed):
+    """The seeded resample index sets for one repeat count, built once.
+
+    Every call used the same seed, so the draws depended only on the repeat
+    count; caching them keeps the intervals identical without re-seeding and
+    re-drawing a thousand times per bar.
+    """
+    key = (count, seed)
+    if key not in _BOOTSTRAP_INDICES:
+        rng = random.Random(seed)
+        _BOOTSTRAP_INDICES[key] = [
+            tuple(rng.randrange(count) for _ in range(count)) for _ in range(1000)
+        ]
+    return _BOOTSTRAP_INDICES[key]
+
+
 def bootstrap_interval(values, seed=0):
     """95% bootstrap interval of the median the bar draws."""
     if len(values) < 2:
         return None
-    rng = random.Random(seed)
     count = len(values)
     medians = []
-    for _ in range(1000):
-        sample = [values[rng.randrange(count)] for _ in range(count)]
-        medians.append(benchstats.median(sample))
+    for indices in _bootstrap_indices(count, seed):
+        sample = sorted(values[i] for i in indices)
+        medians.append(sample[count // 2] if count % 2 else (sample[count // 2 - 1] + sample[count // 2]) / 2)
     medians.sort()
     return (medians[25], medians[974])
 
@@ -557,8 +577,16 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         panels = LATENCY_PANELS
     else:
         panels = PANELS
+    _samples_cache = {}
+
+    def cached_samples(cell, engine, key, scale):
+        cache_key = (id(cell), engine, key, scale)
+        if cache_key not in _samples_cache:
+            _samples_cache[cache_key] = panel_samples(cell, engine, key, scale, setup_index)
+        return _samples_cache[cache_key]
+
     if not any(
-        panel_samples(cell, engine, "pss_mib", 1.0, setup_index)
+        cached_samples(cell, engine, "pss_mib", 1.0)
         for cell in group.values()
         for engine in ENGINE_ORDER
     ):
@@ -572,7 +600,7 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         engine
         for engine in ENGINE_ORDER
         if any(
-            panel_samples(cell, engine, key, scale, setup_index)
+            cached_samples(cell, engine, key, scale)
             for cell in group.values()
             for key, _, _, scale, _ in panels
         )
@@ -620,7 +648,7 @@ def scenario_family_chart(base, group, path, foot, setup_index):
     )
     references = {}
     for key, _, _, scale, _ in panels:
-        samples = panel_samples(reference_cell, "xray-core", key, scale, setup_index)
+        samples = cached_samples(reference_cell, "xray-core", key, scale)
         references[key] = benchstats.median(samples) if samples else None
 
     def server_shade(index):
@@ -659,7 +687,7 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         measured = []
         for engine, server, cell in rows:
             samples = (
-                panel_samples(cell, engine, key, scale, setup_index) if cell else []
+                cached_samples(cell, engine, key, scale) if cell else []
             )
             if samples:
                 median = benchstats.median(samples)
@@ -740,7 +768,7 @@ def scenario_family_chart(base, group, path, foot, setup_index):
         span = 0.0
         cv_max = 0.0
         for tick, (engine, server, cell) in enumerate(rows):
-            samples = run_values(cell, engine, "throughput_mib_s") if cell else []
+            samples = cached_samples(cell, engine, "throughput_mib_s", 1.0) if cell else []
             if not samples:
                 distribution.text(0, tick, "not measured", va="center",
                                   fontsize=8, color="#999999")
@@ -861,39 +889,131 @@ def scenario_family_chart(base, group, path, foot, setup_index):
     plt.close(fig)
     return path
 
+FERRORX_VARIANTS = ("ferrox", "ferrox-splice")
+REFERENCE_SERVERS = ("xray-core", "sing-box")
+
+
+def variant_status(scenario, engine, metric="throughput_mib_s"):
+    """measured, failed, skipped or absent for one engine in one scenario.
+
+    Measured needs the metric; failed and skipped are named entries; absent
+    means the cell carries no entry for the engine at all (it was not attempted
+    here), which is a harness omission, not a failure and not a gap.
+    """
+    medians = scenario.get("medians", {}).get(engine) or {}
+    if metric is None:
+        if medians:
+            return "measured", ""
+    elif medians.get(metric) is not None:
+        return "measured", ""
+    elif medians:
+        return "ran", ""
+    for failure in scenario.get("failures", []):
+        if failure.get("engine") == engine:
+            return "failed", failure.get("reason", "no reason recorded")
+    for skipped in scenario.get("skipped", []):
+        if skipped.get("engine") == engine:
+            return "skipped", skipped.get("reason", "no reason recorded")
+    return "absent", ""
+
+
+def display_engines(results):
+    """Engines for human tables: ferrox copy and splice share one column."""
+    raw = table_engines(results)
+    engines = []
+    for name in raw:
+        if name == "ferrox-splice":
+            if "ferrox" not in raw:
+                engines.append("ferrox")
+            continue
+        engines.append(name)
+    return engines
+
+
+def ferrox_status(scenario, metric="throughput_mib_s"):
+    """(status, detail) for the merged ferrox column of one scenario."""
+    statuses = {variant: variant_status(scenario, variant, metric) for variant in FERRORX_VARIANTS}
+    measured = [v for v in FERRORX_VARIANTS if statuses[v][0] == "measured"]
+    failed = [v for v in FERRORX_VARIANTS if statuses[v][0] == "failed"]
+    if measured:
+        detail = ""
+        for variant in failed:
+            detail += f" {'copy' if variant == 'ferrox' else 'splice'} failed"
+        return "measured", detail.strip()
+    if failed:
+        return "failed", statuses[failed[0]][1]
+    if any(statuses[v][0] == "skipped" for v in FERRORX_VARIANTS):
+        return "skipped", statuses[[v for v in FERRORX_VARIANTS if statuses[v][0] == "skipped"][0]][1]
+    if any(statuses[v][0] == "ran" for v in FERRORX_VARIANTS):
+        return "ran", ""
+    return "absent", ""
+
+
 def coverage_table(results):
-    """Markdown coverage grid: pass, fail, or the reason for a gap."""
-    engines = table_engines(results)
+    """Markdown coverage grid: one row per test and server, four honest states.
+
+    `✓` measured, `✗` failed (attempted), `·` skipped as not supported at this
+    pin, `?` not attempted (no entry in the cell). Only failures are listed as
+    gaps below; skipped and not-attempted engines are summarised by reason and
+    engine so a client the harness omitted is visible without reading as a
+    ferrox hole. Ferro x copy and splice share a column: splice only applies
+    to the VLESS relay, so its absence there is never a gap.
+    """
+    engines = display_engines(results)
     lines = [
+        "✓ measured · ✗ failed · · not supported (skipped) · ? not attempted (no entry in the cell). "
+        "Only ✗ rows are gaps. `ferrox` merges copy and splice; splice applies only to VLESS relay rows.",
+        "",
         "| scenario | server | " + " | ".join(engines) + " |",
         "| -------- | ------ | " + " | ".join(["---"] * len(engines)) + " |",
     ]
-    reasons = []
+    failures = []
+    skipped_groups = {}
+    not_run_groups = {}
     for scenario in scenario_order(results):
+        base = scenario.get("base", scenario["id"])
+        for engine in engines:
+            raw_engines = FERRORX_VARIANTS if engine == "ferrox" else [engine]
+            for raw_engine in raw_engines:
+                raw_status, raw_reason = variant_status(scenario, raw_engine, metric=None)
+                if raw_status == "failed":
+                    failures.append(f"`{scenario['id']}` / {raw_engine}: {raw_reason}")
+                elif raw_status == "skipped":
+                    skipped_groups.setdefault((raw_engine, raw_reason), set()).add(base)
+                elif raw_status == "absent" and engine != "ferrox":
+                    not_run_groups.setdefault(raw_engine, set()).add(base)
+            if engine == "ferrox" and ferrox_status(scenario, metric=None)[0] == "absent":
+                not_run_groups.setdefault("ferrox (copy+splice)", set()).add(base)
         marks = []
         for engine in engines:
-            if engine in scenario.get("medians", {}):
-                marks.append("pass")
-            elif any(f.get("engine") == engine for f in scenario.get("failures", [])):
-                marks.append("fail")
+            if engine == "ferrox":
+                status, detail = ferrox_status(scenario, metric=None)
+                if status == "measured":
+                    marks.append("✓" + (f" ({detail})" if detail else ""))
+                elif status == "failed":
+                    marks.append("✗")
+                elif status == "skipped":
+                    marks.append("·")
+                else:
+                    marks.append("?")
             else:
-                marks.append("\u2014")
-                skipped = next(
-                    (s for s in scenario.get("skipped", []) if s.get("engine") == engine),
-                    None,
-                )
-                reasons.append(
-                    f"`{scenario['id']}` / {engine}: "
-                    + (skipped.get("reason", "not attempted") if skipped else "not attempted")
-                )
+                status, _reason = variant_status(scenario, engine, metric=None)
+                marks.append({"measured": "✓", "failed": "✗", "skipped": "·", "absent": "?"}[status])
         lines.append(
-            f"| `{scenario.get('base', scenario['id'])}` | "
+            f"| `{base}` | "
             f"{scenario.get('server') or '\u2014'} | " + " | ".join(marks) + " |"
         )
-    if reasons:
-        lines += ["", "Gaps:", ""] + [f"- {reason}" for reason in reasons]
+    if failures:
+        lines += ["", "Failures (the only gaps):", ""] + [f"- {line}" for line in failures]
+    if skipped_groups:
+        lines += ["", "Not supported at this pin (skipped, grouped by reason; per-cell reasons in `table.csv`):", ""]
+        for (engine, reason), bases in sorted(skipped_groups.items()):
+            lines.append(f"- {engine}: {reason} \u2014 {len(bases)} test(s): " + ", ".join(f"`{b}`" for b in sorted(bases)))
+    if not_run_groups:
+        lines += ["", "Not attempted (no entry in the cell; the harness omitted this client here, not a ferrox gap):", ""]
+        for engine, bases in sorted(not_run_groups.items()):
+            lines.append(f"- {engine}: {len(bases)} test(s): " + ", ".join(f"`{b}`" for b in sorted(bases)))
     return "\n".join(lines)
-
 
 def binary_size_chart(meta, path, foot):
     """Release binary size per engine, MiB."""
@@ -1077,12 +1197,15 @@ def scenario_name(scenario):
     return scenario.get("base", scenario["id"]), scenario.get("server") or "\u2014"
 
 
-FERRORX_VARIANTS = ("ferrox", "ferrox-splice")
-REFERENCE_SERVERS = ("xray-core", "sing-box")
-
-
 def leg_tables(results):
-    """Each ferrox relay implementation against the best client and both server legs."""
+    """One row per test: ferrox copy and splice in one cell, server leg once.
+
+    A cell lists only the ferrox implementations attempted on that server
+    (measured, or failed trying). Splice not applying to a scenario, a missing
+    reference server, or a missing comparator renders `—` and is never a gap.
+    A gap is a measured ratio below the 0.90 harness bound, or an
+    implementation attempted and failed to land a number.
+    """
     by_key = {
         (scenario.get("base"), scenario.get("server")): scenario
         for scenario in results.get("scenarios", [])
@@ -1104,16 +1227,11 @@ def leg_tables(results):
             .get("throughput_mib_s")
         )
 
-    def present(base, server, engine):
+    def status(base, server, engine):
         scenario = by_key.get((base, server))
         if scenario is None:
-            return False
-        if engine in scenario.get("medians", {}):
-            return True
-        return any(
-            item.get("engine") == engine
-            for item in scenario.get("skipped", []) + scenario.get("failures", [])
-        )
+            return "absent", ""
+        return variant_status(scenario, engine)
 
     def best_on(base, server):
         measured = {
@@ -1134,12 +1252,10 @@ def leg_tables(results):
             return None
         return numerator / denominator
 
-    def missing(numerator, denominator):
-        return ratio(numerator, denominator) is None and (
-            numerator is not None or denominator is not None
-        )
+    def token(variant):
+        return "copy" if variant == "ferrox" else "splice"
 
-    pending = []
+    entries = []
     for base in sorted({key[0] for key in by_key if key[0]}):
         if "setup" in base:
             continue
@@ -1153,7 +1269,10 @@ def leg_tables(results):
         variants = [
             variant
             for variant in FERRORX_VARIANTS
-            if any(present(base, server, variant) for server in servers_by_base.get(base, ()))
+            if any(
+                status(base, server, variant)[0] in ("measured", "failed")
+                for server in servers_by_base.get(base, ())
+            )
         ]
         if not variants:
             continue
@@ -1161,76 +1280,65 @@ def leg_tables(results):
         ref_ferrox = throughput(base, "ferrox", reference)
         best_ref_name, best_ref = best_on(base, reference)
         best_ferrox_name, best_ferrox = best_on(base, "ferrox")
+        legs = {}
         for variant in variants:
             var_ref = throughput(base, reference, variant)
             var_ferrox = throughput(base, "ferrox", variant)
-            values = {
-                "client_reference": ratio(var_ref, best_ref),
-                "client_ferrox": ratio(var_ferrox, best_ferrox),
-                "server_reference": ratio(ref_ferrox, ref_ref),
-                "server_ferrox": ratio(var_ferrox, var_ref),
-                "self_pair": ratio(var_ferrox, ref_ref),
+            legs[variant] = {
+                "client_reference": (
+                    ratio(var_ref, best_ref), var_ref, best_ref,
+                    status(base, reference, variant)[0],
+                ),
+                "client_ferrox": (
+                    ratio(var_ferrox, best_ferrox), var_ferrox, best_ferrox,
+                    status(base, "ferrox", variant)[0],
+                ),
+                "server_ferrox": (
+                    ratio(var_ferrox, var_ref), var_ferrox, var_ref,
+                    status(base, "ferrox", variant)[0],
+                ),
+                "self_pair": (
+                    ratio(var_ferrox, ref_ref), var_ferrox, ref_ref,
+                    status(base, "ferrox", variant)[0],
+                ),
             }
-            numbers = {
-                "client_reference": (var_ref, best_ref),
-                "client_ferrox": (var_ferrox, best_ferrox),
-                "server_reference": (ref_ferrox, ref_ref),
-                "server_ferrox": (var_ferrox, var_ref),
-                "self_pair": (var_ferrox, ref_ref),
-            }
-            has_reference = reference is not None
-            has_ferrox = by_key.get((base, "ferrox")) is not None
-            applicable = {
-                "client_reference": has_reference and best_ref is not None,
-                "client_ferrox": has_ferrox and best_ferrox is not None,
-                "server_reference": has_reference and has_ferrox,
-                "server_ferrox": has_reference and has_ferrox,
-                "self_pair": has_reference and has_ferrox,
-            }
-            absent = {
-                key: applicable[key] and missing(*numbers[key]) for key in numbers
-            }
-            pending.append((
-                base, reference, variant, best_ref_name, best_ferrox_name,
-                values, numbers, absent,
-            ))
+        entries.append({
+            "base": base,
+            "reference": reference,
+            "variants": variants,
+            "best_ref_name": best_ref_name,
+            "best_ferrox_name": best_ferrox_name,
+            "ref_ref": ref_ref,
+            "ref_ferrox": ref_ferrox,
+            "server_ref": ratio(ref_ferrox, ref_ref),
+            "server_ref_failed": (
+                status(base, "ferrox", reference)[0] == "failed"
+                or status(base, reference, reference)[0] == "failed"
+            ),
+            "legs": legs,
+        })
 
-    if not pending:
+    if not entries:
         return ""
 
-    def cell(value, absent):
-        """Render one ratio cell or its missing/gap marker."""
-        if value is None:
-            return "missing **gap**" if absent else "\u2014"
-        mark = " **gap**" if value < HARNESS_BOUND else ""
-        return f"{value:.2f}x{mark}"
-
-    def gap_line(base, variant, label, value, pair, left, right, absent):
-        numerator, denominator = pair
-        if value is None:
-            if absent:
-                return (
-                    f"`{base}` {variant} {label}: one side of the pair landed no number"
-                )
-            return None
-        if value >= HARNESS_BOUND:
-            return None
-        return (
-            f"`{base}` {variant} {label} {value:.2f}x: {left} {numerator:.0f} MiB/s "
-            f"vs {right} {denominator:.0f} MiB/s"
-        )
-
-    def implementation_label(variant):
-        return "copy" if variant == "ferrox" else "splice"
+    def leg_cell(entry, leg):
+        tokens = []
+        for variant in entry["variants"]:
+            value, _num, _den, state = entry["legs"][variant][leg]
+            if value is not None:
+                mark = " **gap**" if value < HARNESS_BOUND else ""
+                tokens.append(f"{token(variant)} {value:.2f}x{mark}")
+            elif state == "failed":
+                tokens.append(f"{token(variant)} failed")
+        return " · ".join(tokens) if tokens else "\u2014"
 
     header = [
         "test",
-        "implementation",
-        "reference",
-        "client leg (best client)",
-        "client leg (best client, ferrox server)",
-        "server leg (reference client)",
-        "server leg (ferrox client)",
+        "ref",
+        "client vs best (ref server)",
+        "client vs best (ferrox server)",
+        "server (ref client)",
+        "server (ferrox client)",
         "self-pair",
     ]
     rows = [
@@ -1238,69 +1346,91 @@ def leg_tables(results):
         "| " + " | ".join("----" for _ in header) + " |",
     ]
     gap_lines = []
-    for base, reference, variant, best_ref_name, best_ferrox_name, values, numbers, absent in pending:
-        rows.append(
-            "| "
-            + " | ".join([
-                f"`{base}`",
-                implementation_label(variant),
-                reference or "\u2014",
-                cell(values["client_reference"], absent["client_reference"]),
-                cell(values["client_ferrox"], absent["client_ferrox"]),
-                cell(values["server_reference"], absent["server_reference"]),
-                cell(values["server_ferrox"], absent["server_ferrox"]),
-                cell(values["self_pair"], absent["self_pair"]),
-            ])
-            + " |"
-        )
-        best_ref = best_ref_name or "no comparator"
-        best_ferrox = best_ferrox_name or "no comparator"
-        for label, key, left, right in (
-            (
-                "client leg (reference server)", "client_reference",
-                f"{variant} on {reference}", f"{best_ref} on {reference}",
-            ),
-            (
-                "client leg (ferrox server)", "client_ferrox",
-                f"{variant} on ferrox", f"{best_ferrox} on ferrox",
-            ),
-            (
-                "server leg (reference client)", "server_reference",
-                f"{reference} on ferrox", f"{reference} on {reference}",
-            ),
-            (
-                "server leg (ferrox client)", "server_ferrox",
-                f"{variant} on ferrox", f"{variant} on {reference}",
-            ),
-            (
-                "self-pair", "self_pair",
-                f"{variant} on ferrox", f"{reference} on {reference}",
-            ),
-        ):
-            line = gap_line(
-                base, implementation_label(variant), label, values[key],
-                numbers[key], left, right, absent[key],
+    leg_labels = (
+        ("client_reference", "client leg (reference server)"),
+        ("client_ferrox", "client leg (ferrox server)"),
+        ("server_ferrox", "server leg (ferrox client)"),
+        ("self_pair", "self-pair"),
+    )
+    for entry in entries:
+        base = entry["base"]
+        reference = entry["reference"]
+        if entry["server_ref"] is not None:
+            server_cell = f"{entry['server_ref']:.2f}x"
+            if entry["server_ref"] < HARNESS_BOUND:
+                server_cell += " **gap**"
+                gap_lines.append(
+                    f"`{base}` server leg (reference client) {entry['server_ref']:.2f}x: "
+                    f"{reference} on ferrox {entry['ref_ferrox']:.0f} MiB/s vs "
+                    f"{reference} on {reference} {entry['ref_ref']:.0f} MiB/s"
+                )
+        elif entry["server_ref_failed"]:
+            server_cell = "failed"
+            gap_lines.append(
+                f"`{base}` server leg (reference client): {reference} landed no number "
+                f"on one of the two servers"
             )
-            if line:
-                gap_lines.append(line)
+        else:
+            server_cell = "\u2014"
+        rows.append(
+            "| " + " | ".join([
+                f"`{base}`",
+                reference or "\u2014",
+                leg_cell(entry, "client_reference"),
+                leg_cell(entry, "client_ferrox"),
+                server_cell,
+                leg_cell(entry, "server_ferrox"),
+                leg_cell(entry, "self_pair"),
+            ]) + " |"
+        )
+        for variant in entry["variants"]:
+            comparators = {
+                "client_reference": f"{entry['best_ref_name']} on {reference}",
+                "client_ferrox": f"{entry['best_ferrox_name']} on ferrox",
+                "server_ferrox": f"{token(variant)} on {reference}",
+                "self_pair": f"{reference} on {reference}",
+            }
+            failed_servers = {
+                "client_reference": reference,
+                "client_ferrox": "ferrox",
+                "server_ferrox": "ferrox",
+                "self_pair": "ferrox",
+            }
+            for leg, label in leg_labels:
+                value, numerator, denominator, state = entry["legs"][variant][leg]
+                if value is not None and value < HARNESS_BOUND:
+                    gap_lines.append(
+                        f"`{base}` {token(variant)} {label} {value:.2f}x: "
+                        f"{numerator:.0f} MiB/s vs {denominator:.0f} MiB/s ({comparators[leg]})"
+                    )
+                elif value is None and state == "failed":
+                    against = (
+                        f" vs {comparators[leg]} {denominator:.0f} MiB/s"
+                        if denominator is not None
+                        else ""
+                    )
+                    gap_lines.append(
+                        f"`{base}` {token(variant)} {label}: {token(variant)} failed "
+                        f"on {failed_servers[leg]}{against}"
+                    )
 
     legend = (
         "The reference is xray-core where it serves the cell, otherwise sing-box. "
         "Each client leg compares that ferrox implementation with the fastest non-ferrox client "
-        "on the named server; the server legs compare the ferrox server with the reference server "
-        "under the same client. The self-pair is ferrox-on-ferrox over reference-on-reference, so "
-        "a test where both sides changed cannot hide a regression. Copy is the default ferrox "
-        "client; splice is the explicit relay handoff. A ratio below 0.90 is marked `gap` and is "
-        "a hole in this tree, not variance; a missing side is `missing gap`, and a missing server "
-        "control is `\u2014`."
+        "on the named server; the server leg (reference client) compares the ferrox server with "
+        "the reference server under the reference client, once per test; the self-pair is "
+        "ferrox-on-ferrox over reference-on-reference. Copy is the default ferrox client; splice "
+        "is the explicit relay handoff and applies only where a VLESS relay carries the cell, so "
+        "its absence is not listed. A ratio below 0.90 is marked `gap`; an attempted "
+        "implementation that landed no number is marked `failed`. `—` means the leg cannot be "
+        "read here (no reference server, or no comparator measured), never a gap."
     )
     gaps = (
-        "\n\nLeg gaps (below the 0.90 harness bound):\n\n"
+        "\n\nLeg gaps (below the 0.90 harness bound, or attempted and failed):\n\n"
         + "\n".join(f"- {line}" for line in gap_lines)
         if gap_lines else ""
     )
     return "\n".join(rows) + "\n\n" + legend + gaps
-
 
 def scenario_order(results):
     """Scenarios by test name, then reference server first: the reader scans alphabetically."""
@@ -1325,23 +1455,14 @@ def table_engines(results):
     return ordered + sorted(seen - set(ordered))
 
 
-def engine_cell(scenario, engine):
-    """One engine's throughput cell, its absence named rather than left blank."""
-    values = scenario.get("medians", {}).get(engine) or {}
-    if values.get("throughput_mib_s") is not None:
-        return values["throughput_mib_s"], "measured"
-    for skipped in scenario.get("skipped", []):
-        if skipped.get("engine") == engine:
-            return None, "not impl."
-    for failure in scenario.get("failures", []):
-        if failure.get("engine") == engine:
-            return None, "failed"
-    return None, "\u2014"
-
-
 def throughput_table(results):
-    """Scenario-by-engine medians, the leader in every row in bold, and ferrox's own rank."""
-    engines = table_engines(results)
+    """Scenario-by-engine medians, one ferrox column (copy · splice), leader bold.
+
+    `failed` means attempted and landed no number; `not impl.` means skipped
+    as not supported at this pin; `not run` means the cell carries no entry
+    for that client at all. Only `failed` is a gap.
+    """
+    engines = display_engines(results)
     lines = [
         "| scenario | server | " + " | ".join(engines) + " | leader | ferrox / best | verdict |",
         "| -------- | ------ | " + " | ".join(["--------"] * len(engines)) + " | ------ | ------------ | ------- |",
@@ -1354,25 +1475,47 @@ def throughput_table(results):
         medians = scenario.get("medians", {})
         measured = {
             engine: medians[engine]["throughput_mib_s"]
-            for engine in engines
-            if engine in medians and medians[engine].get("throughput_mib_s") is not None
+            for engine in medians
+            if medians[engine].get("throughput_mib_s") is not None
         }
         best = max(measured.values()) if measured else None
         cells = []
         for engine in engines:
+            if engine == "ferrox":
+                parts = []
+                for variant in FERRORX_VARIANTS:
+                    state, _reason = variant_status(scenario, variant)
+                    value = measured.get(variant)
+                    label = "copy" if variant == "ferrox" else "splice"
+                    if value is not None:
+                        text = format_median(value)
+                        if best and best > 0 and value == best:
+                            text = f"**{text}**"
+                        both = "ferrox" in measured and "ferrox-splice" in measured
+                        parts.append(text if both or variant == "ferrox" else f"{label} {text}")
+                    elif state == "failed":
+                        parts.append(f"{label} failed")
+                if parts:
+                    cells.append(" \u00b7 ".join(parts))
+                else:
+                    state, _reason = ferrox_status(scenario)
+                    cells.append({"failed": "failed", "skipped": "not impl.", "absent": "not run", "ran": "\u2014"}[state])
+                continue
             value = measured.get(engine)
-            label = format_median(value)
-            if value is not None and best and best > 0 and value == best:
-                label = f"**{label}**"
-            elif engine not in measured:
-                label = engine_cell(scenario, engine)[1]
-            cells.append(label)
+            if value is not None:
+                label = format_median(value)
+                if best and best > 0 and value == best:
+                    label = f"**{label}**"
+                cells.append(label)
+            else:
+                state, _reason = variant_status(scenario, engine)
+                cells.append({"failed": "failed", "skipped": "not impl.", "absent": "not run", "ran": "\u2014"}[state])
         leader = "\u2014"
         ferrox_ratio = "\u2014"
         if best and best > 0:
             leader_engines = [engine for engine, value in measured.items() if value == best]
             leader = ", ".join(
-                f"**{engine}**" if engine in FERRORX_VARIANTS else engine
+                "**ferrox copy**" if engine == "ferrox" else "**ferrox splice**" if engine == "ferrox-splice" else engine
                 for engine in leader_engines
             )
             ferrox_values = {
@@ -1399,15 +1542,26 @@ def throughput_table(results):
         f"Ferrox leads {leading} of {positioned} priced rows. A row is priced only when it "
         "moved bytes; idle, held-open and reconnect cells carry no throughput and are judged "
         "on cost below. Bold is the best median in that row across every engine, not only the "
-        "reference. `ferrox / best` is the fastest ferrox implementation over the fastest "
-        "non-ferrox client, so copy and splice are both read against the best comparator."
+        "reference. The `ferrox` column shows copy then splice (MiB/s) where both ran; splice "
+        "rides only the VLESS relay, so a lone number is copy measuring a cell splice does not "
+        "apply to, not a missing implementation. `failed` is attempted with no number, "
+        "`not impl.` is skipped as unsupported at this pin, and `not run` is a client the cell "
+        "never attempted. `ferrox / best` is the fastest ferrox implementation over the fastest "
+        "non-ferrox client."
     )
     return intro + "\n\n" + "\n".join(lines)
 
 
+
 def cost_table(results):
-    """CPU, RSS, PSS, thread and startup medians per scenario and engine, best in each row bold."""
+    """CPU, RSS, PSS, thread and startup medians per scenario and engine, best in each row bold.
+
+    One row per engine (ferrox copy and splice stay separate here: their cost
+    split is the point of measuring both). Metric columns with no sample in
+    this run are dropped instead of rendering as a column of dashes.
+    """
     engines = table_engines(results)
+    labels = {"ferrox": "ferrox copy", "ferrox-splice": "ferrox splice"}
     metrics = (
         ("cpu_millis_per_gib", "cpu"),
         ("rss_mib", "rss"),
@@ -1417,10 +1571,6 @@ def cost_table(results):
         ("latency_us", "latency"),
         ("kernel_calls_per_gib", "kernel"),
     )
-    lines = [
-        "| scenario | server | engine | cpu | rss | pss | threads | start | latency | kernel |",
-        "| -------- | ------ | ------ | --- | --- | --- | ------- | ----- | ------- | ------ |",
-    ]
     rows = []
     for scenario in scenario_order(results):
         if "setup" in scenario.get("id", ""):
@@ -1431,9 +1581,18 @@ def cost_table(results):
             if not values:
                 continue
             rows.append((base, server, engine, values))
+    present_metrics = [
+        (metric, label) for metric, label in metrics
+        if any(values.get(metric) is not None for _b, _s, _e, values in rows)
+    ]
+    header = ["scenario", "server", "engine"] + [label for _m, label in present_metrics]
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("--------" if i < 2 else "------" for i in range(len(header))) + " |",
+    ]
     minima = {}
     for base, server, _engine, values in rows:
-        for metric, _label in metrics:
+        for metric, _label in present_metrics:
             value = values.get(metric)
             if value is None:
                 continue
@@ -1442,15 +1601,21 @@ def cost_table(results):
             )
     for base, server, engine, values in rows:
         cells = []
-        for metric, _label in metrics:
+        for metric, _label in present_metrics:
             value = values.get(metric)
             label = format_cost(value)
             if value is not None and minima.get((base, server, metric)) == value:
                 label = f"**{label}**"
             cells.append(label)
-        lines.append(f"| `{base}` | {server} | {engine} | " + " | ".join(cells) + " |")
-    return "\n".join(lines)
-
+        lines.append(
+            f"| `{base}` | {server} | {labels.get(engine, engine)} | " + " | ".join(cells) + " |"
+        )
+    intro = (
+        "One row per engine per test; the bold value in a row's metric group is the "
+        "cheapest engine for that test and server. `table.csv` carries the same numbers "
+        "in tidy form."
+    )
+    return intro + "\n\n" + "\n".join(lines)
 
 TABLE_METRICS = (
     ("throughput_mib_s", "throughput", "MiB/s"),

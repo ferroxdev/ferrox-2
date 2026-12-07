@@ -19,6 +19,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.MainActivity
 import dev.ferrox.client.R
 import dev.ferrox.client.data.FerroxClient
@@ -41,7 +42,7 @@ class FerroxVpnService : VpnService() {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Main.immediate +
             CoroutineExceptionHandler { _, error ->
-                runCatching { updateNotification("Error: ${error.message}") }
+                bestEffort { updateNotification("Error: ${error.message}") }
             },
     )
     private val client by lazy { FerroxClient.get(this) }
@@ -112,14 +113,14 @@ class FerroxVpnService : VpnService() {
     }
 
     private fun releaseWakeLock() {
-        runCatching {
+        bestEffort {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
         wakeLock = null
     }
 
     private fun closeTunnel() {
-        runCatching { tunnel?.close() }
+        bestEffort { tunnel?.close() }
         tunnel = null
     }
 
@@ -157,7 +158,7 @@ class FerroxVpnService : VpnService() {
             if (!connection.isConnected && !connection.isBusy) {
                 observing?.cancel()
                 observing = null
-                runCatching { current.close() }
+                bestEffort { current.close() }
                 tunnel = null
                 startVpn()
             }
@@ -180,7 +181,7 @@ class FerroxVpnService : VpnService() {
         }
         releaseWakeLock()
         unwatchNetworks()
-        unlockReceiver?.let { runCatching { unregisterReceiver(it) } }
+        unlockReceiver?.let { bestEffort { unregisterReceiver(it) } }
         unlockReceiver = null
         scope.cancel()
         super.onDestroy()
@@ -250,7 +251,7 @@ class FerroxVpnService : VpnService() {
             client.reconnect(descriptor)
             observe()
             watchNetworks()
-            reported?.let { runCatching { setUnderlyingNetworks(arrayOf(it)) } }
+            reported?.let { bestEffort { setUnderlyingNetworks(arrayOf(it)) } }
             anchor = reported ?: connectivity?.activeNetwork
             startWatchdog?.cancel()
             startWatchdog = scope.launch {
@@ -297,13 +298,13 @@ class FerroxVpnService : VpnService() {
             (settings.dns.dohServers.isNotEmpty() || settings.dns.dotServers.isNotEmpty())
         ) {
             for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
-                runCatching { builder.addDnsServer(InetAddress.getByName(fallback)) }
+                bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
             }
             return null
         }
         if (settings.dns.servers.isEmpty()) {
             for (fallback in listOf("1.1.1.1", "8.8.8.8")) {
-                runCatching { builder.addDnsServer(InetAddress.getByName(fallback)) }
+                bestEffort { builder.addDnsServer(InetAddress.getByName(fallback)) }
             }
             return null
         }
@@ -452,7 +453,7 @@ class FerroxVpnService : VpnService() {
         if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
         if (reported != network) {
             reported = network
-            if (tunnel != null) runCatching { setUnderlyingNetworks(arrayOf(network)) }
+            if (tunnel != null) bestEffort { setUnderlyingNetworks(arrayOf(network)) }
         }
         if (!restart || stopping || tunnel == null) return
         if (client.state.value.connection !is ConnectionState.Connected) return
@@ -465,7 +466,7 @@ class FerroxVpnService : VpnService() {
         val manager = connectivity ?: return
         if (reported == network) {
             reported = null
-            if (tunnel != null) runCatching { setUnderlyingNetworks(null) }
+            if (tunnel != null) bestEffort { setUnderlyingNetworks(null) }
         }
         if (anchor == network) {
             anchor = null
@@ -495,7 +496,7 @@ class FerroxVpnService : VpnService() {
         handover = null
         val manager = connectivity
         if (manager != null) {
-            networkWatch?.let { runCatching { manager.unregisterNetworkCallback(it) } }
+            networkWatch?.let { bestEffort { manager.unregisterNetworkCallback(it) } }
         }
         connectivity = null
         networkWatch = null
@@ -519,7 +520,7 @@ class FerroxVpnService : VpnService() {
         client.disconnect()
         closeTunnel()
         releaseWakeLock()
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        bestEffort { stopForeground(STOP_FOREGROUND_REMOVE) }
         if (startId == 0) stopSelf() else stopSelfResult(startId)
     }
 
@@ -535,22 +536,13 @@ class FerroxVpnService : VpnService() {
                 )
             }
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            attempts += {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE,
-                )
-            }
-        }
         attempts += { startForeground(NOTIFICATION_ID, notification) }
         val started = attempts.any { runCatching { it() }.isSuccess }
         if (!started) stopVpn()
     }
 
     private fun updateNotification(text: String) {
-        runCatching {
+        bestEffort {
             NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification(text))
         }
     }
