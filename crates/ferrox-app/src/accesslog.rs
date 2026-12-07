@@ -105,6 +105,10 @@ impl Default for Config {
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 
+#[allow(
+    dead_code,
+    reason = "Barrier is constructed only by the test flush barrier"
+)]
 enum SinkMsg {
     Line(String),
     Barrier(mpsc::Sender<()>),
