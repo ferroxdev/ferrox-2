@@ -91,6 +91,7 @@ jobs:
           TIER: ${{ inputs.tier }}
           PROFILE_SERVER: ${{ inputs.engine }}
         run: |
+          mkdir -p profile
           PROFILE_DIR="$PWD/profile" timeout --kill-after=30s 900 ./scripts/run-benchmark-matrix.sh \
             --tier "$TIER" --only "$CELL" --engines xray-core,ferrox,aether \
             --repeats 3 --no-build --out profile/out >profile/measure.log 2>&1 || true
