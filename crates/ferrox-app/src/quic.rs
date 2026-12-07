@@ -1941,7 +1941,7 @@ fn send_credit_wait(conn: &mut QuicheConnection, sock: &Datagram, deadline: Inst
 }
 
 /// A send on a lane whose pump owns the socket: the caller never reads it, so a blocked send waits for the pump's ACK instead of stealing its datagram.
-fn stream_send_all_parked(
+pub(crate) fn stream_send_all_parked(
     shared: &Mutex<QuicheConnection>,
     sock: &Datagram,
     stream: u64,

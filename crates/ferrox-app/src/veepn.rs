@@ -308,32 +308,26 @@ impl VeepnOut {
             return Ok(Arc::clone(&self.region));
         }
         let now = foxy_account::epoch();
-        let mut held: Option<Arc<str>> = None;
         if let Some((named, until)) = self
             .plane
             .lock()
             .ok()
             .and_then(|plane| plane.region.clone())
+            && until > now
         {
-            if until > now {
-                return Ok(named);
-            }
-            held = Some(named);
+            return Ok(named);
         }
         let _refresh = self.refresh.lock();
-        let generation = self.plane.lock().map_or(0, |plane| plane.generation);
-        let now = foxy_account::epoch();
-        if let Some((named, until)) = self
-            .plane
-            .lock()
-            .ok()
-            .and_then(|plane| plane.region.clone())
-        {
-            if until > now {
-                return Ok(named);
+        let (held, generation, now) = {
+            let Ok(plane) = self.plane.lock() else {
+                return Err("the plane lock is poisoned".to_owned());
+            };
+            let now = foxy_account::epoch();
+            match plane.region.clone() {
+                Some((named, until)) if until > now => return Ok(named),
+                found => (found.map(|(named, _)| named), plane.generation, now),
             }
-            held = Some(named);
-        }
+        };
         let reply = match self.ask(veepn::OPTIMAL, &[]) {
             Ok(reply) => reply,
             Err(miss) => {
@@ -367,50 +361,43 @@ impl VeepnOut {
     /// A region's upstreams: one ask per 12 hours, each entry's pair coded and its dial built here rather than once per flow, and the list handed out by `Arc` so a flow shares the cached text instead of copying the whole region. A plane that cannot be reached keeps carrying the flows its own earlier answer can, and is asked again no sooner than [`veepn::PLANE_RETRY`] seconds later, so an outage costs the lane one ask per window instead of one per flow. A plane that *answers* is answered with its own words: a list of nothing usable is a fact about the region, not about the network, and never falls back on the old one.
     fn servers(&self, region: &str) -> Result<Arc<Servers>, String> {
         let now = foxy_account::epoch();
-        let mut held: Option<Arc<Servers>> = None;
         if let Some((list, until)) = self
             .plane
             .lock()
             .ok()
             .and_then(|plane| plane.lists.get(region).cloned())
+            && until > now
         {
-            if until > now {
-                return Ok(list);
-            }
-            held = Some(list);
+            return Ok(list);
         }
         let mut body = vec![0u8; veepn::server_list_len(region)];
         let text = veepn::server_list_into(region, &mut body)
             .map_err(|why| format!("region {region:?} cannot be written: {why}"))?;
         let _refresh = self.refresh.lock();
-        let generation = self.plane.lock().map_or(0, |plane| plane.generation);
-        let now = foxy_account::epoch();
-        if let Some((list, until)) = self
-            .plane
-            .lock()
-            .ok()
-            .and_then(|plane| plane.lists.get(region).cloned())
-        {
-            if until > now {
-                return Ok(list);
+        let (held, generation, now) = {
+            let Ok(plane) = self.plane.lock() else {
+                return Err("the plane lock is poisoned".to_owned());
+            };
+            let now = foxy_account::epoch();
+            match plane.lists.get(region).cloned() {
+                Some((list, until)) if until > now => return Ok(list),
+                found => (found.map(|(list, _)| list), plane.generation, now),
             }
-            held = Some(list);
-        }
+        };
         let found = match self.ask(veepn::SERVER_LIST, text) {
             Ok(found) => found,
             Err(miss) => {
-                if let (false, Some(list)) = (miss.answered, held) {
-                    if let Ok(mut plane) = self.plane.lock()
-                        && plane.generation == generation
-                    {
-                        plane.lists.insert(
-                            region.to_owned(),
-                            (
-                                Arc::clone(&list),
-                                foxy_account::epoch().saturating_add(veepn::PLANE_RETRY),
-                            ),
-                        );
-                    }
+                if let (false, Some(list)) = (miss.answered, held)
+                    && let Ok(mut plane) = self.plane.lock()
+                    && plane.generation == generation
+                {
+                    plane.lists.insert(
+                        region.to_owned(),
+                        (
+                            Arc::clone(&list),
+                            foxy_account::epoch().saturating_add(veepn::PLANE_RETRY),
+                        ),
+                    );
                     return Ok(list);
                 }
                 return Err(miss.why);
@@ -517,10 +504,7 @@ impl VeepnOut {
         match self.walk(path, body, Some(&fresh))? {
             Walked::Carried(reply) => Ok(reply),
             Walked::Refused(why) => Err(Miss::spoken(why)),
-            Walked::Token => Err(Miss {
-                answered: true,
-                why: format!("{path} refuses a fresh token"),
-            }),
+            Walked::Token => Err(Miss::from(format!("{path} refuses a fresh token"))),
         }
     }
 
@@ -763,6 +747,126 @@ mod tests {
             "00000000-0000-4000-8000-000000000000".to_owned(),
             ferrox_core::tls::Anchors::from(Vec::new()),
         )
+    }
+
+    #[test]
+    fn a_fresh_token_refusal_keeps_the_held_list() {
+        use std::io::{Read, Write};
+        let (roots, server) = crate::foxy::loopback::minted_at(b"http/1.1", "127.0.0.1");
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let listener = crate::conn::Listener::Tcp(bound);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&launches);
+        let plane = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().expect("accepts");
+                let mut tls =
+                    ferrox_core::tls::RustlsServerProvider::accept(server.clone(), stream)
+                        .expect("accepts tls");
+                tls.handshake().expect("handshakes");
+                let text = head(&mut tls);
+                let line = text.lines().next().expect("a request line");
+                let want: usize = text
+                    .lines()
+                    .find_map(|field| field.strip_prefix("Content-Length: "))
+                    .unwrap_or("0")
+                    .parse()
+                    .expect("digits");
+                let mut body = vec![0u8; want];
+                if want > 0 {
+                    tls.read_exact(&mut body).expect("reads the body");
+                }
+                let answer = if line.contains(veepn::LAUNCH) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    r#"{"access":"fresh"}"#
+                } else {
+                    ""
+                };
+                let status = if answer.is_empty() {
+                    "401 Unauthorized"
+                } else {
+                    "200 OK"
+                };
+                write!(
+                    tls,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .expect("answers");
+            }
+        });
+        let out = VeepnOut::new(
+            "DE".to_owned(),
+            &[format!("https://127.0.0.1:{port}")],
+            "udid-1".to_owned(),
+            ferrox_core::tls::Anchors::from(roots),
+        )
+        .expect("lane");
+        let held = Arc::new(Servers::default());
+        {
+            let mut plane = out.plane.lock().expect("locks");
+            plane.lists.insert("DE".to_owned(), (Arc::clone(&held), 1));
+            plane.access = Some(("Bearer old".to_owned(), u64::MAX));
+        }
+        let list = out
+            .servers("DE")
+            .expect("a refused fresh token is not a fact about the held list");
+        assert!(Arc::ptr_eq(&list, &held), "the held list carried the flow");
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            1,
+            "the token was relaunched once"
+        );
+        plane.join().expect("plane");
+    }
+
+    #[test]
+    fn a_list_retired_while_a_refresh_waits_is_not_restored() {
+        let (roots, server) = crate::foxy::loopback::minted_at(b"http/1.1", "127.0.0.1");
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = bound.local_addr().expect("addr").port();
+        let listener = crate::conn::Listener::Tcp(bound);
+        let (asked, reached) = std::sync::mpsc::channel();
+        let (release, held_open) = std::sync::mpsc::channel::<()>();
+        let plane = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepts");
+            let mut tls = ferrox_core::tls::RustlsServerProvider::accept(server, stream)
+                .expect("accepts tls");
+            tls.handshake().expect("handshakes");
+            let _ = head(&mut tls);
+            asked.send(()).expect("signals the request");
+            held_open.recv().expect("waits for retirement");
+        });
+        let out = VeepnOut::new(
+            "DE".to_owned(),
+            &[format!("https://127.0.0.1:{port}")],
+            "udid-1".to_owned(),
+            ferrox_core::tls::Anchors::from(roots),
+        )
+        .expect("lane");
+        let held = Arc::new(Servers::default());
+        {
+            let mut plane = out.plane.lock().expect("locks");
+            plane.lists.insert("DE".to_owned(), (Arc::clone(&held), 1));
+        }
+        let worker = {
+            let out = out.clone();
+            std::thread::spawn(move || out.servers("DE"))
+        };
+        reached.recv().expect("the request reached the plane");
+        out.forget("DE", &held);
+        release.send(()).expect("closes the plane");
+        assert!(
+            worker.join().expect("worker").is_err(),
+            "a retired list is not returned after the plane stays silent"
+        );
+        plane.join().expect("plane");
+        assert!(
+            !out.plane.lock().expect("locks").lists.contains_key("DE"),
+            "the retired list stays retired"
+        );
     }
 
     /// The plane asks and every listed edge share the one hop, so a `VeePN` lane behind WARP does not leak a direct dial.
