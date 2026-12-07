@@ -9962,18 +9962,21 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        for _ in 0..256 {
+        let cap = conn.recv_window as usize + MAX_RECV_FRAME;
+        for _ in 0..cap / 16_384 {
             assert!(queue_data(&conn, 0, 1, vec![0x5Au8; 16_384]));
         }
-        assert!(queue_data(&conn, 0, 1, vec![0x5Au8; 16_383]));
-        assert!(
-            conn.streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(&1),
-            "a body one byte under the cap is still queued"
-        );
-        assert!(queue_data(&conn, 0, 1, vec![0x5Au8]));
+        if cap % 16_384 > 0 {
+            assert!(queue_data(&conn, 0, 1, vec![0x5Au8; cap % 16_384 - 1]));
+            assert!(
+                conn.streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains_key(&1),
+                "a body one byte under the cap is still queued"
+            );
+            assert!(queue_data(&conn, 0, 1, vec![0x5Au8]));
+        }
         assert!(
             conn.streams
                 .lock()

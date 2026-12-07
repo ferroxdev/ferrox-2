@@ -1012,11 +1012,7 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
                     }
                     continue;
                 }
-                // Gathered spans index `prefix` absolutely, so appending keeps them valid: one more fill joins the next chunk to this window instead of a second lane step.
-                match self.fill(CHUNK) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
-                }
+                break;
             }
             let n = self.left.min(self.prefix.len() - self.at);
             if n == 0 {
@@ -1035,23 +1031,7 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
             let before = (self.at, self.left, self.chunk, self.ended);
             match self.try_open_prefix() {
                 Ok(true) => {}
-                Ok(false) => {
-                    // One append may carry the next size line: retry the open on it before handing this window back.
-                    match self.fill(CHUNK) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => match self.try_open_prefix() {
-                            Ok(true) => {}
-                            Ok(false) => break,
-                            Err(_) => {
-                                self.at = before.0;
-                                self.left = before.1;
-                                self.chunk = before.2;
-                                self.ended = before.3;
-                                break;
-                            }
-                        },
-                    }
-                }
+                Ok(false) => break,
                 Err(error) => {
                     // The body already gathered still belongs to this read; `Read` reports the bad framing on the next call, and so does this.
                     self.at = before.0;
