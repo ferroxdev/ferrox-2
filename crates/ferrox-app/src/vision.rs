@@ -55,14 +55,14 @@ pub(crate) struct Link<S: Read + Write + RecordAlignment> {
 
 /// One link owns its filter state; the two halves of a split link share it.
 enum TlsCell {
-    Owned(Tls),
+    Owned(Box<Tls>),
     Shared(Arc<Mutex<Tls>>),
 }
 
 impl TlsCell {
     fn snapshot(&self) -> Tls {
         match self {
-            Self::Owned(tls) => *tls,
+            Self::Owned(tls) => **tls,
             Self::Shared(tls) => *tls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -71,7 +71,7 @@ impl TlsCell {
 
     fn update<R>(&mut self, f: impl FnOnce(&mut Tls) -> R) -> R {
         match self {
-            Self::Owned(tls) => f(tls),
+            Self::Owned(tls) => f(&mut **tls),
             Self::Shared(tls) => f(&mut tls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)),
@@ -553,7 +553,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
                 sent_uuid: false,
                 raw: false,
             },
-            tls: TlsCell::Owned(Tls::new()),
+            tls: TlsCell::Owned(Box::new(Tls::new())),
         }
     }
 
@@ -642,6 +642,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
 }
 
 impl Tls {
+    #[allow(clippy::large_stack_arrays)]
     fn new() -> Self {
         Self {
             present: false,
