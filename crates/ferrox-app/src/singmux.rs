@@ -2000,6 +2000,7 @@ impl Flow {
 pub(crate) struct UdpFlow {
     writer: Mutex<StreamWriter>,
     closed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl UdpFlow {
@@ -2018,11 +2019,13 @@ impl UdpFlow {
     }
 
     pub(crate) fn close(self) {
+        self.stopped.store(true, Ordering::Relaxed);
         let writer = match self.writer.into_inner() {
             Ok(writer) => writer,
             Err(poisoned) => poisoned.into_inner(),
         };
         writer.finish();
+        writer.inner.release(writer.id);
     }
 }
 
@@ -2173,21 +2176,27 @@ fn open_udp_on(session: &Inner, target: &Destination, deliver: &Deliver) -> Opti
     }
     let writer = stream.writer();
     let closed = Arc::clone(&stream.closed);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let reader_stopped = Arc::clone(&stopped);
     let deliver = Arc::clone(deliver);
-    std::thread::spawn(move || read_udp_packets(stream, &deliver));
+    std::thread::spawn(move || read_udp_packets(stream, &deliver, &reader_stopped));
     Some(UdpFlow {
         writer: Mutex::new(writer),
         closed,
+        stopped,
     })
 }
 
-fn read_udp_packets(mut stream: Stream, deliver: &Deliver) {
+fn read_udp_packets(mut stream: Stream, deliver: &Deliver, stopped: &AtomicBool) {
     let mut status = [0u8; 1];
     if stream.read_exact(&mut status).is_err() || status[0] != 0 {
         return;
     }
     let mut data = Vec::new();
     loop {
+        if stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let mut head = [0u8; 2];
         if stream.read_exact(&mut head).is_err() {
             return;
@@ -2197,6 +2206,9 @@ fn read_udp_packets(mut stream: Stream, deliver: &Deliver) {
             data.resize(len, 0);
         }
         if len > 0 && stream.read_exact(&mut data[..len]).is_err() {
+            return;
+        }
+        if stopped.load(Ordering::Relaxed) {
             return;
         }
         deliver(&data[..len], None);
@@ -3355,6 +3367,26 @@ mod tests {
         inner
     }
 
+    /// Closing a UDP flow retires the reader's sink, so the reader is woken instead of left blocked
+    /// on a reply queue nobody will close.
+    #[test]
+    fn closing_a_udp_flow_wakes_its_reader() {
+        let session = idle_session(Protocol::Smux, None);
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let deliver: Deliver = Arc::new(|_, _| {});
+        let flow = open_udp_on(&session, &target, &deliver).expect("flow");
+        assert_eq!(
+            session.sinks.lock().expect("sinks").len(),
+            1,
+            "the reader owns one sink"
+        );
+        flow.close();
+        assert!(
+            session.sinks.lock().expect("sinks").is_empty(),
+            "close must retire the sink so the reader returns"
+        );
+    }
+
     /// The two H2 window frames are built on the stack: a repeat credit costs no heap buffer.
     #[test]
     fn an_h2_credit_writes_from_the_stack() {
@@ -3435,8 +3467,9 @@ mod tests {
                     seen.extend_from_slice(data);
                 }
             });
-            let ((), counts) =
-                ferrox_core::alloc_count::measure(|| read_udp_packets(stream, &deliver));
+            let ((), counts) = ferrox_core::alloc_count::measure(|| {
+                read_udp_packets(stream, &deliver, &AtomicBool::new(false));
+            });
             let bytes = seen.lock().expect("seen").clone();
             (counts, bytes)
         };

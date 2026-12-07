@@ -529,6 +529,7 @@ impl VeepnOut {
     /// The rotation walked with the plane's own patience and the walk's wall-clock budget: a domain that answers nothing rotates at once, a plane that answers `429` or `5xx` is waited on, the budget ends the walk, and a plane that refuses the token stops the walk to say so.
     fn walk(&self, path: &str, body: &[u8], access: Option<&str>) -> Result<Walked, String> {
         let started = Instant::now();
+        let deadline = started + Duration::from_secs(veepn::REQUEST_BUDGET);
         let (domains, start) = self.rotation();
         let count = domains.len();
         let attempts = count.min(veepn::MAX_ATTEMPTS);
@@ -551,7 +552,8 @@ impl VeepnOut {
         }
         let headers = &slots[..fields];
         for attempt in 0..attempts {
-            if attempt != 0 && started.elapsed().as_secs() >= veepn::REQUEST_BUDGET {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 let detail = last
                     .as_deref()
                     .map_or_else(|| format!("{path} answered nothing"), str::to_owned);
@@ -563,7 +565,14 @@ impl VeepnOut {
             let endpoint = &domains[(start + attempt) % count];
             // An origin of this lane names a host and a port and no prefix, so the path is the whole request target.
             let mut patience = false;
-            match foxy_account::ask(endpoint, method, path, headers, body) {
+            match foxy_account::ask_within(
+                endpoint,
+                method,
+                path,
+                headers,
+                body,
+                remaining.min(Duration::from_secs(60)),
+            ) {
                 Err(why) => last = Some(why),
                 Ok(reply) => match reply.status {
                     200..=299 => return Ok(Walked::Carried(reply)),
@@ -584,7 +593,17 @@ impl VeepnOut {
             if wait != 0 {
                 #[cfg(test)]
                 WALK_WAITS.with(|waits| waits.set(waits.get() + 1));
-                std::thread::sleep(Duration::from_secs(wait));
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let detail = last
+                        .as_deref()
+                        .map_or_else(|| format!("{path} answered nothing"), str::to_owned);
+                    return Err(format!(
+                        "{path} ran out the {}s budget: {detail}",
+                        veepn::REQUEST_BUDGET
+                    ));
+                }
+                std::thread::sleep(Duration::from_secs(wait).min(left));
             }
         }
         Err(last.unwrap_or_else(|| format!("{path} answered nothing")))

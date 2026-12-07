@@ -619,8 +619,12 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
             stop_and_forget(paths, user_config);
             return 1;
         }
-        if !serve {
-            spawn_supervisor(paths, pid, options.instance.as_deref());
+        if !serve && let Err(error) = spawn_supervisor(paths, pid, options.instance.as_deref()) {
+            *state = true;
+            drop(state);
+            eprintln!("ferrox-cli: {error}; the lane was stopped.");
+            stop_and_forget(paths, user_config);
+            return 1;
         }
         if interrupted.load(Ordering::SeqCst) {
             *state = true;
@@ -652,10 +656,18 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
     0
 }
 
-fn spawn_supervisor(paths: &Paths, pid: u32, instance: Option<&str>) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
+fn spawn_supervisor(paths: &Paths, pid: u32, instance: Option<&str>) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("cannot find this executable to supervise the lane: {error}"))?;
+    spawn_supervisor_at(&exe, paths, pid, instance)
+}
+
+fn spawn_supervisor_at(
+    exe: &Path,
+    paths: &Paths,
+    pid: u32,
+    instance: Option<&str>,
+) -> Result<(), String> {
     let mut command = std::process::Command::new(exe);
     command
         .arg("__supervise")
@@ -671,9 +683,11 @@ fn spawn_supervisor(paths: &Paths, pid: u32, instance: Option<&str>) {
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(0x0800_0000);
     }
-    if let Ok(child) = command.spawn() {
-        let _ = paths::write_private(&paths.supervisor_pid, &format!("{}\n", child.id()));
-    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("cannot start the lane supervisor: {error}"))?;
+    paths::write_private(&paths.supervisor_pid, &format!("{}\n", child.id()))
+        .map_err(|error| format!("cannot record the lane supervisor: {error}"))
 }
 
 /// Claim cleanup under the cancellation lock, so a Ctrl-C and a startup failure cannot both stop the lane.
@@ -1699,6 +1713,19 @@ mod tests {
         let conf = paths.conf_dir.to_string_lossy().into_owned();
         assert!(!text.contains("gone"));
         assert!(text.contains(&conf));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_supervisor_that_cannot_start_is_not_reported_as_started() {
+        let root = scratch("supervisor-fails");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        let error = spawn_supervisor_at(Path::new("/no/such/ferrox-executable"), &paths, 1, None)
+            .expect_err("an executable that does not exist cannot start");
+        assert!(
+            error.contains("cannot start the lane supervisor"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
