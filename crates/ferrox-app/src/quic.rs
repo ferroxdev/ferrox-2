@@ -2400,7 +2400,7 @@ fn clear_gro(sock: &UdpSocket) {
 /// loss the lane pays for in retransmit timers rather than in packets. The send side is the same number for the
 /// mirror reason: quiche hands the socket a burst of a window's worth of datagrams and a `send_to` the kernel
 /// cannot queue is a datagram quiche has already counted as sent.
-const DATAGRAM_BUFFER: i32 = 1 << 20;
+const DATAGRAM_BUFFER: i32 = 8 << 20;
 
 /// The least the ask has to land as for the lane to be worth reading back: a Linux default already clears it, a macOS and a Windows default do not, which is where the arm is observable.
 #[cfg(test)]
@@ -2411,7 +2411,7 @@ const DATAGRAM_RECV_BUF_FLOOR: i32 = 1 << 18;
 fn set_buffer(sock: &UdpSocket, option: libc::c_int, bytes: i32) {
     use std::os::fd::AsRawFd as _;
     // SAFETY: `bytes` outlives the call, and the size is its own.
-    unsafe {
+    let asked = unsafe {
         libc::setsockopt(
             sock.as_raw_fd(),
             libc::SOL_SOCKET,
@@ -2419,7 +2419,27 @@ fn set_buffer(sock: &UdpSocket, option: libc::c_int, bytes: i32) {
             std::ptr::addr_of!(bytes).cast(),
             libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
                 .unwrap_or(libc::socklen_t::MAX),
-        );
+        )
+    };
+    // The kernel accounts twice the ask and clamps it at rmem_max/wmem_max: a grant read back below twice the ask was clamped, so retry once with the force option that bypasses the cap where the platform offers it.
+    #[cfg(target_os = "linux")]
+    if asked == 0 && get_buffer(sock, option) < bytes.saturating_mul(2) {
+        let force = if option == libc::SO_RCVBUF {
+            libc::SO_RCVBUFFORCE
+        } else {
+            libc::SO_SNDBUFFORCE
+        };
+        // SAFETY: `bytes` outlives the call, and the size is its own.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                force,
+                std::ptr::addr_of!(bytes).cast(),
+                libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                    .unwrap_or(libc::socklen_t::MAX),
+            );
+        }
     }
 }
 
@@ -2436,7 +2456,7 @@ pub(crate) fn set_send_buffer(sock: &UdpSocket, bytes: i32) {
 }
 
 /// What the socket actually holds, as the kernel reports it.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn get_buffer(sock: &UdpSocket, option: libc::c_int) -> i32 {
     use std::os::fd::AsRawFd as _;
     let mut got: libc::c_int = 0;
