@@ -32,6 +32,7 @@ pub(crate) type QuicheConnection = quiche::Connection<BytesBufFactory>;
 pub(crate) struct Activity {
     base: Instant,
     last_ms: AtomicU64,
+    read_since_flush: AtomicUsize,
 }
 
 impl Activity {
@@ -40,6 +41,7 @@ impl Activity {
         Self {
             base: Instant::now(),
             last_ms: AtomicU64::new(0),
+            read_since_flush: AtomicUsize::new(0),
         }
     }
 
@@ -49,6 +51,18 @@ impl Activity {
             .saturating_duration_since(self.base)
             .as_millis();
         self.last_ms.store(millis as u64, Ordering::Relaxed);
+    }
+
+    /// Reads since the last egress flush, in bytes: true (and reset) once a batch is due.
+    pub(crate) fn read_flush_due(&self, n: usize) -> bool {
+        let total = self.read_since_flush.fetch_add(n, Ordering::Relaxed) + n;
+        if total >= READ_FLUSH_BATCH {
+            self.read_since_flush
+                .store(total - READ_FLUSH_BATCH, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     /// How long since this request last moved a byte.
@@ -223,7 +237,6 @@ impl PooledStream {
             activity: Arc::clone(&self.activity),
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         }
@@ -5556,8 +5569,6 @@ pub(crate) struct QuicStream {
     stop: Arc<AtomicBool>,
     /// A partial frame spent its send deadline: the next `write_all` retry fails instead of starting a second wait.
     stalled: Arc<AtomicBool>,
-    /// A client-side relay lane takes the connection lock instead of spinning off it: the driver's hold is one batch, and a lock answer is not a window.
-    blocking_send: bool,
     /// How long a flow-control-blocked write waits before asking quiche again.
     window_poll: Duration,
     /// The serving connection's identity, absent on a client-side handle whose sessions no listener owns.
@@ -5566,6 +5577,10 @@ pub(crate) struct QuicStream {
 
 /// How long one stream read polls quiche before idling: FIN and close land inside the next quantum.
 const STREAM_QUANTUM: Duration = Duration::from_millis(100);
+
+/// Relayed reads flush egress credit once this many bytes were consumed, not on every short
+/// read: the stream window is 4 MiB, so a quarter-megabyte of unflushed credit cannot stall a peer.
+const READ_FLUSH_BATCH: usize = 256 * 1024;
 
 /// What a flow-control-blocked writer waits before it asks quiche again: the window reopens on an ack that lands in microseconds, and a quantum of 5 ms caps a stream at window/quantum.
 const SEND_POLL: Duration = Duration::from_micros(250);
@@ -5614,7 +5629,10 @@ impl Read for QuicStream {
                         self.peer_fin.store(fin, Ordering::Relaxed);
                         self.activity.touch();
                         // A short read is the window's tail: flush it now, because the idle driver will not carry the MAX_STREAM_DATA that lets the peer continue.
-                        if !relayed || n < buf.len() {
+                        // A relayed lane instead batches that credit: one egress sweep per batch, not per read.
+                        if !relayed {
+                            flush_egress(&mut conn, &self.sock);
+                        } else if fin || self.activity.read_flush_due(n) {
                             flush_egress(&mut conn, &self.sock);
                         }
                         self.meter.read(n);
@@ -5754,7 +5772,6 @@ impl QuicStream {
             activity: Arc::new(Activity::new()),
             stop: Arc::new(AtomicBool::new(false)),
             stalled: Arc::new(AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         }
@@ -5764,13 +5781,6 @@ impl QuicStream {
     /// that owns the connection instead of holding the socket past it.
     pub(crate) fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
         self.stop = stop;
-        self
-    }
-
-    /// A client lane waits for the connection lock its driver holds for one batch instead of
-    /// treating the contention as a full window and sleeping a relay poll.
-    pub(crate) fn with_blocking_send(mut self) -> Self {
-        self.blocking_send = true;
         self
     }
 
@@ -5827,7 +5837,7 @@ impl QuicStream {
         if self.stalled.load(Ordering::Relaxed) {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
-        let n = self.send_once(buf, self.blocking_send)?;
+        let n = self.send_once(buf, false)?;
         if n > 0 {
             self.meter.write(n);
             self.activity.touch();
@@ -6482,7 +6492,6 @@ fn reap(
             activity: Arc::new(Activity::new()),
             stop,
             stalled: Arc::new(AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: Some(owner),
         };
@@ -6656,6 +6665,16 @@ pub(crate) fn issue_spare_scids_len(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relayed_reads_flush_credit_once_per_batch() {
+        let activity = Activity::new();
+        assert!(!activity.read_flush_due(100 * 1024));
+        assert!(!activity.read_flush_due(100 * 1024));
+        assert!(activity.read_flush_due(100 * 1024));
+        assert!(!activity.read_flush_due(10 * 1024));
+        assert!(activity.read_flush_due(READ_FLUSH_BATCH));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -9165,7 +9184,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
@@ -9192,7 +9210,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
@@ -9232,7 +9249,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
@@ -9280,7 +9296,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
@@ -9332,7 +9347,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
@@ -9365,7 +9379,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
@@ -10455,7 +10468,6 @@ mod tests {
             activity: std::sync::Arc::new(Activity::new()),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            blocking_send: false,
             window_poll: crate::budgets::RELAY_POLL,
             owner: None,
         };
