@@ -176,7 +176,7 @@ jobs:
       - name: install the graphics build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev
+          sudo apt-get install -y libgtk-4-dev libwayland-dev libxkbcommon-dev libx11-dev
       - name: lint the native frontend
         run: cargo clippy --manifest-path vpn-client/Cargo.toml -p ferrox-gui-native --all-targets --locked -- -D warnings -W clippy::perf -W clippy::suspicious
       - name: build the native frontend

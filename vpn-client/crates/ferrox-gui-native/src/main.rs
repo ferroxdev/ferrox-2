@@ -1,14 +1,22 @@
 #[cfg(target_os = "macos")]
 mod macos;
-// Compiled on every platform so CI type-checks it everywhere; run on non-macOS targets.
-mod linux;
+
+#[cfg(target_os = "linux")]
+mod linux_gtk;
 
 #[cfg(target_os = "macos")]
 fn main() {
     macos::run();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn main() {
-    linux::run();
+    linux_gtk::run();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() {
+    eprintln!(
+        "the native frontend on this platform is built from the platform toolkit; run the Slint frontend meanwhile"
+    );
 }

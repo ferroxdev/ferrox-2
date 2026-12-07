@@ -6,9 +6,11 @@ license.workspace = true
 
 [dependencies]
 ferrox-client = { path = "../ferrox-client" }
-arboard = { version = "3.7.0", default-features = false }
-# The egui frontend runs on Linux (and compiles everywhere for checking); macOS keeps the AppKit frontend in macos.rs.
-eframe = { version = "0.32", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+
+# The GTK frontend runs on Linux; macOS keeps the AppKit frontend in macos.rs.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk4 = "0.10"
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

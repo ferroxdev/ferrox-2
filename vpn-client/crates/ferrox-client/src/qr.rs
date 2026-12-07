@@ -38,13 +38,12 @@ pub fn raster(text: &str) -> Result<([usize; 2], Vec<u8>), String> {
 #[allow(clippy::cast_possible_wrap)]
 pub fn png(text: &str) -> Result<Vec<u8>, String> {
     let ([width, height], pixels) = raster(text)?;
-    let dimension = width;
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(
             &mut out,
-            u32::try_from(dimension).map_err(|error| error.to_string())?,
-            u32::try_from(dimension).map_err(|error| error.to_string())?,
+            u32::try_from(width).map_err(|error| error.to_string())?,
+            u32::try_from(height).map_err(|error| error.to_string())?,
         );
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
