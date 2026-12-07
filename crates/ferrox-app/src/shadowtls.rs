@@ -130,9 +130,21 @@ fn tag(context: &Hmac) -> [u8; 20] {
     out
 }
 
+fn tag_owned(context: Hmac) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    out.copy_from_slice(context.sign().as_ref());
+    out
+}
+
 fn xor(data: &mut [u8], mask: &[u8; 32]) {
-    for (index, byte) in data.iter_mut().enumerate() {
-        *byte ^= mask[index % mask.len()];
+    let mut chunks = data.chunks_exact_mut(mask.len());
+    for chunk in &mut chunks {
+        for (byte, key) in chunk.iter_mut().zip(mask) {
+            *byte ^= *key;
+        }
+    }
+    for (byte, key) in chunks.into_remainder().iter_mut().zip(mask) {
+        *byte ^= *key;
     }
 }
 
@@ -307,7 +319,7 @@ impl Tap {
         let cipher = &frame[9..];
         let mut check = hash.clone();
         check.update(cipher);
-        if tag(&check)[..TAG] != frame[5..9] {
+        if tag_owned(check)[..TAG] != frame[5..9] {
             return Err(io::Error::other("shadowtls v3: handshake HMAC mismatch"));
         }
         hash.update(cipher);
@@ -335,7 +347,7 @@ impl Tap {
         }
         let v2_sum = self.v2_hash.map(|hash| {
             let mut out = [0u8; V2_TAG];
-            out.copy_from_slice(&tag(&hash)[..V2_TAG]);
+            out.copy_from_slice(&tag_owned(hash)[..V2_TAG]);
             out
         });
         Ok(TlsState {
@@ -465,7 +477,7 @@ impl Read for Reader {
                             if let Some(ignore) = self.ignore.as_mut() {
                                 let mut check = ignore.clone();
                                 check.update(&frame[9..]);
-                                if tag(&check)[..TAG] == frame[5..9] {
+                                if tag_owned(check)[..TAG] == frame[5..9] {
                                     ignore.update(&frame[9..]);
                                     continue;
                                 }
@@ -477,7 +489,7 @@ impl Read for Reader {
                             };
                             let mut check = hash.clone();
                             check.update(&frame[9..]);
-                            let sum = tag(&check);
+                            let sum = tag_owned(check);
                             if sum[..TAG] != frame[5..9] {
                                 send_alert(&mut self.io);
                                 return Err(io::Error::other(
@@ -719,7 +731,7 @@ fn verify_client_hello<'a>(frame: &[u8], users: &'a [ServerUser]) -> Option<&'a 
         hash.update(&body[39..67]);
         hash.update(&[0u8; 4]);
         hash.update(&body[71..]);
-        if tag(&hash)[..TAG] == body[67..71] {
+        if tag_owned(hash)[..TAG] == body[67..71] {
             return Some(user);
         }
     }
@@ -2155,5 +2167,79 @@ mod tests {
             config.detour_target.as_ref(),
             Some(&("127.0.0.1".to_owned(), 1080))
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_xor(data: &mut [u8], mask: &[u8; 32]) {
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte ^= mask[index % mask.len()];
+        }
+    }
+
+    #[inline(never)]
+    fn xor_fast(data: &mut [u8], mask: &[u8; 32], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let view = std::hint::black_box(&mut data[..]);
+            super::xor(view, mask);
+            total = total.wrapping_add(data[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn xor_old(data: &mut [u8], mask: &[u8; 32], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let view = std::hint::black_box(&mut data[..]);
+            old_xor(view, mask);
+            total = total.wrapping_add(data[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn tag_fast(context: &super::Hmac, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = super::tag_owned(std::hint::black_box(context.clone()));
+            total = total.wrapping_add(out[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn tag_old(context: &super::Hmac, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = super::tag(std::hint::black_box(&context.clone()));
+            total = total.wrapping_add(out[0] as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_record_mask_costs_the_chunk_width() {
+        let mask = [0x5au8; 32];
+        for len in 0..=96 {
+            let mut fast = vec![0xa5u8; len];
+            let mut old = fast.clone();
+            super::xor(&mut fast, &mask);
+            old_xor(&mut old, &mask);
+            assert_eq!(fast, old);
+        }
+        let mut fast = vec![0xa5u8; 1500];
+        let mut old = fast.clone();
+        assert_eq!(xor_fast(&mut fast, &mask, 4), xor_old(&mut old, &mask, 4));
+        assert_eq!(fast, old);
+    }
+
+    #[test]
+    fn the_tag_costs_the_context_clone() {
+        let context = super::context("secret");
+        assert_eq!(tag_fast(&context, 4), tag_old(&context, 4));
+        assert_eq!(super::tag_owned(context.clone()), super::tag(&context));
     }
 }

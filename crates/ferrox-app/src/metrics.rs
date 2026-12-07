@@ -387,9 +387,7 @@ fn field_start(out: &mut String, first: &mut bool, name: &str) {
 }
 
 fn write_string(out: &mut String, value: &str) {
-    let mut key = String::new();
-    crate::json::write(&Json::Str(value.to_owned()), &mut key);
-    out.push_str(&key);
+    crate::json::write_string(value, out);
 }
 
 fn stats_tree(snapshot: &stats::Snapshot) -> String {
@@ -494,10 +492,16 @@ fn prometheus() -> String {
 }
 
 fn escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            character => out.push(character),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -654,5 +658,85 @@ mod tests {
     #[test]
     fn prometheus_names_escape_a_quote() {
         assert_eq!(escape("a\"b"), "a\\\"b");
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_write_string(out: &mut String, value: &str) {
+        let mut key = String::new();
+        crate::json::write(&crate::json::Json::Str(value.to_owned()), &mut key);
+        out.push_str(&key);
+    }
+
+    fn old_escape(value: &str) -> String {
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    }
+
+    #[inline(never)]
+    fn write_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        let mut out = String::with_capacity(256);
+        for _ in 0..rounds {
+            out.clear();
+            super::write_string(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn write_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        let mut out = String::with_capacity(256);
+        for _ in 0..rounds {
+            out.clear();
+            old_write_string(&mut out, std::hint::black_box(value));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_fast(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::escape(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn escape_old(value: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_escape(std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_scrape_label_costs_the_json_copy() {
+        let value = "inbound>>>proxy>>>traffic>>>uplink\u{0}tail";
+        let plain = "a long tag name without any escape at all, repeated ".repeat(4);
+        for value in [value, plain.as_str()] {
+            let mut fast = String::new();
+            let mut old = String::new();
+            super::write_string(&mut fast, value);
+            old_write_string(&mut old, value);
+            assert_eq!(fast, old);
+        }
+        assert_eq!(write_fast(value, 4), write_old(value, 4));
+    }
+
+    #[test]
+    fn the_prometheus_label_costs_three_passes() {
+        for value in ["plain", "a\"b", "a\\b", "a\nb", "a\"b\\c\nd"] {
+            assert_eq!(super::escape(value), old_escape(value));
+        }
+        assert_eq!(escape_fast("a\"b\\c\nd", 4), escape_old("a\"b\\c\nd", 4));
     }
 }

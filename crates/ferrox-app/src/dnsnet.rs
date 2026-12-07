@@ -381,17 +381,49 @@ impl<S: Write> Write for Bounded<S> {
     }
 }
 
-fn doh_authority(host: &str, port: u16, default_port: u16) -> String {
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    if port == default_port {
-        host
-    } else {
-        format!("{host}:{port}")
+fn decimal_len(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
     }
+    len
+}
+
+fn decimal(buffer: &mut [u8; 20], mut value: usize) -> &str {
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buffer[at..]).expect("decimal digits are ascii")
+}
+
+fn doh_authority(host: &str, port: u16, default_port: u16) -> String {
+    let bracketed = host.contains(':') && !host.starts_with('[');
+    let suffix = if port == default_port {
+        0
+    } else {
+        1 + decimal_len(usize::from(port))
+    };
+    let mut out = String::with_capacity(host.len() + bracketed as usize * 2 + suffix);
+    if bracketed {
+        out.push('[');
+    }
+    out.push_str(host);
+    if bracketed {
+        out.push(']');
+    }
+    if port != default_port {
+        out.push(':');
+        let mut digits = [0u8; 20];
+        out.push_str(decimal(&mut digits, usize::from(port)));
+    }
+    out
 }
 
 fn send_doh(
@@ -406,7 +438,8 @@ fn send_doh(
         .write_all(crate::h2::MAGIC)
         .map_err(|error| format!("dns doh preface: {error}"))?;
     frame(stream, T_SETTINGS, 0, 0, &[])?;
-    let length = query.len().to_string();
+    let mut digits = [0u8; 20];
+    let length = decimal(&mut digits, query.len());
     let headers = [
         (":method", "POST"),
         (":scheme", scheme),
@@ -414,7 +447,7 @@ fn send_doh(
         (":authority", authority),
         ("content-type", "application/dns-message"),
         ("accept", "application/dns-message"),
-        ("content-length", length.as_str()),
+        ("content-length", length),
     ];
     frame(stream, T_HEADERS, F_END_HEADERS, 1, &block_encode(&headers))?;
     frame(stream, T_DATA, F_END, 1, query)?;
@@ -952,5 +985,94 @@ mod tests {
         )
         .expect("the query stream survives goaway");
         assert_eq!(answer.as_slice(), &body[..]);
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_authority(host: &str, port: u16, default_port: u16) -> String {
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        if port == default_port {
+            host
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
+    #[inline(never)]
+    fn authority_fast(host: &str, port: u16, default_port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::doh_authority(std::hint::black_box(host), port, default_port).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_old(host: &str, port: u16, default_port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(old_authority(std::hint::black_box(host), port, default_port).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn length_fast(value: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut digits = [0u8; 20];
+            total =
+                total.wrapping_add(super::decimal(&mut digits, std::hint::black_box(value)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn length_old(value: usize, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(value).to_string().len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_doh_authority_costs_the_bracketed_host() {
+        for (host, port) in [
+            ("2001:db8::1", 443u16),
+            ("2001:db8::1", 8443),
+            ("[2001:db8::1]", 8443),
+            ("dns.example", 443),
+            ("dns.example", 8443),
+        ] {
+            assert_eq!(
+                super::doh_authority(host, port, 443),
+                old_authority(host, port, 443)
+            );
+        }
+        assert_eq!(
+            authority_fast("2001:db8::1", 8443, 443, 4),
+            authority_old("2001:db8::1", 8443, 443, 4)
+        );
+    }
+
+    #[test]
+    fn the_doh_content_length_costs_the_decimal_write() {
+        for value in [0usize, 1, 9, 10, 127, 128, 4096, usize::MAX] {
+            let mut digits = [0u8; 20];
+            assert_eq!(
+                super::decimal(&mut digits, value),
+                value.to_string().as_str()
+            );
+        }
+        assert_eq!(length_fast(4096, 4), length_old(4096, 4));
     }
 }
