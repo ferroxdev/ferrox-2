@@ -19,8 +19,8 @@ const CONN_WINDOW_TOP_UP: u32 = 16 * 1024 * 1024 - 65_535;
 /// The status word keeps the decoded code and whether the response carried a `Padding` header.
 const PADDING_BIT: u16 = 1 << 15;
 const MAX_STREAMS: u32 = 100;
-/// The default `SETTINGS_MAX_FRAME_SIZE` (RFC 7540 6.5.2): the largest inbound frame we accept because we never advertise a larger one.
-const MAX_RECV_FRAME: usize = 16_384;
+/// The `SETTINGS_MAX_FRAME_SIZE` we advertise (RFC 7540 6.5.2): inbound frames past this are a connection error, and peers send DATA in fewer, larger frames under it.
+const MAX_RECV_FRAME: usize = 256 * 1024;
 /// The floor of the queued chunks one stream may hold before it is reset: a peer that sends one
 /// byte per frame spends a walk over every frame on each arrival unless the count is bounded too.
 const BODY_CHUNKS: usize = 4096;
@@ -3429,9 +3429,11 @@ impl H2Client {
                 return None;
             }
         }
-        let mut initial = Vec::with_capacity(12);
+        let mut initial = Vec::with_capacity(18);
         initial.extend_from_slice(&S_WINDOW.to_be_bytes());
         initial.extend_from_slice(&conn.recv_window.to_be_bytes());
+        initial.extend_from_slice(&S_MAX_FRAME.to_be_bytes());
+        initial.extend_from_slice(&(MAX_RECV_FRAME as u32).to_be_bytes());
         if !conn.frame(T_SETTINGS, 0, 0, &initial) {
             return None;
         }
@@ -4466,9 +4468,11 @@ impl<R: Read, W: crate::proxy::FrameWrite + Send + 'static> Frames<R, W> {
                     decryption: self.decryption.take(),
                     spare: Mutex::new(Vec::new()),
                 });
-                let mut initial = Vec::with_capacity(12);
+                let mut initial = Vec::with_capacity(18);
                 initial.extend_from_slice(&S_WINDOW.to_be_bytes());
                 initial.extend_from_slice(&conn.recv_window.to_be_bytes());
+                initial.extend_from_slice(&S_MAX_FRAME.to_be_bytes());
+                initial.extend_from_slice(&(MAX_RECV_FRAME as u32).to_be_bytes());
                 if !conn.frame(T_SETTINGS, 0, 0, &initial) {
                     self.conn = Some(conn);
                     return self.end();
