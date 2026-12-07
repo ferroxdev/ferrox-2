@@ -17,14 +17,10 @@ impl NoizeSettings {
     ) -> Result<Self, String> {
         let profile = match settings.get("noize") {
             None | Some(Json::Null) => None,
-            Some(Json::Str(text)) => Some(text.trim().to_owned()).filter(|text| !text.is_empty()),
+            Some(Json::Str(text)) => Some(profile_name(text)),
             Some(_) => return Err("warp: `noize` must be a profile name".to_owned()),
         }
-        .or_else(|| {
-            var("AETHER_NOIZE")
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty())
-        });
+        .or_else(|| var("AETHER_NOIZE").map(|text| profile_name(&text)));
         let no_retry = settings
             .get("noProfileRetry")
             .and_then(Json::as_bool)
@@ -38,10 +34,7 @@ impl NoizeSettings {
 
     pub(crate) fn from_cli(profile: Option<&str>, no_retry: bool) -> Self {
         Self {
-            profile: profile
-                .map(str::trim)
-                .filter(|profile| !profile.is_empty())
-                .map(str::to_owned),
+            profile: profile.map(profile_name),
             no_retry,
             wireguard_override: None,
         }
@@ -68,10 +61,13 @@ impl NoizeSettings {
             .clone()
             .or_else(|| self.profile.clone())
             .unwrap_or_else(|| "balanced".to_owned());
+        let mut seen = vec![wireguard_profile(&primary)];
         let mut names = vec![primary];
         if !self.no_retry {
             for fallback in ["balanced", "aggressive", "light", "off"] {
-                if !names.iter().any(|name| name.eq_ignore_ascii_case(fallback)) {
+                let profile = wireguard_profile(fallback);
+                if !seen.contains(&profile) {
+                    seen.push(profile);
                     names.push(fallback.to_owned());
                 }
             }
@@ -81,6 +77,26 @@ impl NoizeSettings {
 
     pub(crate) fn select_wireguard(&mut self, name: &str) {
         self.wireguard_override = Some(name.to_owned());
+    }
+}
+
+fn profile_name(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        "off".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn wireguard_profile(name: &str) -> &'static str {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => "off",
+        "light" => "light",
+        "firewall" => "firewall",
+        "gfw" => "gfw",
+        "aggressive" | "heavy" => "aggressive",
+        _ => "balanced",
     }
 }
 
@@ -314,17 +330,12 @@ impl WireGuardNoize {
     }
 
     pub(crate) fn from_profile(name: Option<&str>) -> Self {
-        match name
-            .unwrap_or("balanced")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "off" | "none" => Self::off(),
+        match wireguard_profile(name.unwrap_or("balanced")) {
+            "off" => Self::off(),
             "light" => Self::light(),
             "firewall" => Self::firewall(),
             "gfw" => Self::gfw(),
-            "aggressive" | "heavy" => Self::aggressive(),
+            "aggressive" => Self::aggressive(),
             _ => Self::balanced(),
         }
     }
@@ -407,21 +418,21 @@ fn wrap_ikev2(payload: &[u8]) -> Vec<u8> {
     }
     let mut responder_spi = [0u8; 8];
     let _ = getrandom::fill(&mut responder_spi);
+    const PROPOSAL: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x10, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00,
+        0x0c,
+    ];
     let payload_length = u16::try_from(payload.len()).unwrap_or(u16::MAX);
-    let total_length = 28u32
-        .saturating_add(24)
-        .saturating_add(u32::from(payload_length));
-    let mut header = Vec::with_capacity(52 + payload.len());
+    let sa_length = 20u32.saturating_add(u32::from(payload_length));
+    let total_length = 28u32.saturating_add(sa_length);
+    let mut header = Vec::with_capacity(48 + payload.len());
     header.extend_from_slice(&initiator_spi);
     header.extend_from_slice(&responder_spi);
     header.extend_from_slice(&[0x21, 0x20, 0x22, 0x08, 0x00, 0x00, 0x00, 0x00]);
     header.extend_from_slice(&total_length.to_be_bytes());
     header.extend_from_slice(&[0x00, 0x00]);
-    header.extend_from_slice(&payload_length.saturating_add(24).to_be_bytes());
-    header.extend_from_slice(&[
-        0x00, 0x00, 0x00, 0x14, 0x01, 0x01, 0x00, 0x04, 0x03, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00,
-        0x0c, 0x00, 0x00, 0x00, 0x00,
-    ]);
+    header.extend_from_slice(&u16::try_from(sa_length).unwrap_or(u16::MAX).to_be_bytes());
+    header.extend_from_slice(&PROPOSAL);
     header.extend_from_slice(payload);
     header
 }
@@ -509,6 +520,37 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_does_not_retry_the_same_effective_profile() {
+        let mut settings = NoizeSettings::default();
+        settings.profile = Some("heavy".to_owned());
+        assert_eq!(
+            settings.wireguard_candidates(),
+            vec!["heavy", "balanced", "light", "off"]
+        );
+        settings.profile = Some("none".to_owned());
+        assert_eq!(
+            settings.wireguard_candidates(),
+            vec!["none", "balanced", "aggressive", "light"]
+        );
+    }
+
+    #[test]
+    fn an_empty_profile_means_off() {
+        let empty = Json::Obj(vec![("noize".to_owned(), Json::Str(String::new()))]);
+        let settings = NoizeSettings::from_settings_with(
+            &empty,
+            &|name| (name == "AETHER_NOIZE").then(|| "light".to_owned()),
+            &|_| false,
+        )
+        .expect("settings");
+        assert_eq!(settings.profile.as_deref(), Some("off"));
+        assert_eq!(settings.wireguard().jmax, 0);
+        assert_eq!(settings.masque_profile(), "off");
+        let cli = NoizeSettings::from_cli(Some("  "), false);
+        assert_eq!(cli.profile.as_deref(), Some("off"));
+    }
+
+    #[test]
     fn a_selected_profile_becomes_the_primary() {
         let mut settings = NoizeSettings::default();
         settings.select_wireguard("light");
@@ -523,7 +565,7 @@ mod tests {
         WireGuardNoize::light().send_before(|packet| packets.push(packet.to_vec()));
         assert_eq!(packets.len(), 5);
         let signature = &packets[0];
-        assert!(signature.len() >= 52 + 4 + 1 + 20);
+        assert!(signature.len() >= 48 + 20);
         assert_eq!(&signature[16..20], &[0x21, 0x20, 0x22, 0x08]);
         assert_eq!(
             u32::from_be_bytes(signature[24..28].try_into().expect("total length")) as usize,
@@ -533,6 +575,12 @@ mod tests {
             u16::from_be_bytes(signature[30..32].try_into().expect("payload length")),
             u16::try_from(signature.len() - 28).expect("payload length")
         );
+        assert_eq!(
+            u16::from_be_bytes(signature[34..36].try_into().expect("proposal length")),
+            16
+        );
+        assert_eq!(signature[39], 1);
+        assert_eq!(signature[40], 0);
     }
 
     #[test]

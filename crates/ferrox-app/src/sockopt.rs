@@ -200,12 +200,24 @@ impl std::hash::Hash for RouteLink {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum KeepAlive {
-    /// xray starts from Chrome's 45-second defaults whenever a socket config exists.
+    /// Outbound sockets start from Chrome's 45-second defaults; a listener only sets what it was given.
     Enabled {
-        idle: u64,
-        interval: u64,
+        idle: Option<u64>,
+        interval: Option<u64>,
     },
     Disabled,
+}
+
+impl KeepAlive {
+    fn params(self, listen: bool) -> Option<(Option<u64>, Option<u64>)> {
+        match self {
+            Self::Enabled { idle, interval } if listen => Some((idle, interval)),
+            Self::Enabled { idle, interval } => {
+                Some((Some(idle.unwrap_or(45)), Some(interval.unwrap_or(45))))
+            }
+            Self::Disabled => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -396,12 +408,12 @@ fn parse_with(node: Option<&Json>, dialer: &str) -> Result<Option<SocketOptions>
     let mark = int(node, "mark")?.filter(|value| *value != 0);
     let tfo = match node.get("tcpFastOpen") {
         None => None,
-        Some(Json::Bool(true)) => Some(1),
+        Some(Json::Bool(true)) => Some(256),
         Some(Json::Bool(false)) => Some(0),
         Some(Json::Num(_)) => match int(node, "tcpFastOpen")?.unwrap_or(0) {
             0 => None,
             value if value < 0 => Some(0),
-            _ => Some(1),
+            value => Some(value),
         },
         Some(_) => return Err("sockopt.tcpFastOpen is neither a boolean nor an integer".to_owned()),
     };
@@ -586,8 +598,8 @@ fn keep_alive(node: &Json) -> Result<KeepAlive, String> {
         return Ok(KeepAlive::Disabled);
     }
     Ok(KeepAlive::Enabled {
-        idle: u64::try_from(if idle == 0 { 45 } else { idle }).unwrap_or(45),
-        interval: u64::try_from(if interval == 0 { 45 } else { interval }).unwrap_or(45),
+        idle: (idle > 0).then(|| u64::try_from(idle).unwrap_or(45)),
+        interval: (interval > 0).then(|| u64::try_from(interval).unwrap_or(45)),
     })
 }
 
@@ -629,7 +641,11 @@ fn custom(node: Option<&Json>) -> Result<Vec<CustomSockopt>, String> {
             .to_owned();
         let kind = item.get("type").and_then(Json::as_str);
         let value = match kind {
-            Some("int") => CustomValue::Int(value.parse::<i32>().unwrap_or(0)),
+            Some("int") => CustomValue::Int(
+                value
+                    .parse::<i32>()
+                    .map_err(|_| format!("sockopt.customSockopt value {value:?} is not an int"))?,
+            ),
             Some("str") => CustomValue::Str(value),
             Some(other) => {
                 return Err(format!("sockopt.customSockopt type {other} is unknown"));
@@ -989,14 +1005,20 @@ impl SocketOptions {
     fn apply(&self, socket: &Socket, addr: SocketAddr, tcp: bool, listen: bool) -> io::Result<()> {
         if tcp && (!listen || self.keep_alive_set) {
             match self.keep_alive {
-                Some(KeepAlive::Enabled { idle, interval }) => {
-                    let params = TcpKeepalive::new()
-                        .with_time(Duration::from_secs(idle))
-                        .with_interval(Duration::from_secs(interval));
-                    socket.set_keepalive(true)?;
-                    socket.set_tcp_keepalive(&params)?;
-                }
-                Some(KeepAlive::Disabled) => socket.set_keepalive(false)?,
+                Some(keep_alive) => match keep_alive.params(listen) {
+                    Some((idle, interval)) => {
+                        let mut params = TcpKeepalive::new();
+                        if let Some(idle) = idle {
+                            params = params.with_time(Duration::from_secs(idle));
+                        }
+                        if let Some(interval) = interval {
+                            params = params.with_interval(Duration::from_secs(interval));
+                        }
+                        socket.set_keepalive(true)?;
+                        socket.set_tcp_keepalive(&params)?;
+                    }
+                    None => socket.set_keepalive(false)?,
+                },
                 None => {}
             }
         }
@@ -1439,6 +1461,17 @@ mod platform {
 
     pub(super) const APPLIES_INTERFACE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn interface_name(interface: &str) -> io::Result<&str> {
+        if interface.len() >= libc::IFNAMSIZ {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interface name is too long",
+            ));
+        }
+        Ok(interface)
+    }
+
     pub(super) fn bind_interface(
         socket: &Socket,
         interface: &str,
@@ -1447,6 +1480,7 @@ mod platform {
     ) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            let interface = interface_name(interface)?;
             set_str(socket, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, interface)
                 .map_err(|e| named("SO_BINDTODEVICE", &e))?;
             let _ = addr;
@@ -1485,6 +1519,7 @@ mod platform {
         #[cfg(target_os = "linux")]
         {
             if let Some(interface) = &options.interface {
+                let interface = interface_name(interface)?;
                 set_str(socket, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, interface)
                     .map_err(|e| named("SO_BINDTODEVICE", &e))?;
             }
@@ -1494,12 +1529,12 @@ mod platform {
             }
             if tcp {
                 if let Some(tfo) = options.tfo {
-                    let name = if listen {
-                        libc::TCP_FASTOPEN
+                    let (name, value) = if listen {
+                        (libc::TCP_FASTOPEN, tfo)
                     } else {
-                        libc::TCP_FASTOPEN_CONNECT
+                        (libc::TCP_FASTOPEN_CONNECT, i32::from(tfo > 0))
                     };
-                    set_int(socket, libc::IPPROTO_TCP, name, tfo)?;
+                    set_int(socket, libc::IPPROTO_TCP, name, value)?;
                 }
                 if let Some(congestion) = &options.congestion {
                     set_str(socket, libc::IPPROTO_TCP, libc::TCP_CONGESTION, congestion)?;
@@ -1549,7 +1584,13 @@ mod platform {
             }
             if tcp {
                 if let Some(tfo) = options.tfo {
-                    let value = if listen { tfo } else { tfo * 2 };
+                    let value = if listen {
+                        i32::from(tfo > 0)
+                    } else if tfo > 0 {
+                        2
+                    } else {
+                        0
+                    };
                     set_int(socket, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, value)?;
                 }
                 if !listen && let Some(max_seg) = options.max_seg {
@@ -2003,11 +2044,12 @@ mod tests {
 
     #[test]
     fn tfo_follows_xray_zero_and_sign() {
-        assert_eq!(parsed(r#"{"tcpFastOpen":true}"#).tfo, Some(1));
+        assert_eq!(parsed(r#"{"tcpFastOpen":true}"#).tfo, Some(256));
         assert_eq!(parsed(r#"{"tcpFastOpen":false}"#).tfo, Some(0));
         assert_eq!(parsed(r#"{"tcpFastOpen":0}"#).tfo, None);
         assert_eq!(parsed(r#"{"tcpFastOpen":-1}"#).tfo, Some(0));
-        assert_eq!(parsed(r#"{"tcpFastOpen":5}"#).tfo, Some(1));
+        assert_eq!(parsed(r#"{"tcpFastOpen":5}"#).tfo, Some(5));
+        assert_eq!(parsed(r#"{"tcpFastOpen":64}"#).tfo, Some(64));
     }
 
     #[test]
@@ -2089,18 +2131,33 @@ mod tests {
 
     #[test]
     fn a_socket_config_defaults_keepalive_to_chrome() {
+        let default = parsed("{}").keep_alive.expect("keepalive");
         assert_eq!(
-            parsed("{}").keep_alive,
-            Some(KeepAlive::Enabled {
-                idle: 45,
-                interval: 45
-            })
+            default,
+            KeepAlive::Enabled {
+                idle: None,
+                interval: None
+            }
         );
+        assert_eq!(default.params(false), Some((Some(45), Some(45))));
+        assert_eq!(default.params(true), Some((None, None)));
+        let idle = parsed(r#"{"tcpKeepAliveIdle":11}"#)
+            .keep_alive
+            .expect("keepalive");
+        assert_eq!(
+            idle,
+            KeepAlive::Enabled {
+                idle: Some(11),
+                interval: None
+            }
+        );
+        assert_eq!(idle.params(false), Some((Some(11), Some(45))));
+        assert_eq!(idle.params(true), Some((Some(11), None)));
         assert_eq!(
             parsed(r#"{"tcpKeepAliveIdle":11,"tcpKeepAliveInterval":7}"#).keep_alive,
             Some(KeepAlive::Enabled {
-                idle: 11,
-                interval: 7
+                idle: Some(11),
+                interval: Some(7)
             })
         );
         assert_eq!(
@@ -2186,6 +2243,22 @@ mod tests {
                 .contains("unknown")
         );
         assert!(refused(r#"{"customSockopt":[{"type":"int","value":"x"}]}"#).contains("opt"));
+        assert!(
+            refused(r#"{"customSockopt":[{"opt":"2","type":"int","value":"x"}]}"#).contains("int")
+        );
+        assert_eq!(
+            parsed(r#"{"customSockopt":[{"opt":"2","type":"int","value":"0"}]}"#).custom[0].value,
+            CustomValue::Int(0)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_interface_name_at_the_limit_is_refused() {
+        let name = "a".repeat(libc::IFNAMSIZ);
+        assert!(platform::interface_name(&name).is_err());
+        let name = "a".repeat(libc::IFNAMSIZ - 1);
+        assert!(platform::interface_name(&name).is_ok());
     }
 
     #[test]

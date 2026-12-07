@@ -428,6 +428,23 @@ enum Ack {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PacketOutcome {
+    NotSent,
+    Unknown,
+    Sent,
+}
+
+fn packet_outcome(sent: bool, ack: Ack) -> PacketOutcome {
+    if !sent {
+        PacketOutcome::NotSent
+    } else if matches!(ack, Ack::Ok) {
+        PacketOutcome::Sent
+    } else {
+        PacketOutcome::Unknown
+    }
+}
+
 /// A page that stops reading cannot hold the dial thread: a close frame is given half a second, then the writer is left to the socket's own close.
 fn hang_up(writer: &mut WsWriter) {
     writer.set_write_timeout(Some(CLOSE));
@@ -466,16 +483,18 @@ pub(crate) fn dial_ws(target: &WsTarget<'_>) -> Option<(WsReader<Connection>, Ws
     dial_ws_on(bridge()?, target)
 }
 
+fn early_fits(url: &str, first: &[u8]) -> bool {
+    const RESERVE: usize = 2 * 1024;
+    first
+        .len()
+        .saturating_mul(4)
+        .div_ceil(3)
+        .saturating_add(url.len())
+        .saturating_add(RESERVE)
+        <= HEAD_LIMIT
+}
+
 fn dial_ws_on(bridge: &Bridge, target: &WsTarget<'_>) -> Option<(WsReader<Connection>, WsWriter)> {
-    let early = !target.first.is_empty() && target.first.len() as u64 <= u64::from(target.ed);
-    let extra = if early {
-        Some(Json::Obj(vec![(
-            "protocol".to_owned(),
-            Json::Str(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target.first)),
-        )]))
-    } else {
-        None
-    };
     let scheme = if target.tls { "wss" } else { "ws" };
     let path = if target.path.is_empty() {
         "/".to_owned()
@@ -488,6 +507,17 @@ fn dial_ws_on(bridge: &Bridge, target: &WsTarget<'_>) -> Option<(WsReader<Connec
         "{scheme}://{}{path}",
         authority(target.host, target.port, target.tls)
     );
+    let early = !target.first.is_empty()
+        && target.first.len() as u64 <= u64::from(target.ed)
+        && early_fits(&url, target.first);
+    let extra = if early {
+        Some(Json::Obj(vec![(
+            "protocol".to_owned(),
+            Json::Str(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target.first)),
+        )]))
+    } else {
+        None
+    };
     let slot = bridge.task(&task("WS", url, extra, true))?;
     let Slot {
         reader,
@@ -515,12 +545,17 @@ pub(crate) fn dial_get(url: String, parts: &HeadParts) -> Option<KeepRead<WsRead
     })
 }
 
-pub(crate) fn dial_packet(method: &str, url: String, parts: &HeadParts, payload: &[u8]) -> bool {
+pub(crate) fn dial_packet(
+    method: &str,
+    url: String,
+    parts: &HeadParts,
+    payload: &[u8],
+) -> PacketOutcome {
     let Some(bridge) = bridge() else {
-        return false;
+        return PacketOutcome::NotSent;
     };
     let Some(mut slot) = bridge.task(&task(method, url, http_extra(parts), false)) else {
-        return false;
+        return PacketOutcome::NotSent;
     };
     slot.reader.set_poll(Some(TASK));
     slot.reader
@@ -528,17 +563,19 @@ pub(crate) fn dial_packet(method: &str, url: String, parts: &HeadParts, payload:
     slot.writer.set_write_timeout(Some(TASK));
     let sent = slot.writer.send(payload);
     slot.writer.set_write_timeout(None);
-    if !sent
-        || !matches!(
-            read_ack(&mut slot.reader, Instant::now() + TASK_TOTAL),
-            Ack::Ok
-        )
-    {
-        return false;
+    let ack = if sent {
+        read_ack(&mut slot.reader, Instant::now() + TASK_TOTAL)
+    } else {
+        Ack::Closed
+    };
+    match packet_outcome(sent, ack) {
+        PacketOutcome::NotSent => return PacketOutcome::NotSent,
+        PacketOutcome::Unknown => return PacketOutcome::Unknown,
+        PacketOutcome::Sent => {}
     }
     slot.reader.set_handshake_budget(None);
     hang_up(&mut slot.writer);
-    true
+    PacketOutcome::Sent
 }
 
 pub(crate) struct HeadParts {
@@ -798,6 +835,21 @@ mod tests {
     }
 
     #[test]
+    fn early_data_falls_back_when_the_head_would_exceed_the_limit() {
+        let url = "ws://127.0.0.1:443/";
+        assert!(early_fits(url, &[0u8; 32]));
+        assert!(!early_fits(url, &vec![0u8; 12_288]));
+    }
+
+    #[test]
+    fn a_packet_outcome_distinguishes_an_unsent_body() {
+        assert_eq!(packet_outcome(false, Ack::Ok), PacketOutcome::NotSent);
+        assert_eq!(packet_outcome(true, Ack::Ok), PacketOutcome::Sent);
+        assert_eq!(packet_outcome(true, Ack::Fail), PacketOutcome::Unknown);
+        assert_eq!(packet_outcome(true, Ack::Closed), PacketOutcome::Unknown);
+    }
+
+    #[test]
     fn only_loopback_hosts_reach_a_loopback_bridge() {
         assert!(host_is_loopback("localhost:8080"));
         assert!(host_is_loopback("127.0.0.1:8080"));
@@ -966,6 +1018,8 @@ mod tests {
         )
         .expect("browser dial");
         writer.send(b"hello");
+        reader.set_poll(Some(Duration::from_millis(100)));
+        reader.set_handshake_budget(Some(Instant::now() + Duration::from_secs(2)));
         let mut buf = [0u8; 5];
         reader.read_exact(&mut buf).expect("echo");
         assert_eq!(&buf, b"hello");

@@ -27914,7 +27914,10 @@ impl crate::xhttp::PacketPost for BrowserPost {
             return false;
         }
         let url = crate::browser_dialer::http_url(&self.authority, self.tls, &parts.target);
-        crate::browser_dialer::dial_packet(&parts.method, url, &parts, body.unwrap_or(&[]))
+        matches!(
+            crate::browser_dialer::dial_packet(&parts.method, url, &parts, body.unwrap_or(&[])),
+            crate::browser_dialer::PacketOutcome::Sent
+        )
     }
 }
 
