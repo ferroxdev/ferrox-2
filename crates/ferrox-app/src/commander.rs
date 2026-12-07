@@ -2303,18 +2303,6 @@ impl<'a> Pb<'a> {
 }
 
 fn varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let (&first, rest) = bytes.split_first()?;
-    if first & 0x80 == 0 {
-        return Some((u64::from(first), rest));
-    }
-    let (&second, rest) = rest.split_first()?;
-    if second & 0x80 == 0 {
-        return Some((u64::from(first & 0x7F) | (u64::from(second) << 7), rest));
-    }
-    varint_long(bytes)
-}
-
-fn varint_long(bytes: &[u8]) -> Option<(u64, &[u8])> {
     let mut value = 0u64;
     let mut shift = 0;
     for (index, byte) in bytes.iter().copied().enumerate() {
@@ -4509,58 +4497,5 @@ mod uuid_string_cost {
         ];
         assert_eq!(uuid_fast(id, 4), uuid_old(id, 4));
         assert_eq!(super::uuid_string(id), old_uuid_string(id));
-    }
-}
-
-#[cfg(test)]
-mod math_order2_cost {
-    fn old_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-        let mut value = 0u64;
-        let mut shift = 0;
-        for (index, byte) in bytes.iter().copied().enumerate() {
-            value |= u64::from(byte & 0x7F) << shift;
-            if byte & 0x80 == 0 {
-                return Some((value, &bytes[index + 1..]));
-            }
-            shift += 7;
-            if shift > 63 {
-                return None;
-            }
-        }
-        None
-    }
-
-    #[inline(never)]
-    fn decode_fast(input: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let (value, rest) = super::varint(std::hint::black_box(input)).expect("varint");
-            total = total.wrapping_add(value as usize).wrapping_add(rest.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn decode_old(input: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let (value, rest) = old_varint(std::hint::black_box(input)).expect("varint");
-            total = total.wrapping_add(value as usize).wrapping_add(rest.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_api_key_varint_costs_the_first_byte() {
-        let input = [0x2a];
-        assert_eq!(decode_fast(&input, 4), decode_old(&input, 4));
-        assert_eq!(super::varint(&input), old_varint(&input));
-    }
-
-    #[test]
-    fn the_api_length_varint_costs_the_second_byte() {
-        let input = [0xac, 0x02];
-        assert_eq!(decode_fast(&input, 4), decode_old(&input, 4));
-        assert_eq!(super::varint(&input), old_varint(&input));
     }
 }

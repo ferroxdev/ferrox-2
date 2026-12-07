@@ -1595,28 +1595,8 @@ fn put_varint(out: &mut Vec<u8>, value: i64) {
     }
 }
 
-fn zigzag(word: u64) -> i64 {
-    ((word >> 1) as i64) ^ -((word & 1) as i64)
-}
-
 /// Decode one signed zigzag varint and advance `at`.
 fn take_varint(data: &[u8], at: &mut usize) -> Option<i64> {
-    let (&first, rest) = data.get(*at..)?.split_first()?;
-    if first & 0x80 == 0 {
-        *at += 1;
-        return Some(zigzag(u64::from(first)));
-    }
-    if let Some(&second) = rest.first()
-        && second & 0x80 == 0
-    {
-        let word = u64::from(first & 0x7f) | (u64::from(second) << 7);
-        *at += 2;
-        return Some(zigzag(word));
-    }
-    take_varint_long(data, at)
-}
-
-fn take_varint_long(data: &[u8], at: &mut usize) -> Option<i64> {
     let mut word = 0u64;
     let mut shift = 0u32;
     for (offset, byte) in data[*at..].iter().enumerate() {
@@ -1626,7 +1606,8 @@ fn take_varint_long(data: &[u8], at: &mut usize) -> Option<i64> {
         word |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             *at += offset + 1;
-            return Some(zigzag(word));
+            let value = (word >> 1).cast_signed();
+            return Some(if word & 1 == 0 { value } else { !value });
         }
         shift += 7;
     }
@@ -2886,76 +2867,5 @@ mod hex_cost {
         let bytes = [0x00, 0x0f, 0x10, 0xa5, 0xff, 0x7e, 0x01, 0x80];
         assert_eq!(super::label_hex(&bytes), old_label(&bytes));
         assert_eq!(label_fast(&bytes, 4), label_old(&bytes, 4));
-    }
-}
-
-#[cfg(test)]
-mod math_order2_cost {
-    fn old_take_varint(data: &[u8], at: &mut usize) -> Option<i64> {
-        let mut word = 0u64;
-        let mut shift = 0u32;
-        for (offset, byte) in data[*at..].iter().enumerate() {
-            if offset == 10 {
-                return None;
-            }
-            word |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                *at += offset + 1;
-                let value = (word >> 1).cast_signed();
-                return Some(if word & 1 == 0 { value } else { !value });
-            }
-            shift += 7;
-        }
-        None
-    }
-
-    #[inline(never)]
-    fn take_fast(data: &[u8], rounds: usize) -> i64 {
-        let mut total = 0i64;
-        for _ in 0..rounds {
-            let mut at = 0;
-            total = total.wrapping_add(
-                super::take_varint(std::hint::black_box(data), &mut at).expect("varint"),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn take_old(data: &[u8], rounds: usize) -> i64 {
-        let mut total = 0i64;
-        for _ in 0..rounds {
-            let mut at = 0;
-            total = total.wrapping_add(
-                old_take_varint(std::hint::black_box(data), &mut at).expect("varint"),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_webrtc_padding_varint_costs_the_first_byte() {
-        let data = [0x2a];
-        assert_eq!(take_fast(&data, 4), take_old(&data, 4));
-        let mut fast = 0;
-        let mut old = 0;
-        assert_eq!(
-            super::take_varint(&data, &mut fast),
-            old_take_varint(&data, &mut old)
-        );
-        assert_eq!(fast, old);
-    }
-
-    #[test]
-    fn the_webrtc_padding_varint_costs_the_second_byte() {
-        let data = [0xd8, 0x04];
-        assert_eq!(take_fast(&data, 4), take_old(&data, 4));
-        let mut fast = 0;
-        let mut old = 0;
-        assert_eq!(
-            super::take_varint(&data, &mut fast),
-            old_take_varint(&data, &mut old)
-        );
-        assert_eq!(fast, old);
     }
 }

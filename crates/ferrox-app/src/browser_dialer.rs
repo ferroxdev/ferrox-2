@@ -558,7 +558,7 @@ pub(crate) fn authority(host: &str, port: u16, tls: bool) -> String {
     }
 }
 
-fn host_port(host: &str, port: u16) -> String {
+pub(crate) fn host_port(host: &str, port: u16) -> String {
     let mut out = String::with_capacity(host.len() + 6);
     out.push_str(host);
     out.push(':');
@@ -566,7 +566,7 @@ fn host_port(host: &str, port: u16) -> String {
     out
 }
 
-fn bracketed_authority(host: &str, port: u16) -> String {
+pub(crate) fn bracketed_authority(host: &str, port: u16) -> String {
     let mut out = String::with_capacity(host.len() + 8);
     out.push('[');
     out.push_str(host);

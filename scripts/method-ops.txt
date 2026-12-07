@@ -661,14 +661,10 @@ engine-dns  dnsapp::math_more_cost::the_doh_padding_draws_once_per_buffer  ferro
 engine-dns  dnsapp::math_more_cost::the_doh_padding_draws_once_per_buffer  ferrox_app::dnsapp::math_more_cost::padding_old
 
 # math-order2: short protobuf, WebRTC, broker, gateway, DNS and JSON forms.
-engine-api  commander::math_order2_cost::the_api_key_varint_costs_the_first_byte  ferrox_app::commander::math_order2_cost::decode_fast
-engine-api  commander::math_order2_cost::the_api_key_varint_costs_the_first_byte  ferrox_app::commander::math_order2_cost::decode_old
-engine-api  commander::math_order2_cost::the_api_length_varint_costs_the_second_byte  ferrox_app::commander::math_order2_cost::decode_fast
-engine-api  commander::math_order2_cost::the_api_length_varint_costs_the_second_byte  ferrox_app::commander::math_order2_cost::decode_old
-carrier-psiphon  psiphon_webrtc::math_order2_cost::the_webrtc_padding_varint_costs_the_first_byte  ferrox_app::psiphon_webrtc::math_order2_cost::take_fast
-carrier-psiphon  psiphon_webrtc::math_order2_cost::the_webrtc_padding_varint_costs_the_first_byte  ferrox_app::psiphon_webrtc::math_order2_cost::take_old
-carrier-psiphon  psiphon_webrtc::math_order2_cost::the_webrtc_padding_varint_costs_the_second_byte  ferrox_app::psiphon_webrtc::math_order2_cost::take_fast
-carrier-psiphon  psiphon_webrtc::math_order2_cost::the_webrtc_padding_varint_costs_the_second_byte  ferrox_app::psiphon_webrtc::math_order2_cost::take_old
+carrier-masque  masque::math_order2_cost::the_masque_authority_costs_the_port_digits  ferrox_app::masque::math_order2_cost::authority_fast
+carrier-masque  masque::math_order2_cost::the_masque_authority_costs_the_port_digits  ferrox_app::masque::math_order2_cost::authority_old
+engine-dns  address_port::math_order2_cost::the_srv_query_costs_the_three_labels  ferrox_app::address_port::math_order2_cost::query_fast
+engine-dns  address_port::math_order2_cost::the_srv_query_costs_the_three_labels  ferrox_app::address_port::math_order2_cost::query_old
 carrier-psiphon  psiphon_broker::math_order2_cost::the_broker_varint_costs_the_short_form  ferrox_app::psiphon_broker::math_order2_cost::put_fast
 carrier-psiphon  psiphon_broker::math_order2_cost::the_broker_varint_costs_the_short_form  ferrox_app::psiphon_broker::math_order2_cost::put_old
 carrier-psiphon  psiphon_broker::math_order2_cost::the_broker_varint_costs_the_two_byte_form  ferrox_app::psiphon_broker::math_order2_cost::put_fast

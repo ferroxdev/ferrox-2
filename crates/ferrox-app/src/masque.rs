@@ -2537,9 +2537,9 @@ fn authority(spec: &ClientSpec) -> Cow<'_, str> {
         return Cow::Borrowed(host);
     }
     if host.parse::<Ipv6Addr>().is_ok() {
-        return Cow::Owned(format!("[{host}]:{}", spec.port));
+        return Cow::Owned(crate::browser_dialer::bracketed_authority(host, spec.port));
     }
-    Cow::Owned(format!("{host}:{}", spec.port))
+    Cow::Owned(crate::browser_dialer::host_port(host, spec.port))
 }
 
 /// xray takes a subnet grant's first usable address rather than the raw bytes, so a proxy that assigns a range still names one host.
@@ -8090,5 +8090,61 @@ mod tests {
             lane.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    use std::borrow::Cow;
+
+    fn old_authority(spec: &super::ClientSpec) -> Cow<'_, str> {
+        if let Some(host) = &spec.host {
+            return Cow::Borrowed(host.as_str());
+        }
+        let host = spec
+            .tls
+            .as_deref()
+            .map_or(spec.address.as_str(), |tls| tls.server_name.as_str());
+        let default = if spec.tls.is_some() { 443 } else { 80 };
+        if spec.port == default {
+            return Cow::Borrowed(host);
+        }
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Cow::Owned(format!("[{host}]:{}", spec.port));
+        }
+        Cow::Owned(format!("{host}:{}", spec.port))
+    }
+
+    #[inline(never)]
+    fn authority_fast(spec: &super::ClientSpec, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::authority(std::hint::black_box(spec)).as_ref().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_old(spec: &super::ClientSpec, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_authority(std::hint::black_box(spec)).as_ref().len());
+        }
+        total
+    }
+
+    fn custom_port_spec() -> super::ClientSpec {
+        let outbound = crate::json::parse(
+            r#"{"settings":{"address":"127.0.0.1","port":8443},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"localhost","allowInsecure":true}}}"#,
+        )
+        .expect("the custom-port outbound");
+        super::ClientSpec::from(&outbound).expect("the custom-port spec")
+    }
+
+    #[test]
+    fn the_masque_authority_costs_the_port_digits() {
+        let spec = custom_port_spec();
+        assert_eq!(authority_fast(&spec, 4), authority_old(&spec, 4));
+        assert_eq!(super::authority(&spec), old_authority(&spec));
     }
 }
