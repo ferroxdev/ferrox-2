@@ -7671,9 +7671,9 @@ fn apply_session_settings(servers: &mut [Server], settings: &Settings) {
         server.packet_tunnel_channel_window = settings.ssh_packet_tunnel_channel_window;
         server.quic_noise.clone_from(&settings.quic_noise);
         for meek in [
-            server.meek.as_mut(),
-            server.unfronted_meek.as_mut(),
-            server.inproxy_meek.as_mut(),
+            server.meek.as_deref_mut(),
+            server.unfronted_meek.as_deref_mut(),
+            server.inproxy_meek.as_deref_mut(),
         ]
         .into_iter()
         .flatten()
@@ -8357,7 +8357,7 @@ enum Front {
 impl Front {
     fn of(self, server: &Server) -> Option<&crate::psiphon_meek::Meek> {
         match self {
-            Front::Tunnel => server.meek.as_ref(),
+            Front::Tunnel => server.meek.as_deref(),
             Front::Tactics => server.tactics.as_ref().map(|tactics| &tactics.meek),
         }
     }
@@ -10174,9 +10174,9 @@ pub(crate) fn server_from_entry_json(
         quic_noise: None,
         ss,
         shadowsocks,
-        meek,
-        unfronted_meek,
-        inproxy_meek,
+        meek: meek.map(Box::new),
+        unfronted_meek: unfronted_meek.map(Box::new),
+        inproxy_meek: inproxy_meek.map(Box::new),
         tactics,
         inproxy,
         tls_inproxy,
@@ -13594,7 +13594,7 @@ mod tests {
         assert!(settings.cdn_snis.iter().any(|sni| sni == "scan.example"));
 
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -13615,7 +13615,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.iter().any(|server| {
@@ -13642,7 +13642,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -13663,7 +13663,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.iter().any(|server| {
@@ -13695,7 +13695,7 @@ mod tests {
 
     fn scan_test_server() -> Server {
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -13716,7 +13716,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         server
     }
 
@@ -13875,7 +13875,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -13896,7 +13896,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let front = servers
@@ -13922,7 +13922,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -13946,7 +13946,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let meek = servers
@@ -13978,7 +13978,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -13999,7 +13999,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.len() > 1);
@@ -14020,7 +14020,7 @@ mod tests {
         let mut servers = Vec::new();
         for index in 0..3 {
             let mut server = test_server(true);
-            server.meek = Some(crate::psiphon_meek::Meek {
+            server.meek = Some(Box::new(crate::psiphon_meek::Meek {
                 dial: "front.example".to_owned(),
                 port: 443,
                 host: format!("cdn{index}.example"),
@@ -14041,7 +14041,7 @@ mod tests {
                 verify_server_names: Vec::new(),
                 verify_pins: Vec::new(),
                 shape: TlsShape::default(),
-            });
+            }));
             servers.push(server);
         }
         apply_fronting_overrides(&mut servers, &settings);
@@ -14606,7 +14606,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "front.example".to_owned(),
@@ -14627,7 +14627,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let meeks: Vec<_> = servers
@@ -14663,7 +14663,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -14684,7 +14684,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.iter().any(|server| {
@@ -14709,7 +14709,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -14730,7 +14730,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.iter().any(|server| {
@@ -14934,7 +14934,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -14955,7 +14955,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let meek = servers
@@ -15022,7 +15022,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        server.meek = Some(Box::new(scan_front()));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert_eq!(servers.len(), 1, "a bare protocol took scan candidates");
@@ -15042,7 +15042,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        server.meek = Some(Box::new(scan_front()));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.iter().any(|server| {
@@ -15064,7 +15064,7 @@ mod tests {
         front.protocol = "FRONTED-MEEK-OSSH";
         front.quic = false;
         front.alpn.clear();
-        server.meek = Some(front);
+        server.meek = Some(Box::new(front));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.len() > 1, "the scan lost its candidates");
@@ -15086,7 +15086,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        server.meek = Some(Box::new(scan_front()));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert_eq!(servers.len(), 1);
@@ -15114,7 +15114,7 @@ mod tests {
         };
         assert!(drawn.is_empty(), "the coin rejected the configured limit");
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        server.meek = Some(Box::new(scan_front()));
         let mut servers = select_protocols_with(vec![server], drawn, &[], 0, true, false, None);
         apply_fronting_overrides_selected(&mut servers, &settings);
         assert!(servers.iter().any(|server| {
@@ -15137,7 +15137,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        server.meek = Some(Box::new(scan_front()));
         let mut configured = vec![server];
         apply_fronting_overrides(&mut configured, &settings);
         assert_eq!(
@@ -15146,7 +15146,7 @@ mod tests {
             "the bare configured limit gates the scan"
         );
         let mut server = test_server(true);
-        server.meek = Some(scan_front());
+        server.meek = Some(Box::new(scan_front()));
         server.cdn_protocols = CDN_PROTOCOL_QUIC;
         let mut servers = select_protocols_with(
             vec![server],
@@ -15182,13 +15182,13 @@ mod tests {
         initial_front.dial = "front.initial".to_owned();
         initial_front.host = "initial.example".to_owned();
         initial_front.hosts = vec!["initial.example".to_owned()];
-        initial.meek = Some(initial_front);
+        initial.meek = Some(Box::new(initial_front));
         let mut rest = test_server(true);
         let mut rest_front = scan_front();
         rest_front.dial = "front.rest".to_owned();
         rest_front.host = "rest.example".to_owned();
         rest_front.hosts = vec!["rest.example".to_owned()];
-        rest.meek = Some(rest_front);
+        rest.meek = Some(Box::new(rest_front));
         let mut servers = select_protocols_with(
             vec![initial, rest],
             &[],
@@ -15316,7 +15316,7 @@ mod tests {
         .expect("settings");
         let mut server = test_server(true);
         server.direct = false;
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 80,
             host: "cdn.example".to_owned(),
@@ -15337,7 +15337,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let scanned = |server: &Server| {
@@ -15385,7 +15385,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15406,7 +15406,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let variant = servers
@@ -15445,7 +15445,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 80,
             host: "cdn.example".to_owned(),
@@ -15466,7 +15466,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let meek = servers
@@ -15502,7 +15502,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15523,7 +15523,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let meek = servers
@@ -15551,7 +15551,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15572,7 +15572,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_session_settings(&mut servers, &settings);
         apply_fronting_overrides(&mut servers, &settings);
@@ -15603,7 +15603,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15624,7 +15624,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         assert!(servers.iter().all(|server| {
@@ -15677,7 +15677,7 @@ mod tests {
         ))
         .expect("settings");
         let mut server = test_server(true);
-        server.meek = Some(crate::psiphon_meek::Meek {
+        server.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15698,7 +15698,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let mut servers = vec![server];
         apply_fronting_overrides(&mut servers, &settings);
         let meek = servers
@@ -15720,7 +15720,7 @@ mod tests {
     #[test]
     fn a_fronted_limit_drops_entries_without_a_front() {
         let mut fronted = test_server(true);
-        fronted.meek = Some(crate::psiphon_meek::Meek {
+        fronted.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15741,7 +15741,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let selected = select_protocols(vec![test_server(false), fronted], &[], &[], 0, true);
         assert_eq!(selected.len(), 1);
         assert!(selected[0].meek.is_some());
@@ -15772,10 +15772,10 @@ mod tests {
             shape: TlsShape::default(),
         };
         let mut direct = test_server(true);
-        direct.meek = Some(meek());
+        direct.meek = Some(Box::new(meek()));
         let mut front_only = test_server(true);
         front_only.direct = false;
-        front_only.meek = Some(meek());
+        front_only.meek = Some(Box::new(meek()));
         let selected = select_protocols(vec![direct, front_only], &[], &[], 0, false);
         assert_eq!(selected.len(), 1);
         assert!(selected[0].direct);
@@ -15786,7 +15786,7 @@ mod tests {
     fn auto_keeps_front_only_entries_as_a_fallback() {
         let mut front_only = test_server(true);
         front_only.direct = false;
-        front_only.meek = Some(crate::psiphon_meek::Meek {
+        front_only.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -15807,7 +15807,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let selected = select_protocols_with(
             vec![test_server(false), front_only],
             &[],
@@ -15826,7 +15826,7 @@ mod tests {
     fn fronting_off_keeps_unfronted_meek_entries() {
         let mut unfronted = test_server(true);
         unfronted.direct = false;
-        unfronted.meek = Some(crate::psiphon_meek::Meek {
+        unfronted.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "192.0.2.1".to_owned(),
             port: 8443,
             host: "192.0.2.1".to_owned(),
@@ -15847,7 +15847,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let selected = select_protocols(vec![test_server(false), unfronted], &[], &[], 0, false);
         assert_eq!(selected.len(), 2);
         assert!(
@@ -16493,7 +16493,7 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].port, 443);
         let mut fronted = test_server(true);
-        fronted.meek = Some(crate::psiphon_meek::Meek {
+        fronted.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 8443,
             host: "cdn.example".to_owned(),
@@ -16514,7 +16514,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         let https = vec![(
             "All".to_owned(),
             PortList {
@@ -17037,7 +17037,7 @@ mod tests {
         assert!(!entry_allowed(&test_server(true), &protocols, true));
         let mut fronted = test_server(false);
         fronted.direct = false;
-        fronted.meek = Some(crate::psiphon_meek::Meek {
+        fronted.meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -17058,7 +17058,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         assert!(entry_allowed(&fronted, &protocols, true));
     }
 
@@ -18201,7 +18201,7 @@ mod tests {
                 .contains(&Fingerprint::resolve("chrome_120").expect("chrome"))
         );
         let mut servers = vec![test_server(true)];
-        servers[0].meek = Some(crate::psiphon_meek::Meek {
+        servers[0].meek = Some(Box::new(crate::psiphon_meek::Meek {
             dial: "front.example".to_owned(),
             port: 443,
             host: "cdn.example".to_owned(),
@@ -18222,7 +18222,7 @@ mod tests {
             verify_server_names: Vec::new(),
             verify_pins: Vec::new(),
             shape: TlsShape::default(),
-        });
+        }));
         apply_session_settings(&mut servers, &settings);
         let padding = servers[0]
             .meek
@@ -19433,7 +19433,7 @@ mod tests {
         server.provider_id = Some("P9".to_owned());
         assert!(!settings.restricted(&server, false));
         let mut fronted = test_server(false);
-        fronted.meek = Some(test_meek());
+        fronted.meek = Some(Box::new(test_meek()));
         fronted.fronting_provider_id = Some("F1".to_owned());
         assert!(settings.restricted(&fronted, false));
         fronted.fronting_provider_id = Some("F9".to_owned());
