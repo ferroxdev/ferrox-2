@@ -1821,7 +1821,7 @@ mod tests {
             why.why
         );
         assert_eq!(
-            WALK_WAITS.with(|waits| waits.get()),
+            WALK_WAITS.with(std::cell::Cell::get),
             0,
             "the walk paused in front of a plane that never answered: {}",
             why.why

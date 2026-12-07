@@ -972,9 +972,8 @@ fn send_hello(conn: &mut QuicheConnection, reply: &[u8]) -> Option<Vec<u8>> {
     let mut at = 0;
     while at < reply.len() {
         match conn.stream_send(0, &reply[at..], true) {
-            Ok(0) => break,
+            Ok(0) | Err(quiche::Error::Done) => break,
             Ok(written) => at += written,
-            Err(quiche::Error::Done) => break,
             Err(_) => return None,
         }
     }

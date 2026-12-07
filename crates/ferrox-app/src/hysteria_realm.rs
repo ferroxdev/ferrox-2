@@ -750,13 +750,12 @@ fn json_addr_list(value: &crate::json::Json, key: &str) -> Vec<SocketAddr> {
     value
         .get(key)
         .and_then(crate::json::Json::as_arr)
-        .map(|items| {
+        .map_or_else(Vec::new, |items| {
             items
                 .iter()
                 .filter_map(|item| item.as_str()?.parse::<SocketAddr>().ok())
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Discover the reflexive addresses `socket` names to the STUN servers, sorted distinct. `servers`
