@@ -821,7 +821,7 @@ impl<R: Read> crate::proxy::WindowRead for WsReader<R> {
         if len == 0 {
             return Ok(crate::proxy::Window::empty());
         }
-        Ok(crate::proxy::Window::new(&self.have, spans, len))
+        Ok(crate::proxy::Window::new(&self.have, &spans, len))
     }
 
     /// A frame that is not there yet is a descriptor wait, not a turn to retake: control frames and

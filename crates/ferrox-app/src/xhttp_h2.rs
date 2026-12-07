@@ -1596,6 +1596,15 @@ impl crate::proxy::FrameWrite for H2StreamWriter {
     }
 }
 
+fn initial_settings(recv_window: u32) -> Vec<u8> {
+    let mut initial = Vec::with_capacity(18);
+    initial.extend_from_slice(&S_WINDOW.to_be_bytes());
+    initial.extend_from_slice(&recv_window.to_be_bytes());
+    initial.extend_from_slice(&S_MAX_FRAME.to_be_bytes());
+    initial.extend_from_slice(&(MAX_RECV_FRAME as u32).to_be_bytes());
+    initial
+}
+
 impl H2Conn {
     fn frame(&self, kind: u8, flags: u8, id: u32, body: &[u8]) -> bool {
         let Ok(mut write) = self.write.lock() else {
@@ -3429,12 +3438,7 @@ impl H2Client {
                 return None;
             }
         }
-        let mut initial = Vec::with_capacity(18);
-        initial.extend_from_slice(&S_WINDOW.to_be_bytes());
-        initial.extend_from_slice(&conn.recv_window.to_be_bytes());
-        initial.extend_from_slice(&S_MAX_FRAME.to_be_bytes());
-        initial.extend_from_slice(&(MAX_RECV_FRAME as u32).to_be_bytes());
-        if !conn.frame(T_SETTINGS, 0, 0, &initial) {
+        if !conn.frame(T_SETTINGS, 0, 0, &initial_settings(conn.recv_window)) {
             return None;
         }
         if conn.conn_top_up > 0 && !conn.frame(T_WINDOW, 0, 0, &conn.conn_top_up.to_be_bytes()) {
@@ -4468,12 +4472,7 @@ impl<R: Read, W: crate::proxy::FrameWrite + Send + 'static> Frames<R, W> {
                     decryption: self.decryption.take(),
                     spare: Mutex::new(Vec::new()),
                 });
-                let mut initial = Vec::with_capacity(18);
-                initial.extend_from_slice(&S_WINDOW.to_be_bytes());
-                initial.extend_from_slice(&conn.recv_window.to_be_bytes());
-                initial.extend_from_slice(&S_MAX_FRAME.to_be_bytes());
-                initial.extend_from_slice(&(MAX_RECV_FRAME as u32).to_be_bytes());
-                if !conn.frame(T_SETTINGS, 0, 0, &initial) {
+                if !conn.frame(T_SETTINGS, 0, 0, &initial_settings(conn.recv_window)) {
                     self.conn = Some(conn);
                     return self.end();
                 }
@@ -6606,7 +6605,7 @@ mod tests {
             // Open a header block that never ends: HEADERS without END_HEADERS.
             write_frame(&mut client.stream, T_HEADERS, 0, 1, &[0x88]);
             // Feed CONTINUATION frames of one max-size payload each; a compliant endpoint refuses at HEAD_CAP, so none is ever answered by an opened stream.
-            let chunk = [0u8; MAX_RECV_FRAME];
+            let chunk = vec![0u8; MAX_RECV_FRAME];
             for _ in 0..(HEAD_CAP / MAX_RECV_FRAME + 2) {
                 write_frame(&mut client.stream, T_CONT, 0, 1, &chunk);
             }

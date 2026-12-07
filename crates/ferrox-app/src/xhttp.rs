@@ -1014,9 +1014,8 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
                 }
                 // Gathered spans index `prefix` absolutely, so appending keeps them valid: one more fill joins the next chunk to this window instead of a second lane step.
                 match self.fill(CHUNK) {
-                    Ok(0) => break,
+                    Ok(0) | Err(_) => break,
                     Ok(_) => continue,
-                    Err(_) => break,
                 }
             }
             let n = self.left.min(self.prefix.len() - self.at);
@@ -1039,7 +1038,7 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
                 Ok(false) => {
                     // One append may carry the next size line: retry the open on it before handing this window back.
                     match self.fill(CHUNK) {
-                        Ok(0) => break,
+                        Ok(0) | Err(_) => break,
                         Ok(_) => match self.try_open_prefix() {
                             Ok(true) => {}
                             Ok(false) => break,
@@ -1051,7 +1050,6 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
                                 break;
                             }
                         },
-                        Err(_) => break,
                     }
                 }
                 Err(error) => {
@@ -1070,7 +1068,7 @@ impl<R: Read> crate::proxy::WindowRead for Reader<R> {
         if len == 0 {
             return Ok(crate::proxy::Window::empty());
         }
-        Ok(crate::proxy::Window::new(&self.prefix, spans, len))
+        Ok(crate::proxy::Window::new(&self.prefix, &spans, len))
     }
 }
 

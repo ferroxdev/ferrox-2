@@ -44730,8 +44730,12 @@ impl<'a> Window<'a> {
         }
     }
 
-    pub(crate) fn new(bytes: &'a [u8], spans: [(usize, usize); WINDOW_PARTS], len: usize) -> Self {
-        Self { bytes, spans, len }
+    pub(crate) fn new(bytes: &'a [u8], spans: &[(usize, usize); WINDOW_PARTS], len: usize) -> Self {
+        Self {
+            bytes,
+            spans: *spans,
+            len,
+        }
     }
 
     pub(crate) fn bytes(&self) -> &'a [u8] {
