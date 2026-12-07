@@ -9966,7 +9966,7 @@ mod tests {
         for _ in 0..cap / 16_384 {
             assert!(queue_data(&conn, 0, 1, vec![0x5Au8; 16_384]));
         }
-        if cap % 16_384 > 0 {
+        if !cap.is_multiple_of(16_384) {
             assert!(queue_data(&conn, 0, 1, vec![0x5Au8; cap % 16_384 - 1]));
             assert!(
                 conn.streams
