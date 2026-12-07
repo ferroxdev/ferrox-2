@@ -1,3 +1,5 @@
+#![cfg(target_os = "android")]
+
 use jni::JNIEnv;
 use jni::objects::{JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jstring};
@@ -83,10 +85,10 @@ fn envp(overrides: &[String]) -> Vec<CString> {
             let existing = std::ffi::CStr::from_ptr(ptr);
             let owned = existing.to_string_lossy();
             let name = owned.split('=').next().unwrap_or("");
-            if !keys.contains(&name) {
-                if let Ok(value) = CString::new(existing.to_bytes()) {
-                    merged.push(value);
-                }
+            if !keys.contains(&name)
+                && let Ok(value) = CString::new(existing.to_bytes())
+            {
+                merged.push(value);
             }
             index += 1;
         }
@@ -121,10 +123,10 @@ fn spawn(
         .map(|value| CString::new(value.as_str()).unwrap_or_default())
         .collect();
     let mut c_env = envp(env_pairs);
-    if tun_fd >= 0 {
-        if let Ok(value) = CString::new("FERROX_TUN_FD=3") {
-            c_env.push(value);
-        }
+    if tun_fd >= 0
+        && let Ok(value) = CString::new("FERROX_TUN_FD=3")
+    {
+        c_env.push(value);
     }
     let mut argv_ptrs: Vec<*const c_char> = c_argv
         .iter()
