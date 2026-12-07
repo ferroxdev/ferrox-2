@@ -84,13 +84,13 @@ impl UdpSession {
                 .socket
                 .recv(&mut self.response)
                 .map_err(|error| format!("dns udp receive: {error}"))?;
+            let answer = &self.response[..read];
             if wanted.is_none()
-                || self
-                    .response
+                || answer
                     .get(..2)
                     .is_some_and(|id| Some([id[0], id[1]]) == wanted)
             {
-                return Ok(self.response[..read].to_vec());
+                return Ok(answer.to_vec());
             }
         }
     }
@@ -1165,9 +1165,12 @@ mod tests {
                 let mut query = [0u8; 64];
                 let (read, peer) = server.recv_from(&mut query).expect("the udp query");
                 peers.push(peer);
-                let mut stale = vec![query[0] ^ 0xff, query[1] ^ 0xff];
+                let mut stale = vec![query[0] ^ 0xff, query[1]];
                 stale.extend_from_slice(answer);
                 server.send_to(&stale, peer).expect("the stale udp answer");
+                server
+                    .send_to(&[query[0]], peer)
+                    .expect("the short udp answer");
                 let mut reply = vec![query[0], query[1]];
                 reply.extend_from_slice(answer);
                 server.send_to(&reply, peer).expect("the udp answer");
