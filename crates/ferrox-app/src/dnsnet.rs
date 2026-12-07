@@ -879,12 +879,15 @@ impl<S: Read + Write + ReadDeadline> H2Session<S> {
         if Instant::now() >= deadline {
             return Err("dns doh deadline".to_owned());
         }
-        let status = status
-            .ok_or_else(|| "dns doh answered no status".to_owned())?
-            .parse::<u16>()
-            .map_err(|_| "dns doh answered an invalid status".to_owned())?;
-        Ok((status, body))
+        Ok((parse_status(status)?, body))
     }
+}
+
+fn parse_status(status: Option<String>) -> Result<u16, String> {
+    status
+        .ok_or_else(|| "dns doh answered no status".to_owned())?
+        .parse::<u16>()
+        .map_err(|_| "dns doh answered an invalid status".to_owned())
 }
 
 fn goaway_last(payload: &[u8]) -> u32 {
@@ -937,10 +940,7 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        H2Session, ReadDeadline, TcpSession, UdpSession, Unbounded, doh_authority, exchange,
-        read_frame,
-    };
+    use super::{H2Session, TcpSession, UdpSession, doh_authority, exchange, read_frame};
     use crate::h2::{
         F_END, F_END_HEADERS, F_PADDED, T_CONT, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS,
         block_encode, frame_head,
