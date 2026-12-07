@@ -48,6 +48,8 @@ const HTTP_PROBE_HOST: &str = "www.gstatic.com";
 const HTTP_PROBE_REQUEST: &[u8] = b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\nUser-Agent: ferrox-ironclad\r\n\r\n";
 /// How long an ironclad edge waits for that response.
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long a lane start waits on the best-effort identity refresh before keeping the saved one.
+const REFRESH_BUDGET: Duration = Duration::from_secs(10);
 /// The port an ironclad scan asks, unless `ironcladPort` or the environment moves it.
 const IRONCLAD_PORT: u16 = 80;
 /// How long a failed edge is left out of a rescan.
@@ -1413,7 +1415,23 @@ fn reply_root(reply: &Reply) -> Result<crate::json::Json, RegisterError> {
         .map_err(|_| RegisterError::retryable("the WARP reply is not JSON"))
 }
 
+// Best-effort refresh (saved identity kept on error) under the lane-start budget.
 fn refresh_saved(spec: &WarpSpec, identity: &Identity) -> Result<Identity, RegisterError> {
+    let (sender, receiver) = mpsc::channel();
+    let spec = spec.clone();
+    let identity = identity.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(refresh_bases(&spec, &identity));
+    });
+    match receiver.recv_timeout(REFRESH_BUDGET) {
+        Ok(result) => result,
+        Err(_) => Err(RegisterError::retryable(
+            "the WARP API refresh passed its budget",
+        )),
+    }
+}
+
+fn refresh_bases(spec: &WarpSpec, identity: &Identity) -> Result<Identity, RegisterError> {
     let mut last = String::new();
     for base in spec.api_url() {
         let endpoint = match api_endpoint(spec, &base) {
@@ -2165,6 +2183,21 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             eprintln!("[-] API WireGuard edge {edge} did not answer; scanning");
         }
     }
+    if masque.is_none()
+        && want_masque
+        && matches!(spec.mode, Mode::Auto)
+        && let Ok(ip) = spec.masque_address.parse::<IpAddr>()
+    {
+        let edge = SocketAddr::new(ip, spec.masque_port);
+        if check_masque(identity, spec, edge) {
+            masque = Some(edge);
+            println!("[+] selected API MASQUE gateway {edge}");
+        } else {
+            cooldowns.hold(edge, Instant::now());
+            scan.get_or_insert(ScanMode::Balanced);
+            eprintln!("[-] API MASQUE gateway {edge} did not answer; scanning");
+        }
+    }
     let excluded = exclusion_snapshot(&mut cooldowns);
     if let Some(mode) = scan {
         eprintln!("warp: scanning edges in {} mode", mode.label());
@@ -2172,24 +2205,59 @@ fn resolve_edges(identity: &mut Identity, spec: &mut WarpSpec) -> Result<(), Str
             || warp_scan::scan_timeout(mode),
             |stale| stale.min(warp_scan::scan_timeout(mode)),
         );
-        let (found_wireguard, found_masque) = std::thread::scope(|scope| {
-            let wireguard = (wireguard.is_none() && want_wireguard).then(|| {
+        let (mut found_wireguard, mut found_masque): (
+            Option<(SocketAddr, String)>,
+            Option<SocketAddr>,
+        ) = (None, None);
+        if matches!(spec.mode, Mode::Auto) {
+            // One sweep's edge is enough to start: the tunnel race probes both halves again.
+            let mut probes: Vec<Box<dyn FnOnce() -> Option<ScanFound> + Send + 'static>> =
+                Vec::new();
+            if wireguard.is_none() && want_wireguard && masque.is_none() {
                 let identity = identity.clone();
-                let spec = spec.clone();
+                let candidate = spec.clone();
                 let excluded = excluded.clone();
-                scope.spawn(move || scan_wireguard(&identity, &spec, mode, timeout, &excluded))
-            });
-            let masque = (masque.is_none() && want_masque).then(|| {
+                probes.push(Box::new(move || {
+                    scan_wireguard(&identity, &candidate, mode, timeout, &excluded)
+                        .map(|(edge, profile)| ScanFound::WireGuard(edge, profile))
+                }));
+            }
+            if masque.is_none() && want_masque && wireguard.is_none() {
                 let identity = identity.clone();
-                let spec = spec.clone();
+                let candidate = spec.clone();
                 let excluded = excluded.clone();
-                scope.spawn(move || scan_masque(&identity, &spec, mode, &excluded))
+                probes.push(Box::new(move || {
+                    scan_masque(&identity, &candidate, mode, &excluded).map(ScanFound::Masque)
+                }));
+            }
+            if let Some(found) = race_first(probes, warp_scan::scan_deadline(mode)) {
+                match found {
+                    ScanFound::WireGuard(edge, profile) => found_wireguard = Some((edge, profile)),
+                    ScanFound::Masque(edge) => found_masque = Some(edge),
+                }
+            }
+        } else {
+            let (fw, fm) = std::thread::scope(|scope| {
+                let wireguard = (wireguard.is_none() && want_wireguard).then(|| {
+                    let identity = identity.clone();
+                    let spec = spec.clone();
+                    let excluded = excluded.clone();
+                    scope.spawn(move || scan_wireguard(&identity, &spec, mode, timeout, &excluded))
+                });
+                let masque = (masque.is_none() && want_masque).then(|| {
+                    let identity = identity.clone();
+                    let spec = spec.clone();
+                    let excluded = excluded.clone();
+                    scope.spawn(move || scan_masque(&identity, &spec, mode, &excluded))
+                });
+                (
+                    wireguard.and_then(|handle| handle.join().ok().flatten()),
+                    masque.and_then(|handle| handle.join().ok().flatten()),
+                )
             });
-            (
-                wireguard.and_then(|handle| handle.join().ok().flatten()),
-                masque.and_then(|handle| handle.join().ok().flatten()),
-            )
-        });
+            found_wireguard = fw;
+            found_masque = fm;
+        }
         if let Some((edge, profile)) = found_wireguard {
             wireguard = Some(edge);
             spec.noize.select_wireguard(&profile);
@@ -3583,6 +3651,41 @@ impl WarpOut {
             }
         }
     }
+}
+
+/// One edge sweep's answer, for the auto race that takes the first tunnel offered.
+enum ScanFound {
+    WireGuard(SocketAddr, String),
+    Masque(SocketAddr),
+}
+
+/// The first probe to answer wins; losers keep probing on detached threads until their own
+/// sweep budget ends instead of holding the lane's start hostage to the slower sweep.
+fn race_first<T: Send + 'static>(
+    probes: Vec<Box<dyn FnOnce() -> Option<T> + Send + 'static>>,
+    budget: Duration,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    let pending = probes.len();
+    for probe in probes {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(probe());
+        });
+    }
+    drop(sender);
+    let deadline = Instant::now() + budget;
+    for _ in 0..pending {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match receiver.recv_timeout(left) {
+            Ok(Some(found)) => return Some(found),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 /// The first half to answer the probe wins. A failed answer is not the race's
@@ -5293,11 +5396,54 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_api_does_not_hold_the_lane_start() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let _stream = listener.accept().expect("accepts");
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let mut spec = sample_spec();
+        spec.api = Some(format!("https://127.0.0.1:{port}/v0a4471"));
+        let identity = sample_identity();
+        let start = Instant::now();
+        let Err(error) = refresh_saved(&spec, &identity) else {
+            panic!("a silent API cannot refresh");
+        };
+        assert!(
+            !error.fatal,
+            "a budget expiry keeps the saved identity: {error:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "refresh held the lane start for {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn the_auto_mode_races_both_tunnels() {
         assert_eq!(Mode::parse(None).expect("default"), Mode::Auto);
         assert_eq!(Mode::parse(Some("wg")).expect("wg"), Mode::WireGuard);
         assert_eq!(Mode::parse(Some("masque")).expect("masque"), Mode::Masque);
         assert!(Mode::parse(Some("other")).is_err());
+    }
+
+    #[test]
+    fn the_first_scan_answer_wins_without_waiting_for_the_sweep() {
+        let start = Instant::now();
+        let slow: Box<dyn FnOnce() -> Option<u32> + Send> = Box::new(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            None
+        });
+        let fast: Box<dyn FnOnce() -> Option<u32> + Send> = Box::new(|| Some(7));
+        let found = race_first(vec![slow, fast], Duration::from_secs(10));
+        assert_eq!(found, Some(7));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "waited for the losing sweep: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

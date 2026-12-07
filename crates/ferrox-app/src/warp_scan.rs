@@ -476,6 +476,11 @@ pub(crate) fn scan_timeout(mode: ScanMode) -> Duration {
     mode.strategy().timeout
 }
 
+/// The whole sweep's deadline for a mode, for a caller that races sweeps against each other.
+pub(crate) fn scan_deadline(mode: ScanMode) -> Duration {
+    mode.strategy().deadline
+}
+
 /// Edges held out of a rescan after a data-plane failure.
 #[derive(Debug)]
 pub(crate) struct Cooldowns {
