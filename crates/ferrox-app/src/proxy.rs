@@ -12658,6 +12658,12 @@ impl UdpMux {
     /// A routed flow speaks the SOCKS5 datagram frame to the bridge's relay; the direct flow names
     /// the destination in `send_to`, as it always has.
     fn send(&self, dest: &Destination, payload: &[u8]) -> std::io::Result<()> {
+        if self.done.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "mux udp flow ended",
+            ));
+        }
         if self.routed {
             if matches!(dest, Destination::Name(host, _) if host.len() > u8::MAX as usize) {
                 return Err(std::io::Error::new(
@@ -12696,6 +12702,36 @@ impl UdpMux {
             stop.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// The reader that owns a mux flow's replies stopped on an error no retry can heal: end the flow on
+/// the wire, so the peer opens a fresh one instead of sending into a socket that can never answer.
+fn stop_mux_udp(session: &UdpMux, staging: &mut Vec<u8>) {
+    let _order = session
+        .order
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if session.done.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = session.stop.send(());
+    let end = ferrox_core::mux::Outgoing::bare(
+        session.id.load(Ordering::Relaxed),
+        ferrox_core::mux::Status::End,
+        0,
+    );
+    let _ = session.wire.write_frame(staging, end, None);
+}
+
+/// A datagram send error only a fresh flow can heal: a full or interrupted send is back-pressure and
+/// leaves the association alive.
+fn mux_udp_send_unusable(error: &std::io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::TimedOut
+    )
 }
 
 /// One read from a mux UDP socket: a direct flow reads the datagram where it lands, and a routed
@@ -13486,7 +13522,13 @@ fn handle_mux_frame(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),
                 };
-                let _ = session.send(&dest, data);
+                if let Err(error) = session.send(&dest, data)
+                    && mux_udp_send_unusable(&error)
+                {
+                    end_mux_udp_then(frame.id, udp, global, || {
+                        send_mux_end(out.wire, out.staging, frame.id);
+                    });
+                }
                 return;
             }
             if frame.target.is_some() {
@@ -14048,8 +14090,13 @@ fn handle_mux_udp_new(
     if let Some(identity) = identity {
         global.insert(identity, frame.id);
     }
-    if let Some(data) = frame.data {
-        let _ = session.send(&stored, data);
+    if let Some(data) = frame.data
+        && let Err(error) = session.send(&stored, data)
+        && mux_udp_send_unusable(&error)
+    {
+        end_mux_udp_then(frame.id, udp, global, || {
+            send_mux_end(out.wire, out.staging, frame.id);
+        });
     }
 }
 
@@ -14221,6 +14268,7 @@ fn spawn_mux_udp_reader(
     let done = Arc::clone(&session.done);
     let order = Arc::clone(&session.order);
     let routed = session.routed;
+    let owner = Arc::clone(session);
     #[cfg(target_os = "linux")]
     {
         let (finished, end) = std::sync::mpsc::channel();
@@ -14261,7 +14309,10 @@ fn spawn_mux_udp_reader(
                         Next::Idle
                     }
                 }
-                Err(_) => Next::Done,
+                Err(_) => {
+                    stop_mux_udp(&owner, &mut staging);
+                    Next::Done
+                }
             }),
             Box::new(move || {
                 let _ = finished.send(Ok(()));
@@ -14305,7 +14356,10 @@ fn spawn_mux_udp_reader(
                             return;
                         }
                     }
-                    Err(_) => return,
+                    Err(_) => {
+                        stop_mux_udp(&owner, &mut staging);
+                        return;
+                    }
                 }
             }
         }))
@@ -73557,6 +73611,25 @@ mod tests {
         ss_mux_out(port, "2022-blake3-aes-256-gcm", password, carrier)
     }
 
+    /// Bind the inbound on a port the kernel picks, so a concurrent quiet process cannot probe the
+    /// same fixed port and leave this test dialling somebody else's listener.
+    fn serve_ss2022_mux_inbound(inbound: &Json) -> u16 {
+        let mut wake = String::new();
+        assert!(
+            serve_shadowsocks_inbound_wake(
+                "127.0.0.1:0",
+                inbound,
+                true,
+                &std::collections::HashSet::new(),
+                None,
+                &mut wake,
+            ) > 0
+        );
+        wake.parse::<SocketAddr>()
+            .expect("the bound address")
+            .port()
+    }
+
     /// Shadowsocks 2022 has its own reply handshake; a mux session rides it on the raw carrier.
     #[test]
     fn shadowsocks2022_mux_carries_a_stream_through_one_session() {
@@ -73627,18 +73700,7 @@ mod tests {
             r#"{{"protocol": "shadowsocks", "settings": {{"password": "{password}", "method": "2022-blake3-aes-256-gcm"}}}}"#
         ))
         .expect("parses");
-        let port = trojan_mux_probe_port();
-        let address = format!("127.0.0.1:{port}");
-        assert!(
-            serve_shadowsocks_inbound(
-                &address,
-                &inbound,
-                true,
-                &std::collections::HashSet::new(),
-                None
-            ) > 0
-        );
-        wait_tcp(port, "ss2022 udp");
+        let port = serve_ss2022_mux_inbound(&inbound);
         let ss = ss2022_mux_out(port, Carrier::Raw(Chain::default()), &password);
         let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
         assert_udp_echo_association("ss2022 udp", &udp, move |socket| {
@@ -74755,6 +74817,109 @@ mod tests {
         assert_eq!(status, ferrox_core::mux::Status::Keep);
         assert_eq!(data, b"pong");
         echo6.join().expect("echo thread");
+    }
+
+    fn test_mux_udp_session(wire: MuxWire, routed: bool) -> UdpMux {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let (stop, stopped) = std::sync::mpsc::channel();
+        drop(stopped);
+        UdpMux {
+            socket: Arc::new(socket),
+            routed,
+            dual_stack: false,
+            order: Arc::new(Mutex::new(())),
+            frame: Mutex::new(Vec::new()),
+            dest: Mutex::new(Destination::Address("127.0.0.1:9".parse().expect("addr"))),
+            id: Arc::new(AtomicU16::new(7)),
+            done: Arc::new(AtomicBool::new(false)),
+            stop,
+            lane_stop: None,
+            wire,
+            _connection: None,
+        }
+    }
+
+    /// A reader that stops on an error no retry can heal owes the peer an End: the client opens a
+    /// fresh flow instead of sending datagrams into a socket that can never answer.
+    #[test]
+    fn a_dead_mux_udp_reader_ends_its_flow() {
+        let (mut client, server) = crate::reverse::loopback_pair().expect("pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let wire = MuxWire::Conn(Arc::new(Mutex::new(server)));
+        let session = test_mux_udp_session(wire, false);
+        let mut staging = Vec::new();
+        stop_mux_udp(&session, &mut staging);
+        let (id, status, _, _) = mux_test_recv_frame(&mut client);
+        assert_eq!((id, status), (7, ferrox_core::mux::Status::End));
+        assert!(
+            session
+                .send(
+                    &Destination::Address("127.0.0.1:9".parse().expect("addr")),
+                    b"late"
+                )
+                .is_err(),
+            "a retired flow never sends again"
+        );
+    }
+
+    /// A datagram the flow's socket can never deliver retires the flow with an End, so the client's
+    /// next retry is a New rather than a Keep on a dead association.
+    #[test]
+    fn a_failed_mux_udp_send_retires_the_flow() {
+        let (mut client, server) = crate::reverse::loopback_pair().expect("pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let wire = MuxWire::Conn(Arc::new(Mutex::new(server)));
+        let mut udp: UdpTable = HashMap::new();
+        udp.insert(7, Arc::new(test_mux_udp_session(wire.clone(), true)));
+        let mut global: UdpGlobal = HashMap::new();
+        let table: MuxTable = Arc::new(Mutex::new(MuxState {
+            flows: HashMap::new(),
+            done: false,
+        }));
+        let host = vec![b'a'; usize::from(u8::MAX) + 1];
+        let target = ferrox_core::mux::Target {
+            network: ferrox_core::mux::Network::Udp,
+            port: 53,
+            addr: ferrox_core::addr::Addr::Name(&host),
+        };
+        let keep = ferrox_core::mux::Incoming {
+            id: 7,
+            status: ferrox_core::mux::Status::Keep,
+            options: ferrox_core::mux::DATA,
+            target: Some(target),
+            global_id: None,
+            reflection: None,
+            data: Some(b"x"),
+        };
+        let dial: MuxDial = Arc::new(|_| None);
+        let udp_ok: MuxUdpOk = Arc::new(|_| true);
+        let mut staging = Vec::new();
+        let mut handles = Vec::new();
+        let mut out = MuxOut {
+            wire: &wire,
+            staging: &mut staging,
+            handles: &mut handles,
+            worker: None,
+        };
+        handle_mux_frame(
+            keep,
+            &table,
+            &mut udp,
+            &mut global,
+            &mut out,
+            &dial,
+            &udp_ok,
+            None,
+            false,
+            None,
+        );
+        let (id, status, _, _) = mux_test_recv_frame(&mut client);
+        assert_eq!((id, status), (7, ferrox_core::mux::Status::End));
+        assert!(udp.is_empty(), "the dead flow left the table");
     }
 
     #[test]
