@@ -1941,7 +1941,7 @@ fn send_credit_wait(conn: &mut QuicheConnection, sock: &Datagram, deadline: Inst
 }
 
 /// A send on a lane whose pump owns the socket: the caller never reads it, so a blocked send waits for the pump's ACK instead of stealing its datagram.
-fn stream_send_all_parked(
+pub(crate) fn stream_send_all_parked(
     shared: &Mutex<QuicheConnection>,
     sock: &Datagram,
     stream: u64,
@@ -2223,6 +2223,10 @@ pub(crate) fn rebind_path(
 ) -> Rebind {
     if !sock.rebindable() {
         return Rebind::Unsupported;
+    }
+    #[cfg(test)]
+    if take_rebind_retry() {
+        return Rebind::Retry;
     }
     let Ok(bound) = sock.local_addr() else {
         return Rebind::Retry;
@@ -2626,6 +2630,21 @@ type RebindPause = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
 thread_local! {
     static REBIND_PAUSE: std::cell::RefCell<Option<RebindPause>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static REBIND_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn retry_next_rebind() {
+    REBIND_RETRY.with(|retry| retry.set(true));
+}
+
+#[cfg(test)]
+fn take_rebind_retry() -> bool {
+    REBIND_RETRY.with(std::cell::Cell::take)
 }
 
 #[cfg(test)]

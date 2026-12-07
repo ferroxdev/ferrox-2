@@ -1,7 +1,7 @@
 use bytes::BufMut as _;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, ToSocketAddrs as _, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs as _, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -394,9 +394,13 @@ fn rebind_if_moved(session: &Session) -> bool {
             }
             session.migrated.store(true, Ordering::Release);
         }
-        crate::quic::Rebind::Same
-        | crate::quic::Rebind::Retry
-        | crate::quic::Rebind::Unsupported => {}
+        crate::quic::Rebind::Retry => {
+            // A route that is not ready yet must be retried next turn rather than recorded as moved.
+            let _ = session
+                .net
+                .compare_exchange(now, seen, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        crate::quic::Rebind::Same | crate::quic::Rebind::Unsupported => {}
         crate::quic::Rebind::Failed => {
             let _ = conn.close(false, 0, b"rebind");
             return false;
@@ -1287,26 +1291,31 @@ fn candidates(dial: &Dial) -> Vec<(Session, u64)> {
     let Ok(mut pool) = pool().lock() else {
         return Vec::new();
     };
-    let Some(entries) = pool.get_mut(&server_of(dial)) else {
-        return Vec::new();
-    };
+    let key = server_of(dial);
     let now = Instant::now();
-    entries.retain(|entry| {
-        let live = entry.next_stream / 4 < crate::quic::MAX_STREAMS
-            && now.saturating_duration_since(entry.used) < REUSE_WINDOW
-            && entry.session.shared.lock().is_ok_and(|conn| usable(&conn));
-        // A stale entry only leaves reuse eligibility: stopping its pump would strand a live flow.
-        live
+    let mut found = Vec::new();
+    pool.retain(|server, entries| {
+        entries.retain(|entry| {
+            let live = entry.next_stream / 4 < crate::quic::MAX_STREAMS
+                && now.saturating_duration_since(entry.used) < REUSE_WINDOW
+                && entry.session.shared.lock().is_ok_and(|conn| usable(&conn));
+            // A stale entry only leaves reuse eligibility: stopping its pump would strand a live flow.
+            live
+        });
+        if *server == key {
+            found = entries
+                .iter_mut()
+                .map(|entry| {
+                    let stream = entry.next_stream;
+                    entry.next_stream += 4;
+                    entry.used = now;
+                    (entry.session.clone(), stream)
+                })
+                .collect();
+        }
+        !entries.is_empty()
     });
-    entries
-        .iter_mut()
-        .map(|entry| {
-            let stream = entry.next_stream;
-            entry.next_stream += 4;
-            entry.used = now;
-            (entry.session.clone(), stream)
-        })
-        .collect()
+    found
 }
 
 fn evict(dial: &Dial, session: &Session) {
@@ -1578,9 +1587,11 @@ struct Inbound {
     cc_rx: u64,
 }
 
-/// One datagram association: the connected target socket the router relays through, the reassembly its inbound fragments run through, the last activity the idle reap watches, and the flag that tells its reader thread to end. A UDP socket cannot be shut down to wake a blocked read, so the reader polls on the timeout and watches the flag the reap sets.
+/// One datagram association: the target socket the router relays through, the reassembly its inbound fragments run through, the last activity the idle reap watches, and the flag that tells its reader thread to end. A UDP socket cannot be shut down to wake a blocked read, so the reader polls on the timeout and watches the flag the reap sets.
 struct UdpFlow {
     target: Arc<UdpSocket>,
+    /// The target is dual-stack, so an IPv4 destination must be sent as its mapped IPv6 form.
+    mapped: bool,
     defrag: Defrag,
     last: Instant,
     stop: Arc<AtomicBool>,
@@ -1738,14 +1749,14 @@ fn serve_masquerade_stream(
     let peer = peer.to_string();
     let mut reply = Vec::new();
     masq_bytes(masq, &request, Some(&peer), &mut reply);
-    let Ok(mut conn) = shared.lock() else {
-        return;
-    };
-    if conn.is_closed() {
-        return;
+    let deadline = Instant::now() + crate::quic::SEND_WAIT;
+    if !crate::quic::stream_send_all_parked(shared, sock, stream, &reply, true, deadline) {
+        let Ok(mut conn) = shared.lock() else {
+            return;
+        };
+        let _ = conn.stream_shutdown(stream, quiche::Shutdown::Write, 0);
+        crate::quic::flush_egress(&mut conn, sock);
     }
-    let _ = conn.stream_send(stream, &reply, true);
-    crate::quic::flush_egress(&mut conn, sock);
 }
 
 /// Reads a browser's HTTP/3 request off a stream the router has already begun: the bytes in `buf` first, then whatever still arrives. A request whose headers are whole and which declares no body returns at once, so a keep-alive stream the browser leaves open never blocks the cover; a body is drained only until its declared length or the stream's finish.
@@ -2363,25 +2374,74 @@ fn read_origin<R: Read>(stream: &mut R, head: &[u8]) -> Option<hysteria::OriginR
     parsed
 }
 
-/// Bring one datagram association up: resolve the address the client named, connect a target socket of the matching family, and hand a reader thread the same socket so its replies return over the lane. `None` when the address is unresolvable or no socket can be raised, and the datagram is then dropped.
+/// A target socket of either family: a dual-stack socket reaches both, and a platform without one falls back to the family the first destination named.
+fn bind_target(peer: SocketAddr) -> Option<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let dual = (|| {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        socket.set_only_v6(false).ok()?;
+        let address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+        socket.bind(&address.into()).ok()?;
+        Some(UdpSocket::from(socket))
+    })();
+    dual.or_else(|| {
+        UdpSocket::bind(if peer.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        })
+        .ok()
+    })
+}
+
+/// The longest text a socket address takes: a mixed IPv6 with a port is 48 bytes.
+const ADDR_ROOM: usize = 64;
+
+/// The address as the wire spells it, formatted into the caller's room so a reply's source costs no heap.
+fn address_of(addr: SocketAddr, room: &mut [u8; ADDR_ROOM]) -> Option<&str> {
+    let mut cursor = &mut room[..];
+    write!(cursor, "{addr}").ok()?;
+    let len = ADDR_ROOM - cursor.len();
+    std::str::from_utf8(&room[..len]).ok()
+}
+
+/// A dual-stack target spells an IPv4 peer as a mapped IPv6 address; send it back as IPv4 so the reply carries the destination the client named.
+fn target_addr(mapped: bool, peer: SocketAddr) -> SocketAddr {
+    if mapped && let SocketAddr::V4(v4) = peer {
+        return SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port());
+    }
+    peer
+}
+
+/// The reply's source with a dual-stack mapped IPv4 normalized back to IPv4.
+fn wire_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(addr, |ip| SocketAddr::new(IpAddr::V4(ip), v6.port())),
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// A datagram address as the wire spells it: a literal needs no resolver, and a hostname is looked up once for the message that names it.
+fn target_peer(address: &str) -> Option<SocketAddr> {
+    address
+        .parse()
+        .ok()
+        .or_else(|| address.to_socket_addrs().ok()?.next())
+}
+
+/// Bring one datagram association up over a target socket of either family, and hand a reader thread the same socket so its replies return over the lane. `None` when no socket can be raised, and the datagram is then dropped.
 fn open_udp(
     shared: &Arc<Mutex<QuicheConnection>>,
     sock: &Arc<crate::quic::Datagram>,
     session: u32,
-    address: &str,
+    peer: SocketAddr,
 ) -> Option<UdpFlow> {
-    let peer = address
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())?;
-    let bind = if peer.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let target = UdpSocket::bind(bind).ok()?;
-    target.connect(peer).ok()?;
+    let target = bind_target(peer)?;
     target.set_read_timeout(Some(UDP_POLL)).ok()?;
+    let mapped = target.local_addr().is_ok_and(|local| local.is_ipv6());
     let target = Arc::new(target);
     let stop = Arc::new(AtomicBool::new(false));
     let reader = std::thread::spawn({
@@ -2389,11 +2449,11 @@ fn open_udp(
         let sock = Arc::clone(sock);
         let target = Arc::clone(&target);
         let stop = Arc::clone(&stop);
-        let address = address.to_owned();
-        move || udp_reader(&shared, &sock, &target, &stop, session, &address)
+        move || udp_reader(&shared, &sock, &target, &stop, session)
     });
     Some(UdpFlow {
         target,
+        mapped,
         defrag: Defrag::new(),
         last: Instant::now(),
         stop,
@@ -2408,15 +2468,15 @@ fn udp_reader(
     target: &Arc<UdpSocket>,
     stop: &AtomicBool,
     session: u32,
-    address: &str,
 ) {
     // One buffer for a whole target reply and one for the wire, both kept at capacity across the association's life so a steady relay never reallocates; the fragments view `buf`, so they are rebuilt each read rather than carried.
     let mut buf = vec![0u8; UDP_TARGET_BUF];
     let mut wire = Vec::new();
     let mut packet = 0u16;
+    let mut address_room = [0u8; ADDR_ROOM];
     loop {
-        let n = match target.recv(&mut buf) {
-            Ok(n) => n,
+        let (n, from) = match target.recv_from(&mut buf) {
+            Ok(found) => found,
             Err(ref error)
                 if matches!(
                     error.kind(),
@@ -2429,7 +2489,10 @@ fn udp_reader(
                 }
                 continue;
             }
-            Err(_) => break,
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
         };
         if stop.load(Ordering::Relaxed) {
             break;
@@ -2437,11 +2500,14 @@ fn udp_reader(
         let Ok(mut conn) = shared.lock() else {
             break;
         };
-        if conn.is_closed() {
+        if !reply_allowed(stop, &conn) {
             break;
         }
         let Some(max) = conn.dgram_max_writable_len() else {
             break;
+        };
+        let Some(address) = address_of(wire_addr(from), &mut address_room) else {
+            continue;
         };
         packet = packet.wrapping_add(1);
         let message = UdpMessage {
@@ -2642,6 +2708,20 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
     }
 }
 
+/// An association is reusable only while its reader is still there and no retirement flag has been set.
+fn association_live(flow: &UdpFlow) -> bool {
+    !flow.stop.load(Ordering::Relaxed)
+        && !flow
+            .reader
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+}
+
+/// A reply may leave only while the association is still wanted and its connection is open.
+fn reply_allowed(stop: &AtomicBool, conn: &QuicheConnection) -> bool {
+    !stop.load(Ordering::Relaxed) && !conn.is_closed()
+}
+
 /// Fold every datagram that arrived on this connection into its session's reassembly and relay the whole messages to their target sockets, raising an association on a session's first datagram. A datagram before auth is not for the lane yet, and a reassembly that rejects a forged fragment retires its session.
 fn relay_datagrams(
     inbound: &mut Inbound,
@@ -2661,6 +2741,16 @@ fn relay_datagrams(
             continue;
         };
         let session = message.session;
+        let stopped = inbound
+            .udp
+            .get(&session)
+            .is_some_and(|flow| !association_live(flow));
+        if stopped && let Some(mut old) = inbound.udp.remove(&session) {
+            old.stop.store(true, Ordering::Relaxed);
+            if let Some(reader) = old.reader.take() {
+                retired.push(reader);
+            }
+        }
         let full = inbound.udp.len() >= MAX_UDP_ASSOCIATIONS;
         let flow = match inbound.udp.entry(session) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -2668,7 +2758,10 @@ fn relay_datagrams(
                 if full {
                     continue;
                 }
-                let Some(opened) = open_udp(shared, sock, session, message.address) else {
+                let Some(peer) = target_peer(message.address) else {
+                    continue;
+                };
+                let Some(opened) = open_udp(shared, sock, session, peer) else {
                     continue;
                 };
                 vacant.insert(opened)
@@ -2678,8 +2771,10 @@ fn relay_datagrams(
         flow.last = now;
         let forged = whole.is_err();
         match whole {
-            Ok(Some((_address, payload))) => {
-                let _ = flow.target.send(payload);
+            Ok(Some((address, payload))) => {
+                if let Some(peer) = target_peer(address) {
+                    let _ = flow.target.send_to(payload, target_addr(flow.mapped, peer));
+                }
             }
             Ok(None) => {}
             Err(_) => flow.stop.store(true, Ordering::Relaxed),
@@ -4032,6 +4127,455 @@ mod tests {
         (client, server, client_addr, server_addr)
     }
 
+    struct SocketLane {
+        sock: crate::quic::Datagram,
+        addr: SocketAddr,
+        conn: QuicheConnection,
+    }
+
+    /// One lane's sweep: flush what it wrote, then hand every queued packet to its peer.
+    fn sweep(
+        from: &mut QuicheConnection,
+        from_sock: &crate::quic::Datagram,
+        to: &mut QuicheConnection,
+        to_sock: &crate::quic::Datagram,
+        to_addr: SocketAddr,
+    ) {
+        crate::quic::flush_egress(from, from_sock);
+        let _ = to_sock.set_read_timeout(Some(Duration::from_millis(10)));
+        let mut room = [0u8; MAX_DATAGRAM];
+        while let Ok((n, peer)) = to_sock.recv_from(&mut room) {
+            let _ = to.recv(
+                &mut room[..n],
+                quiche::RecvInfo {
+                    from: peer,
+                    to: to_addr,
+                },
+            );
+        }
+    }
+
+    /// A datagram lane over real loopback sockets, so a relay's own `flush_egress` lands where the
+    /// other end can read it rather than in a socket no test owns.
+    fn socket_pair(tweak: impl FnOnce(&mut quiche::Config)) -> (SocketLane, SocketLane) {
+        let mut server_config = server_template(&hysteria::Config::default());
+        let mut client_config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        crate::quic::tune_transport(&mut client_config);
+        client_config.verify_peer(false);
+        client_config
+            .set_application_protos(&[crate::quic::ALPN])
+            .expect("negotiates");
+        client_config.enable_dgram(true, 1024, 1024);
+        tweak(&mut client_config);
+        let server_sock =
+            crate::quic::Datagram::plain(std::net::UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        let server_addr = server_sock.local_addr().expect("addr");
+        let client_sock =
+            crate::quic::Datagram::plain(std::net::UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        let client_addr = client_sock.local_addr().expect("addr");
+        let client_cid = [3u8; SCID_LEN];
+        let server_cid = [4u8; SCID_LEN];
+        let client = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            None,
+            &quiche::ConnectionId::from_ref(&client_cid),
+            client_addr,
+            server_addr,
+            &mut client_config,
+        )
+        .expect("connects");
+        let server = quiche::accept_with_buf_factory::<crate::quic::BytesBufFactory>(
+            &quiche::ConnectionId::from_ref(&server_cid),
+            None,
+            server_addr,
+            client_addr,
+            &mut server_config,
+        )
+        .expect("accepts");
+        let mut client = SocketLane {
+            sock: client_sock,
+            addr: client_addr,
+            conn: client,
+        };
+        let mut server = SocketLane {
+            sock: server_sock,
+            addr: server_addr,
+            conn: server,
+        };
+        for _ in 0..64 {
+            sweep(
+                &mut client.conn,
+                &client.sock,
+                &mut server.conn,
+                &server.sock,
+                server.addr,
+            );
+            sweep(
+                &mut server.conn,
+                &server.sock,
+                &mut client.conn,
+                &client.sock,
+                client.addr,
+            );
+            if client.conn.is_established() && server.conn.is_established() {
+                break;
+            }
+        }
+        assert!(client.conn.is_established() && server.conn.is_established());
+        (client, server)
+    }
+
+    fn inbound(shared: &Arc<Mutex<QuicheConnection>>) -> Inbound {
+        Inbound {
+            conn: Arc::clone(shared),
+            client_cid: vec![5u8; 8],
+            initial_dcid: vec![6u8; 8],
+            source_ids: Vec::new(),
+            standing: Standing::Authed,
+            settings_sent: true,
+            settings_done: true,
+            auth_buf: Vec::new(),
+            auth_fin: false,
+            wakes: Driver::new(),
+            udp: HashMap::new(),
+            cc_rx: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relay_one(
+        client: &mut SocketLane,
+        shared: &Arc<Mutex<QuicheConnection>>,
+        sock: &Arc<crate::quic::Datagram>,
+        server_addr: SocketAddr,
+        inbound: &mut Inbound,
+        retired: &mut Vec<std::thread::JoinHandle<()>>,
+        session: u32,
+        destination: &str,
+        payload: &[u8],
+    ) {
+        let mut wire = Vec::new();
+        hysteria::encode_udp(
+            &UdpMessage {
+                session,
+                packet: 0,
+                frag: 0,
+                frags: 1,
+                address: destination,
+                payload,
+            },
+            &mut wire,
+        )
+        .expect("encodes");
+        client.conn.dgram_send(&wire).expect("queues");
+        {
+            let mut conn = shared.lock().expect("locks");
+            sweep(&mut client.conn, &client.sock, &mut conn, sock, server_addr);
+            relay_datagrams(inbound, sock, shared, &mut conn, retired);
+        }
+    }
+
+    fn stop_flows(inbound: &mut Inbound, retired: Vec<std::thread::JoinHandle<()>>) {
+        for (_, mut flow) in inbound.udp.drain() {
+            flow.stop.store(true, Ordering::Relaxed);
+            if let Some(reader) = flow.reader.take() {
+                let _ = reader.join();
+            }
+        }
+        for reader in retired {
+            let _ = reader.join();
+        }
+    }
+
+    #[test]
+    fn a_datagram_goes_to_the_address_in_its_own_header() {
+        // One association may name two destinations; the second must not reuse the first's connected socket.
+        let (mut client, server) = socket_pair(|_| {});
+        let server_addr = server.addr;
+        let shared = Arc::new(Mutex::new(server.conn));
+        let sock = Arc::new(server.sock);
+        let mut inbound = inbound(&shared);
+        let mut retired = Vec::new();
+        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("arms");
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("arms");
+        let first_addr = first.local_addr().expect("addr").to_string();
+        let second_addr = second.local_addr().expect("addr").to_string();
+        relay_one(
+            &mut client,
+            &shared,
+            &sock,
+            server_addr,
+            &mut inbound,
+            &mut retired,
+            7,
+            &first_addr,
+            b"first",
+        );
+        let mut room = [0u8; 64];
+        let (n, _) = first.recv_from(&mut room).expect("the first destination");
+        assert_eq!(&room[..n], b"first");
+        relay_one(
+            &mut client,
+            &shared,
+            &sock,
+            server_addr,
+            &mut inbound,
+            &mut retired,
+            7,
+            &second_addr,
+            b"second",
+        );
+        let (n, _) = second
+            .recv_from(&mut room)
+            .expect("the second destination, not the first");
+        assert_eq!(&room[..n], b"second");
+        first
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("arms");
+        assert!(
+            first.recv_from(&mut room).is_err(),
+            "the first destination receives no copy of the second message"
+        );
+        stop_flows(&mut inbound, retired);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_finished_reader_retires_its_association() {
+        // A reader that saw its stop flag leaves a dead association; the next datagram must raise a new socket, not reuse the stopped one.
+        let (mut client, server) = socket_pair(|_| {});
+        let server_addr = server.addr;
+        let shared = Arc::new(Mutex::new(server.conn));
+        let sock = Arc::new(server.sock);
+        let mut inbound = inbound(&shared);
+        let mut retired = Vec::new();
+        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("arms");
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("arms");
+        let first_addr = first.local_addr().expect("addr").to_string();
+        let second_addr = second.local_addr().expect("addr").to_string();
+        relay_one(
+            &mut client,
+            &shared,
+            &sock,
+            server_addr,
+            &mut inbound,
+            &mut retired,
+            9,
+            &first_addr,
+            b"first",
+        );
+        let mut room = [0u8; 64];
+        first.recv_from(&mut room).expect("the first destination");
+        inbound
+            .udp
+            .get(&9)
+            .expect("an association")
+            .stop
+            .store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !inbound
+                .udp
+                .get(&9)
+                .and_then(|flow| flow.reader.as_ref())
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            inbound
+                .udp
+                .get(&9)
+                .and_then(|flow| flow.reader.as_ref())
+                .is_some_and(std::thread::JoinHandle::is_finished),
+            "the stopped reader ended"
+        );
+        relay_one(
+            &mut client,
+            &shared,
+            &sock,
+            server_addr,
+            &mut inbound,
+            &mut retired,
+            9,
+            &second_addr,
+            b"second",
+        );
+        assert!(
+            inbound
+                .udp
+                .get(&9)
+                .is_some_and(|flow| !flow.stop.load(Ordering::Relaxed)),
+            "the stopped association was replaced"
+        );
+        second
+            .recv_from(&mut room)
+            .expect("the replacement association reached the new destination");
+        stop_flows(&mut inbound, retired);
+    }
+
+    #[test]
+    fn a_reply_cannot_leave_after_the_association_stops() {
+        // The stop flag can turn while the reader waits for the connection lock; the reply must not be sent after it does.
+        let (mut client, server) = socket_pair(|_| {});
+        let shared = Arc::new(Mutex::new(server.conn));
+        let sock = Arc::new(server.sock);
+        let target = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        target
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("arms");
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target_addr = target.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let guard = shared.lock().expect("locks");
+        sender.send_to(b"late", target_addr).expect("sends");
+        let reader = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            let sock = Arc::clone(&sock);
+            let target = Arc::clone(&target);
+            let stop = Arc::clone(&stop);
+            move || udp_reader(&shared, &sock, &target, &stop, 11)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
+        drop(guard);
+        reader.join().expect("the reader ends");
+        {
+            let mut conn = shared.lock().expect("locks");
+            sweep(
+                &mut conn,
+                &sock,
+                &mut client.conn,
+                &client.sock,
+                client.addr,
+            );
+        }
+        assert!(
+            client.conn.dgram_recv_buf().is_err(),
+            "the reply queued behind the lock was dropped"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_cover_response_resumes_after_a_short_write() {
+        // A body larger than the peer's stream window must park and resume, not stop at the first short send.
+        let (mut client, server) = socket_pair(|config| {
+            config.set_initial_max_stream_data_bidi_local(128);
+            config.set_initial_max_stream_data_bidi_remote(128);
+        });
+        let shared = Arc::new(Mutex::new(server.conn));
+        let sock = Arc::new(server.sock);
+        let server_addr = server.addr;
+        let client_addr = client.addr;
+        let mut block = Vec::new();
+        ferrox_core::foxy::hpack::qpack_literal_many(
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "cover.test"),
+                (":path", "/"),
+            ],
+            &mut block,
+        );
+        let mut seed = Vec::new();
+        frames::quic_varint(&mut seed, frames::H3_HEADERS);
+        frames::quic_varint(&mut seed, block.len() as u64);
+        seed.extend_from_slice(&block);
+        let request = assemble_request(&seed).expect("the request");
+        let masq = Masquerade::Response {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![b'x'; 4096],
+        };
+        let mut expected = Vec::new();
+        masq_bytes(
+            &masq,
+            &request,
+            Some(&client_addr.to_string()),
+            &mut expected,
+        );
+        client
+            .conn
+            .stream_send(AUTH_STREAM, b"x", false)
+            .expect("opens the stream");
+        {
+            let mut conn = shared.lock().expect("locks");
+            sweep(
+                &mut client.conn,
+                &client.sock,
+                &mut conn,
+                &sock,
+                server_addr,
+            );
+        }
+        let serve = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            let sock = Arc::clone(&sock);
+            let masq = masq.clone();
+            move || {
+                serve_masquerade_stream(
+                    &shared,
+                    &sock,
+                    AUTH_STREAM,
+                    seed,
+                    true,
+                    client_addr,
+                    &masq,
+                );
+            }
+        });
+        let mut got = Vec::new();
+        let mut room = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            {
+                let mut conn = shared.lock().expect("locks");
+                sweep(
+                    &mut conn,
+                    &sock,
+                    &mut client.conn,
+                    &client.sock,
+                    client_addr,
+                );
+            }
+            loop {
+                match client.conn.stream_recv(AUTH_STREAM, &mut room) {
+                    Ok((n, _)) => got.extend_from_slice(&room[..n]),
+                    Err(quiche::Error::Done) => break,
+                    Err(error) => panic!("reads the cover reply: {error:?}"),
+                }
+            }
+            if got.len() >= expected.len() {
+                break;
+            }
+            {
+                let mut conn = shared.lock().expect("locks");
+                sweep(
+                    &mut client.conn,
+                    &client.sock,
+                    &mut conn,
+                    &sock,
+                    server_addr,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        serve.join().expect("the cover worker ends");
+        assert_eq!(got, expected, "the whole response crossed the short window");
+    }
+
     /// A hop-by-hop name is matched where it sits, in any spelling: the lowercase copy it replaced
     /// allocated a `String` per header line. The counting allocator's `allocs` is the witness.
     #[test]
@@ -4216,6 +4760,7 @@ mod tests {
                 1,
                 UdpFlow {
                     target: Arc::new(target),
+                    mapped: false,
                     defrag: Defrag::new(),
                     last: Instant::now()
                         .checked_sub(Duration::from_secs(6))
@@ -4508,6 +5053,147 @@ mod tests {
             send_wake: None,
             keep_alive: None,
         }
+    }
+
+    #[test]
+    fn a_retry_keeps_the_route_generation_pending() {
+        // A retry names a route that is not ready; recording it as moved would skip the next attempt.
+        let mut session = idle_session();
+        session.peer = Some("0.0.0.0:0".parse().expect("addr"));
+        let now = crate::quic::network_generation();
+        let seen = now.wrapping_sub(1);
+        session.net.store(seen, Ordering::Relaxed);
+        crate::quic::retry_next_rebind();
+        assert!(rebind_if_moved(&session));
+        assert_eq!(
+            session.net.load(Ordering::Relaxed),
+            seen,
+            "a retry keeps the generation pending for the next turn"
+        );
+    }
+
+    #[test]
+    fn a_dial_sweeps_idle_entries_under_every_pool_key() {
+        // A client that moves to a new endpoint must not leave the old bucket alive forever.
+        let dial = |port| Dial {
+            host: "sweep.invalid".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: hysteria::Config {
+                version: 2,
+                auth: "a".to_owned(),
+                ..hysteria::Config::default()
+            },
+            roots: None,
+        };
+        let stale = server_of(&dial(65001));
+        let target = server_of(&dial(65002));
+        {
+            let mut pool = pool().lock().expect("pool");
+            pool.entry(stale.clone()).or_default().push(Pooled {
+                session: idle_session(),
+                next_stream: 4,
+                used: Instant::now()
+                    .checked_sub(REUSE_WINDOW + Duration::from_secs(1))
+                    .expect("stale"),
+            });
+        }
+        let _ = candidates(&dial(65002));
+        let pool = pool().lock().expect("pool");
+        assert!(
+            !pool.contains_key(&stale),
+            "a dial under another key reaped the stale entry"
+        );
+        assert!(
+            !pool.contains_key(&target),
+            "the dial's own empty bucket was removed"
+        );
+    }
+
+    #[test]
+    fn one_target_socket_reaches_each_datagram_destination() {
+        let first = UdpSocket::bind("127.0.0.1:0").expect("binds the first target");
+        let second = UdpSocket::bind("127.0.0.1:0").expect("binds the second target");
+        let target = bind_target(first.local_addr().expect("addr")).expect("binds one lane socket");
+        let mapped = target.local_addr().is_ok_and(|local| local.is_ipv6());
+        for (peer, payload) in [
+            (first.local_addr().expect("addr"), b"first".as_slice()),
+            (second.local_addr().expect("addr"), b"second".as_slice()),
+        ] {
+            target
+                .send_to(payload, target_addr(mapped, peer))
+                .expect("sends to the message's own destination");
+        }
+        for (socket, payload) in [(first, b"first".as_slice()), (second, b"second".as_slice())] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("timeout");
+            let mut room = [0u8; 16];
+            let (n, from) = socket
+                .recv_from(&mut room)
+                .expect("receives its own datagram");
+            assert_eq!(&room[..n], payload);
+            assert_eq!(
+                wire_addr(from).ip(),
+                socket.local_addr().expect("addr").ip()
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_or_finished_association_is_not_live() {
+        let target = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        let stop = Arc::new(AtomicBool::new(true));
+        let stopped = UdpFlow {
+            target: Arc::clone(&target),
+            mapped: false,
+            defrag: Defrag::new(),
+            last: Instant::now(),
+            stop,
+            reader: None,
+        };
+        assert!(
+            !association_live(&stopped),
+            "a stopped association is replaced"
+        );
+        let reader = std::thread::spawn(|| {});
+        while !reader.is_finished() {
+            std::thread::yield_now();
+        }
+        let finished = UdpFlow {
+            target: Arc::clone(&target),
+            mapped: false,
+            defrag: Defrag::new(),
+            last: Instant::now(),
+            stop: Arc::new(AtomicBool::new(false)),
+            reader: Some(reader),
+        };
+        assert!(
+            !association_live(&finished),
+            "a reader that exited is replaced"
+        );
+        let fresh = UdpFlow {
+            target,
+            mapped: false,
+            defrag: Defrag::new(),
+            last: Instant::now(),
+            stop: Arc::new(AtomicBool::new(false)),
+            reader: None,
+        };
+        assert!(association_live(&fresh), "an open association stays");
+    }
+
+    #[test]
+    fn a_reply_needs_both_a_live_stop_flag_and_an_open_connection() {
+        let session = idle_session();
+        let conn = session.shared.lock().expect("conn");
+        let open = AtomicBool::new(false);
+        assert!(reply_allowed(&open, &conn), "an open connection may reply");
+        let stopped = AtomicBool::new(true);
+        assert!(
+            !reply_allowed(&stopped, &conn),
+            "a stop read after the lock is still a stop"
+        );
     }
 
     #[test]

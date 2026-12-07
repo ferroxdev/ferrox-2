@@ -289,24 +289,28 @@ fn candidates(key: &Server) -> Vec<(Session, u64)> {
     let Ok(mut pool) = pool().lock() else {
         return Vec::new();
     };
-    let Some(entries) = pool.get_mut(key) else {
-        return Vec::new();
-    };
     let now = Instant::now();
-    entries.retain(|entry| {
-        entry.next_stream / 4 < crate::quic::MAX_STREAMS
-            && now.saturating_duration_since(entry.used) < REUSE_WINDOW
-            && entry.session.shared.lock().is_ok_and(|conn| usable(&conn))
+    let mut found = Vec::new();
+    pool.retain(|server, entries| {
+        entries.retain(|entry| {
+            entry.next_stream / 4 < crate::quic::MAX_STREAMS
+                && now.saturating_duration_since(entry.used) < REUSE_WINDOW
+                && entry.session.shared.lock().is_ok_and(|conn| usable(&conn))
+        });
+        if server == key {
+            found = entries
+                .iter_mut()
+                .map(|entry| {
+                    let stream = entry.next_stream;
+                    entry.next_stream += 4;
+                    entry.used = now;
+                    (entry.session.clone(), stream)
+                })
+                .collect();
+        }
+        !entries.is_empty()
     });
-    entries
-        .iter_mut()
-        .map(|entry| {
-            let stream = entry.next_stream;
-            entry.next_stream += 4;
-            entry.used = now;
-            (entry.session.clone(), stream)
-        })
-        .collect()
+    found
 }
 
 fn evict(key: &Server, session: &Session) {
@@ -1870,6 +1874,77 @@ fn route_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_session() -> Session {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("configures");
+        config
+            .set_application_protos(&[crate::quic::ALPN])
+            .expect("negotiates");
+        let scid = [7u8; SCID_LEN];
+        let cid = quiche::ConnectionId::from_ref(&scid);
+        let local = "127.0.0.1:0".parse().expect("addr");
+        let peer = "127.0.0.1:1".parse().expect("addr");
+        let conn = quiche::connect_with_buffer_factory::<crate::quic::BytesBufFactory>(
+            None,
+            &cid,
+            local,
+            peer,
+            &mut config,
+        )
+        .expect("connects");
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
+        Session {
+            shared: Arc::new(Mutex::new(conn)),
+            sock: Arc::new(crate::quic::Datagram::plain(sock)),
+            local,
+            local_now: Arc::new(Mutex::new(local)),
+            peer: None,
+            net: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::quic::network_generation(),
+            )),
+            migrated: Arc::default(),
+            udp_supported: false,
+            driver: None,
+            send_wake: None,
+            keep_alive: None,
+        }
+    }
+
+    #[test]
+    fn a_dial_sweeps_idle_entries_under_every_pool_key() {
+        let dial = |port| Dial {
+            host: "sweep.invalid".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            port,
+            config: ferrox_core::hysteria::Config {
+                auth: "a".to_owned(),
+                ..ferrox_core::hysteria::Config::default()
+            },
+            roots: None,
+        };
+        let stale = server_of(&dial(65011));
+        let target = server_of(&dial(65012));
+        {
+            let mut pool = pool().lock().expect("pool");
+            pool.entry(stale.clone()).or_default().push(Pooled {
+                session: idle_session(),
+                next_stream: 4,
+                used: Instant::now()
+                    .checked_sub(REUSE_WINDOW + Duration::from_secs(1))
+                    .expect("stale"),
+            });
+        }
+        let _ = candidates(&target);
+        let pool = pool().lock().expect("pool");
+        assert!(
+            !pool.contains_key(&stale),
+            "a dial under another key reaped the stale entry"
+        );
+        assert!(
+            !pool.contains_key(&target),
+            "the dial's own empty bucket was removed"
+        );
+    }
 
     #[test]
     fn a_refused_hello_does_not_leave_the_inbound_authenticated() {
