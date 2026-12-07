@@ -622,9 +622,9 @@ mod tests {
         let secret: Vec<u8> = (0..32).collect();
         let all = shares(&secret, 2);
         assert_eq!(combine(&all), secret);
-        assert_ne!(combine(&[all[0].clone(), all[2].clone(), None]), secret);
+        assert_ne!(combine(&[all[0].clone(), None, all[2].clone()]), secret);
         let all = shares(&secret, 1);
-        assert_eq!(combine(&[all[0].clone(), all[1].clone(), None]), secret);
+        assert_eq!(combine(&[all[0].clone(), None, all[2].clone()]), secret);
     }
 
     #[cfg(unix)]
