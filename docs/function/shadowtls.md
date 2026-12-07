@@ -1,0 +1,53 @@
+# ShadowTLS
+
+ShadowTLS v1–v3 is a TLS handshake used as camouflage, followed by a record layer that proves the password. Both roles are served. A `protocol: shadowtls` inbound parses `settings.version`, `settings.password`, `settings.users`, `settings.handshake`, `settings.handshake_for_server_name`, `settings.wildcard_sni`, `settings.strict_mode` and `settings.detour`; an outbound reads the first `settings.servers` entry or the flat settings, and its TLS block is either the sing-box `tls` object or xray's `streamSettings.security: "tls"`.
+
+The outbound is a transport hop, not a target connector: it ignores the destination, returns the decrypted tunnel, and is useful as a `dialerProxy` or `detour` for another outbound. Used as the default outbound it would forward raw tunnel bytes. UDP is not carried, so the protocol advertises TCP only and `udp_lane_supported` is false. A server needs `detour` to name a served inbound: the inner stream is relayed to that inbound's `listen`/`port`, because this tree has no in-process inbound injection seam. The handshake edge is a separate `handshake` object, and `handshake.detour` names an outbound that the handshake dial is carried through.
+
+## Versions
+
+- **v1** dials a TLS 1.2-shaped handshake, then relays raw records. The server forwards the client's records until it sees ChangeCipherSpec followed by the first post-CCS record.
+- **v2** hashes every server-to-client handshake byte with `HMAC-SHA1(password)`. The client prefixes its first application record with the first eight bytes of that hash; the server accepts the current or previous snapshot because the client may not have read a late ticket, and falls back to the handshake edge after a third unmatched application record. Post-handshake payloads stay wrapped in TLS application-data records.
+- **v3** puts 28 random bytes and a 4-byte `HMAC-SHA1(password)` over the ClientHello (with the last four session-ID bytes zeroed) into a 32-byte session ID. The server verifies that value against `users`, extracts SNI, and chooses `handshake_for_server_name` or the default handshake. During the handshake, server application records are `4-byte HMAC || XOR(payload)`, seeded by `password || serverRandom`; the XOR key is `SHA256(password || serverRandom)`. After the handshake, both directions carry `4-byte HMAC || payload`, the client-to-server chain is seeded with `b"C"`, the server-to-client chain with `b"S"`, and each chain includes the payload and its tag. The client ignores one early record that matches the bare-`serverRandom` chain, which is `hmacIgnore`.
+- **strict mode** refuses a non-TLS-1.3 ServerHello for v3 and falls back to raw relay. Without strict mode, v3 continues over TLS 1.2. An invalid client authentication, a missing ServerHello random, or a strict refusal relays raw bytes to the configured handshake edge.
+- **wildcard SNI** is `off`, `authed` or `all`. `authed` uses the client's SNI for the handshake edge only after authentication; `all` also uses it for the unauthenticated fallback; `off` always uses the configured handshake server.
+
+## Data path
+
+```mermaid
+graph TD
+    C["client TLS record"] --> P["patch v3 ClientHello<br/>session ID = 28 random + HMAC-SHA1"]
+    P --> T["shaped TLS connect<br/>to the handshake edge"]
+    T --> H{"v3 authenticated?"}
+    H -- no --> R["raw relay<br/>to handshake edge"]
+    H -- yes --> X["inner record reader<br/>HMAC + optional XOR"]
+    X --> D["detour inbound<br/>listen / port"]
+    D --> Y["inner record writer<br/>HMAC chain"]
+    Y --> C
+```
+
+## Measured
+
+<!-- counts:begin -->
+| key | value | checked by |
+| --- | --- | --- |
+| ops-retired-instructions | UNBLESSED | scripts/count-ops.sh |
+| syscalls-per-connect | UNBLESSED | scripts/count-ops.sh |
+| payload-copies-per-record | UNBLESSED | scripts/count-ops.sh |
+| nanoseconds-per-record | UNBLESSED | .github/workflows/bench.yml |
+<!-- counts:end -->
+
+## What was removed
+
+ShadowTLS is new here, so there is no earlier ShadowTLS path to remove. Against sing-box's `protocol/shadowtls/` and the pinned `sing-shadowtls` module, this is a rewrite: one `Reader`/`Writer` pair carries both roles, the TLS handshake is the existing shaped client instead of a second TLS stack, and the v3 ClientHello is patched in the record already being written instead of rebuilt as a second hello. The v2 snapshot is the counter the hash reader already keeps, not a reconstructed test value. The inner relay reuses the same record codec for client and server.
+
+What was not removed: every mode still runs the TLS handshake, every v3 record still pays one HMAC over its payload, the handshake records still XOR the payload, v1 still forwards records unchanged, and the listener detour still uses a loopback TCP hop to the named inbound. The handshake detour owns an outbound dial through the route table rather than bypassing it. No operation, syscall, copy or duration has been blessed yet; the four rows above stay `UNBLESSED` until `scripts/count-ops.sh`, `bench.yml` or a named test measures them.
+
+## Time
+
+No CI benchmark has measured ShadowTLS, so `nanoseconds-per-record` is `UNBLESSED` and no local duration is quoted.
+
+<!-- scope:begin -->
+- paths: crates/ferrox-app/src/shadowtls.rs
+- symbols: shadowtls
+<!-- scope:end -->
