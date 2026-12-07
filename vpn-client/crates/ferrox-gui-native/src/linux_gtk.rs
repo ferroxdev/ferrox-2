@@ -491,7 +491,7 @@ fn build_ui(app: &Application, state: &Shared) {
     window.present();
 }
 
-fn drain_and_refresh(state: &Shared, widgets: &Widgets) {
+fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
     let mut shutdown = false;
     {
         let mut state = state.borrow_mut();
@@ -888,7 +888,6 @@ fn profiles_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Profil
         });
     }
     {
-        let state = Rc::clone(state);
         let import_text = import_text.clone();
         paste_btn.connect_clicked(move |_| {
             let import_text = import_text.clone();
@@ -1652,7 +1651,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         mode_combo.connect_changed(move |combo| {
-            let mut state = state.borrow_mut();
+            let state = state.borrow_mut();
             if state.syncing {
                 return;
             }
@@ -1703,7 +1702,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         sysproxy_sw.connect_active_notify(move |sw| {
-            let mut state = state.borrow_mut();
+            let state = state.borrow_mut();
             if !state.syncing {
                 state.send(Command::SetSystemProxy(sw.is_active()));
             }
@@ -1712,7 +1711,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         tun_sw.connect_active_notify(move |sw| {
-            let mut state = state.borrow_mut();
+            let state = state.borrow_mut();
             if !state.syncing {
                 state.send(Command::SetTun(sw.is_active()));
             }
@@ -1776,7 +1775,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         language_combo.connect_changed(move |combo| {
-            let mut state = state.borrow_mut();
+            let state = state.borrow_mut();
             if !state.syncing {
                 state.send(Command::SetLanguage(language_from_index(combo.active())));
             }
@@ -1785,7 +1784,7 @@ fn settings_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, Settin
     {
         let state = Rc::clone(state);
         theme_combo.connect_changed(move |combo| {
-            let mut state = state.borrow_mut();
+            let state = state.borrow_mut();
             if state.syncing {
                 return;
             }
@@ -2047,7 +2046,7 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
         .set_text(&format!("Current: {}", settings.lane.kind.label()));
 }
 
-fn refresh_widgets(shared: &Shared, widgets: &Widgets) {
+fn refresh_widgets(shared: &Shared, widgets: &Rc<Widgets>) {
     let mut state = shared.borrow_mut();
     if state.settings_dirty {
         state.syncing = true;
@@ -2192,7 +2191,7 @@ fn rebuild_recent(state: &GuiState, widgets: &Widgets) {
     }
 }
 
-fn rebuild_profiles(shared: &Shared, widgets: &Widgets) {
+fn rebuild_profiles(shared: &Shared, widgets: &Rc<Widgets>) {
     clear_list(&widgets.profiles_list);
     let (visible, count_text, selected_id) = {
         let state = shared.borrow();
@@ -2213,7 +2212,7 @@ fn rebuild_profiles(shared: &Shared, widgets: &Widgets) {
         )
     };
     widgets.profiles_count.set_text(&count_text);
-    let parent = widgets.window.upgrade();
+
     for profile in visible {
         let row_box = GtkBox::new(Orientation::Vertical, 4);
         let top = GtkBox::new(Orientation::Horizontal, 8);
@@ -2283,6 +2282,7 @@ fn rebuild_profiles(shared: &Shared, widgets: &Widgets) {
         {
             let shared = Rc::clone(shared);
             let profile = profile.clone();
+            let widgets = Rc::clone(widgets);
             qr.connect_clicked(move |_| {
                 if let Some(parent) = widgets.window.upgrade() {
                     open_qr_window(&shared, &parent, &profile);
@@ -2294,6 +2294,7 @@ fn rebuild_profiles(shared: &Shared, widgets: &Widgets) {
         {
             let shared = Rc::clone(shared);
             let profile = profile.clone();
+            let widgets = Rc::clone(widgets);
             edit.connect_clicked(move |_| {
                 if let Some(parent) = widgets.window.upgrade() {
                     open_edit_profile(&shared, &parent, &profile);
@@ -2308,7 +2309,7 @@ fn rebuild_profiles(shared: &Shared, widgets: &Widgets) {
     }
 }
 
-fn rebuild_subscriptions(shared: &Shared, widgets: &Widgets) {
+fn rebuild_subscriptions(shared: &Shared, widgets: &Rc<Widgets>) {
     clear_list(&widgets.subs_list);
     let subs = shared.borrow().subscriptions.clone();
     for sub in subs {
@@ -2347,6 +2348,7 @@ fn rebuild_subscriptions(shared: &Shared, widgets: &Widgets) {
         {
             let shared = Rc::clone(shared);
             let sub = sub.clone();
+            let widgets = Rc::clone(widgets);
             edit.connect_clicked(move |_| {
                 if let Some(parent) = widgets.window.upgrade() {
                     open_sub_edit(&shared, &parent, &sub);
