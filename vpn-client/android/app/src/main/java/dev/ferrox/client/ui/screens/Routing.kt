@@ -16,7 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AltRoute
+import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Delete
@@ -118,7 +118,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
         }
         if (state.settings.routing.isEmpty()) {
             EmptyState(
-                icon = Icons.Filled.AltRoute,
+                icon = Icons.AutoMirrored.Filled.AltRoute,
                 title = t("no_rules"),
                 body = "Add a rule to route domains, addresses, or ports.",
             )

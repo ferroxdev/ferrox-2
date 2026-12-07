@@ -136,7 +136,7 @@ jobs:
           curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
             -o geosite.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geosite.dat.gz
           curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
-            -o geoip.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geoip.dat.gz
+            -o geoip.dat.gz https://github.com/xtls/xray-rules-dat/releases/latest/download/geoip-lite.dat.gz
           gzip -dc geosite.dat.gz > "$PKG/geosite.dat"
           gzip -dc geoip.dat.gz > "$PKG/geoip.dat"
           rm -f geosite.dat.gz geoip.dat.gz
@@ -656,7 +656,7 @@ jobs:
           tmp="$(mktemp)"
           if curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
               -o "$tmp" \
-              https://github.com/mojolabs-id/GeoLite2-Database/releases/download/2026.11.01/GeoLite2-Country.mmdb; then
+              https://github.com/mojolabs-id/GeoLite2-Database/releases/latest/download/GeoLite2-Country.mmdb; then
             mv "$tmp" GeoLite2-Country.mmdb
             gh release upload "$VERSION" GeoLite2-Country.mmdb --clobber
           else

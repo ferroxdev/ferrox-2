@@ -84,7 +84,6 @@ jobs:
         with:
           shared-key: client-android
           cache-on-failure: true
-          cache-targets: false
       - name: build the engine for both ABIs
         run: ./vpn-client/android/scripts/build-engine.sh release
       - uses: gradle/actions/setup-gradle@v4

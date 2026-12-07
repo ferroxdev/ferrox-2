@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import dev.ferrox.client.data.bestEffort
 import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.model.ProxyMode
 import dev.ferrox.client.ui.FerroxApp
@@ -53,9 +54,9 @@ class MainActivity : FragmentActivity() {
         requestNotifications()
         val firstCreate = savedInstanceState == null
         if (!firstCreate) {
-            processedIntent = savedInstanceState?.getString(STATE_PROCESSED)
+            processedIntent = savedInstanceState.getString(STATE_PROCESSED)
             @Suppress("DEPRECATION")
-            pendingIntent = savedInstanceState?.getParcelable<Intent>(STATE_PENDING)
+            pendingIntent = savedInstanceState.getParcelable<Intent>(STATE_PENDING)
         }
         val autoConnect = firstCreate && automaticIntent(intent)
         if (client.state.value.settings.biometricLock) {

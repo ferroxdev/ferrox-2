@@ -160,8 +160,16 @@ jobs:
             done
             ids="$kept"
           fi
-          cells="$(for id in $ids; do printf '"%s",' "$id"; done)"
-          cells="[${cells%,}]"
+          # Four scenarios per job amortise runner start, checkout and the
+          # parity-engine cache restore that a one-cell job pays per cell.
+          cells="["
+          chunk=""; n=0
+          for id in $ids; do
+            chunk="${chunk:+$chunk }$id"; n=$((n + 1))
+            if (( n >= 4 )); then cells="$cells\"$chunk\","; chunk=""; n=0; fi
+          done
+          [[ -n "$chunk" ]] && cells="$cells\"$chunk\","
+          cells="${cells%,}]"
           # No cell is an error: the filter emptied a tier that has scenarios.
           if [[ "$cells" == "[]" ]]; then
             echo "::error::no scenario survived the filter" >&2

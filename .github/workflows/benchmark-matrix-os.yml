@@ -95,7 +95,7 @@ jobs:
     name: measure ${{ matrix.cell }} (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
     needs: build
-    timeout-minutes: 90
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -167,19 +167,28 @@ jobs:
           TIER: ${{ inputs.tier }}
           FLAGS: ${{ inputs.flags }}
           CELL: ${{ matrix.cell }}
-        run: >
-          ./scripts/run-benchmark-matrix.sh
-          --tier "$TIER"
-          --out target/benchmark-matrix
-          --only "$CELL"
-          --exact
-          --no-build
-          --cpu-class "${{ inputs.cpu_class }}"
-          $FLAGS
+        run: |
+          only_args=()
+          for cell_id in $CELL; do only_args+=(--only "$cell_id" --exact); done
+          ./scripts/run-benchmark-matrix.sh \
+            --tier "$TIER" \
+            --out target/benchmark-matrix \
+            "${only_args[@]}" \
+            --no-build \
+            --cpu-class "${{ inputs.cpu_class }}" \
+            $FLAGS
+      - name: name the cell bundle
+        if: always()
+        id: cellname
+        shell: bash
+        env:
+          CELL: ${{ matrix.cell }}
+          OS: ${{ inputs.os }}
+        run: echo "name=matrix-cell-$OS-$(printf %s "$CELL" | tr ' ' '_')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: matrix-cell-${{ inputs.os }}-${{ matrix.cell }}
+          name: ${{ steps.cellname.outputs.name }}
           path: target/benchmark-matrix/
           retention-days: 1
           if-no-files-found: error

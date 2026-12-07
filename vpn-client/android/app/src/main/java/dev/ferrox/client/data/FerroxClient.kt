@@ -89,7 +89,7 @@ class FerroxClient(context: Context) {
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO +
             CoroutineExceptionHandler { _, error ->
-                runCatching { log(LogLevel.ERROR, "client", "internal error: ${error.message}") }
+                bestEffort { log(LogLevel.ERROR, "client", "internal error: ${error.message}") }
             },
     )
     private val connectMutex = Mutex()
@@ -202,7 +202,7 @@ class FerroxClient(context: Context) {
         if (!laneActive && store.profiles.none { it.enabled }) return
         if (laneActive && store.settings.lane.kind == LaneKind.FOXY && snapshot.foxyEmail.isBlank()) return
         if (VpnService.prepare(appContext) != null) return
-        runCatching {
+        bestEffort {
             ContextCompat.startForegroundService(
                 appContext,
                 Intent(appContext, FerroxVpnService::class.java),
@@ -212,9 +212,9 @@ class FerroxClient(context: Context) {
 
     fun shutdown() {
         scope.cancel()
-        runCatching { currentFront?.stop() }
+        bestEffort { currentFront?.stop() }
         currentFront = null
-        runCatching { engine.stop() }
+        bestEffort { engine.stop() }
         lastTun = null
         closeTunnel(ownedTun)
         ownedTun = null
@@ -278,7 +278,7 @@ class FerroxClient(context: Context) {
 
     private fun closeTunnel(tun: ParcelFileDescriptor?) {
         if (tun == null) return
-        runCatching { tun.close() }
+        bestEffort { tun.close() }
     }
 
     fun toggle(tun: ParcelFileDescriptor? = null) {
@@ -462,7 +462,7 @@ class FerroxClient(context: Context) {
             toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
             return
         }
-        runCatching {
+        bestEffort {
             ContextCompat.startForegroundService(
                 appContext,
                 Intent(appContext, FerroxVpnService::class.java)
@@ -489,7 +489,7 @@ class FerroxClient(context: Context) {
             }
             if (tick - lastWidget >= 30_000L) {
                 lastWidget = tick
-                runCatching { FerroxWidgetProvider.refresh(appContext, _state.value) }
+                bestEffort { FerroxWidgetProvider.refresh(appContext, _state.value) }
             }
             val front = currentFront
             if (front == null) {
@@ -999,7 +999,7 @@ class FerroxClient(context: Context) {
                         toast(ToastLevel.WARNING, "Grant VPN permission before using TUN mode")
                         return@withLock
                     }
-                    runCatching {
+                    bestEffort {
                         ContextCompat.startForegroundService(
                             appContext,
                             Intent(appContext, FerroxVpnService::class.java)
