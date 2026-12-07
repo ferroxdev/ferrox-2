@@ -52,7 +52,6 @@ import dev.ferrox.client.data.FerroxClient
 import dev.ferrox.client.data.I18n
 import dev.ferrox.client.model.AppState
 import dev.ferrox.client.model.Theme
-import dev.ferrox.client.ui.components.ConnectionBadge
 import dev.ferrox.client.ui.screens.DnsScreen
 import dev.ferrox.client.ui.screens.HomeScreen
 import dev.ferrox.client.ui.screens.LanesScreen
@@ -120,13 +119,6 @@ fun FerroxApp(client: FerroxClient) {
                     topBar = {
                         TopAppBar(
                             title = { Text(title) },
-                            actions = {
-                                ConnectionBadge(
-                                    connection = state.connection,
-                                    language = state.settings.language,
-                                    modifier = Modifier.padding(end = 12.dp),
-                                )
-                            },
                         )
                     },
                     bottomBar = {

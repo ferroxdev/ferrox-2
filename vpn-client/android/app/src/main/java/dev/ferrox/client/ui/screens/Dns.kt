@@ -58,7 +58,7 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        SectionCard(title = t("dns"), subtitle = "DNS is applied to the engine configuration.") {
+        SectionCard(title = t("dns"), subtitle = t("dns_card_hint")) {
             OutlinedTextField(
                 value = servers,
                 onValueChange = { servers = it },
@@ -87,7 +87,7 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
                 title = t("fake_dns"),
                 checked = fakeDns,
                 onCheckedChange = { fakeDns = it; apply() },
-                subtitle = "Answer with synthetic addresses and sniff the real host.",
+                subtitle = t("fake_dns_hint"),
             )
             ToggleRow(
                 title = t("cache"),
@@ -123,7 +123,7 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
                     doh = ""
                     dot = ""
                     apply()
-                }) { Text("Clear") }
+                }) { Text(t("clear")) }
             }
             Text(
                 "One server per line. DoH entries may be URLs; DoT entries are host names.",

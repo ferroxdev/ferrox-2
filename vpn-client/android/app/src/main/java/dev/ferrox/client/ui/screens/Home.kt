@@ -45,6 +45,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -125,6 +127,8 @@ fun HomeScreen(
             ContextCompat.startForegroundService(context, Intent(context, FerroxVpnService::class.java))
         }
     }
+    var foxyEmailInput by remember { mutableStateOf("") }
+    var foxyPasswordInput by remember { mutableStateOf("") }
     val upHistory = remember { mutableStateListOf<Long>() }
     val downHistory = remember { mutableStateListOf<Long>() }
     var shakeX by remember { mutableStateOf(0f) }
@@ -158,9 +162,9 @@ fun HomeScreen(
         is ConnectionState.Disconnected -> "disconnected"
     }
     val connectionColor = when (state.connection) {
-        is ConnectionState.Connected -> Color(0xFF3DDC97)
-        is ConnectionState.Connecting -> Color(0xFFFFC857)
-        is ConnectionState.Disconnecting -> Color(0xFFFFC857)
+        is ConnectionState.Connected -> MaterialTheme.colorScheme.primary
+        is ConnectionState.Connecting -> MaterialTheme.colorScheme.tertiary
+        is ConnectionState.Disconnecting -> MaterialTheme.colorScheme.tertiary
         is ConnectionState.Failed -> MaterialTheme.colorScheme.error
         is ConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -329,7 +333,7 @@ fun HomeScreen(
                 state.exitInfo?.let { exit ->
                     TextButton(onClick = { client.checkExit() }) {
                         Text(
-                            "Exit ${exit.ip}" +
+                            t("exit") + " ${exit.ip}" +
                                 (if (exit.countryCode.isNotBlank()) " · ${exit.countryCode}" else "") +
                                 (if (exit.warp) " · WARP" else ""),
                         )
@@ -348,7 +352,7 @@ fun HomeScreen(
             }
         }
 
-        SectionCard(title = "Server") {
+        SectionCard(title = t("server")) {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -363,7 +367,40 @@ fun HomeScreen(
                     )
                 }
             }
-            OutlinedButton(onClick = { onNavigate("lanes") }) { Text("Change lane") }
+            OutlinedButton(onClick = { onNavigate("lanes") }) { Text(t("change_lane")) }
+            if (lane.kind == LaneKind.FOXY) {
+                if (state.foxyEmail.isBlank()) {
+                    OutlinedTextField(
+                        value = foxyEmailInput,
+                        onValueChange = { foxyEmailInput = it },
+                        label = { Text(t("email")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = foxyPasswordInput,
+                        onValueChange = { foxyPasswordInput = it },
+                        label = { Text(t("password")) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = { client.foxyLogin(foxyEmailInput.trim(), foxyPasswordInput) },
+                        enabled = foxyEmailInput.isNotBlank() && foxyPasswordInput.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(t("sign_in")) }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(state.foxyEmail, style = MaterialTheme.typography.bodyMedium)
+                        TextButton(onClick = { client.foxyLogout() }) { Text(t("sign_out")) }
+                    }
+                }
+            }
             if (state.profiles.isEmpty()) {
                 Text(t("no_profiles"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(onClick = { onNavigate("profiles") }) { Text(t("add_profile")) }
@@ -415,7 +452,7 @@ fun HomeScreen(
                                 Text(t("test"))
                             }
                             TextButton(onClick = { client.testAllLatency() }) {
-                                Text("Test all")
+                                Text(t("test_all"))
                             }
                         }
                     }
@@ -423,11 +460,11 @@ fun HomeScreen(
             }
         }
 
-        SectionCard(title = "Recent activity") {
+        SectionCard(title = t("recent_activity")) {
             val recent = state.logs.takeLast(3)
             if (recent.isEmpty()) {
                 Text(
-                    "No activity yet",
+                    t("no_activity_yet"),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -444,7 +481,7 @@ fun HomeScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = when (entry.level) {
                                 dev.ferrox.client.model.LogLevel.ERROR -> MaterialTheme.colorScheme.error
-                                dev.ferrox.client.model.LogLevel.WARN -> Color(0xFFFFC857)
+                                dev.ferrox.client.model.LogLevel.WARN -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.primary
                             },
                         )
@@ -456,7 +493,7 @@ fun HomeScreen(
                     }
                 }
             }
-            TextButton(onClick = { onNavigate("logs") }) { Text("Open logs") }
+            TextButton(onClick = { onNavigate("logs") }) { Text(t("open_logs")) }
         }
     }
 }

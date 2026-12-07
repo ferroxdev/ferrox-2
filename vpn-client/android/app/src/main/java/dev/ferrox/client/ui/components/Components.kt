@@ -227,25 +227,6 @@ fun StatusPill(text: String, color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun ConnectionBadge(connection: ConnectionState, language: Language, modifier: Modifier = Modifier) {
-    val key = when (connection) {
-        is ConnectionState.Connected -> "connected"
-        is ConnectionState.Connecting -> "connecting"
-        is ConnectionState.Disconnecting -> "disconnecting"
-        is ConnectionState.Failed -> "failed"
-        is ConnectionState.Disconnected -> "disconnected"
-    }
-    val color = when (connection) {
-        is ConnectionState.Connected -> Color(0xFF3DDC97)
-        is ConnectionState.Connecting -> Color(0xFFFFC857)
-        is ConnectionState.Disconnecting -> Color(0xFFFFC857)
-        is ConnectionState.Failed -> MaterialTheme.colorScheme.error
-        is ConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    StatusPill(I18n.t(language, key), color, modifier)
-}
-
-@Composable
 fun Sparkline(
     values: List<Long>,
     color: Color,

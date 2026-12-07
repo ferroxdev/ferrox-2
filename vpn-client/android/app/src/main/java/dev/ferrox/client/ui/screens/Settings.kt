@@ -213,7 +213,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        SectionCard(title = "Appearance") {
+        SectionCard(title = t("appearance")) {
             DropdownField(
                 label = t("language"),
                 value = draft.language,
@@ -266,14 +266,14 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 OutlinedTextField(
                     value = draft.proxyUsername,
                     onValueChange = { draft = draft.copy(proxyUsername = it) },
-                    label = { Text("Proxy username") },
+                    label = { Text(t("proxy_username")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = draft.proxyPassword,
                     onValueChange = { draft = draft.copy(proxyPassword = it) },
-                    label = { Text("Proxy password") },
+                    label = { Text(t("proxy_password")) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
@@ -324,7 +324,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         engineSocksPort = value.filter(Char::isDigit).toIntOrNull() ?: 0,
                     )
                 },
-                label = { Text("Engine SOCKS port (0 = auto)") },
+                label = { Text(t("engine_socks_port")) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth(),
@@ -335,7 +335,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 onValueChange = { value ->
                     draft = draft.copy(tunMtu = value.filter(Char::isDigit).toIntOrNull() ?: 1500)
                 },
-                label = { Text("TUN MTU") },
+                label = { Text(t("tun_mtu")) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth(),
@@ -345,7 +345,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 title = "IPv6",
                 checked = draft.tunIpv6,
                 onCheckedChange = { persist(draft.copy(tunIpv6 = it)) },
-                subtitle = "Carry IPv6 through the tunnel; when off, IPv6 is blocked.",
+                subtitle = t("ipv6_hint"),
                 enabled = !connected,
             )
             OutlinedTextField(
@@ -354,7 +354,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                     excludeText = value
                     draft = draft.copy(tunExclude = splitList(value))
                 },
-                label = { Text("Excluded routes") },
+                label = { Text(t("excluded_routes")) },
                 placeholder = { Text("192.168.0.0/16, 10.0.0.0/8") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -373,7 +373,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 )
                 OutlinedButton(onClick = {
                     VpnService.prepare(context)?.let(vpnPermission::launch)
-                }) { Text("Grant VPN permission") }
+                }) { Text(t("grant_vpn_permission")) }
             } else {
                 Text(
                     "VPN permission granted.",
@@ -385,7 +385,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 runCatching {
                     context.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
                 }
-            }) { Text("Open VPN settings") }
+            }) { Text(t("open_vpn_settings")) }
             if (!batteryIgnored) {
                 Text(
                     "Battery optimization can suspend the engine while the screen is off.",
@@ -404,7 +404,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                             )
                         }
                     }
-                }) { Text("Exempt from battery optimization") }
+                }) { Text(t("exempt_battery")) }
             }
             if (!notifGranted) {
                 Text(
@@ -417,7 +417,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         arrayOf(Manifest.permission.POST_NOTIFICATIONS),
                         7,
                     )
-                }) { Text("Allow notifications") }
+                }) { Text(t("allow_notifications")) }
             }
             if (connected) {
                 Text(
@@ -428,23 +428,23 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
-        SectionCard(title = "Automation") {
+        SectionCard(title = t("automation")) {
             ToggleRow(
                 title = t("autostart"),
                 checked = draft.autoConnect,
                 onCheckedChange = { persist(draft.copy(autoConnect = it)) },
-                subtitle = "Start the tunnel after boot when TUN mode is on.",
+                subtitle = t("autostart_hint"),
             )
             ToggleRow(
-                title = "Auto reconnect",
+                title = t("auto_reconnect_label"),
                 checked = draft.autoReconnect,
                 onCheckedChange = { persist(draft.copy(autoReconnect = it)) },
             )
             ToggleRow(
-                title = "Disable failed profiles",
+                title = t("disable_failed_profiles"),
                 checked = draft.autoDisableFailed,
                 onCheckedChange = { persist(draft.copy(autoDisableFailed = it)) },
-                subtitle = "When Test all gets no answer, disable that profile.",
+                subtitle = t("disable_failed_hint"),
             )
             OutlinedTextField(
                 value = draft.autoUpdateMinutes.toString(),
@@ -458,12 +458,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             )
         }
 
-        SectionCard(title = "Split tunneling") {
+        SectionCard(title = t("split_tunneling")) {
             ToggleRow(
-                title = "Per-app split tunneling",
+                title = t("per_app_split"),
                 checked = draft.perApp,
                 onCheckedChange = { persist(draft.copy(perApp = it)) },
-                subtitle = "Include or exclude selected apps from the tunnel.",
+                subtitle = t("per_app_hint"),
                 enabled = !connected,
             )
             DropdownField(
@@ -475,7 +475,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = { showApps = true }, enabled = draft.perApp && !connected) {
-                    Text("Choose apps")
+                    Text(t("choose_apps"))
                 }
                 Text(
                     "  ${draft.perAppPackages.size} selected",
@@ -485,12 +485,12 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             }
         }
 
-        SectionCard(title = "Security") {
+        SectionCard(title = t("security")) {
             ToggleRow(
-                title = "Biometric lock",
+                title = t("biometric_lock"),
                 checked = draft.biometricLock,
                 onCheckedChange = { persist(draft.copy(biometricLock = it)) },
-                subtitle = "Require biometrics or the device PIN when the app opens.",
+                subtitle = t("biometric_hint"),
             )
         }
 
@@ -503,7 +503,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedButton(onClick = { showRawConfig = true }) {
-                Text("Raw config editor")
+                Text(t("raw_config_editor"))
             }
             DropdownField(
                 label = t("log_level"),
@@ -513,18 +513,18 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             )
         }
 
-        SectionCard(title = "Network") {
+        SectionCard(title = t("network")) {
             OutlinedTextField(
                 value = draft.latencyUrl,
                 onValueChange = { draft = draft.copy(latencyUrl = it) },
-                label = { Text("Latency URL") },
+                label = { Text(t("latency_url")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = draft.updateUrl,
                 onValueChange = { draft = draft.copy(updateUrl = it) },
-                label = { Text("Update URL") },
+                label = { Text(t("update_url")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -542,22 +542,22 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url)))
                         }
-                    }) { Text("Open release page") }
+                    }) { Text(t("open_release_page")) }
                 }
             }
         }
 
         SectionCard(title = "Foxy") {
             Text(
-                if (state.foxyEmail.isBlank()) "Not signed in" else state.foxyEmail,
+                if (state.foxyEmail.isBlank()) t("not_signed_in") else state.foxyEmail,
                 style = MaterialTheme.typography.bodyMedium,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { showFoxy = true }) {
-                    Text(if (state.foxyEmail.isBlank()) "Sign in" else "Update")
+                    Text(if (state.foxyEmail.isBlank()) t("sign_in") else t("update"))
                 }
                 if (state.foxyEmail.isNotBlank()) {
-                    TextButton(onClick = { client.foxyLogout() }) { Text("Sign out") }
+                    TextButton(onClick = { client.foxyLogout() }) { Text(t("sign_out")) }
                 }
             }
         }
@@ -577,27 +577,27 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 }) { Text(t("restore")) }
             }
             OutlinedButton(onClick = { pendingExport = BackupExport.SHARE }) {
-                Text("Share backup")
+                Text(t("share_backup"))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { pendingExport = BackupExport.FILE }) {
-                    Text("Export file")
+                    Text(t("export_file"))
                 }
                 OutlinedButton(onClick = { importBackupFile.launch(arrayOf("*/*")) }) {
-                    Text("Restore file")
+                    Text(t("restore_file"))
                 }
             }
             OutlinedButton(onClick = { exportProfilesFile.launch("ferrox-profiles.txt") }) {
-                Text("Export profiles")
+                Text(t("export_profiles"))
             }
         }
 
-        SectionCard(title = "Tools") {
+        SectionCard(title = t("tools")) {
             OutlinedButton(onClick = { client.generateUuid() }, modifier = Modifier.fillMaxWidth()) {
-                Text("New UUID")
+                Text(t("new_uuid"))
             }
             OutlinedButton(onClick = { client.generateWgKeys() }, modifier = Modifier.fillMaxWidth()) {
-                Text("New WireGuard keypair")
+                Text(t("new_wg_keypair"))
             }
             Text(
                 "Generated with the bundled engine and copied to the clipboard.",
@@ -616,7 +616,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             OutlinedButton(onClick = {
                 copySensitive(context, "Ferrox diagnostics", diagnostics(state, version))
                 Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
-            }) { Text("Copy diagnostics") }
+            }) { Text(t("copy_diagnostics")) }
         }
 
         Text(
@@ -638,8 +638,8 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     pendingExport?.let { kind ->
         AlertDialog(
             onDismissRequest = { pendingExport = null },
-            title = { Text("Export backup") },
-            text = { Text("The backup contains server credentials and share links. Store it somewhere safe.") },
+            title = { Text(t("export_backup")) },
+            text = { Text(t("backup_warning")) },
             confirmButton = {
                 TextButton(onClick = {
                     pendingExport = null
@@ -657,7 +657,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                         }
                         BackupExport.FILE -> exportBackupFile.launch("ferrox-backup.json")
                     }
-                }) { Text("Continue") }
+                }) { Text(t("continue_")) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingExport = null }) { Text(t("cancel")) }
@@ -667,7 +667,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     pendingRestore?.let { text ->
         AlertDialog(
             onDismissRequest = { pendingRestore = null },
-            title = { Text("Restore backup") },
+            title = { Text(t("restore_backup")) },
             text = {
                 Text(
                     "This replaces profiles, subscriptions, routing, DNS and settings, " +
@@ -678,7 +678,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
                 TextButton(onClick = {
                     pendingRestore = null
                     client.restoreBackup(text)
-                }) { Text("Restore") }
+                }) { Text(t("restore")) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingRestore = null }) { Text(t("cancel")) }
@@ -725,7 +725,7 @@ private fun RawConfigDialog(
     var hint by remember { mutableStateOf(ImportHint.AUTO) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Raw config editor") },
+        title = { Text(t("raw_config_editor")) },
         text = {
             Column(
                 modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
@@ -737,7 +737,7 @@ private fun RawConfigDialog(
                         text = it
                         onClearValidate()
                     },
-                    label = { Text("JSON, YAML, share link, or subscription URL") },
+                    label = { Text(t("import_hint_json")) },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 12,
                 )
@@ -756,7 +756,7 @@ private fun RawConfigDialog(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(onClick = { onValidate(text) }, enabled = text.isNotBlank()) {
-                        Text("Validate")
+                        Text(t("validate"))
                     }
                     valid?.let {
                         Text(
@@ -772,10 +772,10 @@ private fun RawConfigDialog(
             TextButton(
                 onClick = { onImport(text, hint) },
                 enabled = text.isNotBlank(),
-            ) { Text("Import") }
+            ) { Text(t("import")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(t("cancel")) }
         },
     )
 }
@@ -806,7 +806,7 @@ private fun AppPickerDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Split tunneling apps") },
+        title = { Text(t("split_tunneling_apps")) },
         text = {
             Column(Modifier.height(420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SearchField(query, { query = it }, "Search apps")
@@ -854,10 +854,10 @@ private fun AppPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(picked) }) { Text("Save") }
+            TextButton(onClick = { onSave(picked) }) { Text(t("save")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(t("cancel")) }
         },
     )
 }
@@ -873,13 +873,13 @@ private fun FoxyDialog(
     var password by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Foxy account") },
+        title = { Text(t("foxy_account")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = email,
                     onValueChange = { email = it },
-                    label = { Text("Email") },
+                    label = { Text(t("email")) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     modifier = Modifier.fillMaxWidth(),
@@ -887,7 +887,7 @@ private fun FoxyDialog(
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("Password") },
+                    label = { Text(t("password")) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -900,15 +900,15 @@ private fun FoxyDialog(
                 TextButton(
                     onClick = { onConnect(email.trim(), password) },
                     enabled = email.isNotBlank() && password.isNotBlank(),
-                ) { Text("Connect") }
+                ) { Text(t("connect")) }
                 TextButton(
                     onClick = { onSave(email.trim(), password) },
                     enabled = email.isNotBlank() && password.isNotBlank(),
-                ) { Text("Save") }
+                ) { Text(t("save")) }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(t("cancel")) }
         },
     )
 }

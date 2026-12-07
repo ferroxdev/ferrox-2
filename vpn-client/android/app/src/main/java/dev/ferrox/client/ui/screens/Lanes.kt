@@ -79,17 +79,17 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                 OutlinedTextField(
                     value = draft.region,
                     onValueChange = { draft = draft.copy(region = it) },
-                    label = { Text("Region") },
+                    label = { Text(t("region")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedButton(onClick = { client.fetchLaneRegions(draft.kind) }) {
-                    Text("Refresh regions")
+                    Text(t("refresh_regions"))
                 }
                 OutlinedTextField(
                     value = draft.city,
                     onValueChange = { draft = draft.copy(city = it) },
-                    label = { Text("City") },
+                    label = { Text(t("city")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -127,10 +127,10 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
             }
             if (draft.kind != LaneKind.OFF && draft.kind != LaneKind.WARP) {
                 ToggleRow(
-                    title = "Chain WARP",
+                    title = t("chain_warp"),
                     checked = draft.chainWarp,
                     onCheckedChange = { persist(draft.copy(chainWarp = it)) },
-                    subtitle = "Route the lane through WARP first.",
+                    subtitle = t("route_warp_first"),
                 )
                 DropdownField(
                     label = "UDP via",
