@@ -2772,7 +2772,7 @@ fn relay_datagrams(
         let forged = whole.is_err();
         match whole {
             Ok(Some((address, payload))) => {
-                if let Some(peer) = target_peer(&address) {
+                if let Some(peer) = target_peer(address) {
                     let _ = flow.target.send_to(payload, target_addr(flow.mapped, peer));
                 }
             }
@@ -5063,6 +5063,7 @@ mod tests {
         let now = crate::quic::network_generation();
         let seen = now.wrapping_sub(1);
         session.net.store(seen, Ordering::Relaxed);
+        crate::quic::retry_next_rebind();
         assert!(rebind_if_moved(&session));
         assert_eq!(
             session.net.load(Ordering::Relaxed),
