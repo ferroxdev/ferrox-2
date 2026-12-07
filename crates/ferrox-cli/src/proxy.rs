@@ -242,7 +242,7 @@ pub fn clear(paths: &Paths) -> Result<(), String> {
         if !owned(paths)? {
             return Ok(());
         }
-        retire(paths)
+        super::retire(paths)
     }
 }
 
@@ -604,7 +604,7 @@ mod win {
         let text = match read_trim_checked(&paths.proxy_state) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return retire(paths);
+                return super::retire(paths);
             }
             Err(error) => {
                 return Err(format!(
@@ -631,7 +631,7 @@ mod win {
                     .to_owned(),
             );
         }
-        retire(paths)
+        super::retire(paths)
     }
 }
 
