@@ -489,16 +489,11 @@ fn drain_and_refresh(state: &Shared, widgets: &Rc<Widgets>) {
         let Some(events) = state.events.take() else {
             return;
         };
-        loop {
-            match events.try_recv() {
-                Ok(event) => {
-                    if matches!(event, Event::Shutdown) {
-                        shutdown = true;
-                    }
-                    state.apply(event);
-                }
-                Err(_) => break,
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, Event::Shutdown) {
+                shutdown = true;
             }
+            state.apply(event);
         }
         state.events = Some(events);
         if shutdown && let Some(client) = state.client.take() {
