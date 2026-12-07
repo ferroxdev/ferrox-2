@@ -9270,6 +9270,11 @@ mod hostname_cost {
         total
     }
 
+    fn seeded<T>(seed: u8, run: impl FnOnce() -> T) -> T {
+        let _scope = dial_seed_scope([seed; 32]);
+        run()
+    }
+
     #[test]
     fn the_ascii_path_matches_the_char_path() {
         let patterns = [
@@ -9278,9 +9283,16 @@ mod hostname_cost {
             r"a{2,2}b",
             r"\x[a-a]{3}",
         ];
-        for pattern in patterns {
-            assert_eq!(random_hostname(pattern), random_hostname_chars(pattern));
-            assert_eq!(hostname_fast(pattern, 4), hostname_old(pattern, 4));
+        for (seed, pattern) in patterns.into_iter().enumerate() {
+            let seed = seed as u8;
+            assert_eq!(
+                seeded(seed, || random_hostname(pattern)),
+                seeded(seed, || random_hostname_chars(pattern))
+            );
+            assert_eq!(
+                seeded(seed, || hostname_fast(pattern, 4)),
+                seeded(seed, || hostname_old(pattern, 4))
+            );
         }
         for invalid in ["[^a]", "(a)", "a{"] {
             assert_eq!(random_hostname(invalid), random_hostname_chars(invalid));
@@ -9318,6 +9330,11 @@ mod bytes_cost {
         total
     }
 
+    fn seeded<T>(seed: u8, run: impl FnOnce() -> T) -> T {
+        let _scope = dial_seed_scope([seed; 32]);
+        run()
+    }
+
     #[test]
     fn the_ascii_path_matches_the_char_path() {
         let patterns = [
@@ -9327,9 +9344,16 @@ mod bytes_cost {
             r"\n\r\t",
             r"[a-a0-0-]{3}",
         ];
-        for pattern in patterns {
-            assert_eq!(random_bytes(pattern, 253), random_bytes_chars(pattern, 253));
-            assert_eq!(bytes_fast(pattern, 4), bytes_old(pattern, 4));
+        for (seed, pattern) in patterns.into_iter().enumerate() {
+            let seed = seed as u8;
+            assert_eq!(
+                seeded(seed, || random_bytes(pattern, 253)),
+                seeded(seed, || random_bytes_chars(pattern, 253))
+            );
+            assert_eq!(
+                seeded(seed, || bytes_fast(pattern, 4)),
+                seeded(seed, || bytes_old(pattern, 4))
+            );
         }
         assert_eq!(random_bytes("[^a]", 253), random_bytes_chars("[^a]", 253));
     }

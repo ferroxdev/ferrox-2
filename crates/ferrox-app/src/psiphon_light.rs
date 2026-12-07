@@ -1129,11 +1129,7 @@ impl<T> LightStream<T> {
             header_left: header.len(),
             read_padding_done: false,
             write_padding_done: false,
-            wire: {
-                let mut wire = Vec::with_capacity(BUFFER);
-                wire.resize(BUFFER, 0);
-                wire
-            },
+            wire: vec![0; BUFFER],
             wire_len: 0,
             wire_at: 0,
             payload: 0..0,
