@@ -121,12 +121,12 @@ shadowsocks-2022 udp-server-reply-client-session-bytes 8 ferrox-app-shadowsocks2
 # --- VMess AEAD -------------------------------------------------------------
 vmess ops-retired-instructions UNBLESSED scripts/count-ops.sh
 vmess maximum-payload-per-frame 8192 ferrox-app-vmess::tests::frames_seal_to_stable_bytes
-vmess frames-per-write-syscall 16 ferrox-app-vmess::tests::a_batch_on_the_wire_is_the_frames_written_one_at_a_time
+vmess frames-per-write-syscall 32 ferrox-app-vmess::tests::a_batch_on_the_wire_is_the_frames_written_one_at_a_time
 vmess carried-write-syscalls-per-64KiB-batch 1 ferrox-app-vmess::tests::a_carried_mux_batch_reaches_the_carrier_in_one_write
-vmess write-syscalls-per-128KiB-batch 1 ferrox-app-vmess::tests::a_batch_on_the_wire_is_the_frames_written_one_at_a_time
+vmess write-syscalls-per-256KiB-batch 1 ferrox-app-vmess::tests::a_batch_on_the_wire_is_the_frames_written_one_at_a_time
 vmess frame-buffer-allocations-per-relay-write 0 ferrox-app-vmess::tests::frames_reuse_the_callers_buffers
-vmess frames-per-plain-write 16 ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write
-vmess plain-write-syscalls-per-16-frame-batch 1 ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write
+vmess frames-per-plain-write 32 ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write
+vmess plain-write-syscalls-per-32-frame-batch 1 ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write
 vmess carrier-reads-per-two-max-batches 2 ferrox-app-vmess::tests::a_batch_of_frames_leaves_the_pump_in_one_write
 vmess pump-buffer-allocations-per-batch 0 ferrox-app-vmess::tests::the_pump_gathers_into_its_own_buffer_and_never_moves_it
 vmess first-frame-moves-per-batch 0 ferrox-app-vmess::tests::the_pump_gathers_into_its_own_buffer_and_never_moves_it
@@ -135,7 +135,7 @@ vmess web-socket-staging-copies-per-batch 0 ferrox-app-vmess::tests::a_sealed_ba
 vmess web-socket-carrier-bytes-opened-at-most 1024 ferrox-app-vmess::tests::a_web_socket_carrier_opens_no_batch_buffer
 vmess counters-per-frame 1 ferrox-app-vmess::tests::counters_advance_one_per_frame_at_any_offset
 vmess replay-keys-held-at-most 131072 ferrox-app-vmess::tests::the_window_holds_two_rotations_at_most
-vmess zero-filled-bytes-per-flow 404609 ferrox-app-vmess::tests::the_flows_windows_are_zeroed_once
+vmess zero-filled-bytes-per-flow 800929 ferrox-app-vmess::tests::the_flows_windows_are_zeroed_once
 vmess response-header-allocations-per-read 0 ferrox-app-vmess::tests::a_response_header_reads_without_allocating
 vmess carrier-reads-per-full-window-of-datagram-frames-at-most 2 ferrox-app-vmess::tests::the_datagram_pump_reads_the_carrier_through_its_window
 shadowsocks host-port-strings-per-datagram 0 ferrox-app-shadowsocks::tests::a_datagram_target_is_resolved_without_a_host_port_string

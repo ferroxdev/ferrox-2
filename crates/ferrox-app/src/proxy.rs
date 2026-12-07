@@ -44034,8 +44034,8 @@ static SPLICE_PIPE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 fn splice_pipe_bytes_for(active: usize) -> usize {
     match active {
-        0..=15 => DEFAULT_SPLICE_PIPE_BYTES,
-        16..=127 => 256 * 1024,
+        0..=31 => DEFAULT_SPLICE_PIPE_BYTES,
+        32..=127 => 256 * 1024,
         128..=255 => 64 * 1024,
         _ => 8 * 1024,
     }
@@ -44703,7 +44703,7 @@ impl<S: ferrox_core::tls::TlsProvider + ferrox_core::tls::RecordAlignment + Send
 }
 
 /// The spans one read hands the relay: offsets into `bytes`, never a copy of them.
-pub(crate) const WINDOW_PARTS: usize = 16;
+pub(crate) const WINDOW_PARTS: usize = 32;
 
 pub(crate) struct Window<'a> {
     bytes: &'a [u8],
@@ -94085,7 +94085,7 @@ mod poll_copy {
     use std::time::Duration;
 
     /// One readiness event can carry many buffers; a bounded loop keeps `poll` off the hot path without starving the flow beside it.
-    const MAX_COPY_ROUNDS: usize = 16;
+    const MAX_COPY_ROUNDS: usize = 64;
 
     #[cfg(unix)]
     type Row = libc::pollfd;
@@ -94635,12 +94635,12 @@ mod poll_relay {
     use std::time::Duration;
 
     const SPLICE_F_NONBLOCK: libc::c_uint = 0x002;
-    /// Sixteen rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
+    /// Sixty-four rounds per wake, the buffered pump's `MAX_COPY_ROUNDS`: the poll amortises over a
     /// burst while the sibling direction and a worker's other flows still turn between wakes.
-    const MAX_SPLICE_ROUNDS: usize = 16;
+    const MAX_SPLICE_ROUNDS: usize = 64;
     /// A copy direction reads and drains a window per step; the bound keeps one busy leg from
     /// holding the worker while its sibling and the other flows wait a turn.
-    const MAX_COPY_ROUNDS: usize = 16;
+    const MAX_COPY_ROUNDS: usize = 64;
 
     fn retryable() -> bool {
         matches!(

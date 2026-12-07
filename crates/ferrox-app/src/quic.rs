@@ -475,7 +475,7 @@ pub(crate) const MAX_STREAM_WINDOW: u64 = in_flight(WINDOW_RATE, 64);
 const PUMP_POLL: Duration = Duration::from_millis(500);
 
 /// The pump drain's read window: one lock is amortised over this many bytes on the downlink, and it is the uplink relay's read quantum on the same lane.
-const PUMP_WINDOW: usize = 32 * 1024;
+const PUMP_WINDOW: usize = 64 * 1024;
 
 /// How many downlink buffers a lane recycles: a stalled client holds at most one per stream, and the rest return here instead of the allocator.
 const PUMP_BUFFERS: usize = 8;
@@ -1305,10 +1305,10 @@ fn send_mmsg(
     true
 }
 
-/// The datagrams one receive takes at a time: sixteen coalesced slots are up to a thousand packets per call, and a
-/// plain peer still fills sixteen per call. A slot is a whole `GRO_ROOM` burst, so this count is the batch's memory
+/// The datagrams one receive takes at a time: thirty-two coalesced slots are up to two thousand packets per call, and a
+/// plain peer still fills thirty-two per call. A slot is a whole `GRO_ROOM` burst, so this count is the batch's memory
 /// and is kept apart from the segment cap. A lane with no batched call reads one datagram at a time.
-pub(crate) const RECV_SLOTS: usize = 16;
+pub(crate) const RECV_SLOTS: usize = 32;
 
 /// The most segments one `UDP_GRO` datagram carries, a kernel constant independent of how many
 /// entries a batch reads per call.

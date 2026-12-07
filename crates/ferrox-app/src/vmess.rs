@@ -12,7 +12,7 @@ const AUTH_LEN: usize = 16;
 const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = 2;
 const MAX_PLAIN: usize = 8192;
-const FRAMES_PER_WRITE: usize = 16;
+const FRAMES_PER_WRITE: usize = 32;
 const READ_PLAIN: usize = MAX_PLAIN * FRAMES_PER_WRITE;
 // The widest frame we seal: a full payload, its tag, and the padding the mask draw allows.
 const MAX_WIRE: usize = MAX_PLAIN + TAG_LEN + 63;
