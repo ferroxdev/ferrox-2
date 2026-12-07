@@ -1180,7 +1180,7 @@ impl Resolver {
         let cache_key: Cow<str> = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
             Cow::Owned(name.to_ascii_lowercase())
         } else {
-            Cow::Borrowed(name.as_ref())
+            Cow::Borrowed(&name)
         };
         if !server.cache.disable {
             let Ok(held) = self.cache[index].lock() else {
