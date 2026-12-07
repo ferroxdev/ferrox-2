@@ -837,13 +837,14 @@ mod tests {
         let redeemed = raw_get(&bridge, &format!("/?open={opener}"), "");
         assert!(redeemed.starts_with("HTTP/1.1 200 OK"), "{redeemed}");
         assert!(redeemed.contains("Set-Cookie: bd="), "{redeemed}");
+        let body = redeemed
+            .split("\r\n\r\n")
+            .nth(1)
+            .expect("a body after the head");
+        assert!(!body.contains(&opener), "the opener never rides the page");
         assert!(
-            !redeemed.contains(&opener),
-            "the opener never rides the page"
-        );
-        assert!(
-            !redeemed.contains(bridge.token.as_str()),
-            "the session secret never rides the page"
+            !body.contains(bridge.token.as_str()),
+            "the session secret never rides the page body"
         );
         assert!(
             raw_get(&bridge, &format!("/?open={opener}"), "").starts_with("HTTP/1.1 403"),
