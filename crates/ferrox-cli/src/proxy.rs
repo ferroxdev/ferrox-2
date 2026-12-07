@@ -242,7 +242,7 @@ pub fn clear(paths: &Paths) -> Result<(), String> {
         if !owned(paths)? {
             return Ok(());
         }
-        super::retire(paths)
+        retire(paths)
     }
 }
 
