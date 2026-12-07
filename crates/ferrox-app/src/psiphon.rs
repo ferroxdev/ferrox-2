@@ -2274,10 +2274,7 @@ impl Inner {
             };
             match opened {
                 Ok(channel) => return Ok(channel),
-                // A refused target says nothing about the tunnel; a dead one is replaced and retried.
-                // An unconfirmed open is the same verdict: the session stopped answering
-                // channel opens (its reader can still be alive on empty meek polls), so
-                // retire it and let the loop dial a fresh one instead of failing the flow.
+                // A refused target says nothing about the tunnel; a dead one is replaced and retried, and an unconfirmed open retires it the same way.
                 Err(why) if !session.is_closed() && !why.ends_with("timed out") => {
                     return Err(why);
                 }
