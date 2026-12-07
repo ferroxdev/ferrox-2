@@ -617,6 +617,7 @@ fn relay(
     let id = RELAY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut polls = 0u32;
     let mut immediate = false;
+    let mut applied_wait: Option<Duration> = None;
     if trace {
         eprintln!("psiphon: relay {id} start");
     }
@@ -628,9 +629,12 @@ fn relay(
             interval
         };
         immediate = false;
-        local
-            .set_read_timeout(Some(wait))
-            .map_err(|error| format!("psiphon meek socket: {error}"))?;
+        if applied_wait != Some(wait) {
+            local
+                .set_read_timeout(Some(wait))
+                .map_err(|error| format!("psiphon meek socket: {error}"))?;
+            applied_wait = Some(wait);
+        }
         let body = match local.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => &buffer[..read],
@@ -682,6 +686,7 @@ fn relay_stream(
     let mut buffer = vec![0u8; http.request_limit()];
     let mut interval = POLL;
     let mut immediate = false;
+    let mut applied_wait: Option<Duration> = None;
     loop {
         let wait = if immediate {
             Duration::from_millis(1)
@@ -689,9 +694,12 @@ fn relay_stream(
             interval
         };
         immediate = false;
-        local
-            .set_read_timeout(Some(wait))
-            .map_err(|error| format!("psiphon meek socket: {error}"))?;
+        if applied_wait != Some(wait) {
+            local
+                .set_read_timeout(Some(wait))
+                .map_err(|error| format!("psiphon meek socket: {error}"))?;
+            applied_wait = Some(wait);
+        }
         let body = match local.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => &buffer[..read],
