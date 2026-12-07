@@ -1008,7 +1008,7 @@ PY
         -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
       client_perf_pid=$!
       if command -v strace >/dev/null 2>&1; then
-        strace -f -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
+        sudo strace -f -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
         client_strace_pid=$!
       fi
       if wait "$bench_pid"; then code=0; else code=$?; fi
