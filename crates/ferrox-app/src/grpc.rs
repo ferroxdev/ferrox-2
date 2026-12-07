@@ -6031,8 +6031,7 @@ mod tests {
         )
         .expect("dials");
         drop(writer);
-        // A MultiHunk whose only field is an unknown length-delimited field: its declared
-        // ten bytes run two bytes past this message and into the next one.
+        // A MultiHunk unknown field whose declared ten bytes run two bytes past this message.
         let mut body = vec![0x12, 10, b'a', b'b'];
         body.extend_from_slice(&multi_message(&[b"ok"]));
         reader.msg = body;

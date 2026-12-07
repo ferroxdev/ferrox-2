@@ -266,8 +266,7 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
 
 /// The key the accepted request carried, or an empty slice when it carried none.
 fn check_request<'a>(head: &'a [u8], path: &str, host: &str) -> Option<&'a str> {
-    // Bytes are scanned, and only the fields this carrier reads are decoded: an opaque
-    // unrelated header is not a UTF-8 document.
+    // Only the fields this carrier reads are decoded: an unrelated header is opaque bytes.
     let mut lines = head
         .split(|byte| *byte == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
@@ -432,8 +431,7 @@ pub(crate) fn connect(
 }
 
 fn check_response(head: &[u8]) -> Option<()> {
-    // Bytes are scanned, and only the status line is decoded: an opaque unrelated header
-    // is not a UTF-8 document.
+    // Only the status line is decoded: an unrelated answer header is opaque bytes.
     let mut lines = head
         .split(|byte| *byte == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
