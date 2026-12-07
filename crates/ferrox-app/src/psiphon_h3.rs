@@ -153,7 +153,12 @@ impl FramedQuic {
         if self.record.is_empty() {
             if self.header_at < self.header.len() {
                 match self.stream.read(&mut self.header[self.header_at..]) {
-                    Ok(0) if self.header_at == 0 => return Ok(0),
+                    Ok(0) if self.header_at == 0 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "psiphon h3 stream closed",
+                        ));
+                    }
                     Ok(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -801,5 +806,14 @@ mod tests {
             "the idle budget held the handshake"
         );
         drop(silent);
+    }
+
+    #[test]
+    /// A closed inner stream is end-of-stream, not an empty datagram.
+    fn a_closed_inner_stream_is_eof_not_an_empty_datagram() {
+        let mut framed = super::FramedQuic::new(crate::psiphon_quic::QuicStream::eof_for_test());
+        let mut buffer = [0u8; 64];
+        let error = framed.receive(&mut buffer).expect_err("closed stream");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

@@ -21,6 +21,37 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// A transport whose read timeout can be re-armed from an absolute deadline before each read.
+trait ArmDeadline: Read {
+    fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()>;
+}
+
+impl ArmDeadline for TcpStream {
+    fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
+impl ArmDeadline for crate::psiphon_fragment::FragmentStream {
+    fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout))
+    }
+}
+
+impl ArmDeadline for crate::psiphon_webrtc::WebRtcStream {
+    fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout));
+        Ok(())
+    }
+}
+
+impl ArmDeadline for crate::psiphon_quic::QuicStream {
+    fn arm_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(timeout));
+        Ok(())
+    }
+}
+
 /// Write a chunk's sealed length and tag, returning where its body starts.
 #[inline]
 fn seal_head(wire: &mut Vec<u8>, cipher: &mut Cipher, len: usize) -> io::Result<usize> {
@@ -48,6 +79,7 @@ struct Reader {
     plain_at: usize,
     opened: bool,
     done: bool,
+    deadline: Option<Instant>,
 }
 
 impl Reader {
@@ -65,10 +97,26 @@ impl Reader {
             plain_at: 0,
             opened: false,
             done: false,
+            deadline: None,
         }
     }
 
-    fn read(&mut self, io: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
+    /// Re-arm the transport timeout from the establishment deadline before one socket read.
+    fn arm(&self, io: &mut impl ArmDeadline) -> io::Result<()> {
+        let Some(deadline) = self.deadline else {
+            return Ok(());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "shadowsocks establishment deadline expired",
+            ));
+        }
+        io.arm_read_timeout(left)
+    }
+
+    fn read(&mut self, io: &mut impl ArmDeadline, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
@@ -103,8 +151,9 @@ impl Reader {
         }
     }
 
-    fn fill_salt(&mut self, io: &mut impl Read) -> io::Result<()> {
+    fn fill_salt(&mut self, io: &mut impl ArmDeadline) -> io::Result<()> {
         while self.salt_len < SALT_LEN {
+            self.arm(io)?;
             let read = io.read(&mut self.salt[self.salt_len..])?;
             if read == 0 {
                 if self.salt_len != 0 {
@@ -122,8 +171,9 @@ impl Reader {
         Ok(())
     }
 
-    fn fill_head(&mut self, io: &mut impl Read) -> io::Result<()> {
+    fn fill_head(&mut self, io: &mut impl ArmDeadline) -> io::Result<()> {
         while self.head_len < HEAD_LEN {
+            self.arm(io)?;
             let read = io.read(&mut self.head[self.head_len..])?;
             if read == 0 {
                 if self.head_len == 0 {
@@ -153,9 +203,10 @@ impl Reader {
         Ok(())
     }
 
-    fn fill_body(&mut self, io: &mut impl Read) -> io::Result<()> {
+    fn fill_body(&mut self, io: &mut impl ArmDeadline) -> io::Result<()> {
         let end = self.size.unwrap_or(0) + TAG_LEN;
         while self.body_len < end {
+            self.arm(io)?;
             let read = io.read(&mut self.body[self.body_len..end])?;
             if read == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
@@ -302,6 +353,7 @@ pub(crate) struct Stream<T> {
     io: T,
     reader: Arc<Mutex<Reader>>,
     writer: Arc<Mutex<Writer>>,
+    deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 impl<T: Read + Write> Stream<T> {
@@ -310,7 +362,13 @@ impl<T: Read + Write> Stream<T> {
             io,
             reader: Arc::new(Mutex::new(Reader::new(key))),
             writer: Arc::new(Mutex::new(Writer::new(key, prefix))),
+            deadline: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Record the absolute establishment deadline the reader re-arms from before each read.
+    pub(crate) fn set_deadline(&self, deadline: Option<Instant>) {
+        *lock(&self.deadline) = deadline;
     }
 }
 
@@ -325,6 +383,7 @@ impl Stream<TcpStream> {
             io: self.io.try_clone()?,
             reader: Arc::clone(&self.reader),
             writer: Arc::clone(&self.writer),
+            deadline: Arc::clone(&self.deadline),
         })
     }
 
@@ -367,6 +426,7 @@ impl Stream<crate::psiphon_fragment::FragmentStream> {
             io: self.io.try_clone()?,
             reader: Arc::clone(&self.reader),
             writer: Arc::clone(&self.writer),
+            deadline: Arc::clone(&self.deadline),
         })
     }
 
@@ -388,7 +448,7 @@ impl Stream<crate::psiphon_fragment::FragmentStream> {
     }
 
     /// Forward the fragment loop's absolute deadline.
-    pub(crate) fn set_deadline(&self, deadline: Option<Instant>) {
+    pub(crate) fn forward_deadline(&self, deadline: Option<Instant>) {
         self.io.set_deadline(deadline);
     }
 
@@ -412,6 +472,7 @@ impl Stream<crate::psiphon_webrtc::WebRtcStream> {
             io: self.io.clone(),
             reader: Arc::clone(&self.reader),
             writer: Arc::clone(&self.writer),
+            deadline: Arc::clone(&self.deadline),
         }
     }
 
@@ -446,6 +507,7 @@ impl Stream<crate::psiphon_quic::QuicStream> {
             io: self.io.clone(),
             reader: Arc::clone(&self.reader),
             writer: Arc::clone(&self.writer),
+            deadline: Arc::clone(&self.deadline),
         }
     }
 
@@ -466,12 +528,14 @@ impl Stream<crate::psiphon_quic::QuicStream> {
     }
 }
 
-impl<T: Read + Write> Read for Stream<T> {
+impl<T: Read + Write + ArmDeadline> Read for Stream<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        lock(&self.reader).read(&mut self.io, buf)
+        let mut reader = lock(&self.reader);
+        reader.deadline = *lock(&self.deadline);
+        reader.read(&mut self.io, buf)
     }
 }
 
@@ -524,6 +588,60 @@ mod tests {
         }
     }
 
+    impl ArmDeadline for Wire {
+        fn arm_read_timeout(&mut self, _timeout: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One byte at a time, slowly: a peer metering out the salt before the deadline.
+    struct Drip;
+
+    impl Read for Drip {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(20));
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            buffer[0] = 0;
+            Ok(1)
+        }
+    }
+
+    impl Write for Drip {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ArmDeadline for Drip {
+        fn arm_read_timeout(&mut self, _timeout: Duration) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    /// The establishment deadline bounds the whole salt fill, not each socket read.
+    fn a_slow_drip_cannot_outlive_the_establishment_deadline() {
+        let mut reader = Reader::new("key");
+        reader.deadline = Some(Instant::now() + Duration::from_millis(50));
+        let mut drip = Drip;
+        let started = Instant::now();
+        let error = reader
+            .read(&mut drip, &mut [0u8; 16])
+            .expect_err("the deadline expires mid-salt");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "32 dripped bytes took {}",
+            started.elapsed().as_millis()
+        );
+    }
+
     struct Watch {
         reads: usize,
     }
@@ -541,6 +659,12 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ArmDeadline for Watch {
+        fn arm_read_timeout(&mut self, _timeout: Duration) -> io::Result<()> {
             Ok(())
         }
     }

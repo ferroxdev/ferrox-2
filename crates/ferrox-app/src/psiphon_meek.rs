@@ -1369,7 +1369,7 @@ impl MeekHttp {
                 &self.meek.dial,
                 &sni,
                 handshake,
-                timeout,
+                self.timeout,
             )?;
             self.stream = Some(MeekStream::H3(Box::new(h3)));
             return Ok(());

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ const REPEAT_MAX: usize = 4096;
 const REPLACEMENT_MAX: usize = 65_536;
 const MAX_GROUP_DEPTH: usize = 64;
 const EXPANSION_MAX: usize = 65_536;
+const MAX_SYSTEM_RESOLVERS: usize = 4;
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -692,7 +693,10 @@ impl Config {
                 cache.remove(&oldest);
             }
         }
-        let active = cache.get(provider).is_some_and(|entry| entry.active);
+        let now = Instant::now();
+        let active = cache
+            .get(provider)
+            .is_some_and(|entry| entry.active && entry.expires.is_none_or(|expires| expires > now));
         let ttl = self.steering_ttl.max(Duration::from_secs(1));
         cache.insert(
             provider.to_owned(),
@@ -854,6 +858,48 @@ pub(crate) fn resolve_with(config: &Config, host: &str, port: u16) -> io::Result
     resolve_with_deadline(config, host, port, None)
 }
 
+/// The bounded pool of outstanding system-resolver workers.
+fn resolver_slots() -> &'static (Mutex<usize>, Condvar) {
+    static SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// One pool slot; dropping it (even on a worker panic) frees the slot for the next lookup.
+struct ResolverSlot;
+
+impl Drop for ResolverSlot {
+    fn drop(&mut self) {
+        let (lock, condvar) = resolver_slots();
+        let mut active = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        drop(active);
+        condvar.notify_one();
+    }
+}
+
+/// Wait for a resolver slot, bounded by the caller's deadline.
+fn acquire_resolver_slot(deadline: Instant) -> io::Result<ResolverSlot> {
+    let (lock, condvar) = resolver_slots();
+    let mut active = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if *active < MAX_SYSTEM_RESOLVERS {
+            *active += 1;
+            return Ok(ResolverSlot);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "psiphon DNS resolver deadline expired",
+            ));
+        }
+        let (next, _) = condvar
+            .wait_timeout(active, left)
+            .unwrap_or_else(PoisonError::into_inner);
+        active = next;
+    }
+}
+
 /// Ask the system resolver without letting a stalled lookup outlast the deadline.
 fn system_addresses(
     host: &str,
@@ -863,18 +909,25 @@ fn system_addresses(
     let Some(deadline) = deadline else {
         return Ok((host, port).to_socket_addrs()?.collect());
     };
-    let timeout = deadline_timeout(Some(deadline), Duration::MAX)?;
+    deadline_timeout(Some(deadline), Duration::MAX)?;
+    let slot = acquire_resolver_slot(deadline)?;
     let host = host.to_owned();
     let (sender, receiver) = mpsc::channel();
-    thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("psiphon-dns-system".to_owned())
         .spawn(move || {
             let result = (host.as_str(), port)
                 .to_socket_addrs()
                 .map(Iterator::collect::<Vec<_>>);
+            drop(slot);
             let _ = sender.send(result);
-        })
-        .map_err(|error| io::Error::other(format!("psiphon DNS resolver thread: {error}")))?;
+        });
+    if let Err(error) = spawned {
+        return Err(io::Error::other(format!(
+            "psiphon DNS resolver thread: {error}"
+        )));
+    }
+    let timeout = deadline_timeout(Some(deadline), Duration::MAX)?;
     match receiver.recv_timeout(timeout) {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
@@ -900,11 +953,15 @@ pub(crate) fn resolve_with_deadline(
         return Ok(addresses);
     }
     let prefer_alternate = coin(config.prefer_alternate_probability);
-    if !prefer_alternate
-        && let Ok(addresses) = system_addresses(host, port, deadline)
-        && !addresses.is_empty()
-    {
-        return Ok(addresses);
+    let mut system_timeout: Option<io::Error> = None;
+    if !prefer_alternate {
+        match system_addresses(host, port, deadline) {
+            Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                system_timeout = Some(error);
+            }
+            _ => {}
+        }
     }
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no alternate DNS server");
     let servers = alternate_servers(config);
@@ -962,11 +1019,19 @@ pub(crate) fn resolve_with_deadline(
             }
         }
     }
-    if prefer_alternate
-        && let Ok(addresses) = system_addresses(host, port, deadline)
-        && !addresses.is_empty()
+    if prefer_alternate {
+        match system_addresses(host, port, deadline) {
+            Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                system_timeout = Some(error);
+            }
+            _ => {}
+        }
+    }
+    if let Some(error) = system_timeout
+        && deadline.is_some_and(|deadline| Instant::now() >= deadline)
     {
-        return Ok(addresses);
+        return Err(error);
     }
     Err(last)
 }
@@ -1086,17 +1151,20 @@ fn random_in(address: IpAddr, prefix: u8) -> IpAddr {
     }
 }
 
-/// Fold one record answer into the aggregate, keeping the smallest TTL.
+/// Fold one record answer into the aggregate, keeping the earliest expiry.
 fn merge_reply(
     addresses: &mut Vec<IpAddr>,
-    ttl: &mut Option<Duration>,
+    expiry: &mut Option<Instant>,
     error: &mut io::Error,
     record: u16,
     result: io::Result<(Vec<IpAddr>, Duration)>,
 ) {
     match result {
         Ok((found, found_ttl)) if !found.is_empty() => {
-            *ttl = Some((*ttl).map_or(found_ttl, |ttl| ttl.min(found_ttl)));
+            let found_expiry = Instant::now()
+                .checked_add(found_ttl)
+                .unwrap_or_else(Instant::now);
+            *expiry = Some((*expiry).map_or(found_expiry, |expiry| expiry.min(found_expiry)));
             addresses.extend(found);
         }
         Ok(_) => {
@@ -1162,29 +1230,39 @@ fn query(
             .map_err(|error| io::Error::other(format!("psiphon DNS thread: {error}")))?;
     }
     drop(sender);
+    let attempt_deadline = Instant::now() + timeout;
     let mut addresses = Vec::new();
-    let mut ttl: Option<Duration> = None;
+    let mut expiry: Option<Instant> = None;
     let mut error = io::Error::new(io::ErrorKind::NotFound, "no DNS answer");
     let mut answered = false;
     for _ in 0..2 {
-        let reply = if answered {
-            let timeout = deadline_timeout(deadline, config.await_timeout)?;
-            receiver.recv_timeout(timeout)
+        let wait = if answered {
+            match deadline_timeout(deadline, config.await_timeout) {
+                Ok(wait) => wait,
+                Err(_) => break,
+            }
         } else {
-            receiver.recv_timeout(timeout)
+            let left = attempt_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            left
         };
-        let Ok((record, result)) = reply else {
+        let Ok((record, result)) = receiver.recv_timeout(wait) else {
             break;
         };
         if matches!(&result, Ok((found, _)) if !found.is_empty()) {
             answered = true;
         }
-        merge_reply(&mut addresses, &mut ttl, &mut error, record, result);
+        merge_reply(&mut addresses, &mut expiry, &mut error, record, result);
     }
     if addresses.is_empty() {
         Err(error)
     } else {
-        Ok((addresses, ttl.unwrap_or(Duration::ZERO)))
+        let ttl = expiry.map_or(Duration::ZERO, |expiry| {
+            expiry.saturating_duration_since(Instant::now())
+        });
+        Ok((addresses, ttl))
     }
 }
 
@@ -1219,13 +1297,14 @@ fn query_one(
     } else {
         sent_range
     };
+    let sent_id = request.get(..2).map_or(id, |bytes| [bytes[0], bytes[1]]);
     socket.send(&request)?;
     let mut reply = [0u8; MAX_REPLY];
     let count = socket.recv(&mut reply)?;
     let sent = sent_name
         .as_deref()
         .or_else(|| sent_range.map(|range| &request[range]));
-    parse_reply(id, &reply[..count], record, sent, question_match)
+    parse_reply(sent_id, &reply[..count], record, sent, question_match)
 }
 
 /// One bit per QNAME octet, so a cased name spends one system draw for the whole name.
@@ -1621,7 +1700,7 @@ mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_truncated_dns_reply_is_refused() {
@@ -1788,12 +1867,17 @@ mod tests {
             let mut addresses = Vec::new();
             let mut ttl = None;
             let mut error = std::io::Error::new(std::io::ErrorKind::NotFound, "no DNS answer");
+            let started = Instant::now();
             for (record, result) in replies {
                 super::merge_reply(&mut addresses, &mut ttl, &mut error, record, result);
             }
             assert!(addresses.contains(&v4));
             assert!(addresses.contains(&v6));
-            assert_eq!(ttl, Some(std::time::Duration::ZERO));
+            let expiry = ttl.expect("expiry kept");
+            assert!(
+                expiry >= started && expiry <= Instant::now(),
+                "the zero-TTL expiry is the merge instant, not a fresh duration"
+            );
         }
     }
 
@@ -1988,23 +2072,118 @@ mod tests {
     #[test]
     /// An empty answer does not reset the smallest TTL.
     fn an_empty_record_does_not_zero_the_ttl() {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("socket");
-        let server = socket.local_addr().expect("address");
-        let responder = thread::spawn(move || responder(&socket));
-        let mut config = Config::from_servers(&[server]);
-        config.request_timeout = std::time::Duration::from_secs(2);
-        let (addresses, ttl) = super::query(
-            "psiphon.test",
-            server,
-            &config,
-            None,
-            super::QuestionMatch::None,
-            None,
-        )
-        .expect("query");
-        responder.join().expect("responder");
-        assert_eq!(addresses.len(), 1);
-        assert_eq!(ttl, std::time::Duration::from_secs(60));
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let mut addresses = Vec::new();
+        let mut ttl = None;
+        let mut error = std::io::Error::new(std::io::ErrorKind::NotFound, "no DNS answer");
+        let started = Instant::now();
+        super::merge_reply(
+            &mut addresses,
+            &mut ttl,
+            &mut error,
+            1,
+            Ok((vec![v4], std::time::Duration::from_secs(60))),
+        );
+        super::merge_reply(
+            &mut addresses,
+            &mut ttl,
+            &mut error,
+            28,
+            Ok((Vec::new(), std::time::Duration::ZERO)),
+        );
+        assert_eq!(addresses, vec![v4]);
+        let expiry = ttl.expect("expiry kept");
+        assert!(
+            expiry > started + std::time::Duration::from_secs(59),
+            "the empty reply reset the expiry to {expiry:?}"
+        );
+    }
+
+    #[test]
+    fn the_ttl_counts_from_arrival_not_from_aggregation() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v6: IpAddr = "2001:db8::7".parse().expect("v6");
+        let mut addresses = Vec::new();
+        let mut ttl = None;
+        let mut error = std::io::Error::new(std::io::ErrorKind::NotFound, "no DNS answer");
+        let started = Instant::now();
+        super::merge_reply(
+            &mut addresses,
+            &mut ttl,
+            &mut error,
+            1,
+            Ok((vec![v4], std::time::Duration::from_secs(60))),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        super::merge_reply(
+            &mut addresses,
+            &mut ttl,
+            &mut error,
+            28,
+            Ok((vec![v6], std::time::Duration::from_secs(60))),
+        );
+        let expiry = ttl.expect("expiry kept");
+        assert!(
+            expiry <= started + std::time::Duration::from_secs(60) + Duration::from_millis(50),
+            "the later family restarted the first family's TTL: {expiry:?}"
+        );
+    }
+
+    #[test]
+    fn system_resolver_workers_are_bounded() {
+        let far = Instant::now() + Duration::from_secs(30);
+        let mut slots = Vec::new();
+        for _ in 0..super::MAX_SYSTEM_RESOLVERS {
+            slots.push(super::acquire_resolver_slot(far).expect("slot"));
+        }
+        let started = Instant::now();
+        let error = super::acquire_resolver_slot(Instant::now() + Duration::from_millis(100))
+            .err()
+            .expect("the pool is full");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        drop(slots.pop());
+        let _slot = super::acquire_resolver_slot(far).expect("a freed slot is reusable");
+    }
+
+    #[test]
+    fn an_expired_steering_entry_does_not_keep_its_activation() {
+        let mut config = Config::from_servers(&[]);
+        config.steering_probability = 0.0;
+        config.remember_steering("provider", "192.0.2.10".parse().expect("address"));
+        {
+            let mut cache = config.steering.lock().expect("steering");
+            let entry = cache.get_mut("provider").expect("entry");
+            entry.active = true;
+            entry.expires = Some(
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("past"),
+            );
+        }
+        config.remember_steering("provider", "192.0.2.11".parse().expect("address"));
+        assert!(
+            config.steering_get("provider").is_none(),
+            "the replacement drew the probability instead of inheriting activation"
+        );
+        config.steering_probability = 1.0;
+        assert_eq!(
+            config.steering_get("provider"),
+            Some("192.0.2.11".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn a_reply_is_matched_against_the_transmitted_id() {
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&[0xaa, 0xbb]);
+        reply.extend_from_slice(&[0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            super::parse_reply([0xaa, 0xbb], &reply, 1, None, super::QuestionMatch::None,).is_ok()
+        );
+        assert!(
+            super::parse_reply([0x12, 0x34], &reply, 1, None, super::QuestionMatch::None).is_err()
+        );
     }
 
     #[test]
