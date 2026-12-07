@@ -94,7 +94,7 @@ class Engine(
         stopFile.delete()
         var running: Process? = null
         var lastError: Exception? = null
-        val timeoutMs = if (tun != null) 120_000L else 8_000L
+        val timeoutMs = if (tun != null) 120_000L else 60_000L
         val launches = resolveLaunches(settings)
         for ((label, argv) in launches) {
             val builder = ProcessBuilder(argv + listOf("run", "-c", configFile.absolutePath))
