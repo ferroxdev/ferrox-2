@@ -190,12 +190,10 @@ pub(crate) fn wg_candidates(mode: ScanMode) -> Vec<SocketAddr> {
             out.push(edge);
         }
     }
-    let mut ips: Vec<Ipv4Addr> = seeds;
-    for ip in sample_prefixes(&WG_PREFIXES_V4, strategy.full_subnet, strategy.sample) {
-        if !ips.contains(&ip) {
-            ips.push(ip);
-        }
-    }
+    let ips = merge_sampled(
+        seeds,
+        sample_prefixes(&WG_PREFIXES_V4, strategy.full_subnet, strategy.sample),
+    );
     for edge in spread(&ips, &WG_PORTS, strategy.port_waves) {
         if seen.insert(edge) {
             out.push(edge);
@@ -234,8 +232,9 @@ pub(crate) fn masque_candidates(mode: ScanMode) -> Vec<SocketAddr> {
 }
 
 fn spread(ips: &[Ipv4Addr], ports: &[u16], waves: usize) -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let capacity = ips.len().saturating_mul(waves.max(1));
+    let mut out = Vec::with_capacity(capacity);
+    let mut seen = HashSet::with_capacity(capacity);
     for wave in 0..waves.max(1) {
         for (index, ip) in ips.iter().enumerate() {
             let port = ports[(index + wave) % ports.len()];
@@ -248,27 +247,121 @@ fn spread(ips: &[Ipv4Addr], ports: &[u16], waves: usize) -> Vec<SocketAddr> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum PlanMode {
+    Base,
+    Linear,
+    Even(u64),
+}
+
+#[derive(Clone, Copy)]
+struct PrefixPlan {
+    base: u32,
+    want: u64,
+    mode: PlanMode,
+}
+
 fn sample_prefixes(prefixes: &[&str], full: bool, sample: usize) -> Vec<Ipv4Addr> {
-    let hosts: Vec<Vec<Ipv4Addr>> = prefixes
-        .iter()
-        .map(|prefix| {
-            if full {
-                enumerate_cidr(prefix)
-            } else {
-                sample_cidr(prefix, sample)
-            }
-        })
-        .collect();
-    let width = hosts.iter().map(Vec::len).max().unwrap_or(0);
-    let mut out = Vec::new();
+    let mut plans = Vec::with_capacity(prefixes.len());
+    let mut width = 0u64;
+    let mut total = 0u64;
+    for prefix in prefixes {
+        let plan = if full {
+            full_plan(prefix)
+        } else {
+            sample_plan(prefix, sample)
+        };
+        width = width.max(plan.want);
+        total = total.saturating_add(plan.want);
+        plans.push(plan);
+    }
+    let mut out = Vec::with_capacity(total as usize);
     for index in 0..width {
-        for hosts in &hosts {
-            if let Some(ip) = hosts.get(index) {
-                out.push(*ip);
+        for plan in &plans {
+            if index < plan.want {
+                let offset = match plan.mode {
+                    PlanMode::Base => 0,
+                    PlanMode::Linear => index + 1,
+                    PlanMode::Even(usable) => 1 + index * usable / plan.want,
+                };
+                out.push(Ipv4Addr::from((u64::from(plan.base) + offset) as u32));
             }
         }
     }
     out
+}
+
+fn full_plan(cidr: &str) -> PrefixPlan {
+    let Some((base, prefix)) = parse_cidr(cidr) else {
+        return PrefixPlan {
+            base: 0,
+            want: 0,
+            mode: PlanMode::Base,
+        };
+    };
+    let host_bits = 32u32.saturating_sub(u32::from(prefix));
+    if host_bits == 0 {
+        return PrefixPlan {
+            base,
+            want: 1,
+            mode: PlanMode::Base,
+        };
+    }
+    if host_bits > 12 {
+        return PrefixPlan {
+            base,
+            want: 0,
+            mode: PlanMode::Base,
+        };
+    }
+    PrefixPlan {
+        base,
+        want: (1u64 << host_bits) - 2,
+        mode: PlanMode::Linear,
+    }
+}
+
+fn sample_plan(cidr: &str, count: usize) -> PrefixPlan {
+    let Some((base, prefix)) = parse_cidr(cidr) else {
+        return PrefixPlan {
+            base: 0,
+            want: 0,
+            mode: PlanMode::Base,
+        };
+    };
+    let host_bits = 32u32.saturating_sub(u32::from(prefix));
+    if host_bits >= 32 {
+        return PrefixPlan {
+            base,
+            want: 0,
+            mode: PlanMode::Base,
+        };
+    }
+    let size = 1u64 << host_bits;
+    if size <= 2 {
+        return PrefixPlan {
+            base,
+            want: 1,
+            mode: PlanMode::Base,
+        };
+    }
+    let usable = size - 2;
+    PrefixPlan {
+        base,
+        want: (count as u64).min(usable),
+        mode: PlanMode::Even(usable),
+    }
+}
+
+fn merge_sampled(mut ips: Vec<Ipv4Addr>, sampled: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut known: HashSet<Ipv4Addr> = ips.iter().copied().collect();
+    ips.reserve(sampled.len());
+    for ip in sampled {
+        if known.insert(ip) {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 fn parse_cidr(cidr: &str) -> Option<(u32, u8)> {
@@ -279,6 +372,7 @@ fn parse_cidr(cidr: &str) -> Option<(u32, u8)> {
     ))
 }
 
+#[cfg(test)]
 fn sample_cidr(cidr: &str, count: usize) -> Vec<Ipv4Addr> {
     let Some((base, prefix)) = parse_cidr(cidr) else {
         return Vec::new();
@@ -294,25 +388,14 @@ fn sample_cidr(cidr: &str, count: usize) -> Vec<Ipv4Addr> {
     let usable = size - 2;
     let want = (count as u64).min(usable);
     let mut out = Vec::with_capacity(want as usize);
-    if want == 0 {
-        return out;
-    }
-    let step = usable / want;
-    let remain = usable % want;
-    let mut offset = 1u64;
-    let mut carry = 0u64;
-    for _ in 0..want {
+    for index in 0..want {
+        let offset = 1 + (index * usable / want);
         out.push(Ipv4Addr::from((u64::from(base) + offset) as u32));
-        offset += step;
-        carry += remain;
-        if carry >= want {
-            carry -= want;
-            offset += 1;
-        }
     }
     out
 }
 
+#[cfg(test)]
 fn enumerate_cidr(cidr: &str) -> Vec<Ipv4Addr> {
     let Some((base, prefix)) = parse_cidr(cidr) else {
         return Vec::new();
@@ -1092,74 +1175,170 @@ mod tests {
 }
 
 #[cfg(test)]
-mod sample_cost {
+mod prefix_cost {
     use super::*;
 
-    fn old_sample_cidr(cidr: &str, count: usize) -> Vec<Ipv4Addr> {
-        let Some((base, prefix)) = parse_cidr(cidr) else {
-            return Vec::new();
-        };
-        let host_bits = 32u32.saturating_sub(u32::from(prefix));
-        if host_bits >= 32 {
-            return Vec::new();
-        }
-        let size = 1u64 << host_bits;
-        if size <= 2 {
-            return vec![Ipv4Addr::from(base)];
-        }
-        let usable = size - 2;
-        let want = (count as u64).min(usable);
-        let mut out = Vec::with_capacity(want as usize);
-        for index in 0..want {
-            let offset = 1 + (index * usable / want);
-            out.push(Ipv4Addr::from((u64::from(base) + offset) as u32));
+    fn old_prefixes(prefixes: &[&str], full: bool, sample: usize) -> Vec<Ipv4Addr> {
+        let hosts: Vec<Vec<Ipv4Addr>> = prefixes
+            .iter()
+            .map(|prefix| {
+                if full {
+                    enumerate_cidr(prefix)
+                } else {
+                    sample_cidr(prefix, sample)
+                }
+            })
+            .collect();
+        let width = hosts.iter().map(Vec::len).max().unwrap_or(0);
+        let mut out = Vec::new();
+        for index in 0..width {
+            for hosts in &hosts {
+                if let Some(ip) = hosts.get(index) {
+                    out.push(*ip);
+                }
+            }
         }
         out
     }
 
     #[inline(never)]
-    fn sample_fast(cidr: &str, count: usize, rounds: usize) -> usize {
+    fn prefix_fast(prefixes: &[&str], full: bool, sample: usize, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            let out = super::sample_cidr(std::hint::black_box(cidr), std::hint::black_box(count));
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out[0].octets()[3]));
+            let ips = sample_prefixes(std::hint::black_box(prefixes), full, sample);
+            total = total.wrapping_add(ips.len());
         }
         total
     }
 
     #[inline(never)]
-    fn sample_old(cidr: &str, count: usize, rounds: usize) -> usize {
+    fn prefix_old(prefixes: &[&str], full: bool, sample: usize, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            let out = old_sample_cidr(std::hint::black_box(cidr), std::hint::black_box(count));
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out[0].octets()[3]));
+            let ips = old_prefixes(std::hint::black_box(prefixes), full, sample);
+            total = total.wrapping_add(ips.len());
         }
         total
     }
 
     #[test]
-    fn the_remainder_walk_matches_the_multiply_and_divide() {
-        for (cidr, count) in [
-            ("10.0.0.0/16", 1024),
-            ("10.0.0.0/16", 0),
-            ("162.159.192.0/24", 250),
-            ("10.0.0.0/8", 4096),
-            ("192.0.2.0/30", 2),
-            ("192.0.2.0/31", 1),
-        ] {
-            assert_eq!(
-                super::sample_cidr(cidr, count),
-                old_sample_cidr(cidr, count),
-                "{cidr} {count}"
-            );
-        }
+    fn the_flat_walk_matches_the_staged_hosts() {
+        let sampled = ["162.159.192.0/24", "162.159.193.0/24", "10.0.0.0/30"];
         assert_eq!(
-            sample_fast("10.0.0.0/16", 1024, 2),
-            sample_old("10.0.0.0/16", 1024, 2)
+            sample_prefixes(&sampled, false, 3),
+            old_prefixes(&sampled, false, 3)
         );
+        assert_eq!(
+            prefix_fast(&sampled, false, 3, 4),
+            prefix_old(&sampled, false, 3, 4)
+        );
+
+        let full = ["192.0.2.0/30", "198.51.100.0/29", "203.0.113.0/32"];
+        assert_eq!(
+            sample_prefixes(&full, true, 0),
+            old_prefixes(&full, true, 0)
+        );
+        assert_eq!(
+            prefix_fast(&full, true, 0, 4),
+            prefix_old(&full, true, 0, 4)
+        );
+    }
+}
+
+#[cfg(test)]
+mod merge_cost {
+    use super::*;
+
+    fn merge_old(mut ips: Vec<Ipv4Addr>, sampled: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+        for ip in sampled {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        ips
+    }
+
+    fn seeds() -> Vec<Ipv4Addr> {
+        WG_SEEDS_V4
+            .iter()
+            .filter_map(|text| text.parse().ok())
+            .collect()
+    }
+
+    #[inline(never)]
+    fn merge_fast(sampled: &[Ipv4Addr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let ips = merge_sampled(seeds(), std::hint::black_box(sampled).to_vec());
+            total = total.wrapping_add(ips.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn merge_probe_old(sampled: &[Ipv4Addr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let ips = merge_old(seeds(), std::hint::black_box(sampled).to_vec());
+            total = total.wrapping_add(ips.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_set_merge_matches_the_scan() {
+        let sampled = sample_prefixes(&WG_PREFIXES_V4, false, 140);
+        assert_eq!(
+            merge_sampled(seeds(), sampled.clone()),
+            merge_old(seeds(), sampled.clone())
+        );
+        assert_eq!(merge_fast(&sampled, 4), merge_probe_old(&sampled, 4));
+    }
+}
+
+#[cfg(test)]
+mod spread_cost {
+    use super::*;
+
+    fn spread_old(ips: &[Ipv4Addr], ports: &[u16], waves: usize) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for wave in 0..waves.max(1) {
+            for (index, ip) in ips.iter().enumerate() {
+                let port = ports[(index + wave) % ports.len()];
+                let edge = SocketAddr::from((*ip, port));
+                if seen.insert(edge) {
+                    out.push(edge);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn spread_fast(ips: &[Ipv4Addr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let edges = spread(std::hint::black_box(ips), &WG_PORTS, 3);
+            total = total.wrapping_add(edges.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn spread_probe_old(ips: &[Ipv4Addr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let edges = spread_old(std::hint::black_box(ips), &WG_PORTS, 3);
+            total = total.wrapping_add(edges.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_reserved_spread_matches_the_growing_one() {
+        let ips = sample_prefixes(&WG_PREFIXES_V4, false, 140);
+        assert_eq!(spread(&ips, &WG_PORTS, 3), spread_old(&ips, &WG_PORTS, 3));
+        assert_eq!(spread_fast(&ips, 4), spread_probe_old(&ips, 4));
     }
 }

@@ -43,14 +43,7 @@ pub struct IcmpConfig {
 fn checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0u128;
     let (chunks, remainder) = bytes.as_chunks::<8>();
-    let mut quads = chunks.chunks_exact(4);
-    for quad in &mut quads {
-        sum += u128::from(u64::from_be_bytes(quad[0]))
-            + u128::from(u64::from_be_bytes(quad[1]))
-            + u128::from(u64::from_be_bytes(quad[2]))
-            + u128::from(u64::from_be_bytes(quad[3]));
-    }
-    for chunk in quads.remainder() {
+    for chunk in chunks {
         sum += u128::from(u64::from_be_bytes(*chunk));
     }
     let sum = (sum & 0xffff_ffff_ffff_ffff) + (sum >> 64);
@@ -70,8 +63,9 @@ fn checksum(bytes: &[u8]) -> u16 {
 
 /// Fill the eight ICMP header bytes of `wire`, checksum included for IPv4.
 fn frame(kind: u8, id: u16, seq: u16, v4: bool, wire: &mut [u8]) {
-    let header = (u64::from(kind) << 56) | (u64::from(id) << 16) | u64::from(seq);
-    wire[..8].copy_from_slice(&header.to_be_bytes());
+    wire[0] = kind;
+    wire[4..6].copy_from_slice(&id.to_be_bytes());
+    wire[6..8].copy_from_slice(&seq.to_be_bytes());
     if v4 {
         let sum = checksum(wire);
         wire[2..4].copy_from_slice(&sum.to_be_bytes());
@@ -80,38 +74,10 @@ fn frame(kind: u8, id: u16, seq: u16, v4: bool, wire: &mut [u8]) {
 
 /// The eight ICMP header bytes, checksum included for IPv4, over `body`.
 fn message(kind: u8, id: u16, seq: u16, body: &[u8], v4: bool) -> Vec<u8> {
-    let len = 8 + body.len();
-    let mut out = Vec::with_capacity(len);
-    // SAFETY: capacity is `len`, the header is zeroed and the body copied before `len` is exposed.
-    unsafe {
-        let dst: *mut u8 = out.as_mut_ptr();
-        std::ptr::write_bytes(dst, 0, 8);
-        std::ptr::copy_nonoverlapping(body.as_ptr(), dst.add(8), body.len());
-        out.set_len(len);
-    }
+    let mut out = vec![0u8; 8 + body.len()];
+    out[8..].copy_from_slice(body);
     frame(kind, id, seq, v4, &mut out);
     out
-}
-
-/// One echo request: the sixteen-byte client prefix and `data`, checksum included for IPv4.
-fn request(tag: &[u8; 8], id: u16, seq: u16, data: &[u8], v4: bool) -> Vec<u8> {
-    let len = 16 + data.len();
-    let mut wire = Vec::with_capacity(len);
-    // SAFETY: capacity is `len`, the prefix is zeroed and the bytes written before `len` is exposed.
-    unsafe {
-        let dst: *mut u8 = wire.as_mut_ptr();
-        std::ptr::write_bytes(dst, 0, 16);
-        std::ptr::copy_nonoverlapping(data.as_ptr(), dst.add(16), data.len());
-        wire.set_len(len);
-    }
-    wire[8..16].copy_from_slice(tag);
-    let kind = if v4 {
-        ICMP_ECHO_REQUEST
-    } else {
-        ICMPV6_ECHO_REQUEST
-    };
-    frame(kind, id, seq, v4, &mut wire);
-    wire
 }
 
 /// One parsed echo message: its type, identifier, sequence and trailing data.
@@ -306,7 +272,16 @@ impl Client {
             return Ok(());
         };
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let wire = request(&self.tag, self.id, seq, data, ip.is_ipv4());
+        let v4 = ip.is_ipv4();
+        let kind = if v4 {
+            ICMP_ECHO_REQUEST
+        } else {
+            ICMPV6_ECHO_REQUEST
+        };
+        let mut wire = vec![0u8; 16 + data.len()];
+        wire[8..16].copy_from_slice(&self.tag);
+        wire[16..].copy_from_slice(data);
+        frame(kind, self.id, seq, v4, &mut wire);
         sock.send_to(&wire, SocketAddr::new(ip, 0)).map(|_| ())
     }
 
@@ -774,223 +749,5 @@ mod math_order3_cost {
         }
         let packet: Vec<u8> = (0..1500).map(|at| (at * 31) as u8).collect();
         assert_eq!(checksum_fast(&packet, 4), checksum_old(&packet, 4));
-    }
-}
-
-#[cfg(test)]
-mod math_order4_cost {
-    fn old_checksum(bytes: &[u8]) -> u16 {
-        let mut sum = 0u128;
-        let (chunks, remainder) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            sum += u128::from(u64::from_be_bytes(*chunk));
-        }
-        let sum = (sum & 0xffff_ffff_ffff_ffff) + (sum >> 64);
-        let mut sum = ((sum & 0xffff_ffff) + (sum >> 32)) as u64;
-        let (pairs, last) = remainder.as_chunks::<2>();
-        for pair in pairs {
-            sum = sum.wrapping_add(u64::from(u16::from_be_bytes(*pair)));
-        }
-        if let [byte] = last {
-            sum = sum.wrapping_add(u64::from(*byte) << 8);
-        }
-        while sum >> 16 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        !(sum as u16)
-    }
-
-    fn old_frame(kind: u8, id: u16, seq: u16, v4: bool, wire: &mut [u8]) {
-        wire[0] = kind;
-        wire[4..6].copy_from_slice(&id.to_be_bytes());
-        wire[6..8].copy_from_slice(&seq.to_be_bytes());
-        if v4 {
-            let sum = old_checksum(wire);
-            wire[2..4].copy_from_slice(&sum.to_be_bytes());
-        }
-    }
-
-    fn old_message(kind: u8, id: u16, seq: u16, body: &[u8], v4: bool) -> Vec<u8> {
-        let mut out = vec![0u8; 8 + body.len()];
-        out[8..].copy_from_slice(body);
-        old_frame(kind, id, seq, v4, &mut out);
-        out
-    }
-
-    fn old_request(tag: &[u8; 8], id: u16, seq: u16, data: &[u8], v4: bool) -> Vec<u8> {
-        let kind = if v4 {
-            super::ICMP_ECHO_REQUEST
-        } else {
-            super::ICMPV6_ECHO_REQUEST
-        };
-        let mut wire = vec![0u8; 16 + data.len()];
-        wire[8..16].copy_from_slice(tag);
-        wire[16..].copy_from_slice(data);
-        old_frame(kind, id, seq, v4, &mut wire);
-        wire
-    }
-
-    #[inline(never)]
-    fn checksum_fast(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(super::checksum(std::hint::black_box(bytes))));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn checksum_old(bytes: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(old_checksum(std::hint::black_box(bytes))));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn message_fast(body: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let out = super::message(8, 7, 9, std::hint::black_box(body), true);
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out.last().copied().unwrap_or(0)));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn message_old(body: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let out = old_message(8, 7, 9, std::hint::black_box(body), true);
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out.last().copied().unwrap_or(0)));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn request_fast(tag: &[u8; 8], data: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let wire = super::request(
-                std::hint::black_box(tag),
-                7,
-                9,
-                std::hint::black_box(data),
-                true,
-            );
-            total = total
-                .wrapping_add(wire.len())
-                .wrapping_add(usize::from(wire[8]));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn request_old(tag: &[u8; 8], data: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let wire = old_request(
-                std::hint::black_box(tag),
-                7,
-                9,
-                std::hint::black_box(data),
-                true,
-            );
-            total = total
-                .wrapping_add(wire.len())
-                .wrapping_add(usize::from(wire[8]));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn frame_fast(rounds: usize) -> usize {
-        let mut wire = vec![0u8; 1500];
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            super::frame(8, 7, 9, false, std::hint::black_box(&mut wire));
-            total = total.wrapping_add(usize::from(wire[6]));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn frame_old(rounds: usize) -> usize {
-        let mut wire = vec![0u8; 1500];
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            old_frame(8, 7, 9, false, std::hint::black_box(&mut wire));
-            total = total.wrapping_add(usize::from(wire[6]));
-        }
-        total
-    }
-
-    #[test]
-    fn the_quad_checksum_matches_the_word_one() {
-        for len in 0..=512 {
-            let bytes: Vec<u8> = (0..len).map(|at| (at * 31) as u8).collect();
-            assert_eq!(super::checksum(&bytes), old_checksum(&bytes));
-        }
-        for len in [1024usize, 1500, 4096] {
-            let bytes: Vec<u8> = (0..len).map(|at| (at * 31) as u8).collect();
-            assert_eq!(super::checksum(&bytes), old_checksum(&bytes));
-            let bytes = vec![0xffu8; len];
-            assert_eq!(super::checksum(&bytes), old_checksum(&bytes));
-        }
-        let packet: Vec<u8> = (0..1500).map(|at| (at * 31) as u8).collect();
-        assert_eq!(checksum_fast(&packet, 4), checksum_old(&packet, 4));
-    }
-
-    #[test]
-    fn the_zero_free_message_matches_the_filled_one() {
-        for len in 0..=64 {
-            let body: Vec<u8> = (0..len).map(|at| (at * 37) as u8).collect();
-            assert_eq!(
-                super::message(8, 7, 9, &body, true),
-                old_message(8, 7, 9, &body, true)
-            );
-        }
-        let body: Vec<u8> = (0..1400).map(|at| (at * 37) as u8).collect();
-        assert_eq!(
-            super::message(8, 7, 9, &body, true),
-            old_message(8, 7, 9, &body, true)
-        );
-        assert_eq!(message_fast(&body, 4), message_old(&body, 4));
-    }
-
-    #[test]
-    fn the_zero_free_request_matches_the_filled_one() {
-        let tag = [0x5au8; 8];
-        for len in 0..=64 {
-            let data: Vec<u8> = (0..len).map(|at| (at * 41) as u8).collect();
-            assert_eq!(
-                super::request(&tag, 7, 9, &data, true),
-                old_request(&tag, 7, 9, &data, true)
-            );
-        }
-        let data: Vec<u8> = (0..1400).map(|at| (at * 41) as u8).collect();
-        assert_eq!(
-            super::request(&tag, 7, 9, &data, true),
-            old_request(&tag, 7, 9, &data, true)
-        );
-        assert_eq!(request_fast(&tag, &data, 4), request_old(&tag, &data, 4));
-    }
-
-    #[test]
-    fn the_single_store_header_matches_the_field_writes() {
-        let mut fast = vec![0u8; 1500];
-        let mut old = vec![0u8; 1500];
-        super::frame(8, 0x1234, 0x5678, false, &mut fast);
-        old_frame(8, 0x1234, 0x5678, false, &mut old);
-        assert_eq!(fast, old);
-        super::frame(8, 0x1234, 0x5678, true, &mut fast);
-        old_frame(8, 0x1234, 0x5678, true, &mut old);
-        assert_eq!(fast, old);
-        assert_eq!(frame_fast(4), frame_old(4));
     }
 }
