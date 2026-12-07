@@ -252,17 +252,31 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |at| at + 1);
+    &bytes[start..end]
+}
+
 /// The key the accepted request carried, or an empty slice when it carried none.
 fn check_request<'a>(head: &'a [u8], path: &str, host: &str) -> Option<&'a str> {
-    // One UTF-8 pass and one line scan answers the whole request; the fanout re-validated and rescanned for each field.
-    let text = std::str::from_utf8(head).ok()?;
-    let mut lines = text
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    // Bytes are scanned, and only the fields this carrier reads are decoded: an opaque
+    // unrelated header is not a UTF-8 document.
+    let mut lines = head
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
     let request_line = lines.next()?;
-    let mut parts = request_line.split_whitespace();
+    let mut parts = request_line
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|part| !part.is_empty());
     let _method = parts.next()?;
-    let target = parts.next()?;
+    let target = std::str::from_utf8(parts.next()?).ok()?;
     if !path_matches(target, path) {
         return None;
     }
@@ -272,18 +286,19 @@ fn check_request<'a>(head: &'a [u8], path: &str, host: &str) -> Option<&'a str> 
     let mut request_host = None;
     for line in lines {
         // A colon-less line (the trailing empty one after the terminator, or a stray octet line) is skipped, as the references do.
-        let Some((name, value)) = line.split_once(':') else {
+        let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
             continue;
         };
-        let (name, value) = (name.trim(), value.trim());
-        if name.eq_ignore_ascii_case("upgrade") {
-            upgrade = Some(upgrade.unwrap_or(false) || token_listed(value, "websocket"));
-        } else if name.eq_ignore_ascii_case("connection") {
-            connection = Some(connection.unwrap_or(false) || token_listed(value, "upgrade"));
-        } else if name.eq_ignore_ascii_case("sec-websocket-key") && key.is_none() {
-            key = Some(value);
-        } else if name.eq_ignore_ascii_case("host") && request_host.is_none() {
-            request_host = Some(value);
+        let (name, value) = line.split_at(colon);
+        let (name, value) = (trim_ascii(name), trim_ascii(&value[1..]));
+        if name.eq_ignore_ascii_case(b"upgrade") {
+            upgrade = Some(upgrade.unwrap_or(false) || token_listed(value, b"websocket"));
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            connection = Some(connection.unwrap_or(false) || token_listed(value, b"upgrade"));
+        } else if name.eq_ignore_ascii_case(b"sec-websocket-key") && key.is_none() {
+            key = Some(std::str::from_utf8(value).ok()?);
+        } else if name.eq_ignore_ascii_case(b"host") && request_host.is_none() {
+            request_host = Some(std::str::from_utf8(value).ok()?);
         }
     }
     if !host.is_empty() && !valid_http_host(request_host?, host) {
@@ -297,10 +312,10 @@ fn check_request<'a>(head: &'a [u8], path: &str, host: &str) -> Option<&'a str> 
 }
 
 /// Whether a header value carries `token`, which HTTP spells as a comma-separated list.
-fn token_listed(value: &str, token: &str) -> bool {
+fn token_listed(value: &[u8], token: &[u8]) -> bool {
     value
-        .split(',')
-        .any(|item| item.trim().eq_ignore_ascii_case(token))
+        .split(|byte| *byte == b',')
+        .any(|item| trim_ascii(item).eq_ignore_ascii_case(token))
 }
 
 /// `internet.IsValidHTTPHost`: the request's host, without a port, compared case-insensitively to the configured host.
@@ -339,6 +354,7 @@ pub(crate) fn accept_split<R: Read, W: Write>(
     } else {
         write_switch_answer(&mut write, key)?;
     }
+    write.flush().ok()?;
     Some((
         UpReader {
             read,
@@ -416,12 +432,12 @@ pub(crate) fn connect(
 }
 
 fn check_response(head: &[u8]) -> Option<()> {
-    // One UTF-8 pass and one line scan for status plus both upgrade headers; the fanout cost three of each.
-    let text = std::str::from_utf8(head).ok()?;
-    let mut lines = text
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line));
-    let status = lines.next()?;
+    // Bytes are scanned, and only the status line is decoded: an opaque unrelated header
+    // is not a UTF-8 document.
+    let mut lines = head
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let status = std::str::from_utf8(lines.next()?).ok()?;
     // xray and sing-box read only the version token and the three digits; a reason phrase is free text and may be absent.
     if !status.starts_with("HTTP/1.1 101")
         || !matches!(status.as_bytes().get(12), Some(b' ' | b'\r') | None)
@@ -431,14 +447,15 @@ fn check_response(head: &[u8]) -> Option<()> {
     let mut connection = false;
     let mut upgrade = false;
     for line in lines {
-        let Some((key, value)) = line.split_once(':') else {
+        let Some(colon) = ferrox_core::foxy::octet_in(line, 0, b':') else {
             continue;
         };
-        let (key, value) = (key.trim(), value.trim());
-        if key.eq_ignore_ascii_case("connection") {
-            connection |= token_listed(value, "upgrade");
-        } else if key.eq_ignore_ascii_case("upgrade") {
-            upgrade |= token_listed(value, "websocket");
+        let (key, value) = line.split_at(colon);
+        let (key, value) = (trim_ascii(key), trim_ascii(&value[1..]));
+        if key.eq_ignore_ascii_case(b"connection") {
+            connection |= token_listed(value, b"upgrade");
+        } else if key.eq_ignore_ascii_case(b"upgrade") {
+            upgrade |= token_listed(value, b"websocket");
         }
     }
     if connection && upgrade {
@@ -458,10 +475,12 @@ pub(crate) fn connect_split<R: Read, W: Write>(
     headers: &[(String, String)],
 ) -> Option<(UpReader<R>, W)> {
     send_request(&mut write, host, path, headers)?;
+    write.flush().ok()?;
     let (head, at) = read_upgrade_head(&mut read, HEAD_LIMIT)?;
     check_response(&head[..at])?;
     if !first.is_empty() {
         write.write_all(first).ok()?;
+        write.flush().ok()?;
     }
     Some((
         UpReader {
@@ -638,6 +657,23 @@ mod tests {
     /// A head whose final `\r\n\r\n` lands across two read rounds, with the early payload behind it: the kept read must prove the head from both rounds and hand the payload over whole.
     #[test]
     fn a_head_that_straddles_a_read_round_keeps_its_riding_payload() {
+        struct Split {
+            data: Vec<u8>,
+            at: usize,
+            split: usize,
+        }
+        impl Read for Split {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let want = if self.at < self.split {
+                    (self.split - self.at).min(buf.len())
+                } else {
+                    buf.len().min(self.data.len() - self.at)
+                };
+                buf[..want].copy_from_slice(&self.data[self.at..self.at + want]);
+                self.at += want;
+                Ok(want)
+            }
+        }
         let request = format!(
             "GET /tunnel?ed=2048 HTTP/1.1\r\nHost: oracle.example\r\nX-Filler: {}\r\n\
              Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -648,25 +684,23 @@ mod tests {
             "the filler must put the delimiter past one round, not two: {}",
             request.len()
         );
-        let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
-        let port = listener.local_addr().expect("addr").port();
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accepts");
-            let (mut reader, _write) = accept(stream, "/tunnel", "").expect("upgrades");
-            let mut payload = [0u8; 8];
-            reader.read_exact(&mut payload).expect("reads the payload");
-            assert_eq!(&payload, b"01234567");
-        });
-        let mut stream = Connection::connect(("127.0.0.1", port)).expect("connects");
+        let mut wire = request.into_bytes();
+        wire.extend_from_slice(b"01234567");
         // Split at the round's edge so the delimiter itself straddles, then ride the payload behind it.
-        stream
-            .write_all(&request.as_bytes()[..510])
-            .expect("writes");
-        stream
-            .write_all(&request.as_bytes()[510..])
-            .expect("writes");
-        stream.write_all(b"01234567").expect("writes");
-        server.join().expect("joins");
+        let (mut reader, _write) = accept_split(
+            Split {
+                data: wire,
+                at: 0,
+                split: 510,
+            },
+            Vec::new(),
+            "/tunnel",
+            "",
+        )
+        .expect("upgrades");
+        let mut payload = [0u8; 8];
+        reader.read_exact(&mut payload).expect("reads the payload");
+        assert_eq!(&payload, b"01234567");
     }
 
     #[test]
@@ -686,6 +720,23 @@ mod tests {
         assert!(
             check_request(bare_lf.as_bytes(), "/tunnel", "").is_some(),
             "the reference reads a bare line feed"
+        );
+    }
+
+    /// A header the upgrade does not read is bytes, not a UTF-8 document: one opaque octet in
+    /// an unrelated field must not refuse an otherwise valid request or answer.
+    #[test]
+    fn an_opaque_unrelated_header_does_not_refuse_the_upgrade() {
+        let request = b"GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nX-Opaque: \xE9\r\n\
+                        Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert!(
+            check_request(request, "/tunnel", "oracle.example").is_some(),
+            "an opaque request header refused the upgrade"
+        );
+        let answer = b"HTTP/1.1 101 Switching Protocols\r\nX-Opaque: \xE9\r\n\r\n";
+        assert!(
+            check_response(answer).is_some(),
+            "an opaque answer header refused the upgrade"
         );
     }
 
@@ -1097,21 +1148,49 @@ mod tests {
     /// The record arm takes the buffer its own head read filled, head octets and all: what rode behind the delimiter is handed over inside it, not copied into a second owner.
     #[test]
     fn the_record_head_hands_over_the_buffer_it_filled() {
+        struct Watched {
+            inner: std::io::Cursor<Vec<u8>>,
+            seen: Vec<(usize, usize)>,
+        }
+        impl Read for Watched {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.seen.push((buf.as_ptr() as usize, n));
+                Ok(n)
+            }
+        }
         const HEAD: &[u8] =
             b"GET /tunnel HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
         const TAIL: &[u8] = b"ping";
         let mut wire = Vec::from(HEAD);
         wire.extend_from_slice(TAIL);
-        let (reader, _write) =
-            accept_split(std::io::Cursor::new(wire), Vec::new(), "/tunnel", "").expect("upgrades");
+        let (reader, _write) = accept_split(
+            Watched {
+                inner: std::io::Cursor::new(wire),
+                seen: Vec::new(),
+            },
+            Vec::new(),
+            "/tunnel",
+            "",
+        )
+        .expect("upgrades");
         assert_eq!(reader.at, HEAD.len(), "the cursor sits past the head");
         assert_eq!(
             reader.prefix.len(),
             HEAD.len() + TAIL.len(),
             "one buffer carries the upgrade and what rode behind it"
         );
+        let base = reader.prefix.as_ptr() as usize;
+        let end = base + reader.prefix.capacity();
+        assert!(!reader.read.seen.is_empty(), "the head read saw no buffer");
+        for (at, len) in &reader.read.seen {
+            assert!(
+                *at >= base && *at + *len <= end,
+                "the head read wrote outside the retained buffer"
+            );
+        }
         assert_eq!(
-            reader.prefix[reader.at..].as_ptr() as usize - reader.prefix.as_ptr() as usize,
+            reader.prefix[reader.at..].as_ptr() as usize - base,
             reader.at,
             "and those bytes lie inside the allocation the head read made"
         );
@@ -1149,6 +1228,59 @@ mod tests {
             write.plain.len(),
             1,
             "a dial without a payload writes the request alone"
+        );
+    }
+
+    #[derive(Default)]
+    struct FlushCounter {
+        out: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for FlushCounter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.out.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    /// A `101` written but never flushed is a handshake the peer waits out, so the accept
+    /// flushes the switch answer before it hands the halves over.
+    #[test]
+    fn the_accept_flushes_the_switch_answer() {
+        let head =
+            b"GET /tunnel HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let (_reader, write) = accept_split(
+            std::io::Cursor::new(head.to_vec()),
+            FlushCounter::default(),
+            "/tunnel",
+            "",
+        )
+        .expect("upgrades");
+        assert_eq!(write.flushes, 1, "the switch answer was not flushed");
+    }
+
+    /// The dial writes the request and then the payload; both must reach the wire before the
+    /// answer is awaited, so each write is flushed.
+    #[test]
+    fn the_dial_flushes_the_request_and_the_payload() {
+        let (_reader, write) = connect_split(
+            std::io::Cursor::new(SWITCH.to_vec()),
+            FlushCounter::default(),
+            "oracle.example",
+            "/tunnel",
+            b"ping",
+            &[],
+        )
+        .expect("upgrades");
+        assert_eq!(
+            write.flushes, 2,
+            "a request or payload write was not flushed"
         );
     }
 
@@ -1648,7 +1780,12 @@ mod tests {
             };
             let mut wire = head.clone();
             wire.extend_from_slice(&tail);
-            let outcome = accept_split(std::io::Cursor::new(wire), Vec::new(), &case.path, "");
+            let outcome = accept_split(
+                std::io::Cursor::new(wire),
+                Vec::new(),
+                &case.path,
+                &case.host,
+            );
             let answer = outcome.as_ref().map_or_default(|(_, write)| write.clone());
             let reference_took = fields[0] == "accept";
             let mut measured = Served {
@@ -1919,7 +2056,7 @@ mod tests {
             }
             assert_eq!(cases, 13, "the served cases the script names");
             assert_eq!(
-                verdicts_differing, 1,
+                verdicts_differing, 0,
                 "the verdicts the two sides give differently"
             );
             assert_eq!(answers_differing, 1, "the answers that differ");

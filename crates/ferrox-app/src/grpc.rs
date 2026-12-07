@@ -15,6 +15,9 @@ use crate::h2::{
 
 const MSG_CAP: usize = 16 * 1024 * 1024;
 
+/// The largest frame the standalone preface advertises, and so the largest its reader accepts.
+const RECV_FRAME: usize = 16_384;
+
 /// The control frames a post-`END_STREAM` read pumps before it yields: a peer that never stops sending them must not pin the lane past the half-close the relay owes the target.
 const POST_END_BURST: usize = 16;
 
@@ -321,6 +324,8 @@ pub(crate) struct GrpcReader<R: Read = Connection> {
     head_id: u32,
     /// The flags of the `HEADERS` frame that opened an incomplete block: `END_STREAM` arrives there, not on the final `CONTINUATION`.
     head_flags: u8,
+    /// A `HEADERS` block is open and only a `CONTINUATION` may finish it.
+    head_open: bool,
     /// The one buffer a body uses: DATA frames are read onto its end and decoded there.
     msg: Vec<u8>,
     msg_at: usize,
@@ -922,17 +927,17 @@ impl<R: Read> GrpcReader<R> {
                 self.msg_at = end;
                 return Some(());
             }
-            let key = read_varint(&self.msg, &mut at)?;
+            let key = read_varint(&self.msg[..end], &mut at)?;
             let field = (key >> 3) as u32;
             let wire = (key & 0x07) as u8;
             if field == 0 {
                 return None;
             }
             if field != 1 || wire != 2 {
-                skip_field(&self.msg, &mut at, wire)?;
+                skip_field(&self.msg[..end], &mut at, wire)?;
                 continue;
             }
-            let len = usize::try_from(read_varint(&self.msg, &mut at)?).ok()?;
+            let len = usize::try_from(read_varint(&self.msg[..end], &mut at)?).ok()?;
             let start = at;
             let stop = start.checked_add(len)?;
             if stop > end {
@@ -960,7 +965,7 @@ impl<R: Read> GrpcReader<R> {
             let head = self.frame_head;
             self.frame_have = 0;
             let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
-            if len > FRAME_CAP {
+            if len > RECV_FRAME {
                 return Ok(None);
             }
             let kind = head[3];
@@ -977,6 +982,9 @@ impl<R: Read> GrpcReader<R> {
             });
             (len, kind, flags, id, from)
         };
+        if self.head_open && kind != T_CONT {
+            return Ok(None);
+        }
         let mut filled = self.pending.map_or(0, |pending| pending.filled);
         let outcome = if kind == T_DATA {
             self.fill_msg(from, len, &mut filled)
@@ -1073,6 +1081,7 @@ impl<R: Read> GrpcReader<R> {
         }
         if flags & F_END_HEADERS != 0 {
             self.head_flags = 0;
+            self.head_open = false;
             return self.headers(id, flags, body);
         }
         if self.head.len() + body.len() > HEAD_CAP {
@@ -1080,19 +1089,21 @@ impl<R: Read> GrpcReader<R> {
         }
         self.head.extend_from_slice(body);
         self.head_id = id;
-        self.head_flags = flags;
+        self.head_flags = flags & F_END;
+        self.head_open = true;
         Some(())
     }
 
     fn continue_block(&mut self, id: u32, flags: u8, body: &[u8]) -> Option<()> {
-        if id != self.head_id || self.head.len() + body.len() > HEAD_CAP {
+        if !self.head_open || id != self.head_id || self.head.len() + body.len() > HEAD_CAP {
             return None;
         }
         if flags & F_END_HEADERS != 0 {
             let mut block = std::mem::take(&mut self.head);
             block.extend_from_slice(body);
-            let flags = flags | (self.head_flags & F_END);
+            let flags = F_END_HEADERS | self.head_flags;
             self.head_flags = 0;
+            self.head_open = false;
             return self.headers(id, flags, &block);
         }
         self.head.extend_from_slice(body);
@@ -3307,6 +3318,7 @@ fn new_reader<R: Read>(
         head: Vec::new(),
         head_id: 0,
         head_flags: 0,
+        head_open: false,
         msg: Vec::new(),
         msg_at: 0,
         msg_end: 0,
@@ -5398,12 +5410,28 @@ mod tests {
     /// and settle puts it all on the wire in the same order.
     #[test]
     fn the_tail_keeps_what_a_timed_out_socket_did_not_take() {
-        struct Short(Arc<Mutex<Vec<u8>>>);
+        struct Short {
+            got: Arc<Mutex<Vec<u8>>>,
+            phase: u8,
+        }
         impl std::io::Write for Short {
             fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                let take = data.len().min(100);
-                self.0.lock().unwrap().extend_from_slice(&data[..take]);
-                Ok(take)
+                match self.phase {
+                    0 => {
+                        let take = data.len().min(100);
+                        self.got.lock().unwrap().extend_from_slice(&data[..take]);
+                        self.phase = 1;
+                        Ok(take)
+                    }
+                    1 => {
+                        self.phase = 2;
+                        Err(std::io::ErrorKind::WouldBlock.into())
+                    }
+                    _ => {
+                        self.got.lock().unwrap().extend_from_slice(data);
+                        Ok(data.len())
+                    }
+                }
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
@@ -5418,10 +5446,18 @@ mod tests {
             }
         }
         let got = Arc::new(Mutex::new(Vec::new()));
-        let mut tail = Tail::new(Box::new(Short(Arc::clone(&got))));
+        let mut tail = Tail::new(Box::new(Short {
+            got: Arc::clone(&got),
+            phase: 0,
+        }));
         let payload: Vec<u8> = (0..1000).map(|i| i as u8).collect();
         assert!(matches!(tail.offer_slices(&[&payload]), Accepted::All));
-        assert!(matches!(tail.settle(), Settle::Clear));
+        assert_eq!(
+            tail.bytes.len() - tail.at,
+            900,
+            "the suffix the first write did not take was not kept"
+        );
+        assert!(matches!(tail.settle(), Settle::Advanced));
         assert_eq!(*got.lock().unwrap(), payload);
     }
 
@@ -5976,6 +6012,152 @@ mod tests {
             .expect("reads the second element");
         assert_eq!(&second, b"in");
         assert!(request_ended(&reader));
+    }
+
+    /// A malformed unknown field may not borrow bytes from the next message in the staging buffer.
+    #[test]
+    fn an_unknown_field_cannot_cross_a_multi_hunk_boundary() {
+        let wire = frame(
+            T_HEADERS,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200"), ("content-type", "application/grpc")]),
+        );
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        // A MultiHunk whose only field is an unknown length-delimited field: its declared
+        // ten bytes run two bytes past this message and into the next one.
+        let mut body = vec![0x12, 10, b'a', b'b'];
+        body.extend_from_slice(&multi_message(&[b"ok"]));
+        reader.msg = body;
+        reader.msg_at = 0;
+        reader.msg_end = 4;
+        reader.pay_end = 0;
+        assert!(
+            reader.decode_multi().is_none(),
+            "a field crossing the message boundary was accepted"
+        );
+    }
+
+    /// A frame above the receive limit the standalone preface advertises is refused before its
+    /// body is read, not after a 16 MiB allocation.
+    #[test]
+    fn a_frame_above_the_advertised_receive_limit_is_refused_before_its_body() {
+        struct Counted {
+            inner: std::io::Cursor<Vec<u8>>,
+            read: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+        let mut wire = frame(
+            T_HEADERS,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200"), ("content-type", "application/grpc")]),
+        );
+        let head_len = wire.len();
+        wire.extend_from_slice(&frame(T_DATA, 0, 1, &vec![0u8; 16_385]));
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (mut reader, writer) = connect_split(
+            Counted {
+                inner: std::io::Cursor::new(wire),
+                read: Arc::clone(&read),
+            },
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        let mut got = [0u8; 1];
+        assert!(
+            reader.read(&mut got).is_err(),
+            "an oversized frame was accepted"
+        );
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            head_len + 9,
+            "the body of an oversized frame was read"
+        );
+    }
+
+    /// The undefined `0x01` flag on a `CONTINUATION` is not `END_STREAM`; only the opening
+    /// `HEADERS` frame may end the request half.
+    #[test]
+    fn a_continuation_unknown_flag_does_not_end_the_stream() {
+        let block = block_encode(&[(":status", "200"), ("content-type", "application/grpc")]);
+        let cut = block.len() / 2;
+        let mut wire = frame(T_HEADERS, 0, 1, &block[..cut]);
+        wire.extend_from_slice(&frame(T_CONT, 0x01 | F_END_HEADERS, 1, &block[cut..]));
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        assert!(reader.pump().expect("headers").is_some());
+        assert!(reader.pump().expect("continuation").is_some());
+        assert!(
+            !reader.remote_end,
+            "an undefined CONTINUATION flag ended the stream"
+        );
+    }
+
+    /// A control frame may not slip between `HEADERS` and its `CONTINUATION`.
+    #[test]
+    fn a_control_frame_cannot_interrupt_a_header_block() {
+        let block = block_encode(&[(":status", "200")]);
+        let mut wire = frame(T_HEADERS, 0, 1, &block[..1]);
+        wire.extend_from_slice(&frame(T_PING, 0, 0, &[0u8; 8]));
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        assert!(reader.pump().expect("headers").is_some());
+        assert!(
+            reader.pump().expect("ping").is_none(),
+            "a PING interrupted an open header block"
+        );
+    }
+
+    /// A `CONTINUATION` with no open block is a connection error.
+    #[test]
+    fn an_unsolicited_continuation_is_refused() {
+        let wire = frame(
+            T_CONT,
+            F_END_HEADERS,
+            1,
+            &block_encode(&[(":status", "200")]),
+        );
+        let (mut reader, writer) = connect_split(
+            std::io::Cursor::new(wire),
+            Sink::default(),
+            "127.0.0.1",
+            "/x",
+        )
+        .expect("dials");
+        drop(writer);
+        assert!(
+            reader.pump().expect("continuation").is_none(),
+            "a bare CONTINUATION was accepted"
+        );
     }
 
     /// A zero-length `END_STREAM` frame is not flow-controlled, so it spends none of either window.

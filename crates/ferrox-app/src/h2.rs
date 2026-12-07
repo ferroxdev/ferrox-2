@@ -316,12 +316,14 @@ impl Decoder {
         mut block: &[u8],
         field: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Option<()> {
+        let mut seen_field = false;
         while !block.is_empty() {
             let first = block[0];
             if first & 0x80 != 0 {
                 let (index, rest) = prefixed(block, 7)?;
                 let (name, value) = indexed(&self.table, index)?;
                 field(name, value);
+                seen_field = true;
                 block = rest;
             } else if first & 0x40 != 0 {
                 let (index, rest) = prefixed(block, 6)?;
@@ -339,9 +341,13 @@ impl Decoder {
                 };
                 let rest = append(rest, &mut value)?;
                 field(&name, &value);
+                seen_field = true;
                 self.insert(name, value);
                 block = rest;
             } else if first & 0x20 != 0 {
+                if seen_field {
+                    return None;
+                }
                 let (max, rest) = prefixed(block, 5)?;
                 if max > 4096 {
                     return None;
@@ -369,6 +375,7 @@ impl Decoder {
                 };
                 let (value, rest) = string(rest, &mut self.value)?;
                 field(name, value);
+                seen_field = true;
                 block = rest;
             }
         }
@@ -536,5 +543,20 @@ mod tests {
             warm
         );
         assert!(decoder.name.is_empty() && decoder.value.is_empty());
+    }
+
+    /// A dynamic-table size update must lead its header block: one after a field would evict
+    /// entries the block already decoded against.
+    #[test]
+    fn a_table_size_update_after_a_field_is_refused() {
+        let mut decoder = Decoder::default();
+        let mut fields = 0;
+        assert!(
+            decoder
+                .decode(&[0x82, 0x20], &mut |_, _| fields += 1)
+                .is_none(),
+            "a size update after a field was accepted"
+        );
+        assert_eq!(fields, 1, "the leading field still decodes");
     }
 }
