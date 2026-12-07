@@ -76,6 +76,78 @@ struct DialState {
     failed_until: Option<Instant>,
 }
 
+/// The passthrough value rides only on a shaped hello; a stock draw falls back to the shaped default.
+fn shaped_fallback(fingerprint: ferrox_core::tls::Fingerprint) -> ferrox_core::tls::Fingerprint {
+    if fingerprint.is_shaped() {
+        fingerprint
+    } else {
+        ferrox_core::tls::Fingerprint::default()
+    }
+}
+
+/// A dial socket that re-arms its timeouts from the establishment deadline before every operation.
+struct EstablishmentTcp {
+    io: TcpStream,
+    deadline: Instant,
+    active: Arc<AtomicBool>,
+}
+
+impl EstablishmentTcp {
+    fn new(io: TcpStream, deadline: Instant) -> Self {
+        Self {
+            io,
+            deadline,
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn arm(&self) -> io::Result<()> {
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "psiphon light: establishment deadline expired",
+            ));
+        }
+        self.io
+            .set_read_timeout(Some(left))
+            .and_then(|()| self.io.set_write_timeout(Some(left)))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.active.store(false, Ordering::Release);
+        self.io.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.active.store(false, Ordering::Release);
+        self.io.set_write_timeout(timeout)
+    }
+}
+
+impl Read for EstablishmentTcp {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.io.read(buffer)
+    }
+}
+
+impl Write for EstablishmentTcp {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.io.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.io.flush()
+    }
+}
+
+impl ferrox_core::tls::RecordAlignment for EstablishmentTcp {}
+
 impl Client {
     /// Decode and validate the signed entry once, so a bad entry is one line at startup.
     pub(crate) fn new(config: Config) -> Result<Self, String> {
@@ -157,8 +229,8 @@ impl Client {
         let (tcp, ipv6) = self.tcp_connect(proxy)?;
         let tcp_duration = started.elapsed();
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(self.config.dial_timeout));
-        let _ = tcp.set_write_timeout(Some(self.config.dial_timeout));
+        let deadline = started + self.config.dial_timeout;
+        let tcp = EstablishmentTcp::new(tcp, deadline);
 
         let passthrough =
             crate::psiphon_ssh::tls_passthrough(&crate::psiphon::hex(&self.entry.obfuscation_key))?;
@@ -166,7 +238,9 @@ impl Client {
         let tls = TlsConfig {
             server_name: sni.clone(),
             insecure: true,
-            fingerprint: Some(self.config.tls_shape.fingerprint(false, None)),
+            fingerprint: Some(shaped_fallback(
+                self.config.tls_shape.fingerprint(false, None),
+            )),
             client_random: Some(passthrough),
             ..TlsConfig::default()
         };
@@ -198,7 +272,11 @@ impl Client {
 
         let header = self.header(connection, &destination, tcp_duration, tls_duration)?;
         let stream = LightStream::new(session, header);
-        let local = loopback(stream, self.config.dial_timeout)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("psiphon light: dial deadline expired".to_owned());
+        }
+        let local = loopback(stream, remaining)?;
         let _ = ipv6;
         Ok((local, sni))
     }
@@ -391,7 +469,7 @@ fn decode_entry(encoded: &[u8]) -> Result<ProxyEntry, String> {
 fn verify_name(leaf: &[u8], expected: &str) -> bool {
     let mut names = Vec::new();
     let mut san_present = false;
-    collect_names(leaf, 0, leaf.len(), 0, &mut san_present, &mut names);
+    collect_names(leaf, &mut san_present, &mut names);
     if names.is_empty() {
         if san_present {
             return false;
@@ -404,35 +482,43 @@ fn verify_name(leaf: &[u8], expected: &str) -> bool {
     }
 }
 
-/// Collect every DNS name in one certificate DER element.
-fn collect_names(
-    der: &[u8],
-    at: usize,
-    end: usize,
-    depth: usize,
-    san_present: &mut bool,
-    out: &mut Vec<String>,
-) {
-    if depth > 32 {
+/// Collect every DNS name in the certificate's subjectAltName extension, if it has one.
+fn collect_names(der: &[u8], san_present: &mut bool, out: &mut Vec<String>) {
+    let Some((0x30, certificate, _)) = element(der, 0) else {
         return;
-    }
-    let mut at = at;
-    while at < end {
+    };
+    let Some((0x30, tbs, tbs_end)) = element(der, certificate) else {
+        return;
+    };
+    let mut at = tbs;
+    while at < tbs_end {
         let Some((tag, body, next)) = element(der, at) else {
             return;
         };
-        if tag == 0x06 && der.get(body..next) == Some(&[0x55, 0x1d, 0x11][..]) {
-            *san_present = true;
-            let mut after = next;
-            if let Some((0x01, _, after_bool)) = element(der, after) {
-                after = after_bool;
+        if tag == 0xa3 {
+            let Some((0x30, seq, seq_end)) = element(der, body) else {
+                return;
+            };
+            let mut at = seq;
+            while at < seq_end {
+                let Some((0x30, extension, extension_end)) = element(der, at) else {
+                    return;
+                };
+                if let Some((0x06, oid, oid_end)) = element(der, extension)
+                    && der.get(oid..oid_end) == Some(&[0x55, 0x1d, 0x11][..])
+                {
+                    *san_present = true;
+                    let mut value_at = oid_end;
+                    if let Some((0x01, _, bool_end)) = element(der, value_at) {
+                        value_at = bool_end;
+                    }
+                    if let Some((0x04, value_body, value_end)) = element(der, value_at) {
+                        collect_general_names(der, value_body, value_end, out);
+                    }
+                }
+                at = extension_end;
             }
-            if let Some((0x04, body, end)) = element(der, after) {
-                collect_general_names(der, body, end, out);
-            }
-        }
-        if tag & 0x20 != 0 {
-            collect_names(der, body, next, depth + 1, san_present, out);
+            return;
         }
         at = next;
     }
@@ -807,6 +893,7 @@ trait Peer: Read + Write {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    fn shutdown_write(&self) -> io::Result<()>;
 }
 
 impl Peer for TcpStream {
@@ -829,9 +916,65 @@ impl Peer for TcpStream {
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         TcpStream::set_nonblocking(self, nonblocking)
     }
+
+    fn shutdown_write(&self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+/// Flush the TLS writer; an idle timeout means upload is still pending, not failed.
+fn flush_upload<T: Write>(stream: &mut T) -> io::Result<bool> {
+    match stream.flush() {
+        Ok(()) => Ok(true),
+        Err(error) if idle(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Deliver EOF to the loopback peer once the downstream bytes are all handed over.
+fn note_downstream_eof<P: Peer>(peer: &P, drained: bool, sent: &mut bool) -> Option<Instant> {
+    if drained && !*sent {
+        let _ = peer.shutdown_write();
+        *sent = true;
+        return Some(Instant::now());
+    }
+    None
+}
+
+/// Write buffered downstream bytes to the peer; false means the relay should return.
+fn write_down<P: Peer>(
+    peer: &mut P,
+    down: &[u8],
+    at: &mut usize,
+    len: &mut usize,
+    last_upload: &mut Instant,
+    drained: &mut Instant,
+) -> bool {
+    if *at >= *len {
+        return true;
+    }
+    match peer.write(&down[*at..*len]) {
+        Ok(0) => false,
+        Ok(count) => {
+            *at += count;
+            *last_upload = Instant::now();
+            *drained = Instant::now();
+            if *at == *len {
+                *at = 0;
+                *len = 0;
+            }
+            true
+        }
+        Err(error) if idle(&error) => {
+            std::thread::sleep(POLL);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Service both directions over one framed TLS stream, keeping partial writes.
+#[allow(clippy::too_many_lines)]
 fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer: P) {
     let _ = peer.set_nodelay(true);
     let _ = peer.set_read_timeout(Some(POLL));
@@ -847,6 +990,8 @@ fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer:
     let mut drained = Instant::now();
     let mut draining = false;
     let mut half_closed = false;
+    let mut down_eof_sent = false;
+    let mut down_eof_at = Instant::now();
     loop {
         let queued = stream.queued();
         if peer_eof && queued > 0 && last_upload.elapsed() >= DRAIN {
@@ -855,27 +1000,19 @@ fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer:
         if peer_eof && queued == 0 && draining && drained.elapsed() >= DRAIN {
             return;
         }
-        if down_at < down_len {
-            match peer.write(&down[down_at..down_len]) {
-                Ok(0) => return,
-                Ok(count) => {
-                    down_at += count;
-                    last_upload = Instant::now();
-                    drained = Instant::now();
-                }
-                Err(error) if idle(&error) => std::thread::sleep(POLL),
-                Err(_) => return,
-            }
-            if down_at == down_len {
-                down_at = 0;
-                down_len = 0;
-            }
+        if !write_down(
+            &mut peer,
+            &down,
+            &mut down_at,
+            &mut down_len,
+            &mut last_upload,
+            &mut drained,
+        ) {
+            return;
         }
-        match stream.flush() {
-            Ok(()) => {}
-            Err(error) if idle(&error) => {}
-            Err(_) => return,
-        }
+        let Ok(upload_flushed) = flush_upload(&mut stream) else {
+            return;
+        };
         if stream.queued() < queued {
             last_upload = Instant::now();
         }
@@ -929,7 +1066,16 @@ fn relay<T: Read + Write + Queued + HalfClose, P: Peer>(mut stream: T, mut peer:
                 Err(_) => return,
             }
         }
-        if stream_eof && down_at == down_len {
+        if let Some(at) =
+            note_downstream_eof(&peer, stream_eof && down_at == down_len, &mut down_eof_sent)
+        {
+            down_eof_at = at;
+        }
+        if down_eof_sent
+            && stream.queued() == 0
+            && upload_flushed
+            && (peer_eof || down_eof_at.elapsed() >= DRAIN)
+        {
             return;
         }
     }
@@ -1638,6 +1784,7 @@ mod tests {
 
     /// A full peer write sleeps instead of spinning the relay at full speed.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_blocked_peer_does_not_spin_the_relay() {
         struct Blocked {
             down: Vec<u8>,
@@ -1676,6 +1823,7 @@ mod tests {
         struct BlockedPeer {
             writes: Arc<std::sync::atomic::AtomicUsize>,
             accept: Arc<std::sync::atomic::AtomicBool>,
+            shutdowns: Arc<std::sync::atomic::AtomicUsize>,
         }
         impl Read for BlockedPeer {
             fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
@@ -1697,6 +1845,9 @@ mod tests {
         }
         impl Peer for BlockedPeer {
             fn peek(&self, _buf: &mut [u8]) -> io::Result<usize> {
+                if self.shutdowns.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    return Ok(0);
+                }
                 Err(io::Error::new(io::ErrorKind::WouldBlock, "empty"))
             }
             fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
@@ -1711,6 +1862,11 @@ mod tests {
             fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
                 Ok(())
             }
+            fn shutdown_write(&self) -> io::Result<()> {
+                self.shutdowns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
         }
 
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1722,6 +1878,7 @@ mod tests {
         let peer = BlockedPeer {
             writes: Arc::clone(&writes),
             accept: Arc::clone(&accept),
+            shutdowns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let handle = std::thread::spawn(move || relay(stream, peer));
         std::thread::sleep(Duration::from_millis(200));
@@ -1731,6 +1888,140 @@ mod tests {
         assert!(
             while_blocked < 100,
             "the relay wrote {while_blocked} times while the peer was blocked"
+        );
+    }
+
+    /// After the downstream EOF the relay half-closes the peer, then keeps draining upload.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn upload_continues_after_the_downstream_eof_half_close() {
+        struct EofStream {
+            down: Option<Vec<u8>>,
+            written: Arc<Mutex<Vec<u8>>>,
+            flushes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Read for EofStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.down.take() {
+                    Some(down) => {
+                        buf[..down.len()].copy_from_slice(&down);
+                        Ok(down.len())
+                    }
+                    None => Ok(0),
+                }
+            }
+        }
+        impl Write for EofStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.lock().expect("written").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        impl Queued for EofStream {
+            fn queued(&self) -> usize {
+                usize::from(self.flushes.load(std::sync::atomic::Ordering::Relaxed) < 2)
+            }
+        }
+        impl HalfClose for EofStream {
+            fn shutdown_write(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct LatePeer {
+            down_received: Arc<Mutex<Vec<u8>>>,
+            shutdown_seen: Arc<std::sync::atomic::AtomicBool>,
+            delivered: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Read for LatePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self
+                    .delivered
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return Ok(0);
+                }
+                let upload = b"upload-after-eof";
+                buf[..upload.len()].copy_from_slice(upload);
+                Ok(upload.len())
+            }
+        }
+        impl Write for LatePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.down_received
+                    .lock()
+                    .expect("down")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Peer for LatePeer {
+            fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+                use std::sync::atomic::Ordering;
+                if !self.shutdown_seen.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                if self.delivered.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                if !buf.is_empty() {
+                    buf[0] = b'x';
+                }
+                Ok(1)
+            }
+            fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+            fn set_nonblocking(&self, _nonblocking: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn shutdown_write(&self) -> io::Result<()> {
+                self.shutdown_seen
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let down_received = Arc::new(Mutex::new(Vec::new()));
+        let shutdown_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = EofStream {
+            down: Some(b"down-bytes".to_vec()),
+            written: Arc::clone(&written),
+            flushes: Arc::clone(&flushes),
+        };
+        let peer = LatePeer {
+            down_received: Arc::clone(&down_received),
+            shutdown_seen: Arc::clone(&shutdown_seen),
+            delivered: Arc::clone(&delivered),
+        };
+        let handle = std::thread::spawn(move || relay(stream, peer));
+        handle.join().expect("relay");
+        assert!(shutdown_seen.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            down_received.lock().expect("down").as_slice(),
+            b"down-bytes"
+        );
+        assert_eq!(
+            written.lock().expect("written").as_slice(),
+            b"upload-after-eof"
         );
     }
 
@@ -1998,6 +2289,83 @@ mod tests {
         assert!(!verify_name(&named, "Example CA"));
         let address = certificate_with_san(Some(der(0x87, &[192, 0, 2, 1])));
         assert!(!verify_name(&address, "edge.example"));
+    }
+
+    #[test]
+    fn a_stock_fingerprint_falls_back_to_the_shaped_default() {
+        assert!(super::shaped_fallback(ferrox_core::tls::Fingerprint::stock()).is_shaped());
+        let shaped = ferrox_core::tls::Fingerprint::default();
+        assert!(shaped.is_shaped());
+        assert_eq!(super::shaped_fallback(shaped), shaped);
+    }
+
+    #[test]
+    fn an_expired_establishment_deadline_refuses_the_first_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let tcp = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("past");
+        let mut socket = super::EstablishmentTcp::new(tcp, past);
+        let mut buffer = [0u8; 4];
+        let error = socket.read(&mut buffer).expect_err("expired deadline");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    /// SAN OID bytes outside the extensions list do not suppress the CN fallback.
+    fn san_oid_bytes_outside_the_extensions_do_not_suppress_the_cn() {
+        let signature = der_parts(
+            0x30,
+            &[
+                der(
+                    0x06,
+                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+                ),
+                der(0x05, &[]),
+            ],
+        );
+        let decoy_subject = der_parts(
+            0x30,
+            &[
+                der_parts(
+                    0x31,
+                    &[der_parts(
+                        0x30,
+                        &[der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, b"edge.example")],
+                    )],
+                ),
+                der_parts(
+                    0x31,
+                    &[der_parts(
+                        0x30,
+                        &[
+                            der(0x06, &[0x55, 0x1d, 0x11]),
+                            der(0x04, &der_parts(0x30, &[der(0x82, b"evil.example")])),
+                        ],
+                    )],
+                ),
+            ],
+        );
+        let tbs = vec![
+            der(0x02, &[1]),
+            signature.clone(),
+            certificate_name("Example CA"),
+            der_parts(
+                0x30,
+                &[der(0x17, b"240101000000Z"), der(0x17, b"250101000000Z")],
+            ),
+            decoy_subject,
+        ];
+        let cert = der_parts(
+            0x30,
+            &[der_parts(0x30, &tbs), signature, der(0x03, &[0, 1])],
+        );
+        assert!(
+            verify_name(&cert, "edge.example"),
+            "a SAN-shaped value in the subject must not count as a SAN extension"
+        );
+        assert!(!verify_name(&cert, "evil.example"));
     }
 
     #[test]
