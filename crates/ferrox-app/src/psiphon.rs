@@ -10177,7 +10177,7 @@ pub(crate) fn server_from_entry_json(
         meek: meek.map(Box::new),
         unfronted_meek: unfronted_meek.map(Box::new),
         inproxy_meek: inproxy_meek.map(Box::new),
-        tactics,
+        tactics: tactics.map(Box::new),
         inproxy,
         tls_inproxy,
         inproxy_shadowsocks_key: shadowsocks_key,
