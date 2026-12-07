@@ -196,12 +196,14 @@ fn mac_services() -> Result<Vec<String>, String> {
     Ok(services)
 }
 
+#[cfg(target_os = "macos")]
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
+#[cfg(target_os = "linux")]
 fn exec_quote(exe: &std::path::Path) -> String {
     let text: String = exe
         .display()
