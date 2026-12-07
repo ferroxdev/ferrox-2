@@ -24,6 +24,9 @@ enum class Protocol {
     @SerialName("hysteria") HYSTERIA,
     @SerialName("hysteria2") HYSTERIA2,
     @SerialName("tuic") TUIC,
+    @SerialName("anytls") ANYTLS,
+    @SerialName("shadowtls") SHADOWTLS,
+    @SerialName("naive") NAIVE,
     @SerialName("wireguard") WIREGUARD,
     @SerialName("socks") SOCKS,
     @SerialName("http") HTTP,
@@ -39,6 +42,9 @@ enum class Protocol {
             HYSTERIA -> "Hysteria"
             HYSTERIA2 -> "Hysteria2"
             TUIC -> "TUIC"
+            ANYTLS -> "AnyTLS"
+            SHADOWTLS -> "ShadowTLS"
+            NAIVE -> "Naive"
             WIREGUARD -> "WireGuard"
             SOCKS -> "SOCKS"
             HTTP -> "HTTP"

@@ -34,6 +34,9 @@ pub enum Protocol {
     Hysteria,
     Hysteria2,
     Tuic,
+    AnyTls,
+    ShadowTls,
+    Naive,
     Wireguard,
     Socks,
     Http,
@@ -52,6 +55,9 @@ impl Protocol {
             Self::Hysteria => "Hysteria",
             Self::Hysteria2 => "Hysteria2",
             Self::Tuic => "TUIC",
+            Self::AnyTls => "AnyTLS",
+            Self::ShadowTls => "ShadowTLS",
+            Self::Naive => "Naive",
             Self::Wireguard => "WireGuard",
             Self::Socks => "SOCKS",
             Self::Http => "HTTP",
@@ -72,6 +78,9 @@ impl Protocol {
                 | Self::Hysteria
                 | Self::Hysteria2
                 | Self::Tuic
+                | Self::AnyTls
+                | Self::ShadowTls
+                | Self::Naive
                 | Self::Wireguard
                 | Self::Socks
                 | Self::Http

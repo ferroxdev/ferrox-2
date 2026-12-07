@@ -175,6 +175,24 @@ pub fn parse_link(link: &str) -> Result<Profile, ImportError> {
             profile.port = share.port;
             profile
         }
+        "anytls" => {
+            let mut profile = Profile::new(pick_name(&share, "AnyTLS"), Protocol::AnyTls);
+            profile.address.clone_from(&share.host);
+            profile.port = share.port;
+            profile
+        }
+        "shadowtls" => {
+            let mut profile = Profile::new(pick_name(&share, "ShadowTLS"), Protocol::ShadowTls);
+            profile.address.clone_from(&share.host);
+            profile.port = share.port;
+            profile
+        }
+        "naive+https" | "naive+http" | "naive" => {
+            let mut profile = Profile::new(pick_name(&share, "Naive"), Protocol::Naive);
+            profile.address.clone_from(&share.host);
+            profile.port = share.port;
+            profile
+        }
         "wireguard" | "wg" => {
             let mut profile = Profile::new(pick_name(&share, "WireGuard"), Protocol::Wireguard);
             profile.address.clone_from(&share.host);
@@ -445,6 +463,9 @@ fn parse_clash(text: &str) -> Result<Vec<Profile>, ImportError> {
             "hysteria" => Protocol::Hysteria,
             "hysteria2" | "hy2" => Protocol::Hysteria2,
             "tuic" => Protocol::Tuic,
+            "anytls" => Protocol::AnyTls,
+            "shadowtls" => Protocol::ShadowTls,
+            "naive" => Protocol::Naive,
             "wireguard" => Protocol::Wireguard,
             "socks5" | "socks" => Protocol::Socks,
             "http" => Protocol::Http,
@@ -491,6 +512,9 @@ fn parse_singbox(text: &str) -> Result<Vec<Profile>, ImportError> {
             "hysteria" => Protocol::Hysteria,
             "hysteria2" => Protocol::Hysteria2,
             "tuic" => Protocol::Tuic,
+            "anytls" => Protocol::AnyTls,
+            "shadowtls" => Protocol::ShadowTls,
+            "naive" => Protocol::Naive,
             "wireguard" => Protocol::Wireguard,
             "socks" => Protocol::Socks,
             "http" => Protocol::Http,

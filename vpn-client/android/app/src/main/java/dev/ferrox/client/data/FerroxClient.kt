@@ -40,6 +40,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.URL
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -85,7 +86,12 @@ class FerroxClient(context: Context) {
     private val appContext = context.applicationContext
     private val repository = StoreRepository(appContext)
     private val engine = Engine(appContext, repository) { line -> onEngineLog(line) }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+            CoroutineExceptionHandler { _, error ->
+                runCatching { log(LogLevel.ERROR, "client", "internal error: ${error.message}") }
+            },
+    )
     private val connectMutex = Mutex()
     private val storeMutex = Mutex()
 
