@@ -89,7 +89,7 @@ jobs:
       wide: ${{ steps.scope.outputs.wide }}
       methods: ${{ steps.scope.outputs.methods }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -150,13 +150,15 @@ jobs:
           else
             echo "present=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: foxy-relay-${{ matrix.os }}
       # The mint receives the account secrets, so the binary that runs it is built
       # from the default branch and never from the ref chosen at dispatch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
@@ -190,7 +192,7 @@ jobs:
       # the leg below cannot tell a refused tunnel from a runner that cannot
       # carry a megabyte, and the macos leg has been red for both reasons
       # across this workflow's history. This control names which one it is.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
@@ -912,7 +914,7 @@ jobs:
           tail -n 60 ferrox-relay.log
       - name: Keep the whole lane log
         if: always() && steps.secrets.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ferrox-relay-log-${{ matrix.os }}
           path: |
@@ -1031,7 +1033,7 @@ jobs:
             echo "::error::ref carries a character a branch or tag may not"
             exit 1
           fi
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Check secrets present
@@ -1046,13 +1048,15 @@ jobs:
           else
             echo "present=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: foxy-ab
       # The mint receives the account secrets, so the binary that runs it is
       # built from the default branch and never from the ref chosen at dispatch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
@@ -1069,7 +1073,7 @@ jobs:
       - name: Fetch the arman pin
         if: steps.secrets.outputs.present == 'true'
         run: ./scripts/fetch-upstream.sh --only arman-vpn-client
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: steps.secrets.outputs.present == 'true'
         with:
           go-version-file: upstream/arman-vpn-client/core/go.mod
@@ -1139,7 +1143,7 @@ jobs:
             --json target/foxy-ab/summary.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Upload the A/B evidence
         if: always() && steps.secrets.outputs.present == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: foxy-ab
           path: |
@@ -1160,7 +1164,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/result

@@ -51,11 +51,11 @@ jobs:
     runs-on: ${{ inputs.os }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: stable
       - name: install perf
@@ -129,7 +129,7 @@ jobs:
               --sort symbol --percent-limit 0.5 > "$base.callers.txt" 2>&1 || true
           done
           du -sh profile || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: profile-${{ github.run_id }}

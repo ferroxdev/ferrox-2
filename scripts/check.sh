@@ -68,6 +68,7 @@ if [[ $fast == 0 ]]; then
     check-windows-binary-paths \
     check-method-docs \
     check-ci-scope \
+    check-workflow-pins \
     check-method-superset
 
   step "benchmark and matrix selftests"
