@@ -2870,9 +2870,7 @@ fn io(
                 }
             }
         }
-        let sent_before = conn.stats().sent;
-        let recv_before = conn.stats().recv;
-        let sent_bytes_before = conn.stats().sent_bytes;
+        let before = conn.stats();
         while let Some(packet) = unsent.take().or_else(|| from_tunnel.try_recv().ok()) {
             match send_datagram(&mut conn, stream, &packet) {
                 Emission::Queued => {}
@@ -2897,7 +2895,8 @@ fn io(
             let _ = conn.close(false, 0, b"rebind");
             break;
         }
-        if let Err(reason) = control.read_stream(&mut conn) {
+        let readable = conn.stream_readable(control.id) || !control.buf.is_empty();
+        if readable && let Err(reason) = control.read_stream(&mut conn) {
             eprintln!("masque: {reason}");
             break;
         }
@@ -2925,17 +2924,19 @@ fn io(
         }
         if let Some(period) = keepalive {
             let now = Instant::now();
-            if conn.stats().sent != sent_before || conn.stats().recv != recv_before {
+            let after = conn.stats();
+            if after.sent != before.sent || after.recv != before.recv {
                 keepalive_at = Some(now + period);
             }
             if keepalive_at.is_some_and(|at| now >= at) {
                 let _ = conn.send_ack_eliciting();
                 keepalive_at = Some(now + period);
             }
-        }
-        quic::flush_egress(&mut conn, sock);
-        if let Some(pacer) = pacer.as_mut() {
-            pacer.account(conn.stats().sent_bytes.saturating_sub(sent_bytes_before));
+            if let Some(pacer) = pacer.as_mut() {
+                pacer.account(after.sent_bytes.saturating_sub(before.sent_bytes));
+            }
+        } else if let Some(pacer) = pacer.as_mut() {
+            pacer.account(conn.stats().sent_bytes.saturating_sub(before.sent_bytes));
         }
     }
 }
