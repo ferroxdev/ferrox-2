@@ -7570,7 +7570,7 @@ mod tests {
         assert!(channel.next_batch(&mut batch, 32).expect("rest"));
         assert_eq!(batch.len(), 8);
         channel.recycle_chunks(batch.drain(..));
-        assert_eq!(lock(&pool).len(), 40);
+        assert_eq!(lock(&pool).len(), PACKET_POOL.min(40));
         assert!(!channel.next_batch(&mut batch, 32).expect("eof"));
     }
 
