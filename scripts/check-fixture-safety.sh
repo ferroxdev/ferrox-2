@@ -40,6 +40,7 @@ DEFAULT_DNS = {
 CLIENT_DNS = {
     "vpn-client/crates/ferrox-client/src/model.rs",
     "vpn-client/crates/ferrox-gui-native/src/macos.rs",
+    "vpn-client/crates/ferrox-gui-native/src/linux_gtk.rs",
     "vpn-client/crates/ferrox-gui-slint/ui/app.slint",
     "vpn-client/android/app/src/main/java/dev/ferrox/client/model/Model.kt",
     "vpn-client/android/app/src/main/java/dev/ferrox/client/ui/screens/Dns.kt",
