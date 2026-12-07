@@ -74,9 +74,8 @@ fn frame(kind: u8, id: u16, seq: u16, v4: bool, wire: &mut [u8]) {
 
 /// The eight ICMP header bytes, checksum included for IPv4, over `body`.
 fn message(kind: u8, id: u16, seq: u16, body: &[u8], v4: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + body.len());
-    out.extend_from_slice(&[0u8; 8]);
-    out.extend_from_slice(body);
+    let mut out = vec![0u8; 8 + body.len()];
+    out[8..].copy_from_slice(body);
     frame(kind, id, seq, v4, &mut out);
     out
 }
@@ -734,37 +733,6 @@ mod math_order3_cost {
         total
     }
 
-    fn old_message(kind: u8, id: u16, seq: u16, body: &[u8], v4: bool) -> Vec<u8> {
-        let mut out = vec![0u8; 8 + body.len()];
-        out[8..].copy_from_slice(body);
-        super::frame(kind, id, seq, v4, &mut out);
-        out
-    }
-
-    #[inline(never)]
-    fn message_fast(body: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let out = super::message(8, 7, 9, std::hint::black_box(body), true);
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out.last().copied().unwrap_or(0)));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn message_old(body: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let out = old_message(8, 7, 9, std::hint::black_box(body), true);
-            total = total
-                .wrapping_add(out.len())
-                .wrapping_add(usize::from(out.last().copied().unwrap_or(0)));
-        }
-        total
-    }
-
     #[test]
     fn the_echo_checksum_costs_the_word_width() {
         for len in 0..=512 {
@@ -775,24 +743,11 @@ mod math_order3_cost {
             let packet: Vec<u8> = (0..len).map(|at| (at * 31) as u8).collect();
             assert_eq!(super::checksum(&packet), old_checksum(&packet));
         }
+        for len in [8usize, 1024, 1500, 4096] {
+            let packet = vec![0xffu8; len];
+            assert_eq!(super::checksum(&packet), old_checksum(&packet));
+        }
         let packet: Vec<u8> = (0..1500).map(|at| (at * 31) as u8).collect();
         assert_eq!(checksum_fast(&packet, 4), checksum_old(&packet, 4));
-    }
-
-    #[test]
-    fn the_echo_body_skips_the_zero_fill() {
-        for len in 0..=16 {
-            let body: Vec<u8> = (0..len).map(|at| (at * 37) as u8).collect();
-            assert_eq!(
-                super::message(8, 7, 9, &body, true),
-                old_message(8, 7, 9, &body, true)
-            );
-        }
-        let body: Vec<u8> = (0..1400).map(|at| (at * 37) as u8).collect();
-        assert_eq!(
-            super::message(8, 7, 9, &body, true),
-            old_message(8, 7, 9, &body, true)
-        );
-        assert_eq!(message_fast(&body, 4), message_old(&body, 4));
     }
 }

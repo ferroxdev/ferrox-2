@@ -711,8 +711,6 @@ shadowtls  shadowtls::math_order3_cost::the_record_mask_costs_the_chunk_width  f
 shadowtls  shadowtls::math_order3_cost::the_record_mask_costs_the_chunk_width  ferrox_app::shadowtls::math_order3_cost::xor_old
 kcp  kcp::icmp::math_order3_cost::the_echo_checksum_costs_the_word_width  ferrox_core::kcp::icmp::math_order3_cost::checksum_fast
 kcp  kcp::icmp::math_order3_cost::the_echo_checksum_costs_the_word_width  ferrox_core::kcp::icmp::math_order3_cost::checksum_old
-kcp  kcp::icmp::math_order3_cost::the_echo_body_skips_the_zero_fill  ferrox_core::kcp::icmp::math_order3_cost::message_fast
-kcp  kcp::icmp::math_order3_cost::the_echo_body_skips_the_zero_fill  ferrox_core::kcp::icmp::math_order3_cost::message_old
 dns-outbound  dnsnet::math_order3_cost::the_doh_authority_costs_the_bracketed_host  ferrox_app::dnsnet::math_order3_cost::authority_fast
 dns-outbound  dnsnet::math_order3_cost::the_doh_authority_costs_the_bracketed_host  ferrox_app::dnsnet::math_order3_cost::authority_old
 dns-outbound  dnsnet::math_order3_cost::the_doh_content_length_costs_the_decimal_write  ferrox_app::dnsnet::math_order3_cost::length_fast
