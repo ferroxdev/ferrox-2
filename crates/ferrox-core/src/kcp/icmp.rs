@@ -398,18 +398,7 @@ impl Server {
                 "xicmp opens neither an IPv4 nor an IPv6 socket",
             ));
         }
-        let ips: Vec<IpAddr> = config
-            .ips
-            .iter()
-            .copied()
-            .filter(|ip| {
-                if ip.is_ipv4() {
-                    v4.is_some()
-                } else {
-                    v6.is_some()
-                }
-            })
-            .collect();
+        let ips = config.ips.clone();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
