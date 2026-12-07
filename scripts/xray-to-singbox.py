@@ -271,10 +271,76 @@ def _transport(stream, server=False):
     raise ValueError(f"sing-box at this pin has no `{network}` transport")
 
 
+def _shadowtls_chain(outbounds):
+    if len(outbounds) < 2:
+        return None
+    source = outbounds[0]
+    stream = source.get("streamSettings") or {}
+    dialer = (stream.get("sockopt") or {}).get("dialerProxy")
+    if not dialer:
+        return None
+    target = next(
+        (item for item in outbounds if item.get("tag") == dialer and item.get("protocol") == "shadowtls"),
+        None,
+    )
+    if target is None:
+        return None
+    settings = source.get("settings") or {}
+    server = _first(settings.get("servers"), "`servers`")
+    protocol = source.get("protocol")
+    if protocol not in ("socks", "http"):
+        raise ValueError(f"ShadowTLS dialer carries no `{protocol}` outbound here")
+    proxy = {
+        "type": protocol,
+        "tag": source.get("tag", "proxy"),
+        "server": server.get("address", server.get("server")),
+        "server_port": server.get("port", server.get("server_port")),
+        "detour": target.get("tag", "shadowtls"),
+    }
+    if protocol == "socks":
+        proxy["version"] = "5"
+        users = server.get("users")
+        if users:
+            user = _first(users, "`servers[0].users`")
+            proxy["username"] = user.get("user", "")
+            proxy["password"] = user.get("pass", "")
+    shadow_settings = target.get("settings") or {}
+    shadow_server = (
+        _first(shadow_settings.get("servers"), "`servers`")
+        if shadow_settings.get("servers")
+        else shadow_settings
+    )
+    version = int(shadow_server.get("version") or shadow_settings.get("version") or 1)
+    shadow = {
+        "type": "shadowtls",
+        "tag": target.get("tag", "shadowtls"),
+        "server": shadow_server.get("address", shadow_server.get("server")),
+        "server_port": shadow_server.get("port", shadow_server.get("server_port")),
+        "version": version,
+    }
+    if version >= 2:
+        password = shadow_server.get("password") or shadow_settings.get("password")
+        if password:
+            shadow["password"] = password
+        users = shadow_settings.get("users")
+        if isinstance(users, list) and users:
+            shadow["users"] = [
+                {"name": user.get("name", f"user-{index}"), "password": user["password"]}
+                for index, user in enumerate(users)
+            ]
+    tls = _tls(target.get("streamSettings") or {})
+    if tls is not None:
+        shadow["tls"] = tls
+    return {"outbounds": [proxy, shadow], "route": {"final": proxy["tag"]}}
+
+
 def convert(document):
     outbounds = document.get("outbounds")
     if not isinstance(outbounds, list) or not outbounds:
         raise ValueError("`outbounds` must be a non-empty array")
+    chain = _shadowtls_chain(outbounds)
+    if chain is not None:
+        return chain
     source = outbounds[0]
     protocol = source.get("protocol")
     if not protocol:
@@ -425,6 +491,18 @@ def _server_tls(stream):
     return tls
 
 
+def _shadowtls_handshake(handshake):
+    server = handshake.get("server") or handshake.get("address")
+    port = handshake.get("server_port") or handshake.get("port")
+    if not server or not port:
+        raise ValueError("the ShadowTLS handshake needs a server and a port")
+    converted = {"server": server, "server_port": int(port)}
+    detour = handshake.get("detour")
+    if detour:
+        converted["detour"] = detour
+    return converted
+
+
 def _server_inbound(inbound):
     protocol = inbound.get("protocol")
     if protocol == "socks":
@@ -474,6 +552,42 @@ def _server_inbound(inbound):
         tls = _server_tls(inbound.get("streamSettings") or {})
         if tls is not None:
             converted["tls"] = tls
+        return converted
+    if protocol == "shadowtls":
+        settings = inbound.get("settings") or {}
+        version = int(settings.get("version") or inbound.get("version") or 1)
+        converted = {
+            "type": "shadowtls",
+            "tag": inbound.get("tag", "shadowtls-in"),
+            "listen": inbound.get("listen", "127.0.0.1"),
+            "listen_port": inbound["port"],
+            "version": version,
+        }
+        if version >= 2:
+            users = settings.get("users")
+            if isinstance(users, list) and users:
+                converted["users"] = [
+                    {"name": user.get("name", f"user-{index}"), "password": user["password"]}
+                    for index, user in enumerate(users)
+                ]
+            elif settings.get("password"):
+                converted["password"] = settings["password"]
+        handshake = settings.get("handshake")
+        if isinstance(handshake, dict):
+            converted["handshake"] = _shadowtls_handshake(handshake)
+        handshake_for_server_name = settings.get("handshake_for_server_name")
+        if isinstance(handshake_for_server_name, dict) and handshake_for_server_name:
+            converted["handshake_for_server_name"] = {
+                name: _shadowtls_handshake(value)
+                for name, value in handshake_for_server_name.items()
+                if isinstance(value, dict)
+            }
+        for key in ("strict_mode", "wildcard_sni"):
+            if key in settings:
+                converted[key] = settings[key]
+        detour = inbound.get("detour") or settings.get("detour")
+        if detour:
+            converted["detour"] = detour
         return converted
     if protocol == "anytls":
         settings = inbound.get("settings") or {}

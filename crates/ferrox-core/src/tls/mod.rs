@@ -117,6 +117,10 @@ pub struct TlsConfig {
     /// Omit the legacy 32-byte session id from a shaped hello, as Psiphon's
     /// `NoDefaultTLSSessionIDProbability` makes uTLS do for a randomized profile.
     pub omit_session_id: bool,
+    /// Authenticate the shaped hello's 32-byte session id under this key with HMAC-SHA1:
+    /// the first 28 bytes stay random and the last four cover the hello with that tag
+    /// zeroed, as `ShadowTLS` v3 proves its password. `None` keeps a fresh random id.
+    pub session_id_hmac: Option<Vec<u8>>,
     /// An exact RFC 7685 padding extension body length, moved to the front of a shaped hello as
     /// Psiphon's `TLSPadding` does. `None` keeps each preset's own padding rule.
     pub padding: Option<u16>,
@@ -1069,6 +1073,17 @@ impl<S: Stream> ClientSession<S> {
             Self::Stock(session) => session.get_ref(),
             Self::Shaped(session) => session.get_ref(),
             Self::Legacy(session) => session.get_ref(),
+        }
+    }
+
+    /// Take the shaped transport back out after a handshake, with bytes its reader
+    /// already buffered. Stock and legacy sessions cannot hand back their transport.
+    pub fn into_shaped_io(self) -> Result<(S, Vec<u8>), TlsError> {
+        match self {
+            Self::Shaped(session) => Ok(session.into_transport()),
+            Self::Stock(_) | Self::Legacy(_) => Err(TlsError::Other(
+                "only a shaped TLS session can hand back its transport".to_owned(),
+            )),
         }
     }
 

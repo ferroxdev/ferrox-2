@@ -740,18 +740,28 @@ while read -r id traffic connections iterations payload duration_ms; do
     continue
   }
   coverport=""
-  if [[ "$id" == *reality* ]]; then
+  if [[ "$id" == *reality* || "$id" == shadowtls-* ]]; then
     coverport="$(matrix_srvport)" || {
-      cells_failed+=("$id (could not allocate a REALITY cover port)")
+      cells_failed+=("$id (could not allocate a cover port)")
       status=1
       continue
     }
-    export MATRIX_REALITY_DEST="127.0.0.1:$coverport"
+    if [[ "$id" == *reality* ]]; then
+      export MATRIX_REALITY_DEST="127.0.0.1:$coverport"
+    else
+      unset MATRIX_REALITY_DEST
+    fi
   else
     unset MATRIX_REALITY_DEST
   fi
   innerport=""
-  if matrix_nested_carrier "$id"; then
+  if [[ "$id" == shadowtls-* ]]; then
+    innerport="$(matrix_srvport)" || {
+      cells_failed+=("$id (could not allocate a ShadowTLS inner port)")
+      status=1
+      continue
+    }
+  elif matrix_nested_carrier "$id"; then
     if (( gool_sharded )); then
       innerport="$(matrix_udp_srvport_range "$shard_count")"
     else

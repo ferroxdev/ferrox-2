@@ -238,6 +238,9 @@ impl<S: Stream> Session<S> {
         if let Some(key) = &cfg.obfuscated_ticket {
             hello.set_obfuscated_ticket(&key.0, ticket_now())?;
         }
+        if let Some(key) = &cfg.session_id_hmac {
+            hello.authenticate_session_id(key);
+        }
         let verifier = crate::tls::rustls_backend::verifier(cfg)?;
         let mut session = Self::with_hello(profile, cfg.server_name.clone(), verifier, hello, io)?;
         session.kernel_tx = cfg.kernel_tx;
@@ -324,6 +327,17 @@ impl<S: Stream> Session<S> {
 
     pub(crate) fn get_ref(&self) -> &S {
         &self.io
+    }
+
+    /// Recover the transport after a completed handshake, with any bytes the shaped
+    /// record reader buffered past the last record it consumed.
+    pub(crate) fn into_transport(self) -> (S, Vec<u8>) {
+        let leftover = if self.in_at < self.inbuf.len() {
+            self.inbuf[self.in_at..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (self.io, leftover)
     }
 
     pub(crate) fn closed(&self) -> bool {

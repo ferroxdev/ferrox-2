@@ -90,6 +90,7 @@ mod router;
 mod router_script;
 mod shadowsocks;
 mod shadowsocks2022;
+mod shadowtls;
 mod shutdown;
 mod singmux;
 mod sniff;

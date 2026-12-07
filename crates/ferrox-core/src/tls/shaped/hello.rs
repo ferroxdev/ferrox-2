@@ -685,6 +685,26 @@ impl Hello {
         self.msg[39..71].fill(0);
     }
 
+    /// Replaces the session id with 28 random bytes and the first four bytes of an
+    /// HMAC-SHA1 under `key` over this hello with that tag zeroed, as `ShadowTLS` v3
+    /// proves its password in the `ClientHello`.
+    pub(crate) fn authenticate_session_id(&mut self, key: &[u8]) {
+        if self.session_id_empty {
+            self.session_id_empty = false;
+            self.msg = self.encode(None);
+        }
+        let mut session = self.session_id;
+        session[28..].fill(0);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+        let mut context = ring::hmac::Context::with_key(&key);
+        context.update(&self.msg[..39]);
+        context.update(&session[..28]);
+        context.update(&[0u8; 4]);
+        context.update(&self.msg[71..]);
+        session[28..].copy_from_slice(&context.sign().as_ref()[..4]);
+        self.seal_session(session);
+    }
+
     /// Omits the legacy session id, as uTLS does for Psiphon's
     /// `NoDefaultTLSSessionIDProbability`.
     pub(crate) fn clear_session_id(&mut self) {
@@ -1545,6 +1565,27 @@ mod tests {
             .expect("a shaped dial hello");
         assert_eq!(hello.random, random);
         assert_eq!(&hello.msg[6..38], &random);
+    }
+
+    #[test]
+    fn an_hmac_session_id_covers_the_hello_with_a_zero_tag() {
+        let profile = Fingerprint::resolve("chrome")
+            .expect("a preset name resolves")
+            .profile()
+            .expect("a shaped profile");
+        let mut hello = Hello::build(profile, "example.com", &[], false, &[], None)
+            .expect("a shaped dial hello");
+        hello.clear_session_id();
+        hello.authenticate_session_id(b"secret");
+        assert_eq!(hello.msg[38], 32);
+        assert_eq!(&hello.msg[39..67], &hello.session_id[..28]);
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, b"secret");
+        let mut context = ring::hmac::Context::with_key(&key);
+        context.update(&hello.msg[..39]);
+        context.update(&hello.msg[39..67]);
+        context.update(&[0u8; 4]);
+        context.update(&hello.msg[71..]);
+        assert_eq!(&hello.msg[67..71], &context.sign().as_ref()[..4]);
     }
 
     #[test]

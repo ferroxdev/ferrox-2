@@ -1450,3 +1450,7 @@ foxy-relay direct-answer-returned-when-every-relay-fails 1 ferrox-app::relay_loo
 foxy-relay syscalls-per-relayed-call UNBLESSED scripts/count-ops.sh
 foxy-relay user-space-copies-per-relayed-call UNBLESSED no copy checker yet
 foxy-relay seconds-per-relayed-call UNBLESSED CI bench.yml (gate 3)
+shadowtls ops-retired-instructions UNBLESSED scripts/count-ops.sh
+shadowtls syscalls-per-connect UNBLESSED scripts/count-ops.sh
+shadowtls payload-copies-per-record UNBLESSED scripts/count-ops.sh
+shadowtls nanoseconds-per-record UNBLESSED .github/workflows/bench.yml
