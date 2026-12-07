@@ -2101,6 +2101,19 @@ const BUNDLES: [&str; 10] = [
     "C:/msys64/usr/ssl/certs/ca-bundle.crt",
 ];
 
+const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_capped(path: &std::path::Path, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
 pub(crate) fn system_roots() -> ferrox_core::tls::Anchors {
     // Read once for the process: the platform store is not a per-flow input, and every dial that asked for it was paying a walk of the filesystem and a copy of every certificate in it.
     static READ_ONCE: OnceLock<ferrox_core::tls::Anchors> = OnceLock::new();
@@ -2120,7 +2133,7 @@ fn platform_roots() -> Vec<Vec<u8>> {
         return roots;
     }
     if let Ok(path) = std::env::var("SSL_CERT_FILE")
-        && let Ok(pem) = std::fs::read(&path)
+        && let Some(pem) = read_capped(std::path::Path::new(&path), MAX_BUNDLE_BYTES)
     {
         let roots = parse_ca_pem(&pem);
         if !roots.is_empty() {
@@ -2128,7 +2141,7 @@ fn platform_roots() -> Vec<Vec<u8>> {
         }
     }
     for path in BUNDLES {
-        if let Ok(pem) = std::fs::read(path) {
+        if let Some(pem) = read_capped(std::path::Path::new(path), MAX_BUNDLE_BYTES) {
             let roots = parse_ca_pem(&pem);
             if !roots.is_empty() {
                 return roots;
@@ -2139,7 +2152,7 @@ fn platform_roots() -> Vec<Vec<u8>> {
     if let Ok(entries) = std::fs::read_dir("/system/etc/security/cacerts") {
         let mut roots = Vec::new();
         for entry in entries.flatten() {
-            let Ok(bytes) = std::fs::read(entry.path()) else {
+            let Some(bytes) = read_capped(&entry.path(), MAX_BUNDLE_BYTES) else {
                 continue;
             };
             if bytes.starts_with(b"-----BEGIN") {

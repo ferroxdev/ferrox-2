@@ -59,6 +59,7 @@ pub(crate) struct Session {
     pub(crate) migrated: Arc<AtomicBool>,
     // Written once by `connect` from the auth response and read by the UDP dial that follows: a server that skips the lane header still carries TCP flows, so the flag gates datagrams only, never the connection.
     pub(crate) udp_supported: bool,
+    pub(crate) cc_rx: u64,
     /// The pooled connection's one socket reader; `None` on a dial that drives the socket itself.
     pub(crate) driver: Option<Arc<Driver>>,
     /// Wakes a writer whose stream filled its window when the reader has taken a datagram: an ACK frees send capacity, and a 5 ms poll on a loopback ACK is fifty times too coarse.
@@ -237,6 +238,7 @@ impl Driver {
                 net,
                 migrated,
                 udp_supported: false,
+                cc_rx: 0,
                 driver: None,
                 send_wake: None,
                 keep_alive,
@@ -656,7 +658,7 @@ pub(crate) fn hysteria_padding(min: usize, max: usize, raw: &mut [u8; 2050]) -> 
     std::str::from_utf8(&raw[3..end]).expect("alphanumeric")
 }
 
-fn post_auth(session: &Session, auth: &str, cc_rx: u64) -> Option<bool> {
+fn post_auth(session: &Session, auth: &str, cc_rx: u64) -> Option<(bool, u64)> {
     let mut raw = [0u8; 2050];
     let padding = hysteria_padding(256, 2048, &mut raw);
     let mut block = Vec::with_capacity(AUTH_REQUEST_ROOM + auth.len() + padding.len());
@@ -670,7 +672,7 @@ fn post_auth(session: &Session, auth: &str, cc_rx: u64) -> Option<bool> {
     }
     let deadline = Instant::now() + crate::quic::HANDSHAKE_TIMEOUT;
     let body = read_headers_block(session, AUTH_STREAM, deadline)?;
-    hysteria::read_auth_response(&body)
+    hysteria::read_auth_response_full(&body)
 }
 
 /// The handshakes this process has paid; a test watches a reused connection leave it untouched.
@@ -792,6 +794,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         net: Arc::new(AtomicU64::new(net)),
         migrated: Arc::default(),
         udp_supported: false,
+        cc_rx: 0,
         driver: None,
         send_wake: None,
         keep_alive,
@@ -804,8 +807,9 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
         .quic
         .as_ref()
         .map_or(0, |params| params.brutal_down);
-    let udp = post_auth(&session, &dial.config.auth, cc_rx)?;
+    let (udp, advertised_cc_rx) = post_auth(&session, &dial.config.auth, cc_rx)?;
     session.udp_supported = udp;
+    session.cc_rx = advertised_cc_rx;
     Some(session)
 }
 
@@ -926,6 +930,7 @@ impl Flow {
                 net: Arc::new(AtomicU64::new(crate::quic::network_generation())),
                 migrated: Arc::default(),
                 udp_supported: false,
+                cc_rx: 0,
                 driver: None,
                 send_wake: None,
                 keep_alive: None,
@@ -1908,7 +1913,7 @@ fn serve_file(dir: &str, request: &hysteria::H3Request, out: &mut Vec<u8>) {
     if path.is_dir() {
         let index = path.join("index.html");
         if let Some(index) = contained(&root, &index)
-            && let Ok(bytes) = std::fs::read(&index)
+            && let Ok(bytes) = read_cover(&index)
         {
             let kind = hysteria::content_type(&index.to_string_lossy());
             return hysteria::encode_h3_response(200, &[("content-type", kind)], &bytes, out);
@@ -1922,10 +1927,28 @@ fn serve_file(dir: &str, request: &hysteria::H3Request, out: &mut Vec<u8>) {
         );
     }
     let kind = hysteria::content_type(&path.to_string_lossy());
-    match std::fs::read(&path) {
+    match read_cover(&path) {
         Ok(bytes) => hysteria::encode_h3_response(200, &[("content-type", kind)], &bytes, out),
         Err(_) => not_found(out),
     }
+}
+
+const MAX_COVER_FILE: u64 = 16 * 1024 * 1024;
+
+fn read_cover(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_COVER_FILE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_COVER_FILE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cover file too large",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Resolves a real path and keeps it only when it still lies under `root`, so a symlink inside the cover directory cannot name a file outside it.
@@ -5071,6 +5094,7 @@ mod tests {
             net: Arc::new(AtomicU64::new(crate::quic::network_generation())),
             migrated: Arc::default(),
             udp_supported: false,
+            cc_rx: 0,
             driver: None,
             send_wake: None,
             keep_alive: None,

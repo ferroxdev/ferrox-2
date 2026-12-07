@@ -97,6 +97,15 @@ impl DeviceConfig {
             Some(_) => return Err("wireguard: `peers` is not an array".to_owned()),
             None => return Err("wireguard: no `peers`".to_owned()),
         };
+        let mut seen_public = std::collections::HashSet::new();
+        let mut deduped = Vec::with_capacity(peers.len());
+        for peer in peers.into_iter().rev() {
+            if seen_public.insert(peer.public) {
+                deduped.push(peer);
+            }
+        }
+        deduped.reverse();
+        let peers = deduped;
         if peers.is_empty() {
             return Err("wireguard: no `peers`".to_owned());
         }

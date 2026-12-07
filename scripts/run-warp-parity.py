@@ -225,7 +225,7 @@ def measured_command(cmd, env, log_dir, name, timeout):
     stdout = (log_dir / f"{name}.stdout.log").open("w")
     stderr = (log_dir / f"{name}.stderr.log").open("w")
     start = time.monotonic()
-    proc = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr)
+    proc = subprocess.Popen(cmd, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
     status_file = pathlib.Path(f"/proc/{proc.pid}/status")
     stat_file = pathlib.Path(f"/proc/{proc.pid}/stat")
     peak_rss = 0
@@ -248,8 +248,14 @@ def measured_command(cmd, env, log_dir, name, timeout):
         except (OSError, IndexError, ValueError):
             pass
         if time.monotonic() - start > timeout:
-            proc.kill()
-            proc.wait()
+            try:
+                os.killpg(proc.pid, 9)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
             stdout.close()
             stderr.close()
             fail(f"{name} did not finish inside {timeout}s")
@@ -465,7 +471,10 @@ def stop_process(proc, handle):
                 os.killpg(proc.pid, 9)
             except ProcessLookupError:
                 pass
-            proc.wait()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
     handle.close()
 
 

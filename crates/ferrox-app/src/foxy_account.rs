@@ -200,7 +200,27 @@ impl TokenFile {
     ) -> bool {
         use crate::json::{self, Json};
         if let Some(dir) = self.path.parent() {
+            let mut ancestor: Option<&std::path::Path> = Some(dir);
+            while let Some(current) = ancestor {
+                if current
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    eprintln!(
+                        "foxy: refusing to write the session through a symlinked directory: {}",
+                        current.display()
+                    );
+                    return false;
+                }
+                ancestor = current.parent();
+            }
+            let existed = dir.exists();
             let _ = std::fs::create_dir_all(dir);
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
             crate::ownership::hand_back(dir);
         }
         let Some(_lock) = self.lock_file() else {
@@ -2877,6 +2897,29 @@ mod tests {
         let endpoint = endpoint.without_resumption();
         assert!(!endpoint.tls().resumption);
         assert!(!endpoint.tls_h2().resumption);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_parent_directory_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("ferrox-foxy-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        symlink(&outside, base.join("linkparent")).expect("symlink");
+        let path = base.join("linkparent").join("session.json");
+        let file =
+            TokenFile::new(path.to_str().expect("utf-8"), "user@example.test").expect("token file");
+        assert!(
+            !file.save(None, Some("pending")),
+            "a symlinked parent refuses the save"
+        );
+        assert!(
+            !outside.join("session.json").exists(),
+            "nothing is created through the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

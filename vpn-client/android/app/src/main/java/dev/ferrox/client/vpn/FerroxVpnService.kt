@@ -147,6 +147,10 @@ class FerroxVpnService : VpnService() {
                 return START_STICKY
             }
         }
+        if (intent == null && client.userDisconnected()) {
+            stopVpn()
+            return START_NOT_STICKY
+        }
         stopping = false
         acquireWakeLock()
         startForegroundCompat(getString(R.string.notification_disconnected))

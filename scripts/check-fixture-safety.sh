@@ -17,7 +17,7 @@ import os, re, subprocess, sys
 result = subprocess.run(
     ["git", "grep", "-I", "-z", "--name-only", "-E",
      r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", "--", "."],
-    capture_output=True)
+    capture_output=True, timeout=60)
 if result.returncode not in (0, 1):
     sys.exit(result.returncode)
 raw = result.stdout
@@ -101,7 +101,7 @@ def allowed(a, b, c, d, f):
 bad = 0
 for f in files:
     try:
-        text = open(f, encoding="utf-8", errors="replace").read()
+        text = open(f, encoding="utf-8", errors="replace", timeout=60).read()
     except OSError:
         continue
     for n, line in enumerate(text.splitlines(), 1):
@@ -185,7 +185,7 @@ if selftest:
 result = subprocess.run(
     ["git", "grep", "-I", "-n", "-E",
      r"(vless|vmess|trojan|ss)://[^@#? ]+@[^/:?# ]+", "--", "."],
-    capture_output=True, text=True, encoding="utf-8", errors="replace")
+    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 if result.returncode not in (0, 1):
     sys.exit(result.returncode)
 bad = 0
@@ -200,7 +200,7 @@ for line in result.stdout.splitlines():
         bad += 1
 vmess_result = subprocess.run(
     ["git", "grep", "-I", "-n", "-E", r"vmess://[A-Za-z0-9+/=_-]+", "--", "."],
-    capture_output=True, text=True, encoding="utf-8", errors="replace")
+    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 if vmess_result.returncode not in (0, 1):
     sys.exit(vmess_result.returncode)
 for line in vmess_result.stdout.splitlines():
@@ -219,7 +219,7 @@ for line in vmess_result.stdout.splitlines():
         bad += 1
 ss_result = subprocess.run(
     ["git", "grep", "-I", "-n", "-E", r"ss://[A-Za-z0-9+/=_-]+", "--", "."],
-    capture_output=True, text=True, encoding="utf-8", errors="replace")
+    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 if ss_result.returncode not in (0, 1):
     sys.exit(ss_result.returncode)
 for line in ss_result.stdout.splitlines():

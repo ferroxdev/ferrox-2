@@ -22,6 +22,7 @@ const REPLACEMENT_MAX: usize = 65_536;
 const MAX_GROUP_DEPTH: usize = 64;
 const EXPANSION_MAX: usize = 65_536;
 const MAX_SYSTEM_RESOLVERS: usize = 4;
+const MAX_TRANSFORM_SPECS: usize = 1024;
 
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -69,6 +70,9 @@ impl Transforms {
     ) -> Self {
         let mut compiled = HashMap::new();
         for (name, transforms) in specs {
+            if compiled.len() >= MAX_TRANSFORM_SPECS {
+                break;
+            }
             let mut items = Vec::new();
             let mut valid = true;
             for (find, replacement) in transforms {
@@ -559,6 +563,9 @@ fn run_transforms<'a>(
     mut value: std::borrow::Cow<'a, [u8]>,
 ) -> io::Result<std::borrow::Cow<'a, [u8]>> {
     for transform in transforms {
+        if !transform.find.is_match(value.as_ref()) {
+            continue;
+        }
         let mut replacement = Vec::new();
         let mut work = 0;
         generate(&transform.replacement, &mut replacement, &mut work).map_err(|why| {
@@ -567,9 +574,6 @@ fn run_transforms<'a>(
                 format!("psiphon transform: {why}"),
             )
         })?;
-        if !transform.find.is_match(value.as_ref()) {
-            continue;
-        }
         value = std::borrow::Cow::Owned(replace_bounded(
             &transform.find,
             &replacement,

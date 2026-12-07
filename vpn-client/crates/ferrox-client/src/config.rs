@@ -381,6 +381,17 @@ fn foxy_grant(text: &str, value: &Value) -> Option<FoxyImport> {
     })
 }
 
+fn read_capped_text(path: &std::path::Path, cap: u64) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= cap).then_some(text)
+}
+
 fn foxy_token_file(path: &str) -> Option<String> {
     use std::io::Read as _;
     let canonical = std::fs::canonicalize(path).ok()?;
@@ -582,7 +593,7 @@ pub fn foxy_account_email() -> Option<String> {
         credentials.push(dir.join("credentials"));
     }
     for path in credentials {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_capped_text(&path, 64 * 1024) else {
             continue;
         };
         for line in text.lines() {
@@ -598,11 +609,9 @@ pub fn foxy_account_email() -> Option<String> {
     if let Some(dir) = cli_conf_dir() {
         tokens.push(dir.join("foxy-token.json"));
     }
-    tokens.into_iter().find_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| token_email(&text))
-    })
+    tokens
+        .into_iter()
+        .find_map(|path| read_capped_text(&path, 1024 * 1024).and_then(|text| token_email(&text)))
 }
 
 fn unquote(raw: &str) -> String {
@@ -631,7 +640,7 @@ fn foxy_account() -> Result<(String, String), String> {
         paths.push(dir.join("credentials"));
     }
     for path in paths {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_capped_text(&path, 64 * 1024) else {
             continue;
         };
         for line in text.lines() {
@@ -651,7 +660,7 @@ fn foxy_account() -> Result<(String, String), String> {
     }
     if email.is_empty()
         && let Some(token) = foxy_token()?
-        && let Ok(text) = std::fs::read_to_string(token)
+        && let Some(text) = read_capped_text(&token, 1024 * 1024)
     {
         email = token_email(&text).unwrap_or_default();
     }
@@ -676,7 +685,7 @@ fn foxy_token() -> Result<Option<std::path::PathBuf>, String> {
 
 fn stable_udid() -> Result<String, String> {
     let path = lane_dir()?.join("veepn.udid");
-    if let Ok(value) = std::fs::read_to_string(&path) {
+    if let Some(value) = read_capped_text(&path, 64 * 1024) {
         let value = value.trim();
         if !value.is_empty() {
             return Ok(value.to_owned());

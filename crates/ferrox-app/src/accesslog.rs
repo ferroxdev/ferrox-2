@@ -205,6 +205,14 @@ fn sink_slot() -> MutexGuard<'static, Option<SinkWorker>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Flush every queued line and stop the writer thread; the process is exiting.
+pub(crate) fn shutdown() {
+    let worker = sink_slot().take();
+    if let Some(worker) = worker {
+        worker.shutdown();
+    }
+}
+
 /// Wait until every queued line has reached the sink; tests read the file back.
 #[cfg(test)]
 pub(crate) fn flush() {

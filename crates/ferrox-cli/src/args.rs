@@ -389,7 +389,17 @@ fn command(options: &mut Options, action: Action, seen: &mut bool) {
 }
 
 pub fn parse() -> Options {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_from(std::env::args_os().skip(1))
+}
+
+pub(crate) fn parse_from(args_os: impl Iterator<Item = std::ffi::OsString>) -> Options {
+    let args: Vec<String> = match args_os
+        .map(|arg| arg.into_string().ok())
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(args) => args,
+        None => die("arguments must be valid UTF-8; nothing was started."),
+    };
     let mut options = Options::default();
     let mut command_seen = false;
     let mut index = 0;

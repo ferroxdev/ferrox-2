@@ -111,13 +111,13 @@ def masque_identity(cfg_path, stream, name="aether-identity.toml", v4="10.13.0.2
             os.close(key_descriptor)
             subprocess.run(
                 ["openssl", "pkey", "-inform", "DER", "-in", str(der_path), "-out", str(key_path)],
-                check=True, stdin=subprocess.DEVNULL, capture_output=True,
+                check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
             )
             key_path.chmod(0o600)
             subprocess.run(
                 ["openssl", "req", "-new", "-x509", "-key", str(key_path), "-days", "7",
                  "-subj", "/CN=aether-inner", "-out", str(cert_path)],
-                check=True, stdin=subprocess.DEVNULL, capture_output=True,
+                check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
             )
         except (OSError, subprocess.CalledProcessError) as error:
             fail(f"cannot derive the inner MASQUE certificate: {error}")

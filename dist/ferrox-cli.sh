@@ -583,7 +583,7 @@ action_login() {
   if [ "${LOGIN_GUARD_SET:-0}" = 1 ]; then
     login_epoch="$LOGIN_GUARD_EPOCH"
   else
-    login_epoch="$(cat "$STATE_DIR/stop-epoch" 2>/dev/null || true)"
+    login_epoch="$(read_stop_epoch)"
   fi
   cred_dir="$(dirname "$CREDS")"
   [ -d "$CREDS" ] && die "$CREDS is a directory; FOXY_CREDENTIALS must name a file"
@@ -610,7 +610,7 @@ action_login() {
   chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot set owner-only mode on $CREDS; the saved session was kept."; }
   [ -d "$CREDS" ] && { rm -f "$tmp"; die "$CREDS is a directory; FOXY_CREDENTIALS must name a file"; }
   proxy_lock || { rm -f "$tmp"; die "login: the system proxy lock was unavailable; the saved session was kept."; }
-  if [ "$(cat "$STATE_DIR/stop-epoch" 2>/dev/null || true)" != "$login_epoch" ]; then
+  if [ "$(read_stop_epoch)" != "$login_epoch" ]; then
     rm -f "$tmp"; proxy_unlock
     die "login: a concurrent down or logout cancelled this sign-in."
   fi
@@ -1154,6 +1154,8 @@ adopt_lane_ports() {
 # the addresses it actually serves instead of the defaults.
 write_lane_meta() {
   local tmp="$META_FILE.$$" rc=0
+  case "$(resolve_real "$CFG")" in *$'\n'*|*$'\r'*) return 1 ;; esac
+  case "$FRONTS" in *$'\n'*|*$'\r'*) return 1 ;; esac
   ( umask 077
     {
       printf 'config=%s\n' "$(resolve_real "$CFG")"
@@ -1877,7 +1879,18 @@ proxy_auto_line() { networksetup -getproxyautodiscovery "$1" 2>/dev/null; }
 proxy_bypass_line() { networksetup -getproxybypassdomains "$1" 2>/dev/null; }
 
 proxy_bypass_join() {
-  printf '%s\n' "$1" | sed '/There aren.t any bypass domains/d; /^[[:space:]]*$/d' | paste -sd, -
+  printf '%s\n' "$1" | sed '/There aren.t any bypass domains/d; /^[[:space:]]*$/d' | while IFS= read -r entry; do
+    entry="${entry//%/%25}"
+    entry="${entry//,/%2C}"
+    printf '%s\n' "$entry"
+  done | paste -sd, -
+}
+
+bypass_unescape_entry() {
+  local v="$1"
+  v="${v//%2C/,}"
+  v="${v//%25/%}"
+  printf '%s' "$v"
 }
 
 system_proxy_preflight() {
@@ -2059,7 +2072,7 @@ proxy_service_snapshot() {
 
 proxy_snapshot_escape() {
   local value="$1"
-  value="${value//\%/\%25}"
+  value="${value//%/%25}"
   value="${value//$'\t'/%09}"
   value="${value//$'\n'/%0A}"
   printf '%s' "$value"
@@ -2069,7 +2082,7 @@ proxy_snapshot_unescape() {
   local value="$1"
   value="${value//\%09/$'\t'}"
   value="${value//\%0A/$'\n'}"
-  value="${value//\%25/\%}"
+  value="${value//%25/%}"
   printf '%s' "$value"
 }
 
@@ -2149,6 +2162,7 @@ proxy_restore_service() {
   elif [ -n "$bypass" ]; then
     local -a prior=()
     IFS=, read -r -a prior <<< "$bypass"
+    for i in "${!prior[@]}"; do prior[i]="$(bypass_unescape_entry "${prior[i]}")"; done
     networksetup -setproxybypassdomains "$svc" "${prior[@]}" 2>/dev/null ||
       { say "system proxy: could not restore the bypass list on '$svc'." >&2; rc=1; }
   fi
@@ -2171,17 +2185,26 @@ proxy_restore_snapshot() {
   return 2
 }
 
+lock_ready_ok() {
+  local content pidpart
+  [ -n "${PROXY_LOCK_READY:-}" ] && [ -f "$PROXY_LOCK_READY" ] || return 1
+  content="$(cat "$PROXY_LOCK_READY" 2>/dev/null || true)"
+  pidpart="${content%%:*}"
+  case "$content" in "$pidpart:$PROXY_LOCK_NONCE"*) ;; *) return 1 ;; esac
+  [ -n "$pidpart" ] && kill -0 "$pidpart" 2>/dev/null
+}
+
 proxy_lock() {
   local dir ready release old_int old_term old_hup
   if [ "${PROXY_LOCK_DEPTH:-0}" -gt 0 ]; then
     PROXY_LOCK_DEPTH=$((PROXY_LOCK_DEPTH + 1))
     if [ "${PROXY_LOCK_ACQUIRING:-0}" = 1 ]; then
       for _ in $(seq 1 300); do
-        [ -s "$PROXY_LOCK_READY" ] && break
+        lock_ready_ok && break
         kill -0 "$PROXY_LOCK_PID" 2>/dev/null || break
         sleep 0.1
       done
-      if [ ! -s "$PROXY_LOCK_READY" ]; then
+      if ! lock_ready_ok; then
         PROXY_LOCK_DEPTH=$((PROXY_LOCK_DEPTH - 1))
         return 1
       fi
@@ -2206,6 +2229,8 @@ proxy_lock() {
   trap 'PROXY_LOCK_SIGNAL=INT' INT
   trap 'PROXY_LOCK_SIGNAL=TERM' TERM
   trap 'PROXY_LOCK_SIGNAL=HUP' HUP
+  PROXY_LOCK_NONCE="$(head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  [ -n "$PROXY_LOCK_NONCE" ] || PROXY_LOCK_NONCE="$$-$RANDOM"
   PROXY_LOCK_DEPTH=1
   PROXY_LOCK_ACQUIRING=1
   PROXY_LOCK_READY="$ready"
@@ -2252,10 +2277,10 @@ acquire(lock)
 if not parent_alive(parent):
     sys.exit(0)
 with open(sys.argv[2], "w") as ready:
-    ready.write("locked\n")
+    ready.write(f"{os.getpid()}:{sys.argv[5]}\n")
 while parent_alive(parent) and not os.path.exists(sys.argv[3]):
     time.sleep(0.1)
- ' "$dir/lock" "$ready" "$release" "$$" &
+ ' "$dir/lock" "$ready" "$release" "$$" "$PROXY_LOCK_NONCE" &
   PROXY_LOCK_PID=$!
   if [ -n "$old_int" ]; then eval "$old_int"; else trap - INT; fi
   if [ -n "$old_term" ]; then eval "$old_term"; else trap - TERM; fi
@@ -2265,11 +2290,11 @@ while parent_alive(parent) and not os.path.exists(sys.argv[3]):
     PROXY_LOCK_SIGNAL=""
   fi
   for _ in $(seq 1 300); do
-    [ -s "$ready" ] && break
+    lock_ready_ok && break
     kill -0 "$PROXY_LOCK_PID" 2>/dev/null || break
     sleep 0.1
   done
-  if [ ! -s "$ready" ]; then
+  if ! lock_ready_ok; then
     : >"$release"
     kill -KILL "$PROXY_LOCK_PID" 2>/dev/null || true
     wait "$PROXY_LOCK_PID" 2>/dev/null || true
@@ -2370,6 +2395,7 @@ _system_proxy_on() {
       local -a prior=()
       IFS=, read -r -a prior <<< "$bypass"
       for entry in "${prior[@]}"; do
+        entry="$(bypass_unescape_entry "$entry")"
         [ -z "$entry" ] && continue
         case "$seen" in *" $entry "*) continue ;; esac
         merged+=("$entry")
@@ -2780,7 +2806,9 @@ supervise_terminate() {
   local watched="$1" current
   current="$(lane_pid)"
   if [ -z "$current" ] || [ "$current" = "$watched" ]; then
-    kill "$watched" 2>/dev/null || true
+    if lane_pid_runs "$watched" "$CFG" || lane_pid_is_ferrox "$watched"; then
+      kill "$watched" 2>/dev/null || true
+    fi
   fi
   supervise_clear "$watched"
 }
@@ -2788,6 +2816,8 @@ supervise_terminate() {
 action_supervise() {
   local watched="$SUPERVISE_PID"
   case "$watched" in ''|*[!0-9]*|0|1) exit 0 ;; esac
+  resolve_bin
+  load_lane_meta || true
   trap 'supervise_terminate "$watched"; exit 0' HUP INT TERM
   printf '%s\n' "$$" > "$SUPERVISOR_FILE" 2>/dev/null || true
   while pid_alive "$watched"; do sleep 1; done
@@ -3040,7 +3070,7 @@ start_lane() {
   local new_cfg new_fronts lane_pid reg_dir start_epoch final_cfg
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR" 2>/dev/null || true
   mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR" 2>/dev/null || true
-  start_epoch="$(cat "$STATE_DIR/stop-epoch" 2>/dev/null || true)"
+  start_epoch="$(read_stop_epoch)"
   LOGIN_GUARD_SET=1; LOGIN_GUARD_EPOCH="$start_epoch"
   final_cfg="$CFG"; CFG_STAGE=""
   # Validate first: an invocation that cannot start must not stop a healthy lane,
@@ -3053,7 +3083,7 @@ start_lane() {
     [ "$OUTBOUND" = config ] || CFG="$final_cfg"
     return 1
   }
-  if [ "$(cat "$STATE_DIR/stop-epoch" 2>/dev/null || true)" != "$start_epoch" ]; then
+  if [ "$(read_stop_epoch)" != "$start_epoch" ]; then
     [ "$OUTBOUND" = config ] || CFG="$final_cfg"
     proxy_unlock
     say "a concurrent down or logout cancelled this start; try again." >&2
@@ -3278,9 +3308,15 @@ forget_lane_config() {
   rm -f "$META_FILE"
 }
 
+read_stop_epoch() {
+  if [ -f "$STATE_DIR/stop-epoch" ] && [ ! -L "$STATE_DIR/stop-epoch" ]; then
+    head -c 32 "$STATE_DIR/stop-epoch" 2>/dev/null || true
+  fi
+}
+
 bump_stop_epoch() {
   local n tmp="$STATE_DIR/.stop-epoch.$$"
-  n="$(cat "$STATE_DIR/stop-epoch" 2>/dev/null || echo 0)"
+  n="$(read_stop_epoch)"
   case "$n" in ''|*[!0-9]*) n=0 ;; esac
   printf '%s\n' "$((n + 1))" >"$tmp" || return 1
   mv -f "$tmp" "$STATE_DIR/stop-epoch"

@@ -1351,7 +1351,7 @@ fn sni_body<W: Sink>(out: &mut W, name: &str) {
 }
 
 fn sni_name(name: &str) -> Option<&str> {
-    let mut host = name;
+    let mut host = name.trim_end_matches('.');
     if host.len() > 1 && host.starts_with('[') && host.ends_with(']') {
         host = &host[1..host.len() - 1];
     }
@@ -1363,8 +1363,7 @@ fn sni_name(name: &str) -> Option<&str> {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
-    let name = name.trim_end_matches('.');
-    (!name.is_empty()).then_some(name)
+    (!host.is_empty()).then_some(host)
 }
 
 /// A protocol list as an ALPN body: the list's width, then each name behind its own length byte.

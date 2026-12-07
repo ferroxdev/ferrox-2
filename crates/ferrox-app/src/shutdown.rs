@@ -55,6 +55,7 @@ pub(crate) fn watch() {
                         let _ = std::fs::remove_file(path);
                     }
                     crate::tun_route::release_all();
+                    crate::accesslog::shutdown();
                     std::process::exit(0);
                 }
                 std::thread::sleep(Duration::from_millis(100));

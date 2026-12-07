@@ -70,16 +70,31 @@ impl Store {
     /// profiles are not something to overwrite because one byte moved.
     pub fn load() -> io::Result<Self> {
         let path = store_path();
-        let mut store = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {error}", path.display()),
-                )
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut store = Self::default();
+                store.settings.normalize_ports();
+                return Ok(store);
+            }
             Err(error) => return Err(error),
         };
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: store is too large", path.display()),
+            ));
+        }
+        let mut store = serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {error}", path.display()),
+            )
+        })?;
         store.settings.normalize_ports();
         Ok(store)
     }
