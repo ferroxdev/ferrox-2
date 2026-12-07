@@ -553,7 +553,12 @@ impl Carrier {
             if !reused {
                 return None;
             }
-            self.ask_h3(spec, query).ok().flatten()
+            if let Ok(answer) = self.ask_h3(spec, query) {
+                answer
+            } else {
+                self.h3 = None;
+                None
+            }
         }
     }
 
