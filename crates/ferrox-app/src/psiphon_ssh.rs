@@ -250,7 +250,13 @@ impl Stream {
     fn set_write_deadline(&self, deadline: Option<Instant>) {
         match self {
             Self::Fragment(stream) => stream.set_deadline(deadline),
-            Self::ShadowsocksFragment(stream) => stream.set_deadline(deadline),
+            Self::ShadowsocksFragment(stream) => {
+                stream.set_deadline(deadline);
+                stream.forward_deadline(deadline);
+            }
+            Self::Shadowsocks(stream) => stream.set_deadline(deadline),
+            Self::WebRtcShadowsocks(stream) => stream.set_deadline(deadline),
+            Self::QuicShadowsocks(stream) => stream.set_deadline(deadline),
             _ => {}
         }
     }

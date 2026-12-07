@@ -397,6 +397,31 @@ impl Clone for QuicStream {
     }
 }
 
+#[cfg(test)]
+impl QuicStream {
+    /// A closed stream with nothing buffered, for framer EOF tests.
+    pub(crate) fn eof_for_test() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    send: VecDeque::new(),
+                    send_bytes: 0,
+                    recv: Vec::new(),
+                    read_at: 0,
+                    error: None,
+                    eof: true,
+                    write_closed: false,
+                    close_requested: false,
+                    timeout: None,
+                    write_timeout: None,
+                }),
+                readable: Condvar::new(),
+                writable: Condvar::new(),
+            }),
+        }
+    }
+}
+
 /// The obfuscation mode, structural randomization, proof key and packet key an entry selects.
 fn quic_parameters(server: &Server) -> Result<(bool, bool, bool, &str, [u8; 32]), String> {
     let version = if server.quic_versions.is_empty() {

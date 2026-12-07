@@ -1192,6 +1192,7 @@ impl ScanSpec {
     }
 
     fn new(ranges: Vec<CdnRange>, snis: Vec<String>) -> Self {
+        let ranges = normalize_ranges(ranges);
         let cache_key = scan_cache_key(&ranges, &snis);
         let count = scan_candidate_count(&ranges, snis.len());
         Self {
@@ -1405,6 +1406,33 @@ fn scan_cache_key(ranges: &[CdnRange], snis: &[String]) -> String {
     }
     hash.update([0u8]);
     ferrox_core::foxy::account::hex_encode(&hash.finalize())
+}
+
+/// Merge overlapping or adjacent ranges, keeping first-appearance order, so each candidate key maps to one index.
+fn normalize_ranges(ranges: Vec<CdnRange>) -> Vec<CdnRange> {
+    let mut merged: Vec<CdnRange> = Vec::with_capacity(ranges.len());
+    for input in ranges {
+        let mut range = input;
+        let mut at = merged.len();
+        let mut index = 0;
+        while index < merged.len() {
+            let other = merged[index];
+            if range.first <= other.last.saturating_add(1)
+                && other.first <= range.last.saturating_add(1)
+            {
+                if at == merged.len() {
+                    at = index;
+                }
+                range.first = range.first.min(other.first);
+                range.last = range.last.max(other.last);
+                merged.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        merged.insert(at, range);
+    }
+    merged
 }
 
 fn scan_candidate_count(ranges: &[CdnRange], sni_count: usize) -> u64 {
@@ -2008,6 +2036,24 @@ mod tests {
             .collect();
         let fallback = spec.select(0, &all, "seed").expect("fallback");
         assert!(all.contains(&fallback.key()));
+    }
+
+    #[test]
+    fn overlapping_ranges_give_each_candidate_one_index() {
+        let spec =
+            super::ScanSpec::from_config(&["192.0.2.0/31".to_owned(), "192.0.2.0".to_owned()], &[])
+                .expect("spec");
+        assert_eq!(spec.candidate_count(), 2);
+        let first = spec
+            .select(0, &std::collections::HashSet::new(), "seed")
+            .expect("candidate");
+        let skipped = std::collections::HashSet::from([first.key()]);
+        let next = spec.select(0, &skipped, "seed").expect("candidate");
+        assert_ne!(
+            next.key(),
+            first.key(),
+            "the probe window returned a skipped key"
+        );
     }
 
     #[test]

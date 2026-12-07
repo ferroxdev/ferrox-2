@@ -236,18 +236,29 @@ impl FragmentStream {
 
     /// Keep the relay timeout beside the establishment deadline, which overrides it while set.
     pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        *self
-            .write_timeout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
+        if timeout == Some(Duration::ZERO) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "psiphon fragmentor: zero write timeout",
+            ));
+        }
         if self
             .deadline
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none()
+            .is_some()
         {
-            return self.socket.set_write_timeout(timeout);
+            *self
+                .write_timeout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
+            return Ok(());
         }
+        self.socket.set_write_timeout(timeout)?;
+        *self
+            .write_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
         Ok(())
     }
 
@@ -261,6 +272,14 @@ impl FragmentStream {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn deadline_remaining(&self) -> Option<Duration> {
+        let deadline = *self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 }
 
@@ -310,7 +329,11 @@ impl Write for FragmentStream {
                     ))
                 };
             }
-            std::thread::sleep(self.config.delay());
+            let pause = match self.deadline_remaining() {
+                Some(left) => self.config.delay().min(left),
+                None => self.config.delay(),
+            };
+            std::thread::sleep(pause);
             if self.expired() {
                 return if written > 0 {
                     Ok(written)
@@ -384,6 +407,13 @@ pub(crate) struct TlsHelloFragmentor<S> {
     inner: S,
     fragment: bool,
     sent: bool,
+    pending: Option<PendingHello>,
+}
+
+/// Encoded split records not yet accepted by the inner writer, and how far they got.
+struct PendingHello {
+    encoded: Vec<u8>,
+    offset: usize,
 }
 
 impl<S> TlsHelloFragmentor<S> {
@@ -393,6 +423,7 @@ impl<S> TlsHelloFragmentor<S> {
             inner,
             fragment,
             sent: false,
+            pending: None,
         }
     }
 
@@ -408,20 +439,69 @@ impl<S: Read + Write> Read for TlsHelloFragmentor<S> {
     }
 }
 
+impl<S: Read + Write> TlsHelloFragmentor<S> {
+    /// Write pending split records until the inner writer refuses; true when fully drained.
+    fn drain_pending(&mut self) -> io::Result<()> {
+        let Some(mut pending) = self.pending.take() else {
+            return Ok(());
+        };
+        while pending.offset < pending.encoded.len() {
+            match self.inner.write(&pending.encoded[pending.offset..]) {
+                Ok(0) => {
+                    self.pending = Some(pending);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "psiphon tls fragmentor wrote zero bytes",
+                    ));
+                }
+                Ok(count) => pending.offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.pending = Some(pending);
+                    return Err(error);
+                }
+            }
+        }
+        self.sent = true;
+        Ok(())
+    }
+}
+
 impl<S: Read + Write> Write for TlsHelloFragmentor<S> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.fragment && !self.sent {
-            self.sent = true;
-            let (first, second) = split_client_hello(buffer)?;
-            self.inner.write_all(&first)?;
-            self.inner.write_all(&second)?;
-            return Ok(buffer.len());
+        if self.pending.is_some() {
+            self.drain_pending()?;
         }
-        self.inner.write(buffer)
+        if self.fragment && !self.sent {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let (first, second) = split_client_hello(buffer)?;
+            let mut encoded = first;
+            encoded.extend_from_slice(&second);
+            self.pending = Some(PendingHello { encoded, offset: 0 });
+            match self.drain_pending() {
+                Ok(()) => Ok(buffer.len()),
+                Err(error) => {
+                    let buffered = self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.offset > 0);
+                    if buffered {
+                        Ok(buffer.len())
+                    } else {
+                        self.pending = None;
+                        Err(error)
+                    }
+                }
+            }
+        } else {
+            self.inner.write(buffer)
+        }
     }
 
     fn write_vectored(&mut self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        if self.fragment && !self.sent {
+        if self.pending.is_some() || (self.fragment && !self.sent) {
             let mut all = Vec::new();
             for buffer in buffers {
                 all.extend_from_slice(buffer);
@@ -432,6 +512,9 @@ impl<S: Read + Write> Write for TlsHelloFragmentor<S> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_some() {
+            self.drain_pending()?;
+        }
         self.inner.flush()
     }
 }
@@ -451,10 +534,16 @@ impl<S: Read + Write + ferrox_core::tls::RecordAlignment> ferrox_core::tls::Reco
     where
         Self: Write,
     {
-        if self.fragment && !self.sent {
+        if self.pending.is_some() || (self.fragment && !self.sent) {
             let mut all = Vec::new();
             for part in parts {
                 all.extend_from_slice(part);
+            }
+            if all.is_empty() {
+                if self.pending.is_some() {
+                    self.drain_pending()?;
+                }
+                return Ok(());
             }
             return self.write_all(&all);
         }
@@ -792,6 +881,152 @@ mod tests {
     fn a_hello_without_sni_is_refused() {
         let record = client_hello(None);
         assert!(split_client_hello(&record).is_err());
+    }
+
+    #[test]
+    /// An SNI extension with an empty body is refused, not read past.
+    fn an_empty_sni_extension_is_refused() {
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0u16.to_be_bytes());
+        extensions.extend_from_slice(&0u16.to_be_bytes());
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&u16::try_from(extensions.len()).expect("ext").to_be_bytes());
+        body.extend_from_slice(&extensions);
+        let mut payload = Vec::new();
+        payload.push(1);
+        payload.extend_from_slice(&u32::try_from(body.len()).expect("body").to_be_bytes()[1..]);
+        payload.extend_from_slice(&body);
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x03]);
+        record.extend_from_slice(&u16::try_from(payload.len()).expect("payload").to_be_bytes());
+        record.extend_from_slice(&payload);
+        assert!(split_client_hello(&record).is_err());
+    }
+
+    /// An inner writer that accepts a prefix, refuses once, then accepts the rest.
+    struct DripThenRefuse {
+        out: Vec<u8>,
+        calls: usize,
+    }
+
+    impl io::Read for DripThenRefuse {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl io::Write for DripThenRefuse {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                let take = buffer.len().min(10);
+                self.out.extend_from_slice(&buffer[..take]);
+                Ok(take)
+            } else if self.calls == 2 {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                self.out.extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    /// A refused second record resumes from the retained offset instead of resending the hello.
+    fn a_refused_second_record_resumes_without_resending_the_hello() {
+        let record = client_hello(Some("example.com"));
+        let mut stream = TlsHelloFragmentor::new(
+            DripThenRefuse {
+                out: Vec::new(),
+                calls: 0,
+            },
+            true,
+        );
+        assert_eq!(stream.write(&record).expect("buffered hello"), record.len());
+        stream.write_all(b"next").expect("drain then next");
+        let (first, second) = split_client_hello(&record).expect("split");
+        let mut expected = first;
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(b"next");
+        assert_eq!(stream.inner().out, expected);
+    }
+
+    #[test]
+    /// An empty first write does not consume the `ClientHello` split.
+    fn an_empty_write_does_not_consume_the_split() {
+        let record = client_hello(Some("example.com"));
+        let mut inner = std::io::Cursor::new(Vec::new());
+        let mut stream = TlsHelloFragmentor::new(&mut inner, true);
+        assert_eq!(stream.write(&[]).expect("empty write"), 0);
+        assert_eq!(
+            stream
+                .write_vectored(&[io::IoSlice::new(&[])])
+                .expect("empty vectored"),
+            0
+        );
+        stream.write_all(&record).expect("write");
+        let (first, second) = split_client_hello(&record).expect("split");
+        let mut expected = first;
+        expected.extend_from_slice(&second);
+        assert_eq!(inner.get_ref(), &expected);
+    }
+
+    #[test]
+    /// A zero write timeout is refused and the saved timeout is untouched.
+    fn a_zero_write_timeout_is_refused_and_not_saved() {
+        let (client, _server) = pair();
+        let config = Fragmentor::default();
+        let stream = FragmentStream::new(client, config);
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("valid timeout");
+        let error = stream
+            .set_write_timeout(Some(Duration::ZERO))
+            .expect_err("zero timeout");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let saved = *stream
+            .write_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(saved, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    /// A fragment pause is capped by the time left before the establishment deadline.
+    fn a_fragment_pause_is_capped_by_the_remaining_deadline() {
+        let (client, _server) = pair();
+        let config = Fragmentor::new(
+            1.0,
+            Vec::new(),
+            1024,
+            1024,
+            1,
+            16,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            false,
+        );
+        let mut stream = FragmentStream::new(client, config);
+        stream.set_deadline(Some(Instant::now() + Duration::from_millis(100)));
+        let started = Instant::now();
+        let error = stream.write(b"ping").expect_err("deadline during pause");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the pause outlived the remaining deadline"
+        );
     }
     #[test]
     /// An expired establishment deadline stops the fragment loop before it pauses or writes.
