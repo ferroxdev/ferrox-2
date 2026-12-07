@@ -454,9 +454,9 @@ impl ReadDeadline for Connection {
 /// A stream whose transport has no settable read timeout; the exchange still checks the deadline between reads.
 struct Unbounded<S>(S);
 
-impl<S> ReadDeadline for Unbounded<S> {
-    fn arm(&mut self, _remaining: Duration) -> std::io::Result<()> {
-        Ok(())
+impl<S: ReadDeadline> ReadDeadline for Unbounded<S> {
+    fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
+        self.0.arm(remaining)
     }
 }
 
@@ -667,7 +667,8 @@ impl Write for Timed {
 }
 
 impl ReadDeadline for Timed {
-    fn arm(&mut self, _remaining: Duration) -> std::io::Result<()> {
+    fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
+        self.deadline = Instant::now() + remaining;
         Ok(())
     }
 }
@@ -811,7 +812,9 @@ impl<S: Read + Write + ReadDeadline> H2Session<S> {
                     }
                     block.extend_from_slice(payload);
                     if flags & F_END_HEADERS != 0 {
-                        status = headers_status(&mut self.decoder, &block)?;
+                        if let Some(found) = headers_status(&mut self.decoder, &block)? {
+                            status = Some(found);
+                        }
                         block.clear();
                         headers_open = false;
                     } else {
@@ -918,7 +921,10 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{H2Session, TcpSession, UdpSession, doh_authority, exchange, read_frame};
+    use super::{
+        H2Session, ReadDeadline, TcpSession, UdpSession, Unbounded, doh_authority, exchange,
+        read_frame,
+    };
     use crate::h2::{
         F_END, F_END_HEADERS, F_PADDED, T_CONT, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS,
         block_encode, frame_head,
@@ -999,6 +1005,53 @@ mod tests {
             .expect_err("the drained session refuses a new stream");
         assert!(error.contains("goaway"), "{error}");
         assert!(!session.reusable(), "a drained session is replaced");
+    }
+
+    #[test]
+    fn a_trailer_keeps_the_status_the_headers_set() {
+        let status = block_encode(&[(":status", "200")]);
+        let trailer = block_encode(&[("x-trailer", "done")]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_SETTINGS, 0, 0));
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(6, T_DATA, 0, 1));
+        wire.extend_from_slice(b"answer");
+        wire.extend_from_slice(&frame_head(
+            trailer.len(),
+            T_HEADERS,
+            F_END_HEADERS | F_END,
+            1,
+        ));
+        wire.extend_from_slice(&trailer);
+        let body = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("trailers do not erase the status");
+        assert_eq!(body, b"answer");
+    }
+
+    #[test]
+    fn an_unbounded_stream_forwards_the_read_deadline() {
+        struct Arm(Duration);
+        impl ReadDeadline for Arm {
+            fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
+                self.0 = remaining;
+                Ok(())
+            }
+        }
+        let mut stream = Unbounded(Arm(Duration::ZERO));
+        stream
+            .arm(Duration::from_secs(3))
+            .expect("the deadline reaches the timed stream");
+        assert_eq!(stream.0.0, Duration::from_secs(3));
     }
 
     #[test]
