@@ -37,9 +37,19 @@ case "$(uname -s 2>/dev/null || true)" in
     MINGW*|MSYS*|CYGWIN*)
         if [ ! -f "$client/target/$profile/wintun.dll" ]; then
             tmpdir=$(mktemp -d)
+            # The dll is loaded by the privileged engine, so the archive is pinned by hash and
+            # only its amd64 member is taken, by exact name: no unverified or look-alike payload.
+            wintun_sha256=07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+            if command -v sha256sum >/dev/null 2>&1; then
+                sha256() { sha256sum "$1" | cut -d' ' -f1; }
+            elif command -v shasum >/dev/null 2>&1; then
+                sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+            else
+                sha256() { echo none; }
+            fi
             if curl -fsSL --retry 3 -o "$tmpdir/wintun.zip" https://www.wintun.net/builds/wintun-0.14.1.zip \
-                && python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$tmpdir/wintun.zip" "$tmpdir" \
-                && find "$tmpdir" -path '*amd64*wintun.dll' -exec cp {} "$client/target/$profile/wintun.dll" \; ; then
+                && [ "$(sha256 "$tmpdir/wintun.zip")" = "$wintun_sha256" ] \
+                && python3 -c "import zipfile,sys; data=zipfile.ZipFile(sys.argv[1]).read('wintun/bin/amd64/wintun.dll'); open(sys.argv[2],'wb').write(data)" "$tmpdir/wintun.zip" "$client/target/$profile/wintun.dll" ; then
                 echo "wintun.dll copied beside the engine"
             else
                 echo "warning: wintun.dll not found; Windows TUN mode will fail until it sits beside ferrox-app.exe" >&2
