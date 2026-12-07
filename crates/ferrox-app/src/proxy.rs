@@ -17895,32 +17895,6 @@ pub(crate) fn with_system_fallback(
     ranked
 }
 
-pub(crate) fn with_system_fallback(
-    host: &str,
-    port: u16,
-    addrs: Vec<std::net::SocketAddr>,
-) -> Vec<std::net::SocketAddr> {
-    let ranked = global_first(addrs);
-    let last_label = host.rsplit('.').next().unwrap_or("");
-    let localish = ["local", "lan", "home", "internal", "intranet"]
-        .iter()
-        .any(|suffix| last_label.eq_ignore_ascii_case(suffix));
-    let host_is_name = host.parse::<std::net::IpAddr>().is_err() && !localish && host.contains('.');
-    if host_is_name
-        && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip()))
-        && let Ok(system) = (host, port).to_socket_addrs()
-    {
-        let mut merged = ranked;
-        for addr in global_first(system.collect()) {
-            if !merged.contains(&addr) {
-                merged.push(addr);
-            }
-        }
-        return global_first(merged);
-    }
-    ranked
-}
-
 fn resolve_outbound_stopping(
     address: &str,
     port: u16,

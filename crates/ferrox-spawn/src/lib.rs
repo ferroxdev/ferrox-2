@@ -3,12 +3,14 @@ use jni::objects::{JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jstring};
 use std::ffi::{CString, c_char};
 use std::io::Read;
+use std::os::fd::FromRawFd;
 use std::sync::Mutex;
 
 static LOG_FD: Mutex<Option<i32>> = Mutex::new(None);
 
 unsafe extern "C" {
     static environ: *mut *mut c_char;
+    fn vfork() -> i32;
 }
 
 fn string(env: &mut JNIEnv, value: &JString) -> String {
@@ -72,9 +74,13 @@ fn envp(overrides: &[String]) -> Vec<CString> {
         .map(|pair| pair.split('=').next().unwrap_or(pair.as_str()))
         .collect();
     unsafe {
-        let mut cursor = *environ;
-        while !cursor.is_null() && !(*cursor).is_null() {
-            let existing = std::ffi::CStr::from_ptr(*cursor);
+        let mut index = 0;
+        loop {
+            let ptr = *environ.add(index);
+            if ptr.is_null() {
+                break;
+            }
+            let existing = std::ffi::CStr::from_ptr(ptr);
             let owned = existing.to_string_lossy();
             let name = owned.split('=').next().unwrap_or("");
             if !keys.contains(&name) {
@@ -82,7 +88,7 @@ fn envp(overrides: &[String]) -> Vec<CString> {
                     merged.push(value);
                 }
             }
-            cursor = cursor.add(1);
+            index += 1;
         }
     }
     for pair in overrides {
@@ -120,11 +126,17 @@ fn spawn(
             c_env.push(value);
         }
     }
-    let mut argv_ptrs: Vec<*const c_char> = c_argv.iter().map(CString::as_ptr).collect();
+    let mut argv_ptrs: Vec<*const c_char> = c_argv
+        .iter()
+        .map(|value| value.as_c_str().as_ptr())
+        .collect();
     argv_ptrs.push(std::ptr::null());
-    let mut env_ptrs: Vec<*const c_char> = c_env.iter().map(CString::as_ptr).collect();
+    let mut env_ptrs: Vec<*const c_char> = c_env
+        .iter()
+        .map(|value| value.as_c_str().as_ptr())
+        .collect();
     env_ptrs.push(std::ptr::null());
-    let pid = unsafe { libc::vfork() };
+    let pid = unsafe { vfork() };
     if pid == 0 {
         unsafe {
             if capture {
