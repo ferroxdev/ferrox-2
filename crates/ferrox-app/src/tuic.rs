@@ -570,7 +570,6 @@ impl TuicOut {
             proxy::flow_outbound_meter().unwrap_or_default(),
         )
         .with_stop(Arc::clone(&lane.stop))
-        .with_blocking_send()
         .with_lone_lane(single);
         if stream.write_all(&header).is_err() {
             stream.close();
