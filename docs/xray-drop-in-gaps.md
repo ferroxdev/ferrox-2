@@ -233,9 +233,10 @@ Each item names the checker that proves it:
    plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
    with reference conformance in CI. Resolver transports are pooled per worker:
    UDP, TCP, DoH-H2 and DoH-H3 keep one session across successful exchanges,
-   drop only that session on a failure, and the UDP session refuses an answer
-   whose transaction id is not the query's. Checkers:
+   replace a failed reuse and retry the query once on the fresh session, and the
+   UDP session refuses an answer whose transaction id is not the query's. Checkers:
    `ferrox-app-xdns::tests::one_udp_worker_keeps_one_resolver_socket`,
+   `ferrox-app-xdns::tests::a_closed_tcp_resolver_is_replaced_for_the_query`,
    `ferrox-app-dnsnet::tests::one_tcp_session_reuses_one_connection`,
    `ferrox-app-dnsnet::tests::one_h2_session_carries_two_queries_on_two_streams`,
    `ferrox-app-dnsnet::tests::a_goaway_that_keeps_the_query_stream_stops_the_next_one`

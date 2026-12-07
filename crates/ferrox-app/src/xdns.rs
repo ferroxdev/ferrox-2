@@ -435,8 +435,8 @@ impl Shared {
 
 /// The resolver transports one worker keeps between queries. A UDP or TCP
 /// session, an HTTP/2 session and an HTTP/3 connection each survive a successful
-/// exchange; a failed exchange drops only that session so the next query dials
-/// again instead of reading a stale answer.
+/// exchange; a failed reuse is replaced and the query is tried once on the fresh
+/// session, so an idle close does not lose a query.
 struct Carrier {
     fallback: SocketAddr,
     udp: Option<UdpSession>,
@@ -458,40 +458,68 @@ impl Carrier {
 
     fn answer(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
         match spec.kind {
-            ResolverKind::Udp => {
-                if self.udp.is_none() {
-                    self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
-                }
-                let answer = self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT);
-                if answer.is_err() {
-                    self.udp = None;
-                }
-                answer.ok()
-            }
-            ResolverKind::Tcp => {
-                if self.tcp.is_none() {
-                    self.tcp =
-                        TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true)
-                            .ok();
-                }
-                let answer = self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT);
-                if answer.is_err() {
-                    self.tcp = None;
-                }
-                answer.ok()
-            }
+            ResolverKind::Udp => self.answer_udp(spec, query),
+            ResolverKind::Tcp => self.answer_tcp(spec, query),
             ResolverKind::Https if spec.h3 => self.answer_h3(spec, query),
-            ResolverKind::Https => {
-                if self.doh.as_ref().is_none_or(|session| !session.reusable()) {
-                    self.doh = DohTlsSession::open(
-                        &spec.host,
-                        spec.port,
-                        &spec.path,
-                        spec.tls.as_deref(),
-                        QUERY_TIMEOUT,
-                    )
-                    .ok();
+            ResolverKind::Https => self.answer_doh(spec, query),
+        }
+    }
+
+    fn answer_udp(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
+        let reused = self.udp.is_some();
+        if !reused {
+            self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
+        }
+        match self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT) {
+            Ok(answer) => Some(answer),
+            Err(_) => {
+                self.udp = None;
+                if !reused {
+                    return None;
                 }
+                self.udp = UdpSession::open(&spec.host, spec.port, None, QUERY_TIMEOUT).ok();
+                self.udp.as_mut()?.exchange(query, QUERY_TIMEOUT).ok()
+            }
+        }
+    }
+
+    fn answer_tcp(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
+        let reused = self.tcp.is_some();
+        if !reused {
+            self.tcp =
+                TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true).ok();
+        }
+        match self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT) {
+            Ok(answer) => Some(answer),
+            Err(_) => {
+                self.tcp = None;
+                if !reused {
+                    return None;
+                }
+                self.tcp =
+                    TcpSession::open(&spec.host, spec.port, None, None, QUERY_TIMEOUT, true).ok();
+                self.tcp.as_mut()?.exchange(query, QUERY_TIMEOUT).ok()
+            }
+        }
+    }
+
+    fn answer_doh(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
+        let reused = self.doh.as_ref().is_some_and(|session| session.reusable());
+        if !reused {
+            self.doh = None;
+        }
+        if self.doh.is_none() {
+            self.doh = self.open_doh(spec);
+        }
+        match self.doh.as_mut()?.exchange_status(query, QUERY_TIMEOUT) {
+            Ok((200, answer)) => Some(answer),
+            Ok(_) => None,
+            Err(_) => {
+                self.doh = None;
+                if !reused {
+                    return None;
+                }
+                self.doh = self.open_doh(spec);
                 match self.doh.as_mut()?.exchange_status(query, QUERY_TIMEOUT) {
                     Ok((200, answer)) => Some(answer),
                     Ok(_) => None,
@@ -504,8 +532,36 @@ impl Carrier {
         }
     }
 
+    fn open_doh(&self, spec: &ResolverSpec) -> Option<DohTlsSession> {
+        DohTlsSession::open(
+            &spec.host,
+            spec.port,
+            &spec.path,
+            spec.tls.as_deref(),
+            QUERY_TIMEOUT,
+        )
+        .ok()
+    }
+
     fn answer_h3(&mut self, spec: &ResolverSpec, query: &[u8]) -> Option<Vec<u8>> {
-        if self.h3.as_ref().is_none_or(|client| !client.reusable()) {
+        let reused = self.h3.as_ref().is_some_and(|client| client.reusable());
+        if !reused {
+            self.h3 = None;
+        }
+        match self.ask_h3(spec, query) {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.h3 = None;
+                if !reused {
+                    return None;
+                }
+                self.ask_h3(spec, query).ok().flatten()
+            }
+        }
+    }
+
+    fn ask_h3(&mut self, spec: &ResolverSpec, query: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if self.h3.is_none() {
             let peer =
                 crate::proxy::resolve_endpoint(&spec.host, spec.port).unwrap_or(self.fallback);
             let tls = spec.tls.as_deref().cloned().unwrap_or_default();
@@ -516,8 +572,11 @@ impl Carrier {
                 spec.quic.as_ref(),
                 false,
             );
+            if self.h3.is_none() {
+                return Err("dns h3 connect".to_owned());
+            }
         }
-        let client = self.h3.as_ref()?;
+        let client = self.h3.as_ref().unwrap();
         let authority = if spec.host.contains(':') {
             format!("[{}]", spec.host)
         } else {
@@ -532,19 +591,15 @@ impl Carrier {
             "POST {} HTTP/1.1\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\n",
             spec.path
         );
-        let answer = client.ask(
+        match client.ask(
             &head,
             &authority,
             Some(query),
             Some(ferrox_core::dns::MESSAGE_MAX),
-        );
-        match answer {
-            Ok((200, answer)) => Some(answer),
-            Ok(_) => None,
-            Err(_) => {
-                self.h3 = None;
-                None
-            }
+        ) {
+            Ok((200, answer)) => Ok(Some(answer)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.to_string()),
         }
     }
 }
@@ -552,7 +607,50 @@ impl Carrier {
 #[cfg(test)]
 mod tests {
     use super::{Carrier, ResolverKind, ResolverSpec};
-    use std::net::{SocketAddr, UdpSocket};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, UdpSocket};
+
+    #[test]
+    fn a_closed_tcp_resolver_is_replaced_for_the_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the tcp server binds");
+        let port = listener.local_addr().expect("the tcp address").port();
+        let server = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            for answer in [b"one".as_slice(), b"two".as_slice()] {
+                let (mut stream, peer) = listener.accept().expect("the tcp query");
+                peers.push(peer);
+                let mut head = [0u8; 2];
+                stream.read_exact(&mut head).expect("the tcp length");
+                let length = usize::from(u16::from_be_bytes(head));
+                let mut query = vec![0u8; length];
+                stream.read_exact(&mut query).expect("the tcp body");
+                let mut reply = vec![query[0], query[1]];
+                reply.extend_from_slice(answer);
+                stream
+                    .write_all(&(reply.len() as u16).to_be_bytes())
+                    .expect("the tcp reply length");
+                stream.write_all(&reply).expect("the tcp reply");
+            }
+            peers
+        });
+        let spec = ResolverSpec {
+            kind: ResolverKind::Tcp,
+            host: "127.0.0.1".to_owned(),
+            port,
+            path: "/".to_owned(),
+            worker: 1,
+            tls: None,
+            h3: false,
+            quic: None,
+        };
+        let mut carrier = Carrier::new(SocketAddr::from(([0, 0, 0, 0], 0)));
+        let first = carrier.answer(&spec, b"q1").expect("the first answer");
+        assert_eq!(&first[2..], b"one");
+        let second = carrier.answer(&spec, b"q2").expect("the second answer");
+        assert_eq!(&second[2..], b"two");
+        let peers = server.join().expect("the server finishes");
+        assert_eq!(peers.len(), 2, "the closed stream is replaced");
+    }
 
     #[test]
     fn one_udp_worker_keeps_one_resolver_socket() {
