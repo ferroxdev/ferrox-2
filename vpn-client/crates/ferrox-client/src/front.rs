@@ -21,6 +21,7 @@ use std::time::Duration;
 
 const BUFFER: usize = 16 * 1024;
 const MAX_FLOWS: usize = 2048;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUFFER_POOL: usize = 64;
 
 #[derive(Debug, Default)]
@@ -34,6 +35,14 @@ struct Live {
     target: String,
     started_ms: u64,
     counters: Arc<Counters>,
+}
+
+struct AcceptGuard(Arc<AtomicUsize>);
+
+impl Drop for AcceptGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The shared counters every flow updates.
@@ -177,6 +186,12 @@ impl Front {
         upstream_port: u16,
         credentials: Option<(String, String)>,
     ) -> io::Result<Self> {
+        if allow_lan && credentials.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LAN listening requires proxy credentials",
+            ));
+        }
         let credentials =
             Arc::new(credentials.map(|(user, pass)| FrontCredentials::new(&user, &pass)));
         let bind = if allow_lan {
@@ -205,6 +220,7 @@ impl Front {
         let mixed_port = mixed.as_ref().map_or(0, |(_, port)| *port);
         let stop = Arc::new(AtomicBool::new(false));
         let meter = Arc::new(Meter::default());
+        let accepts = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::with_capacity(3);
         for (listener, kind) in [
             (socks, Kind::Socks),
@@ -216,6 +232,7 @@ impl Front {
                     listener,
                     Arc::clone(&stop),
                     Arc::clone(&meter),
+                    Arc::clone(&accepts),
                     upstream_port,
                     kind,
                     Arc::clone(&credentials),
@@ -307,6 +324,7 @@ fn accept_loop(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
     meter: Arc<Meter>,
+    accepts: Arc<AtomicUsize>,
     upstream_port: u16,
     kind: Kind,
     credentials: Arc<Option<FrontCredentials>>,
@@ -322,18 +340,22 @@ fn accept_loop(
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if meter.active.load(Ordering::Relaxed) >= MAX_FLOWS {
+                        if accepts.load(Ordering::Relaxed) >= MAX_FLOWS {
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
+                        accepts.fetch_add(1, Ordering::Relaxed);
                         let meter = Arc::clone(&meter);
                         let credentials = Arc::clone(&credentials);
+                        let accepts = Arc::clone(&accepts);
                         let _ = thread::Builder::new()
                             .name("ferrox-front-flow".to_owned())
                             .stack_size(512 * 1024)
                             .spawn(move || {
+                                let _guard = AcceptGuard(accepts);
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_nodelay(true);
+                                let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
                                 let _ = match kind {
                                     Kind::Socks => serve_socks(
                                         stream,
@@ -938,6 +960,22 @@ mod tests {
         assert_ne!(front.mixed_port(), 0);
         assert_ne!(front.http_port(), front.mixed_port());
         assert_eq!(front.proxy_http_port(), front.http_port());
+    }
+
+    #[test]
+    fn lan_without_credentials_is_refused() {
+        let error = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: None,
+                mixed: None,
+            },
+            true,
+            1,
+            None,
+        )
+        .expect_err("LAN front needs credentials");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

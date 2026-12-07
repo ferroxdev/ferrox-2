@@ -112,7 +112,8 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun automaticIntent(intent: Intent?): Boolean =
-        intent?.data == null && intent?.action != Intent.ACTION_SEND
+        intent?.action == Intent.ACTION_MAIN &&
+            intent.categories?.contains(Intent.CATEGORY_LAUNCHER) == true
 
     private fun processIntent(intent: Intent?) {
         if (intent == null) return
@@ -135,13 +136,32 @@ class MainActivity : FragmentActivity() {
         confirmingIntent = key
         val host = intent.data?.host.orEmpty()
         val target = intent.data?.getQueryParameter("url")
-            ?.let { runCatching { java.net.URI(it).host }.getOrNull() }
+            ?.let { url ->
+                runCatching {
+                    val uri = java.net.URI(url)
+                    val uriHost = uri.host.orEmpty()
+                    if (uriHost.isEmpty()) {
+                        ""
+                    } else {
+                        listOfNotNull(uri.scheme?.takeIf { it.isNotBlank() }, uriHost)
+                            .joinToString("://")
+                    }
+                }.getOrDefault("")
+            }
             .orEmpty()
+        val payload = if (intent.action == Intent.ACTION_SEND) {
+            intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        } else {
+            intent.data?.getQueryParameter("data").orEmpty()
+        }
+        val replacesFoxy = payload.trim().startsWith("foxy://")
+        val foxyMessage =
+            "Import this Foxy link? It replaces the saved Foxy account and switches the lane to Foxy."
         val message = when {
             intent.action == Intent.ACTION_SEND ->
-                "Import the shared configuration into Ferrox?"
+                if (replacesFoxy) foxyMessage else "Import the shared configuration into Ferrox?"
             host == "subscribe" -> "Subscribe to ${target.ifBlank { "this link" }}?"
-            else -> "Import this shared configuration into Ferrox?"
+            else -> if (replacesFoxy) foxyMessage else "Import this shared configuration into Ferrox?"
         }
         AlertDialog.Builder(this)
             .setTitle("Shared configuration")

@@ -1662,10 +1662,13 @@ fn verified(value: Option<&[u8]>, users: &Users) -> bool {
         return false;
     };
     let (user, password) = (&decoded[..colon], &decoded[colon + 1..]);
-    users.iter().any(|(known_user, known_password)| {
-        constant_time_eq(user, known_user.as_bytes())
-            && constant_time_eq(password, known_password.as_bytes())
-    })
+    let mut ok = false;
+    for (known_user, known_password) in users.iter() {
+        let matched = constant_time_eq(user, known_user.as_bytes())
+            & constant_time_eq(password, known_password.as_bytes());
+        ok |= matched;
+    }
+    ok
 }
 
 fn head_field<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {

@@ -514,6 +514,19 @@ fn set_attr_linear(attrs: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
+fn sniff_name_ok(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    crate::proxy::wire_name_ok(name)
+        && name
+            .split('.')
+            .all(|label| !label.is_empty() && label.len() <= 63)
+}
+
 fn http_host(value: &str) -> Option<&str> {
     if value.is_empty() || value.starts_with('/') {
         return None;
@@ -535,7 +548,7 @@ fn http_host(value: &str) -> Option<&str> {
     {
         return None;
     }
-    Some(host)
+    sniff_name_ok(host).then_some(host)
 }
 
 fn sniff_tls(bytes: &[u8]) -> Option<String> {
@@ -619,10 +632,7 @@ fn sniff_client_hello(body: &[u8]) -> Option<String> {
                 }
                 if kind == 0 {
                     let name = std::str::from_utf8(&names[..length]).ok()?;
-                    if name.is_empty()
-                        || name.ends_with('.')
-                        || name.bytes().any(|byte| byte <= b' ')
-                    {
+                    if !sniff_name_ok(name) {
                         return None;
                     }
                     return Some(name.to_owned());
@@ -969,6 +979,20 @@ mod tests {
                 (hi * 16 + lo) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn sniffed_names_obey_the_wire_name_limits() {
+        assert_eq!(
+            sniff_tls(&tls_hello("ok.example")).as_deref(),
+            Some("ok.example")
+        );
+        let long = format!("{}.test", "a".repeat(300));
+        assert!(sniff_tls(&tls_hello(&long)).is_none());
+        assert!(sniff_tls(&tls_hello("bad/name.example")).is_none());
+        assert_eq!(http_host(":443"), None);
+        assert_eq!(http_host(&"a".repeat(300)), None);
+        assert_eq!(http_host("ok.example:443"), Some("ok.example"));
     }
 
     #[test]

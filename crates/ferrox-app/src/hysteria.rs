@@ -24,6 +24,7 @@ const ROUTE_POLL: Duration = Duration::from_millis(100);
 const STREAM_POLL: Duration = Duration::from_millis(5);
 
 const SCID_LEN: usize = 16;
+const MAX_ROUTES: usize = 1024;
 
 /// The reader's socket poll, matching the reference's one-second cleanup tick: it bounds how long a reaped association's thread lives, since a UDP socket has no shutdown to wake a blocked read.
 const UDP_POLL: Duration = Duration::from_secs(1);
@@ -2841,9 +2842,10 @@ fn auth_exchange(
         }
         return Some(Auth::Cover);
     }
-    let ok = auths
-        .iter()
-        .any(|auth| hysteria::verify_auth_request(body, auth));
+    let ok = hysteria::verify_auth_request_any(
+        body,
+        &auths.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     if !answer_auth(conn, sock, ok, inbound.cc_rx) {
         inbound.auth_buf.clear();
         inbound.auth_fin = false;
@@ -2868,6 +2870,9 @@ impl Router<'_> {
         client_cid: &[u8],
         initial_dcid: &[u8],
     ) {
+        if self.routes.len() >= MAX_ROUTES {
+            return;
+        }
         let mut scid = [0u8; SCID_LEN];
         if getrandom::fill(&mut scid).is_err() || !mint_reset_token(template, self.stateless_reset)
         {

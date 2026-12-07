@@ -13,8 +13,9 @@ esac
 
 remote_tip() {
   case "$1" in
-    -* | ext::*) return 1 ;;
+    -*) return 1 ;;
   esac
+  [[ "$1" =~ ^[A-Za-z][A-Za-z0-9+.-]*:: ]] && return 1
   git ls-remote -- "$1" "refs/heads/$2" 2>/dev/null | cut -f1 || true
 }
 
@@ -95,6 +96,10 @@ for entry in "${entries[@]}"; do
     echo "::warning::$name: could not read refs/heads/$branch from $repo; leaving it alone"
     continue
   fi
+  if [[ ! "$tip" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::warning::$name: tip '$tip' is not a full commit id; leaving it alone"
+    continue
+  fi
 
   old="$(awk -v want="$name" '
     /^\[sources\./ { cur = $0; sub(/^\[sources\./, "", cur); sub(/\]$/, "", cur) }
@@ -108,12 +113,13 @@ for entry in "${entries[@]}"; do
 
   echo "bump: $name ${old:-<none>} -> $tip"
 
+  tmpfile="$(mktemp "${pins_file}.tmp.XXXXXX")" || break
   awk -v want="$name" -v tip="$tip" '
     /^\[sources\./ { cur = $0; sub(/^\[sources\./, "", cur); sub(/\]$/, "", cur) }
     cur == want && /^rev[[:space:]]*=/ && !done { print "rev           = \"" tip "\""; done = 1; next }
     { print }
-  ' "$pins_file" > "$pins_file.tmp"
-  mv "$pins_file.tmp" "$pins_file"
+  ' "$pins_file" > "$tmpfile"
+  mv "$tmpfile" "$pins_file"
   changed=$((changed + 1))
 done
 

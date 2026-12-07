@@ -1076,17 +1076,30 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 
 #[must_use]
 pub fn verify_auth_request(block: &[u8], expected_auth: &str) -> bool {
-    if expected_auth.is_empty() {
-        return false;
-    }
+    verify_auth_request_any(block, &[expected_auth])
+}
+
+#[must_use]
+pub fn verify_auth_request_any(block: &[u8], expected_auths: &[&str]) -> bool {
     let Some(fields) = hpack::qpack_fields(block) else {
         return false;
     };
-    find(&fields, ":method") == Some(b"POST".as_slice())
+    if !(find(&fields, ":method") == Some(b"POST".as_slice())
         && find(&fields, ":authority") == Some(AUTH_AUTHORITY.as_bytes())
-        && find(&fields, ":path") == Some(AUTH_PATH.as_bytes())
-        && find(&fields, AUTH_HEADER)
-            .is_some_and(|value| constant_time_eq(value, expected_auth.as_bytes()))
+        && find(&fields, ":path") == Some(AUTH_PATH.as_bytes()))
+    {
+        return false;
+    }
+    let Some(value) = find(&fields, AUTH_HEADER) else {
+        return false;
+    };
+    let mut ok = false;
+    for expected in expected_auths {
+        if !expected.is_empty() {
+            ok |= constant_time_eq(value, expected.as_bytes());
+        }
+    }
+    ok
 }
 
 /// Whether a request block carries the shape of a hysteria handshake — a `POST` to the auth path — whatever credential it names. The masquerade server uses it to keep a right-shape, wrong-password attempt refusing exactly as a plain hysteria server would, while any other request (`GET /`, a browser) is answered as the cover site instead.

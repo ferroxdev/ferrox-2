@@ -70,6 +70,12 @@ check_one() {
       return
     fi
 
+    if [[ "$repo" == -* || "$repo" =~ ^[A-Za-z][A-Za-z0-9+.-]*:: ]]; then
+      echo "::error::$name repo is not a safe URL or path"
+      bad
+      return
+    fi
+
     if [[ -z "$rev" ]]; then
       echo "::error::$name ($repo) is not pinned: no rev. A comparison against 'latest' is not a comparison."
       bad

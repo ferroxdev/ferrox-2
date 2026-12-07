@@ -344,7 +344,7 @@ impl Tunnel {
                 self.response(now, src, packet, out);
                 packet[1..4].copy_from_slice(&reserved);
             }
-            transport::TYPE_COOKIE_REPLY => self.cookie_reply(now, packet, out),
+            transport::TYPE_COOKIE_REPLY => self.cookie_reply(now, src, packet, out),
             transport::TYPE_TRANSPORT => self.transport(now, src, packet, out),
             _ => {}
         }
@@ -432,7 +432,10 @@ impl Tunnel {
     }
 
     /// Consume a valid cookie reply and retry the pending initiation.
-    fn cookie_reply(&mut self, now: u64, packet: &mut [u8], out: &mut Vec<Event>) {
+    fn cookie_reply(&mut self, now: u64, src: SocketAddr, packet: &mut [u8], out: &mut Vec<Event>) {
+        if src != self.endpoint {
+            return;
+        }
         if packet.len() != COOKIE_REPLY_SIZE || packet[0] != transport::TYPE_COOKIE_REPLY as u8 {
             return;
         }
@@ -1265,5 +1268,39 @@ mod tests {
             transport::check_mac2(&message, &secret, src),
             "the retry proves the cookie"
         );
+    }
+
+    #[test]
+    fn a_cookie_reply_from_another_source_is_not_adopted() {
+        let (mut alice, _bob) = pair();
+        let mut out = Vec::new();
+        alice.send(NOW, b"x", &mut out);
+        let initiation = packet(&out);
+        let secret = [0x77; 32];
+        let src = b"203.0.113.7:51820";
+        let encryption_key = transport::cookie_encryption_key(&public_key(&[0x22; 32]));
+        let index = u32::from_le_bytes(initiation[4..8].try_into().unwrap());
+        let reply = transport::create_reply(
+            &initiation,
+            index,
+            &secret,
+            src,
+            &encryption_key,
+            &[0x55; transport::COOKIE_NONCE_SIZE],
+        )
+        .unwrap();
+        let mut reply = reply.to_vec();
+        let mut retry = Vec::new();
+        alice.receive(
+            NOW + 1,
+            "203.0.113.99:51820".parse().unwrap(),
+            &mut reply,
+            &mut retry,
+        );
+        assert!(
+            alice.cookie.is_none(),
+            "a forged-source cookie is not stored"
+        );
+        assert!(retry.is_empty(), "no re-initiation is spent on it");
     }
 }

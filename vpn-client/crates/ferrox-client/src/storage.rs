@@ -7,7 +7,7 @@
 pub use crate::model::Store;
 use crate::model::now_ms;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 /// The per-user data directory. No `dirs` crate: three `env` reads cover the
@@ -100,7 +100,17 @@ impl Store {
 
     /// Reads a backup and replaces the in-memory document. The caller persists.
     pub fn import(path: &Path) -> io::Result<Self> {
-        let bytes = fs::read(path)?;
+        let mut bytes = Vec::new();
+        let mut file = fs::File::open(path)?;
+        std::io::Read::by_ref(&mut file)
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup is too large",
+            ));
+        }
         let mut store: Self = serde_json::from_slice(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         store.settings.normalize_ports();
