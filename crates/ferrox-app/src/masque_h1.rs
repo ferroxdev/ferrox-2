@@ -1085,6 +1085,7 @@ mod tests {
             pending: Vec::new(),
             scanned: 0,
             closed: false,
+            deadline: Deadline::default(),
         };
         session.run(&mut wire);
         assert!(session.end, "the closed lane left the session running");

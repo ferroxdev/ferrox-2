@@ -70,18 +70,44 @@ impl Eq for Config {}
 
 impl Config {
     /// Refuse an MTU that cannot carry one ACK number with the configured mask,
-    /// or one whose masked datagram exceeds UDP's payload limit.
+    /// one whose masked datagram exceeds the mask encoder's buffer, or one above
+    /// the IPv4 UDP payload limit.
     ///
     /// # Errors
     ///
-    /// The MTU is below the mask overhead plus one ACK, or above the largest IPv4 UDP payload.
+    /// The MTU is below the mask overhead plus one ACK, a masked MTU exceeds the
+    /// encoder's 4096-byte buffer, or the MTU is above the family's UDP payload limit.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_for(false)
+    }
+
+    /// Validate against the payload limit of the socket's address family.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Config::validate`], with the IPv6 UDP payload limit when `ipv6` is true.
+    pub fn validate_for(&self, ipv6: bool) -> Result<(), &'static str> {
+        self.validate_shape()?;
+        let limit = if ipv6 { 65_527 } else { 65_507 };
+        if self.mtu > limit {
+            return Err("kcp mtu exceeds the datagram limit");
+        }
+        Ok(())
+    }
+
+    /// Validate the parts that do not depend on the socket's address family.
+    ///
+    /// # Errors
+    ///
+    /// The MTU is below the mask overhead plus one ACK, or a masked MTU exceeds
+    /// the mask encoder's 4096-byte buffer.
+    pub fn validate_shape(&self) -> Result<(), &'static str> {
         let minimum = 21u32.saturating_add(self.mask_overhead());
         if self.mtu < minimum {
             return Err("kcp mtu cannot carry one ack");
         }
-        if self.mtu > 65_507 {
-            return Err("kcp mtu exceeds the datagram limit");
+        if !self.mask.is_empty() && self.mtu > 4096 {
+            return Err("kcp masked mtu exceeds the mask buffer");
         }
         Ok(())
     }
@@ -227,6 +253,48 @@ mod tests {
             .validate()
             .is_err(),
             "one byte past the IPv4 UDP payload is refused"
+        );
+        assert!(
+            Config {
+                mtu: 65_527,
+                ..Config::default()
+            }
+            .validate_for(true)
+            .is_ok(),
+            "the largest IPv6 UDP payload fits"
+        );
+        assert!(
+            Config {
+                mtu: 65_528,
+                ..Config::default()
+            }
+            .validate_for(true)
+            .is_err(),
+            "one byte past the IPv6 UDP payload is refused"
+        );
+        let mask = Mask::from_spec(&[super::super::mask::Spec::Aes {
+            password: "mask".to_owned(),
+        }])
+        .expect("mask builds");
+        assert!(
+            Config {
+                mtu: 4096,
+                mask: mask.clone(),
+                ..Config::default()
+            }
+            .validate_shape()
+            .is_ok(),
+            "a masked MTU at the encoder buffer fits"
+        );
+        assert!(
+            Config {
+                mtu: 4097,
+                mask,
+                ..Config::default()
+            }
+            .validate_shape()
+            .is_err(),
+            "a masked MTU past the encoder buffer is refused"
         );
     }
 

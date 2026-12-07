@@ -1004,16 +1004,19 @@ fn remember_restore(target: PathBuf, backup: PathBuf) {
     let Ok(mut pending) = pending_restores().lock() else {
         return;
     };
-    if !pending
-        .iter()
-        .any(|(known_target, known_backup)| known_target == &target && known_backup == &backup)
-    {
-        pending.push((target, backup));
-    }
+    pending.retain(|(known_target, _)| known_target != &target);
+    pending.push((target, backup));
+}
+
+fn forget_restore(target: &Path) {
+    let Ok(mut pending) = pending_restores().lock() else {
+        return;
+    };
+    pending.retain(|(known_target, _)| known_target != target);
 }
 
 /// A failed rollback leaves the backup in place; retry it before a refresh moves the asset again,
-/// and refuse the refresh while any backup still cannot be restored.
+/// refuse while a backup still cannot be restored, and forget one that is gone for good.
 fn retry_pending_restores() -> Result<(), String> {
     let Ok(mut pending) = pending_restores().lock() else {
         return Err("geodata pending restore lock is poisoned".to_owned());
@@ -1021,6 +1024,7 @@ fn retry_pending_restores() -> Result<(), String> {
     let mut failures = Vec::new();
     pending.retain(|(target, backup)| match replace_file(backup, target) {
         Ok(()) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             failures.push(format!(
                 "cannot restore {} from {}: {error}",
@@ -1199,7 +1203,9 @@ impl Transaction {
                             swap.target.display(),
                             backup.display()
                         ));
-                        remember_restore(swap.target, backup);
+                        remember_restore(swap.target.clone(), backup);
+                    } else {
+                        forget_restore(&swap.target);
                     }
                 }
                 None => {
@@ -1729,7 +1735,8 @@ fn decode_h2_headers(
     refused.map_or(Ok(()), Err)
 }
 
-fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool), String> {
+#[allow(clippy::too_many_lines)]
+fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool, u64), String> {
     let mut decoder = crate::h2::Decoder::default();
     let mut block = Vec::new();
     let mut status = None;
@@ -1783,13 +1790,33 @@ fn read_h2_head(stream: &mut (impl Read + Write)) -> Result<(ResponseHead, bool)
                     continue;
                 }
                 decode_h2_headers(&mut decoder, &block, &mut status, &mut headers, &mut fields)?;
-                if let Some(status) = status {
-                    return Ok((ResponseHead { status, headers }, end_stream));
+                match status {
+                    Some(code) if (100..200).contains(&code) => {
+                        if end_stream {
+                            return Err(
+                                "geodata h2 response ended on an informational response".to_owned()
+                            );
+                        }
+                        status = None;
+                        headers.clear();
+                        fields = 0;
+                        block.clear();
+                        end_stream = false;
+                    }
+                    Some(code) => {
+                        return Ok((
+                            ResponseHead {
+                                status: code,
+                                headers,
+                            },
+                            end_stream,
+                            wire,
+                        ));
+                    }
+                    None => {
+                        return Err("geodata h2 response headers carry no :status".to_owned());
+                    }
                 }
-                if end_stream {
-                    return Err("geodata h2 response ended without a :status".to_owned());
-                }
-                block.clear();
             }
             crate::h2::T_RST => {
                 if frame.id == H2_STREAM {
@@ -1832,17 +1859,47 @@ fn request_h2(
         ("accept", "*/*"),
         ("accept-encoding", "gzip"),
     ]);
+    if block.len() > crate::h2::HEAD_CAP {
+        return Err(format!(
+            "geodata h2 request headers exceed {} bytes",
+            crate::h2::HEAD_CAP
+        ));
+    }
+    let first = block.len().min(H2_FRAME_MAX);
+    let (head, mut rest) = block.split_at(first);
     write_h2_frame(
         stream,
         crate::h2::T_HEADERS,
-        crate::h2::F_END_HEADERS | crate::h2::F_END,
+        crate::h2::F_END
+            | if rest.is_empty() {
+                crate::h2::F_END_HEADERS
+            } else {
+                0
+            },
         H2_STREAM,
-        &block,
+        head,
     )
     .map_err(|error| error.to_string())?;
+    while !rest.is_empty() {
+        let take = rest.len().min(H2_FRAME_MAX);
+        let (chunk, tail) = rest.split_at(take);
+        write_h2_frame(
+            stream,
+            crate::h2::T_CONT,
+            if tail.is_empty() {
+                crate::h2::F_END_HEADERS
+            } else {
+                0
+            },
+            H2_STREAM,
+            chunk,
+        )
+        .map_err(|error| error.to_string())?;
+        rest = tail;
+    }
     stream.flush().map_err(|error| error.to_string())?;
-    let (head, done) = read_h2_head(&mut *stream)?;
-    let mut body = BufReader::new(H2Body::new(stream, done));
+    let (head, done, wire) = read_h2_head(&mut *stream)?;
+    let mut body = BufReader::new(H2Body::new(stream, done, wire));
     consume(&head, &mut body)
 }
 
@@ -1855,12 +1912,12 @@ struct H2Body<'a, S> {
 }
 
 impl<'a, S: Read + Write> H2Body<'a, S> {
-    fn new(stream: &'a mut S, done: bool) -> Self {
+    fn new(stream: &'a mut S, done: bool, wire: u64) -> Self {
         Self {
             stream,
             pending: Vec::new(),
             at: 0,
-            wire: 0,
+            wire,
             done,
         }
     }
@@ -1967,16 +2024,6 @@ impl<S: Read + Write> Read for H2Body<'_, S> {
             }
         }
     }
-}
-
-fn check_body_status(response: &ResponseHead) -> Result<(), String> {
-    if response.status == 206 {
-        return Err("partial content is not the full body".to_owned());
-    }
-    if !(200..300).contains(&response.status) {
-        return Err(format!("unexpected status code: {}", response.status));
-    }
-    Ok(())
 }
 
 fn fetch_budget(deadline: Option<Instant>) -> Result<Duration, String> {
@@ -3292,7 +3339,8 @@ mod tests {
         .expect("the h2 asset is decoded");
         assert_eq!(decoded, b"geosite");
         let mut at = crate::h2::MAGIC.len();
-        let mut windows = 0;
+        let mut connection = 0u64;
+        let mut streamed = 0u64;
         while at + 9 <= stream.output.len() {
             let len = usize::from(stream.output[at]) << 16
                 | usize::from(stream.output[at + 1]) << 8
@@ -3301,14 +3349,115 @@ mod tests {
                 break;
             }
             if stream.output[at + 3] == crate::h2::T_WINDOW {
-                windows += 1;
+                let id = u32::from_be_bytes(stream.output[at + 5..at + 9].try_into().unwrap())
+                    & 0x7FFF_FFFF;
+                let increment =
+                    u32::from_be_bytes(stream.output[at + 9..at + 13].try_into().unwrap());
+                if id == 0 {
+                    connection += u64::from(increment);
+                } else if id == H2_STREAM {
+                    streamed += u64::from(increment);
+                }
             }
             at += 9 + len;
         }
-        assert!(
-            windows >= 2,
-            "the h2 body spent its window without replenishing it: {windows} updates"
+        assert_eq!(
+            connection,
+            gzip.len() as u64,
+            "the connection window is replenished for every DATA byte"
         );
+        assert_eq!(
+            streamed,
+            (gzip.len() - chunks.last().expect("a chunk").len()) as u64,
+            "the stream window is replenished until the last DATA frame"
+        );
+    }
+
+    #[test]
+    fn an_h2_informational_response_waits_for_the_final_head() {
+        let interim = crate::h2::block_encode(&[(":status", "103"), ("link", "</x>; rel=preload")]);
+        let final_head = crate::h2::block_encode(&[(":status", "200"), ("content-length", "2")]);
+        let mut wire = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            &interim,
+        ));
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS,
+            H2_STREAM,
+            &final_head,
+        ));
+        wire.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_DATA,
+            crate::h2::F_END,
+            H2_STREAM,
+            b"ok",
+        ));
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(wire),
+            output: Vec::new(),
+        };
+        let url = HttpUrl::parse("https://example.test/geosite.dat").expect("url");
+        let mut decoded = Vec::new();
+        request_h2(&url, &mut stream, &mut |head, body| {
+            check_body_status(head)?;
+            write_stream_body(head, body, &mut decoded)
+        })
+        .expect("the final response follows the informational one");
+        assert_eq!(decoded, b"ok");
+    }
+
+    #[test]
+    fn an_h2_request_head_is_split_across_frames() {
+        let response = crate::h2::block_encode(&[(":status", "200")]);
+        let mut input = h2_wire_frame(crate::h2::T_SETTINGS, 0, 0, &[]);
+        input.extend_from_slice(&h2_wire_frame(
+            crate::h2::T_HEADERS,
+            crate::h2::F_END_HEADERS | crate::h2::F_END,
+            H2_STREAM,
+            &response,
+        ));
+        let mut stream = H2Wire {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        };
+        let long = "a".repeat(20_000);
+        let url = HttpUrl::parse(&format!("https://example.test/{long}")).expect("url");
+        request_h2(&url, &mut stream, &mut |head, _| {
+            assert_eq!(head.status, 200);
+            Ok(())
+        })
+        .expect("the fragmented request is answered");
+        let mut at = crate::h2::MAGIC.len();
+        let mut head = None;
+        let mut continuations = 0;
+        let mut last = false;
+        while at + 9 <= stream.output.len() {
+            let len = usize::from(stream.output[at]) << 16
+                | usize::from(stream.output[at + 1]) << 8
+                | usize::from(stream.output[at + 2]);
+            if at + 9 + len > stream.output.len() {
+                break;
+            }
+            let kind = stream.output[at + 3];
+            let flags = stream.output[at + 4];
+            if kind == crate::h2::T_HEADERS {
+                head = Some((len, flags));
+            } else if kind == crate::h2::T_CONT {
+                continuations += 1;
+                last = flags & crate::h2::F_END_HEADERS != 0;
+            }
+            at += 9 + len;
+        }
+        let (first, flags) = head.expect("a request head");
+        assert_eq!(first, H2_FRAME_MAX);
+        assert_eq!(flags & crate::h2::F_END, crate::h2::F_END);
+        assert_eq!(flags & crate::h2::F_END_HEADERS, 0);
+        assert!(continuations >= 1);
+        assert!(last, "the last continuation ends the header block");
     }
 
     #[test]
@@ -3342,7 +3491,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_backup_restore_is_retried_before_the_next_refresh() {
+    fn pending_restores_retry_transient_failures_and_forget_missing_backups() {
         clear_pending_restores();
         let dir =
             std::env::temp_dir().join(format!("ferrox-geodata-pending-{}", std::process::id()));
@@ -3350,6 +3499,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("creates the pending directory");
         let target = dir.join("geosite.dat");
         let backup = dir.join("geosite.dat.bak");
+
         std::fs::write(&target, b"new").expect("writes the published asset");
         let transaction = Transaction {
             swaps: vec![Swap {
@@ -3362,16 +3512,66 @@ mod tests {
             .expect_err("the missing backup cannot restore");
         assert!(error.contains("cannot restore"), "{error}");
         assert_eq!(pending_restore_count(), 1);
-        assert!(
-            retry_pending_restores().is_err(),
-            "the backup is still missing"
-        );
-        assert_eq!(pending_restore_count(), 1);
-        std::fs::write(&backup, b"old").expect("the backup appears");
-        retry_pending_restores().expect("the retry restores the backup");
-        assert_eq!(std::fs::read(&target).expect("reads the asset"), b"old");
-        assert!(!backup.exists(), "the restored backup is consumed");
+        retry_pending_restores().expect("a missing backup is forgotten, not retried forever");
         assert_eq!(pending_restore_count(), 0);
+        assert_eq!(std::fs::read(&target).expect("reads the asset"), b"new");
+
+        let old = dir.join("geosite.dat.old");
+        let newer = dir.join("geosite.dat.newer");
+        std::fs::write(&target, b"newer").expect("writes the newer asset");
+        std::fs::write(&old, b"old").expect("writes the oldest backup");
+        let transaction = Transaction {
+            swaps: vec![
+                Swap {
+                    target: target.clone(),
+                    backup: Some(old),
+                },
+                Swap {
+                    target: target.clone(),
+                    backup: Some(newer),
+                },
+            ],
+        };
+        transaction
+            .rollback()
+            .expect_err("the newer backup is missing");
+        assert_eq!(
+            std::fs::read(&target).expect("reads the asset"),
+            b"old",
+            "the older, authoritative backup wins"
+        );
+        assert_eq!(
+            pending_restore_count(),
+            0,
+            "a failed newer restore cannot later overwrite the older one"
+        );
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&target, b"new").expect("writes the published asset");
+            std::fs::write(&backup, b"old").expect("writes the backup");
+            let original = std::fs::metadata(&dir).expect("metadata").permissions();
+            let mut readonly = original.clone();
+            readonly.set_mode(0o555);
+            std::fs::set_permissions(&dir, readonly).expect("read-only directory");
+            let transaction = Transaction {
+                swaps: vec![Swap {
+                    target: target.clone(),
+                    backup: Some(backup.clone()),
+                }],
+            };
+            transaction
+                .rollback()
+                .expect_err("a read-only directory refuses the restore");
+            assert_eq!(pending_restore_count(), 1);
+            std::fs::set_permissions(&dir, original).expect("writable directory");
+            retry_pending_restores().expect("the retry restores the backup");
+            assert_eq!(std::fs::read(&target).expect("reads the asset"), b"old");
+            assert!(!backup.exists(), "the restored backup is consumed");
+            assert_eq!(pending_restore_count(), 0);
+        }
+
         clear_pending_restores();
         let _ = std::fs::remove_dir_all(&dir);
     }

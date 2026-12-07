@@ -1129,7 +1129,7 @@ impl Client {
                         self.end = true;
                         return;
                     }
-                    if block.len() + body.len() > FRAME_CAP {
+                    if block.len() + body.len() > h2::HEAD_CAP {
                         self.end = true;
                         return;
                     }
@@ -1578,7 +1578,7 @@ impl Session {
                         self.end = true;
                         return;
                     }
-                    if block.len() + body.len() > FRAME_CAP {
+                    if block.len() + body.len() > h2::HEAD_CAP {
                         self.end = true;
                         return;
                     }
@@ -1756,7 +1756,7 @@ impl Session {
                 .request_authenticated(protocol, field(b"authorization"))
         };
         if !authenticated {
-            self.reply(wire, id, 401, udp);
+            self.reply(wire, id, if udp { 407 } else { 401 }, udp);
             return;
         }
         if udp {
@@ -1813,7 +1813,7 @@ impl Session {
     fn reply(&mut self, wire: &mut Wire, id: u32, status: u16, proxy: bool) {
         let status = status.to_string();
         let mut fields = vec![(":status", status.as_str())];
-        if status == "401" {
+        if status == "401" || status == "407" {
             fields.push((
                 if proxy {
                     "proxy-authenticate"
@@ -4046,7 +4046,7 @@ mod tests {
     #[test]
     fn a_connect_udp_tunnel_refuses_a_wrong_bearer_with_a_proxy_challenge() {
         let (_, fields) = open_connect_udp("127.0.0.1", 9, "wrong", false);
-        assert_eq!(status(&fields), Some("401"));
+        assert_eq!(status(&fields), Some("407"));
         assert!(fields.iter().any(|(name, _)| name == "proxy-authenticate"));
     }
 

@@ -71,16 +71,28 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
     } else {
         None
     };
+    let direct_present = listener.is_some();
+    let tagged_present = tagged.is_some();
     if let Some(listener) = listener {
+        let (slots, limit) = if tagged_present {
+            (&METRICS_DIRECT_SLOTS, METRICS_DIRECT)
+        } else {
+            (&METRICS_SLOTS, METRICS_WORKERS)
+        };
         thread::Builder::new()
             .name("ferrox-metrics".to_owned())
-            .spawn(move || serve(&listener, false))
+            .spawn(move || serve(&listener, slots, limit))
             .map_err(|error| format!("cannot start metrics listener: {error}"))?;
     }
     if let Some((listener, address)) = tagged {
+        let (slots, limit) = if direct_present {
+            (&METRICS_TAGGED_SLOTS, METRICS_TAGGED)
+        } else {
+            (&METRICS_SLOTS, METRICS_WORKERS)
+        };
         thread::Builder::new()
             .name("ferrox-metrics-tag".to_owned())
-            .spawn(move || serve(&listener, true))
+            .spawn(move || serve(&listener, slots, limit))
             .map_err(|error| format!("cannot start metrics tag listener: {error}"))?;
         *TAGGED
             .lock()
@@ -131,16 +143,12 @@ const METRICS_DIRECT: usize = METRICS_WORKERS - 2;
 const METRICS_TAGGED: usize = 2;
 const METRICS_STACK: usize = 512 * 1024;
 const METRICS_IDLE: Duration = Duration::from_secs(5);
+static METRICS_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_WORKERS);
 static METRICS_DIRECT_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_DIRECT);
 static METRICS_TAGGED_SLOTS: crate::limit::Slots = crate::limit::Slots::new(METRICS_TAGGED);
 static METRICS_REFUSED: AtomicBool = AtomicBool::new(false);
 
-fn serve(listener: &TcpListener, tagged: bool) {
-    let (slots, limit) = if tagged {
-        (&METRICS_TAGGED_SLOTS, METRICS_TAGGED)
-    } else {
-        (&METRICS_DIRECT_SLOTS, METRICS_DIRECT)
-    };
+fn serve(listener: &TcpListener, slots: &'static crate::limit::Slots, limit: usize) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let Some(slot) = slots.acquire() else {
@@ -180,7 +188,9 @@ fn answer(mut stream: TcpStream) {
             return;
         }
         match stream.read(&mut request[read..]) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
             Ok(n) => read += n,
         }
     }
@@ -209,7 +219,9 @@ fn answer(mut stream: TcpStream) {
             return;
         }
         match stream.write(&response.as_bytes()[sent..]) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
             Ok(write) => sent += write,
         }
     }

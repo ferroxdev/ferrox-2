@@ -281,7 +281,7 @@ fn start(
 
 pub fn dial(addr: SocketAddr, config: Config, conv: u16) -> io::Result<Arc<Connection>> {
     config
-        .validate()
+        .validate_for(addr.is_ipv6())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let client = client_for(addr, &config)?;
     start(&client, addr, config, conv, None)
@@ -297,7 +297,7 @@ pub fn dial_with(
     conv: u16,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Arc<Connection>> {
-    if let Err(error) = config.validate() {
+    if let Err(error) = config.validate_for(addr.is_ipv6()) {
         stop.store(true, Ordering::Relaxed);
         return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
     }
@@ -387,10 +387,10 @@ impl Listener {
     /// A listener over a socket the caller bound and armed, so an inbound's `sockopt` lands before the port is claimed.
     #[allow(clippy::too_many_lines)]
     pub fn with_socket(sock: UdpSocket, config: Config) -> io::Result<Self> {
-        config
-            .validate()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let local = sock.local_addr()?;
+        config
+            .validate_for(local.is_ipv6())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         sock.set_nonblocking(false)?;
         arm_timeouts(&sock)?;
         let sock = Arc::new(sock);

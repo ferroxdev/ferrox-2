@@ -444,6 +444,11 @@ impl MasqueOut {
         self.ensure_flow_at(Instant::now(), || open(&self.spec, false))
     }
 
+    /// A probe lane keeps the scan's shorter QUIC v2 bait, then serves the real dial that reuses it.
+    fn ensure_probed(&self) -> Result<(Arc<Inner>, crate::wg_stack::FlowLease), String> {
+        self.ensure_flow_at(Instant::now(), || open(&self.spec, true))
+    }
+
     /// Drop every lane whose stack ended or whose reuse window closed, and roll the reconnect
     /// history forward only when nothing live remains to answer.
     fn prune(slot: &mut Slot, now: Instant) {
@@ -757,7 +762,7 @@ impl MasqueOut {
     /// A data-plane probe for the auto race: the tunnel answers a DNS name
     /// before it is trusted with a flow.
     pub(crate) fn probe(&self, host: &str, port: u16) -> bool {
-        let Ok((inner, _lease)) = self.ensure_leased() else {
+        let Ok((inner, _lease)) = self.ensure_probed() else {
             return false;
         };
         self.resolve_name(&inner, host, port).is_some()
@@ -772,7 +777,7 @@ impl MasqueOut {
         if deadline.saturating_duration_since(Instant::now()) < setup {
             return false;
         }
-        let Ok((inner, _lease)) = self.ensure_leased() else {
+        let Ok((inner, _lease)) = self.ensure_probed() else {
             return false;
         };
         let left = deadline.saturating_duration_since(Instant::now());
@@ -5004,13 +5009,13 @@ fn reject(tunnel: &mut Tunnel, status: u16) {
 }
 
 fn reject_auth(tunnel: &mut Tunnel, proxy: bool) {
-    let challenge = if proxy {
-        "proxy-authenticate"
+    let (status, challenge) = if proxy {
+        ("407", "proxy-authenticate")
     } else {
-        "www-authenticate"
+        ("401", "www-authenticate")
     };
     let mut block = Vec::new();
-    hpack::qpack_literal_many(&[(":status", "401"), (challenge, AUTH_REALM)], &mut block);
+    hpack::qpack_literal_many(&[(":status", status), (challenge, AUTH_REALM)], &mut block);
     let mut head = Vec::with_capacity(16 + block.len());
     frames::quic_varint(&mut head, frames::H3_HEADERS);
     frames::quic_varint(&mut head, block.len() as u64);
@@ -7559,7 +7564,7 @@ mod tests {
         assert_eq!(
             answer_fields(&wrong),
             vec![
-                (":status".to_owned(), "401".to_owned()),
+                (":status".to_owned(), "407".to_owned()),
                 ("proxy-authenticate".to_owned(), AUTH_REALM.to_owned()),
             ]
         );
