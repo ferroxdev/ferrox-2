@@ -17767,6 +17767,34 @@ pub(crate) fn resolve_outbound(address: &str, port: u16) -> Option<SocketAddr> {
 /// hijack address is only the local resolver once its capture is live, so before the
 /// routes land the system resolver answers; asking the hijack address first would fail
 /// on a network that does not carry it and strand the lane it was resolving.
+fn is_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            seg[0] & 0xe000 == 0x2000 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+        }
+    }
+}
+
+pub(crate) fn global_first(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let (global, private): (Vec<_>, Vec<_>) =
+        addrs.into_iter().partition(|addr| is_global_ip(addr.ip()));
+    [global, private].concat()
+}
+
 pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Some(vec![SocketAddr::new(ip, port)]);
@@ -17787,7 +17815,7 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
     for addr in &addrs {
         crate::tun_route::pin_dialled(addr.ip());
     }
-    Some(addrs)
+    Some(global_first(addrs))
 }
 
 fn resolve_outbound_stopping(
@@ -49919,7 +49947,13 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             .iter()
             .filter_map(|edge| {
                 resolve_edge_addrs(&edge.host, edge.port)
-                    .and_then(|addrs| addrs.into_iter().next())
+                    .and_then(|addrs| {
+                        addrs
+                            .iter()
+                            .find(|addr| addr.is_ipv4())
+                            .or_else(|| addrs.first())
+                            .copied()
+                    })
                     .map(|address| (std::sync::Arc::clone(&edge.host), address))
             })
             .collect();

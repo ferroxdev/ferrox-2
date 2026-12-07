@@ -1302,7 +1302,7 @@ fn resolve_pending(
             .to_socket_addrs()
             .map(std::iter::Iterator::collect)
     })
-    .and_then(|addrs| addrs.into_iter().next());
+    .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next());
     let Some(peer) = peer else {
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
@@ -1395,7 +1395,7 @@ fn resolve_dest(handle: Arc<Mutex<UdpLane>>, session: u32, host: String, port: u
             .to_socket_addrs()
             .map(std::iter::Iterator::collect)
     })
-    .and_then(|addrs| addrs.into_iter().next());
+    .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next());
     let Ok(mut lane) = handle.lock() else {
         return;
     };

@@ -11,8 +11,6 @@ static ALLOC_COUNT: ferrox_core::alloc_count::Counting = ferrox_core::alloc_coun
 
 mod accesslog;
 mod address_port;
-#[cfg(any(target_os = "android", all(test, unix)))]
-mod android_jni;
 mod anytls;
 mod budgets;
 #[cfg(test)]

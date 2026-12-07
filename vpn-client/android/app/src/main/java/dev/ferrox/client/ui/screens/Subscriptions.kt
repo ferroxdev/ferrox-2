@@ -81,13 +81,13 @@ fun SubscriptionsScreen(client: FerroxClient, state: AppState) {
             Button(onClick = { client.updateAllSubscriptions() }) {
                 Icon(Icons.Filled.Refresh, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Update all")
+                Text(t("update_all"))
             }
         }
         if (state.subscriptions.isEmpty()) {
             EmptyState(
                 icon = Icons.Filled.Cloud,
-                title = "No subscriptions",
+                title = t("no_subscriptions"),
                 body = "Add a subscription URL to refresh profiles automatically.",
             )
         } else {
@@ -136,7 +136,7 @@ fun SubscriptionsScreen(client: FerroxClient, state: AppState) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(t("delete")) },
-            text = { Text("Remove `${subscription.name}` and its profiles?") },
+            text = { Text(t("remove") + " `${subscription.name}`?") },
             confirmButton = {
                 TextButton(onClick = {
                     client.deleteSubscription(subscription.id)
@@ -227,6 +227,7 @@ private fun SubscriptionDialog(
     onDismiss: () -> Unit,
     onSave: (Subscription) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     var name by remember(subscription) { mutableStateOf(subscription?.name.orEmpty()) }
     var url by remember(subscription) { mutableStateOf(subscription?.url.orEmpty()) }
     var format by remember(subscription) {
@@ -281,7 +282,7 @@ private fun SubscriptionDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 ToggleRow(
-                    title = "Enabled",
+                    title = t("enabled"),
                     checked = enabled,
                     onCheckedChange = { enabled = it },
                 )

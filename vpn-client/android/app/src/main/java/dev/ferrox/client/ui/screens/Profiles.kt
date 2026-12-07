@@ -174,12 +174,12 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
             ) {
                 Icon(Icons.Filled.Speed, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Test all")
+                Text(t("test_all"))
             }
             OutlinedButton(
                 onClick = { client.selectFastestProfile() },
                 modifier = Modifier.weight(1f),
-            ) { Text("Fastest") }
+            ) { Text(t("fastest")) }
         }
         if (filtered.isEmpty()) {
             EmptyState(Icons.Filled.List, t("no_profiles"), t("add_profile"))
@@ -250,12 +250,13 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
         )
     }
     sharing?.let { profile ->
-        QrDialog(profile = profile, onDismiss = { sharing = null })
+        QrDialog(profile = profile, language = language, onDismiss = { sharing = null })
     }
     previewing?.let { profile ->
         ConfigPreviewDialog(
             profile = profile,
             config = client.previewConfig(profile),
+            language = language,
             onDismiss = { previewing = null },
         )
     }
@@ -263,7 +264,7 @@ fun ProfilesScreen(client: FerroxClient, state: AppState) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(t("delete")) },
-            text = { Text("Remove `${profile.name}`?") },
+            text = { Text(t("remove") + " `${profile.name}`?") },
             confirmButton = {
                 TextButton(onClick = {
                     client.deleteProfile(profile.id)
@@ -322,7 +323,7 @@ private fun ProfileRow(
                         Icon(
                             Icons.Filled.Star,
                             contentDescription = null,
-                            tint = Color(0xFFFFC857),
+                            tint = MaterialTheme.colorScheme.tertiary,
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -360,7 +361,7 @@ private fun ProfileRow(
                 Icon(
                     if (profile.favorite) Icons.Filled.Star else Icons.Filled.StarBorder,
                     contentDescription = t("favorite"),
-                    tint = if (profile.favorite) Color(0xFFFFC857) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = if (profile.favorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Box {
@@ -392,7 +393,7 @@ private fun ProfileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Move up") },
+                        text = { Text(t("move_up")) },
                         leadingIcon = { Icon(Icons.Filled.ArrowUpward, contentDescription = null) },
                         enabled = canMoveUp,
                         onClick = {
@@ -401,7 +402,7 @@ private fun ProfileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Move down") },
+                        text = { Text(t("move_down")) },
                         leadingIcon = { Icon(Icons.Filled.ArrowDownward, contentDescription = null) },
                         enabled = canMoveDown,
                         onClick = {
@@ -410,7 +411,7 @@ private fun ProfileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Duplicate") },
+                        text = { Text(t("duplicate")) },
                         leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
                         onClick = {
                             menu = false
@@ -418,7 +419,7 @@ private fun ProfileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Preview config") },
+                        text = { Text(t("preview_config")) },
                         leadingIcon = { Icon(Icons.Filled.List, contentDescription = null) },
                         onClick = {
                             menu = false
@@ -426,7 +427,7 @@ private fun ProfileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Copy link") },
+                        text = { Text(t("copy_link")) },
                         leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
                         enabled = !profile.link.isNullOrBlank() || !profile.raw.isNullOrBlank(),
                         onClick = {
@@ -443,7 +444,7 @@ private fun ProfileRow(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Share QR") },
+                        text = { Text(t("share_qr")) },
                         leadingIcon = { Icon(Icons.Filled.QrCode, contentDescription = null) },
                         onClick = {
                             menu = false
@@ -471,6 +472,7 @@ private fun ProfileEditorDialog(
     onDismiss: () -> Unit,
     onSave: (Profile) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     var name by remember(profile) { mutableStateOf(profile?.name.orEmpty()) }
     var protocol by remember(profile) { mutableStateOf(profile?.protocol ?: Protocol.VLESS) }
     var address by remember(profile) { mutableStateOf(profile?.address.orEmpty()) }
@@ -529,7 +531,7 @@ private fun ProfileEditorDialog(
                     singleLine = true,
                     isError = !portValid,
                     supportingText = if (portValid) null else {
-                        { Text("Port must be 1-65535") }
+                        { Text(t("port_must_range")) }
                     },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
@@ -537,7 +539,7 @@ private fun ProfileEditorDialog(
                 OutlinedTextField(
                     value = link,
                     onValueChange = { link = it },
-                    label = { Text("Share link") },
+                    label = { Text(t("share_link")) },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 4,
                 )
@@ -554,7 +556,7 @@ private fun ProfileEditorDialog(
                     onCheckedChange = { favorite = it },
                 )
                 ToggleRow(
-                    title = "Enabled",
+                    title = t("enabled"),
                     checked = enabled,
                     onCheckedChange = { enabled = it },
                 )
@@ -602,6 +604,7 @@ private fun ImportDialog(
     val context = LocalContext.current
     var text by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf(ImportHint.AUTO) }
+    val t: (String) -> String = { I18n.t(language, it) }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
@@ -638,7 +641,7 @@ private fun ImportDialog(
                         text = it
                         onClearValidate()
                     },
-                    label = { Text("Share link, Clash, sing-box, or subscription URL") },
+                    label = { Text(t("import_hint_share")) },
                     modifier = Modifier.fillMaxWidth(),
                     maxLines = 8,
                 )
@@ -669,7 +672,7 @@ private fun ImportDialog(
                         }
                     }) { Text(I18n.t(language, "import_clipboard")) }
                     OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
-                        Text("Choose file")
+                        Text(t("choose_file"))
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -699,7 +702,8 @@ private fun ImportDialog(
 }
 
 @Composable
-private fun ConfigPreviewDialog(profile: Profile, config: String, onDismiss: () -> Unit) {
+private fun ConfigPreviewDialog(profile: Profile, config: String, language: Language, onDismiss: () -> Unit) {
+    val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -724,16 +728,17 @@ private fun ConfigPreviewDialog(profile: Profile, config: String, onDismiss: () 
             TextButton(onClick = {
                 copySensitive(context, "${profile.name} config", config)
                 onDismiss()
-            }) { Text("Copy") }
+            }) { Text(t("copy")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            TextButton(onClick = onDismiss) { Text(t("close")) }
         },
     )
 }
 
 @Composable
-private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
+private fun QrDialog(profile: Profile, language: Language, onDismiss: () -> Unit) {
+    val t: (String) -> String = { I18n.t(language, it) }
     val context = LocalContext.current
     val text = profile.link ?: profile.raw
     AlertDialog(
@@ -741,7 +746,7 @@ private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
         title = { Text(profile.name, textAlign = TextAlign.Start) },
         text = {
             if (text.isNullOrBlank()) {
-                Text("This profile has no shareable link.")
+                Text(t("no_shareable_link"))
             } else {
                 val bitmap = remember(text) { runCatching { qrBitmap(text, 640) }.getOrNull() }
                 if (bitmap != null) {
@@ -752,7 +757,7 @@ private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
                         contentScale = ContentScale.Fit,
                     )
                 } else {
-                    Text("Could not render the QR code.")
+                    Text(t("qr_could_not_render"))
                 }
             }
         },
@@ -761,7 +766,7 @@ private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
                 if (!text.isNullOrBlank()) {
                     TextButton(onClick = {
                         copySensitive(context, profile.name, text)
-                    }) { Text("Copy") }
+                    }) { Text(t("copy")) }
                     TextButton(onClick = {
                         val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                             type = "text/plain"
@@ -770,9 +775,9 @@ private fun QrDialog(profile: Profile, onDismiss: () -> Unit) {
                         context.startActivity(
                             android.content.Intent.createChooser(send, "Share profile"),
                         )
-                    }) { Text("Share") }
+                    }) { Text(t("share")) }
                 }
-                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onDismiss) { Text(t("close")) }
             }
         },
     )

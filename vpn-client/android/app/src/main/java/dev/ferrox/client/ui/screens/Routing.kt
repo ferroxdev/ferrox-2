@@ -102,12 +102,12 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
             OutlinedButton(
                 onClick = { showPresets = true },
                 modifier = Modifier.weight(1f),
-            ) { Text("Presets") }
+            ) { Text(t("presets")) }
             OutlinedButton(
                 onClick = { confirmingClear = true },
                 enabled = state.settings.routing.isNotEmpty(),
                 modifier = Modifier.weight(1f),
-            ) { Text("Clear") }
+            ) { Text(t("clear")) }
         }
         if (state.settings.routing.any { it.kind == RouteKind.PROCESS }) {
             Text(
@@ -119,7 +119,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
         if (state.settings.routing.isEmpty()) {
             EmptyState(
                 icon = Icons.Filled.AltRoute,
-                title = "No rules",
+                title = t("no_rules"),
                 body = "Add a rule to route domains, addresses, or ports.",
             )
         } else {
@@ -170,7 +170,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
     if (showPresets) {
         AlertDialog(
             onDismissRequest = { showPresets = false },
-            title = { Text("Routing presets") },
+            title = { Text(t("routing_presets")) },
             text = {
                 Column(
                     modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
@@ -198,27 +198,27 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
                                 TextButton(onClick = {
                                     client.addRoutingRules(rules)
                                     showPresets = false
-                                }) { Text("Add preset") }
+                                }) { Text(t("add_preset")) }
                             }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showPresets = false }) { Text("Close") }
+                TextButton(onClick = { showPresets = false }) { Text(t("close")) }
             },
         )
     }
     if (confirmingClear) {
         AlertDialog(
             onDismissRequest = { confirmingClear = false },
-            title = { Text("Clear routing rules") },
-            text = { Text("Remove all routing rules?") },
+            title = { Text(t("clear_routing_rules")) },
+            text = { Text(t("remove_all_routing_rules")) },
             confirmButton = {
                 TextButton(onClick = {
                     client.clearRoutingRules()
                     confirmingClear = false
-                }) { Text("Clear") }
+                }) { Text(t("clear")) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmingClear = false }) { Text(t("cancel")) }
@@ -229,7 +229,7 @@ fun RoutingScreen(client: FerroxClient, state: AppState) {
         AlertDialog(
             onDismissRequest = { deleting = null },
             title = { Text(t("delete")) },
-            text = { Text("Remove the `${kindLabel(rule.kind)}` rule?") },
+            text = { Text(t("remove") + " `${kindLabel(rule.kind)}`?") },
             confirmButton = {
                 TextButton(onClick = {
                     client.deleteRoutingRule(rule.id)
@@ -308,6 +308,7 @@ private fun RuleDialog(
     onDismiss: () -> Unit,
     onSave: (RoutingRule) -> Unit,
 ) {
+    val t: (String) -> String = { I18n.t(language, it) }
     var kind by remember(rule) { mutableStateOf(rule?.kind ?: RouteKind.DOMAIN_SUFFIX) }
     var value by remember(rule) { mutableStateOf(rule?.value.orEmpty()) }
     var action by remember(rule) { mutableStateOf(rule?.action ?: RouteAction.PROXY) }
@@ -350,7 +351,7 @@ private fun RuleDialog(
                     onSelect = { action = it },
                 )
                 ToggleRow(
-                    title = "Enabled",
+                    title = t("enabled"),
                     checked = enabled,
                     onCheckedChange = { enabled = it },
                 )

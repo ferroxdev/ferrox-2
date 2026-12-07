@@ -171,13 +171,13 @@ fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
     if (confirmingClear) {
         AlertDialog(
             onDismissRequest = { confirmingClear = false },
-            title = { Text("Clear logs") },
-            text = { Text("Remove all log entries?") },
+            title = { Text(t("clear_logs")) },
+            text = { Text(t("remove_all_logs_body")) },
             confirmButton = {
                 TextButton(onClick = {
                     client.clearLogs()
                     confirmingClear = false
-                }) { Text("Clear") }
+                }) { Text(t("clear")) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmingClear = false }) { Text(t("cancel")) }
@@ -190,7 +190,7 @@ fun LogsScreen(client: FerroxClient, state: AppState, onHome: () -> Unit) {
 private fun LogRow(entry: LogEntry) {
     val color = when (entry.level) {
         LogLevel.ERROR -> MaterialTheme.colorScheme.error
-        LogLevel.WARN -> androidx.compose.ui.graphics.Color(0xFFFFC857)
+        LogLevel.WARN -> MaterialTheme.colorScheme.tertiary
         LogLevel.INFO -> MaterialTheme.colorScheme.primary
         LogLevel.DEBUG -> MaterialTheme.colorScheme.secondary
         LogLevel.TRACE -> MaterialTheme.colorScheme.onSurfaceVariant

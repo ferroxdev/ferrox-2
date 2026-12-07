@@ -112,7 +112,7 @@ fun TrafficScreen(client: FerroxClient, state: AppState) {
                 title = t("details"),
                 checked = state.statsDetail,
                 onCheckedChange = { client.setStatsDetail(it) },
-                subtitle = "Live flows through the metering front",
+                subtitle = t("flows_hint"),
             )
             if (state.statsDetail) {
                 val connections = state.stats.connections.take(200)
