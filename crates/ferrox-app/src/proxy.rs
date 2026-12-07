@@ -14268,7 +14268,7 @@ fn spawn_mux_udp_reader(
     let done = Arc::clone(&session.done);
     let order = Arc::clone(&session.order);
     let routed = session.routed;
-    let owner = Arc::clone(session);
+    let owner = Arc::downgrade(session);
     #[cfg(target_os = "linux")]
     {
         let (finished, end) = std::sync::mpsc::channel();
@@ -14310,7 +14310,9 @@ fn spawn_mux_udp_reader(
                     }
                 }
                 Err(_) => {
-                    stop_mux_udp(&owner, &mut staging);
+                    if let Some(session) = owner.upgrade() {
+                        stop_mux_udp(&session, &mut staging);
+                    }
                     Next::Done
                 }
             }),
@@ -14357,7 +14359,9 @@ fn spawn_mux_udp_reader(
                         }
                     }
                     Err(_) => {
-                        stop_mux_udp(&owner, &mut staging);
+                        if let Some(session) = owner.upgrade() {
+                            stop_mux_udp(&session, &mut staging);
+                        }
                         return;
                     }
                 }
