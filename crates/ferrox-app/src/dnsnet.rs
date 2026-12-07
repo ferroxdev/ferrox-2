@@ -12,6 +12,7 @@ use crate::sockopt::SocketOptions;
 use ferrox_core::tls::TlsProvider as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const H2_FRAME_MAX: usize = 16_384;
@@ -178,10 +179,10 @@ pub(crate) fn tls(
     local: bool,
 ) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
-    let stream = Timed {
-        inner: connect(host, port, tag, options, deadline, local)?,
+    let stream = Timed::new(
+        connect(host, port, tag, options, deadline, local)?,
         deadline,
-    };
+    );
     let config = std::sync::Arc::new(ferrox_core::tls::TlsConfig {
         server_name: host.to_owned(),
         alpn: Vec::new().into(),
@@ -234,10 +235,7 @@ pub(crate) fn doh(
     let stream = connect(host, port, tag, options, deadline, local)?;
     if cleartext {
         return exchange(
-            Timed {
-                inner: stream,
-                deadline,
-            },
+            Timed::new(stream, deadline),
             &authority,
             scheme,
             path,
@@ -265,14 +263,8 @@ pub(crate) fn doh(
         padding: None,
         ..Default::default()
     });
-    let mut tls = ferrox_core::tls::RustlsProvider::connect(
-        &config,
-        Timed {
-            inner: stream,
-            deadline,
-        },
-    )
-    .map_err(|error| format!("dns doh tls: {error}"))?;
+    let mut tls = ferrox_core::tls::RustlsProvider::connect(&config, Timed::new(stream, deadline))
+        .map_err(|error| format!("dns doh tls: {error}"))?;
     tls.handshake()
         .map_err(|error| format!("dns doh handshake: {error}"))?;
     exchange(Unbounded(tls), &authority, scheme, path, query, deadline)
@@ -282,6 +274,7 @@ pub(crate) fn doh(
 /// queries. A protocol or timeout error closes it; the next query reconnects.
 pub(crate) struct DohTlsSession {
     inner: H2Session<Unbounded<ferrox_core::tls::RustlsProvider<Timed>>>,
+    deadline: Arc<Mutex<Instant>>,
 }
 
 impl DohTlsSession {
@@ -311,18 +304,16 @@ impl DohTlsSession {
                 ..Default::default()
             }),
         };
-        let mut tls = ferrox_core::tls::RustlsProvider::connect(
-            &config,
-            Timed {
-                inner: stream,
-                deadline,
-            },
-        )
-        .map_err(|error| format!("dns doh tls: {error}"))?;
+        let (stream, shared) = Timed::shared(stream, deadline);
+        let mut tls = ferrox_core::tls::RustlsProvider::connect(&config, stream)
+            .map_err(|error| format!("dns doh tls: {error}"))?;
         tls.handshake()
             .map_err(|error| format!("dns doh handshake: {error}"))?;
         let inner = H2Session::open(Unbounded(tls), &authority, "https", path, deadline)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            deadline: shared,
+        })
     }
 
     pub(crate) fn exchange_status(
@@ -330,7 +321,9 @@ impl DohTlsSession {
         query: &[u8],
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), String> {
-        self.inner.exchange_status(query, Instant::now() + timeout)
+        let deadline = Instant::now() + timeout;
+        *self.deadline.lock().unwrap() = deadline;
+        self.inner.exchange_status(query, deadline)
     }
 
     #[must_use]
@@ -454,9 +447,9 @@ impl ReadDeadline for Connection {
 /// A stream whose transport has no settable read timeout; the exchange still checks the deadline between reads.
 struct Unbounded<S>(S);
 
-impl<S: ReadDeadline> ReadDeadline for Unbounded<S> {
-    fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
-        self.0.arm(remaining)
+impl<S> ReadDeadline for Unbounded<S> {
+    fn arm(&mut self, _remaining: Duration) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -631,12 +624,35 @@ fn read_doh_frame<S: Read + ReadDeadline>(
 /// A connection that re-arms its socket timeout from one absolute deadline before every read and write, so a TLS handshake and the exchange behind it cannot each spend the whole budget.
 struct Timed {
     inner: Connection,
-    deadline: Instant,
+    deadline: Arc<Mutex<Instant>>,
 }
 
 impl Timed {
+    fn new(inner: Connection, deadline: Instant) -> Self {
+        Self {
+            inner,
+            deadline: Arc::new(Mutex::new(deadline)),
+        }
+    }
+
+    fn shared(inner: Connection, deadline: Instant) -> (Self, Arc<Mutex<Instant>>) {
+        let shared = Arc::new(Mutex::new(deadline));
+        (
+            Self {
+                inner,
+                deadline: Arc::clone(&shared),
+            },
+            shared,
+        )
+    }
+
+    fn set_deadline(&self, deadline: Instant) {
+        *self.deadline.lock().unwrap() = deadline;
+    }
+
     fn left(&self) -> std::io::Result<Duration> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let deadline = *self.deadline.lock().unwrap();
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -668,7 +684,7 @@ impl Write for Timed {
 
 impl ReadDeadline for Timed {
     fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
-        self.deadline = Instant::now() + remaining;
+        self.set_deadline(Instant::now() + remaining);
         Ok(())
     }
 }
@@ -1036,22 +1052,6 @@ mod tests {
         )
         .expect("trailers do not erase the status");
         assert_eq!(body, b"answer");
-    }
-
-    #[test]
-    fn an_unbounded_stream_forwards_the_read_deadline() {
-        struct Arm(Duration);
-        impl ReadDeadline for Arm {
-            fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
-                self.0 = remaining;
-                Ok(())
-            }
-        }
-        let mut stream = Unbounded(Arm(Duration::ZERO));
-        stream
-            .arm(Duration::from_secs(3))
-            .expect("the deadline reaches the timed stream");
-        assert_eq!(stream.0.0, Duration::from_secs(3));
     }
 
     #[test]
