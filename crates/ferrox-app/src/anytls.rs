@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const WASTE: u8 = 0;
@@ -33,6 +34,8 @@ static ZEROS: [u8; MAX_FRAME] = [0; MAX_FRAME];
 const PASSWORD_LEN: usize = 32;
 const POLL: Duration = Duration::from_millis(100);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_SESSION_SWEEP: Duration = Duration::from_secs(30);
 const STREAM_QUEUE_LIMIT: usize = 64 * 1024;
 const QUEUE_CHUNKS: usize = 16;
 const SESSION_QUEUE_LIMIT: usize = 8 * 1024 * 1024;
@@ -372,6 +375,7 @@ struct Shared {
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     alive: AtomicBool,
     next_id: AtomicU32,
+    last_stream: AtomicU32,
     settings_received: AtomicBool,
     peer_version: AtomicU32,
     padding: Mutex<Arc<Padding>>,
@@ -400,6 +404,7 @@ impl Shared {
             streams: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             next_id: AtomicU32::new(1),
+            last_stream: AtomicU32::new(0),
             settings_received: AtomicBool::new(false),
             peer_version: AtomicU32::new(0),
             padding: Mutex::new(Arc::new(padding)),
@@ -1145,6 +1150,11 @@ impl Drop for AnyTlsStream {
     }
 }
 
+struct Pooled {
+    session: Arc<Session>,
+    idle: Instant,
+}
+
 pub(crate) struct AnyTlsOut {
     address: String,
     port: u16,
@@ -1152,7 +1162,8 @@ pub(crate) struct AnyTlsOut {
     client: String,
     tls: Arc<TlsConfig>,
     padding: Mutex<Padding>,
-    pool: Mutex<Vec<Arc<Session>>>,
+    pool: Mutex<Vec<Pooled>>,
+    sweeper: AtomicBool,
 }
 
 impl std::fmt::Debug for AnyTlsOut {
@@ -1188,14 +1199,28 @@ impl AnyTlsOut {
     }
 
     fn session(self: &Arc<Self>) -> Option<Arc<Session>> {
-        let mut pool = self.pool.lock().ok()?;
-        while let Some(session) = pool.pop() {
-            if session.alive() {
-                return Some(session);
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut found = None;
+        let mut keep = Vec::new();
+        {
+            let mut pool = self.pool.lock().ok()?;
+            while let Some(pooled) = pool.pop() {
+                if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
+                    expired.push(pooled.session);
+                } else if found.is_none() && pooled.session.alive() {
+                    found = Some(pooled.session);
+                } else {
+                    keep.push(pooled);
+                }
             }
+            keep.reverse();
+            *pool = keep;
         }
-        drop(pool);
-        self.connect()
+        for session in expired {
+            session.shared.shutdown("idle session expired");
+        }
+        found.or_else(|| self.connect())
     }
 
     fn padding(&self) -> Padding {
@@ -1232,6 +1257,7 @@ impl AnyTlsOut {
         });
         let read_shared = Arc::clone(&shared);
         std::thread::spawn(move || read_loop(&mut *reader, &read_shared));
+        self.start_sweeper();
         Some(session)
     }
 
@@ -1240,7 +1266,49 @@ impl AnyTlsOut {
             && let Ok(mut pool) = self.pool.lock()
             && pool.len() < 8
         {
-            pool.push(session);
+            pool.push(Pooled {
+                session,
+                idle: Instant::now(),
+            });
+        }
+    }
+
+    fn start_sweeper(self: &Arc<Self>) {
+        if self.sweeper.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(IDLE_SESSION_SWEEP);
+                let Some(owner) = weak.upgrade() else {
+                    break;
+                };
+                owner.expire_idle();
+            }
+        });
+    }
+
+    fn expire_idle(&self) {
+        let now = Instant::now();
+        let expired = {
+            let Ok(mut pool) = self.pool.lock() else {
+                return;
+            };
+            let mut keep = Vec::with_capacity(pool.len());
+            let mut expired = Vec::new();
+            for pooled in pool.drain(..) {
+                if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
+                    expired.push(pooled.session);
+                } else {
+                    keep.push(pooled);
+                }
+            }
+            *pool = keep;
+            expired
+        };
+        for session in expired {
+            session.shared.shutdown("idle session expired");
         }
     }
 }
@@ -1297,6 +1365,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<AnyTlsOut>, String> {
         tls,
         padding: Mutex::new(padding),
         pool: Mutex::new(Vec::new()),
+        sweeper: AtomicBool::new(false),
     }))
 }
 
@@ -1617,6 +1686,10 @@ fn open_stream(
     context: &Arc<ServerContext>,
     id: u32,
 ) {
+    let previous = shared.last_stream.fetch_max(id, Ordering::Relaxed);
+    if id <= previous {
+        return;
+    }
     if shared
         .streams
         .lock()
@@ -1728,9 +1801,6 @@ fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&frame.stream);
-                if shared.alive() {
-                    let _ = shared.write_frame(FIN, frame.stream, &[]);
-                }
                 if let Some(state) = state {
                     state.end(Terminal::Failed(why));
                 }
@@ -2420,6 +2490,7 @@ mod tests {
             tls: Arc::new(TlsConfig::default()),
             padding: Mutex::new(original),
             pool: Mutex::new(Vec::new()),
+            sweeper: AtomicBool::new(false),
         });
         let shared = Arc::new(Shared::new(
             Box::new(Bounded(Arc::new(Mutex::new(Vec::new())))),

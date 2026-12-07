@@ -143,7 +143,7 @@ struct Lane {
 }
 
 fn lane_established(conn: &QuicheConnection, lane: &Lane) -> bool {
-    if conn.is_closed() {
+    if conn.is_closed() || conn.is_draining() {
         return false;
     }
     if conn.is_established() {
@@ -519,9 +519,9 @@ impl TuicOut {
             if roots.is_empty() {
                 return None;
             }
-            quic::quiche_config_alpn(roots, self.cc.as_deref(), &[wire::ALPN])?
+            quic::quiche_config_alpn_without_early_data(roots, self.cc.as_deref(), &[wire::ALPN])?
         };
-        quic::tune_transport(&mut config);
+        quic::tune_transport_without_early_data(&mut config);
         config.enable_dgram(true, quic::MAX_DATAGRAM, DGRAM_SEND_QUEUE);
         if self.zero_rtt {
             config.enable_early_data();
@@ -939,9 +939,6 @@ fn queue_stream(
 }
 
 fn queue_dissociate(pending: &mut Vec<Pending>, association: u16) {
-    if pending.len() >= MAX_PENDING {
-        return;
-    }
     let mut data = Vec::with_capacity(4);
     wire::encode_dissociate(association, &mut data);
     pending.push(Pending {
@@ -1649,7 +1646,7 @@ pub(crate) fn serve_inbound(
         eprintln!("tuic inbound in {path} cannot build its tls: serves nothing");
         return false;
     };
-    if !quic::tune(&mut template, wire::ALPN) {
+    if !quic::tune_without_early_data(&mut template, wire::ALPN) {
         return false;
     }
     let setting = |name: &str| {
@@ -2255,7 +2252,7 @@ impl Server {
                 accept_packet(&mut inner, &packet, false, now);
             }
         }
-        drain_resolved(&mut inner, now);
+        drain_resolved(&mut inner, now, self.udp_timeout);
         poll_udp(&mut conn, &self.sock, &mut inner, now);
         inner
             .reassembly
@@ -2330,7 +2327,7 @@ impl Server {
                 continue;
             };
             inner.seen.retain(|id| !conn.stream_closed(*id));
-            drain_resolved(&mut inner, now);
+            drain_resolved(&mut inner, now, self.udp_timeout);
             poll_udp(&mut conn, &self.sock, &mut inner, now);
             expire_udp(&mut inner, now, self.udp_timeout);
             inner
@@ -2601,9 +2598,17 @@ fn serve_tcp(mut stream: QuicStream, freedom: bool, worker: LiveWorker) {
 fn read_exact(stream: &mut QuicStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
     let mut at = 0;
     while at < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
         match stream.read(&mut buf[at..]) {
             Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
-            Ok(n) => at += n,
+            Ok(n) => {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
+                at += n;
+            }
             Err(error) if is_wait(&error) => {
                 if Instant::now() >= deadline {
                     return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
@@ -2784,7 +2789,7 @@ fn queue_resolve(inner: &mut Inner, job: ResolveJob) {
     }
 }
 
-fn drain_resolved(inner: &mut Inner, now: Instant) {
+fn drain_resolved(inner: &mut Inner, now: Instant, timeout: Duration) {
     while let Ok(done) = inner.resolved.try_recv() {
         let key = (done.association, done.host.clone(), done.port);
         let Some(held) = inner.resolving.get(&key) else {
@@ -2793,11 +2798,12 @@ fn drain_resolved(inner: &mut Inner, now: Instant) {
         if held.generation != done.generation {
             continue;
         }
-        if inner
-            .udp
-            .get(&done.association)
-            .is_none_or(|assoc| assoc.generation != done.generation)
-        {
+        let Some(assoc) = inner.udp.get(&done.association) else {
+            inner.resolving.remove(&key);
+            continue;
+        };
+        if assoc.generation != done.generation || now.duration_since(assoc.last) >= timeout {
+            inner.udp.remove(&done.association);
             inner.resolving.remove(&key);
             continue;
         }
@@ -3423,6 +3429,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_still_queues_the_dissociate() {
+        let mut pending = Vec::new();
+        for packet in 0..MAX_PENDING {
+            queue_stream(&mut pending, 1, packet as u16, &[], b"x");
+        }
+        assert_eq!(pending.len(), MAX_PENDING, "the data queue is full");
+        queue_dissociate(&mut pending, 7);
+        assert_eq!(
+            pending.len(),
+            MAX_PENDING + 1,
+            "teardown is not dropped behind a full data queue"
+        );
+        let last = pending.last().expect("the dissociate was queued");
+        assert_eq!(last.data[1], wire::DISSOCIATE);
+        assert_eq!(&last.data[2..4], &7u16.to_be_bytes());
+    }
+
+    #[test]
     fn the_first_packets_mode_survives_a_later_numeric_packet() {
         let (mut inner, _done) = empty_inner();
         assert!(
@@ -3459,7 +3483,7 @@ mod tests {
             generation,
         })
         .expect("the channel is open");
-        drain_resolved(&mut inner, Instant::now());
+        drain_resolved(&mut inner, Instant::now(), Duration::from_secs(1));
         assert!(!inner.resolving.contains_key(&key));
         assert!(
             inner.udp.is_empty(),
@@ -3479,11 +3503,8 @@ mod tests {
                 payloads: vec![vec![1]],
             },
         );
-        expire_udp(
-            &mut inner,
-            Instant::now() + Duration::from_secs(2),
-            Duration::from_secs(1),
-        );
+        let now = Instant::now() + Duration::from_secs(2);
+        expire_udp(&mut inner, now, Duration::from_secs(1));
         assert!(inner.udp.is_empty(), "the idle association expires");
         assert!(
             inner.resolving.is_empty(),
@@ -3498,7 +3519,7 @@ mod tests {
             generation,
         })
         .expect("the channel is open");
-        drain_resolved(&mut inner, Instant::now());
+        drain_resolved(&mut inner, now, Duration::from_secs(1));
         assert!(
             inner.udp.is_empty(),
             "an expired lookup does not recreate the association"
