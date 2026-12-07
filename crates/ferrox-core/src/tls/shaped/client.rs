@@ -331,7 +331,7 @@ impl<S: Stream> Session<S> {
 
     /// Recover the transport after a completed handshake, with any bytes the shaped
     /// record reader buffered past the last record it consumed.
-    pub(crate) fn into_raw(self) -> (S, Vec<u8>) {
+    pub(crate) fn into_transport(self) -> (S, Vec<u8>) {
         let leftover = if self.in_at < self.inbuf.len() {
             self.inbuf[self.in_at..].to_vec()
         } else {

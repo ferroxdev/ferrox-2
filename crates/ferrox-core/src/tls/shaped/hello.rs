@@ -686,8 +686,8 @@ impl Hello {
     }
 
     /// Replaces the session id with 28 random bytes and the first four bytes of an
-    /// HMAC-SHA1 under `key` over this hello with that tag zeroed, as ShadowTLS v3
-    /// proves its password in the ClientHello.
+    /// HMAC-SHA1 under `key` over this hello with that tag zeroed, as `ShadowTLS` v3
+    /// proves its password in the `ClientHello`.
     pub(crate) fn authenticate_session_id(&mut self, key: &[u8]) {
         if self.session_id_empty {
             self.session_id_empty = false;
