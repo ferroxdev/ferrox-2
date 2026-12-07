@@ -2275,7 +2275,12 @@ impl Inner {
             match opened {
                 Ok(channel) => return Ok(channel),
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried.
-                Err(why) if !session.is_closed() => return Err(why),
+                // An unconfirmed open is the same verdict: the session stopped answering
+                // channel opens (its reader can still be alive on empty meek polls), so
+                // retire it and let the loop dial a fresh one instead of failing the flow.
+                Err(why) if !session.is_closed() && !why.ends_with("timed out") => {
+                    return Err(why);
+                }
                 Err(_) => self.retire(&session),
             }
         }
@@ -2299,7 +2304,9 @@ impl Inner {
                     return self.direct(host, port).map(Flow::Direct);
                 }
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried.
-                Err(why) if !session.is_closed() => return Err(why),
+                Err(why) if !session.is_closed() && !why.ends_with("timed out") => {
+                    return Err(why);
+                }
                 Err(_) => self.retire(&session),
             }
         }
