@@ -53,7 +53,7 @@ fn srv(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
     let service = parts.next()?.get(1..)?;
     let proto = parts.next()?.get(1..)?;
     let name = parts.next()?;
-    let query = format!("_{service}._{proto}.{name}.");
+    let query = srv_query(service, proto, name);
     let records = query_records(servers, &query, SRV)?;
     let mut rows = Vec::new();
     for record in &records {
@@ -86,6 +86,18 @@ fn srv(servers: &[SocketAddr], host: &str) -> Option<(String, u16)> {
     let at = weighted(&group)?;
     let row = group[at];
     Some((row.3.clone(), row.2))
+}
+
+fn srv_query(service: &str, proto: &str, name: &str) -> String {
+    let mut out = String::with_capacity(service.len() + proto.len() + name.len() + 5);
+    out.push('_');
+    out.push_str(service);
+    out.push_str("._");
+    out.push_str(proto);
+    out.push('.');
+    out.push_str(name);
+    out.push('.');
+    out
 }
 
 /// The first TXT record that carries a `host:port` pair whose port parses.
@@ -630,6 +642,58 @@ mod tests {
         assert_eq!(
             replace(AddressPortStrategy::None, "_svc._tcp.example.test", 1),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    fn old_srv_query(service: &str, proto: &str, name: &str) -> String {
+        format!("_{service}._{proto}.{name}.")
+    }
+
+    #[inline(never)]
+    fn query_fast(service: &str, proto: &str, name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::srv_query(
+                    std::hint::black_box(service),
+                    std::hint::black_box(proto),
+                    std::hint::black_box(name),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn query_old(service: &str, proto: &str, name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_srv_query(
+                    std::hint::black_box(service),
+                    std::hint::black_box(proto),
+                    std::hint::black_box(name),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_srv_query_costs_the_three_labels() {
+        let (service, proto, name) = ("svc", "tcp", "example.test");
+        assert_eq!(
+            query_fast(service, proto, name, 4),
+            query_old(service, proto, name, 4)
+        );
+        assert_eq!(
+            super::srv_query(service, proto, name),
+            old_srv_query(service, proto, name)
         );
     }
 }

@@ -521,7 +521,7 @@ pub(crate) fn head_parts(head: &str) -> Option<HeadParts> {
 pub(crate) fn authority(host: &str, port: u16, tls: bool) -> String {
     let host = host.trim();
     if host.is_empty() {
-        return format!("127.0.0.1:{port}");
+        return host_port("127.0.0.1", port);
     }
     let bracketed = host.starts_with('[');
     let has_port = if bracketed {
@@ -546,20 +546,60 @@ pub(crate) fn authority(host: &str, port: u16, tls: bool) -> String {
     };
     if port == default {
         return if bare.contains(':') && !bracketed {
-            format!("[{bare}]:{port}")
+            bracketed_authority(bare, port)
         } else {
             host.to_owned()
         };
     }
     if bare.contains(':') {
-        format!("[{bare}]:{port}")
+        bracketed_authority(bare, port)
     } else {
-        format!("{host}:{port}")
+        host_port(host, port)
     }
 }
 
+pub(crate) fn host_port(host: &str, port: u16) -> String {
+    let mut out = String::with_capacity(host.len() + 6);
+    out.push_str(host);
+    out.push(':');
+    push_port(&mut out, port);
+    out
+}
+
+pub(crate) fn bracketed_authority(host: &str, port: u16) -> String {
+    let mut out = String::with_capacity(host.len() + 8);
+    out.push('[');
+    out.push_str(host);
+    out.push_str("]:");
+    push_port(&mut out, port);
+    out
+}
+
+fn push_port(out: &mut String, mut port: u16) {
+    if port == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 5];
+    let mut at = 5;
+    while port > 0 {
+        at -= 1;
+        digits[at] = b'0' + (port % 10) as u8;
+        port /= 10;
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("decimal digits are ascii"));
+}
+
 pub(crate) fn http_url(authority: &str, tls: bool, target: &str) -> String {
-    format!("http{}://{authority}{target}", if tls { "s" } else { "" })
+    let mut out = String::with_capacity(authority.len() + target.len() + 8);
+    out.push_str("http");
+    if tls {
+        out.push('s');
+    }
+    out.push_str("://");
+    out.push_str(authority);
+    out.push_str(target);
+    out
 }
 
 fn request_target(head: &[u8]) -> Option<&str> {
@@ -795,5 +835,142 @@ mod tests {
         reader.read_exact(&mut buf).expect("echo");
         assert_eq!(&buf, b"hello");
         worker.join().expect("worker");
+    }
+}
+
+#[cfg(test)]
+mod math_order2_cost {
+    fn old_authority(host: &str, port: u16, tls: bool) -> String {
+        let host = host.trim();
+        if host.is_empty() {
+            return format!("127.0.0.1:{port}");
+        }
+        let bracketed = host.starts_with('[');
+        let has_port = if bracketed {
+            host.split_once("]:")
+                .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        } else {
+            host.matches(':').count() == 1
+                && host
+                    .rsplit_once(':')
+                    .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        };
+        let default = if tls { 443 } else { 80 };
+        if has_port {
+            return host.to_owned();
+        }
+        let bare = if bracketed {
+            host.strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host)
+        } else {
+            host
+        };
+        if port == default {
+            return if bare.contains(':') && !bracketed {
+                format!("[{bare}]:{port}")
+            } else {
+                host.to_owned()
+            };
+        }
+        if bare.contains(':') {
+            format!("[{bare}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
+    fn old_http_url(authority: &str, tls: bool, target: &str) -> String {
+        format!("http{}://{authority}{target}", if tls { "s" } else { "" })
+    }
+
+    #[inline(never)]
+    fn authority_fast(host: &str, port: u16, tls: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::authority(
+                    std::hint::black_box(host),
+                    std::hint::black_box(port),
+                    std::hint::black_box(tls),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn authority_old(host: &str, port: u16, tls: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_authority(
+                    std::hint::black_box(host),
+                    std::hint::black_box(port),
+                    std::hint::black_box(tls),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn url_fast(authority: &str, tls: bool, target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::http_url(
+                    std::hint::black_box(authority),
+                    std::hint::black_box(tls),
+                    std::hint::black_box(target),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn url_old(authority: &str, tls: bool, target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_http_url(
+                    std::hint::black_box(authority),
+                    std::hint::black_box(tls),
+                    std::hint::black_box(target),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_browser_authority_costs_the_port_digits() {
+        let host = "example.com";
+        assert_eq!(
+            authority_fast(host, 8443, true, 4),
+            authority_old(host, 8443, true, 4)
+        );
+        assert_eq!(
+            super::authority(host, 8443, true),
+            old_authority(host, 8443, true)
+        );
+    }
+
+    #[test]
+    fn the_browser_url_costs_the_three_parts() {
+        let authority = "example.com:8443";
+        assert_eq!(
+            url_fast(authority, true, "/index.html", 4),
+            url_old(authority, true, "/index.html", 4)
+        );
+        assert_eq!(
+            super::http_url(authority, true, "/index.html"),
+            old_http_url(authority, true, "/index.html")
+        );
     }
 }
