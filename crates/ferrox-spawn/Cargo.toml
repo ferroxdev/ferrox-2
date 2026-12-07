@@ -5,12 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Android spawn shim: vfork+execve the engine with its TUN descriptor dup2'd to a fixed number"
+description = "Android spawn shim: vfork+execve the engine with its TUN descriptor CLOEXEC-cleared TUN descriptor"
 
 [lib]
 crate-type = ["cdylib"]
 
-[dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 libc = "0.2"
 
