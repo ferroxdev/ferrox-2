@@ -451,6 +451,8 @@ private fun shareFromSingBox(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
             value.str("auth_str") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
+        Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.WIREGUARD -> value.str("private_key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
@@ -537,11 +539,15 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         "hysteria" -> Protocol.HYSTERIA
         "hysteria2", "hy2" -> Protocol.HYSTERIA2
         "tuic" -> Protocol.TUIC
+        "anytls" -> Protocol.ANYTLS
+        "shadowtls", "shadow-tls" -> Protocol.SHADOWTLS
+        "naive" -> Protocol.NAIVE
         "wireguard" -> Protocol.WIREGUARD
         "socks", "socks5" -> Protocol.SOCKS
         "http" -> Protocol.HTTP
         else -> return null
     }
+
 
     val userinfo = when (protocol) {
         Protocol.VLESS, Protocol.VMESS -> value.str("uuid") ?: return null
@@ -551,6 +557,8 @@ private fun shareFromClash(value: JsonObject): Pair<Protocol, Share>? {
         Protocol.HYSTERIA, Protocol.HYSTERIA2 ->
             value.str("auth-str") ?: value.str("auth") ?: value.str("password") ?: ""
         Protocol.TUIC -> "${value.str("uuid") ?: ""}:${value.str("password") ?: ""}"
+        Protocol.ANYTLS, Protocol.SHADOWTLS -> value.str("password") ?: return null
+        Protocol.NAIVE -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.WIREGUARD -> value.str("private-key") ?: return null
         Protocol.SOCKS, Protocol.HTTP -> "${value.str("username") ?: ""}:${value.str("password") ?: ""}"
         Protocol.UNKNOWN -> return null
