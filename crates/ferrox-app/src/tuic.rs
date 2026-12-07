@@ -174,15 +174,21 @@ impl Lane {
         let Ok(mut conn) = self.conn.lock() else {
             return false;
         };
+        self.finish_handshake_locked(&mut conn)
+    }
+
+    fn finish_handshake_locked(&self, conn: &mut QuicheConnection) -> bool {
+        if self.authed.load(Ordering::Relaxed) {
+            return true;
+        }
         if !conn.is_established() {
             return !conn.is_closed();
         }
         if self.auth.frame.get().is_none() {
-            let Some(token) =
-                export_token(&mut conn, &self.auth.uuid, self.auth.password.as_bytes())
+            let Some(token) = export_token(conn, &self.auth.uuid, self.auth.password.as_bytes())
             else {
                 let _ = conn.close(false, 0, b"authentication");
-                quic::flush_egress(&mut conn, &self.sock);
+                quic::flush_egress(conn, &self.sock);
                 return false;
             };
             let mut auth = Vec::with_capacity(wire::AUTH_LEN);
@@ -200,12 +206,12 @@ impl Lane {
                     self.auth.sent.store(at, Ordering::Relaxed);
                 }
                 Ok(_) | Err(quiche::Error::Done | quiche::Error::StreamLimit) => {
-                    quic::flush_egress(&mut conn, &self.sock);
+                    quic::flush_egress(conn, &self.sock);
                     return !conn.is_closed();
                 }
                 Err(_) => {
                     let _ = conn.close(false, 0, b"authentication");
-                    quic::flush_egress(&mut conn, &self.sock);
+                    quic::flush_egress(conn, &self.sock);
                     return false;
                 }
             }
@@ -213,18 +219,18 @@ impl Lane {
         match conn.stream_send(2, &[], true) {
             Ok(_) => {}
             Err(quiche::Error::Done | quiche::Error::StreamLimit) => {
-                quic::flush_egress(&mut conn, &self.sock);
+                quic::flush_egress(conn, &self.sock);
                 return !conn.is_closed();
             }
             Err(_) => {
                 let _ = conn.close(false, 0, b"authentication");
-                quic::flush_egress(&mut conn, &self.sock);
+                quic::flush_egress(conn, &self.sock);
                 return false;
             }
         }
-        quic::flush_egress(&mut conn, &self.sock);
+        quic::flush_egress(conn, &self.sock);
         if self.zero_rtt {
-            remember_session(&conn, &self.session);
+            remember_session(conn, &self.session);
         }
         self.authed.store(true, Ordering::Relaxed);
         true
@@ -1077,7 +1083,7 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
         let alive = match quic::recv_batch(&lane.sock, &mut batch) {
             quic::Drain::Read => {
                 let taken = batch.len();
-                {
+                let alive_after = {
                     let Ok(mut conn) = lane.conn.lock() else {
                         break;
                     };
@@ -1093,17 +1099,11 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
                             },
                         );
                     }
-                }
+                    lane.finish_handshake_locked(&mut conn)
+                        && client_turn(&mut conn, &lane, &replies, &mut out, &mut uni, &mut ids)
+                };
                 quic::drained_lanes(&lane.sock);
-                lane.finish_handshake() && {
-                    let turned = match lane.conn.lock() {
-                        Ok(mut conn) => {
-                            client_turn(&mut conn, &lane, &replies, &mut out, &mut uni, &mut ids)
-                        }
-                        Err(_) => false,
-                    };
-                    turned && hand_off(&mut out, &replies)
-                }
+                alive_after && hand_off(&mut out, &replies)
             }
             quic::Drain::Empty => {
                 if !lane.finish_handshake() {
@@ -1116,27 +1116,22 @@ fn drive_client(weak: &std::sync::Weak<Lane>) {
             }
             quic::Drain::Unbatchable => match lane.sock.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    let Ok(mut conn) = lane.conn.lock() else {
-                        break;
-                    };
-                    let _ = conn.recv(
-                        &mut buf[..n],
-                        quiche::RecvInfo {
-                            from,
-                            to: lane.local,
-                        },
-                    );
-                    drop(conn);
-                    quic::drained_lanes(&lane.sock);
-                    lane.finish_handshake() && {
-                        let turned = match lane.conn.lock() {
-                            Ok(mut conn) => client_turn(
-                                &mut conn, &lane, &replies, &mut out, &mut uni, &mut ids,
-                            ),
-                            Err(_) => false,
+                    let alive_after = {
+                        let Ok(mut conn) = lane.conn.lock() else {
+                            break;
                         };
-                        turned && hand_off(&mut out, &replies)
-                    }
+                        let _ = conn.recv(
+                            &mut buf[..n],
+                            quiche::RecvInfo {
+                                from,
+                                to: lane.local,
+                            },
+                        );
+                        lane.finish_handshake_locked(&mut conn)
+                            && client_turn(&mut conn, &lane, &replies, &mut out, &mut uni, &mut ids)
+                    };
+                    quic::drained_lanes(&lane.sock);
+                    alive_after && hand_off(&mut out, &replies)
                 }
                 Err(error) if is_wait(&error) => {
                     if !lane.finish_handshake() {
