@@ -727,7 +727,9 @@ impl<S: Read + Write + RecordAlignment> Read for Link<S> {
         match self.read.answer.strip(|buf| session.read(buf)) {
             Ok(()) => self.read.refused = None,
             Err(error) => {
-                if !crate::proxy::is_timeout(&error) {
+                if !crate::proxy::is_timeout(&error)
+                    && error.kind() != std::io::ErrorKind::Interrupted
+                {
                     self.refuse();
                 }
                 return Err(error);
@@ -1301,6 +1303,7 @@ mod tests {
         written: Vec<u8>,
         disarmed: usize,
         engaged: usize,
+        interrupt: bool,
     }
 
     impl Fake {
@@ -1310,12 +1313,17 @@ mod tests {
                 written: Vec::new(),
                 disarmed: 0,
                 engaged: 0,
+                interrupt: false,
             }
         }
     }
 
     impl Read for Fake {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupt {
+                self.interrupt = false;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
             self.read.read(buf)
         }
     }
@@ -1403,6 +1411,30 @@ mod tests {
         assert!(link.read(&mut out).is_err());
         assert!(link.read(&mut out).is_err());
         assert_eq!(refusals.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn an_interrupted_read_does_not_report_a_refusal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&refusals);
+        let mut input = vec![0u8, 0u8];
+        input.extend(frame(true, 0, b"hello", 0));
+        let mut fake = Fake::new(&input);
+        fake.interrupt = true;
+        let mut link = Link::new(fake, None, &UUID);
+        link.expecting_answer(Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })));
+        let mut out = [0u8; 8];
+        let error = link
+            .read(&mut out)
+            .expect_err("the interrupted read yields");
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(refusals.load(Ordering::Relaxed), 0);
+        let n = link.read(&mut out).expect("the retry reads the answer");
+        assert_eq!(&out[..n], b"hello");
+        assert_eq!(refusals.load(Ordering::Relaxed), 0);
     }
 
     #[test]
