@@ -1081,8 +1081,13 @@ impl Endpoint {
     pub(crate) fn pin_before_capture(&mut self) {
         if self.address.is_none() {
             let (host, port) = self.dial_edge();
-            self.address = crate::proxy::resolve_edge_addrs(&host, port)
-                .and_then(|addrs| addrs.into_iter().next());
+            self.address = crate::proxy::resolve_edge_addrs(&host, port).and_then(|addrs| {
+                addrs
+                    .iter()
+                    .find(|addr| addr.is_ipv4())
+                    .or_else(|| addrs.first())
+                    .copied()
+            });
         }
     }
 
@@ -1115,14 +1120,35 @@ impl Endpoint {
             crate::foxy::tcp_via(proxy, &edge.0, edge.1)
                 .map_err(|why| format!("connect {} via the hop: {why:?}", edge.0))?
         } else {
-            let peer = match self.address {
-                Some(address) => address,
-                None => crate::proxy::resolve_edge_addrs(&edge.0, edge.1)
-                    .and_then(|addrs| addrs.into_iter().next())
-                    .ok_or_else(|| format!("{} resolves to nothing", edge.0))?,
-            };
-            crate::conn::dial_tcp(&peer, IO_TIMEOUT)
-                .map_err(|why| format!("connect {peer}: {why}"))?
+            let mut candidates: Vec<std::net::SocketAddr> = Vec::new();
+            if let Some(pinned) = self.address {
+                candidates.push(pinned);
+            }
+            if let Some(resolved) = crate::proxy::resolve_edge_addrs(&edge.0, edge.1) {
+                for addr in resolved {
+                    if !candidates.contains(&addr) {
+                        candidates.push(addr);
+                    }
+                }
+            }
+            let mut connected = None;
+            let mut last: Option<(std::net::SocketAddr, std::io::Error)> = None;
+            for peer in candidates {
+                match crate::conn::dial_tcp(&peer, IO_TIMEOUT) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(error) => last = Some((peer, error)),
+                }
+            }
+            match connected {
+                Some(stream) => stream,
+                None => match last {
+                    Some((peer, why)) => return Err(format!("connect {peer}: {why}")),
+                    None => return Err(format!("{} resolves to nothing", edge.0)),
+                },
+            }
         };
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));

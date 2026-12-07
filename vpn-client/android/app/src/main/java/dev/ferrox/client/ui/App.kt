@@ -140,7 +140,7 @@ fun FerroxApp(client: FerroxClient) {
                                         nav.navigate(item.route) {
                                             popUpTo(nav.graph.startDestinationId) { saveState = true }
                                             launchSingleTop = true
-                                            restoreState = true
+                                            restoreState = item.route != "home"
                                         }
                                     },
                                     icon = { Icon(item.icon, contentDescription = null) },

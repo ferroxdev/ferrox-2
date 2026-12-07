@@ -49919,7 +49919,13 @@ fn find_foxy_outbound(root: &Json) -> Option<FoxyOut> {
             .iter()
             .filter_map(|edge| {
                 resolve_edge_addrs(&edge.host, edge.port)
-                    .and_then(|addrs| addrs.into_iter().next())
+                    .and_then(|addrs| {
+                        addrs
+                            .iter()
+                            .find(|addr| addr.is_ipv4())
+                            .or_else(|| addrs.first())
+                            .copied()
+                    })
                     .map(|address| (std::sync::Arc::clone(&edge.host), address))
             })
             .collect();
