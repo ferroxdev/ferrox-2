@@ -662,7 +662,97 @@ impl Resolver {
     /// The relay's own outbound addresses resolve through the local dial: a routed DNS query
     /// for the proxy's own name would ask the proxy it is trying to open.
     pub(crate) fn lookup_local(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
-        self.lookup_inner(name, false, true).records()
+        let found = self.lookup_inner(name, false, true).records();
+        match found {
+            Some((ips, ttl))
+                if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip))
+                    || !crate::proxy::is_public_hostname(name) =>
+            {
+                Some((ips, ttl))
+            }
+            other => Self::doh_bootstrap(name).or(other),
+        }
+    }
+
+    fn doh_bootstrap(name: &str) -> Option<(Vec<IpAddr>, u32)> {
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let mut ttl = u32::MAX;
+        for host in ["1.1.1.1", "8.8.8.8"] {
+            for family in [Family::A, Family::Aaaa] {
+                let qname = fqdn(name);
+                let Some(query) = build_query(0, qname.as_bytes(), family.qtype(), None) else {
+                    continue;
+                };
+                let Ok(response) = crate::dnsnet::doh(
+                    host,
+                    443,
+                    "/dns-query",
+                    false,
+                    &query,
+                    None,
+                    None,
+                    Duration::from_secs(5),
+                    true,
+                ) else {
+                    continue;
+                };
+                if response.get(2).is_none_or(|flags| flags & 0x80 == 0) {
+                    continue;
+                }
+                if !ferrox_core::dns::answer_matches_question(
+                    &response,
+                    qname.as_bytes(),
+                    family.qtype(),
+                ) {
+                    continue;
+                }
+                let Some(answer) = parse_answer(&response) else {
+                    continue;
+                };
+                if answer.rcode != 0 {
+                    continue;
+                }
+                let Some(reachable) =
+                    ferrox_core::dns::reachable_owners(&response, qname.as_bytes())
+                else {
+                    continue;
+                };
+                for record in &answer.records {
+                    if !reachable.contains(&record.owner)
+                        || record.kind != family.qtype()
+                        || record.class != 1
+                        || record.rdata.len() != family.width()
+                    {
+                        continue;
+                    }
+                    let ip = match family {
+                        Family::A => IpAddr::V4(Ipv4Addr::new(
+                            record.rdata[0],
+                            record.rdata[1],
+                            record.rdata[2],
+                            record.rdata[3],
+                        )),
+                        Family::Aaaa => {
+                            let mut octets = [0u8; 16];
+                            octets.copy_from_slice(&record.rdata);
+                            IpAddr::V6(Ipv6Addr::from(octets))
+                        }
+                    };
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                    ttl = ttl.min(record.ttl.max(1));
+                }
+            }
+            if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip)) {
+                break;
+            }
+        }
+        if ips.is_empty() {
+            None
+        } else {
+            Some((ips, if ttl == u32::MAX { DEFAULT_TTL } else { ttl }))
+        }
     }
 
     /// The hosts-table answer for `name` alone, with no server query: `Some` only when a pin (or an alias chain to one) names the host.

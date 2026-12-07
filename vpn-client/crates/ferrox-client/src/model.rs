@@ -529,7 +529,7 @@ impl Default for Settings {
             routing: default_routing(),
             dns: DnsSettings {
                 servers: vec!["1.1.1.1".to_owned(), "8.8.8.8".to_owned()],
-                doh_servers: Vec::new(),
+                doh_servers: vec!["https://cloudflare-dns.com/dns-query".to_owned()],
                 dot_servers: Vec::new(),
                 fake_dns: false,
                 cache: true,

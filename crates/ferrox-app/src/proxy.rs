@@ -17886,7 +17886,7 @@ pub(crate) fn resolve_outbound(address: &str, port: u16) -> Option<SocketAddr> {
 /// hijack address is only the local resolver once its capture is live, so before the
 /// routes land the system resolver answers; asking the hijack address first would fail
 /// on a network that does not carry it and strand the lane it was resolving.
-fn is_global_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_global_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -17906,6 +17906,14 @@ fn is_global_ip(ip: std::net::IpAddr) -> bool {
             seg[0] & 0xe000 == 0x2000 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
         }
     }
+}
+
+pub(crate) fn is_public_hostname(host: &str) -> bool {
+    let last_label = host.rsplit('.').next().unwrap_or("");
+    let localish = ["local", "lan", "home", "internal", "intranet"]
+        .iter()
+        .any(|suffix| last_label.eq_ignore_ascii_case(suffix));
+    host.parse::<std::net::IpAddr>().is_err() && !localish && host.contains('.')
 }
 
 pub(crate) fn global_first(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -17943,17 +17951,29 @@ pub(crate) fn with_system_fallback(
     addrs: Vec<std::net::SocketAddr>,
 ) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
-    let last_label = host.rsplit('.').next().unwrap_or("");
-    let localish = ["local", "lan", "home", "internal", "intranet"]
-        .iter()
-        .any(|suffix| last_label.eq_ignore_ascii_case(suffix));
-    let host_is_name = host.parse::<std::net::IpAddr>().is_err() && !localish && host.contains('.');
-    if host_is_name
+    if is_public_hostname(host)
         && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip()))
         && let Ok(system) = (host, port).to_socket_addrs()
     {
         let mut merged = ranked;
         for addr in global_first(system.collect()) {
+            if !merged.contains(&addr) {
+                merged.push(addr);
+            }
+        }
+        return global_first(merged);
+    }
+    if is_public_hostname(host)
+        && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && let Some(resolver) = crate::dnsapp::installed()
+        && let Some((ips, _)) = resolver.lookup_local(host)
+    {
+        let mut merged = ranked;
+        for addr in global_first(
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        ) {
             if !merged.contains(&addr) {
                 merged.push(addr);
             }
