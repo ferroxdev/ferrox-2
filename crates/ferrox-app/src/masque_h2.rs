@@ -458,6 +458,29 @@ fn cleartext_wire(stream: Connection) -> Wire {
     }
 }
 
+fn status_block(code: u16, proxy: bool) -> Vec<u8> {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    let mut value = code;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let status = std::str::from_utf8(&digits[at..]).expect("decimal digits are ascii");
+    let challenge = if proxy {
+        "proxy-authenticate"
+    } else {
+        "www-authenticate"
+    };
+    let fields = [(":status", status), (challenge, AUTH_REALM)];
+    let count = if code == 401 || code == 407 { 2 } else { 1 };
+    h2::block_encode(&fields[..count])
+}
+
 struct Wire {
     stream: Box<dyn ReadWrite + Send>,
     pending: Vec<u8>,
@@ -1818,19 +1841,7 @@ impl Session {
     }
 
     fn reply(&mut self, wire: &mut Wire, id: u32, status: u16, proxy: bool) {
-        let status = status.to_string();
-        let mut fields = vec![(":status", status.as_str())];
-        if status == "401" || status == "407" {
-            fields.push((
-                if proxy {
-                    "proxy-authenticate"
-                } else {
-                    "www-authenticate"
-                },
-                AUTH_REALM,
-            ));
-        }
-        let block = h2::block_encode(&fields);
+        let block = status_block(status, proxy);
         wire.send(h2::T_HEADERS, h2::F_END_HEADERS | h2::F_END, id, &block);
         self.end = true;
     }
@@ -4188,5 +4199,55 @@ mod tests {
         let mut frame = Vec::new();
         assert!(session.gather(&mut wire, &mut frame));
         assert!(session.end, "the closed lane left the session running");
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_status_block(code: u16, proxy: bool) -> Vec<u8> {
+        let status = code.to_string();
+        let mut fields = vec![(":status", status.as_str())];
+        if status == "401" || status == "407" {
+            fields.push((
+                if proxy {
+                    "proxy-authenticate"
+                } else {
+                    "www-authenticate"
+                },
+                super::AUTH_REALM,
+            ));
+        }
+        super::h2::block_encode(&fields)
+    }
+
+    #[inline(never)]
+    fn status_fast(code: u16, proxy: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::status_block(code, proxy).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_old(code: u16, proxy: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_status_block(code, proxy).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_reply_status_costs_the_decimal_string() {
+        for code in [200, 401, 407, 500] {
+            for proxy in [false, true] {
+                assert_eq!(
+                    super::status_block(code, proxy),
+                    old_status_block(code, proxy)
+                );
+            }
+        }
+        assert_eq!(status_fast(401, true, 4), status_old(401, true, 4));
     }
 }

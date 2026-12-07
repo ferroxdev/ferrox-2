@@ -716,7 +716,11 @@ fn probe_target_label(target: &str) -> String {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
     let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("{scheme}://{host}")
+    let mut out = String::with_capacity(scheme.len() + 3 + host.len());
+    out.push_str(scheme);
+    out.push_str("://");
+    out.push_str(host);
+    out
 }
 
 pub(crate) fn probe(
@@ -1572,5 +1576,53 @@ mod tests {
         ring.put(10_000_000);
         let stats = ring.stats();
         assert_eq!(stats.deviation, 5_000_000);
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_label(target: &str) -> String {
+        let Some((scheme, rest)) = target.split_once("://") else {
+            return target.split('?').next().unwrap_or(target).to_owned();
+        };
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        format!("{scheme}://{host}")
+    }
+
+    #[inline(never)]
+    fn label_fast(target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(super::probe_target_label(std::hint::black_box(target)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn label_old(target: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_label(std::hint::black_box(target)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_probe_label_costs_the_format() {
+        for target in [
+            "https://user:s3cr3t@127.0.0.1:9/generate_204?token=s3cr3t2",
+            "https://edge.example/generate_204",
+            "http://[2001:db8::1]:8080/",
+            "no-scheme.example:80/path?q",
+        ] {
+            assert_eq!(super::probe_target_label(target), old_label(target));
+        }
+        assert_eq!(
+            label_fast("https://a-very-long-authority-name.example:8443/x", 4),
+            label_old("https://a-very-long-authority-name.example:8443/x", 4)
+        );
     }
 }

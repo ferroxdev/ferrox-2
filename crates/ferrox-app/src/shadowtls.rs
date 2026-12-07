@@ -131,8 +131,14 @@ fn tag(context: &Hmac) -> [u8; 20] {
 }
 
 fn xor(data: &mut [u8], mask: &[u8; 32]) {
-    for (index, byte) in data.iter_mut().enumerate() {
-        *byte ^= mask[index % mask.len()];
+    let mut chunks = data.chunks_exact_mut(mask.len());
+    for chunk in &mut chunks {
+        for (byte, key) in chunk.iter_mut().zip(mask) {
+            *byte ^= *key;
+        }
+    }
+    for (byte, key) in chunks.into_remainder().iter_mut().zip(mask) {
+        *byte ^= *key;
     }
 }
 
@@ -2155,5 +2161,52 @@ mod tests {
             config.detour_target.as_ref(),
             Some(&("127.0.0.1".to_owned(), 1080))
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_xor(data: &mut [u8], mask: &[u8; 32]) {
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte ^= mask[index % mask.len()];
+        }
+    }
+
+    #[inline(never)]
+    fn xor_fast(data: &mut [u8], mask: &[u8; 32], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let view = std::hint::black_box(&mut data[..]);
+            super::xor(view, mask);
+            total = total.wrapping_add(data[0] as usize);
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn xor_old(data: &mut [u8], mask: &[u8; 32], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let view = std::hint::black_box(&mut data[..]);
+            old_xor(view, mask);
+            total = total.wrapping_add(data[0] as usize);
+        }
+        total
+    }
+
+    #[test]
+    fn the_record_mask_costs_the_chunk_width() {
+        let mask = [0x5au8; 32];
+        for len in 0..=96 {
+            let mut fast = vec![0xa5u8; len];
+            let mut old = fast.clone();
+            super::xor(&mut fast, &mask);
+            old_xor(&mut old, &mask);
+            assert_eq!(fast, old);
+        }
+        let mut fast = vec![0xa5u8; 1500];
+        let mut old = fast.clone();
+        assert_eq!(xor_fast(&mut fast, &mask, 4), xor_old(&mut old, &mask, 4));
+        assert_eq!(fast, old);
     }
 }

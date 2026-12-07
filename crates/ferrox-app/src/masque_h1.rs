@@ -150,14 +150,19 @@ fn same_authority(path: &str, authority: &str) -> bool {
 
 /// The RFC 9484 §4.2 upgrade: an absolute URI, the authority, and the tokens.
 pub(crate) fn request(authority: &str, path: &str, headers: &[(String, String)]) -> Vec<u8> {
-    let target = if absolute(path) {
-        path.to_owned()
+    let absolute = absolute(path);
+    let target_len = if absolute {
+        path.len()
     } else {
-        format!("https://{authority}{path}")
+        8 + authority.len() + path.len()
     };
-    let mut out = Vec::with_capacity(192 + target.len() + authority.len());
+    let mut out = Vec::with_capacity(192 + target_len + authority.len());
     out.extend_from_slice(b"GET ");
-    out.extend_from_slice(target.as_bytes());
+    if !absolute {
+        out.extend_from_slice(b"https://");
+        out.extend_from_slice(authority.as_bytes());
+    }
+    out.extend_from_slice(path.as_bytes());
     out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
     out.extend_from_slice(authority.as_bytes());
     out.extend_from_slice(
@@ -194,6 +199,20 @@ fn refusal_proxy(status: u16) -> Vec<u8> {
     refusal_with(status, true)
 }
 
+fn push_decimal(out: &mut Vec<u8>, mut value: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
 fn refusal_with(status: u16, proxy: bool) -> Vec<u8> {
     let reason = match status {
         401 => "Unauthorized",
@@ -202,19 +221,23 @@ fn refusal_with(status: u16, proxy: bool) -> Vec<u8> {
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
-    let mut out =
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
+    let mut out = Vec::with_capacity(192);
+    out.extend_from_slice(b"HTTP/1.1 ");
+    push_decimal(&mut out, status);
+    out.push(b' ');
+    out.extend_from_slice(reason.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n");
     if status == 401 || status == 407 {
-        out.push_str(if proxy {
-            "Proxy-Authenticate: "
+        out.extend_from_slice(if proxy {
+            &b"Proxy-Authenticate: "[..]
         } else {
-            "WWW-Authenticate: "
+            &b"WWW-Authenticate: "[..]
         });
-        out.push_str(AUTH_REALM);
-        out.push_str("\r\n");
+        out.extend_from_slice(AUTH_REALM.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
-    out.push_str("\r\n");
-    out.into_bytes()
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 /// Whether a 101 answer carries the connect-ip switch and none of the
@@ -1099,5 +1122,152 @@ mod tests {
         };
         session.run(&mut wire);
         assert!(session.end, "the closed lane left the session running");
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_request(authority: &str, path: &str, headers: &[(String, String)]) -> Vec<u8> {
+        let target = if super::absolute(path) {
+            path.to_owned()
+        } else {
+            format!("https://{authority}{path}")
+        };
+        let mut out = Vec::with_capacity(192 + target.len() + authority.len());
+        out.extend_from_slice(b"GET ");
+        out.extend_from_slice(target.as_bytes());
+        out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        out.extend_from_slice(authority.as_bytes());
+        out.extend_from_slice(
+            b"\r\nConnection: Upgrade\r\nUpgrade: connect-ip\r\nCapsule-Protocol: ?1\r\n",
+        );
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("upgrade")
+                || name.eq_ignore_ascii_case("capsule-protocol")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+            {
+                continue;
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    fn old_refusal(status: u16, proxy: bool) -> Vec<u8> {
+        let reason = match status {
+            401 => "Unauthorized",
+            407 => "Proxy Authentication Required",
+            404 => "Not Found",
+            503 => "Service Unavailable",
+            _ => "Bad Request",
+        };
+        let mut out =
+            format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
+        if status == 401 || status == 407 {
+            out.push_str(if proxy {
+                "Proxy-Authenticate: "
+            } else {
+                "WWW-Authenticate: "
+            });
+            out.push_str(super::AUTH_REALM);
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+        out.into_bytes()
+    }
+
+    #[inline(never)]
+    fn request_fast(
+        authority: &str,
+        path: &str,
+        headers: &[(String, String)],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = super::request(
+                std::hint::black_box(authority),
+                std::hint::black_box(path),
+                std::hint::black_box(headers),
+            );
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn request_old(
+        authority: &str,
+        path: &str,
+        headers: &[(String, String)],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let out = old_request(
+                std::hint::black_box(authority),
+                std::hint::black_box(path),
+                std::hint::black_box(headers),
+            );
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn refusal_fast(status: u16, proxy: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::refusal_with(status, proxy).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn refusal_old(status: u16, proxy: bool, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_refusal(status, proxy).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_upgrade_target_costs_the_format() {
+        let headers = [("authorization".to_owned(), "Bearer token".to_owned())];
+        for path in [
+            "/",
+            "/.well-known/masque/udp/example.org/443/",
+            "https://example.org/x",
+        ] {
+            assert_eq!(
+                super::request("edge.example:443", path, &headers),
+                old_request("edge.example:443", path, &headers)
+            );
+        }
+        assert_eq!(
+            request_fast("edge.example:443", "/", &headers, 4),
+            request_old("edge.example:443", "/", &headers, 4)
+        );
+    }
+
+    #[test]
+    fn the_refusal_line_costs_the_format() {
+        for status in [401, 407, 404, 503, 500] {
+            for proxy in [false, true] {
+                assert_eq!(
+                    super::refusal_with(status, proxy),
+                    old_refusal(status, proxy)
+                );
+            }
+        }
+        assert_eq!(refusal_fast(401, true, 4), refusal_old(401, true, 4));
     }
 }

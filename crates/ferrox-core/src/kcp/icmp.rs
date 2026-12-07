@@ -41,13 +41,19 @@ pub struct IcmpConfig {
 }
 
 fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let (chunks, remainder) = bytes.as_chunks::<2>();
+    let mut sum = 0u128;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
     for chunk in chunks {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes(*chunk)));
+        sum += u128::from(u64::from_be_bytes(*chunk));
     }
-    if let [last] = remainder {
-        sum = sum.wrapping_add(u32::from(*last) << 8);
+    let sum = (sum & 0xffff_ffff_ffff_ffff) + (sum >> 64);
+    let mut sum = ((sum & 0xffff_ffff) + (sum >> 32)) as u64;
+    let (pairs, last) = remainder.as_chunks::<2>();
+    for pair in pairs {
+        sum = sum.wrapping_add(u64::from(u16::from_be_bytes(*pair)));
+    }
+    if let [byte] = last {
+        sum = sum.wrapping_add(u64::from(*byte) << 8);
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -689,5 +695,59 @@ mod tests {
         let addr = synthetic(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(addr.ip().to_string(), "fd00::102:304:506:708");
         assert_eq!(addr.port(), 0);
+    }
+}
+
+#[cfg(test)]
+mod math_order3_cost {
+    fn old_checksum(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        for chunk in chunks {
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes(*chunk)));
+        }
+        if let [last] = remainder {
+            sum = sum.wrapping_add(u32::from(*last) << 8);
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[inline(never)]
+    fn checksum_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(super::checksum(std::hint::black_box(bytes))));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn checksum_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_checksum(std::hint::black_box(bytes))));
+        }
+        total
+    }
+
+    #[test]
+    fn the_echo_checksum_costs_the_word_width() {
+        for len in 0..=512 {
+            let bytes: Vec<u8> = (0..len).map(|at| (at * 31) as u8).collect();
+            assert_eq!(super::checksum(&bytes), old_checksum(&bytes));
+        }
+        for len in [1500usize, 4096] {
+            let packet: Vec<u8> = (0..len).map(|at| (at * 31) as u8).collect();
+            assert_eq!(super::checksum(&packet), old_checksum(&packet));
+        }
+        for len in [8usize, 1024, 1500, 4096] {
+            let packet = vec![0xffu8; len];
+            assert_eq!(super::checksum(&packet), old_checksum(&packet));
+        }
+        let packet: Vec<u8> = (0..1500).map(|at| (at * 31) as u8).collect();
+        assert_eq!(checksum_fast(&packet, 4), checksum_old(&packet, 4));
     }
 }

@@ -705,3 +705,25 @@ warp  warp::math_order2_cost::the_gateway_authority_costs_the_name_and_port  fer
 warp  warp::math_order2_cost::the_gateway_authority_costs_the_name_and_port  ferrox_app::warp::math_order2_cost::authority_old
 engine-config  json::math_order2_cost::the_api_integers_cost_the_decimal_write  ferrox_app::json::math_order2_cost::number_fast
 engine-config  json::math_order2_cost::the_api_integers_cost_the_decimal_write  ferrox_app::json::math_order2_cost::number_old
+
+# math-order3: chunked record masks, HMAC tags, checksums, authorities and scrape labels.
+shadowtls  shadowtls::math_order3_cost::the_record_mask_costs_the_chunk_width  ferrox_app::shadowtls::math_order3_cost::xor_fast
+shadowtls  shadowtls::math_order3_cost::the_record_mask_costs_the_chunk_width  ferrox_app::shadowtls::math_order3_cost::xor_old
+kcp  kcp::icmp::math_order3_cost::the_echo_checksum_costs_the_word_width  ferrox_core::kcp::icmp::math_order3_cost::checksum_fast
+kcp  kcp::icmp::math_order3_cost::the_echo_checksum_costs_the_word_width  ferrox_core::kcp::icmp::math_order3_cost::checksum_old
+dns-outbound  dnsnet::math_order3_cost::the_doh_authority_costs_the_bracketed_host  ferrox_app::dnsnet::math_order3_cost::authority_fast
+dns-outbound  dnsnet::math_order3_cost::the_doh_authority_costs_the_bracketed_host  ferrox_app::dnsnet::math_order3_cost::authority_old
+dns-outbound  dnsnet::math_order3_cost::the_doh_content_length_costs_the_decimal_write  ferrox_app::dnsnet::math_order3_cost::length_fast
+dns-outbound  dnsnet::math_order3_cost::the_doh_content_length_costs_the_decimal_write  ferrox_app::dnsnet::math_order3_cost::length_old
+carrier-masque  masque_h1::math_order3_cost::the_upgrade_target_costs_the_format  ferrox_app::masque_h1::math_order3_cost::request_fast
+carrier-masque  masque_h1::math_order3_cost::the_upgrade_target_costs_the_format  ferrox_app::masque_h1::math_order3_cost::request_old
+carrier-masque  masque_h1::math_order3_cost::the_refusal_line_costs_the_format  ferrox_app::masque_h1::math_order3_cost::refusal_fast
+carrier-masque  masque_h1::math_order3_cost::the_refusal_line_costs_the_format  ferrox_app::masque_h1::math_order3_cost::refusal_old
+carrier-masque  masque_h2::math_order3_cost::the_reply_status_costs_the_decimal_string  ferrox_app::masque_h2::math_order3_cost::status_fast
+carrier-masque  masque_h2::math_order3_cost::the_reply_status_costs_the_decimal_string  ferrox_app::masque_h2::math_order3_cost::status_old
+engine-api  metrics::math_order3_cost::the_scrape_label_costs_the_json_copy  ferrox_app::metrics::math_order3_cost::write_fast
+engine-api  metrics::math_order3_cost::the_scrape_label_costs_the_json_copy  ferrox_app::metrics::math_order3_cost::write_old
+engine-api  metrics::math_order3_cost::the_prometheus_label_costs_three_passes  ferrox_app::metrics::math_order3_cost::escape_fast
+engine-api  metrics::math_order3_cost::the_prometheus_label_costs_three_passes  ferrox_app::metrics::math_order3_cost::escape_old
+engine-observatory  observatory::math_order3_cost::the_probe_label_costs_the_format  ferrox_app::observatory::math_order3_cost::label_fast
+engine-observatory  observatory::math_order3_cost::the_probe_label_costs_the_format  ferrox_app::observatory::math_order3_cost::label_old
