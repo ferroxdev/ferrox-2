@@ -19503,6 +19503,9 @@ fn kcp_dial_session(
     };
     let server = resolve_outbound(address, port)?;
     let conv = ferrox_core::kcp::fresh_conversation();
+    if config.icmp.is_some() {
+        return ferrox_core::kcp::dial(server, config.clone(), conv).ok();
+    }
     let options = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
     let dialer = options
         .as_deref()
@@ -20260,18 +20263,27 @@ fn serve_kcp_bound(
     let Some(server) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
         return false;
     };
-    let Ok(sockopt) = crate::sockopt::parse_inbound(
-        inbound
-            .get("streamSettings")
-            .and_then(|settings| settings.get("sockopt")),
-    ) else {
-        eprintln!("unreadable streamSettings.sockopt on {address}: refused, not served");
-        return false;
+    let listener = if let Some(icmp) = config.icmp.clone() {
+        let Ok(server_sock) = ferrox_core::kcp::IcmpServer::open(&icmp) else {
+            eprintln!("xicmp on {address} needs a raw ICMP socket (root); refused, not served");
+            return false;
+        };
+        ferrox_core::kcp::Listener::with_icmp(Arc::new(server_sock), config)
+    } else {
+        let Ok(sockopt) = crate::sockopt::parse_inbound(
+            inbound
+                .get("streamSettings")
+                .and_then(|settings| settings.get("sockopt")),
+        ) else {
+            eprintln!("unreadable streamSettings.sockopt on {address}: refused, not served");
+            return false;
+        };
+        let Ok(sock) = crate::sockopt::bind_datagram_inbound(sockopt.as_ref(), server) else {
+            return false;
+        };
+        ferrox_core::kcp::Listener::with_socket(sock, config)
     };
-    let Ok(sock) = crate::sockopt::bind_datagram_inbound(sockopt.as_ref(), server) else {
-        return false;
-    };
-    let Ok(listener) = ferrox_core::kcp::Listener::with_socket(sock, config) else {
+    let Ok(listener) = listener else {
         return false;
     };
     let listener = Arc::new(listener);

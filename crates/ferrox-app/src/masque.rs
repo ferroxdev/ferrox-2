@@ -1556,6 +1556,9 @@ impl ClientSpec {
         let udp = crate::config::kcp_mask(stream)
             .ok_or("masque names a finalmask.udp stage this tree cannot carry")?;
         let (udp_mask, udp_hop, udp_noise) = (udp.mask, udp.hop, udp.noise);
+        if udp.icmp.is_some() {
+            return Err("masque outbound cannot ride the xicmp carrier".to_owned());
+        }
         let sockopt = crate::sockopt::parse_outbound(stream.and_then(|s| s.get("sockopt")))
             .map_err(|why| format!("masque sockopt: {why}"))?
             .map(Arc::new);
@@ -3431,6 +3434,9 @@ impl ServerSpec {
             .ok_or("masque names a finalmask.udp stage this tree cannot carry")?;
         let (udp_mask, udp_filters, udp_hop, udp_noise) =
             (udp.mask, udp.filters, udp.hop, udp.noise);
+        if udp.icmp.is_some() {
+            return Err("masque inbound cannot ride the xicmp carrier".to_owned());
+        }
         if udp_hop.is_some() {
             return Err("masque inbound names a client-only udphop stage".to_owned());
         }

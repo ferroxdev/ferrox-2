@@ -2744,6 +2744,28 @@ fn mask_stage(typed: &[u8], udp: bool) -> Result<Json, String> {
             let (kind, settings) = noise_stage(value)?;
             (kind, settings)
         }
+        "xray.transport.internet.finalmask.xicmp.Config" => {
+            if !udp {
+                return Err(
+                    "tcp mask `xray.transport.internet.finalmask.xicmp.Config` is not carried"
+                        .to_owned(),
+                );
+            }
+            let mut reader = Reader::new(value, "xray.transport.internet.finalmask.xicmp.Config");
+            let mut dgram = false;
+            let mut ips = Vec::new();
+            while let Some((field, wire)) = reader.field()? {
+                match (field, wire) {
+                    (1, 0) => dgram = reader.varint()? != 0,
+                    (2, 2) => ips.push(Json::Str(account_text(&mut reader)?)),
+                    _ => return Err(reader.refuse(field, wire)),
+                }
+            }
+            (
+                "xicmp",
+                object(vec![("dgram", Json::Bool(dgram)), ("ips", Json::Arr(ips))]),
+            )
+        }
         "xray.transport.internet.finalmask.fragment.Config" => {
             let (kind, settings) = fragment_stage(value)?;
             (kind, settings)
@@ -7860,6 +7882,39 @@ mod tests {
                 .and_then(Json::as_str),
             Some("<r 1-1>")
         );
+    }
+
+    #[test]
+    fn a_udp_xicmp_mask_decodes_dgram_and_ips() {
+        let xicmp = typed(
+            "xray.transport.internet.finalmask.xicmp.Config",
+            &message(&[
+                varint_field(1, 1),
+                bytes_field(2, b"192.0.2.1"),
+                bytes_field(2, b"2001:db8::1"),
+            ]),
+        );
+        let json =
+            stream_settings(&message(&[bytes_field(10, &xicmp)])).expect("the stream decodes");
+        let stage = &json
+            .get("finalmask")
+            .and_then(|mask| mask.get("udp"))
+            .and_then(Json::as_arr)
+            .expect("udp masks")[0];
+        assert_eq!(stage.get("type").and_then(Json::as_str), Some("xicmp"));
+        let settings = stage.get("settings").expect("settings");
+        assert_eq!(settings.get("dgram").and_then(Json::as_bool), Some(true));
+        let ips = settings.get("ips").and_then(Json::as_arr).expect("ips");
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[0].as_str(), Some("192.0.2.1"));
+        assert_eq!(ips[1].as_str(), Some("2001:db8::1"));
+    }
+
+    #[test]
+    fn a_tcp_xicmp_mask_is_refused() {
+        let xicmp = typed("xray.transport.internet.finalmask.xicmp.Config", &[]);
+        let error = stream_settings(&message(&[bytes_field(11, &xicmp)])).expect_err("refused");
+        assert!(error.contains("tcp mask"), "{error}");
     }
 
     #[test]
