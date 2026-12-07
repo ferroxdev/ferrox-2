@@ -4791,6 +4791,9 @@ mod tests {
         let mut events = Vec::new();
         assert!(initiator.initiate(0, &mut events));
         let first = sent(&events);
+        for _ in 0..200 {
+            guard.observe(0);
+        }
         handle_initiation(
             &mut peer,
             0,

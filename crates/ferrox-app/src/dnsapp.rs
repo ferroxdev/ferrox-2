@@ -1177,12 +1177,16 @@ impl Resolver {
             };
         }
         let mut stale = None;
-        let cache_key = name.to_ascii_lowercase();
+        let cache_key: Cow<str> = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name.as_ref())
+        };
         if !server.cache.disable {
             let Ok(held) = self.cache[index].lock() else {
                 return Lookup::Failed;
             };
-            if let Some(entry) = held.get(cache_key.as_str())
+            if let Some(entry) = held.get(cache_key.as_ref())
                 && let Some(record) = family.cached(entry)
             {
                 if record.expires > Instant::now() {
@@ -1219,7 +1223,7 @@ impl Resolver {
                         held.clear();
                     }
                 }
-                let entry = held.entry(cache_key).or_default();
+                let entry = held.entry(cache_key.into_owned()).or_default();
                 family.store(
                     entry,
                     CacheRecord {
