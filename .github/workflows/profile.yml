@@ -74,6 +74,7 @@ jobs:
           [[ -n "$perf" ]] || { echo "::error::no working perf binary" >&2; exit 1; }
           sudo ln -sf "$perf" /usr/local/bin/perf
           sudo sysctl -w kernel.perf_event_paranoid=-1
+          sudo sysctl -w kernel.yama.ptrace_scope=0 || true
           perf --version
       - name: fetch the reference
         shell: bash
