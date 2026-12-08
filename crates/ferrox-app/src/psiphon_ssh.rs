@@ -5648,7 +5648,7 @@ fn service(writer: &mut PacketWriter, reader: &mut PacketReader) -> Result<(), S
         let packet = recv(reader)?;
         match packet.kind() {
             Some(MSG_SERVICE_ACCEPT) => return Ok(()),
-            Some(MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG | MSG_GLOBAL_REQUEST) => {}
+            Some(MSG_EXT_INFO | MSG_IGNORE | MSG_DEBUG | MSG_GLOBAL_REQUEST | 60) => {}
             Some(other) => return Err(format!("psiphon ssh expected service accept, got {other}")),
             None => return Err("psiphon ssh empty packet".to_owned()),
         }

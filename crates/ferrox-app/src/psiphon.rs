@@ -1616,6 +1616,7 @@ impl Inner {
                         .then(|| crate::psiphon_cdn::ScanCandidate {
                             ip: meek.dial.clone(),
                             sni: sni.to_owned(),
+                            sni_locked: false,
                         })
                 });
                 let mut use_inproxy = select_inproxy(
@@ -2276,7 +2277,10 @@ impl Inner {
             match opened {
                 Ok(channel) => return Ok(channel),
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried, and an unconfirmed open retires it the same way.
-                Err(why) if !session.is_closed() && !why.ends_with("timed out") => {
+                Err(why)
+                    if !session.is_closed() && !why.ends_with("timed out")
+                        || why.contains("refused the channel") =>
+                {
                     return Err(why);
                 }
                 Err(_) => self.retire(&session),
@@ -2302,7 +2306,10 @@ impl Inner {
                     return self.direct(host, port).map(Flow::Direct);
                 }
                 // A refused target says nothing about the tunnel; a dead one is replaced and retried.
-                Err(why) if !session.is_closed() && !why.ends_with("timed out") => {
+                Err(why)
+                    if !session.is_closed() && !why.ends_with("timed out")
+                        || why.contains("refused the channel") =>
+                {
                     return Err(why);
                 }
                 Err(_) => self.retire(&session),
@@ -9080,6 +9087,7 @@ fn push_fronted_variant(
         meek.sni.clear();
     } else {
         sni.clone_into(&mut meek.sni);
+        meek.sni_locked = true;
     }
     meek.disable_sni = disable_sni;
     if override_rules && !meek.https {
@@ -11569,17 +11577,26 @@ fn transfer_endpoint(
     let Some(spec) = fronting else {
         return Ok(endpoint);
     };
-    let raw = spec
-        .addresses
-        .get(usize::from(random::<1>()[0]) % spec.addresses.len())
-        .ok_or_else(|| format!("psiphon: {url} names no fronting address"))?;
-    let dial = if raw.parse::<IpAddr>().is_ok() || raw.parse::<SocketAddr>().is_ok() {
-        raw.clone()
-    } else {
-        crate::psiphon_ssh::random_hostname(raw)
-            .ok_or_else(|| format!("psiphon: {url} fronting address {raw:?} is not a pattern"))?
-    };
-    let (dial, port) = split_fronting_address_with(&dial, 443);
+    if spec.addresses.is_empty() {
+        return Err(format!("psiphon: {url} names no fronting address"));
+    }
+    let start = usize::from(random::<1>()[0]) % spec.addresses.len();
+    let mut dial_port = None;
+    for offset in 0..spec.addresses.len() {
+        let raw = &spec.addresses[(start + offset) % spec.addresses.len()];
+        let (hostpat, patport) = split_fronting_address_with(raw, 443);
+        let dial = if hostpat.parse::<IpAddr>().is_ok() {
+            Some(hostpat.to_owned())
+        } else {
+            crate::psiphon_ssh::random_hostname(&hostpat)
+        };
+        if let Some(dial) = dial {
+            dial_port = Some((dial, patport));
+            break;
+        }
+    }
+    let (dial, port) =
+        dial_port.ok_or_else(|| format!("psiphon: {url} names no usable fronting address"))?;
     let disable_sni = spec.disable_sni || dial.parse::<IpAddr>().is_ok();
     let verify_name = (verified && !spec.skip_verify).then_some(spec.verify_name.as_str());
     endpoint
@@ -11698,11 +11715,26 @@ fn fetch_osl_entries(
     let servers = filter_region(servers, settings);
     let dial_ports =
         coin(settings.dial_ports_probability).then_some(settings.dial_ports.as_slice());
+    let protocols: &[String] = if coin(settings.limit_protocols_probability) {
+        &settings.protocols
+    } else {
+        &[]
+    };
+    let initial: &[String] = if coin(settings.initial_limit_probability) {
+        &settings.initial_protocols
+    } else {
+        &[]
+    };
+    let initial_count = if initial.is_empty() {
+        0
+    } else {
+        settings.initial_count
+    };
     let mut selected = select_protocols_with(
         servers,
-        &settings.protocols,
-        &[],
-        0,
+        protocols,
+        initial,
+        initial_count,
         settings.fronted,
         settings.fronted_fallback,
         dial_ports,
@@ -12024,7 +12056,7 @@ fn dsl_discover(
         match response {
             Ok(response) => {
                 let Some(tags) = response.get(1).and_then(Cbor::array) else {
-                    return Ok(Vec::new());
+                    return Err("psiphon DSL: discover response has no entries".to_owned());
                 };
                 let mut out = Vec::with_capacity(tags.len());
                 for tag in tags {
@@ -13609,6 +13641,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -13657,6 +13690,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -13710,6 +13744,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -13826,6 +13861,7 @@ mod tests {
         let candidate = crate::psiphon_cdn::ScanCandidate {
             ip: "192.0.2.9".to_owned(),
             sni: "scan.example".to_owned(),
+            sni_locked: false,
         };
         lock(&settings.cdn_scan_state).record(&candidate, true);
         let mut servers = vec![scan_test_server()];
@@ -13890,6 +13926,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -13937,6 +13974,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -13993,6 +14031,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: true,
@@ -14035,6 +14074,7 @@ mod tests {
                 port: 443,
                 host: format!("cdn{index}.example"),
                 sni: "front.example".to_owned(),
+                sni_locked: false,
                 public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
                 obfuscated_key: "mk".to_owned(),
                 disable_sni: false,
@@ -14621,6 +14661,7 @@ mod tests {
             port: 443,
             host: "front.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -14678,6 +14719,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -14724,6 +14766,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -14949,6 +14992,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -14993,6 +15037,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15400,6 +15445,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15517,6 +15563,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15566,6 +15613,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15618,6 +15666,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15692,6 +15741,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15735,6 +15785,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15764,6 +15815,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15801,6 +15853,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15841,6 +15894,7 @@ mod tests {
             port: 8443,
             host: "192.0.2.1".to_owned(),
             sni: "192.0.2.1".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -16508,6 +16562,7 @@ mod tests {
             port: 8443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -17052,6 +17107,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -18216,6 +18272,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -19374,6 +19431,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,

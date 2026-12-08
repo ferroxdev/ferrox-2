@@ -791,6 +791,8 @@ pub(crate) struct ServerProof<'a> {
     pub direct: Box<dyn Fn(&str) -> bool + 'a>,
     /// Whether this inbound's direct handler enforces the policy that tag's lane selects.
     pub direct_policy: Box<dyn Fn(&str) -> bool + 'a>,
+    /// Whether a plain tag is a block lane this inbound refuses per flow.
+    pub block: Box<dyn Fn(&str) -> bool + 'a>,
     /// Whether a rule selects a portal for the exact domain that portal carries.
     pub portal_rule: Box<dyn Fn(&Rule) -> bool + 'a>,
     /// Each balancer's resolved candidate tags, so every tag it can pick is checked too.
@@ -2327,6 +2329,7 @@ impl Routing {
             networks,
             direct,
             direct_policy,
+            block,
             portal_rule,
             candidates,
             fallbacks,
@@ -2360,18 +2363,22 @@ impl Routing {
             // A rule naming a fact the server flow does not carry still gates the target.
             let dials_direct = if rule.balancer {
                 if let Some(tag) = forced(&rule.target) {
-                    direct(&tag) && direct_policy(&tag)
+                    (direct(&tag) && direct_policy(&tag)) || block(&tag)
                 } else {
                     let list = candidates.get(&rule.target).map_or(&[][..], Vec::as_slice);
                     let fallback = fallbacks.get(&rule.target);
-                    list.iter().all(|tag| direct(tag) && direct_policy(tag))
-                        && fallback.is_none_or(|tag| direct(tag) && direct_policy(tag))
+                    list.iter()
+                        .all(|tag| (direct(tag) && direct_policy(tag)) || block(tag))
+                        && fallback
+                            .is_none_or(|tag| (direct(tag) && direct_policy(tag)) || block(tag))
                         && (fallback.is_some()
                             || *default_direct
                             || (always_picks.contains(rule.target.as_str()) && !list.is_empty()))
                 }
             } else {
-                (direct(&rule.target) && direct_policy(&rule.target)) || portal_rule(rule)
+                (direct(&rule.target) && direct_policy(&rule.target))
+                    || portal_rule(rule)
+                    || block(&rule.target)
             };
             if !dials_direct {
                 return Err(format!(
@@ -2380,7 +2387,7 @@ impl Routing {
                     rule.target
                 ));
             }
-            if rule.webhook.is_some() {
+            if rule.webhook.is_some() && !block(&rule.target) {
                 eprintln!(
                     "routing: a webhook on a rule for inbound {} never fires, because the server inbound dials direct",
                     inbound.unwrap_or("<untagged>")
@@ -9767,6 +9774,7 @@ mod tests {
             networks,
             direct: Box::new(move |tag| direct(tag)),
             direct_policy: Box::new(|_| true),
+            block: Box::new(|_| false),
             portal_rule: Box::new(|_| false),
             candidates: &candidates,
             fallbacks: &fallbacks,
@@ -9851,6 +9859,7 @@ mod tests {
             networks: &both,
             direct: Box::new(move |tag| direct(tag)),
             direct_policy: Box::new(|_| true),
+            block: Box::new(|_| false),
             portal_rule: Box::new(|_| false),
             candidates: &candidates,
             fallbacks: &fallbacks,
@@ -9909,6 +9918,7 @@ mod tests {
             networks: &both,
             direct: Box::new(move |tag| direct(tag)),
             direct_policy: Box::new(|_| true),
+            block: Box::new(|_| false),
             portal_rule: Box::new(|_| false),
             candidates: &candidates,
             fallbacks: &fallbacks,
@@ -9957,6 +9967,7 @@ mod tests {
             networks: &both,
             direct: Box::new(move |tag| direct(tag)),
             direct_policy: Box::new(|_| true),
+            block: Box::new(|_| false),
             portal_rule: Box::new(|_| false),
             candidates: &candidates,
             fallbacks: &fallbacks,
@@ -10047,6 +10058,7 @@ mod tests {
             networks: &both,
             direct: Box::new(move |tag| direct(tag)),
             direct_policy: Box::new(|_| true),
+            block: Box::new(|_| false),
             portal_rule: Box::new(|_| false),
             candidates: &candidates,
             fallbacks: &fallbacks,
@@ -10291,6 +10303,7 @@ mod tests {
                 networks: &both,
                 direct: Box::new(|_| true),
                 direct_policy: Box::new(|_| true),
+                block: Box::new(|_| false),
                 portal_rule: Box::new(|_| false),
                 candidates: &HashMap::new(),
                 fallbacks: &HashMap::new(),

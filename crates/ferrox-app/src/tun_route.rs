@@ -603,6 +603,18 @@ impl Guard {
                             ));
                         }
                         added.push(route);
+                    } else if manager.list().is_ok_and(|routes| {
+                        routes.iter().any(|existing| {
+                            is_main_table(existing)
+                                && existing.destination() == *destination
+                                && existing.prefix() == *prefix
+                                && existing
+                                    .if_name()
+                                    .is_some_and(|name| name.as_str() == interface)
+                        })
+                    }) {
+                        // A previous incarnation of this same device (SIGKILLed before its guard could retire) left the route behind: adopt it so this guard deletes it on release.
+                        added.push(route);
                     }
                 }
                 Err(error) => {
@@ -893,6 +905,7 @@ impl Guard {
     }
 
     fn release_now(&self) {
+        let _pinning = self.pinning.lock();
         let routes: Vec<Route> = self
             .added
             .lock()

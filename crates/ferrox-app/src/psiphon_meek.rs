@@ -300,6 +300,7 @@ pub(crate) struct Meek {
     pub(crate) port: u16,
     pub(crate) host: String,
     pub(crate) sni: String,
+    pub(crate) sni_locked: bool,
     pub(crate) public_key: String,
     pub(crate) obfuscated_key: String,
     pub(crate) disable_sni: bool,
@@ -326,6 +327,9 @@ impl Meek {
     fn tls_name(&self, address: Option<IpAddr>) -> String {
         if self.disable_sni {
             return address.map_or_else(|| "0.0.0.0".to_owned(), |address| address.to_string());
+        }
+        if let Ok(ip) = self.sni.parse::<IpAddr>() {
+            return ip.to_string();
         }
         let mut literal = None;
         for name in [&self.sni, &self.dial, &self.host] {
@@ -1360,6 +1364,11 @@ impl MeekHttp {
                 }
             }
         }
+        if self.meek.fronted
+            && let Some(provider) = self.meek.provider_id.as_deref()
+        {
+            self.dns.forget_steering(provider);
+        }
         Err(last)
     }
 
@@ -1562,6 +1571,7 @@ impl MeekHttp {
             if self.meek.fronted
                 && self.meek.https
                 && !self.meek.disable_sni
+                && !self.meek.sni_locked
                 && dial.parse::<IpAddr>().is_err()
             {
                 self.meek.sni.clone_from(dial);
@@ -1856,6 +1866,7 @@ mod tests {
             port: 443,
             host: "cdn.example".to_owned(),
             sni: "front.example".to_owned(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "key".to_owned(),
             disable_sni: false,
@@ -2016,6 +2027,7 @@ mod tests {
                 ("third.example".to_owned(), 443),
             ],
             sni: "front.example".to_owned(),
+            sni_locked: false,
             ..entry()
         };
         let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");

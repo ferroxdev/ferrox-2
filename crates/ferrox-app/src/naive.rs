@@ -759,7 +759,7 @@ fn send_uot_udp(socket: &UdpSocket, payload: &[u8], target: SocketAddr, connecte
 /// One `UoT` stream from a client: read its datagrams, carry each to a fresh UDP socket, and frame
 /// every reply back on the same stream. A name is resolved here, as the reference's `UoT` router does.
 #[allow(clippy::too_many_lines)]
-fn serve_uot_stream(stream: &NaiveStream, version: u8) {
+fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<&Arc<proxy::RoutePlan>>) {
     let (connect, fixed) = if version == 2 {
         let mut request = stream.clone();
         let Ok(request) = read_uot_request(&mut request) else {
@@ -771,6 +771,14 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8) {
         (false, Destination::Name(String::new(), 0))
     };
     let fixed = (version == 2).then_some(fixed);
+    if connect
+        && fixed.as_ref().is_some_and(|target| {
+            plan.is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
+        })
+    {
+        stream.abort();
+        return;
+    }
     let connected = if connect {
         fixed.as_ref().and_then(|target| {
             proxy::direct_destination(target)
@@ -855,6 +863,11 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8) {
                 }
                 let read =
                     packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
+                        if plan.is_some_and(|plan| {
+                            plan.tier2_blocked(&target, crate::router::Network::Udp)
+                        }) {
+                            return;
+                        }
                         let Some(target) = fixed_peer
                             .or_else(|| match target {
                                 Destination::Address(address) => Some(*address),
@@ -1772,6 +1785,7 @@ fn h2_refuse_open(
 struct NaiveH2Service {
     users: Users,
     freedom: bool,
+    plan: Option<Arc<proxy::RoutePlan>>,
 }
 
 impl H2Service for NaiveH2Service {
@@ -1839,7 +1853,7 @@ impl H2Service for NaiveH2Service {
             let reset = stream.clone();
             let spawned = std::thread::Builder::new()
                 .name("ferrox-naive-uot".to_owned())
-                .spawn(move || serve_uot_stream(&stream, version));
+                .spawn(move || serve_uot_stream(&stream, version, self.plan.as_ref()));
             if spawned.is_err() {
                 reset.abort();
                 return false;
@@ -1849,10 +1863,11 @@ impl H2Service for NaiveH2Service {
         // Answer 200 only after the dial succeeds; the dial itself runs off the demux thread.
         let dial_conn = Arc::clone(conn);
         let dial_out = out.clone();
+        let dial_plan = self.plan.clone();
         let spawned = std::thread::Builder::new()
             .name("ferrox-naive-connect".to_owned())
             .spawn(move || {
-                let Some(upstream) = dial_naive_target(&target) else {
+                let Some(upstream) = dial_naive_target(&target, dial_plan.as_ref()) else {
                     h2_refuse_open(&dial_conn, sid, "502", end_stream, &dial_out);
                     return;
                 };
@@ -1878,7 +1893,15 @@ impl H2Service for NaiveH2Service {
     }
 }
 
-fn dial_naive_target(target: &Destination) -> Option<Connection> {
+fn dial_naive_target(
+    target: &Destination,
+    plan: Option<&Arc<proxy::RoutePlan>>,
+) -> Option<Connection> {
+    if let Some(plan) = plan
+        && plan.tier2_blocked(target, crate::router::Network::Tcp)
+    {
+        return None;
+    }
     let resolved = proxy::direct_destination(target)
         .filter(|address| !proxy::direct_blocked(crate::router::Network::Tcp, *address));
     resolved.and_then(|address| proxy::dial_or_report(&address))
@@ -1898,7 +1921,12 @@ fn h3_refuse(stream: &crate::quic::QuicStream, status: &str) {
     }
 }
 
-fn serve_h3(stream: &crate::quic::QuicStream, users: &Users, freedom: bool) {
+fn serve_h3(
+    stream: &crate::quic::QuicStream,
+    users: &Users,
+    freedom: bool,
+    plan: Option<&Arc<proxy::RoutePlan>>,
+) {
     stream.preface_h3();
     let mut reader = H3Reader::new(Wire::Server(stream.clone()));
     let Ok(Some(head)) = reader.read_head() else {
@@ -1925,7 +1953,7 @@ fn serve_h3(stream: &crate::quic::QuicStream, users: &Users, freedom: bool) {
     }
     let uot = uot_magic(&target);
     let upstream = if uot.is_none() {
-        let Some(upstream) = dial_naive_target(&target) else {
+        let Some(upstream) = dial_naive_target(&target, plan) else {
             h3_refuse(stream, "502 Bad Gateway");
             return;
         };
@@ -1943,7 +1971,7 @@ fn serve_h3(stream: &crate::quic::QuicStream, users: &Users, freedom: bool) {
     let out = H3StreamOut::new(Wire::Server(stream.clone()), stream.owner());
     let stream = NaiveStream::new(Box::new(reader), Box::new(writer), End::H3(out), true);
     if let Some(version) = uot {
-        serve_uot_stream(&stream, version);
+        serve_uot_stream(&stream, version, plan);
     } else if let Some(upstream) = upstream {
         proxy::relay_naive_stream(&upstream, stream);
     }
@@ -1954,6 +1982,7 @@ fn serve_h2_connection(
     tls: Option<Arc<ferrox_core::tls::TlsServerConfig>>,
     users: Users,
     freedom: bool,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) {
     let Ok(raw) = stream.try_clone() else {
         return;
@@ -1985,7 +2014,11 @@ fn serve_h2_connection(
         };
         (Box::new(stream), Box::new(writer))
     };
-    let service = NaiveH2Service { users, freedom };
+    let service = NaiveH2Service {
+        users,
+        freedom,
+        plan,
+    };
     xhttp_h2::serve_h2_service_open(reader, BoxedWrite::new(writer), &service, None, move || {
         let _ = raw.set_read_timeout(None);
     });
@@ -3460,6 +3493,7 @@ fn tcp_start(
     freedom: bool,
     halted: Arc<AtomicBool>,
     stop: Option<Arc<proxy::Stop>>,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) -> Option<(Start, String)> {
     let target = match crate::conn::parse_target(address) {
         Ok(target) => target,
@@ -3491,6 +3525,7 @@ fn tcp_start(
                 };
                 let users = Arc::clone(&users);
                 let identity = identity.clone();
+                let plan = plan.clone();
                 let session = match stop.as_ref() {
                     None => None,
                     Some(stop) => match stop.track_session(&stream) {
@@ -3503,7 +3538,7 @@ fn tcp_start(
                     .name("ferrox-naive-h2".to_owned())
                     .spawn(move || {
                         let _session = session;
-                        serve_h2_connection(stream, identity, users, freedom);
+                        serve_h2_connection(stream, identity, users, freedom, plan);
                     });
             }
             drop(listener);
@@ -3521,6 +3556,7 @@ fn quic_start(
     freedom: bool,
     congestion: Option<Congestion>,
     halted: Arc<AtomicBool>,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) -> Option<Start> {
     let Some(mut config) = crate::quic::serve_config(identity) else {
         eprintln!("unreadable naive QUIC identity in {path}: serves nothing");
@@ -3539,7 +3575,7 @@ fn quic_start(
             return;
         }
         let serve: crate::quic::Serve = Arc::new(move |stream| {
-            serve_h3(&stream, &users, freedom);
+            serve_h3(&stream, &users, freedom, plan.as_ref());
         });
         crate::quic::serve_loop(
             crate::quic::Datagram::plain(sock),
@@ -3558,6 +3594,7 @@ pub(crate) fn serve_inbound(
     freedom: bool,
     stop: Option<&Arc<proxy::Stop>>,
     wake: &mut String,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) -> usize {
     let (users, (tcp, mut udp), congestion) = match inbound_config(inbound) {
         Ok(config) => config,
@@ -3611,6 +3648,7 @@ pub(crate) fn serve_inbound(
             freedom,
             Arc::clone(&halted),
             stop.cloned(),
+            plan.clone(),
         ) else {
             return 0;
         };
@@ -3630,6 +3668,7 @@ pub(crate) fn serve_inbound(
             freedom,
             congestion,
             Arc::clone(&halted),
+            plan,
         ) else {
             return 0;
         };
@@ -4170,6 +4209,7 @@ mod tests {
         let service = NaiveH2Service {
             users,
             freedom: true,
+            plan: None,
         };
         let server_read = server.try_clone().expect("clone");
         let server_write = server.try_clone().expect("clone");

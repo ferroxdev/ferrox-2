@@ -740,6 +740,13 @@ impl Config {
         Some(entry.address)
     }
 
+    /// Drop a provider's steering entry after its dials failed, so the next attempt re-resolves.
+    pub(crate) fn forget_steering(&self, provider: &str) {
+        if let Ok(mut cache) = self.steering.lock() {
+            cache.remove(provider);
+        }
+    }
+
     /// Parse a CIDR list into networks; a bare address is a full-length prefix.
     pub(crate) fn cidrs(texts: &[String]) -> Vec<(IpAddr, u8)> {
         let mut networks = Vec::new();
@@ -1055,14 +1062,11 @@ pub(crate) fn resolve_fronting(
     port: u16,
     deadline: Option<Instant>,
 ) -> io::Result<Vec<SocketAddr>> {
-    if let Some(address) = provider.and_then(|provider| config.steering_get(provider)) {
-        return Ok(crate::proxy::with_system_fallback(
-            host,
-            port,
-            vec![SocketAddr::new(address, port)],
-        ));
-    }
     let mut addresses = Vec::new();
+    if let Some(address) = provider.and_then(|provider| config.steering_get(provider)) {
+        addresses.push(SocketAddr::new(address, port));
+    }
+    let steered = !addresses.is_empty();
     if coin(config.preresolved_probability) {
         if let Some(address) = config.preresolve(provider, host, true) {
             addresses.push(address);
@@ -1075,6 +1079,13 @@ pub(crate) fn resolve_fronting(
         resolve_with_deadline(config, host, port, deadline)
             .map(|addrs| crate::proxy::with_system_fallback(host, port, addrs))
     } else {
+        if steered && let Ok(dns) = resolve_with_deadline(config, host, port, deadline) {
+            for addr in dns {
+                if !addresses.contains(&addr) && addresses.len() < 16 {
+                    addresses.push(addr);
+                }
+            }
+        }
         Ok(crate::proxy::with_system_fallback(
             host,
             port,
