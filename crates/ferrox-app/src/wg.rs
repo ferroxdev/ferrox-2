@@ -1735,7 +1735,9 @@ fn io(
         }
         let now = started.elapsed().as_millis() as u64;
         let mut pending = None;
+        let mut drained = 0usize;
         for _ in 0..TX_DRAIN {
+            drained += 1;
             let packet = match from_tunnel.try_recv() {
                 Ok(packet) => packet,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -1818,7 +1820,8 @@ fn io(
             Transport::Socket(socket) => {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut first = true;
+                    // Diag: with TX backlog queued, do not spend the RX wait this turn.
+                    let mut first = drained < TX_DRAIN;
                     let mut received = 0;
                     loop {
                         match receive_batch.recv(socket, first) {
