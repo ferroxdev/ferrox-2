@@ -2383,7 +2383,7 @@ mod tests {
     #[test]
     fn a_duplicate_stream_id_keeps_the_live_flow() {
         let session = idle_session(Protocol::Smux, None);
-        assert!(session.attach(2).is_some(), "the first SYN opens the flow");
+        let live = session.attach(2).expect("the first SYN opens the flow");
         assert!(
             session.attach(2).is_none(),
             "a second SYN for a live stream is refused"
@@ -2394,6 +2394,7 @@ mod tests {
                 .lock()
                 .is_ok_and(|sinks| sinks.contains_key(&2))
         );
+        drop(live);
     }
 
     #[test]
@@ -3346,7 +3347,7 @@ mod tests {
     }
 
     #[test]
-    fn an_overfull_stream_resets_without_waiting_for_the_carrier() {
+    fn a_closed_stream_resets_without_waiting_for_the_carrier() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (session, held) = held_session(Box::new(GateWriter {
@@ -3358,8 +3359,8 @@ mod tests {
         let deliver = Arc::clone(&session);
         let (done, waited) = channel();
         let worker = std::thread::spawn(move || {
-            deliver.deliver_credit(1, &vec![0u8; 64 * 1024], false, 0);
-            deliver.deliver_credit(1, b"x", false, 0);
+            deliver.deliver(1, b"", true);
+            deliver.deliver(1, b"", false);
             let _ = done.send(());
         });
         assert_eq!(
@@ -3383,7 +3384,7 @@ mod tests {
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the overfull stream sends its own Smux FIN after the gate opens"
+                "the closed stream sends its own Smux FIN after the gate opens"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
