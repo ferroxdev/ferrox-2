@@ -286,6 +286,28 @@ jobs:
             exit 1
           fi
 
+  engine-macos:
+    name: engine macos
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: ci-engine-macos
+      - name: build the engine
+        run: cargo build -p ferrox-app --release --locked
+      - name: publish the engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-macos
+          path: target/release/ferrox-app
+          retention-days: 7
+
   result:
     name: result
     needs: [plan, gates, lint, test, links]
