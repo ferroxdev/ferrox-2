@@ -1215,6 +1215,7 @@ fn relay_datagrams(
     let Ok(mut lane) = lane_handle.lock() else {
         return;
     };
+    let plan = lane.plan.clone();
     let now = now_nanos();
     while let Ok(data) = conn.dgram_recv_buf() {
         let Ok(message) = wire::decode_udp(&data) else {
@@ -1248,7 +1249,7 @@ fn relay_datagrams(
                         }
                         peer
                     };
-                    let blocked = lane.plan.as_ref().is_some_and(|plan| {
+                    let blocked = plan.as_ref().is_some_and(|plan| {
                         let asked = match host.parse::<std::net::IpAddr>() {
                             Ok(ip) => crate::proxy::Destination::Address(
                                 std::net::SocketAddr::new(ip, port),

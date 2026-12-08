@@ -19344,11 +19344,14 @@ fn serve_hysteria_v1_inbound(
     };
     let owned = address.to_owned();
     let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
+    let loop_plan = plan.clone();
     let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
         serve_hysteria_v1_flow(flow, &host, port, freedom, plan.clone());
     });
     thread::spawn(move || {
-        crate::hysteria_v1::serve_loop(&owned, &auths, &identity, &serve, &config, v6_only, plan);
+        crate::hysteria_v1::serve_loop(
+            &owned, &auths, &identity, &serve, &config, v6_only, loop_plan,
+        );
     });
     true
 }
@@ -84791,6 +84794,7 @@ mod tests {
                 None,
                 None,
                 Some(&cancel),
+                None,
             );
             worker_stop.mark_closed();
         });
