@@ -420,6 +420,31 @@ impl Queue {
         Push::Queued
     }
 
+    /// Smux has no per-stream window, so a burst is backpressure rather than a reset: the demux
+    /// waits until the reader drains a slot, as the reference's stream does.
+    fn push_blocking(&self, msg: Msg) -> Push {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if state.closed {
+                return Push::Closed;
+            }
+            if state.queued.saturating_add(msg.data.len()) <= self.limit {
+                state.queued += msg.data.len();
+                state.messages.push_back(msg);
+                drop(state);
+                self.space.notify_all();
+                return Push::Queued;
+            }
+            state = self
+                .space
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
     fn pop(&self) -> Option<Msg> {
         let mut state = match self.state.lock() {
             Ok(state) => state,
@@ -1189,11 +1214,17 @@ impl Inner {
             self.credit(id, credit);
             return;
         }
-        match queue.push(Msg {
+        let msg = Msg {
             data: data.to_vec(),
             end,
             credit,
-        }) {
+        };
+        let pushed = if self.protocol == Protocol::Smux {
+            queue.push_blocking(msg)
+        } else {
+            queue.push(msg)
+        };
+        match pushed {
             Push::Queued => {
                 if end {
                     queue.close();
@@ -1870,6 +1901,32 @@ impl Drop for Stream {
         if !self.closed.load(Ordering::Relaxed) {
             self.finish();
         }
+        self.inner.release(self.id);
+        let mut credit = 0;
+        {
+            let mut state = match self.buffer.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            credit += state.buffer.drain(..).map(|msg| msg.credit).sum::<usize>();
+            state.at = 0;
+        }
+        if let Some(replies) = self.replies.take() {
+            while let Some(msg) = replies.try_pop() {
+                credit += msg.credit;
+            }
+        }
+        self.inner.defer_credit(credit);
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        let mut credit = 0;
+        while let Some(msg) = self.queue.try_pop() {
+            credit += msg.credit;
+        }
+        self.inner.defer_credit(credit);
     }
 }
 
@@ -2093,17 +2150,19 @@ impl Pool {
     }
 
     pub(crate) fn dial(&self, target: &Destination) -> Option<Flow> {
-        let mut sessions = match self.sessions.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        sessions.retain(|session| !session.dead());
-        for session in sessions.iter() {
-            if stream_count(session) >= self.cap {
-                continue;
-            }
-            if let Some(flow) = open_on(session, target) {
-                return Some(flow);
+        {
+            let mut sessions = match self.sessions.lock() {
+                Ok(sessions) => sessions,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            sessions.retain(|session| !session.dead());
+            for session in sessions.iter() {
+                if stream_count(session) >= self.cap {
+                    continue;
+                }
+                if let Some(flow) = open_on(session, target) {
+                    return Some(flow);
+                }
             }
         }
         let uplink = (self.open)()?;
@@ -2118,22 +2177,29 @@ impl Pool {
             session.session.finish();
             return None;
         };
-        sessions.push(session.session);
-        Some(flow)
-    }
-
-    pub(crate) fn dial_udp(&self, target: &Destination, deliver: &Deliver) -> Option<UdpFlow> {
         let mut sessions = match self.sessions.lock() {
             Ok(sessions) => sessions,
             Err(poisoned) => poisoned.into_inner(),
         };
         sessions.retain(|session| !session.dead());
-        for session in sessions.iter() {
-            if stream_count(session) >= self.cap {
-                continue;
-            }
-            if let Some(flow) = open_udp_on(session, target, deliver) {
-                return Some(flow);
+        sessions.push(session.session);
+        Some(flow)
+    }
+
+    pub(crate) fn dial_udp(&self, target: &Destination, deliver: &Deliver) -> Option<UdpFlow> {
+        {
+            let mut sessions = match self.sessions.lock() {
+                Ok(sessions) => sessions,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            sessions.retain(|session| !session.dead());
+            for session in sessions.iter() {
+                if stream_count(session) >= self.cap {
+                    continue;
+                }
+                if let Some(flow) = open_udp_on(session, target, deliver) {
+                    return Some(flow);
+                }
             }
         }
         let uplink = (self.open)()?;
@@ -2148,6 +2214,11 @@ impl Pool {
             session.session.finish();
             return None;
         };
+        let mut sessions = match self.sessions.lock() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        sessions.retain(|session| !session.dead());
         sessions.push(session.session);
         Some(flow)
     }

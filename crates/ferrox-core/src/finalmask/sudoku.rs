@@ -589,6 +589,7 @@ struct Reader {
     raw: Vec<u8>,
     pending: Vec<u8>,
     at: usize,
+    peek_at: usize,
 }
 
 impl Reader {
@@ -605,6 +606,7 @@ impl Reader {
             raw: Vec::new(),
             pending: Vec::with_capacity(READ_CHUNK),
             at: 0,
+            peek_at: 0,
         }
     }
 
@@ -636,22 +638,26 @@ impl Reader {
         }
         let mut empty_fills = 0u32;
         loop {
-            if self.pending.len() > self.at {
-                let n = (self.pending.len() - self.at).min(buf.len());
-                buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+            if self.peek_at < self.pending.len() {
+                let n = (self.pending.len() - self.peek_at).min(buf.len());
+                buf[..n].copy_from_slice(&self.pending[self.peek_at..self.peek_at + n]);
+                self.peek_at += n;
                 return Ok(n);
             }
-            self.pending.clear();
-            self.at = 0;
+            let before = self.pending.len();
             if !self.fill(inner)? {
                 return Ok(0);
             }
-            empty_fills += 1;
-            if empty_fills > MAX_EMPTY_FILLS {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "sudoku: too many chunks without decodable bytes",
-                ));
+            if self.pending.len() == before {
+                empty_fills += 1;
+                if empty_fills > MAX_EMPTY_FILLS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "sudoku: too many chunks without decodable bytes",
+                    ));
+                }
+            } else {
+                empty_fills = 0;
             }
         }
     }
@@ -660,6 +666,7 @@ impl Reader {
         if self.pending.len() <= self.at {
             self.pending.clear();
             self.at = 0;
+            self.peek_at = 0;
             return None;
         }
         let n = (self.pending.len() - self.at).min(buf.len());
@@ -668,6 +675,9 @@ impl Reader {
         if self.at == self.pending.len() {
             self.pending.clear();
             self.at = 0;
+            self.peek_at = 0;
+        } else {
+            self.peek_at = self.at;
         }
         Some(n)
     }

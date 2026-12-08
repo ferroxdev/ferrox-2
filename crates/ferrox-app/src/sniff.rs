@@ -119,12 +119,18 @@ impl Sniffing {
             return (None, Vec::new());
         }
         let fake = match asked {
-            Destination::Address(address) => {
-                crate::dnsapp::installed().and_then(|resolver| resolver.domain_of(address.ip()))
-            }
+            Destination::Address(address) => crate::dnsapp::installed().and_then(|resolver| {
+                if let Some(domain) = resolver.domain_of(address.ip()) {
+                    Some((domain, true))
+                } else {
+                    resolver
+                        .in_fake_pool(address.ip())
+                        .then_some((String::new(), false))
+                }
+            }),
             Destination::Name(_, _) => None,
         };
-        if let Some(domain) = fake {
+        if let Some((domain, mapped_domain)) = fake {
             let mapped = self.result_for(asked, "fakedns", "fakedns", domain.clone(), true);
             if self.metadata_only {
                 return (Some(mapped), Vec::new());
@@ -136,6 +142,11 @@ impl Sniffing {
                 }
                 let (detected, attrs) = self.probe_tcp(asked, client, want_attrs, &mut buffer);
                 let found = detected.map_or(mapped, |found| {
+                    let domain = if mapped_domain {
+                        domain
+                    } else {
+                        found.domain.clone()
+                    };
                     self.result_for(asked, found.protocol, "fakedns", domain, true)
                 });
                 (Some(found), attrs)
@@ -226,8 +237,10 @@ impl Sniffing {
             return None;
         }
         if let Destination::Address(address) = asked
-            && let Some(domain) =
-                crate::dnsapp::installed().and_then(|resolver| resolver.domain_of(address.ip()))
+            && let Some(resolver) = crate::dnsapp::installed()
+            && let Some(domain) = resolver
+                .domain_of(address.ip())
+                .or_else(|| resolver.in_fake_pool(address.ip()).then_some(String::new()))
         {
             return Some(self.result(asked, "fakedns", domain, true));
         }

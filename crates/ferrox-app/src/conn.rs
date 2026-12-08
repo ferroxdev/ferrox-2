@@ -428,6 +428,7 @@ impl Masked {
         }
         // The relay arms a one-millisecond poll clock; the handshake's reads run to one absolute deadline instead, so a dribbled byte cannot restart the budget, and the clock comes back.
         let prior = self.stream.read_timeout().ok();
+        let prior_write = self.stream.write_timeout().ok();
         let budget = crate::budgets::handshake();
         let cap = prior
             .flatten()
@@ -441,6 +442,9 @@ impl Masked {
         let result = run.handshake_with(&mut source, mask_clock);
         if let Some(prior) = prior {
             let _ = self.stream.set_read_timeout(prior);
+        }
+        if let Some(prior) = prior_write {
+            let _ = self.stream.set_write_timeout(prior);
         }
         result
     }
@@ -861,8 +865,22 @@ struct HeaderWire<'a> {
     until: Instant,
 }
 
+impl HeaderWire<'_> {
+    fn wait(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the header handshake deadline passed",
+            ));
+        }
+        Ok(left.max(Duration::from_millis(1)))
+    }
+}
+
 impl std::io::Write for HeaderWire<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.wait()?))?;
         let Ok(mut chain) = self.chain.lock() else {
             return Err(std::io::Error::other("the mask chain is gone"));
         };
@@ -871,6 +889,7 @@ impl std::io::Write for HeaderWire<'_> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.set_write_timeout(Some(self.wait()?))?;
         let Ok(mut chain) = self.chain.lock() else {
             return Err(std::io::Error::other("the mask chain is gone"));
         };
@@ -4297,8 +4316,27 @@ fn unix_connect(path: &std::path::Path, timeout: Duration) -> io::Result<Connect
         return abstract_connect(name, padded, timeout);
     }
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    connect_bounded(&socket, &SockAddr::unix(unix_dial_path(path))?, timeout)?;
-    Ok(unix_connection(socket))
+    let address = SockAddr::unix(unix_dial_path(path))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut first = true;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() && !first {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the unix dial timed out",
+            ));
+        }
+        let budget = if first { timeout } else { left };
+        first = false;
+        match connect_bounded(&socket, &address, budget) {
+            Ok(()) => return Ok(unix_connection(socket)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// The path a dial reads from the same text a listener takes: an octal mode suffix belongs to the

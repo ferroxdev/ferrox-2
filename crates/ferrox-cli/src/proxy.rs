@@ -59,8 +59,13 @@ pub fn preflight(list: &str, ports: Ports) -> Result<(), String> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn arm_failure_message(_rollback: Result<(), String>) -> String {
-    "system proxy: the arm did not stick; nothing was armed.".to_owned()
+fn arm_failure_message(rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => "system proxy: the arm did not stick; nothing was armed.".to_owned(),
+        Err(error) => format!(
+            "system proxy: the arm did not stick and cannot be rolled back ({error}); the proxy may still be armed. Run 'ferrox-cli down' to retry."
+        ),
+    }
 }
 
 pub fn arm(paths: &Paths, list: &str, ports: Ports) -> Result<(), String> {

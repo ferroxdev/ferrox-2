@@ -504,6 +504,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
     let flag = Arc::clone(&interrupted);
     let cancel = Arc::clone(&cancelled);
     let watched = paths.clone();
+    let watched_pid = pid;
     let _ = ctrlc::set_handler(move || {
         flag.store(true, Ordering::SeqCst);
         let Ok(mut cancelled) = cancel.try_lock() else {
@@ -513,24 +514,7 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
             return;
         }
         *cancelled = true;
-        let stopped = match lane::stop(&watched) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("ferrox-cli: {error}");
-                eprintln!(
-                    "ferrox-cli: the lane config and supervisor files were kept so 'ferrox-cli down' can retry."
-                );
-                false
-            }
-        };
-        if stopped {
-            if !user_config {
-                let _ = std::fs::remove_file(&watched.cfg);
-            }
-            if let Err(error) = proxy::clear(&watched) {
-                eprintln!("ferrox-cli: {error}");
-            }
-        }
+        let _ = stop_and_forget_if_current(&watched, user_config, watched_pid);
     });
 
     let opened =
@@ -645,12 +629,12 @@ fn up_once(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
             std::thread::sleep(Duration::from_secs(1));
         }
         if interrupted.load(Ordering::SeqCst) {
-            stop_and_forget(paths, user_config);
+            stop_and_forget_if_current(paths, user_config, pid);
             return 130;
         }
         println!("the lane exited; last lines of {}:", paths.log.display());
         tail(&paths.log, 15);
-        return stop_and_forget(paths, user_config);
+        return stop_and_forget_if_current(paths, user_config, pid);
     }
     println!("stop: ferrox-cli down");
     0
@@ -710,8 +694,13 @@ fn stop_with_cancellation(
     if interrupted { 130 } else { failure }
 }
 
-#[allow(dead_code)]
-fn stop_and_forget_if_current(paths: &Paths, user_config: bool, _pid: u32) -> i32 {
+fn stop_and_forget_if_current(paths: &Paths, user_config: bool, pid: u32) -> i32 {
+    let Ok(_lifecycle) = lane::lock(paths) else {
+        return 0;
+    };
+    if lane::pid(paths) != Some(pid) {
+        return 0;
+    }
     stop_and_forget(paths, user_config)
 }
 
@@ -937,7 +926,6 @@ fn down(options: &Options, paths: &mut Paths) -> i32 {
             rc = 1;
         }
         if rc == 0 {
-            let _ = std::fs::remove_file(&paths.lanes_file);
             println!(
                 "every lane is stopped; generated configs are removed and a user config is kept. The stored foxy session is kept; 'ferrox-cli logout' forgets it."
             );
@@ -1024,7 +1012,8 @@ fn forget_config(paths: &Paths) {
     }
 }
 
-fn prune_lanes(paths: &Paths, missing: &[PathBuf]) {
+#[cfg(test)]
+fn prune_lanes(paths: &Paths, processed: &[PathBuf]) {
     let Ok(_lock) = lane::port_lock(paths) else {
         eprintln!(
             "ferrox-cli: cannot lock {}; stale lanes were not pruned.",
@@ -1032,6 +1021,10 @@ fn prune_lanes(paths: &Paths, missing: &[PathBuf]) {
         );
         return;
     };
+    prune_lanes_locked(paths, processed);
+}
+
+fn prune_lanes_locked(paths: &Paths, processed: &[PathBuf]) {
     let Ok(text) = read_trim_checked(&paths.lanes_file) else {
         return;
     };
@@ -1040,13 +1033,9 @@ fn prune_lanes(paths: &Paths, missing: &[PathBuf]) {
         .map(str::trim)
         .filter(|line| {
             !line.is_empty()
-                && !missing.iter().any(|dir| {
-                    Path::new(*line) == dir.as_path()
-                        && matches!(
-                            std::fs::metadata(dir),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                        )
-                })
+                && !processed
+                    .iter()
+                    .any(|dir| Path::new(*line) == dir.as_path())
         })
         .collect();
     let result = if kept.is_empty() {
@@ -1063,6 +1052,13 @@ fn prune_lanes(paths: &Paths, missing: &[PathBuf]) {
 }
 
 fn stop_all_lanes(paths: &Paths) -> i32 {
+    let Ok(_ports) = lane::port_lock(paths) else {
+        eprintln!(
+            "ferrox-cli: cannot lock {}; no lane was stopped.",
+            paths.lanes_file.display()
+        );
+        return 1;
+    };
     let mut rc = 0;
     let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
     match read_trim_checked(&paths.lanes_file) {
@@ -1084,7 +1080,9 @@ fn stop_all_lanes(paths: &Paths) -> i32 {
         dirs.push((paths.conf_dir.clone(), false));
     }
     let mut missing: Vec<PathBuf> = Vec::new();
+    let mut processed: Vec<PathBuf> = Vec::new();
     for (dir, registered) in dirs {
+        processed.push(dir.clone());
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1132,8 +1130,10 @@ fn stop_all_lanes(paths: &Paths) -> i32 {
             }
         }
     }
-    if !missing.is_empty() {
-        prune_lanes(paths, &missing);
+    if rc == 0 {
+        prune_lanes_locked(paths, &processed);
+    } else if !missing.is_empty() {
+        prune_lanes_locked(paths, &missing);
     }
     rc
 }
