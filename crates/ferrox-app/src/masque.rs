@@ -139,7 +139,7 @@ const CAPSULE_CAP: usize = 1 << 20;
 /// reference queues 32, and a peer that drains slower drops what the wire
 /// delivers above its own receive queue, which the inner TCP then backs off
 /// from for seconds.
-const DGRAM_INFLIGHT: usize = 32;
+const DGRAM_INFLIGHT: usize = 512;
 /// The client queues a whole stack batch, not the acknowledgement's grain; the server keeps `DGRAM_INFLIGHT`.
 const DGRAM_SEND_QUEUE: usize = QUEUE;
 /// A burst the reader has not drained is a lost DATAGRAM and a second of inner TCP RTO; aether asks up to 7 MiB of its lanes.
