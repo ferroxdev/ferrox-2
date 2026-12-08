@@ -65676,7 +65676,7 @@ mod tests {
     #[test]
     fn a_trojan_tls_udp_probe_keeps_the_datagram_that_rides_with_the_header() {
         let (cert, key, client) = tls_cert_json();
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
@@ -65915,7 +65915,7 @@ mod tests {
         udp: &UdpSocket,
         serve: impl FnOnce(&UdpSocket) + Send + 'static,
     ) {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
@@ -65935,7 +65935,7 @@ mod tests {
                 }
             }
         });
-        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        let relay = Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         let relay_addr = relay.local_addr().expect("addr");
         let served = Arc::clone(&relay);
         thread::spawn(move || serve(&served));
@@ -66038,7 +66038,7 @@ mod tests {
                         thread::sleep(Duration::from_millis(5));
                     }
                 }
-                let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+                let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
                 assert_trojan_udp_echo(tag, &inbound, port, tls.then_some(&client), &udp);
                 // Held for the test: a leaked association still addresses the port it last saw, and a freed one can become a later call's relay.
                 held.push(udp);
@@ -66092,7 +66092,7 @@ mod tests {
             let trojan = find_trojan_outbound(&trojan_reality_outbound(stream, port))
                 .unwrap_or_else(|| panic!("{tag} reality outbound"));
             assert!(trojan.reality.is_some(), "{tag} dials reality");
-            let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             assert_trojan_udp_echo_with(tag, &trojan, &udp);
             held.push(udp);
         }
@@ -66984,7 +66984,7 @@ mod tests {
                 pool: Pools::default(),
                 reality,
             };
-            let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             assert_trojan_udp_echo_with(tag, &trojan, &udp);
         }
     }
@@ -66992,7 +66992,7 @@ mod tests {
     /// A listener whose port is already taken is refused, not announced as served: the bind is the listener's verdict, not a thread's later accident.
     #[test]
     fn a_kcp_listener_that_cannot_bind_is_not_reported_served() {
-        let held = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let held = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = held.local_addr().expect("addr").port();
         let inbound = crate::json::parse(
             r#"{"protocol": "trojan", "settings": {"clients": [{"password": "secret"}]},
@@ -67007,7 +67007,7 @@ mod tests {
 
     #[test]
     fn a_vless_kcp_inbound_reports_a_taken_port() {
-        let held = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let held = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = held.local_addr().expect("addr").port();
         let inbound = crate::json::parse(
             r#"{"protocol": "vless", "settings": {"clients": [{"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}]},
@@ -67037,7 +67037,7 @@ mod tests {
                     "tlsSettings": {{"certificates": [{{"certificate": {cert}, "key": {key}}}]}}}}}}"#
         ))
         .expect("parses");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let address = format!("127.0.0.1:{port}");
@@ -67121,7 +67121,7 @@ mod tests {
         crate::stats::clear();
         enable_user_stats();
         let echo_port = echo_loop();
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let inbound = crate::json::parse(
@@ -67286,7 +67286,7 @@ mod tests {
                 "streamSettings": {"network": "kcp"}}"#,
         )
         .expect("parses");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let address = format!("127.0.0.1:{port}");
@@ -67358,7 +67358,7 @@ mod tests {
         let mut served = 0;
         let mut address = String::new();
         for _ in 0..8 {
-            let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             let port = probe.local_addr().expect("addr").port();
             drop(probe);
             address = format!("127.0.0.1:{port}");
@@ -67448,7 +67448,7 @@ mod tests {
                     "tlsSettings": {{"certificates": [{{"certificate": {cert}, "key": {key}}}]}}}}}}"#
         ))
         .expect("parses");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         serve_shadowsocks_inbound(
@@ -67752,7 +67752,7 @@ mod tests {
                     "tlsSettings": {{"certificates": [{{"certificate": {cert}, "key": {key}}}]}}}}}}"#
         ))
         .expect("parses");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         serve_vmess_inbound(&format!("127.0.0.1:{port}"), &inbound, true, None);
@@ -67844,10 +67844,10 @@ mod tests {
 
     fn xdrive_dispatch_xudp(tag: &str, out: Outbound) {
         let echo_port = udp_echo_loop();
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         thread::spawn(move || serve_udp_lane(&relay, &out, None, None, None));
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source
             .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
@@ -67948,10 +67948,10 @@ mod tests {
         };
         let echo_port = udp_echo_loop();
         let out = Outbound::Vless(vless);
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         thread::spawn(move || serve_udp_lane(&relay, &out, None, None, None));
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source
             .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
@@ -68085,7 +68085,7 @@ mod tests {
         let Carrier::Kcp(config) = inbound_carrier(&inbound) else {
             panic!("the inbound names kcp");
         };
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let serve: KcpServe = Arc::new(|conn| {
@@ -68137,7 +68137,7 @@ mod tests {
                 "streamSettings": {{"network": "kcp"}}}}"#
         ))
         .expect("parses");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let (_, served) = serve_vmess_inbound(&format!("127.0.0.1:{port}"), &inbound, true, None);
@@ -68723,7 +68723,7 @@ mod tests {
     }
 
     fn udp_echo_port() -> u16 {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; 2048];
@@ -68788,7 +68788,7 @@ mod tests {
     /// An echo that answers one poll late, so a caller that relays the association itself is
     /// still inside the call when the answer arrives.
     fn delayed_echo_port(delay: Duration) -> u16 {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; 2048];
@@ -68845,7 +68845,7 @@ mod tests {
     /// on the first poll after the forward leg, before a delayed target had spoken.
     #[test]
     fn a_delayed_answer_survives_the_uplink_closing() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_addr = echo.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 64];
@@ -68927,7 +68927,7 @@ mod tests {
     }
 
     fn vmess_udp_association(out: &VmessOut, echo_port: u16) {
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         relay
             .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
@@ -70159,7 +70159,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         assert_vless_udp_echo_with("plain-h2c", &vless, &udp);
         server.join().expect("joins");
         assert!(
@@ -70223,7 +70223,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         assert_vless_udp_echo_with(tag, &vless, &udp);
         let witness = H2_DIAL_WITNESS
             .lock()
@@ -71710,7 +71710,7 @@ mod tests {
 
     #[test]
     fn vless_udp_reaches_echo_over_raw_tcp() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -71758,7 +71758,7 @@ mod tests {
             stream.write_all(&[0, 0]).expect("the reply header");
             assert!(write_udp_datagram(&mut stream, &buf[..n]));
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -71783,7 +71783,7 @@ mod tests {
             splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
@@ -71854,7 +71854,7 @@ mod tests {
             stream.write_all(&[0, 0]).expect("the reply header");
             assert!(write_udp_datagram(&mut stream, &buf[..n]));
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -71885,7 +71885,7 @@ mod tests {
             splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
@@ -71933,7 +71933,7 @@ mod tests {
             second.write_all(&[0, 0]).expect("the reply header");
             assert!(write_udp_datagram(&mut second, &buf[..n]));
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
@@ -71958,7 +71958,7 @@ mod tests {
             splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
@@ -72095,10 +72095,10 @@ mod tests {
         let Ok(attacker) = UdpSocket::bind("127.0.0.2:0") else {
             return;
         };
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_addr = echo.local_addr().expect("addr");
         let (associate, _peer) = association_pair();
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         relay
             .set_read_timeout(Some(Duration::from_millis(400)))
@@ -72175,7 +72175,7 @@ mod tests {
             let _ = second_tx.send(second);
             drop(first);
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         relay
             .set_read_timeout(Some(Duration::from_millis(700)))
@@ -72200,8 +72200,8 @@ mod tests {
             splice: false,
         };
         let serving = thread::spawn(move || serve_socks_udp_vless(&relay, &vless, None, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let attacker = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let attacker = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut head = Vec::new();
         let frame = socks_udp_frame(&mut head, &dest, b"first");
         client.send_to(frame, relay_addr).expect("sends");
@@ -72327,7 +72327,7 @@ mod tests {
             udp_idle: Some(Duration::from_millis(250)),
             ..Default::default()
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let (associate, _peer) = association_pair();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let serving = crate::budgets::spawn(move || {
@@ -72347,7 +72347,7 @@ mod tests {
             udp_idle: Some(Duration::from_secs(30)),
             ..Default::default()
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let (associate, peer) = association_pair();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let serving = crate::budgets::spawn(move || {
@@ -72368,7 +72368,7 @@ mod tests {
             udp_idle: Some(Duration::from_millis(250)),
             ..Default::default()
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let (associate, _peer) = association_pair();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let serving = crate::budgets::spawn(move || {
@@ -72388,7 +72388,7 @@ mod tests {
             udp_idle: Some(Duration::from_secs(30)),
             ..Default::default()
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let (associate, peer) = association_pair();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let serving = crate::budgets::spawn(move || {
@@ -72404,7 +72404,7 @@ mod tests {
 
     #[test]
     fn socks_associate_reaches_udp_echo_via_vless() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -72457,7 +72457,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -72474,7 +72474,7 @@ mod tests {
 
     #[test]
     fn socks_associate_reaches_udp_echo_via_encrypted_vless() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let (client_string, server_string) =
@@ -72546,7 +72546,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -72564,7 +72564,7 @@ mod tests {
     /// A freedom hop carries streams not datagrams, so QUIC datagrams take the plain dial, as in `foxy-relay.yml`.
     #[test]
     fn socks_associate_over_a_freedom_hop_reaches_an_udp_echo() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let front = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -72591,7 +72591,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -72609,7 +72609,7 @@ mod tests {
     /// A freedom UDP name reaches the lane as a name, so its target strategy can refuse the wrong family.
     #[test]
     fn a_freedom_udp_name_takes_the_outbound_target_strategy() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let name_frame = |port: u16| {
@@ -72637,7 +72637,7 @@ mod tests {
                 std::net::IpAddr::V4([127, 0, 0, 1].into()),
                 u16::from_be_bytes(reply[8..10].try_into().expect("port")),
             );
-            let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             udp.set_read_timeout(Some(Duration::from_secs(1)))
                 .expect("timeout");
             (client, udp, relay)
@@ -72669,7 +72669,7 @@ mod tests {
     /// cannot refuse the name the redirect would have replaced.
     #[test]
     fn a_freedom_udp_redirect_is_applied_before_the_target_strategy() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let out = freedom_out(&format!(
@@ -72692,7 +72692,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let host = b"forceipv6.invalid";
@@ -72738,7 +72738,7 @@ mod tests {
     /// and the socket stays open, as the reference's noise writer runs ahead of its rule check.
     #[test]
     fn a_freedom_noise_precedes_a_blocked_udp_payload() {
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         target
             .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
@@ -72770,7 +72770,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut datagram = vec![0u8, 0, 0];
         push_socks_addr(
             &mut datagram,
@@ -72794,7 +72794,7 @@ mod tests {
     /// so the original destination and the echo reply must come back untouched.
     #[test]
     fn a_sniffed_udp_association_keeps_an_empty_domain_destination() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let value =
@@ -72825,7 +72825,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -72912,7 +72912,7 @@ mod tests {
     #[test]
     fn serve_trojan_udp_relays_datagrams() {
         fn echo() -> u16 {
-            let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             let port = echo.local_addr().expect("addr").port();
             thread::spawn(move || {
                 let mut buf = vec![0u8; UDP_BUF];
@@ -72972,7 +72972,7 @@ mod tests {
 
     #[test]
     fn socks_associate_reaches_udp_echo_via_trojan() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -73021,7 +73021,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -73039,7 +73039,7 @@ mod tests {
 
     #[test]
     fn vmess_udp_reaches_echo_over_raw_tcp() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = [0x5au8; 16];
@@ -73146,7 +73146,7 @@ mod tests {
                 crate::vmess::write_frame(&mut writer, &mut send, &payload, &mut staging, &mut pad);
             early_tx.send(early).ok();
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_port = relay.local_addr().expect("addr").port();
         let out = VmessOut {
             address: "127.0.0.1".to_owned(),
@@ -73168,7 +73168,7 @@ mod tests {
             pool: Pools::default(),
         };
         thread::spawn(move || serve_socks_udp_vmess(&relay, &out, None));
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
@@ -73237,7 +73237,7 @@ mod tests {
                 );
             }
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_port = relay.local_addr().expect("addr").port();
         let out = VmessOut {
             address: "127.0.0.1".to_owned(),
@@ -73259,7 +73259,7 @@ mod tests {
             pool: Pools::default(),
         };
         thread::spawn(move || serve_socks_udp_vmess(&relay, &out, None));
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
@@ -73286,7 +73286,7 @@ mod tests {
     #[test]
     fn socks_associate_reaches_udp_echo_via_vmess() {
         fn echo() -> u16 {
-            let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             let port = echo.local_addr().expect("addr").port();
             thread::spawn(move || {
                 let mut buf = vec![0u8; UDP_BUF];
@@ -73368,7 +73368,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         for (port, word) in [(first, b"ping".as_slice()), (second, b"pong".as_slice())] {
@@ -73388,10 +73388,10 @@ mod tests {
 
     #[test]
     fn shadowsocks_udp_reaches_echo() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
-        let front = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let front = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let front_port = front.local_addr().expect("addr").port();
         let password = "an-example-shared-password";
         let users = crate::shadowsocks::account(password, "aes-256-gcm");
@@ -73409,7 +73409,7 @@ mod tests {
             crate::shadowsocks::seal_datagram(&master, method, &target, &mut wire, at, 4, &mut hop)
                 .expect("seals")
                 .to_vec();
-        let dial = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let dial = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         dial.set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         dial.send_to(&packet, format!("127.0.0.1:{front_port}"))
@@ -73426,7 +73426,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn shadowsocks_udp_keeps_each_account_on_its_own_reply() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut held = Vec::new();
@@ -73452,7 +73452,7 @@ mod tests {
                 }
             }
         });
-        let front = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let front = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let front_port = front.local_addr().expect("addr").port();
         let first = crate::shadowsocks::account("first-password", "aes-256-gcm");
         let second = crate::shadowsocks::account("second-password", "aes-128-gcm");
@@ -73487,8 +73487,8 @@ mod tests {
                 .expect("sends");
             master
         };
-        let first_client = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second_client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first_client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second_client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         for client in [&first_client, &second_client] {
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -73773,7 +73773,7 @@ mod tests {
         .expect("parses");
         let port = serve_ss2022_mux_inbound(&inbound);
         let ss = ss2022_mux_out(port, Carrier::Raw(Chain::default()), &password);
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         assert_udp_echo_association("ss2022 udp", &udp, move |socket| {
             serve_socks_udp_shadowsocks(socket, &ss, None);
         });
@@ -73783,13 +73783,13 @@ mod tests {
     #[test]
     fn a_shadowsocks2022_skip_lane_seals_a_udp_datagram() {
         let password = ferrox_core::b64::encode(&[0x43u8; 32]);
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         echo.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let echo_addr = echo.local_addr().expect("addr");
         let ss = ss2022_mux_out(echo_addr.port(), Carrier::Raw(Chain::default()), &password);
         let method = ferrox_core::shadowsocks2022::Method::parse(&ss.method).expect("2022 method");
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let src = relay.local_addr().expect("addr");
         let dest: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let lane = ss_skip_lane(&ss, &relay).expect("opens");
@@ -73816,21 +73816,21 @@ mod tests {
         let password = ferrox_core::b64::encode(&[0x44u8; 32]);
         let method = ferrox_core::shadowsocks2022::Method::parse("2022-blake3-aes-256-gcm")
             .expect("2022 method");
-        let server = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let server = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let server_port = server.local_addr().expect("addr").port();
         let mut ss = ss2022_mux_out(server_port, Carrier::Raw(Chain::default()), &password);
         ss.mux.udp443 = Udp443::Skip;
-        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").expect("binds"));
+        let relay = Arc::new(crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"));
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
         let relay_addr = relay.local_addr().expect("addr");
         let ingress = Arc::clone(&relay);
         let serving = thread::spawn(move || serve_socks_udp_shadowsocks(&ingress, &ss, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let dest: SocketAddr = "127.0.0.1:443".parse().expect("addr");
         let mut frame = Vec::new();
         let datagram = socks_udp_frame(&mut frame, &dest, b"ping");
@@ -73869,7 +73869,7 @@ mod tests {
                     "streamSettings": {{"network": "kcp"}}}}"#
             ))
             .expect("parses");
-            let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+            let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
             let port = probe.local_addr().expect("addr").port();
             drop(probe);
             let address = format!("127.0.0.1:{port}");
@@ -74034,7 +74034,7 @@ mod tests {
     /// A datagram under a mux-enabled shadowsocks outbound names the mux host on its session and the target on the frame, and each reply comes back to its source.
     #[test]
     fn shadowsocks_mux_carries_a_datagram_through_one_session() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
@@ -74063,7 +74063,7 @@ mod tests {
                 thread::spawn(move || crate::shadowsocks::serve(stream, &users, true));
             }
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         let ss = ShadowsocksOut {
             address: "127.0.0.1".to_owned(),
@@ -74087,7 +74087,7 @@ mod tests {
             heartbeat: 0,
         };
         thread::spawn(move || serve_socks_udp_shadowsocks(&relay, &ss, None));
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source.connect(relay_addr).expect("the association relay");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         let mut datagram = vec![0u8, 0, 0];
@@ -74100,7 +74100,7 @@ mod tests {
     /// A repeated destination reuses its mux flow: both datagrams reach the echo from one server-side socket, on one session.
     #[test]
     fn an_ss_mux_datagram_finds_its_flow_without_scanning() {
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let first_port = first.local_addr().expect("addr").port();
         let first_sources = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&first_sources);
@@ -74121,7 +74121,7 @@ mod tests {
                 }
             }
         });
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let second_port = second.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&second));
         let users = crate::shadowsocks::account("an-example-shared-password", "aes-256-gcm");
@@ -74136,7 +74136,7 @@ mod tests {
                 thread::spawn(move || crate::shadowsocks::serve(stream, &users, true));
             }
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         let ss = ShadowsocksOut {
             address: "127.0.0.1".to_owned(),
@@ -74160,7 +74160,7 @@ mod tests {
             heartbeat: 0,
         };
         thread::spawn(move || serve_socks_udp_shadowsocks(&relay, &ss, None));
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
@@ -74220,13 +74220,13 @@ mod tests {
     /// A datagram the mux skips takes the outbound's own Shadowsocks UDP lane: sealed to the server, never sent to the destination in the clear, one uplink per source, and its reply framed back by the address it came from.
     #[test]
     fn a_skipped_datagram_rides_the_outbound_udp_lane() {
-        let server = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let server = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         server
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("timeout");
         let server_addr = server.local_addr().expect("addr");
-        let front = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let front = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("timeout");
@@ -74295,7 +74295,7 @@ mod tests {
     /// A shadowsocks inbound told to carry udp alone opens no stream listener and still answers a datagram, as the reference's udp worker alone would.
     #[test]
     fn a_udp_only_shadowsocks_inbound_opens_no_stream_listener() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_addr = echo.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = vec![0u8; UDP_BUF];
@@ -74366,7 +74366,7 @@ mod tests {
         )
         .expect("seals")
         .to_vec();
-        let dial = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let dial = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         dial.set_read_timeout(Some(Duration::from_millis(50)))
             .expect("timeout");
         let mut back = vec![0u8; UDP_BUF];
@@ -74470,11 +74470,11 @@ mod tests {
 
     #[test]
     fn socks_associate_reaches_udp_echo_via_shadowsocks() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         // Bound here: a datagram that reaches the port before its bind gets ICMP unreachable.
-        let tunnel = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let tunnel = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
         thread::spawn(move || {
             let users = crate::shadowsocks::account("an-example-shared-password", "aes-256-gcm");
@@ -74519,7 +74519,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -74538,7 +74538,7 @@ mod tests {
     /// Two local sources under one account and one target: the reply each gets is the one whose socket carried it, not the last source to speak.
     #[test]
     fn socks_associate_keeps_each_udp_source_on_its_own_reply() {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut held = Vec::new();
@@ -74564,7 +74564,7 @@ mod tests {
                 }
             }
         });
-        let tunnel = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let tunnel = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let tunnel_port = tunnel.local_addr().expect("addr").port();
         thread::spawn(move || {
             let users = crate::shadowsocks::account("an-example-shared-password", "aes-256-gcm");
@@ -74610,8 +74610,8 @@ mod tests {
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         for (udp, word) in [
             (&first, b"alpha".as_slice()),
             (&second, b"bravo".as_slice()),
@@ -74754,7 +74754,7 @@ mod tests {
     }
 
     fn mux_test_udp_echo() -> u16 {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         port
@@ -74885,7 +74885,7 @@ mod tests {
     }
 
     fn test_mux_udp_session(wire: MuxWire, routed: bool) -> UdpMux {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let socket = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let (stop, stopped) = std::sync::mpsc::channel();
         drop(stopped);
         UdpMux {
@@ -74989,8 +74989,8 @@ mod tests {
 
     #[test]
     fn a_reused_udp_global_id_follows_the_target_it_was_renewed_for() {
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         first
             .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
@@ -75078,8 +75078,8 @@ mod tests {
 
     #[test]
     fn a_repeated_udp_new_id_stops_the_session_it_replaces() {
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let first_port = first.local_addr().expect("addr").port();
         let second_port = second.local_addr().expect("addr").port();
         let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -75145,7 +75145,7 @@ mod tests {
     /// global mapping, so no Keep under the ended id reaches the retired session.
     #[test]
     fn a_reused_udp_id_that_cannot_resolve_retires_the_old_session() {
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let first_port = first.local_addr().expect("addr").port();
         let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
         let client = Connection::connect(listener.local_addr().expect("addr")).expect("connects");
@@ -75214,8 +75214,8 @@ mod tests {
     /// A repeated UDP id replaces its session, and the worker slot that session held has to come back with it.
     #[test]
     fn a_repeated_udp_new_id_releases_the_worker_slot_it_replaced() {
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let first_port = first.local_addr().expect("addr").port();
         let second_port = second.local_addr().expect("addr").port();
         let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -75328,8 +75328,8 @@ mod tests {
     /// A replacement must drop the datagram the old reader already took off its socket.
     #[test]
     fn a_replaced_udp_session_drops_the_datagram_that_raced_its_stop() {
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let first_port = first.local_addr().expect("addr").port();
         let second_port = second.local_addr().expect("addr").port();
         let (started, started_rx) = std::sync::mpsc::channel();
@@ -75523,7 +75523,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         for (port, word) in [(first, b"ping".as_slice()), (second, b"pong".as_slice())] {
@@ -75622,7 +75622,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         for (port, word) in [(first, b"ping".as_slice()), (second, b"pong".as_slice())] {
@@ -77011,11 +77011,11 @@ mod tests {
     /// bytes are the same ones a gathered buffer would send.
     #[test]
     fn a_datagram_sent_as_two_parts_arrives_whole() {
-        let receiver = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let receiver = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         receiver
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
-        let sender = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let sender = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         sender
             .connect(receiver.local_addr().expect("addr"))
             .expect("connects");
@@ -78366,7 +78366,7 @@ mod tests {
         let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
         std::fs::write(&cert_path, minted.cert.pem().as_bytes()).expect("stages cert");
         std::fs::write(&key_path, &key_pem).expect("stages key");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -78559,7 +78559,7 @@ mod tests {
     #[test]
     fn quic_serves_vless_udp_over_loopback() {
         let _serial = quic_serial();
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -78613,7 +78613,7 @@ mod tests {
     #[test]
     fn quic_serves_trojan_udp_over_loopback() {
         let _serial = quic_serial();
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let key = trojan_key("secret");
@@ -78801,7 +78801,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
@@ -78853,7 +78853,7 @@ mod tests {
             encryption: None,
             splice: false,
         };
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let source = Arc::new(Mutex::new(Some(relay.local_addr().expect("addr"))));
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let started = Instant::now();
@@ -79074,7 +79074,7 @@ mod tests {
 
     #[test]
     fn quic_dial_udp_uplink_is_none() {
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let vless = VlessOut {
             address: "127.0.0.1".to_owned(),
             port: 9,
@@ -79110,7 +79110,7 @@ mod tests {
         let echo_port = udp_echo_loop();
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
         let (port, roots) = hysteria_loop_with("lane-auth", id, "");
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         // The association reaps on this silence, as the production relay does on `budgets::udp_idle()`.
         relay
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -79132,7 +79132,7 @@ mod tests {
             roots: Some(roots.into()),
         };
         thread::spawn(move || crate::hysteria::serve_udp(&relay, &dial, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
@@ -80165,7 +80165,7 @@ mod tests {
     #[test]
     fn socks_associate_reaches_udp_echo_via_quic_vless() {
         let _serial = quic_serial();
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -80213,7 +80213,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(QUIC_TEST_TIMEOUT))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -80266,7 +80266,7 @@ mod tests {
     /// is replaced instead of being waited on.
     #[allow(clippy::too_many_lines)]
     fn mux_udp_gap_attempt(budget: Duration, serve: bool) -> Result<(), String> {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -80317,7 +80317,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         let mut datagram = vec![0u8, 0, 0];
         push_socks_addr(&mut datagram, &target);
@@ -80493,7 +80493,7 @@ mod tests {
     #[test]
     fn socks_associate_reaches_udp_echo_via_encrypted_quic_vless() {
         let _serial = quic_serial();
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -80542,7 +80542,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut datagram = vec![0u8, 0, 0];
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
         push_socks_addr(&mut datagram, &target);
@@ -81026,7 +81026,7 @@ mod tests {
         crate::stats::clear();
         enable_user_stats();
         let echo_port = echo_loop();
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let kcp_port = probe.local_addr().expect("addr").port();
         drop(probe);
         let id = uuid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").expect("id");
@@ -81667,7 +81667,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_kcp_dial_binds_the_configured_source() {
-        let peer = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let peer = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let source = parse_send_through(
             &crate::json::parse(r#"{"sendThrough":"127.0.0.2"}"#).expect("parses"),
         )
@@ -82675,7 +82675,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
@@ -82748,7 +82748,7 @@ mod tests {
         let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
         std::fs::write(&cert_path, minted.cert.pem().as_bytes()).expect("stages cert");
         std::fs::write(&key_path, &key_pem).expect("stages key");
-        let held = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let held = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let address = format!("127.0.0.1:{}", held.local_addr().expect("addr").port());
         let inbound = crate::json::parse(&format!(
             r#"{{"protocol": "vmess", "port": 1, "streamSettings": {{"network": "hysteria", "security": "tls", "hysteriaSettings": {{"version": 2, "auth": "inbound-auth"}}, "tlsSettings": {{"certificates": [{{"certificateFile": "{}", "keyFile": "{}"}}]}}}}}}"#,
@@ -82898,7 +82898,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
@@ -83185,7 +83185,7 @@ mod tests {
         let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
         std::fs::write(&cert_path, minted.cert.pem().as_bytes()).expect("stages cert");
         std::fs::write(&key_path, &key_pem).expect("stages key");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let inbound = crate::json::parse(&format!(
@@ -84079,7 +84079,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
         let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().expect("addr");
@@ -84438,11 +84438,11 @@ mod tests {
 
     fn xudp_association_once(out: Outbound, tag: &str) {
         let echo_port = udp_echo_loop();
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         let out = out;
         thread::spawn(move || serve_udp_lane(&relay, &out, None, None, None));
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source
             .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
@@ -84494,10 +84494,10 @@ mod tests {
             encryption: None,
             splice: false,
         });
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         thread::spawn(move || serve_udp_lane(&relay, &out, None, None, None));
-        let source = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let source = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         source
             .set_read_timeout(Some(Duration::from_millis(250)))
             .expect("timeout");
@@ -84595,7 +84595,7 @@ mod tests {
     fn a_stopped_hysteria_listener_waits_for_an_active_stream_before_closing() {
         let _serial = quic_serial();
         let (identity, roots) = minted_tls_identity("localhost");
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = probe.local_addr().expect("addr").port();
         drop(probe);
         let address = format!("127.0.0.1:{port}");
@@ -84755,7 +84755,7 @@ mod tests {
         identity: Arc<ferrox_core::tls::TlsServerConfig>,
         auth: &str,
     ) -> u16 {
-        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let sock = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = sock.local_addr().expect("addr").port();
         let auth = auth.to_owned();
         let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
@@ -84920,7 +84920,7 @@ mod tests {
     #[test]
     fn hysteria_v1_carries_a_udp_echo_over_loopback() {
         let _serial = quic_serial();
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -84938,7 +84938,7 @@ mod tests {
                 }
             }
         });
-        let other = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let other = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let other_port = other.local_addr().expect("addr").port();
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -84957,7 +84957,7 @@ mod tests {
             }
         });
         let (port, roots) = hysteria_v1_loop("v1-auth");
-        let relay = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let relay = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let relay_addr = relay.local_addr().expect("addr");
         let dial = crate::hysteria::Dial {
             host: "localhost".to_owned(),
@@ -84975,7 +84975,7 @@ mod tests {
             roots: Some(roots.into()),
         };
         thread::spawn(move || crate::hysteria_v1::serve_udp(&relay, &dial, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .set_read_timeout(Some(QUIC_TEST_TIMEOUT))
             .expect("timeout");
@@ -85016,7 +85016,7 @@ mod tests {
         let key_pem = crate::quic::der_to_pem(&minted.signing_key.serialize_der(), "PRIVATE KEY");
         std::fs::write(&cert_path, minted.cert.pem().as_bytes()).expect("stages cert");
         std::fs::write(&key_path, &key_pem).expect("stages key");
-        let sock = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let sock = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = sock.local_addr().expect("addr").port();
         let roots = crate::quic::parse_ca_pem(minted.cert.pem().as_bytes());
         let cert_path = cert_path.to_str().expect("ascii").replace('\\', "/");
@@ -85235,7 +85235,7 @@ mod tests {
     }
 
     fn udp_echo_loop() -> u16 {
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         port
@@ -86175,7 +86175,7 @@ mod tests {
     /// tree's own SOCKS5 UDP path, and the reply names the relay its lane reads from.
     #[test]
     fn the_udp_association_carries_a_datagram_to_the_target() {
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -86199,7 +86199,7 @@ mod tests {
         let mut frame = vec![0, 0, 0];
         push_socks_addr(&mut frame, &target_addr);
         frame.extend_from_slice(b"who-is");
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let socket = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         socket.connect(relay).expect("connects");
         socket.send(&frame).expect("sends");
         let mut back = vec![0u8; 2048];
@@ -86213,7 +86213,7 @@ mod tests {
     #[test]
     fn a_dokodemo_door_carries_a_datagram_to_its_target() {
         const PATIENCE: Duration = Duration::from_secs(10);
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -86232,11 +86232,11 @@ mod tests {
             }
         });
         // The door's own socket is bound here, so the port is held before the client can send into it.
-        let door = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let door = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = door.local_addr().expect("addr").port();
         let dest = Destination::Address(target_addr);
         thread::spawn(move || dokodemo_udp_door(&door, &dest, &freedom(), None, None));
-        let client = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         client
             .connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .expect("connects");
@@ -86347,7 +86347,7 @@ mod tests {
     #[test]
     fn a_dokodemo_door_keeps_two_clients_apart_over_a_socks_outbound() {
         const PATIENCE: Duration = Duration::from_secs(10);
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -86379,13 +86379,13 @@ mod tests {
             "",
             crate::socks::Version::V5,
         ));
-        let door = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let door = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let port = door.local_addr().expect("addr").port();
         let dest = Destination::Address(target_addr);
         thread::spawn(move || dokodemo_udp_door(&door, &dest, &out, None, None));
         let door_addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let first = UdpSocket::bind("127.0.0.1:0").expect("binds");
-        let second = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let first = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
+        let second = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         for (client, payload) in [(&first, &b"one"[..]), (&second, &b"two"[..])] {
             client.connect(door_addr).expect("connects");
             client.set_read_timeout(Some(PATIENCE)).expect("timeout");
@@ -87046,7 +87046,7 @@ mod tests {
     #[test]
     fn a_socks_client_carries_a_datagram_through_the_front() {
         // The target: a datagram echo.
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let target_addr = target.local_addr().expect("addr");
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -87093,7 +87093,7 @@ mod tests {
             [reply[4], reply[5], reply[6], reply[7]],
             u16::from_be_bytes([reply[8], reply[9]]),
         ));
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let socket = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         socket.connect(relay).expect("connects");
         let mut frame = vec![0, 0, 0, 1];
         match target_addr.ip() {
@@ -89384,7 +89384,7 @@ mod tests {
     fn a_re_injected_udp_association_carries_a_datagram() {
         let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let id_bytes = uuid_bytes(id).expect("id");
-        let echo = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let echo = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let echo_port = echo.local_addr().expect("addr").port();
         thread::spawn(move || echo_forever(&echo));
         let tunnel = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -89423,7 +89423,7 @@ mod tests {
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_secs(30)))
             .expect("timeout");
         let mut datagram = vec![0u8, 0, 0];
@@ -91633,7 +91633,7 @@ end
     /// then carries its own destination to the echo.
     #[test]
     fn a_device_datagram_lane_takes_the_udp_rule() {
-        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let target = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let target_addr = target.local_addr().expect("addr");
         let stop = Arc::new(AtomicBool::new(false));
         let echo_stop = Arc::clone(&stop);
@@ -91667,7 +91667,7 @@ end
         let datagram = device_datagram(&out).expect("the UDP lane is a direct association");
         assert!(datagram.ready(), "the live rule picks the socks lane");
         let direct = datagram.open().expect("the association opens");
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let socket = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("timeout");
@@ -92318,7 +92318,7 @@ end
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         udp.set_read_timeout(Some(Duration::from_millis(500)))
             .expect("timeout");
         let frame = |port: u16, payload: &[u8]| {
@@ -92415,7 +92415,7 @@ end
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut frame = vec![0u8, 0, 0];
         push_socks_addr(
             &mut frame,
@@ -92489,7 +92489,7 @@ end
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
         let allowed = udp_echo_loop();
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut frame = vec![0u8, 0, 0];
         push_socks_addr(
             &mut frame,
@@ -92619,7 +92619,7 @@ end
             );
             (client, relay)
         };
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut frame = vec![0u8, 0, 0];
         push_socks_addr(
             &mut frame,
@@ -92627,7 +92627,7 @@ end
         );
         frame.extend_from_slice(b"drop");
         let (_blocked_client, relay) = associate(blocked);
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         // A connected probe takes only this relay's datagrams, so another association on loopback cannot answer for it.
         probe.connect(relay).expect("connects");
         probe
@@ -92675,7 +92675,7 @@ end
             std::net::IpAddr::V4([127, 0, 0, 1].into()),
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
-        let probe = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let probe = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         // A connected probe takes only this relay's datagrams, and one source keeps the datagrams in order.
         probe.connect(relay).expect("connects");
         let name_frame = |name: &str, port: u16| {
@@ -92733,7 +92733,7 @@ end
         while !handle.is_finished() {
             thread::yield_now();
         }
-        let waker = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let waker = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut lanes = HashMap::from([(
             key.clone(),
             UdpLane {
@@ -92768,7 +92768,7 @@ end
                 UdpLane {
                     address: finished,
                     handle: finished_handle,
-                    waker: UdpSocket::bind("127.0.0.1:0").expect("binds"),
+                    waker: crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"),
                     stop: Arc::new(AtomicBool::new(false)),
                 },
             ),
@@ -92777,7 +92777,7 @@ end
                 UdpLane {
                     address: running,
                     handle: running_handle,
-                    waker: UdpSocket::bind("127.0.0.1:0").expect("binds"),
+                    waker: crate::conn::test_udp_bind("127.0.0.1:0").expect("binds"),
                     stop: Arc::new(AtomicBool::new(false)),
                 },
             ),
@@ -93004,7 +93004,7 @@ end
         )
         .expect("a lane");
         let allowed = udp_echo_loop();
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let mut frame = vec![0u8, 0, 0];
         push_socks_addr(
             &mut frame,
@@ -100243,7 +100243,7 @@ mod webhook_route_tests {
             u16::from_be_bytes(reply[8..10].try_into().expect("port")),
         );
 
-        let udp = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let udp = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
         let source = udp.local_addr().expect("addr");
         let target: SocketAddr = "127.0.0.1:9".parse().expect("addr");
         let mut datagram = vec![0u8, 0, 0];
