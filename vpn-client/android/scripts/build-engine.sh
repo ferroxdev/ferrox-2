@@ -86,6 +86,7 @@ build() {
                     -o "$geo_dir/$f.gz" "https://github.com/$src/releases/download/$tag/$f.gz" \
                     && [ "$(sha256_of "$geo_dir/$f.gz")" = "$(geo_sha256 "$src" "$f.gz")" ] \
                     && gzip -dc "$geo_dir/$f.gz" > "$geo_dir/$f.tmp" && [ -s "$geo_dir/$f.tmp" ]; then
+                    rm -f "$geo_dir/$f.gz"
                     mv "$geo_dir/$f.tmp" "$geo_dir/$f"
                     ok=1
                     break
