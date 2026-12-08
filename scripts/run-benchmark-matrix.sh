@@ -970,12 +970,17 @@ PY
     client_perf_pid=""
     client_strace_pid=""
     ss_pid=""
+    srv_strace_pid=""
     profiling=""
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
       mkdir -p "$PROFILE_DIR"
-      (while true; do date +%s.%N; ss -u -tinp 2>/dev/null | grep -A1 -E "State|pid=$server_pid,"; ps -T -p "$server_pid" -o tid,pcpu,time,comm --no-headers 2>/dev/null; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
+      (while true; do date +%s.%N; ss -uanp 2>/dev/null | grep -A1 -E "State|pid=$server_pid,"; ps -T -p "$server_pid" -o tid,pcpu,time,comm --no-headers 2>/dev/null; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
       ss_pid=$!
+      if command -v strace >/dev/null; then
+        strace -f -c -p "$server_pid" -o "$PROFILE_DIR/$cell.srv.strace.txt" &
+        srv_strace_pid=$!
+      fi
       sleep 1
     fi
     vendor="$cpu_class"
@@ -1046,6 +1051,10 @@ PY
     if [[ -n "$ss_pid" ]]; then
       kill "$ss_pid" 2>/dev/null || true
       wait "$ss_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$srv_strace_pid" ]]; then
+      kill -INT "$srv_strace_pid" 2>/dev/null || true
+      wait "$srv_strace_pid" 2>/dev/null || true
     fi
     matrix_stop_server
     {
