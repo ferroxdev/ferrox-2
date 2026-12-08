@@ -1218,15 +1218,19 @@ impl ShadowTlsOut {
             }
         };
         let Some(raw_read) = state.io.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the tunnel for the reader");
             return;
         };
         let Some(front_read) = client.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the client for the reader");
             return;
         };
         let Some(front_write) = client.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the client for the writer");
             return;
         };
         let Some(raw_write) = state.io.try_clone().ok() else {
+            eprintln!("shadowtls outbound: cannot duplicate the tunnel for the writer");
             return;
         };
         let version = state.version;
@@ -1238,9 +1242,7 @@ impl ShadowTlsOut {
             (None, None)
         };
         let v2_sum = state.v2_sum;
-        let raw_stop = raw_write.try_clone().ok();
-        let front_stop = front_write.try_clone().ok();
-        let _ = std::thread::Builder::new()
+        let read = std::thread::Builder::new()
             .name("ferrox-shadowtls-read".to_owned())
             .spawn(move || {
                 let mut reader = Reader {
@@ -1259,11 +1261,15 @@ impl ShadowTlsOut {
                 };
                 let mut out = front_read;
                 pump(&mut reader, &mut out);
-                if let Some(stop) = front_stop {
-                    let _ = stop.shutdown(std::net::Shutdown::Write);
-                }
+                let _ = out.shutdown(std::net::Shutdown::Write);
             });
-        let _ = std::thread::Builder::new()
+        if read.is_err() {
+            eprintln!("shadowtls outbound: cannot spawn the reader thread");
+            let _ = state.io.shutdown(std::net::Shutdown::Both);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let write = std::thread::Builder::new()
             .name("ferrox-shadowtls-write".to_owned())
             .spawn(move || {
                 let mut input = front_write;
@@ -1276,10 +1282,13 @@ impl ShadowTlsOut {
                 };
                 pump(&mut input, &mut writer);
                 let _ = writer.flush();
-                if let Some(stop) = raw_stop {
-                    let _ = stop.shutdown(std::net::Shutdown::Write);
-                }
+                let _ = writer.io.shutdown(std::net::Shutdown::Write);
             });
+        if write.is_err() {
+            eprintln!("shadowtls outbound: cannot spawn the writer thread");
+            let _ = state.io.shutdown(std::net::Shutdown::Both);
+            let _ = client.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     fn open(&self, raw: Connection) -> io::Result<TlsState> {
@@ -1382,12 +1391,17 @@ pub(crate) fn serve_inbound(
             let halted = Arc::clone(&halted);
             let route = route.clone();
             let active = Arc::clone(&active);
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("ferrox-shadowtls-in".to_owned())
                 .spawn(move || {
                     let _guard = ActiveGuard(active);
-                    let _ = handle_client(&client, &config, &halted, route.as_ref());
+                    if let Err(error) = handle_client(&client, &config, &halted, route.as_ref()) {
+                        eprintln!("shadowtls inbound: {error}");
+                    }
                 });
+            if spawned.is_err() {
+                eprintln!("shadowtls inbound: cannot spawn a flow thread");
+            }
         }
     });
     true
@@ -1741,7 +1755,7 @@ fn relay_v2(
 ) -> io::Result<Option<Vec<u8>>> {
     let stop = Arc::new(AtomicBool::new(false));
     let snapshots = Arc::new(Mutex::new(Snapshots::default()));
-    spawn_upstream(
+    let upstream_thread = spawn_upstream(
         client,
         upstream,
         Arc::clone(&stop),
@@ -1774,7 +1788,7 @@ fn relay_v2(
                         .filter(|sum| crate::proxy::constant_time_eq(sum.as_slice(), head)),
                 };
                 if matched.is_some() {
-                    stop.store(true, Ordering::SeqCst);
+                    finish_upstream(upstream_thread, &stop, upstream);
                     frame.copy_within(5 + V2_TAG.., 0);
                     frame.truncate(frame.len() - 5 - V2_TAG);
                     return Ok(Some(frame));
@@ -1828,7 +1842,7 @@ fn relay_v3(
     let stop = Arc::new(AtomicBool::new(false));
     let mut write = context(password);
     write.update(&random);
-    spawn_upstream(
+    let upstream_thread = spawn_upstream(
         client,
         upstream,
         Arc::clone(&stop),
@@ -1857,7 +1871,7 @@ fn relay_v3(
             verify.update(&frame[9..]);
             if crate::proxy::constant_time_eq(&tag(&verify)[..TAG], &frame[5..9]) {
                 verify.update(&frame[5..9]);
-                stop.store(true, Ordering::SeqCst);
+                finish_upstream(upstream_thread, &stop, upstream);
                 frame.copy_within(9.., 0);
                 frame.truncate(frame.len() - 9);
                 return Ok((
@@ -1903,10 +1917,10 @@ fn spawn_upstream(
     upstream: &Connection,
     stop: Arc<AtomicBool>,
     mode: Mode,
-) -> io::Result<()> {
+) -> io::Result<std::thread::JoinHandle<()>> {
     let mut reader = upstream.try_clone()?;
     let mut writer = client.try_clone()?;
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("ferrox-shadowtls-handshake".to_owned())
         .spawn(move || {
             if run_upstream(&mut reader, &mut writer, &stop, mode).is_err() {
@@ -1915,7 +1929,14 @@ fn spawn_upstream(
             }
             let _ = writer.flush();
         })?;
-    Ok(())
+    Ok(handle)
+}
+
+/// Stop the handshake relay and join it so no cover frame is written after the authenticated chain takes over.
+fn finish_upstream(handle: std::thread::JoinHandle<()>, stop: &AtomicBool, upstream: &Connection) {
+    stop.store(true, Ordering::SeqCst);
+    let _ = upstream.shutdown(std::net::Shutdown::Both);
+    let _ = handle.join();
 }
 
 fn run_upstream(
@@ -1959,6 +1980,9 @@ fn run_upstream(
                     snap.last = last;
                     snap.current = current;
                 }
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 writer.write_all(&frame)?;
             }
         }
@@ -1991,8 +2015,14 @@ fn run_upstream(
                             .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                             .to_be_bytes(),
                     );
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     writer.write_all(&frame)?;
                 } else {
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     writer.write_all(&frame)?;
                 }
             }
@@ -2097,16 +2127,16 @@ fn serve_inner(
         .clone()
         .unwrap_or_else(|| config.password.clone());
     let random = authorized.server_random;
-    let Some(detour_read) = detour.try_clone().ok() else {
-        return Ok(());
-    };
-    let Some(detour_write) = detour.try_clone().ok() else {
-        return Ok(());
-    };
-    let Some(client_read) = client.try_clone().ok() else {
-        return Ok(());
-    };
-    let Some(client_write) = client.try_clone().ok() else {
+    let duplicated = (
+        detour.try_clone(),
+        detour.try_clone(),
+        client.try_clone(),
+        client.try_clone(),
+    );
+    let (Ok(detour_read), Ok(detour_write), Ok(client_read), Ok(client_write)) = duplicated else {
+        eprintln!("shadowtls inbound: cannot duplicate a socket for the inner relay");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = detour.shutdown(std::net::Shutdown::Both);
         return Ok(());
     };
     let (read_hash, write_hash, ignore) = if version == Version::V3 {
@@ -2131,7 +2161,7 @@ fn serve_inner(
     };
     let first = leftover.unwrap_or_default();
     let _ = upstream.shutdown(std::net::Shutdown::Both);
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-write".to_owned())
         .spawn(move || {
             let mut detour = detour_write;
@@ -2155,7 +2185,7 @@ fn serve_inner(
             pump(&mut reader, &mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
         });
-    let _ = std::thread::Builder::new()
+    let spawned_read = std::thread::Builder::new()
         .name("ferrox-shadowtls-inner-read".to_owned())
         .spawn(move || {
             let mut source = detour_read;
@@ -2170,6 +2200,11 @@ fn serve_inner(
             let _ = writer.flush();
             let _ = writer.io.shutdown(std::net::Shutdown::Write);
         });
+    if spawned.is_err() || spawned_read.is_err() {
+        eprintln!("shadowtls inbound: cannot spawn an inner relay thread");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = detour.shutdown(std::net::Shutdown::Both);
+    }
     Ok(())
 }
 
