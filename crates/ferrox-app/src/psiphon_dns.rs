@@ -1127,8 +1127,7 @@ fn fronting_drop_hijacked(
         return Ok(resolved);
     }
     let alternate = resolve_with_mode(config, host, port, deadline, Some(true))
-        .map(|addrs| crate::proxy::with_system_fallback(host, port, addrs))
-        .unwrap_or_default();
+        .map_or_default(|addrs| crate::proxy::with_system_fallback(host, port, addrs));
     fronting_global_only(alternate).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -2455,9 +2454,9 @@ mod tests {
         assert_eq!(
             super::fronting_global_only(vec![
                 "10.10.34.36:443".parse().expect("address"),
-                "23.215.0.206:443".parse().expect("address"),
+                "192.0.2.9:443".parse().expect("address"),
             ]),
-            Some(vec!["23.215.0.206:443".parse().expect("address")])
+            Some(vec!["192.0.2.9:443".parse().expect("address")])
         );
     }
 
@@ -2471,7 +2470,7 @@ mod tests {
                 .expect("ip dial"),
             private
         );
-        let global = vec!["23.215.0.206:443".parse().expect("address")];
+        let global = vec!["192.0.2.9:443".parse().expect("address")];
         assert_eq!(
             super::fronting_drop_hijacked(&config, "front.example", 443, global.clone(), None)
                 .expect("global answer"),
