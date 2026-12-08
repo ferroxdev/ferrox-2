@@ -67,6 +67,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/aether.tgz" --strip-components=1 -C upstream/aether
           (cd upstream/aether/aether && env -u CARGO_ENCODED_RUSTFLAGS cargo build --locked --release --bin aether)
       - name: registration, same-key local and Cloudflare runs
+        if: ${{ inputs.profile != true }}
         env:
           WARP_MASQUE_EDGE: ${{ inputs.edge }}
           WARP_PARITY_URL: ${{ inputs.target_url }}
