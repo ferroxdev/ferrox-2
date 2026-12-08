@@ -228,7 +228,7 @@ fn random_profile() -> &'static Profile {
     })
 }
 
-/// Entropy when the OS source fails: a fresh RandomState hash, never the constant that would pin one profile forever.
+/// Entropy when the OS source fails: a fresh `RandomState` hash, never the constant that would pin one profile forever.
 fn fallback_seed() -> [u8; 8] {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();

@@ -1289,6 +1289,7 @@ impl MeekHttp {
         }
         let poll = body.is_empty();
         let mut sender = self.request_padding.take();
+        let padded_on = sender.is_some();
         let result = (|| -> Result<usize, String> {
             let body = match sender.as_mut() {
                 Some(sender) => sender.padded(body)?,
@@ -1307,7 +1308,7 @@ impl MeekHttp {
                         let retry = !self.preconnected
                             && sink.written == 0
                             && attempts < MAX_REQUEST_RETRIES
-                            && sender.is_none()
+                            && !padded_on
                             && (poll || failure.rejected || self.stream.is_none());
                         self.stream = None;
                         if !retry {
@@ -1679,13 +1680,18 @@ impl MeekHttp {
         let timeout = self.budget()?;
         if let Some(MeekStream::H3(h3)) = self.stream.as_mut() {
             headers.retain(|(name, _)| !is_hop_by_hop(name));
-            for (name, _) in &mut headers {
-                name.make_ascii_lowercase();
-            }
+            let lowered: Vec<(String, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+                .collect();
+            let lowered_refs: Vec<(&str, &str)> = lowered
+                .iter()
+                .map(|(name, value)| (name.as_str(), *value))
+                .collect();
             let reply = h3.round_trip(
                 host,
                 self.path,
-                &headers,
+                &lowered_refs,
                 body,
                 timeout,
                 h3_read_chunk(self.limit_buffer_sizes),
