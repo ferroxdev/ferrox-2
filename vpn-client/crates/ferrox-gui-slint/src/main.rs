@@ -801,7 +801,6 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let h = handle.clone();
     let settings = state.settings.clone();
     ui.on_save_dns(move |form| {
-        let previous = settings.lock().expect("settings lock").dns.clone();
         let dns = DnsSettings {
             servers: split_list(form.servers.as_str()),
             doh_servers: split_list(form.doh.as_str()),
@@ -809,7 +808,8 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             fake_dns: form.fake_dns,
             cache: form.cache,
             split: form.split,
-            ..previous
+            tun_dns_hijack: form.tun_hijack,
+            tun_dns_hijack_address: form.tun_hijack_address.to_string(),
         };
         settings.lock().expect("settings lock").dns = dns.clone();
         h.post(Command::SetDns(dns));
@@ -1311,6 +1311,8 @@ fn apply_settings(ui: &AppWindow, settings: &Settings) {
     ui.set_dns_fake(settings.dns.fake_dns);
     ui.set_dns_cache(settings.dns.cache);
     ui.set_dns_split(settings.dns.split);
+    ui.set_dns_tun_hijack(settings.dns.tun_dns_hijack);
+    ui.set_dns_tun_hijack_address(settings.dns.tun_dns_hijack_address.clone().into());
     let rows: Vec<RouteRow> = settings
         .routing
         .iter()

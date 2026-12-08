@@ -96,6 +96,8 @@ export struct DnsForm {
     fake-dns: bool,
     cache: bool,
     split: bool,
+    tun-hijack: bool,
+    tun-hijack-address: string,
 }
 
 export struct RouteForm {
@@ -702,6 +704,8 @@ export component AppWindow inherits Window {
     in-out property <bool> dns-fake: false;
     in-out property <bool> dns-cache: true;
     in-out property <bool> dns-split: false;
+    in-out property <bool> dns-tun-hijack: false;
+    in-out property <string> dns-tun-hijack-address: "1.1.1.1";
 
     in-out property <int> route-kind: 0;
     in-out property <string> route-value: "";
@@ -1608,7 +1612,7 @@ export component AppWindow inherits Window {
                         Text { text: "How the local front resolves names before dialing."; color: Theme.muted; font-size: 11px; }
                     }
                     Rectangle { horizontal-stretch: 1; background: transparent; }
-                    PrimaryButton { text: "Save DNS"; icon: Icons.check; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split }); } }
+                    PrimaryButton { text: "Save DNS"; icon: Icons.check; clicked => { root.save-dns({ servers: root.dns-servers, doh: root.dns-doh, dot: root.dns-dot, fake-dns: root.dns-fake, cache: root.dns-cache, split: root.dns-split, tun-hijack: root.dns-tun-hijack, tun-hijack-address: root.dns-tun-hijack-address }); } }
                 }
                 Card {
                     height: 312px; vertical-stretch: 0;
@@ -1643,6 +1647,8 @@ export component AppWindow inherits Window {
                             Toggle { text: "Fake DNS"; checked <=> root.dns-fake; }
                             Toggle { text: "Cache responses"; checked <=> root.dns-cache; }
                             Toggle { text: "Split DNS"; checked <=> root.dns-split; }
+                            Toggle { text: "Hijack TUN DNS"; checked <=> root.dns-tun-hijack; }
+                            LineEdit { height: 32px; vertical-stretch: 0; text <=> root.dns-tun-hijack-address; placeholder-text: "1.1.1.1"; enabled: root.dns-tun-hijack; }
                             Rectangle { vertical-stretch: 1; background: transparent; }
                             Text { text: "DoH and DoT take priority when both are set."; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
                         }
