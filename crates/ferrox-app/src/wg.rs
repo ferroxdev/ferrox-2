@@ -2189,7 +2189,7 @@ fn receive_datagram_owned(
 /// a backlog on the stack's channel cannot leave a burst wider than a peer's
 /// receive queue.
 const RX_BURST: usize = 256;
-const TX_DRAIN: usize = 128;
+const TX_DRAIN: usize = 1024;
 
 #[cfg(target_os = "linux")]
 const RX_BATCH: usize = 64;
