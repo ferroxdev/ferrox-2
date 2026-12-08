@@ -867,6 +867,7 @@ pub(crate) struct Pacer {
 }
 
 impl Pacer {
+    #[allow(clippy::cast_precision_loss)]
     fn new(rate_bps: u64) -> Self {
         Self {
             rate: rate_bps as f64,
@@ -876,6 +877,7 @@ impl Pacer {
     }
 
     /// Charge one read of `n` bytes; `Some(deficit)` is how long to wait before the next read may proceed.
+    #[allow(clippy::cast_precision_loss)]
     fn charge(&mut self, n: usize) -> Option<Duration> {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
@@ -2841,7 +2843,7 @@ fn relay_datagrams(
                     continue;
                 }
                 if inbound.plan.as_ref().is_some_and(|plan| {
-                    asked_of(&message.address).is_some_and(|asked| {
+                    asked_of(message.address.as_str()).is_some_and(|asked| {
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 }) {
@@ -2862,7 +2864,7 @@ fn relay_datagrams(
         match whole {
             Ok(Some((address, payload))) => {
                 let blocked = inbound.plan.as_ref().is_some_and(|plan| {
-                    asked_of(&address).is_some_and(|asked| {
+                    asked_of(address.as_str()).is_some_and(|asked| {
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 });

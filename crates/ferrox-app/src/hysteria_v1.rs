@@ -1887,6 +1887,7 @@ pub(crate) fn serve_bound(
     serve_socket(sock, local, auths, identity, serve, config, ready, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_socket(
     sock: UdpSocket,
     local: SocketAddr,

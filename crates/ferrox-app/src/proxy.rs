@@ -19147,7 +19147,7 @@ fn serve_vless_kcp(
 fn serve_hysteria_flow(
     mut flow: crate::hysteria::Flow,
     freedom: bool,
-    plan: Option<Arc<RoutePlan>>,
+    plan: Option<&Arc<RoutePlan>>,
 ) {
     let _jobs = RelayJobsGuard::new();
     if !freedom {
@@ -19169,7 +19169,7 @@ fn serve_hysteria_flow(
         flow.close();
         return;
     };
-    if let Some(plan) = &plan {
+    if let Some(plan) = plan {
         let asked = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => Destination::Address(std::net::SocketAddr::new(ip, port)),
             Err(_) => Destination::Name(host.to_owned(), port),
@@ -19271,7 +19271,7 @@ fn serve_hysteria_inbound(
         .unwrap_or(ferrox_core::hysteria::Congestion::Bbr);
     let loop_plan = plan.clone();
     let serve: crate::hysteria::Serve = Arc::new(move |flow| {
-        serve_hysteria_flow(flow, freedom, plan.clone());
+        serve_hysteria_flow(flow, freedom, plan.as_ref());
     });
     let masq = crate::config::masquerade_from_stream(Some(stream));
     let realm = match crate::config::hysteria_realm_for_stream(Some(stream), hy) {
@@ -19346,7 +19346,7 @@ fn serve_hysteria_v1_inbound(
     let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
     let loop_plan = plan.clone();
     let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
-        serve_hysteria_v1_flow(flow, &host, port, freedom, plan.clone());
+        serve_hysteria_v1_flow(flow, &host, port, freedom, plan.as_ref());
     });
     thread::spawn(move || {
         crate::hysteria_v1::serve_loop(
@@ -19361,12 +19361,12 @@ fn serve_hysteria_v1_flow(
     host: &str,
     port: u16,
     freedom: bool,
-    plan: Option<Arc<RoutePlan>>,
+    plan: Option<&Arc<RoutePlan>>,
 ) {
     if !freedom {
         return;
     }
-    if let Some(plan) = &plan {
+    if let Some(plan) = plan {
         let asked = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => Destination::Address(std::net::SocketAddr::new(ip, port)),
             Err(_) => Destination::Name(host.to_owned(), port),

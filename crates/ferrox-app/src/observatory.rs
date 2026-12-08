@@ -1037,10 +1037,10 @@ mod tests {
 
     #[test]
     fn an_unbuildable_tag_does_not_starve_the_probe_cap() {
-        let mut text =
-            String::from(r#"{"outbounds":[{"tag":"p00","protocol":"no-such-protocol"}]"#);
+        let mut text = String::from(r#"{"outbounds":[{"tag":"p00","protocol":"no-such-protocol"}"#);
         for index in 1..=64u16 {
-            text.push_str(&format!(r#",{{"tag":"p{index:02}","protocol":"freedom"}}"#));
+            use std::fmt::Write as _;
+            let _ = write!(text, r#",{{"tag":"p{index:02}","protocol":"freedom"}}"#);
         }
         text.push_str("]}");
         let root = crate::json::parse(&text).expect("parses");
