@@ -789,7 +789,10 @@ mod math_order6_cost {
 
     fn old_key(server: &str, name: &str, options: Option<&SocketOptions>) -> String {
         match options {
-            Some(options) => format!("{server}|{name}|{}", options.cache_key()),
+            Some(options) => {
+                let options = format!("{options:?}");
+                format!("{server}|{name}|{options}")
+            }
             None => format!("{server}|{name}"),
         }
     }

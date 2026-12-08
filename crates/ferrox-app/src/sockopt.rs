@@ -779,11 +779,6 @@ impl SocketOptions {
         crate::address_port::replace(self.address_port, host, port)
     }
 
-    /// The DNS cache key differs whenever an option that changes the query socket differs.
-    pub(crate) fn cache_key(&self) -> String {
-        format!("{self:?}")
-    }
-
     /// The outbound a `streamSettings.sockopt.dialerProxy` names, or `None` for a direct dial.
     pub(crate) fn dialer_proxy(&self) -> Option<&str> {
         self.dialer_proxy.as_deref()
