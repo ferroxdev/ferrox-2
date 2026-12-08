@@ -664,12 +664,22 @@ fn serve_http(
     });
     let (target, path, authority) = if let Some(rest) = uri.strip_prefix("http://") {
         match rest.split_once('/') {
-            Some((authority, path)) => (
-                parse_authority(authority)?,
-                format!("/{path}"),
-                authority.to_owned(),
-            ),
-            None => (parse_authority(rest)?, "/".to_owned(), rest.to_owned()),
+            Some((authority, path)) => {
+                let authority = authority_host(authority);
+                (
+                    parse_authority(authority)?,
+                    format!("/{path}"),
+                    authority.to_owned(),
+                )
+            }
+            None => {
+                let authority = authority_host(rest);
+                (
+                    parse_authority(authority)?,
+                    "/".to_owned(),
+                    authority.to_owned(),
+                )
+            }
         }
     } else {
         let authority = host_header.ok_or_else(|| {
@@ -678,7 +688,7 @@ fn serve_http(
                 "no Host header and no absolute URI",
             )
         })?;
-        let target = parse_authority(&authority)?;
+        let target = parse_authority(authority_host(&authority))?;
         (target, uri.to_owned(), authority)
     };
     let mut upstream = socks_connect(upstream_port, &target)?;
@@ -710,6 +720,13 @@ fn serve_http(
         upstream.write_all(&extra)?;
     }
     relay(client, upstream, target.label(), meter)
+}
+
+/// The authority without any userinfo: the host a request is for never carries credentials.
+fn authority_host(authority: &str) -> &str {
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 fn parse_authority(text: &str) -> io::Result<Target> {
@@ -985,6 +1002,102 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK"),
             "the client receives the target's answer, not its own request: {response:?}"
+        );
+    }
+
+    #[test]
+    fn an_absolute_form_get_without_a_host_header_gets_a_clean_synthesized_one() {
+        let echo = TcpListener::bind(("127.0.0.1", 0)).expect("echo");
+        let echo_port = echo.local_addr().expect("addr").port();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = echo.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !captured.windows(4).any(|window| window == b"\r\n\r\n")
+                    && captured.len() < 8192
+                {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => captured.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let _ = seen_tx.send(captured);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).expect("upstream");
+        let upstream_port = upstream.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut greeting = [0u8; 2];
+                let _ = stream.read_exact(&mut greeting);
+                let mut methods = vec![0u8; greeting[1] as usize];
+                let _ = stream.read_exact(&mut methods);
+                let _ = stream.write_all(&[5, 0]);
+                let mut head = [0u8; 4];
+                let _ = stream.read_exact(&mut head);
+                let mut skip = [0u8; 4 + 2];
+                let _ = stream.read_exact(&mut skip);
+                let _ = stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                let mut target = TcpStream::connect(("127.0.0.1", echo_port)).expect("echo");
+                let mut target_read = target.try_clone().expect("target clone");
+                let mut stream_write = stream.try_clone().expect("stream clone");
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut target_read, &mut stream_write);
+                });
+                let _ = std::io::copy(&mut stream, &mut target);
+            }
+        });
+
+        let front = Front::start(
+            Listeners {
+                socks: Some(0),
+                http: Some(0),
+                mixed: Some(0),
+            },
+            false,
+            upstream_port,
+            None,
+        )
+        .expect("front");
+        let mut client = TcpStream::connect(("127.0.0.1", front.http_port())).expect("client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        client
+            .write_all(
+                format!(
+                    "GET http://user:pass@127.0.0.1:{echo_port}/second HTTP/1.1\r\n\
+                     X-Custom: yes\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("request");
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response);
+        let captured = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the target saw a request");
+        let captured = String::from_utf8_lossy(&captured).into_owned();
+        assert!(
+            captured.starts_with("GET /second HTTP/1.1\r\n"),
+            "origin-form request line: {captured:?}"
+        );
+        assert!(
+            captured.contains(&format!("Host: 127.0.0.1:{echo_port}\r\n")),
+            "the synthesized Host is the bare authority: {captured:?}"
+        );
+        assert!(
+            !captured.contains("pass@") && !captured.contains("user:"),
+            "URI userinfo never reaches the target: {captured:?}"
+        );
+        assert!(
+            captured.contains("X-Custom: yes"),
+            "the one sent header survives: {captured:?}"
         );
     }
 
