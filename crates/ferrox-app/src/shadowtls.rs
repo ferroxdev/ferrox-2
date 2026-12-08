@@ -553,7 +553,6 @@ struct Writer {
     version: Version,
     write: Option<Hmac>,
     v2_sum: Option<[u8; V2_TAG]>,
-    pending: Vec<u8>,
     scratch: Vec<u8>,
 }
 
@@ -610,45 +609,18 @@ impl Writer {
             }
         }
     }
-
-    fn drain(&mut self, finish: bool) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            let mut result = Ok(());
-            for chunk in pending.chunks(MAX_PLAIN) {
-                if let Err(error) = self.write_record(chunk) {
-                    result = Err(error);
-                    break;
-                }
-            }
-            self.pending = pending;
-            self.pending.clear();
-            result?;
-        }
-        if finish {
-            self.io.flush()?;
-        }
-        Ok(())
-    }
 }
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.pending.is_empty() && buf.len() >= MAX_PLAIN {
-            for chunk in buf.chunks(MAX_PLAIN) {
-                self.write_record(chunk)?;
-            }
-        } else {
-            self.pending.extend_from_slice(buf);
-            if self.pending.len() >= MAX_PLAIN {
-                self.drain(false)?;
-            }
+        for chunk in buf.chunks(MAX_PLAIN) {
+            self.write_record(chunk)?;
         }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.drain(true)
+        self.io.flush()
     }
 }
 
@@ -1284,7 +1256,6 @@ impl ShadowTlsOut {
                     version,
                     write: write_hash,
                     v2_sum,
-                    pending: Vec::new(),
                     scratch: Vec::new(),
                 };
                 pump(&mut input, &mut writer);
@@ -1951,6 +1922,7 @@ fn run_upstream(
                 match read_frame_into(reader, &mut frame) {
                     Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
+                    Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
                     Err(error) => return Err(error),
                 }
                 if has_content {
@@ -1984,6 +1956,7 @@ fn run_upstream(
                 match read_frame_into(reader, &mut frame) {
                     Ok(()) => {}
                     Err(error) if is_timeout(&error) => continue,
+                    Err(_) if stop.load(Ordering::SeqCst) => return Ok(()),
                     Err(error) => return Err(error),
                 }
                 if frame[0] == 23 {
@@ -2160,7 +2133,6 @@ fn serve_inner(
                 version,
                 write: write_hash,
                 v2_sum: None,
-                pending: Vec::new(),
                 scratch: Vec::new(),
             };
             pump(&mut source, &mut writer);
@@ -2245,7 +2217,6 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: Some(sum),
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(b"hello").unwrap();
@@ -2301,7 +2272,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(b"world").unwrap();
@@ -2340,7 +2310,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(b"first").unwrap();
@@ -2384,7 +2353,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer
@@ -2430,7 +2398,6 @@ mod tests {
             version: Version::V3,
             write: Some(write),
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(payload).unwrap();
@@ -2665,14 +2632,12 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         let ((), counts) =
             ferrox_core::alloc_count::measure(|| writer.write_all(&payload).unwrap());
         assert_eq!(counts.allocs, 0, "a full record copies the payload");
         assert_eq!(writer.scratch.capacity(), 0);
-        assert_eq!(writer.pending.capacity(), 0);
     }
 
     #[test]
@@ -2683,7 +2648,6 @@ mod tests {
             version: Version::V2,
             write: None,
             v2_sum: None,
-            pending: Vec::new(),
             scratch: Vec::new(),
         };
         writer.write_all(&vec![0x5a; MAX_PLAIN + 1]).unwrap();
