@@ -12,7 +12,7 @@
 # against 0.58x on 83d7235f, the two cells landing on different hosts, so it is filed here rather
 # than as a reproducible cost gap.
 # A full-tier CI run (59e18793) cleared up-1 (client 1.24x, server 1.03x), so its line is gone.
-masque-down-8|server|0.15|861
+masque-down-8|server|0.26|861
 # The WARP server leg's xray client is bimodal on arm: 69/74/74/75/192 MiB/s in one CI run and
 # 74/189/190/192/194 in another, against a ferrox server that held 208-213. The writer's own
 # evidence is the 1.03x median when the client does not collapse; the cell median is the client's.
@@ -146,6 +146,14 @@ shadowsocks2022-kcp-down-8|server-threads|1.20|696
 # The Hysteria relay peaks 11-18 threads against the reference's 10-11 across runs; file the worst pairing.
 trojan-hysteria-down-8|server-threads|1.64|696
 
+# The ~360 MiB/s server legs (trojan/vmess/ss httpupgrade, ws, tls-raw, reality-raw) were swept on
+# CI with eight ferrox-side variants — splice, copy lanes, blocking relay, queued read-ahead,
+# 4 MiB socket buffers, TCP_MAXSEG (accepted and listener), 4 splice workers, 64 splice rounds,
+# spin-poll, QUICKACK — all read 271-366 MiB/s under the xray client while trojan-raw reads 809 and
+# ferrox-to-ferrox reads 3300. ss -tinp on the ferrox server during the cell: peer window stuck at
+# ~57 KiB (median), cwnd stuck at 10, rwnd_limited 100%; the xray server's sockets reach window
+# 318 KiB median and cwnd 65. The cap is the client's rcvbuf autotune fixed point against our
+# delivery cadence, not the relay shape; reopen with a delivery-pattern lever that grows the window.
 # A full-tier CI run (linux-aarch64, 5 repeats): server legs newly below 0.90 and the REALITY upload client.
 shadowsocks-tls-httpupgrade-down-8|server|0.77|1208
 shadowsocks-tls-httpupgrade-ed-down-8|server|0.74|1208
