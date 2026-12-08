@@ -214,6 +214,7 @@ impl TokenFile {
                 }
                 ancestor = current.parent();
             }
+            #[cfg(unix)]
             let existed = dir.exists();
             let _ = std::fs::create_dir_all(dir);
             #[cfg(unix)]

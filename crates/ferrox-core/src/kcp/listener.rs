@@ -813,7 +813,7 @@ impl Listener {
                 .inner
                 .ready_cv
                 .wait(ready)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -853,7 +853,7 @@ impl Listener {
                 .inner
                 .close_cv
                 .wait(closed)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         drop(closed);
         let mut done = self
@@ -866,7 +866,7 @@ impl Listener {
                 .inner
                 .feed_cv
                 .wait(done)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
