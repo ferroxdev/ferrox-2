@@ -969,6 +969,7 @@ PY
     perf_pid=""
     client_perf_pid=""
     client_strace_pid=""
+    ss_pid=""
     profiling=""
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
@@ -976,6 +977,8 @@ PY
       perf record -F 997 -g --call-graph fp -p "$server_pid" \
         -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
       perf_pid=$!
+      (while true; do ss -tinp 2>/dev/null | grep -E "State|pid=$server_pid," ; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
+      ss_pid=$!
       sleep 1
     fi
     vendor="$cpu_class"
@@ -1040,6 +1043,10 @@ PY
     if [[ -n "$client_strace_pid" ]]; then
       kill -INT "$client_strace_pid" 2>/dev/null || true
       wait "$client_strace_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$ss_pid" ]]; then
+      kill "$ss_pid" 2>/dev/null || true
+      wait "$ss_pid" 2>/dev/null || true
     fi
     matrix_stop_server
     {
