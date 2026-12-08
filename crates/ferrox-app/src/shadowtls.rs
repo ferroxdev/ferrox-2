@@ -554,19 +554,19 @@ struct Writer {
 }
 
 impl Writer {
-    fn write_parts(&mut self, header: &[u8; 5], tag: &[u8], body: &[u8]) -> io::Result<()> {
+    fn write_parts(&mut self, header: [u8; 5], tag: &[u8], body: &[u8]) -> io::Result<()> {
         if self.io.has_mask() {
             let mut out = std::mem::take(&mut self.scratch);
             out.clear();
             out.reserve(header.len() + tag.len() + body.len());
-            out.extend_from_slice(header);
+            out.extend_from_slice(&header);
             out.extend_from_slice(tag);
             out.extend_from_slice(body);
             let result = self.io.write_all(&out);
             self.scratch = out;
             result
         } else {
-            let mut parts = [IoSlice::new(header), IoSlice::new(tag), IoSlice::new(body)];
+            let mut parts = [IoSlice::new(&header), IoSlice::new(tag), IoSlice::new(body)];
             write_vectored_all(&mut self.io, &mut parts)
         }
     }
@@ -584,7 +584,7 @@ impl Writer {
                         .to_be_bytes(),
                 );
                 let prefix = prefix.as_ref().map_or(&[][..], |sum| &sum[..]);
-                self.write_parts(&header, prefix, chunks)
+                self.write_parts(header, prefix, chunks)
             }
             Version::V3 => {
                 let mut hash = self
@@ -602,7 +602,7 @@ impl Writer {
                         .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                         .to_be_bytes(),
                 );
-                self.write_parts(&header, &sum[..TAG], chunks)
+                self.write_parts(header, &sum[..TAG], chunks)
             }
         }
     }
