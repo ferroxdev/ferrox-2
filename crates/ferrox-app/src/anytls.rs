@@ -1369,6 +1369,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<AnyTlsOut>, String> {
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn serve_inbound(
     address: &str,
     inbound: &Json,
