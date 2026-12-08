@@ -449,9 +449,9 @@ struct Reader {
     version: Version,
     read: Option<Hmac>,
     ignore: Option<Hmac>,
-    pending: Vec<u8>,
     frame: Vec<u8>,
     at: usize,
+    pending_end: usize,
 }
 
 impl Read for Reader {
@@ -459,9 +459,9 @@ impl Read for Reader {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.at < self.pending.len() {
-            let take = buf.len().min(self.pending.len() - self.at);
-            buf[..take].copy_from_slice(&self.pending[self.at..self.at + take]);
+        if self.at < self.pending_end {
+            let take = buf.len().min(self.pending_end - self.at);
+            buf[..take].copy_from_slice(&self.frame[self.at..self.at + take]);
             self.at += take;
             return Ok(take);
         }
@@ -470,6 +470,8 @@ impl Read for Reader {
                 Version::V1 => return self.io.read(buf),
                 Version::V2 => {
                     read_frame_into(&mut self.io, &mut self.frame)?;
+                    self.at = 0;
+                    self.pending_end = 0;
                     let frame = &self.frame;
                     if frame[0] != 23 {
                         return Err(io::Error::other(format!(
@@ -480,8 +482,8 @@ impl Read for Reader {
                     let take = buf.len().min(frame.len() - 5);
                     buf[..take].copy_from_slice(&frame[5..5 + take]);
                     if take < frame.len() - 5 {
-                        stash(&mut self.pending, &frame[5 + take..]);
-                        self.at = 0;
+                        self.at = 5 + take;
+                        self.pending_end = frame.len();
                     }
                     return Ok(take);
                 }
@@ -490,6 +492,8 @@ impl Read for Reader {
                         send_alert(&mut self.io);
                         return Err(error);
                     }
+                    self.at = 0;
+                    self.pending_end = 0;
                     let frame = &self.frame;
                     match frame[0] {
                         21 => return Err(io::Error::other("shadowtls v3: remote alert")),
@@ -525,8 +529,8 @@ impl Read for Reader {
                             let take = buf.len().min(frame.len() - 9);
                             buf[..take].copy_from_slice(&frame[9..9 + take]);
                             if take < frame.len() - 9 {
-                                stash(&mut self.pending, &frame[9 + take..]);
-                                self.at = 0;
+                                self.at = 9 + take;
+                                self.pending_end = frame.len();
                             }
                             return Ok(take);
                         }
@@ -542,11 +546,6 @@ impl Read for Reader {
             }
         }
     }
-}
-
-fn stash(pending: &mut Vec<u8>, data: &[u8]) {
-    pending.clear();
-    pending.extend_from_slice(data);
 }
 
 struct Writer {
@@ -1266,9 +1265,9 @@ impl ShadowTlsOut {
                     version,
                     read: read_hash,
                     ignore: read_ignore,
-                    pending: Vec::new(),
                     frame: Vec::new(),
                     at: 0,
+                    pending_end: 0,
                 };
                 let mut out = front_read;
                 pump(&mut reader, &mut out);
@@ -2145,9 +2144,9 @@ fn serve_inner(
                 version,
                 read: read_hash,
                 ignore,
-                pending: Vec::new(),
                 frame: Vec::new(),
                 at: 0,
+                pending_end: 0,
             };
             pump(&mut reader, &mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
@@ -2319,9 +2318,9 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2360,9 +2359,9 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2405,14 +2404,64 @@ mod tests {
             version: Version::V3,
             read: Some(read),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
         };
         let mut got = [0u8; 8];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"a payloa");
         let mut rest = vec![0u8; b"d split across two reads".len()];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(rest, b"d split across two reads");
+    }
+
+    #[test]
+    fn a_partial_read_keeps_the_frame_instead_of_copying_it() {
+        let password = "secret";
+        let random = [7u8; 32];
+        let payload = b"a payload split across two reads";
+        let mut write = context(password);
+        write.update(&random);
+        write.update(b"S");
+        let (client, server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V3,
+            write: Some(write),
+            v2_sum: None,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+        };
+        writer.write_all(payload).unwrap();
+        writer.flush().unwrap();
+        let mut read = context(password);
+        read.update(&random);
+        read.update(b"S");
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V3,
+            read: Some(read),
+            ignore: None,
+            frame: Vec::with_capacity(9 + payload.len() + TAG),
+            at: 0,
+            pending_end: 0,
+        };
+        let capacity = reader.frame.capacity();
+        let pointer = reader.frame.as_ptr();
+        let mut first = [0u8; 8];
+        let (read, counts) = ferrox_core::alloc_count::measure(|| reader.read(&mut first).unwrap());
+        assert_eq!(read, first.len());
+        assert_eq!(counts.allocs, 0, "a partial record copies its remainder");
+        assert_eq!(&first, b"a payloa");
+        assert_eq!(reader.frame.capacity(), capacity);
+        assert_eq!(reader.frame.as_ptr(), pointer);
+        assert_eq!(reader.pending_end, reader.frame.len());
+        let mut rest = vec![0u8; payload.len() - first.len()];
         reader.read_exact(&mut rest).unwrap();
         assert_eq!(rest, b"d split across two reads");
     }
@@ -2530,9 +2579,9 @@ mod tests {
             version: Version::V3,
             read: Some(context("secret")),
             ignore: None,
-            pending: Vec::new(),
             frame: Vec::new(),
             at: 0,
+            pending_end: 0,
         };
         let mut got = [0u8; 1];
         reader.read_exact(&mut got).unwrap();
@@ -2863,44 +2912,3 @@ mod math_order3_cost {
     }
 }
 
-#[cfg(test)]
-mod math_order6_cost {
-    use super::stash;
-
-    fn old_stash(pending: &mut Vec<u8>, data: &[u8]) {
-        *pending = data.to_vec();
-    }
-
-    #[inline(never)]
-    fn stash_old(data: &[u8], rounds: usize) -> usize {
-        let mut pending = Vec::with_capacity(512);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            old_stash(&mut pending, std::hint::black_box(data));
-            total = total.wrapping_add(pending.len());
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn stash_fast(data: &[u8], rounds: usize) -> usize {
-        let mut pending = Vec::with_capacity(512);
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            stash(&mut pending, std::hint::black_box(data));
-            total = total.wrapping_add(pending.len());
-        }
-        total
-    }
-
-    #[test]
-    fn the_partial_record_reuses_its_staging_vector() {
-        let data = vec![0xa5u8; 777];
-        let mut old = Vec::with_capacity(1024);
-        let mut fast = Vec::with_capacity(1024);
-        old_stash(&mut old, &data);
-        stash(&mut fast, &data);
-        assert_eq!(fast, old);
-        assert_eq!(stash_fast(&data, 64), stash_old(&data, 64));
-    }
-}
