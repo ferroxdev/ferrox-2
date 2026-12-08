@@ -1253,7 +1253,7 @@ fn relay_datagrams(
                             Ok(ip) => crate::proxy::Destination::Address(
                                 std::net::SocketAddr::new(ip, port),
                             ),
-                            Err(_) => crate::proxy::Destination::Name(host.clone(), port),
+                            Err(_) => crate::proxy::Destination::Name(host.to_owned(), port),
                         };
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     });
@@ -1866,7 +1866,7 @@ pub(crate) fn serve_loop(
         return;
     };
     let local = sock.local_addr().unwrap_or(bound);
-    serve_socket(sock, local, auths, identity, serve, config, None);
+    serve_socket(sock, local, auths, identity, serve, config, None, plan);
 }
 
 /// Serve a socket the caller already bound, so a test can name the port before the worker starts and
@@ -1883,7 +1883,7 @@ pub(crate) fn serve_bound(
     let Ok(local) = sock.local_addr() else {
         return;
     };
-    serve_socket(sock, local, auths, identity, serve, config, ready);
+    serve_socket(sock, local, auths, identity, serve, config, ready, None);
 }
 
 fn serve_socket(
@@ -1894,6 +1894,7 @@ fn serve_socket(
     serve: &Serve,
     config: &ferrox_core::hysteria::Config,
     ready: Option<&dyn Fn()>,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
     let Some(mut template) = server_config(identity, config.cc, config.quic.as_ref()) else {
         eprintln!("hysteria v1 inbound on {local} cannot build its quic tls: serves nothing");
@@ -2584,6 +2585,7 @@ mod tests {
                     ..ferrox_core::hysteria::Config::default()
                 },
                 false,
+                None,
             );
         });
 

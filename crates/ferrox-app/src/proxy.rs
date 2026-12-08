@@ -2221,6 +2221,7 @@ fn serve_hysteria_thread(
             quic.as_ref(),
             realm.as_deref(),
             cancel.as_ref(),
+            None,
         );
         if let Some(stop) = worker_stop {
             stop.mark_closed();
@@ -19268,6 +19269,7 @@ fn serve_hysteria_inbound(
         .as_ref()
         .and_then(|params| params.cc)
         .unwrap_or(ferrox_core::hysteria::Congestion::Bbr);
+    let loop_plan = plan.clone();
     let serve: crate::hysteria::Serve = Arc::new(move |flow| {
         serve_hysteria_flow(flow, freedom, plan.clone());
     });
@@ -19280,7 +19282,6 @@ fn serve_hysteria_inbound(
         }
     };
     let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
-    let loop_plan = plan.clone();
     thread::spawn(move || {
         crate::hysteria::serve_loop(
             &owned,
@@ -21610,6 +21611,7 @@ fn serve_vmess_hysteria_inbound(
             config.quic.as_ref(),
             config.realm.as_deref(),
             cancel.as_ref(),
+            None,
         );
         if let Some(stop) = worker_stop {
             stop.mark_closed();
@@ -82693,6 +82695,7 @@ mod tests {
                 &masq,
                 &serve,
                 std::time::Duration::from_secs(60),
+                None,
                 None,
                 None,
                 None,
