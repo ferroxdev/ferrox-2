@@ -1783,7 +1783,13 @@ fn url_label(url: &str) -> String {
 
 fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, String> {
     let label = url_label(&subscription.url);
-    let scrub = |error: String| error.replace(&subscription.url, &label);
+    let scrub = |error: String| {
+        if subscription.url.is_empty() {
+            error
+        } else {
+            error.replace(&subscription.url, &label)
+        }
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
