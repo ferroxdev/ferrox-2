@@ -261,26 +261,68 @@ fn expvar_rows(out: &mut String, snapshot: &stats::Snapshot) -> bool {
     let mut any = false;
     for (tag, traffic) in &snapshot.inbound {
         if traffic.uplink_registered {
-            expvar_traffic_row(out, &mut any, "inbound", tag, "uplink", traffic.uplink);
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "inbound",
+                tag,
+                ">>>traffic>>>uplink",
+                traffic.uplink,
+            );
         }
         if traffic.downlink_registered {
-            expvar_traffic_row(out, &mut any, "inbound", tag, "downlink", traffic.downlink);
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "inbound",
+                tag,
+                ">>>traffic>>>downlink",
+                traffic.downlink,
+            );
         }
     }
     for (tag, traffic) in &snapshot.outbound {
         if traffic.uplink_registered {
-            expvar_traffic_row(out, &mut any, "outbound", tag, "uplink", traffic.uplink);
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "outbound",
+                tag,
+                ">>>traffic>>>uplink",
+                traffic.uplink,
+            );
         }
         if traffic.downlink_registered {
-            expvar_traffic_row(out, &mut any, "outbound", tag, "downlink", traffic.downlink);
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "outbound",
+                tag,
+                ">>>traffic>>>downlink",
+                traffic.downlink,
+            );
         }
     }
     for (email, traffic) in &snapshot.user {
         if traffic.uplink_registered {
-            expvar_traffic_row(out, &mut any, "user", email, "uplink", traffic.uplink);
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "user",
+                email,
+                ">>>traffic>>>uplink",
+                traffic.uplink,
+            );
         }
         if traffic.downlink_registered {
-            expvar_traffic_row(out, &mut any, "user", email, "downlink", traffic.downlink);
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "user",
+                email,
+                ">>>traffic>>>downlink",
+                traffic.downlink,
+            );
         }
     }
     for (email, count) in &snapshot.online {
@@ -288,10 +330,8 @@ fn expvar_rows(out: &mut String, snapshot: &stats::Snapshot) -> bool {
             out.push(',');
         }
         any = true;
-        write_string(out, "user");
-        out.push_str(">>>");
-        write_string(out, email);
-        out.push_str(">>>online:");
+        expvar_name(out, "user", email, ">>>online");
+        out.push(':');
         let _ = write!(out, "{}", count.cast_signed());
     }
     any
@@ -302,20 +342,25 @@ fn expvar_traffic_row(
     any: &mut bool,
     kind: &str,
     tag: &str,
-    field: &str,
+    suffix: &str,
     value: i64,
 ) {
     if *any {
         out.push(',');
     }
     *any = true;
-    write_string(out, kind);
-    out.push_str(">>>");
-    write_string(out, tag);
-    out.push_str(">>>traffic>>>");
-    write_string(out, field);
+    expvar_name(out, kind, tag, suffix);
     out.push(':');
     let _ = write!(out, "{value}");
+}
+
+fn expvar_name(out: &mut String, kind: &str, name: &str, suffix: &str) {
+    out.push('"');
+    crate::json::write_string_content(kind, out);
+    out.push_str(">>>");
+    crate::json::write_string_content(name, out);
+    out.push_str(suffix);
+    out.push('"');
 }
 
 fn observatory_tree() -> String {

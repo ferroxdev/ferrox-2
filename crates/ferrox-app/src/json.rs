@@ -352,6 +352,11 @@ fn write_canonical_string(text: &str, out: &mut String) {
 
 pub(crate) fn write_string(text: &str, out: &mut String) {
     out.push('"');
+    write_string_content(text, out);
+    out.push('"');
+}
+
+pub(crate) fn write_string_content(text: &str, out: &mut String) {
     let bytes = text.as_bytes();
     let mut at = 0usize;
     let mut copy = 0usize;
@@ -376,7 +381,6 @@ pub(crate) fn write_string(text: &str, out: &mut String) {
         copy = at;
     }
     out.push_str(&text[copy..]);
-    out.push('"');
 }
 
 /// The first byte a JSON string must escape: a quote, a backslash, or a control byte.
