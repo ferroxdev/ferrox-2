@@ -17945,42 +17945,55 @@ pub(crate) fn resolve_edge_addrs(host: &str, port: u16) -> Option<Vec<SocketAddr
     Some(with_system_fallback(host, port, addrs))
 }
 
+fn merge_unique(ranked: &mut Vec<SocketAddr>, extra: Vec<SocketAddr>) {
+    for addr in global_first(extra) {
+        if !ranked.contains(&addr) {
+            ranked.push(addr);
+        }
+    }
+}
+
 pub(crate) fn with_system_fallback(
     host: &str,
     port: u16,
     addrs: Vec<std::net::SocketAddr>,
 ) -> Vec<std::net::SocketAddr> {
     let ranked = global_first(addrs);
-    if is_public_hostname(host)
-        && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip()))
-        && let Ok(system) = (host, port).to_socket_addrs()
-    {
-        let mut merged = ranked;
-        for addr in global_first(system.collect()) {
-            if !merged.contains(&addr) {
-                merged.push(addr);
-            }
-        }
-        return global_first(merged);
+    if !is_public_hostname(host) || ranked.first().is_none_or(|addr| is_global_ip(addr.ip())) {
+        return ranked;
     }
-    if is_public_hostname(host)
-        && ranked.first().is_some_and(|addr| !is_global_ip(addr.ip()))
-        && let Some(resolver) = crate::dnsapp::installed()
+    let mut merged = ranked;
+    if let Some(resolver) = crate::dnsapp::installed()
         && let Some((ips, _)) = resolver.lookup_local(host)
     {
-        let mut merged = ranked;
-        for addr in global_first(
+        merge_unique(
+            &mut merged,
             ips.into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
                 .collect(),
-        ) {
-            if !merged.contains(&addr) {
-                merged.push(addr);
-            }
-        }
-        return global_first(merged);
+        );
     }
-    ranked
+    if merged.first().is_some_and(|addr| !is_global_ip(addr.ip()))
+        && let Ok(system) = (host, port).to_socket_addrs()
+    {
+        merge_unique(&mut merged, system.collect());
+    }
+    global_first(merged)
+}
+
+#[cfg(test)]
+mod fallback_merge_tests {
+    use super::{SocketAddr, global_first, merge_unique};
+
+    #[test]
+    fn a_global_bootstrap_candidate_outranks_a_private_answer() {
+        let mut merged = global_first(vec!["10.10.34.36:443".parse().unwrap()]);
+        merge_unique(&mut merged, vec!["192.0.2.34:443".parse().unwrap()]);
+        assert_eq!(
+            global_first(merged)[0],
+            "192.0.2.34:443".parse::<SocketAddr>().unwrap()
+        );
+    }
 }
 
 fn resolve_outbound_stopping(

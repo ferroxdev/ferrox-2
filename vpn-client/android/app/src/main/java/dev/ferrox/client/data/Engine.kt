@@ -17,6 +17,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -145,8 +146,10 @@ class Engine(
                 -1
             }
             if (pid > 0) {
-                startNativeLogPump()
-                if (awaitReady(socksPort, null, pid, timeoutMs)) {
+                val tunReady = AtomicBoolean(false)
+                val tunFailed = AtomicBoolean(false)
+                startNativeLogPump(tunReady, tunFailed)
+                if (awaitReady(socksPort, null, pid, timeoutMs, tun != null, tunReady, tunFailed)) {
                     if (generation != startGeneration.get()) {
                         runCatching { nativeStop(pid) }
                         configFile.delete()
@@ -182,8 +185,20 @@ class Engine(
                 }
                 continue
             }
-            startLogPump(process)
-            if (awaitReady(socksPort, process, processPid(process), timeoutMs)) {
+            val tunReady = AtomicBoolean(false)
+            val tunFailed = AtomicBoolean(false)
+            startLogPump(process, tunReady, tunFailed)
+            if (
+                awaitReady(
+                    socksPort,
+                    process,
+                    processPid(process),
+                    timeoutMs,
+                    tun != null,
+                    tunReady,
+                    tunFailed,
+                )
+            ) {
                 if (generation != startGeneration.get()) {
                     stopProcess(process, stopFile)
                     configFile.delete()
@@ -240,14 +255,30 @@ class Engine(
         }
     }
 
-    private fun startNativeLogPump() {
+    private fun noteTunLine(line: String, ready: AtomicBoolean, failed: AtomicBoolean) {
+        if (line.startsWith("tun inbound: interface ") && line.contains(" up (stack ")) {
+            ready.set(true)
+        }
+        if (
+            line.startsWith("tun inbound: could not open the device") ||
+                line.startsWith("tun inbound: could not install the routes") ||
+                line.startsWith("tun handler ended")
+        ) {
+            failed.set(true)
+        }
+    }
+
+    private fun startNativeLogPump(ready: AtomicBoolean, failed: AtomicBoolean) {
         val fd = runCatching { nativeTakeLogFd() }.getOrDefault(-1)
         if (fd < 0) return
         val descriptor = runCatching { ParcelFileDescriptor.adoptFd(fd) }.getOrNull() ?: return
         val thread = Thread {
             runCatching {
                 FileInputStream(descriptor.fileDescriptor).bufferedReader().useLines { lines ->
-                    lines.forEach(onLog)
+                    lines.forEach { line ->
+                        noteTunLine(line, ready, failed)
+                        onLog(line)
+                    }
                 }
             }
         }
@@ -420,7 +451,7 @@ class Engine(
         }
     }
 
-    private fun startLogPump(process: Process) {
+    private fun startLogPump(process: Process, ready: AtomicBoolean, failed: AtomicBoolean) {
         val thread = Thread {
             bestEffort {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
@@ -429,10 +460,14 @@ class Engine(
                     while (true) {
                         val ch = reader.read()
                         if (ch == -1) {
-                            if (line.isNotEmpty()) onLog(line.toString())
+                            if (line.isNotEmpty()) {
+                                noteTunLine(line.toString(), ready, failed)
+                                onLog(line.toString())
+                            }
                             break
                         }
                         if (ch == '\n'.code) {
+                            noteTunLine(line.toString(), ready, failed)
                             onLog(line.toString())
                             line.clear()
                             truncated = false
@@ -456,9 +491,13 @@ class Engine(
         process: Process?,
         pidValue: Int,
         timeoutMs: Long,
+        requireTun: Boolean,
+        tunReady: AtomicBoolean,
+        tunFailed: AtomicBoolean,
     ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            if (tunFailed.get()) return false
             val alive = process?.isAlive
                 ?: (spawnLoaded && runCatching { nativeIsRunning(pidValue) }.getOrDefault(false))
             if (!alive) return false
@@ -467,7 +506,7 @@ class Engine(
                     socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 120)
                 }
             }.isSuccess
-            if (connected) return true
+            if (connected && (!requireTun || tunReady.get())) return true
             Thread.sleep(40)
         }
         return false

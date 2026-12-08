@@ -341,6 +341,7 @@ class FerroxClient(context: Context) {
                     launch.socksPort,
                     settings.proxyUsername,
                     settings.proxyPassword,
+                    onError = { message -> log(LogLevel.WARN, "front", message) },
                 )
             } catch (error: Exception) {
                 engine.stop()
