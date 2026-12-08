@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const WASTE: u8 = 0;
@@ -33,6 +34,8 @@ static ZEROS: [u8; MAX_FRAME] = [0; MAX_FRAME];
 const PASSWORD_LEN: usize = 32;
 const POLL: Duration = Duration::from_millis(100);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_SESSION_SWEEP: Duration = Duration::from_secs(30);
 const STREAM_QUEUE_LIMIT: usize = 64 * 1024;
 const QUEUE_CHUNKS: usize = 16;
 const SESSION_QUEUE_LIMIT: usize = 8 * 1024 * 1024;
@@ -1145,6 +1148,11 @@ impl Drop for AnyTlsStream {
     }
 }
 
+struct Pooled {
+    session: Arc<Session>,
+    idle: Instant,
+}
+
 pub(crate) struct AnyTlsOut {
     address: String,
     port: u16,
@@ -1152,7 +1160,8 @@ pub(crate) struct AnyTlsOut {
     client: String,
     tls: Arc<TlsConfig>,
     padding: Mutex<Padding>,
-    pool: Mutex<Vec<Arc<Session>>>,
+    pool: Mutex<Vec<Pooled>>,
+    sweeper: AtomicBool,
 }
 
 impl std::fmt::Debug for AnyTlsOut {
@@ -1188,14 +1197,30 @@ impl AnyTlsOut {
     }
 
     fn session(self: &Arc<Self>) -> Option<Arc<Session>> {
-        let mut pool = self.pool.lock().ok()?;
-        while let Some(session) = pool.pop() {
-            if session.alive() {
-                return Some(session);
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut found = None;
+        let mut keep = Vec::new();
+        {
+            let mut pool = self.pool.lock().ok()?;
+            while let Some(pooled) = pool.pop() {
+                if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
+                    expired.push(pooled.session);
+                } else if pooled.session.alive() {
+                    if found.is_none() {
+                        found = Some(pooled.session);
+                    } else {
+                        keep.push(pooled);
+                    }
+                }
             }
+            keep.reverse();
+            *pool = keep;
         }
-        drop(pool);
-        self.connect()
+        for session in expired {
+            session.shared.shutdown("idle session expired");
+        }
+        found.or_else(|| self.connect())
     }
 
     fn padding(&self) -> Padding {
@@ -1232,6 +1257,7 @@ impl AnyTlsOut {
         });
         let read_shared = Arc::clone(&shared);
         std::thread::spawn(move || read_loop(&mut *reader, &read_shared));
+        self.start_sweeper();
         Some(session)
     }
 
@@ -1240,7 +1266,49 @@ impl AnyTlsOut {
             && let Ok(mut pool) = self.pool.lock()
             && pool.len() < 8
         {
-            pool.push(session);
+            pool.push(Pooled {
+                session,
+                idle: Instant::now(),
+            });
+        }
+    }
+
+    fn start_sweeper(self: &Arc<Self>) {
+        if self.sweeper.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(IDLE_SESSION_SWEEP);
+                let Some(owner) = weak.upgrade() else {
+                    break;
+                };
+                owner.expire_idle();
+            }
+        });
+    }
+
+    fn expire_idle(&self) {
+        let now = Instant::now();
+        let expired = {
+            let Ok(mut pool) = self.pool.lock() else {
+                return;
+            };
+            let mut keep = Vec::with_capacity(pool.len());
+            let mut expired = Vec::new();
+            for pooled in pool.drain(..) {
+                if now.duration_since(pooled.idle) >= IDLE_SESSION_TIMEOUT {
+                    expired.push(pooled.session);
+                } else {
+                    keep.push(pooled);
+                }
+            }
+            *pool = keep;
+            expired
+        };
+        for session in expired {
+            session.shared.shutdown("idle session expired");
         }
     }
 }
@@ -1297,6 +1365,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<AnyTlsOut>, String> {
         tls,
         padding: Mutex::new(padding),
         pool: Mutex::new(Vec::new()),
+        sweeper: AtomicBool::new(false),
     }))
 }
 
@@ -1563,16 +1632,7 @@ fn read_server(
                 }
                 open_stream(session, &shared, stream_live, context, frame.stream);
             }
-            FIN => {
-                let state = shared
-                    .streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&frame.stream);
-                if let Some(state) = state {
-                    state.end(Terminal::Eof);
-                }
-            }
+            FIN => remote_fin(&shared, frame.stream),
             SETTINGS => {
                 if frame.payload.is_empty() {
                     continue;
@@ -1606,6 +1666,19 @@ fn read_server(
         }
     }
     shared.shutdown("anytls session ended");
+}
+
+/// A FIN ends the stream but holds its id until the worker closes, so no replacement starts mid-dial.
+fn remote_fin(shared: &Shared, id: u32) {
+    let state = shared
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+        .cloned();
+    if let Some(state) = state {
+        state.end(Terminal::Eof);
+    }
 }
 
 /// Admit one stream before its worker exists: per-session and listener-wide slots bound the
@@ -1728,9 +1801,6 @@ fn read_loop(reader: &mut dyn Read, shared: &Arc<Shared>) {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&frame.stream);
-                if shared.alive() {
-                    let _ = shared.write_frame(FIN, frame.stream, &[]);
-                }
                 if let Some(state) = state {
                     state.end(Terminal::Failed(why));
                 }
@@ -2420,6 +2490,7 @@ mod tests {
             tls: Arc::new(TlsConfig::default()),
             padding: Mutex::new(original),
             pool: Mutex::new(Vec::new()),
+            sweeper: AtomicBool::new(false),
         });
         let shared = Arc::new(Shared::new(
             Box::new(Bounded(Arc::new(Mutex::new(Vec::new())))),
@@ -2791,6 +2862,66 @@ mod tests {
         let bytes = written.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(bytes[0], FIN);
         assert_eq!(bytes.len(), HEADER);
+    }
+
+    #[test]
+    fn an_out_of_order_syn_is_admitted() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            Padding::new(b"stop=0").expect("parses"),
+            false,
+        ));
+        let session = Arc::new(Session {
+            shared: Arc::clone(&shared),
+            owner: None,
+        });
+        let context = Arc::new(ServerContext { freedom: false });
+        let live = Arc::new(AtomicUsize::new(0));
+        open_stream(&session, &shared, &live, &context, 2);
+        open_stream(&session, &shared, &live, &context, 1);
+        let held = shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(held.contains_key(&2), "the higher id is admitted");
+        assert!(
+            held.contains_key(&1),
+            "a lower id that was never seen is a new stream, not an old one"
+        );
+        drop(held);
+        shared.shutdown("test");
+    }
+
+    #[test]
+    fn a_remote_fin_leaves_the_id_for_its_worker_to_release() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            Padding::new(b"stop=0").expect("parses"),
+            false,
+        ));
+        let id = 11;
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(id, &state);
+        remote_fin(&shared, id);
+        assert!(
+            shared
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&id),
+            "a FIN does not free the id while the worker may still dial"
+        );
+        shared.remove_stream(id);
+        assert!(
+            !shared
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&id),
+            "the worker's close releases it"
+        );
     }
 
     #[test]

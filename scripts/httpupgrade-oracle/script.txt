@@ -114,7 +114,7 @@ serve key-1 /tunnel oracle.example - a GET /tunnel HTTP/1.1\r\nHost: oracle.exam
 serve tail-1 /tunnel oracle.example early t GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n
 serve tail-key-1 /tunnel oracle.example early a+t GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nSec-WebSocket-Key: AQIDBAUGBwgJCgsMDQ4PEC==\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n
 serve path-1 /other oracle.example - same GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n
-serve host-1 /tunnel other.example - v+ GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n
+serve host-1 /tunnel other.example - same GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n
 serve query-1 /tunnel oracle.example - same GET /tunnel?ed=2048 HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n
 serve case-1 /tunnel oracle.example - same GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nconnection: upgrade\r\nupgrade: WebSocket\r\n\r\n
 serve noupgrade-1 /tunnel oracle.example - same GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\n\r\n

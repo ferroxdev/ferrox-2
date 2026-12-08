@@ -55,14 +55,14 @@ pub(crate) struct Link<S: Read + Write + RecordAlignment> {
 
 /// One link owns its filter state; the two halves of a split link share it.
 enum TlsCell {
-    Owned(Tls),
+    Owned(Box<Tls>),
     Shared(Arc<Mutex<Tls>>),
 }
 
 impl TlsCell {
     fn snapshot(&self) -> Tls {
         match self {
-            Self::Owned(tls) => *tls,
+            Self::Owned(tls) => **tls,
             Self::Shared(tls) => *tls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -89,6 +89,18 @@ enum Shaped {
     Nothing,
     Client,
     Server,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
+}
+
+impl Direction {
+    const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -279,7 +291,6 @@ struct Feeding {
     head: [u8; 310],
     head_len: usize,
     run: usize,
-    start: usize,
     left: usize,
     scanned: usize,
     /// the shape the run's head resolved to; its arm carries the presence and
@@ -289,28 +300,22 @@ struct Feeding {
     cipher: u16,
     found: bool,
     scan: VersionScan,
-    from_record_start: bool,
 }
 
 impl Feeding {
-    fn new(tls: &Tls) -> Self {
+    fn new(tls: &Tls, dir: Direction) -> Self {
+        let slot = dir.index();
         Self {
-            head: [0u8; 310],
-            head_len: 0,
+            head: tls.head[slot],
+            head_len: tls.head_len[slot],
             run: 0,
-            start: tls.server_hello_left,
-            left: tls.server_hello_left,
+            left: tls.left[slot],
             scanned: 0,
-            shaped: if tls.scan.active {
-                Shaped::Server
-            } else {
-                Shaped::Nothing
-            },
-            sampled: false,
-            cipher: 0,
+            shaped: tls.shaped[slot],
+            sampled: tls.sampled[slot],
+            cipher: tls.feed_cipher[slot],
             found: false,
-            scan: tls.scan,
-            from_record_start: tls.server_hello_left == 0,
+            scan: tls.scan[slot],
         }
     }
 }
@@ -326,13 +331,12 @@ fn feed_extent(fresh: &[u8], feed: &mut Feeding) {
         feed.head_len += take_head;
     }
     let copied = feed.head_len - before;
-    if feed.shaped == Shaped::Nothing && feed.run >= 6 {
+    if feed.shaped == Shaped::Nothing && feed.head_len >= 6 {
         // the shape fires once a read is long enough to carry it whole
         let head = &feed.head;
         if head[..3] == TLS_SERVER_HELLO && head[5] == 0x02 {
             feed.left = (usize::from(head[3]) << 8 | usize::from(head[4])) + 5;
             feed.shaped = Shaped::Server;
-            feed.from_record_start = true;
             feed.scan = VersionScan::start();
             let mut remaining = feed.left;
             let take = feed.head_len.min(remaining);
@@ -351,11 +355,7 @@ fn feed_extent(fresh: &[u8], feed: &mut Feeding) {
         feed.scan.feed(&fresh[..share]);
         feed.scanned += share;
     }
-    if feed.shaped == Shaped::Server
-        && feed.from_record_start
-        && !feed.sampled
-        && feed.head_len > 43
-    {
+    if feed.shaped == Shaped::Server && !feed.sampled && feed.head_len > 43 {
         let at = 44 + usize::from(feed.head[43]);
         if at + 2 <= feed.head_len {
             feed.sampled = true;
@@ -492,9 +492,14 @@ struct Tls {
     twelve_or_above: bool,
     enable_xtls: bool,
     budget: i32,
-    server_hello_left: usize,
+    left: [usize; 2],
     cipher: u16,
-    scan: VersionScan,
+    scan: [VersionScan; 2],
+    head: [[u8; 310]; 2],
+    head_len: [usize; 2],
+    shaped: [Shaped; 2],
+    sampled: [bool; 2],
+    feed_cipher: [u16; 2],
 }
 
 impl<S: Read + Write + RecordAlignment> Link<S> {
@@ -548,7 +553,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
                 sent_uuid: false,
                 raw: false,
             },
-            tls: TlsCell::Owned(Tls::new()),
+            tls: TlsCell::Owned(Box::new(Tls::new())),
         }
     }
 
@@ -637,15 +642,47 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
 }
 
 impl Tls {
+    #[allow(clippy::large_stack_arrays)]
     fn new() -> Self {
         Self {
             present: false,
             twelve_or_above: false,
             enable_xtls: false,
             budget: FILTER_PACKETS,
-            server_hello_left: 0,
+            left: [0; 2],
             cipher: 0,
-            scan: VersionScan::default(),
+            scan: [VersionScan::default(); 2],
+            head: [[0; 310]; 2],
+            head_len: [0; 2],
+            shaped: [Shaped::Nothing; 2],
+            sampled: [false; 2],
+            feed_cipher: [0; 2],
+        }
+    }
+
+    fn commit(&mut self, feed: &Feeding, dir: Direction) {
+        let slot = dir.index();
+        self.left[slot] = feed.left.saturating_sub(feed.scanned);
+        self.scan[slot] = feed.scan;
+        self.head[slot] = feed.head;
+        self.head_len[slot] = feed.head_len;
+        self.shaped[slot] = feed.shaped;
+        self.sampled[slot] = feed.sampled;
+        self.feed_cipher[slot] = feed.cipher;
+        if feed.shaped != Shaped::Nothing {
+            self.present = true;
+        }
+        if feed.shaped == Shaped::Server {
+            self.twelve_or_above = true;
+        }
+        if feed.sampled {
+            self.cipher = feed.cipher;
+        }
+        if feed.found {
+            self.enable_xtls = self.cipher != 0 && self.cipher != TLS_AES_128_CCM_8_SHA256;
+            self.budget = 0;
+        } else if feed.scan.done || (feed.left > 0 && feed.scanned >= feed.left) {
+            self.budget = 0;
         }
     }
 }
@@ -744,7 +781,7 @@ impl<S: Read + Write + RecordAlignment> Read for Link<S> {
         };
         let mut feed = tls
             .filter(|tls| tls.budget > 0)
-            .map(|tls| Feeding::new(&tls));
+            .map(|tls| Feeding::new(&tls, Direction::Read));
         let active = feed.is_some();
         #[cfg(test)]
         if feed.is_some() {
@@ -818,28 +855,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
                 return None;
             }
             tls.budget -= 1;
-            // A split writer can observe a hello after this snapshot; its progress outranks ours.
-            if tls.server_hello_left == feed.start {
-                tls.server_hello_left = feed.left.saturating_sub(feed.scanned);
-                if feed.shaped == Shaped::Server {
-                    tls.scan = feed.scan;
-                }
-            }
-            if feed.shaped != Shaped::Nothing {
-                tls.present = true;
-            }
-            if feed.shaped == Shaped::Server {
-                tls.twelve_or_above = true;
-            }
-            if feed.sampled {
-                tls.cipher = feed.cipher;
-            }
-            if feed.found {
-                tls.enable_xtls = tls.cipher != 0 && tls.cipher != TLS_AES_128_CCM_8_SHA256;
-                tls.budget = 0;
-            } else if feed.scan.done || (feed.left > 0 && feed.scanned >= feed.left) {
-                tls.budget = 0;
-            }
+            tls.commit(feed, Direction::Read);
             Some(*tls)
         });
         if let Some(tls) = tls {
@@ -856,6 +872,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
             && active
             && let Some(feed) = feed
         {
+            feed.run += n;
             feed_extent(&self.have[self.dot..self.dot + n], feed);
         }
         buf[..n].copy_from_slice(&self.have[self.dot..self.dot + n]);
@@ -879,7 +896,7 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
             let (tls, observed) = self.filter_update(|tls| {
                 let observed = tls.budget > 0;
                 if observed {
-                    tls.observe(&buf[..n]);
+                    tls.observe(&buf[..n], Direction::Read);
                 }
                 (*tls, observed)
             });
@@ -1075,6 +1092,11 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
         };
         self.dot = dot;
         self.walk = walk;
+        if !self.read.padding && self.dot == self.have.len() {
+            self.have = Vec::new();
+            self.have_init = 0;
+            self.dot = 0;
+        }
         result
     }
 
@@ -1118,40 +1140,15 @@ impl<S: Read + Write + RecordAlignment> Link<S> {
 }
 
 impl Tls {
-    fn observe(&mut self, bytes: &[u8]) {
-        self.budget -= 1;
-        if self.server_hello_left == 0 && bytes.len() >= 6 {
-            let head = &bytes[..6];
-            if head[..3] == TLS_SERVER_HELLO && head[5] == 0x02 {
-                self.server_hello_left = (usize::from(head[3]) << 8 | usize::from(head[4])) + 5;
-                self.scan = VersionScan::start();
-                self.present = true;
-                self.twelve_or_above = true;
-                if self.cipher == 0 && bytes.len() > 43 {
-                    let at = 44 + usize::from(bytes[43]);
-                    if let Some(pair) = bytes.get(at..at.saturating_add(2)) {
-                        self.cipher = u16::from_be_bytes([pair[0], pair[1]]);
-                    }
-                }
-            } else if head[..2] == TLS_HANDSHAKE_START && head[5] == 0x01 {
-                self.present = true;
-            }
-        }
-        if self.server_hello_left == 0 {
+    fn observe(&mut self, bytes: &[u8], dir: Direction) {
+        if self.budget == 0 {
             return;
         }
-        let scan = self.server_hello_left.min(bytes.len());
-        self.scan.feed(&bytes[..scan]);
-        if self.scan.cipher != 0 {
-            self.cipher = self.scan.cipher;
-        }
-        self.server_hello_left = self.server_hello_left.saturating_sub(bytes.len());
-        if self.scan.found {
-            self.enable_xtls = self.cipher != 0 && self.cipher != TLS_AES_128_CCM_8_SHA256;
-            self.budget = 0;
-        } else if self.scan.done || self.server_hello_left == 0 {
-            self.budget = 0;
-        }
+        self.budget -= 1;
+        let snapshot = *self;
+        let mut feed = Feeding::new(&snapshot, dir);
+        feed_extent(bytes, &mut feed);
+        self.commit(&feed, dir);
     }
 }
 
@@ -1164,7 +1161,7 @@ impl<S: Read + Write + RecordAlignment> Write for Link<S> {
         let (tls, observed) = self.filter_update(|tls| {
             let observed = tls.budget > 0;
             if observed {
-                tls.observe(buf);
+                tls.observe(buf, Direction::Write);
             }
             (*tls, observed)
         });
@@ -1622,6 +1619,11 @@ mod tests {
             link.staged, framed,
             "only framed bytes ever reach the window: {framed} in, no tail after"
         );
+        assert_eq!(
+            link.have.capacity(),
+            0,
+            "the exhausted window released its allocation"
+        );
     }
 
     /// The frame parser alone: a fixed window of frames carrying content and padding,
@@ -1644,7 +1646,7 @@ mod tests {
             link.walk.framed = true;
             link.walk.want_header = 5;
             let tls = link.tls.snapshot();
-            let mut feed = Feeding::new(&tls);
+            let mut feed = Feeding::new(&tls, Direction::Read);
             let runs = link.pump(None, Some(&mut feed), false);
             assert_eq!(runs, 48, "eight six-byte contents cross the walk");
             link.read.padding = true;
@@ -1660,22 +1662,59 @@ mod tests {
     fn a_split_read_keeps_the_server_hello_scan_a_write_observed() {
         let mut link = link(&[]);
         let tls = link.tls.snapshot();
-        let feed = Feeding::new(&tls);
+        let feed = Feeding::new(&tls, Direction::Read);
         let hello = server_hello();
         let cut = 50;
-        link.tls.update(|tls| tls.observe(&hello[..cut]));
-        let left = link.tls.snapshot().server_hello_left;
+        link.tls
+            .update(|tls| tls.observe(&hello[..cut], Direction::Write));
+        let left = link.tls.snapshot().left[Direction::Write.index()];
         assert!(left > 0, "the write observed a fragmented server hello");
         link.spend(&feed);
         assert_eq!(
-            link.tls.snapshot().server_hello_left,
+            link.tls.snapshot().left[Direction::Write.index()],
             left,
             "the read snapshot undid the write's progress"
         );
-        link.tls.update(|tls| tls.observe(&hello[cut..]));
+        link.tls
+            .update(|tls| tls.observe(&hello[cut..], Direction::Write));
         assert!(
             link.tls.snapshot().enable_xtls,
             "the later fragment still selects Direct"
+        );
+    }
+
+    #[test]
+    fn a_server_hello_split_across_feeds_still_finds_the_version() {
+        let hello = server_hello();
+        for cut in 0..=hello.len() {
+            let mut tls = Tls::new();
+            let mut feed = Feeding::new(&tls, Direction::Read);
+            feed_extent(&hello[..cut], &mut feed);
+            tls.commit(&feed, Direction::Read);
+            let mut feed = Feeding::new(&tls, Direction::Read);
+            feed_extent(&hello[cut..], &mut feed);
+            tls.commit(&feed, Direction::Read);
+            assert!(tls.enable_xtls, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn a_reader_cannot_spend_a_writers_server_hello_progress() {
+        let hello = server_hello();
+        let cut = 50;
+        let mut tls = Tls::new();
+        let mut feed = Feeding::new(&tls, Direction::Write);
+        feed_extent(&hello[..cut], &mut feed);
+        tls.commit(&feed, Direction::Write);
+        let mut feed = Feeding::new(&tls, Direction::Read);
+        feed_extent(&[0u8; 8], &mut feed);
+        tls.commit(&feed, Direction::Read);
+        let mut feed = Feeding::new(&tls, Direction::Write);
+        feed_extent(&hello[cut..], &mut feed);
+        tls.commit(&feed, Direction::Write);
+        assert!(
+            tls.enable_xtls,
+            "the reader's early data consumed the writer's suffix"
         );
     }
 
@@ -1725,17 +1764,24 @@ mod tests {
     }
 
     #[test]
-    fn a_continued_hello_does_not_sample_the_cipher_from_its_middle() {
+    fn a_split_server_hello_samples_the_cipher_once_from_its_head() {
         let mut tls = Tls::new();
-        tls.server_hello_left = 100;
-        tls.scan = VersionScan::start();
-        let mut feed = Feeding::new(&tls);
-        let mut bytes = vec![0u8; 60];
-        bytes[43] = 0x40;
-        feed_extent(&bytes, &mut feed);
-        assert!(
-            !feed.sampled,
-            "a head that starts mid-record holds no cipher field"
+        tls.left[Direction::Read.index()] = 60;
+        tls.shaped[Direction::Read.index()] = Shaped::Server;
+        let mut bytes = [0u8; 60];
+        bytes[43] = 10;
+        bytes[54] = 0x13;
+        bytes[55] = 0x02;
+        let mut first = Feeding::new(&tls, Direction::Read);
+        feed_extent(&bytes[..20], &mut first);
+        assert!(!first.sampled, "the cipher field has not arrived yet");
+        tls.commit(&first, Direction::Read);
+        let mut second = Feeding::new(&tls, Direction::Read);
+        feed_extent(&bytes[20..], &mut second);
+        assert!(second.sampled, "the continued head completes the field");
+        assert_eq!(
+            second.cipher, 0x1302,
+            "the cipher is read from the run's head, not from the middle of the continuation"
         );
     }
 
@@ -2459,13 +2505,16 @@ mod tests {
     #[test]
     fn a_short_hello_still_reads_its_cipher() {
         let mut tls = Tls::new();
-        tls.observe(&short_server_hello(TLS_AES_128_CCM_8_SHA256));
+        tls.observe(
+            &short_server_hello(TLS_AES_128_CCM_8_SHA256),
+            Direction::Write,
+        );
         assert!(
             !tls.enable_xtls,
             "a PSK-only hello's cipher is not an unknown one"
         );
         let mut eligible = Tls::new();
-        eligible.observe(&short_server_hello(0x1301));
+        eligible.observe(&short_server_hello(0x1301), Direction::Write);
         assert!(
             eligible.enable_xtls,
             "an eligible cipher enables direct mode"
@@ -2475,7 +2524,7 @@ mod tests {
     #[test]
     fn an_unread_cipher_keeps_direct_mode_off() {
         let mut tls = Tls::new();
-        tls.observe(&short_server_hello(0));
+        tls.observe(&short_server_hello(0), Direction::Write);
         assert!(
             !tls.enable_xtls,
             "an unknown cipher cannot enable direct mode"

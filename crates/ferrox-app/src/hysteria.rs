@@ -307,7 +307,7 @@ impl Driver {
 
 /// Write a stream's whole buffer under the send budget, releasing the pacer before it parks so a reader can answer.
 pub(crate) fn send_all(session: &Session, stream: u64, buf: &[u8], fin: bool) -> bool {
-    send_all_metered(session, stream, buf, fin, None)
+    send_all_metered(session, stream, buf, fin, None).0
 }
 
 /// Sends under the budget and counts each slice the connection accepts as it leaves.
@@ -317,28 +317,30 @@ fn send_all_metered(
     buf: &[u8],
     fin: bool,
     meter: Option<&crate::stats::Meter>,
-) -> bool {
+) -> (bool, usize) {
     let mut buf = bytes::Bytes::copy_from_slice(buf);
     let deadline = Instant::now() + crate::quic::SEND_WAIT;
     let mut paced = false;
+    let mut accepted = 0usize;
     loop {
         let before = session.send_wake.as_ref().map_or(0, |wake| wake.seen());
         let last = buf.is_empty();
         if last && !fin {
-            return true;
+            return (true, accepted);
         }
         let Ok(mut conn) = session.shared.lock() else {
-            return false;
+            return (false, accepted);
         };
         match conn.stream_send_zc(stream, buf.clone(), fin && last) {
             Ok((written, remainder)) => {
                 if let Some(meter) = meter {
                     meter.write(written);
                 }
+                accepted += written;
                 buf = remainder.unwrap_or_default();
                 crate::quic::flush_egress(&mut conn, &session.sock);
                 if buf.is_empty() && (!fin || last) {
-                    return true;
+                    return (true, accepted);
                 }
                 if written > 0 {
                     paced = false;
@@ -346,10 +348,10 @@ fn send_all_metered(
                 }
             }
             Err(quiche::Error::Done) => {}
-            Err(_) => return false,
+            Err(_) => return (false, accepted),
         }
         if Instant::now() >= deadline {
-            return false;
+            return (false, accepted);
         }
         if !paced {
             // A pacer holding the next packet is released by the wheel's timer, not by another `send`.
@@ -1109,8 +1111,10 @@ impl Write for Flow {
         if buf.is_empty() {
             return Ok(0);
         }
-        if send_all_metered(&self.session, self.stream, buf, false, Some(&self.meter)) {
-            Ok(buf.len())
+        let (_, written) =
+            send_all_metered(&self.session, self.stream, buf, false, Some(&self.meter));
+        if written > 0 {
+            Ok(written)
         } else {
             Err(broken())
         }
@@ -3367,6 +3371,27 @@ pub(crate) fn serve_loop(
     serve_prepared(prepared, auths, masq, serve, udp_idle, quic, realm, None);
 }
 
+struct RealmStop<'a> {
+    stop: &'a AtomicBool,
+    state: Option<&'a crate::hysteria_realm::RealmState>,
+}
+
+impl RealmStop<'_> {
+    fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(state) = self.state {
+            state.interrupt_events();
+            state.interrupt_requests();
+        }
+    }
+}
+
+impl Drop for RealmStop<'_> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn serve_prepared(
     prepared: Prepared,
@@ -3385,7 +3410,12 @@ pub(crate) fn serve_prepared(
     } = prepared;
     let sock = Arc::new(sock);
     let realm_state = realm.map(|_| crate::hysteria_realm::RealmState::new());
+    let realm_guard_state = realm_state.clone();
     let realm_stop = Arc::new(AtomicBool::new(false));
+    let realm_guard = RealmStop {
+        stop: &realm_stop,
+        state: realm_guard_state.as_deref(),
+    };
     let mut realm_worker = None;
     if let Some((cfg, state)) = realm.cloned().zip(realm_state.clone()) {
         let stop = Arc::clone(&realm_stop);
@@ -3413,11 +3443,7 @@ pub(crate) fn serve_prepared(
     };
     let mut buf = Unfilled::<RECV_ROOM>::new();
     if router.sock.set_read_timeout(Some(ROUTE_POLL)).is_err() {
-        realm_stop.store(true, Ordering::SeqCst);
-        if let Some(state) = router.realm_state.as_ref() {
-            state.interrupt_events();
-            state.interrupt_requests();
-        }
+        realm_guard.stop();
         if let Some(worker) = realm_worker.take() {
             let _ = worker.join();
         }
@@ -3485,11 +3511,7 @@ pub(crate) fn serve_prepared(
             Err(_) => break,
         }
     }
-    realm_stop.store(true, Ordering::SeqCst);
-    if let Some(state) = router.realm_state.as_ref() {
-        state.interrupt_events();
-        state.interrupt_requests();
-    }
+    realm_guard.stop();
     let mut readers = Vec::new();
     for inbound in router.routes.values_mut() {
         for (_, mut flow) in inbound.udp.drain() {

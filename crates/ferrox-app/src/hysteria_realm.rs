@@ -231,13 +231,14 @@ impl Client {
         state: Option<&RealmState>,
     ) -> Option<(String, u64)> {
         let body = encode_addresses(locals);
-        let reply = self.exchange_watching(
+        let reply = crate::json::parse(&self.exchange_watching(
             "POST",
             &join_path(id, ""),
             &self.token,
             Some(&body),
             state.map(|state| &state.requests),
-        )?;
+        )?)
+        .ok()?;
         Some((
             json_string(&reply, "session_id")?,
             json_u64(&reply, "ttl").unwrap_or(60),
@@ -264,13 +265,14 @@ impl Client {
             Some(addrs) => encode_addresses(addrs),
             None => String::new(),
         };
-        let reply = self.exchange_watching(
+        let reply = crate::json::parse(&self.exchange_watching(
             "POST",
             &join_path(id, "heartbeat"),
             session,
             if body.is_empty() { None } else { Some(&body) },
             Some(watch),
-        )?;
+        )?)
+        .ok()?;
         Some(json_u64(&reply, "ttl").unwrap_or(60))
     }
 
@@ -289,7 +291,13 @@ impl Client {
             "{{\"addresses\":{},\"nonce\":\"{nonce_hex}\",\"obfs\":\"{obfs_hex}\"}}",
             encode_address_list(locals)
         );
-        let reply = self.exchange("POST", &join_path(id, "connect"), &self.token, Some(&body))?;
+        let reply = crate::json::parse(&self.exchange(
+            "POST",
+            &join_path(id, "connect"),
+            &self.token,
+            Some(&body),
+        )?)
+        .ok()?;
         let addresses = json_addr_list(&reply, "addresses");
         let nonce = json_string(&reply, "nonce")?;
         let obfs = json_string(&reply, "obfs")?;
@@ -487,7 +495,7 @@ impl EventStream {
     /// non-`punch` event resets the pending data, and a malformed arm ends the stream — the caller's
     /// backoff opens a fresh one rather than the reader guessing at a split event.
     #[must_use]
-    pub(crate) fn next_punch(&mut self) -> Option<(Vec<SocketAddr>, Metadata)> {
+    pub(crate) fn next_punch(&mut self) -> Option<(Vec<SocketAddr>, Metadata, String)> {
         loop {
             if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;
@@ -506,11 +514,12 @@ impl EventStream {
                 if event != "punch" {
                     continue;
                 }
+                let data = crate::json::parse(&data).ok()?;
                 let addresses = json_addr_list(&data, "addresses");
                 let nonce = json_string(&data, "nonce")?;
                 let obfs = json_string(&data, "obfs")?;
                 let meta = realm::decode_metadata_hex(&nonce, &obfs)?;
-                return Some((addresses, meta));
+                return Some((addresses, meta, nonce));
             }
             if let Some((field, value)) = line.split_once(':') {
                 let value = value.trim_start();
@@ -555,6 +564,41 @@ fn sanitize_id(id: &str) -> String {
     id.replace('%', "%25").replace('?', "%3F")
 }
 
+/// The most addresses the reference rendezvous accepts in one announcement.
+const MAX_ANNOUNCED: usize = 8;
+
+/// Keep both families in a merged candidate list while bounding it to the rendezvous limit. A list
+/// already within the limit is returned unchanged.
+fn cap_locals(mut locals: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if locals.len() <= MAX_ANNOUNCED {
+        return locals;
+    }
+    locals.sort_unstable();
+    locals.dedup();
+    let mut out = Vec::with_capacity(MAX_ANNOUNCED);
+    let mut v4 = locals.iter().copied().filter(SocketAddr::is_ipv4);
+    let mut v6 = locals.iter().copied().filter(SocketAddr::is_ipv6);
+    loop {
+        let mut pushed = false;
+        if let Some(addr) = v4.next() {
+            out.push(addr);
+            pushed = true;
+        }
+        if out.len() == MAX_ANNOUNCED {
+            break;
+        }
+        if let Some(addr) = v6.next() {
+            out.push(addr);
+            pushed = true;
+        }
+        if out.len() == MAX_ANNOUNCED || !pushed {
+            break;
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 /// The JSON addresses object the rendezvous reads: `{"addresses":["ip:port"]}`.
 fn encode_addresses(addrs: &[SocketAddr]) -> String {
     format!("{{\"addresses\":{}}}", encode_address_list(addrs))
@@ -585,7 +629,7 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     let mut head = String::new();
     read_line_bounded(&mut reader, &mut head, MAX_HTTP_LINE)?;
     let status = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut line = head;
     line.clear();
@@ -601,7 +645,7 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
             let name = name.trim();
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse().ok()?;
+                content_length = Some(value.parse().ok()?);
             } else if name.eq_ignore_ascii_case("transfer-encoding")
                 && value
                     .split(',')
@@ -613,7 +657,10 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     reader.get_mut().deadline = Some(deadline);
-    let body = if chunked {
+    let bodyless = status == 204 || status == 205 || status == 304 || (100..200).contains(&status);
+    let body = if bodyless {
+        String::new()
+    } else if chunked {
         // One buffer and one `String` venue for every chunk: the old body allocated a line, a chunk and its `str` copy per piece.
         let mut out = Vec::new();
         let mut buf = Vec::new();
@@ -639,13 +686,24 @@ fn read_http_body(stream: &mut dyn Io, with_tls: bool) -> Option<String> {
             reader.read_exact(&mut tail).ok()?;
         }
         String::from_utf8(out).ok()?
-    } else {
+    } else if let Some(content_length) = content_length {
         if content_length > MAX_BODY {
             return None;
         }
         let mut buf = vec![0u8; content_length];
         reader.read_exact(&mut buf).ok()?;
         String::from_utf8(buf).ok()?
+    } else {
+        let mut out = Vec::new();
+        reader
+            .by_ref()
+            .take((MAX_BODY as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .ok()?;
+        if out.len() > MAX_BODY {
+            return None;
+        }
+        String::from_utf8(out).ok()?
     };
     if !(200..300).contains(&status) && status != 204 {
         return None;
@@ -675,69 +733,29 @@ impl Read for StreamReader<'_> {
     }
 }
 
-/// Pull a string field `key` out of a tiny JSON object, or `None` when the rendezvous does not
-/// carry it. The rendezvous bodies name only the fields the caller reads; a body that names more is
-/// answered the same way, so no decoder beside the fields is kept.
-fn json_string(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":");
-    let at = body.find(&needle)?;
-    let rest = &body[at + needle.len()..];
-    let rest = rest.trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = rest[1..].chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => out.push(chars.next()?),
-            _ => out.push(ch),
-        }
-    }
-    None
+/// Pull a string field `key` out of the parsed top-level object.
+fn json_string(value: &crate::json::Json, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(str::to_owned)
 }
 
-/// Pull a u64 field `key` out of a tiny JSON object.
-fn json_u64(body: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\":");
-    let at = body.find(&needle)?;
-    let rest = &body[at + needle.len()..];
-    let rest = rest.trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+/// Pull a u64 field `key` out of the parsed top-level object.
+fn json_u64(value: &crate::json::Json, key: &str) -> Option<u64> {
+    u64::try_from(value.get(key)?.as_i64()?).ok()
 }
 
-/// Pull the address list `key` names out of a tiny JSON object as socket addresses. A malformed
-/// address is dropped rather than failing the whole list — the rendezvous may name an IPv6
-/// endpoint this side cannot parse, and the others still punch.
-fn json_addr_list(body: &str, key: &str) -> Vec<SocketAddr> {
-    let needle = format!("\"{key}\":");
-    let Some(at) = body.find(&needle) else {
-        return Vec::new();
-    };
-    let Some(mut rest) = body[at + needle.len()..].trim_start().strip_prefix('[') else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    loop {
-        rest = rest.trim_start_matches([' ', '\t', '\n', '\r', ',']);
-        if rest.starts_with(']') || rest.is_empty() {
-            break;
-        }
-        let Some(quoted) = rest.strip_prefix('"') else {
-            break;
-        };
-        let Some(end) = quoted.find('"') else {
-            break;
-        };
-        let raw = &quoted[..end];
-        if let Ok(addr) = raw.parse::<SocketAddr>() {
-            out.push(addr);
-        }
-        rest = &quoted[end + 1..];
-    }
-    out
+/// Pull the address list `key` names out of the parsed top-level object as socket addresses. A
+/// malformed address is dropped rather than failing the whole list — the rendezvous may name an
+/// IPv6 endpoint this side cannot parse, and the others still punch.
+fn json_addr_list(value: &crate::json::Json, key: &str) -> Vec<SocketAddr> {
+    value
+        .get(key)
+        .and_then(crate::json::Json::as_arr)
+        .map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str()?.parse::<SocketAddr>().ok())
+                .collect()
+        })
 }
 
 /// Discover the reflexive addresses `socket` names to the STUN servers, sorted distinct. `servers`
@@ -831,7 +849,7 @@ fn split_server(server: &str) -> (String, u16) {
 /// dial — the peer is only reachable through the punch, so no direct address is dialled instead.
 #[must_use]
 pub(crate) fn dial_peer(socket: &UdpSocket, config: &Config) -> Option<SocketAddr> {
-    let locals = stun_discover(socket, &config.stun_servers, config.family);
+    let locals = cap_locals(stun_discover(socket, &config.stun_servers, config.family));
     if locals.is_empty() {
         return None;
     }
@@ -1157,6 +1175,7 @@ pub(crate) fn serve_registration(
                 );
             }
         }
+        locals = cap_locals(locals);
         let shared_locals = std::sync::Arc::new(std::sync::Mutex::new(locals.clone()));
         let Some((session, ttl)) = client.register(&config.id, &locals, Some(&state)) else {
             napping(backoff.min(Duration::from_secs(30)), || {
@@ -1224,7 +1243,7 @@ pub(crate) fn serve_registration(
             break;
         }
         backoff = Duration::from_secs(1);
-        while let Some((peer_addresses, meta)) = stream.next_punch() {
+        while let Some((peer_addresses, meta, nonce)) = stream.next_punch() {
             punches.retain(|handle| !handle.is_finished());
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
@@ -1237,11 +1256,10 @@ pub(crate) fn serve_registration(
             if expanded.is_empty() {
                 continue;
             }
-            let nonce_hex = realm::hex_encode(&meta.nonce);
             let _ = events_client.connect_response(
                 &config.id,
                 &session,
-                &nonce_hex,
+                &nonce,
                 &current_locals,
                 Some(&state),
             );
@@ -1336,6 +1354,7 @@ fn heartbeat_loop(
             next.sort_unstable();
             next.dedup();
         }
+        next = cap_locals(next);
         let moved = locals.lock().is_ok_and(|guard| *guard != next);
         let sent = if moved {
             client.heartbeat(id, session, Some(&next), &requests)
@@ -1441,6 +1460,36 @@ fn reachable_client(client: std::net::IpAddr, host: &str, port: u16) -> Option<s
     (!ip.is_unspecified()).then_some(ip)
 }
 
+/// The default gateway of the serving route, when the platform route table names one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn default_gateway() -> Option<std::net::IpAddr> {
+    let mut manager = route_manager::RouteManager::new().ok()?;
+    manager.list().ok()?.into_iter().find_map(|route| {
+        (route.destination().is_unspecified()
+            && route.prefix() == 0
+            && route.kind() == route_manager::RouteKind::Unicast)
+            .then_some(route.gateway())
+            .flatten()
+            .filter(std::net::IpAddr::is_ipv4)
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn default_gateway() -> Option<std::net::IpAddr> {
+    let mut manager = route_manager::RouteManager::new().ok()?;
+    manager.list().ok()?.into_iter().find_map(|route| {
+        (route.destination().is_unspecified() && route.prefix() == 0)
+            .then_some(route.gateway())
+            .flatten()
+            .filter(std::net::IpAddr::is_ipv4)
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn default_gateway() -> Option<std::net::IpAddr> {
+    None
+}
+
 /// SSDP `M-SEARCH` discovery: one multicast search per advertised type, plus a unicast search to the
 /// default gateway of the local route when the local address names its subnet. The first `LOCATION`
 /// any router answers names the gateway the mapping travels to.
@@ -1452,11 +1501,16 @@ fn ssdp_discover(deadline: Instant) -> Option<String> {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = sock.set_multicast_loop_v4(true);
     let mut buf = [0u8; 1024];
+    let unicast = default_gateway()
+        .map(|gateway| SocketAddr::new(gateway, ferrox_core::portmap::SSDP_MULTICAST.port()));
     let mut x = 0u64;
     while Instant::now() < deadline {
         for st in ferrox_core::portmap::SEARCH_TYPES {
             let written = ferrox_core::portmap::ssdp_search(st, &mut buf)?;
             let _ = sock.send_to(&buf[..written], ferrox_core::portmap::SSDP_MULTICAST);
+            if let Some(unicast) = unicast {
+                let _ = sock.send_to(&buf[..written], unicast);
+            }
         }
         let mut reply = [0u8; 2048];
         if let Ok((len, from)) = sock.recv_from(&mut reply) {
@@ -1666,12 +1720,117 @@ mod tests {
     fn a_malformed_peer_never_joins_the_punch_walk() {
         let body = r#"{"addresses":["192.0.2.1:5000","192.0.2.2:notaport","[2001:db8::1]:6000"]}"#;
         assert_eq!(
-            json_addr_list(body, "addresses"),
+            json_addr_list(&crate::json::parse(body).expect("json"), "addresses"),
             vec![
                 "192.0.2.1:5000".parse().expect("address"),
                 "[2001:db8::1]:6000".parse().expect("address"),
             ]
         );
+    }
+
+    /// The response path indexes the pending connect by the event's own spelling.
+    #[test]
+    fn a_punch_event_keeps_the_nonce_spelling() {
+        let nonce = realm::hex_encode(&[0xab; realm::NONCE_SIZE]).to_ascii_uppercase();
+        let obfs = realm::hex_encode(&[0xcd; realm::OBFS_SIZE]);
+        let body = format!(
+            "event:punch\ndata:{{\"addresses\":[],\"nonce\":\"{nonce}\",\"obfs\":\"{obfs}\"}}\n\n"
+        );
+        let mut stream = EventStream {
+            reader: std::io::BufReader::new(Box::new(std::io::Cursor::new(body.into_bytes()))),
+            event: String::new(),
+            data: String::new(),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let (_, _, seen) = stream.next_punch().expect("punch");
+        assert_eq!(seen, nonce);
+    }
+
+    /// Whitespace around a field's colon is legal JSON and must not hide the field.
+    #[test]
+    fn a_reply_with_spaces_parses() {
+        let body = crate::json::parse(r#"{"session_id" : "abc", "ttl" : 20}"#).expect("json");
+        assert_eq!(json_string(&body, "session_id").as_deref(), Some("abc"));
+        assert_eq!(json_u64(&body, "ttl"), Some(20));
+    }
+
+    /// The rendezvous accepts at most eight addresses; a longer merged list keeps both families.
+    #[test]
+    fn a_long_candidate_list_keeps_both_families() {
+        let locals = (1..=6)
+            .map(|port| format!("192.0.2.1:{port}").parse().expect("v4"))
+            .chain((1..=4).map(|port| format!("[2001:db8::1]:{port}").parse().expect("v6")))
+            .collect();
+        let capped = cap_locals(locals);
+        assert_eq!(capped.len(), 8);
+        assert!(capped.iter().any(SocketAddr::is_ipv4));
+        assert!(capped.iter().any(SocketAddr::is_ipv6));
+    }
+
+    /// Chunk boundaries count bytes, so a character split across two chunks still decodes once.
+    #[test]
+    fn a_character_split_across_chunks_still_decodes() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n\xc3\r\n1\r\n\xa9\r\n0\r\n\r\n";
+        assert_eq!(
+            read_http_body(&mut std::io::Cursor::new(response.to_vec()), false).as_deref(),
+            Some("\u{e9}")
+        );
+    }
+
+    /// A close-delimited body is read to the end instead of being treated as empty.
+    #[test]
+    fn a_close_delimited_body_is_read() {
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+        assert_eq!(
+            read_http_body(&mut std::io::Cursor::new(response.to_vec()), false).as_deref(),
+            Some("hello")
+        );
+    }
+
+    /// A status that cannot carry a body ends at the blank line, so a peer that holds the
+    /// connection open is not read until the deadline.
+    #[test]
+    fn a_bodyless_status_does_not_wait_for_one() {
+        struct HeadThenStall {
+            head: Vec<u8>,
+        }
+        impl Read for HeadThenStall {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.head.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "body read after a bodyless status",
+                    ));
+                }
+                let at = buf.len().min(self.head.len());
+                buf[..at].copy_from_slice(&self.head[..at]);
+                self.head.drain(..at);
+                Ok(at)
+            }
+        }
+        impl Write for HeadThenStall {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for (status, expected) in [
+            ("205 Reset Content", Some("")),
+            ("101 Switching Protocols", None),
+            ("304 Not Modified", None),
+        ] {
+            let mut stream = HeadThenStall {
+                head: format!("HTTP/1.1 {status}\r\n\r\n").into_bytes(),
+            };
+            assert_eq!(
+                read_http_body(&mut stream, false).as_deref(),
+                expected,
+                "{status} read a body"
+            );
+        }
     }
 
     /// A loopback gateway whose description has no `URLBase`, so its relative control URL resolves

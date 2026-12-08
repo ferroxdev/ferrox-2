@@ -272,10 +272,10 @@ fn response_body(head: &[u8], status: u16) -> Option<Body> {
         Some(Body::Chunked)
     } else if let Some(length) = length {
         Some(Body::Fixed(length))
-    } else if (200..300).contains(&status) {
-        Some(Body::None)
-    } else {
+    } else if transfer_encoding || !(200..300).contains(&status) {
         Some(Body::Close)
+    } else {
+        Some(Body::None)
     }
 }
 
@@ -702,6 +702,14 @@ mod tests {
         assert!(response_body(twice, 200).is_none());
     }
 
+    /// A non-chunked `Transfer-Encoding` is close-delimited even on a `200`: the relay must
+    /// consume the body, not hand it to the tunnel.
+    #[test]
+    fn a_non_chunked_transfer_coding_is_close_delimited() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert!(matches!(response_body(head, 200), Some(Body::Close)));
+    }
+
     #[test]
     fn a_custom_204_response_is_accepted() {
         let listener = crate::conn::test_bind("127.0.0.1:0").expect("binds");
@@ -774,12 +782,26 @@ mod tests {
     /// The record arm takes the buffer its own head read filled, head octets and all: what rode behind the delimiter is handed over inside it, not copied into a second owner.
     #[test]
     fn the_record_head_hands_over_the_buffer_it_filled() {
+        struct Watched {
+            inner: std::io::Cursor<Vec<u8>>,
+            seen: Vec<(usize, usize)>,
+        }
+        impl Read for Watched {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.seen.push((buf.as_ptr() as usize, n));
+                Ok(n)
+            }
+        }
         const HEAD: &[u8] = b"GET /camouflage HTTP/1.1\r\nHost: h\r\n\r\n";
         const TAIL: &[u8] = b"ping";
         let mut wire = Vec::from(HEAD);
         wire.extend_from_slice(TAIL);
         let (reader, _write) = accept_split(
-            std::io::Cursor::new(wire),
+            Watched {
+                inner: std::io::Cursor::new(wire),
+                seen: Vec::new(),
+            },
             Vec::new(),
             &["/camouflage".to_owned()],
             None,
@@ -791,8 +813,17 @@ mod tests {
             HEAD.len() + TAIL.len(),
             "one buffer carries the request and what rode behind it"
         );
+        let base = reader.prefix.as_ptr() as usize;
+        let end = base + reader.prefix.capacity();
+        assert!(!reader.read.seen.is_empty(), "the head read saw no buffer");
+        for (at, len) in &reader.read.seen {
+            assert!(
+                *at >= base && *at + *len <= end,
+                "the head read wrote outside the retained buffer"
+            );
+        }
         assert_eq!(
-            reader.prefix[reader.at..].as_ptr() as usize - reader.prefix.as_ptr() as usize,
+            reader.prefix[reader.at..].as_ptr() as usize - base,
             reader.at,
             "and those bytes lie inside the allocation the head read made"
         );
@@ -1174,6 +1205,7 @@ mod tests {
         struct Stalls {
             head: &'static [u8],
             at: usize,
+            asked: Arc<Mutex<Vec<u8>>>,
         }
         impl Read for Stalls {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -1184,20 +1216,29 @@ mod tests {
                     return Ok(n);
                 }
                 thread::sleep(std::time::Duration::from_millis(20));
-                buf[0] = b'r';
+                buf[0] = b'\n';
+                self.asked
+                    .lock()
+                    .expect("asked lock")
+                    .extend_from_slice(&buf[..1]);
                 Ok(1)
             }
         }
         impl crate::proxy::RelayPoll for Stalls {
             fn arm_relay_poll(&mut self) {}
         }
-        let head = b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx";
+        let head = b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r";
+        let asked = Arc::new(Mutex::new(Vec::new()));
         crate::budgets::apply(&crate::config::Budgets {
             head_arrival: Some(std::time::Duration::from_millis(5)),
             ..crate::config::Budgets::default()
         });
         let refused = connect_split(
-            Stalls { head, at: 0 },
+            Stalls {
+                head,
+                at: 0,
+                asked: Arc::clone(&asked),
+            },
             Vec::new(),
             "oracle.example",
             "/camouflage",
@@ -1206,6 +1247,11 @@ mod tests {
         .is_none();
         crate::budgets::clear();
         assert!(refused);
+        assert_eq!(
+            *asked.lock().expect("asked lock"),
+            b"\n",
+            "the read that completes the chunk suffix was never reached"
+        );
     }
 
     #[test]

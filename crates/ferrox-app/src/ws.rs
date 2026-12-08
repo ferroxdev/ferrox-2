@@ -424,13 +424,30 @@ impl<R: Read> WsReader<R> {
         // SAFETY: `have_init` describes `have`, whose tail this reader owns.
         unsafe { ferrox_core::read::init_room(&mut self.have, &mut self.have_init, base + room) };
         let taken = loop {
+            if let Some(until) = self.handshake
+                && std::time::Instant::now() >= until
+            {
+                self.have.truncate(base);
+                self.eof = true;
+                break 0;
+            }
+            self.reads += 1;
             match self.read.read(&mut self.have[base..]) {
                 Ok(0) => {
                     self.have.truncate(base);
                     self.eof = true;
                     break 0;
                 }
-                Ok(n) => break n,
+                Ok(n) => {
+                    if let Some(until) = self.handshake
+                        && std::time::Instant::now() >= until
+                    {
+                        self.have.truncate(base);
+                        self.eof = true;
+                        break 0;
+                    }
+                    break n;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) if crate::proxy::is_timeout(&error) => match self.handshake {
                     // The opening decode is the one wait a budget owns, and a silence past it is the end.
@@ -454,7 +471,6 @@ impl<R: Read> WsReader<R> {
                 }
             }
         };
-        self.reads += 1;
         self.have.truncate(base + taken);
         Ok(taken > 0)
     }
@@ -494,6 +510,12 @@ impl<R: Read> WsReader<R> {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "websocket frame is malformed",
+                ));
+            }
+            if masked == self.shared.masked {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "websocket frame mask does not match the endpoint role",
                 ));
             }
             let marker = usize::from(head[1] & 0x7F);
@@ -644,7 +666,6 @@ impl<R: Read> WsReader<R> {
                 .lock()
                 .map_or(true, |pending| !pending.is_empty())
         {
-            drop(stream);
             self.shared.defer(opcode, payload);
             return;
         }
@@ -1809,7 +1830,7 @@ mod tests {
                     stream: Mutex::new(Box::new(stream.try_clone().expect("clones"))
                         as Box<dyn crate::proxy::FrameWrite + Send>),
                     closed: AtomicBool::new(false),
-                    masked: false,
+                    masked: !masked,
                     open: AtomicUsize::new(0),
                     cut: AtomicUsize::new(0),
                     pending: Mutex::new(Vec::new()),
@@ -1852,7 +1873,7 @@ mod tests {
         let shared = Arc::new(Shared {
             stream: Mutex::new(Box::new(Sink::default())),
             closed: AtomicBool::new(false),
-            masked: false,
+            masked: true,
             open: AtomicUsize::new(0),
             cut: AtomicUsize::new(0),
             pending: Mutex::new(Vec::new()),
@@ -2014,7 +2035,7 @@ mod tests {
                 open: AtomicUsize::new(0),
                 cut: AtomicUsize::new(0),
                 pending: Mutex::new(Vec::new()),
-                masked: false,
+                masked: true,
             }),
             have: Vec::new(),
             have_init: 0,
@@ -2052,7 +2073,7 @@ mod tests {
                 open: AtomicUsize::new(0),
                 cut: AtomicUsize::new(0),
                 pending: Mutex::new(Vec::new()),
-                masked: false,
+                masked: true,
             }),
             have: Vec::new(),
             have_init: 0,
@@ -2086,7 +2107,7 @@ mod tests {
                 open: AtomicUsize::new(0),
                 cut: AtomicUsize::new(0),
                 pending: Mutex::new(Vec::new()),
-                masked: false,
+                masked: true,
             }),
             have: Vec::new(),
             have_init: 0,
@@ -2121,6 +2142,59 @@ mod tests {
         let mut buf = [0u8; 16];
         let error = reader.read(&mut buf).expect_err("the head is short");
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_frame_masked_on_the_wrong_side_is_refused() {
+        let wire = vec![0x80 | OP_DATA, 0x80 | 1, 0, 0, 0, 0, b'x'];
+        let mut reader = reader_for_frames(wire);
+        let mut buf = [0u8; 16];
+        let error = reader.read(&mut buf).expect_err("the mask is wrong");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    struct Late(Vec<u8>);
+
+    impl Read for Late {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let n = self.0.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_frame_that_lands_past_the_opening_budget_is_dropped() {
+        let mut wire = vec![0x80 | OP_DATA, 1];
+        wire.push(b'x');
+        let mut reader = WsReader {
+            read: Late(wire),
+            shared: Arc::new(Shared {
+                stream: Mutex::new(Box::new(Sink::default())),
+                closed: AtomicBool::new(false),
+                open: AtomicUsize::new(0),
+                cut: AtomicUsize::new(0),
+                pending: Mutex::new(Vec::new()),
+                masked: true,
+            }),
+            have: Vec::new(),
+            have_init: 0,
+            at: 0,
+            msg_end: 0,
+            early: Vec::new(),
+            eat: 0,
+            eof: false,
+            coalesce: false,
+            assembling: false,
+            handshake: Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+            deferred: None,
+            reads: 0,
+        };
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).expect("read"), 0);
+        assert_eq!(reader.reads(), 1, "the read was attempted and dropped");
     }
 
     /// A handshake key is base64 for exactly sixteen bytes; anything else cannot be the nonce the
@@ -2254,7 +2328,7 @@ mod tests {
                 open: AtomicUsize::new(0),
                 cut: AtomicUsize::new(0),
                 pending: Mutex::new(Vec::new()),
-                masked: false,
+                masked: true,
             }),
             have: Vec::new(),
             have_init: 0,
@@ -2377,7 +2451,7 @@ mod tests {
                 open: AtomicUsize::new(0),
                 cut: AtomicUsize::new(0),
                 pending: Mutex::new(Vec::new()),
-                masked: false,
+                masked: true,
             }),
             have: Vec::new(),
             have_init: 0,
@@ -2414,8 +2488,8 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accepts");
-            assert!(write_frame(&mut stream, true, OP_TEXT, b"TEXT-OK\n"));
-            assert!(write_frame(&mut stream, true, OP_DATA, b"BIN-OK\n"));
+            assert!(write_frame(&mut stream, false, OP_TEXT, b"TEXT-OK\n"));
+            assert!(write_frame(&mut stream, false, OP_DATA, b"BIN-OK\n"));
         });
         let stream = Connection::connect(("127.0.0.1", port)).expect("connects");
         let shared = Arc::new(Shared {
@@ -2425,7 +2499,7 @@ mod tests {
             open: AtomicUsize::new(0),
             cut: AtomicUsize::new(0),
             pending: Mutex::new(Vec::new()),
-            masked: false,
+            masked: true,
         });
         let mut reader = WsReader {
             read: stream,
@@ -2471,7 +2545,7 @@ mod tests {
             open: AtomicUsize::new(0),
             cut: AtomicUsize::new(0),
             pending: Mutex::new(Vec::new()),
-            masked: false,
+            masked: true,
         });
         let frames = 64usize;
         let mut wire = Vec::new();
@@ -2634,7 +2708,11 @@ mod tests {
             let window = crate::proxy::WindowRead::read_window(&mut reader).expect("reads");
             assert_eq!(window.parts().len(), 3, "three frames, one window");
         }
-        assert_eq!(reader.reads(), 3, "one syscall per frame, not per span");
+        assert_eq!(
+            reader.reads(),
+            4,
+            "one read per frame plus the poll that ended the window"
+        );
         let base = reader.have.as_ptr();
         let capacity = reader.have.capacity();
         {
@@ -2715,6 +2793,10 @@ mod tests {
     }
 
     fn window_reader<R: Read>(read: R, have: Vec<u8>) -> WsReader<R> {
+        window_reader_as(read, have, true)
+    }
+
+    fn window_reader_as<R: Read>(read: R, have: Vec<u8>, masked: bool) -> WsReader<R> {
         WsReader {
             read,
             shared: Arc::new(Shared {
@@ -2723,7 +2805,7 @@ mod tests {
                 open: AtomicUsize::new(0),
                 cut: AtomicUsize::new(0),
                 pending: Mutex::new(Vec::new()),
-                masked: false,
+                masked,
             }),
             have_init: have.len(),
             have,
@@ -2754,7 +2836,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, byte)| byte ^ mask[i % 4]),
         );
-        let mut reader = window_reader(std::io::Cursor::new(Vec::new()), wire);
+        let mut reader = window_reader_as(std::io::Cursor::new(Vec::new()), wire, false);
         let window_ptr;
         {
             let window = crate::proxy::WindowRead::read_window(&mut reader).expect("reads");
@@ -3195,7 +3277,7 @@ mod tests {
             Vec::new(),
             have,
             HEAD.len(),
-            false,
+            true,
         );
         let mut got = [0u8; 2];
         assert_eq!(reader.read(&mut got).expect("delivers"), 2);

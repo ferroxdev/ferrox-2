@@ -710,9 +710,13 @@ impl Drop for StageCleanup<'_> {
 ///
 /// The datagram is the whole arithmetic of a QUIC lane's syscall count. A packet carries 1350 bytes of UDP payload instead of the 1200 quiche defaults to, so a megabyte leaves in 776 datagrams rather than 874 — 11.2 percent fewer sends, fewer ACKs, and fewer receive interrupts for the same bytes, and the lane's own receive buffer is already exactly this wide, so what it advertises is what it can hold.
 pub(crate) fn tune_transport(config: &mut quiche::Config) {
-    config.set_max_idle_timeout(IDLE_TIMEOUT_MS);
+    tune_transport_without_early_data(config);
     // Resumption rides one stored session per edge, so a later dial leaves with 0-RTT.
     config.enable_early_data();
+}
+
+pub(crate) fn tune_transport_without_early_data(config: &mut quiche::Config) {
+    config.set_max_idle_timeout(IDLE_TIMEOUT_MS);
     // Four spare source IDs let a queued lane migrate without asking for identifiers mid-move.
     config.set_active_connection_id_limit(4);
     let _ = config.set_ticket_key(ticket_key());
@@ -880,6 +884,14 @@ pub(crate) fn tune(config: &mut quiche::Config, alpn: &[u8]) -> bool {
     true
 }
 
+pub(crate) fn tune_without_early_data(config: &mut quiche::Config, alpn: &[u8]) -> bool {
+    if config.set_application_protos(&[alpn]).is_err() {
+        return false;
+    }
+    tune_transport_without_early_data(config);
+    true
+}
+
 /// A serving identity: the lane's own tuning plus the certificate chain quiche reads at load time.
 pub(crate) fn serve_config(identity: &ferrox_core::tls::TlsServerConfig) -> Option<quiche::Config> {
     let mut config = tls_config(identity)?;
@@ -913,7 +925,7 @@ pub(crate) fn quiche_config_insecure_alpn(
     cc: Option<&str>,
     alpn: &[&[u8]],
 ) -> Option<quiche::Config> {
-    build_quiche_config(&[], cc, alpn, false)
+    build_quiche_config(&[], cc, alpn, false, true)
 }
 
 /// The same staged trust bundle and tuning under another ALPN, for a client
@@ -923,7 +935,15 @@ pub(crate) fn quiche_config_alpn(
     cc: Option<&str>,
     alpn: &[&[u8]],
 ) -> Option<quiche::Config> {
-    build_quiche_config(roots, cc, alpn, true)
+    build_quiche_config(roots, cc, alpn, true, true)
+}
+
+pub(crate) fn quiche_config_alpn_without_early_data(
+    roots: &[Vec<u8>],
+    cc: Option<&str>,
+    alpn: &[&[u8]],
+) -> Option<quiche::Config> {
+    build_quiche_config(roots, cc, alpn, true, false)
 }
 
 fn build_quiche_config(
@@ -931,6 +951,7 @@ fn build_quiche_config(
     cc: Option<&str>,
     alpn: &[&[u8]],
     verify: bool,
+    early: bool,
 ) -> Option<quiche::Config> {
     if verify && roots.is_empty() {
         return None;
@@ -957,7 +978,10 @@ fn build_quiche_config(
             if let Some(name) = cc {
                 config.set_cc_algorithm_name(name).ok()?;
             }
-            tune_transport(&mut config);
+            tune_transport_without_early_data(&mut config);
+            if early {
+                config.enable_early_data();
+            }
             if let Some((_, path_text)) = &staged {
                 config.load_verify_locations_from_file(path_text).ok()?;
             }
