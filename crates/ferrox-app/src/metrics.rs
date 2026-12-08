@@ -245,59 +245,8 @@ fn thread_count() -> usize {
 
 fn expvar() -> String {
     let snapshot = stats::snapshot();
-    let mut rows = Vec::new();
-    for (tag, traffic) in &snapshot.inbound {
-        if traffic.uplink_registered {
-            rows.push((
-                format!("inbound>>>{tag}>>>traffic>>>uplink"),
-                traffic.uplink,
-            ));
-        }
-        if traffic.downlink_registered {
-            rows.push((
-                format!("inbound>>>{tag}>>>traffic>>>downlink"),
-                traffic.downlink,
-            ));
-        }
-    }
-    for (tag, traffic) in &snapshot.outbound {
-        if traffic.uplink_registered {
-            rows.push((
-                format!("outbound>>>{tag}>>>traffic>>>uplink"),
-                traffic.uplink,
-            ));
-        }
-        if traffic.downlink_registered {
-            rows.push((
-                format!("outbound>>>{tag}>>>traffic>>>downlink"),
-                traffic.downlink,
-            ));
-        }
-    }
-    for (email, traffic) in &snapshot.user {
-        if traffic.uplink_registered {
-            rows.push((format!("user>>>{email}>>>traffic>>>uplink"), traffic.uplink));
-        }
-        if traffic.downlink_registered {
-            rows.push((
-                format!("user>>>{email}>>>traffic>>>downlink"),
-                traffic.downlink,
-            ));
-        }
-    }
-    for (email, count) in &snapshot.online {
-        rows.push((format!("user>>>{email}>>>online"), count.cast_signed()));
-    }
     let mut out = String::from("{");
-    for (index, (name, value)) in rows.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        write_string(&mut out, name);
-        out.push(':');
-        out.push_str(&value.to_string());
-    }
-    if !rows.is_empty() {
+    if expvar_rows(&mut out, &snapshot) {
         out.push(',');
     }
     out.push_str("\"stats\":");
@@ -306,6 +255,112 @@ fn expvar() -> String {
     out.push_str(&observatory_tree());
     out.push('}');
     out
+}
+
+fn expvar_rows(out: &mut String, snapshot: &stats::Snapshot) -> bool {
+    let mut any = false;
+    for (tag, traffic) in &snapshot.inbound {
+        if traffic.uplink_registered {
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "inbound",
+                tag,
+                ">>>traffic>>>uplink",
+                traffic.uplink,
+            );
+        }
+        if traffic.downlink_registered {
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "inbound",
+                tag,
+                ">>>traffic>>>downlink",
+                traffic.downlink,
+            );
+        }
+    }
+    for (tag, traffic) in &snapshot.outbound {
+        if traffic.uplink_registered {
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "outbound",
+                tag,
+                ">>>traffic>>>uplink",
+                traffic.uplink,
+            );
+        }
+        if traffic.downlink_registered {
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "outbound",
+                tag,
+                ">>>traffic>>>downlink",
+                traffic.downlink,
+            );
+        }
+    }
+    for (email, traffic) in &snapshot.user {
+        if traffic.uplink_registered {
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "user",
+                email,
+                ">>>traffic>>>uplink",
+                traffic.uplink,
+            );
+        }
+        if traffic.downlink_registered {
+            expvar_traffic_row(
+                out,
+                &mut any,
+                "user",
+                email,
+                ">>>traffic>>>downlink",
+                traffic.downlink,
+            );
+        }
+    }
+    for (email, count) in &snapshot.online {
+        if any {
+            out.push(',');
+        }
+        any = true;
+        expvar_name(out, "user", email, ">>>online");
+        out.push(':');
+        let _ = write!(out, "{}", count.cast_signed());
+    }
+    any
+}
+
+fn expvar_traffic_row(
+    out: &mut String,
+    any: &mut bool,
+    kind: &str,
+    tag: &str,
+    suffix: &str,
+    value: i64,
+) {
+    if *any {
+        out.push(',');
+    }
+    *any = true;
+    expvar_name(out, kind, tag, suffix);
+    out.push(':');
+    let _ = write!(out, "{value}");
+}
+
+fn expvar_name(out: &mut String, kind: &str, name: &str, suffix: &str) {
+    out.push('"');
+    crate::json::write_string_content(kind, out);
+    out.push_str(">>>");
+    crate::json::write_string_content(name, out);
+    out.push_str(suffix);
+    out.push('"');
 }
 
 fn observatory_tree() -> String {
@@ -492,7 +547,14 @@ fn prometheus() -> String {
 }
 
 fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+    if !value
+        .as_bytes()
+        .iter()
+        .any(|byte| matches!(byte, b'\\' | b'"' | b'\n'))
+    {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len() + 8);
     for character in value.chars() {
         match character {
             '\\' => out.push_str("\\\\"),
@@ -738,5 +800,128 @@ mod math_order3_cost {
             assert_eq!(super::escape(value), old_escape(value));
         }
         assert_eq!(escape_fast("a\"b\\c\nd", 4), escape_old("a\"b\\c\nd", 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order5_cost {
+    use super::stats::{Snapshot, Traffic};
+
+    fn snapshot() -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        snapshot.inbound.insert(
+            "in>tag".to_owned(),
+            Traffic {
+                uplink: 1234,
+                downlink: 5678,
+                uplink_registered: true,
+                downlink_registered: true,
+            },
+        );
+        snapshot.outbound.insert(
+            "out\"tag".to_owned(),
+            Traffic {
+                uplink: 9,
+                downlink: 10,
+                uplink_registered: true,
+                downlink_registered: false,
+            },
+        );
+        snapshot.user.insert(
+            "user\\tag".to_owned(),
+            Traffic {
+                uplink: 11,
+                downlink: 12,
+                uplink_registered: true,
+                downlink_registered: true,
+            },
+        );
+        snapshot.online.insert("online\nuser".to_owned(), 7);
+        snapshot
+    }
+
+    fn old_rows(snapshot: &Snapshot) -> String {
+        let mut rows = Vec::new();
+        for (tag, traffic) in &snapshot.inbound {
+            if traffic.uplink_registered {
+                rows.push((
+                    format!("inbound>>>{tag}>>>traffic>>>uplink"),
+                    traffic.uplink,
+                ));
+            }
+            if traffic.downlink_registered {
+                rows.push((
+                    format!("inbound>>>{tag}>>>traffic>>>downlink"),
+                    traffic.downlink,
+                ));
+            }
+        }
+        for (tag, traffic) in &snapshot.outbound {
+            if traffic.uplink_registered {
+                rows.push((
+                    format!("outbound>>>{tag}>>>traffic>>>uplink"),
+                    traffic.uplink,
+                ));
+            }
+            if traffic.downlink_registered {
+                rows.push((
+                    format!("outbound>>>{tag}>>>traffic>>>downlink"),
+                    traffic.downlink,
+                ));
+            }
+        }
+        for (email, traffic) in &snapshot.user {
+            if traffic.uplink_registered {
+                rows.push((format!("user>>>{email}>>>traffic>>>uplink"), traffic.uplink));
+            }
+            if traffic.downlink_registered {
+                rows.push((
+                    format!("user>>>{email}>>>traffic>>>downlink"),
+                    traffic.downlink,
+                ));
+            }
+        }
+        for (email, count) in &snapshot.online {
+            rows.push((format!("user>>>{email}>>>online"), count.cast_signed()));
+        }
+        let mut out = String::new();
+        for (index, (name, value)) in rows.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            super::write_string(&mut out, name);
+            out.push(':');
+            out.push_str(&value.to_string());
+        }
+        out
+    }
+
+    #[inline(never)]
+    fn rows_old(snapshot: &Snapshot, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(old_rows(std::hint::black_box(snapshot)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn rows_fast(snapshot: &Snapshot, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(256);
+            super::expvar_rows(&mut out, std::hint::black_box(snapshot));
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_expvar_counters_cost_one_write() {
+        let snapshot = snapshot();
+        let mut fast = String::new();
+        super::expvar_rows(&mut fast, &snapshot);
+        assert_eq!(fast, old_rows(&snapshot));
+        assert_eq!(rows_fast(&snapshot, 64), rows_old(&snapshot, 64));
     }
 }

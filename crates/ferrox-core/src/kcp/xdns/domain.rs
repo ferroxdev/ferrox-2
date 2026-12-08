@@ -59,9 +59,18 @@ fn base32_value(byte: u8) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
 fn base32_decode(data: &[u8]) -> Option<Vec<u8>> {
-    let full = data.len() / 8 * 8;
-    let remainder = data.len() % 8;
+    let mut out = vec![0u8; decoded_len(data.len())];
+    let len = base32_decode_prefix_into(data, &mut out)?;
+    out.truncate(len);
+    Some(out)
+}
+
+fn base32_decode_prefix_into(prefix: &[u8], out: &mut [u8]) -> Option<usize> {
+    let len = prefix.iter().filter(|&&byte| byte != b'.').count();
+    let full = len / 8 * 8;
+    let remainder = len % 8;
     let kept = match remainder {
         0 => 0,
         2 => 1,
@@ -70,19 +79,25 @@ fn base32_decode(data: &[u8]) -> Option<Vec<u8>> {
         7 => 4,
         _ => return None,
     };
-    let mut out = Vec::with_capacity(decoded_len(data.len()));
+    let limit = decoded_len(full) + kept;
+    let mut written = 0usize;
+    let mut produced = 0usize;
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
-    for (index, &byte) in data.iter().enumerate() {
+    for (index, &byte) in prefix.iter().filter(|&&byte| byte != b'.').enumerate() {
         let value = base32_value(byte)?;
         buffer = (buffer << 5) | u32::from(value);
         bits += 5;
-        if bits >= 8 && (index < full || out.len() < decoded_len(full) + kept) {
+        if bits >= 8 && (index < full || produced < limit) {
             bits -= 8;
-            out.push((buffer >> bits) as u8);
+            if written < out.len() {
+                out[written] = (buffer >> bits) as u8;
+                written += 1;
+            }
+            produced += 1;
         }
     }
-    Some(out)
+    Some(written)
 }
 
 fn adapt(mut delta: u32, points: u32, first: bool) -> u32 {
@@ -297,18 +312,7 @@ impl Domain {
         }
         let theirs = name.data();
         let prefix = &theirs[..theirs.len() - self.name.data_len()];
-        let mut encoded = Vec::with_capacity(prefix.len());
-        for byte in prefix {
-            if *byte != b'.' {
-                encoded.push(byte.to_ascii_uppercase());
-            }
-        }
-        let Some(bytes) = base32_decode(&encoded) else {
-            return 0;
-        };
-        let len = bytes.len().min(decoded.len());
-        decoded[..len].copy_from_slice(&bytes[..len]);
-        len
+        base32_decode_prefix_into(prefix, decoded).unwrap_or(0)
     }
 }
 
@@ -368,5 +372,105 @@ mod tests {
     fn punycode_matches_rfc_3492_example() {
         assert_eq!(punycode("münchen").as_deref(), Some("mnchen-3ya"));
         assert_eq!(to_ascii("münchen.de").as_deref(), Some("xn--mnchen-3ya.de"));
+    }
+}
+
+#[cfg(test)]
+mod math_order5_cost {
+    use super::*;
+
+    fn old_base32_decode(data: &[u8]) -> Option<Vec<u8>> {
+        let full = data.len() / 8 * 8;
+        let remainder = data.len() % 8;
+        let kept = match remainder {
+            0 => 0,
+            2 => 1,
+            4 => 2,
+            5 => 3,
+            7 => 4,
+            _ => return None,
+        };
+        let mut out = Vec::with_capacity(decoded_len(data.len()));
+        let mut buffer: u32 = 0;
+        let mut bits = 0u32;
+        for (index, &byte) in data.iter().enumerate() {
+            let value = base32_value(byte)?;
+            buffer = (buffer << 5) | u32::from(value);
+            bits += 5;
+            if bits >= 8 && (index < full || out.len() < decoded_len(full) + kept) {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+            }
+        }
+        Some(out)
+    }
+
+    fn old_decode(domain: &Domain, decoded: &mut [u8], name: &Name) -> usize {
+        if !domain.is_domain(name) {
+            return 0;
+        }
+        let theirs = name.data();
+        let prefix = &theirs[..theirs.len() - domain.name.data_len()];
+        let mut encoded = Vec::with_capacity(prefix.len());
+        for byte in prefix {
+            if *byte != b'.' {
+                encoded.push(byte.to_ascii_uppercase());
+            }
+        }
+        let Some(bytes) = old_base32_decode(&encoded) else {
+            return 0;
+        };
+        let len = bytes.len().min(decoded.len());
+        decoded[..len].copy_from_slice(&bytes[..len]);
+        len
+    }
+
+    #[inline(never)]
+    fn decode_old(domain: &Domain, decoded: &mut [u8], name: &Name, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_decode(
+                std::hint::black_box(domain),
+                std::hint::black_box(&mut *decoded),
+                std::hint::black_box(name),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn decode_fast(domain: &Domain, decoded: &mut [u8], name: &Name, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += domain.decode(
+                std::hint::black_box(&mut *decoded),
+                std::hint::black_box(name),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_xdns_name_decodes_into_the_caller() {
+        let domain = Domain::new("example.com", 255, 63, &[TYPE_TXT], 0).expect("domain");
+        let payload: Vec<u8> = (0..64).map(|index| (index * 37 + 64) as u8).collect();
+        let name = domain.encode(&payload).expect("name");
+        for len in [0usize, 1, 8, 32, 255] {
+            let mut old = [0u8; 255];
+            let mut new = [0u8; 255];
+            let old_len = old_decode(&domain, &mut old[..len], &name);
+            let new_len = domain.decode(&mut new[..len], &name);
+            assert_eq!(old_len, new_len, "{len}");
+            assert_eq!(old[..old_len], new[..new_len], "{len}");
+        }
+        let other = Name::from_ascii("x.other.com").expect("name");
+        let mut out = [0u8; 255];
+        assert_eq!(domain.decode(&mut out, &other), 0);
+        let malformed = Name::from_ascii("nbs.example.com").expect("name");
+        assert_eq!(domain.decode(&mut out, &malformed), 0);
+        assert_eq!(
+            decode_fast(&domain, &mut [0u8; 255], &name, 64),
+            decode_old(&domain, &mut [0u8; 255], &name, 64)
+        );
     }
 }

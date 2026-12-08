@@ -551,17 +551,35 @@ impl EventStream {
 /// already answered `valid_realm_id`, so the escape is the one needed for anything the pattern
 /// admits.
 fn join_path(id: &str, sub: &str) -> String {
-    let id = sanitize_id(id);
-    if sub.is_empty() {
-        format!("/v1/{id}")
-    } else {
-        format!("/v1/{id}/{sub}")
+    let mut out = String::with_capacity(5 + id.len() + sub.len());
+    out.push_str("/v1/");
+    for character in id.chars() {
+        match character {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            character => out.push(character),
+        }
     }
+    if !sub.is_empty() {
+        out.push('/');
+        out.push_str(sub);
+    }
+    out
 }
 
 fn sanitize_id(id: &str) -> String {
-    // `valid_realm_id` admits only chars the path needs no escape for.
-    id.replace('%', "%25").replace('?', "%3F")
+    if !id.contains(['%', '?']) {
+        return id.to_owned();
+    }
+    let mut out = String::with_capacity(id.len());
+    for character in id.chars() {
+        match character {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            character => out.push(character),
+        }
+    }
+    out
 }
 
 /// The most addresses the reference rendezvous accepts in one announcement.
@@ -601,20 +619,30 @@ fn cap_locals(mut locals: Vec<SocketAddr>) -> Vec<SocketAddr> {
 
 /// The JSON addresses object the rendezvous reads: `{"addresses":["ip:port"]}`.
 fn encode_addresses(addrs: &[SocketAddr]) -> String {
-    format!("{{\"addresses\":{}}}", encode_address_list(addrs))
+    let mut body = String::with_capacity(17 + addrs.len() * 20);
+    body.push_str("{\"addresses\":");
+    push_address_list(&mut body, addrs);
+    body.push('}');
+    body
 }
 
 fn encode_address_list(addrs: &[SocketAddr]) -> String {
-    let mut body = String::with_capacity(16 + addrs.len() * 20);
+    let mut body = String::with_capacity(2 + addrs.len() * 20);
+    push_address_list(&mut body, addrs);
+    body
+}
+
+fn push_address_list(body: &mut String, addrs: &[SocketAddr]) {
     body.push('[');
     for (at, addr) in addrs.iter().enumerate() {
         if at > 0 {
             body.push(',');
         }
-        crate::json::write(&crate::json::Json::Str(addr.to_string()), &mut body);
+        body.push('"');
+        let _ = std::fmt::write(body, format_args!("{addr}"));
+        body.push('"');
     }
     body.push(']');
-    body
 }
 
 /// Read one HTTP response body off `stream` as text, refusing the body a chunked or content-length
@@ -2390,5 +2418,159 @@ mod http_body_cost {
             old_read_http_body(&mut std::io::Cursor::new(raw.clone()), false)
         );
         assert_eq!(body_fast(&raw, 64), body_old(&raw, 64));
+    }
+}
+
+#[cfg(test)]
+mod math_order5_cost {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn addresses() -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for index in 0..32u16 {
+            out.push(SocketAddr::from((
+                Ipv4Addr::new(192, 0, 2, index as u8),
+                1000 + index,
+            )));
+            out.push(SocketAddr::from((
+                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, index + 1),
+                2000 + index,
+            )));
+        }
+        out
+    }
+
+    fn old_encode_address_list(addrs: &[SocketAddr]) -> String {
+        let mut body = String::with_capacity(16 + addrs.len() * 20);
+        body.push('[');
+        for (at, addr) in addrs.iter().enumerate() {
+            if at > 0 {
+                body.push(',');
+            }
+            crate::json::write(&crate::json::Json::Str(addr.to_string()), &mut body);
+        }
+        body.push(']');
+        body
+    }
+
+    fn old_encode_addresses(addrs: &[SocketAddr]) -> String {
+        format!("{{\"addresses\":{}}}", old_encode_address_list(addrs))
+    }
+
+    fn old_sanitize_id(id: &str) -> String {
+        id.replace('%', "%25").replace('?', "%3F")
+    }
+
+    fn old_join_path(id: &str, sub: &str) -> String {
+        let id = old_sanitize_id(id);
+        if sub.is_empty() {
+            format!("/v1/{id}")
+        } else {
+            format!("/v1/{id}/{sub}")
+        }
+    }
+
+    #[inline(never)]
+    fn addresses_old(addrs: &[SocketAddr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_encode_addresses(std::hint::black_box(addrs)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn addresses_fast(addrs: &[SocketAddr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += encode_addresses(std::hint::black_box(addrs)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_list_old(addrs: &[SocketAddr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_encode_address_list(std::hint::black_box(addrs)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn address_list_fast(addrs: &[SocketAddr], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += encode_address_list(std::hint::black_box(addrs)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn sanitize_old(id: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_sanitize_id(std::hint::black_box(id)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn sanitize_fast(id: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += sanitize_id(std::hint::black_box(id)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn path_old(id: &str, sub: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_join_path(std::hint::black_box(id), std::hint::black_box(sub)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn path_fast(id: &str, sub: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += join_path(std::hint::black_box(id), std::hint::black_box(sub)).len();
+        }
+        total
+    }
+
+    #[test]
+    fn the_realm_body_costs_one_address_list() {
+        let addrs = addresses();
+        assert_eq!(encode_addresses(&addrs), old_encode_addresses(&addrs));
+        assert_eq!(encode_address_list(&addrs), old_encode_address_list(&addrs));
+        assert_eq!(addresses_fast(&addrs, 8), addresses_old(&addrs, 8));
+        assert_eq!(address_list_fast(&addrs, 8), address_list_old(&addrs, 8));
+    }
+
+    #[test]
+    fn the_realm_path_costs_one_escape() {
+        for (id, sub) in [
+            ("realm-a", ""),
+            ("realm-a", "heartbeat"),
+            ("a%20b", "connect"),
+            ("x?y", "events"),
+            ("plain", "connect"),
+        ] {
+            assert_eq!(join_path(id, sub), old_join_path(id, sub));
+            assert_eq!(sanitize_id(id), old_sanitize_id(id));
+        }
+        assert_eq!(
+            path_fast("x?y%z", "connect", 64),
+            path_old("x?y%z", "connect", 64)
+        );
+        assert_eq!(
+            sanitize_fast("plain-realm-id", 64),
+            sanitize_old("plain-realm-id", 64)
+        );
     }
 }

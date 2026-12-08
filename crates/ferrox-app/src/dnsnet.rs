@@ -555,14 +555,27 @@ fn decimal_len(mut value: usize) -> usize {
 }
 
 fn decimal(buffer: &mut [u8; 20], mut value: usize) -> &str {
+    const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
     let mut at = buffer.len();
-    loop {
+    while value >= 100 {
+        let pair = (value % 100) * 2;
+        at -= 2;
+        buffer[at] = PAIRS[pair];
+        buffer[at + 1] = PAIRS[pair + 1];
+        value /= 100;
+    }
+    if value >= 10 {
+        let pair = value * 2;
+        at -= 2;
+        buffer[at] = PAIRS[pair];
+        buffer[at + 1] = PAIRS[pair + 1];
+    } else {
         at -= 1;
-        buffer[at] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
+        buffer[at] = b'0' + value as u8;
     }
     std::str::from_utf8(&buffer[at..]).expect("decimal digits are ascii")
 }
