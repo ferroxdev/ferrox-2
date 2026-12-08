@@ -859,6 +859,33 @@ impl RelayDrain {
     }
 }
 
+/// A token bucket for one flow's read side: the advertised `ccRx` byte rate, so the server's send rate is honoured by backpressure rather than by overrun.
+pub(crate) struct Pacer {
+    rate: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl Pacer {
+    fn new(rate_bps: u64) -> Self {
+        Self {
+            rate: rate_bps as f64,
+            tokens: 262_144.0,
+            last: Instant::now(),
+        }
+    }
+
+    /// Charge one read of `n` bytes; `Some(deficit)` is how long to wait before the next read may proceed.
+    fn charge(&mut self, n: usize) -> Option<Duration> {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.rate).min(262_144.0);
+        self.tokens -= n as f64;
+        (self.tokens < 0.0).then(|| Duration::from_secs_f64(-self.tokens / self.rate))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Flow {
     session: Session,
@@ -876,6 +903,8 @@ pub(crate) struct Flow {
     meter: crate::stats::Meter,
     /// The listener's in-flight relay count; `None` on a dial's flow, whose caller owns the wait.
     drain: Option<Arc<RelayDrain>>,
+    /// The advertised receive-rate bucket on a client dial's flow; `None` (unpaced) on server flows.
+    pacer: Option<Arc<Mutex<Pacer>>>,
 }
 
 impl Flow {
@@ -944,6 +973,7 @@ impl Flow {
             peer_fin,
             meter: crate::stats::Meter::default(),
             drain: None,
+            pacer: None,
         }
     }
 
@@ -1032,6 +1062,18 @@ impl Flow {
     pub(crate) fn read_step(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
         if buf.is_empty() {
             return Ok(Some(0));
+        }
+        if let Some(pacer) = &self.pacer {
+            let deficit = {
+                let mut bucket = pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                bucket.charge(buf.len())
+            };
+            if let Some(deficit) = deficit {
+                std::thread::sleep(deficit.min(STREAM_POLL));
+                return Ok(None);
+            }
         }
         self.drain_reply()?;
         if self.at < self.backlog.len() {
@@ -1162,6 +1204,7 @@ fn open_flow_with_reply(
         peer_fin: false,
         meter: crate::stats::Meter::default(),
         drain: None,
+        pacer: (session.cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx)))),
     })
 }
 
