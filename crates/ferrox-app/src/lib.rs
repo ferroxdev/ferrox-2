@@ -2091,7 +2091,7 @@ mod tests {
             std::ffi::OsString::from_vec(b"run".to_vec()),
             std::ffi::OsString::from_vec(vec![0xff]),
         ];
-        assert!(argv_strings(args.into_iter()).is_err());
+        assert!(crate::argv_strings(args.into_iter()).is_err());
     }
 
     #[test]
