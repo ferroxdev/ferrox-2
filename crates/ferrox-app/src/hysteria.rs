@@ -2843,7 +2843,7 @@ fn relay_datagrams(
                     continue;
                 }
                 if inbound.plan.as_ref().is_some_and(|plan| {
-                    asked_of(message.address.as_str()).is_some_and(|asked| {
+                    asked_of(message.address).is_some_and(|asked| {
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 }) {
