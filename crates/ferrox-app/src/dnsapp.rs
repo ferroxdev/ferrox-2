@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_TTL: u32 = 300;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(4);
-const BOOTSTRAP_RESOLVERS: [(&str, &str); 8] = [
+const BOOTSTRAP_RESOLVERS: [(&str, &str); 14] = [
     ("1.1.1.1", "cloudflare-dns.com"),
     ("1.0.0.1", "cloudflare-dns.com"),
     ("8.8.8.8", "dns.google"),
@@ -28,6 +28,12 @@ const BOOTSTRAP_RESOLVERS: [(&str, &str); 8] = [
     ("149.112.112.112", "dns.quad9.net"),
     ("94.140.14.14", "dns.adguard-dns.com"),
     ("94.140.15.15", "dns.adguard-dns.com"),
+    ("45.90.28.207", "dns.nextdns.io"),
+    ("45.90.28.208", "dns.nextdns.io"),
+    ("208.67.222.222", "doh.opendns.com"),
+    ("208.67.220.220", "doh.opendns.com"),
+    ("178.22.122.100", ""),
+    ("185.51.200.2", ""),
 ];
 type BootstrapCache = HashMap<String, (Option<(Vec<IpAddr>, u32)>, Instant)>;
 const HOSTS_TTL: u32 = 10;
@@ -757,9 +763,9 @@ impl Resolver {
                     continue;
                 };
                 let mut fallback: Option<(Vec<IpAddr>, u32)> = None;
-                for transport in 0..3 {
+                for transport in 0..4 {
                     let response = match transport {
-                        0 => crate::dnsnet::doh_named(
+                        0 if !dns_name.is_empty() => crate::dnsnet::doh_named(
                             host,
                             dns_name,
                             443,
@@ -768,17 +774,28 @@ impl Resolver {
                             &query,
                             None,
                             None,
-                            Duration::from_secs(3),
+                            Duration::from_secs(2),
                             true,
                         ),
-                        1 => crate::dnsnet::tls_named(
+                        1 if !dns_name.is_empty() => crate::dnsnet::doh(
+                            host,
+                            443,
+                            "/dns-query",
+                            false,
+                            &query,
+                            None,
+                            None,
+                            Duration::from_secs(2),
+                            true,
+                        ),
+                        2 if !dns_name.is_empty() => crate::dnsnet::tls_named(
                             host,
                             dns_name,
                             853,
                             &query,
                             None,
                             None,
-                            Duration::from_secs(3),
+                            Duration::from_secs(2),
                             true,
                         ),
                         _ => crate::dnsnet::tcp(

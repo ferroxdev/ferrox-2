@@ -1396,8 +1396,12 @@ impl MeekHttp {
         let connect = timeout.min(MAX_CONNECT_ATTEMPT);
         let stream = match &self.proxy {
             Some(proxy) => proxy.connect_host(&self.meek.dial, self.meek.port, deadline)?,
-            None => TcpStream::connect_timeout(&address, connect)
-                .map_err(|error| format!("psiphon meek connect {}: {error}", self.meek.dial))?,
+            None => TcpStream::connect_timeout(&address, connect).map_err(|error| {
+                format!(
+                    "psiphon meek connect {} ({address}): {error}",
+                    self.meek.dial
+                )
+            })?,
         };
         let timeout = Self::remaining(deadline, Duration::MAX)
             .ok_or_else(|| "psiphon meek connect deadline".to_owned())?;

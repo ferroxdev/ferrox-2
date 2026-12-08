@@ -3376,6 +3376,22 @@ pub(crate) fn test_bind(addr: impl std::net::ToSocketAddrs) -> io::Result<Listen
     std::net::TcpListener::bind(addr).map(Listener::Tcp)
 }
 
+/// Bind a UDP socket for the suites, retrying through the transient exhaustion a loaded
+/// Windows runner hands out (`WSAENOBUFS` from its excluded ephemeral ranges) instead of
+/// failing the one test that happened to bind at the wrong moment.
+#[cfg(test)]
+pub(crate) fn test_udp_bind(addr: impl std::net::ToSocketAddrs) -> io::Result<std::net::UdpSocket> {
+    let mut last = None;
+    for _ in 0..100 {
+        match std::net::UdpSocket::bind(&addr) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err(last.expect("one attempt"))
+}
+
 /// A census or a budget the suite arms is process-wide state a parallel test can move under a
 /// reader: run the test in a child that carries only it, so the number is the test's. A child the
 /// loaded suite starved past the budget is killed and the body runs here, so one stalled spawn

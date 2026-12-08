@@ -72,6 +72,8 @@ def allowed(a, b, c, d, f):
     if (a, b, c, d) in (
         (1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4),
         (9, 9, 9, 9), (149, 112, 112, 112), (94, 140, 14, 14), (94, 140, 15, 15),
+        (45, 90, 28, 207), (45, 90, 28, 208), (208, 67, 222, 222), (208, 67, 220, 220),
+        (178, 22, 122, 100), (185, 51, 200, 2),
     ) and f in DEFAULT_DNS:
         # The TUN and Psiphon resolver defaults are runtime data in the flags
         # and their help text, not fixtures.
