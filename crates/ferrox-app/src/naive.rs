@@ -773,7 +773,8 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<Arc<proxy::R
     let fixed = (version == 2).then_some(fixed);
     if connect
         && fixed.as_ref().is_some_and(|target| {
-            plan.is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
+            plan.as_ref()
+                .is_some_and(|plan| plan.tier2_blocked(target, crate::router::Network::Udp))
         })
     {
         stream.abort();
