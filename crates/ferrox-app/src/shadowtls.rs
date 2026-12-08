@@ -1211,8 +1211,6 @@ impl ShadowTlsOut {
             let _ = state.io.shutdown(std::net::Shutdown::Both);
             return;
         }
-        let _ = state.io.set_read_timeout(None);
-        let _ = state.io.set_write_timeout(None);
         let keys = if state.version == Version::V3 {
             match state.post_keys() {
                 Ok(keys) => keys,
@@ -1310,6 +1308,8 @@ impl ShadowTlsOut {
         let (tap, leftover) = session
             .into_shaped_io()
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
+        let _ = tap.io.set_read_timeout(None);
+        let _ = tap.io.set_write_timeout(None);
         tap.finish(leftover)
     }
 }

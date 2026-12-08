@@ -121,6 +121,36 @@ pub(crate) struct TokenFile {
     email: String,
 }
 
+fn ensure_parent_dir(path: &std::path::Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return true;
+    };
+    let mut ancestor: Option<&std::path::Path> = Some(dir);
+    while let Some(current) = ancestor {
+        if current
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            eprintln!(
+                "foxy: refusing to write the session through a symlinked directory: {}",
+                current.display()
+            );
+            return false;
+        }
+        ancestor = current.parent();
+    }
+    #[cfg(unix)]
+    let existed = dir.exists();
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    crate::ownership::hand_back(dir);
+    true
+}
+
 impl TokenFile {
     #[must_use]
     pub(crate) fn new(path: &str, email: &str) -> Option<Self> {
@@ -199,30 +229,8 @@ impl TokenFile {
         expected_refresh: Option<&str>,
     ) -> bool {
         use crate::json::{self, Json};
-        if let Some(dir) = self.path.parent() {
-            let mut ancestor: Option<&std::path::Path> = Some(dir);
-            while let Some(current) = ancestor {
-                if current
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    eprintln!(
-                        "foxy: refusing to write the session through a symlinked directory: {}",
-                        current.display()
-                    );
-                    return false;
-                }
-                ancestor = current.parent();
-            }
-            #[cfg(unix)]
-            let existed = dir.exists();
-            let _ = std::fs::create_dir_all(dir);
-            #[cfg(unix)]
-            if !existed {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            }
-            crate::ownership::hand_back(dir);
+        if !ensure_parent_dir(&self.path) {
+            return false;
         }
         let Some(_lock) = self.lock_file() else {
             eprintln!("foxy: cannot lock the session at {}", self.path.display());
