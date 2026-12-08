@@ -3259,7 +3259,7 @@ impl Handler {
                     return Ok(());
                 }
                 let mut emit = std::mem::take(&mut self.emit);
-                let (options, len) = syn_ack_options(flow.mss.load(Relaxed), peer_shift.is_some());
+                let (options, len) = syn_ack_options(flow.mss.load(Relaxed), flow.peer_shift != 0);
                 render_tcp_packet_ip(
                     flow.local,
                     flow.remote,
@@ -3278,7 +3278,7 @@ impl Handler {
                 self.emit = emit;
                 return wrote.map(|_| ());
             }
-            self.close_flow(key, flow.id, Some(FLAG_RST | FLAG_ACK));
+            return Ok(());
         }
         let local_ip = ip.destination;
         let remote_ip = ip.source;
@@ -3344,7 +3344,8 @@ impl Handler {
             }
             match known {
                 Some(isn) if isn == syn_seq => (true, None),
-                _ => (false, table.insert(key, flow)),
+                Some(_) => return Ok(()),
+                None => (false, table.insert(key, flow)),
             }
         };
         if racer {

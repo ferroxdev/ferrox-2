@@ -190,7 +190,7 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
     val vpnPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) vpnGranted = true
+        vpnGranted = VpnService.prepare(context) == null
     }
     val exportProfilesFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
@@ -638,7 +638,13 @@ fun SettingsScreen(client: FerroxClient, state: AppState) {
             selected = draft.perAppPackages.toSet(),
             onDismiss = { showApps = false },
             onSave = { selected ->
-                persist(draft.copy(perApp = true, perAppPackages = selected.toList()))
+                val installed = selected.filter { pkg ->
+                    runCatching {
+                        context.packageManager.getPackageInfo(pkg, 0)
+                        true
+                    }.getOrDefault(false)
+                }
+                persist(draft.copy(perApp = true, perAppPackages = installed.toList()))
                 showApps = false
             },
         )

@@ -3249,6 +3249,7 @@ fn no_delay(stream: &Connection) {
 /// Startup ends here: xray answers a config error with `Failed to start:` on stdout and status 23,
 /// so a `-test` run reports the same verdict systemd's restart policy keys on.
 pub(crate) fn exit(message: &str) -> ! {
+    crate::accesslog::shutdown();
     if crate::test_only() {
         println!("Failed to start: {message}");
         std::process::exit(23);

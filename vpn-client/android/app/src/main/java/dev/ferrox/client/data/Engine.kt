@@ -337,7 +337,7 @@ class Engine(
                 )
                 flush()
             }
-            return socket.getInputStream().bufferedReader().readText()
+            return readCappedText(socket.getInputStream(), 256 * 1024)
         }
     }
 
@@ -351,6 +351,22 @@ class Engine(
         } finally {
             configFile.delete()
         }
+    }
+
+    private fun readCappedText(stream: java.io.InputStream, cap: Int = 1024 * 1024): String {
+        val out = java.io.ByteArrayOutputStream()
+        stream.use { input ->
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > cap) break
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     fun command(settings: Settings, args: List<String>, timeoutMs: Long = 20_000L): String {
@@ -397,8 +413,8 @@ class Engine(
             }
             var stdout = ""
             var stderr = ""
-            val out = Thread { stdout = process.inputStream.bufferedReader().readText() }
-            val err = Thread { stderr = process.errorStream.bufferedReader().readText() }
+            val out = Thread { stdout = readCappedText(process.inputStream) }
+            val err = Thread { stderr = readCappedText(process.errorStream) }
             out.isDaemon = true
             err.isDaemon = true
             out.start()

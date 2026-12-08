@@ -823,10 +823,23 @@ fn start_cert_ticker(identity: &Arc<ferrox_core::tls::TlsServerConfig>) {
 /// xray's certificate lookup: an absolute path is read as itself; a relative path is
 /// resolved under `$XRAY_LOCATION_CERT` / `xray.location.cert`, defaulting to the
 /// executable's directory, then under the working directory this tree has always served.
+const MAX_CERT_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_cert_capped(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_CERT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_CERT_BYTES).then_some(bytes)
+}
+
 pub(crate) fn read_cert_file(path: &str) -> Option<Vec<u8>> {
     let path = std::path::Path::new(path);
     if path.is_absolute() {
-        return std::fs::read(path).ok();
+        return read_cert_capped(path);
     }
     let location = std::env::var_os("XRAY_LOCATION_CERT")
         .or_else(|| std::env::var_os("xray.location.cert"))
@@ -836,10 +849,10 @@ pub(crate) fn read_cert_file(path: &str) -> Option<Vec<u8>> {
                 .ok()
                 .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
         });
-    if let Some(bytes) = location.and_then(|dir| std::fs::read(dir.join(path)).ok()) {
+    if let Some(bytes) = location.and_then(|dir| read_cert_capped(&dir.join(path))) {
         return Some(bytes);
     }
-    std::fs::read(path).ok()
+    read_cert_capped(path)
 }
 
 fn ech_server_keys(settings: &Json) -> Result<Option<Arc<[u8]>>, String> {

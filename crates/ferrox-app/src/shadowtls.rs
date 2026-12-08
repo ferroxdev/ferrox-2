@@ -319,7 +319,7 @@ impl Tap {
         {
             self.random = Some(random);
             self.tls13 = tls13;
-            self.authorized = !tls13;
+            self.authorized = false;
             let mut context = context(&self.password);
             context.update(&random);
             self.read_hmac = Some(context);
@@ -846,9 +846,18 @@ fn tls_config(
     if outbound.get("streamSettings").is_some() {
         let mut tls = crate::config::outbound_tls(outbound, address)?;
         let config = Arc::make_mut(&mut tls);
+        if !config
+            .fingerprint
+            .is_some_and(ferrox_core::tls::Fingerprint::is_shaped)
+        {
+            config.fingerprint = Some(ferrox_core::tls::Fingerprint::default());
+        }
         if version == Version::V1 {
             config.min_version = Some(0x0303);
             config.max_version = Some(0x0303);
+        }
+        if version == Version::V3 {
+            config.min_version = Some(0x0304);
         }
         if version == Version::V3 {
             config.session_id_hmac = Some(password.as_bytes().to_vec());
@@ -1056,6 +1065,13 @@ fn sing_box_tls(
     }
     if version == Version::V3 {
         config.session_id_hmac = Some(password.as_bytes().to_vec());
+        config.min_version = Some(0x0304);
+    }
+    if !config
+        .fingerprint
+        .is_some_and(ferrox_core::tls::Fingerprint::is_shaped)
+    {
+        config.fingerprint = Some(ferrox_core::tls::Fingerprint::default());
     }
     if options
         .get("disable_sni")
@@ -1276,6 +1292,8 @@ impl ShadowTlsOut {
     }
 
     fn open(&self, raw: Connection) -> io::Result<TlsState> {
+        let _ = raw.set_read_timeout(Some(crate::budgets::handshake()));
+        let _ = raw.set_write_timeout(Some(crate::budgets::handshake()));
         let tap = Tap::new(raw, self.version, self.password.clone());
         let mut session = ferrox_core::tls::connect(&self.tls, tap)
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
@@ -1290,6 +1308,8 @@ impl ShadowTlsOut {
         let (tap, leftover) = session
             .into_shaped_io()
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
+        let _ = tap.io.set_read_timeout(None);
+        let _ = tap.io.set_write_timeout(None);
         tap.finish(leftover)
     }
 }
@@ -2436,13 +2456,13 @@ mod tests {
         let outbound =
             crate::json::parse(r#"{"tls": {"enabled": true, "insecure": true}}"#).unwrap();
         let tls = tls_config(&outbound, "edge.example", "secret", Version::V3).unwrap();
-        assert_eq!(tls.min_version, None);
+        assert_eq!(tls.min_version, Some(0x0304));
         assert_eq!(tls.max_version, None);
         assert_eq!(tls.session_id_hmac.as_deref(), Some(&b"secret"[..]));
     }
 
     #[test]
-    fn v3_non_tls13_server_hello_authenticates_the_tap() {
+    fn v3_non_tls13_server_hello_alone_does_not_authenticate_the_tap() {
         let (tap_side, _peer) = tcp_pair();
         let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
         let mut body = vec![2, 0, 0, 0, 3, 3];
@@ -2455,7 +2475,7 @@ mod tests {
         frame.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         frame.extend_from_slice(&body);
         tap.process(frame).unwrap();
-        assert!(tap.authorized);
+        assert!(!tap.authorized);
     }
 
     #[test]

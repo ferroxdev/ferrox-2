@@ -127,7 +127,9 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
             "kcp dial peer rejected by source filter",
         ));
     }
-    let mut clients = CLIENTS.lock().unwrap();
+    let mut clients = CLIENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(client) = clients
         .iter()
         .find(|client| client.remote == remote && &client.config == config)
@@ -180,11 +182,17 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
 }
 
 fn release_client(client: &Arc<ClientSocket>, conv: u16) {
-    client.sessions.lock().unwrap().remove(&conv);
+    client
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&conv);
     if !client.cached {
         return;
     }
-    let mut clients = CLIENTS.lock().unwrap();
+    let mut clients = CLIENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if client.live.fetch_sub(1, Ordering::SeqCst) == 1 {
         clients.retain(|held| !Arc::ptr_eq(held, client));
     }
@@ -499,6 +507,20 @@ impl std::fmt::Debug for Listener {
     }
 }
 
+struct FeedDoneGuard(std::sync::Weak<ListenerInner>);
+
+impl Drop for FeedDoneGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            *inner
+                .feed_done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            inner.feed_cv.notify_all();
+        }
+    }
+}
+
 impl Listener {
     pub fn bind(addr: SocketAddr, config: Config) -> io::Result<Self> {
         Self::with_socket(UdpSocket::bind(addr)?, config)
@@ -580,6 +602,7 @@ impl Listener {
         let sock_r = sock;
         let weak = Arc::downgrade(&inner);
         thread::spawn(move || {
+            let _feed_guard = FeedDoneGuard(weak.clone());
             let mut buf = datagram_room();
             let mut segs: Vec<Segment> = Vec::new();
             loop {
@@ -611,7 +634,12 @@ impl Listener {
                             continue;
                         };
                         let key = (src, conv);
-                        let existing = inner.sessions.lock().unwrap().get(&key).cloned();
+                        let existing = inner
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&key)
+                            .cloned();
                         if let Some(session) = existing {
                             parse_segments(framed, &mut segs, &|| session.take_payload());
                             if segs.is_empty() {
@@ -654,14 +682,25 @@ impl Listener {
                         let sessions_slot = Arc::downgrade(&inner);
                         let closer: Box<dyn FnOnce() + Send> = Box::new(move || {
                             if let Some(inner) = sessions_slot.upgrade() {
-                                inner.ready.lock().unwrap().retain(|conn| {
-                                    conn.remote_addr() != key.0 || conn.conversation() != key.1
-                                });
-                                inner.sessions.lock().unwrap().remove(&key);
+                                inner
+                                    .ready
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .retain(|conn| {
+                                        conn.remote_addr() != key.0 || conn.conversation() != key.1
+                                    });
+                                inner
+                                    .sessions
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&key);
                             }
                         });
                         {
-                            let sessions = inner.sessions.lock().unwrap();
+                            let sessions = inner
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if inner.closed.load(Ordering::SeqCst)
                                 || sessions.len() >= inner.config.max_sessions
                             {
@@ -680,7 +719,10 @@ impl Listener {
                             inner.config.clone(),
                         );
                         {
-                            let mut sessions = inner.sessions.lock().unwrap();
+                            let mut sessions = inner
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if inner.closed.load(Ordering::SeqCst)
                                 || sessions.len() >= inner.config.max_sessions
                             {
@@ -692,20 +734,35 @@ impl Listener {
                         }
                         parse_segments(framed, &mut segs, &|| session.take_payload());
                         if segs.is_empty() {
-                            inner.sessions.lock().unwrap().remove(&key);
+                            inner
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&key);
                             continue;
                         }
                         if !session.input(&mut segs) {
-                            inner.sessions.lock().unwrap().remove(&key);
+                            inner
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&key);
                             continue;
                         }
                         if session.state() == super::connection::State::Terminated {
                             continue;
                         }
-                        let mut ready = inner.ready.lock().unwrap();
+                        let mut ready = inner
+                            .ready
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if inner.closed.load(Ordering::SeqCst) {
                             drop(ready);
-                            inner.sessions.lock().unwrap().remove(&key);
+                            inner
+                                .sessions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&key);
                             session.terminate();
                             continue;
                         }
@@ -723,7 +780,10 @@ impl Listener {
             }
             drop(sock_r);
             if let Some(inner) = weak.upgrade() {
-                *inner.feed_done.lock().unwrap() = true;
+                *inner
+                    .feed_done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
                 inner.feed_cv.notify_all();
             }
         });
@@ -736,7 +796,11 @@ impl Listener {
     }
 
     pub fn accept(&self) -> io::Result<Arc<Connection>> {
-        let mut ready = self.inner.ready.lock().unwrap();
+        let mut ready = self
+            .inner
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if self.inner.closed.load(Ordering::SeqCst) {
                 ready.clear();
@@ -745,17 +809,31 @@ impl Listener {
             if let Some(conn) = ready.pop_front() {
                 return Ok(conn);
             }
-            ready = self.inner.ready_cv.wait(ready).unwrap();
+            ready = self
+                .inner
+                .ready_cv
+                .wait(ready)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
-        let sessions = std::mem::take(&mut *self.inner.sessions.lock().unwrap());
+        let sessions = std::mem::take(
+            &mut *self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for (_, conn) in sessions {
             conn.terminate();
         }
-        self.inner.ready.lock().unwrap().clear();
+        self.inner
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.inner.ready_cv.notify_all();
         if let Ok(mut done) = self.inner.close_done.lock() {
             *done = true;
@@ -765,14 +843,30 @@ impl Listener {
 
     /// Wait for both session termination and the feed thread's socket release, so a closed listener has relinquished its port.
     pub fn wait_closed(&self) {
-        let mut closed = self.inner.close_done.lock().unwrap();
+        let mut closed = self
+            .inner
+            .close_done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !*closed {
-            closed = self.inner.close_cv.wait(closed).unwrap();
+            closed = self
+                .inner
+                .close_cv
+                .wait(closed)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         drop(closed);
-        let mut done = self.inner.feed_done.lock().unwrap();
+        let mut done = self
+            .inner
+            .feed_done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !*done {
-            done = self.inner.feed_cv.wait(done).unwrap();
+            done = self
+                .inner
+                .feed_cv
+                .wait(done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -885,19 +979,41 @@ mod tests {
             dials.push(conn);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (listener.inner.sessions.lock().unwrap().len() < 4
-            || listener.inner.ready.lock().unwrap().len() < 4)
+        while (listener
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            < 4
+            || listener
+                .inner
+                .ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+                < 4)
             && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
-            listener.inner.sessions.lock().unwrap().len(),
+            listener
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
             4,
             "the listener admits no session past its cap"
         );
         assert_eq!(
-            listener.inner.ready.lock().unwrap().len(),
+            listener
+                .inner
+                .ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
             4,
             "no handler is queued for a session past the cap"
         );
@@ -921,15 +1037,32 @@ mod tests {
             .send_to(&wire, listener.local_addr())
             .expect("sends an unknown command");
         let deadline = Instant::now() + std::time::Duration::from_millis(500);
-        while listener.inner.ready.lock().unwrap().is_empty() && Instant::now() < deadline {
+        while listener
+            .inner
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            && Instant::now() < deadline
+        {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            listener.inner.ready.lock().unwrap().is_empty(),
+            listener
+                .inner
+                .ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
             "an unknown command queued a session"
         );
         assert!(
-            listener.inner.sessions.lock().unwrap().is_empty(),
+            listener
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
             "and kept its session"
         );
         listener.close();
@@ -955,7 +1088,11 @@ mod tests {
         let slot = Arc::downgrade(&listener.inner);
         let closer: Box<dyn FnOnce() + Send> = Box::new(move || {
             if let Some(inner) = slot.upgrade() {
-                inner.sessions.lock().unwrap().remove(&key);
+                inner
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
             }
         });
         let released = Arc::new(AtomicBool::new(false));
@@ -1216,7 +1353,9 @@ mod tests {
                     continue;
                 }
                 client = Some(src);
-                rec.lock().unwrap().push(buf[..n].to_vec());
+                rec.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(buf[..n].to_vec());
                 relay_sock.send_to(&buf[..n], server_addr).ok();
             }
         });
@@ -1238,10 +1377,19 @@ mod tests {
         let n = session.read(&mut buf).expect("server read");
         assert_eq!(&buf[..n], b"payload");
         let wait = Instant::now();
-        while recorded.lock().unwrap().len() < 2 && wait.elapsed() < Duration::from_secs(1) {
+        while recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            < 2
+            && wait.elapsed() < Duration::from_secs(1)
+        {
             thread::sleep(Duration::from_millis(1));
         }
-        let seen = recorded.lock().unwrap().clone();
+        let seen = recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         assert!(seen.len() >= 2, "the relay saw the burst and the segment");
         let mut first = seen[0].clone();
         assert_eq!(
@@ -1299,7 +1447,9 @@ mod tests {
                     continue;
                 }
                 client = Some(src);
-                let mut slot = rec.lock().unwrap();
+                let mut slot = rec
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if slot.is_none() {
                     *slot = Some(buf[..n].to_vec());
                 }

@@ -202,6 +202,7 @@ class FerroxClient(context: Context) {
         if (!laneActive && store.profiles.none { it.enabled }) return
         if (laneActive && store.settings.lane.kind == LaneKind.FOXY && snapshot.foxyEmail.isBlank()) return
         if (VpnService.prepare(appContext) != null) return
+        setUserDisconnected(false)
         bestEffort {
             ContextCompat.startForegroundService(
                 appContext,
@@ -220,7 +221,18 @@ class FerroxClient(context: Context) {
         ownedTun = null
     }
 
+    private fun sessionPrefs() =
+        appContext.getSharedPreferences("ferrox-session", Context.MODE_PRIVATE)
+
+    fun userDisconnected(): Boolean =
+        sessionPrefs().getBoolean("user-disconnected", false)
+
+    private fun setUserDisconnected(value: Boolean) {
+        sessionPrefs().edit().putBoolean("user-disconnected", value).apply()
+    }
+
     fun connect(tun: ParcelFileDescriptor? = null) {
+        setUserDisconnected(false)
         val generation = ++connectionGeneration
         scope.launch {
             try {
@@ -242,6 +254,7 @@ class FerroxClient(context: Context) {
     }
 
     fun disconnect() {
+        setUserDisconnected(true)
         val generation = ++connectionGeneration
         val requested = ownedTun
         scope.launch {
@@ -1876,7 +1889,14 @@ class FerroxClient(context: Context) {
             routing = store.settings.routing.take(256),
             perAppMode = if (store.settings.perAppMode == "include") "include" else "exclude",
             perAppPackages = store.settings.perAppPackages.map { it.trim() }
-                .filter { it.matches(Regex("^[A-Za-z0-9_.]+$")) }.distinct().take(512),
+                .filter { it.matches(Regex("^[A-Za-z0-9_.]+$")) }
+                .filter { pkg ->
+                    runCatching {
+                        appContext.packageManager.getPackageInfo(pkg, 0)
+                        true
+                    }.getOrDefault(false)
+                }
+                .distinct().take(512),
             biometricLock = current.settings.biometricLock || store.settings.biometricLock,
             selectedProfile = selected,
         )

@@ -729,8 +729,23 @@ fn is_util_command(name: &str) -> bool {
     )
 }
 
+fn argv_strings(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.map(|arg| {
+        arg.into_string()
+            .map_err(|bad| format!("argument is not valid UTF-8: {}", bad.to_string_lossy()))
+    })
+    .collect()
+}
+
 pub fn cli_main() {
-    cli_main_with(std::env::args().skip(1));
+    let args = match argv_strings(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    cli_main_with(args.into_iter());
 }
 
 /// Keep the allocator from retaining freed peaks across many thread arenas: one arena,
@@ -1197,9 +1212,14 @@ fn redact_source(source: &str) -> std::borrow::Cow<'_, str> {
 fn read_source(source: &str) -> Result<Vec<u8>, String> {
     if source == "stdin" || source == "stdin:" {
         let mut bytes = Vec::new();
-        return std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
-            .map(|_| bytes)
-            .map_err(|error| error.to_string());
+        std::io::Read::by_ref(&mut std::io::stdin())
+            .take(MAX_CONFIG_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(format!("config source exceeds {MAX_CONFIG_BYTES} bytes"));
+        }
+        return Ok(bytes);
     }
     if let Some((url, socket)) = remote_source(source) {
         return fetch_http(&url, socket.as_deref(), 10);
@@ -1210,7 +1230,16 @@ fn read_source(source: &str) -> Result<Vec<u8>, String> {
             "unsupported config source `{shown}`: scheme `{scheme}`"
         ));
     }
-    std::fs::read(source).map_err(|error| error.to_string())
+    let mut file = std::fs::File::open(source).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(format!("config source exceeds {MAX_CONFIG_BYTES} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// The forms `ConfigLoader` sends to `FetchHTTPContent`, plus its deprecated `http+unix://` spelling.
@@ -2054,6 +2083,17 @@ fn serve_source(label: &str, bytes: &[u8], format: SourceFormat, expand_env: boo
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argv_is_an_error_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = vec![
+            std::ffi::OsString::from_vec(b"run".to_vec()),
+            std::ffi::OsString::from_vec(vec![0xff]),
+        ];
+        assert!(crate::argv_strings(args.into_iter()).is_err());
+    }
+
     #[test]
     fn a_jsonc_source_named_json_keeps_its_comments() {
         assert!(matches!(

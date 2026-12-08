@@ -1121,11 +1121,21 @@ pub fn verify_auth_response(block: &[u8]) -> bool {
 /// One parse for both signals the client reads off the auth response: `Some(true)` when the server accepted the credential and advertised the datagram lane, `Some(false)` when it accepted but only carries TCP streams, `None` when the credential was refused. The client caches the flag on the pooled session so a later UDP dial does not re-read the block.
 #[must_use]
 pub fn read_auth_response(block: &[u8]) -> Option<bool> {
+    read_auth_response_full(block).map(|(udp, _)| udp)
+}
+
+/// The auth response with its `cc_rx` rate hint: `(udp_supported, cc_rx_bytes_per_second)`, where 0 is "no cap" (absent or malformed hints read as 0).
+#[must_use]
+pub fn read_auth_response_full(block: &[u8]) -> Option<(bool, u64)> {
     let fields = hpack::qpack_fields(block)?;
     if find(&fields, ":status")? != b"233" {
         return None;
     }
-    Some(find(&fields, UDP_HEADER) == Some(b"true".as_slice()))
+    let cc_rx = find(&fields, CC_RX_HEADER)
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    Some((find(&fields, UDP_HEADER) == Some(b"true".as_slice()), cc_rx))
 }
 
 /// What a masquerade site answers a non-hysteria HTTP/3 request with, inbound only: a plain not-found, a canned line, a static directory, or a reverse proxy to an origin. The dialed `Config` never carries it, so the pool key a client connection is filed under stays untouched.

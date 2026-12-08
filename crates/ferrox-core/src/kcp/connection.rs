@@ -84,16 +84,25 @@ impl Notifier {
     }
 
     fn generation(&self) -> u64 {
-        *self.generation.lock().unwrap()
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn signal(&self) {
-        *self.generation.lock().unwrap() += 1;
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         self.condvar.notify_all();
     }
 
     fn wait_since(&self, snapshot: u64, timeout: Duration) -> bool {
-        let mut g = self.generation.lock().unwrap();
+        let mut g = self
+            .generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if *g != snapshot {
                 return true;
@@ -143,7 +152,10 @@ fn scheduler_loop(weak: &Weak<Scheduler>) {
         };
         let now = Instant::now();
         let conns: Vec<Arc<Connection>> = {
-            let mut conns = scheduler.conns.lock().unwrap();
+            let mut conns = scheduler
+                .conns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             conns.retain(|conn| conn.strong_count() > 0);
             conns.iter().filter_map(Weak::upgrade).collect()
         };
@@ -198,7 +210,10 @@ impl Ctx {
         let mut last = None;
         for _ in 0..WRITE_ATTEMPTS {
             let outcome = {
-                let mut sink = self.output.lock().unwrap();
+                let mut sink = self
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let OutputSink { buf, write } = &mut *sink;
                 buf.clear();
                 enc(buf);
@@ -218,7 +233,10 @@ impl Ctx {
         let mut last = None;
         for _ in 0..WRITE_ATTEMPTS {
             let outcome = {
-                let mut sink = self.output.lock().unwrap();
+                let mut sink = self
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (sink.write)(data)
             };
             match outcome {
@@ -300,7 +318,12 @@ impl std::fmt::Debug for Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Some(closer) = self.closer.lock().unwrap().take() {
+        let closer = self
+            .closer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(closer) = closer {
             closer();
         }
     }
@@ -394,12 +417,27 @@ impl Connection {
         let state = self.state();
         let draining = state == State::Terminating || state == State::PeerTerminating;
         let written = self.flush_pending.swap(false, Ordering::SeqCst);
-        let necessary = self.sending.lock().unwrap().update_necessary();
+        let necessary = self
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update_necessary();
         #[cfg(test)]
         self.pass_lock_gate("poll");
-        let necessary = necessary || self.receiving.lock().unwrap().update_necessary();
-        let last_flush = *self.last_flush.lock().unwrap();
-        let last_uncond = *self.last_uncond.lock().unwrap();
+        let necessary = necessary
+            || self
+                .receiving
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update_necessary();
+        let last_flush = *self
+            .last_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let last_uncond = *self
+            .last_uncond
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let due = draining || written || now.saturating_duration_since(last_flush) >= tick;
         if due
             && (draining
@@ -407,8 +445,14 @@ impl Connection {
                 || now.saturating_duration_since(last_uncond) >= Duration::from_secs(5))
         {
             self.flush();
-            *self.last_flush.lock().unwrap() = now;
-            *self.last_uncond.lock().unwrap() = now;
+            *self
+                .last_flush
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+            *self
+                .last_uncond
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
             return now + tick;
         }
         if draining {
@@ -431,18 +475,36 @@ impl Connection {
         self.state_begin_time.store(current, Ordering::SeqCst);
         match state {
             State::ReadyToClose => {
-                self.receiving.lock().unwrap().close_read();
+                self.receiving
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_read();
             }
             State::PeerClosed | State::PeerTerminating => {
-                self.sending.lock().unwrap().close_write();
+                self.sending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_write();
             }
             State::Terminating => {
-                self.receiving.lock().unwrap().close_read();
-                self.sending.lock().unwrap().close_write();
+                self.receiving
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_read();
+                self.sending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_write();
             }
             State::Terminated => {
-                self.receiving.lock().unwrap().close_read();
-                self.sending.lock().unwrap().close_write();
+                self.receiving
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_read();
+                self.sending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_write();
                 self.data_input.signal();
                 self.data_output.signal();
                 Self::wake_update();
@@ -459,12 +521,19 @@ impl Connection {
 
     #[must_use]
     pub fn round_trip_timeout(&self) -> u32 {
-        self.ctx.round_trip.lock().unwrap().timeout()
+        self.ctx
+            .round_trip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout()
     }
 
     /// Hands the socket thread one payload buffer to fill for the next inbound data segment; spent buffers return through `ReceivingWorker::read`, so a connection busy once allocates no more per segment.
     pub fn take_payload(&self) -> Vec<u8> {
-        self.receiving.lock().unwrap().take_payload()
+        self.receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_payload()
     }
 
     /// Takes the caller's datagram buffer by `drain`, so the socket thread parses into one vector and hands it over with its capacity intact: a datagram allocates nothing for its segment list.
@@ -490,7 +559,10 @@ impl Connection {
             match seg {
                 Segment::Data(d) => {
                     let receiving = receiving.get_or_insert_with(|| {
-                        let receiving = self.receiving.lock().unwrap();
+                        let receiving = self
+                            .receiving
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         #[cfg(test)]
                         self.pass_lock_gate("receiving");
                         receiving
@@ -501,7 +573,12 @@ impl Connection {
                 }
                 Segment::Ack(a) => {
                     drop(receiving.take());
-                    let rto = self.ctx.round_trip.lock().unwrap().timeout();
+                    let rto = self
+                        .ctx
+                        .round_trip
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .timeout();
                     self.sending
                         .lock()
                         .unwrap()
@@ -529,12 +606,18 @@ impl Connection {
                         self.data_input.signal();
                         self.data_output.signal();
                     }
-                    let mut receiving = self.receiving.lock().unwrap();
+                    let mut receiving = self
+                        .receiving
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     #[cfg(test)]
                     self.pass_lock_gate("receiving");
                     receiving.process_sending_next(c.sending_next);
                     drop(receiving);
-                    let mut sending = self.sending.lock().unwrap();
+                    let mut sending = self
+                        .sending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     #[cfg(test)]
                     self.pass_lock_gate("sending");
                     sending.process_receiving_next(c.receiving_next);
@@ -586,7 +669,13 @@ impl Connection {
         {
             self.set_state(State::Terminating);
         }
-        if self.state() == State::ReadyToClose && self.sending.lock().unwrap().is_empty() {
+        if self.state() == State::ReadyToClose
+            && self
+                .sending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        {
             self.set_state(State::Terminating);
         }
         if self.state() == State::Terminating {
@@ -606,8 +695,15 @@ impl Connection {
         {
             self.set_state(State::Terminating);
         }
-        self.receiving.lock().unwrap().flush(current);
-        let worker_pinged = self.sending.lock().unwrap().flush(current);
+        self.receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush(current);
+        let worker_pinged = self
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flush(current);
         if ping_due(
             current,
             self.last_ping_time.load(Ordering::SeqCst),
@@ -618,10 +714,18 @@ impl Connection {
     }
 
     pub fn ping(&self, current: u32, cmd: Command) {
-        let receiving_next = self.receiving.lock().unwrap().next_number();
+        let receiving_next = self
+            .receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_number();
         #[cfg(test)]
         self.pass_lock_gate("ping");
-        let sending_next = self.sending.lock().unwrap().first_unacknowledged();
+        let sending_next = self
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first_unacknowledged();
         let seg = CmdOnlySegment {
             conv: self.ctx.meta.conversation,
             cmd: cmd.to_byte(),
@@ -632,7 +736,12 @@ impl Connection {
             },
             receiving_next,
             sending_next,
-            peer_rto: self.ctx.round_trip.lock().unwrap().timeout(),
+            peer_rto: self
+                .ctx
+                .round_trip
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timeout(),
         };
         let _ = self.ctx.emit_cmd(&seg);
         self.last_ping_time.store(current, Ordering::SeqCst);
@@ -664,14 +773,24 @@ impl Connection {
         self.ctx
             .state
             .store(State::Terminated as i32, Ordering::SeqCst);
-        self.receiving.lock().unwrap().close_read();
-        self.sending.lock().unwrap().close_write();
+        self.receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_read();
+        self.sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_write();
         self.data_input.signal();
         self.data_output.signal();
         self.terminated.store(true, Ordering::SeqCst);
         Self::wake_update();
         {
-            let mut sink = self.ctx.output.lock().unwrap();
+            let mut sink = self
+                .ctx
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sink.buf.clear();
             sink.write = Box::new(|_| {
                 Err(io::Error::new(
@@ -680,11 +799,22 @@ impl Connection {
                 ))
             });
         }
-        if let Some(closer) = self.closer.lock().unwrap().take() {
+        let closer = self
+            .closer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(closer) = closer {
             closer();
         }
-        self.sending.lock().unwrap().release();
-        self.receiving.lock().unwrap().release();
+        self.sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release();
+        self.receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release();
     }
 
     pub fn read(&self, b: &mut [u8]) -> Result<usize, ConnError> {
@@ -699,7 +829,11 @@ impl Connection {
                 return Err(ConnError::Closed);
             }
             let snap = self.data_input.generation();
-            let n = self.receiving.lock().unwrap().read(b);
+            let n = self
+                .receiving
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .read(b);
             if n > 0 {
                 return Ok(n);
             }
@@ -712,7 +846,10 @@ impl Connection {
 
     fn wait_for_data_input(&self, snap: u64) -> Result<(), ConnError> {
         // One acquisition: the deadline is Copy, and taking it twice let a concurrent set_rd_deadline land between the two reads.
-        let deadline = *self.rd.lock().unwrap();
+        let deadline = *self
+            .rd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if deadline.is_some_and(|t| t <= Instant::now()) {
             return Err(ConnError::IoTimeout);
         }
@@ -729,7 +866,10 @@ impl Connection {
 
     fn wait_for_data_output(&self, snap: u64) -> Result<(), ConnError> {
         // One acquisition: the deadline is Copy, and taking it twice let a concurrent set_wd_deadline land between the two reads.
-        let deadline = *self.wd.lock().unwrap();
+        let deadline = *self
+            .wd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if deadline.is_some_and(|t| t <= Instant::now()) {
             return Err(ConnError::IoTimeout);
         }
@@ -760,7 +900,12 @@ impl Connection {
             }
             let snap = self.data_output.generation();
             let n = (b.len() - offset).min(self.mss as usize);
-            if !self.sending.lock().unwrap().push(&b[offset..offset + n]) {
+            if !self
+                .sending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(&b[offset..offset + n])
+            {
                 if pushed {
                     self.flush_pending.store(true, Ordering::SeqCst);
                     Self::wake_update();
@@ -785,12 +930,18 @@ impl Connection {
     }
 
     pub fn set_read_deadline(&self, t: Instant) {
-        *self.rd.lock().unwrap() = Some(t);
+        *self
+            .rd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(t);
         self.data_input.signal();
     }
 
     pub fn set_write_deadline(&self, t: Instant) {
-        *self.wd.lock().unwrap() = Some(t);
+        *self
+            .wd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(t);
         self.data_output.signal();
     }
 
@@ -801,12 +952,19 @@ impl Connection {
 
     #[cfg(test)]
     pub(crate) fn set_lock_gate(&self, gate: Option<Arc<LockGate>>) {
-        *self.lock_gate.lock().unwrap() = gate;
+        *self
+            .lock_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = gate;
     }
 
     #[cfg(test)]
     fn pass_lock_gate(&self, site: &'static str) {
-        let gate = self.lock_gate.lock().unwrap().clone();
+        let gate = self
+            .lock_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(gate) = gate {
             gate(site);
         }
@@ -862,7 +1020,10 @@ mod tests {
 
         fn write(&self, data: &[u8]) -> io::Result<()> {
             let n = self.attempts.fetch_add(1, Ordering::SeqCst);
-            self.seen.lock().unwrap().push(data.to_vec());
+            self.seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(data.to_vec());
             if n < self.fail_times {
                 Err(io::Error::from(io::ErrorKind::WouldBlock))
             } else {
@@ -892,7 +1053,10 @@ mod tests {
     fn a_failed_write_is_retried_with_the_same_bytes() {
         let (recorder, conn) = recording_connection(2);
         conn.ping(1, Command::Terminate);
-        let seen = recorder.seen.lock().unwrap();
+        let seen = recorder
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(recorder.attempts.load(Ordering::SeqCst), 3);
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0], seen[1]);
@@ -952,7 +1116,10 @@ mod tests {
             timeout: 0,
             transmit: 0,
         };
-        let mut receiving = conn.receiving.lock().unwrap();
+        let mut receiving = conn
+            .receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         receiving.process_segment(oversized);
         assert!(
             !receiving.is_data_available(),
@@ -978,7 +1145,10 @@ mod tests {
             Box::new(|| {}),
             Config::default(),
         );
-        let mut sending = conn.sending.lock().unwrap();
+        let mut sending = conn
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(sending.push(b"x"));
         assert!(!sending.is_empty());
         sending.close_write();
@@ -1021,12 +1191,20 @@ mod tests {
                 }
                 _ => unreachable!("unknown lock site"),
             }
-            recorded.lock().unwrap().push(site);
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(site);
         })));
         let mut command = CmdOnlySegment::new();
         command.conv = 4;
         conn.input(&mut vec![Segment::CmdOnly(command)]);
-        assert_eq!(*events.lock().unwrap(), ["receiving", "sending"]);
+        assert_eq!(
+            *events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ["receiving", "sending"]
+        );
     }
 
     #[test]
@@ -1068,14 +1246,22 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&events);
         conn.set_lock_gate(Some(Arc::new(move |site: &'static str| {
-            recorded.lock().unwrap().push(site);
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(site);
         })));
         conn.input(&mut vec![
             data(0, 0, b"a"),
             data(1, 0, b"bb"),
             data(2, 0, b"ccc"),
         ]);
-        assert_eq!(*events.lock().unwrap(), ["receiving"]);
+        assert_eq!(
+            *events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ["receiving"]
+        );
     }
 
     #[test]
@@ -1094,7 +1280,10 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&events);
         conn.set_lock_gate(Some(Arc::new(move |site: &'static str| {
-            recorded.lock().unwrap().push(site);
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(site);
         })));
         let mut ack = super::AckSegment::new(16);
         ack.conv = 4;
@@ -1103,7 +1292,12 @@ mod tests {
             Segment::Ack(ack),
             data(1, 0, b"bb"),
         ]);
-        assert_eq!(*events.lock().unwrap(), ["receiving", "receiving"]);
+        assert_eq!(
+            *events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ["receiving", "receiving"]
+        );
     }
 
     #[test]
@@ -1342,7 +1536,10 @@ mod tests {
                     "round {round}: segment {n} came back as another's bytes"
                 );
             }
-            let receiving = conn.receiving.lock().unwrap();
+            let receiving = conn
+                .receiving
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if round == 2 {
                 settled = receiving.spare_capacity();
             } else if round > 2 {
@@ -1382,7 +1579,10 @@ mod tests {
             Ok(2 * 1332),
             "the in-order segment and the duplicate's first copy did not deliver"
         );
-        let receiving = conn.receiving.lock().unwrap();
+        let receiving = conn
+            .receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
             receiving.spare_capacity(),
             settled,
@@ -1415,7 +1615,10 @@ mod tests {
             }));
         }
         conn.input(&mut segs);
-        let receiving = conn.receiving.lock().unwrap();
+        let receiving = conn
+            .receiving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
             receiving.spare_buffers() <= window as usize,
             "the pool retained {} buffers for a window of {window}",
@@ -1493,7 +1696,10 @@ mod tests {
             Box::new(|| {}),
             config,
         );
-        *conn.last_flush.lock().unwrap() = Instant::now();
+        *conn
+            .last_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
         for number in 0..15 {
             conn.input(&mut vec![data(number, 0, b"payload")]);
         }
@@ -1563,7 +1769,10 @@ mod tests {
         );
         let _ = conn.write(&[0u8; 3000]);
         conn.flush_pending.store(false, Ordering::SeqCst);
-        *conn.last_flush.lock().unwrap() = Instant::now();
+        *conn
+            .last_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
         let mut ack = super::AckSegment::new(16);
         ack.conv = 4;
         ack.numbers.push(0);
@@ -1679,7 +1888,13 @@ mod tests {
         });
         start.recv().expect("the writer started");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while conn.sending.lock().unwrap().is_empty() && Instant::now() < deadline {
+        while conn
+            .sending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            && Instant::now() < deadline
+        {
             std::thread::yield_now();
         }
         std::thread::sleep(Duration::from_millis(20));

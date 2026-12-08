@@ -548,6 +548,7 @@ def under_a_terminal(answer: bytes, env: dict[str, str]) -> str:
         stderr=slave,
         env=env,
         close_fds=True,
+        start_new_session=True,
     )
     os.close(slave)
     os.write(master, answer)
@@ -570,8 +571,14 @@ def under_a_terminal(answer: bytes, env: dict[str, str]) -> str:
             spoken.extend(chunk)
         run.wait(timeout=max(deadline - time.monotonic(), 0.0))
     except (OSError, subprocess.TimeoutExpired):
-        run.kill()
-        run.wait()
+        try:
+            os.killpg(run.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            run.kill()
+        try:
+            run.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
         raise
     finally:
         os.close(master)
@@ -3823,7 +3830,10 @@ def check_stale_warp_pid(state: pathlib.Path) -> int:
     finally:
         if sleeper.poll() is None:
             sleeper.kill()
-        sleeper.wait()
+        try:
+            sleeper.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
     print("check-cli-lane: a stale warp pid never kills the process that reused its number")
     return 0
 

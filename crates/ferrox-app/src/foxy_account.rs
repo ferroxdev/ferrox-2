@@ -121,6 +121,42 @@ pub(crate) struct TokenFile {
     email: String,
 }
 
+fn ensure_parent_dir(path: &std::path::Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return true;
+    };
+    let mut ancestor: Option<&std::path::Path> = Some(dir);
+    while let Some(current) = ancestor {
+        if current
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            // macOS system links (/var -> /private/var, /tmp -> /private/tmp) resolve to their canonical twin; anything else is a plant.
+            let system_link = std::fs::canonicalize(current).is_ok_and(|real| {
+                real.to_string_lossy() == format!("/private{}", current.display())
+            });
+            if !system_link {
+                eprintln!(
+                    "foxy: refusing to write the session through a symlinked directory: {}",
+                    current.display()
+                );
+                return false;
+            }
+        }
+        ancestor = current.parent();
+    }
+    #[cfg(unix)]
+    let existed = dir.exists();
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    crate::ownership::hand_back(dir);
+    true
+}
+
 impl TokenFile {
     #[must_use]
     pub(crate) fn new(path: &str, email: &str) -> Option<Self> {
@@ -199,9 +235,8 @@ impl TokenFile {
         expected_refresh: Option<&str>,
     ) -> bool {
         use crate::json::{self, Json};
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            crate::ownership::hand_back(dir);
+        if !ensure_parent_dir(&self.path) {
+            return false;
         }
         let Some(_lock) = self.lock_file() else {
             eprintln!("foxy: cannot lock the session at {}", self.path.display());
@@ -2877,6 +2912,29 @@ mod tests {
         let endpoint = endpoint.without_resumption();
         assert!(!endpoint.tls().resumption);
         assert!(!endpoint.tls_h2().resumption);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_parent_directory_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("ferrox-foxy-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        symlink(&outside, base.join("linkparent")).expect("symlink");
+        let path = base.join("linkparent").join("session.json");
+        let file =
+            TokenFile::new(path.to_str().expect("utf-8"), "user@example.test").expect("token file");
+        assert!(
+            !file.save(None, Some("pending")),
+            "a symlinked parent refuses the save"
+        );
+        assert!(
+            !outside.join("session.json").exists(),
+            "nothing is created through the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

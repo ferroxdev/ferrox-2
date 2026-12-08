@@ -75,9 +75,7 @@ impl Registry {
         if entry.refs == 0 {
             entries.remove(ip);
         }
-        if entries.is_empty() {
-            self.online.remove(name);
-        }
+        // The map itself persists at count zero, as the reference's registered online map does.
     }
 }
 
@@ -355,7 +353,7 @@ pub(crate) fn user_traffic(email: &str, level: u32) -> Meter {
 
 /// The online lease an authenticated account holds: the reference tracks it once the protocol
 /// names the user, so an unauthenticated probe never enters the map. A flow with no source
-/// address keeps an empty key so its count still moves; the IP list hides that key.
+/// address keeps an empty key so its count still moves.
 pub(crate) fn online(
     email: &str,
     level: u32,
@@ -369,16 +367,22 @@ pub(crate) fn online(
     if !policy.user_online {
         return None;
     }
+    let name = format!("user>>>{email}>>>online");
     let ip = match source {
-        Some(std::net::IpAddr::V4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST => return None,
-        Some(std::net::IpAddr::V6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST => return None,
+        Some(std::net::IpAddr::V4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST => {
+            registry().online.entry(name).or_default();
+            return None;
+        }
+        Some(std::net::IpAddr::V6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST => {
+            registry().online.entry(name).or_default();
+            return None;
+        }
         Some(ip) => match ip {
             std::net::IpAddr::V4(_) => ip.to_string(),
             std::net::IpAddr::V6(_) => format!("[{ip}]"),
         },
         None => String::new(),
     };
-    let name = format!("user>>>{email}>>>online");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs().cast_signed());
@@ -492,14 +496,13 @@ pub(crate) fn online_count(name: &str) -> Option<u64> {
         .map(|ips| ips.len().try_into().unwrap_or(u64::MAX))
 }
 
-/// The IP list an online map names, without the empty key a source-less flow keeps.
+/// The IP list an online map names, including the empty key a source-less flow keeps.
 pub(crate) fn online_ips(name: &str) -> Option<Vec<(String, i64)>> {
     let mut ips: Vec<(String, i64)> = {
         let registry = registry();
         let entries = registry.online.get(name)?;
         entries
             .iter()
-            .filter(|(ip, _)| !ip.is_empty())
             .map(|(ip, entry)| (ip.clone(), entry.last_seen))
             .collect()
     };
@@ -531,7 +534,6 @@ pub(crate) fn online_user_stats() -> Vec<OnlineUser> {
                 let email = name.strip_prefix("user>>>")?.strip_suffix(">>>online")?;
                 let rows: Vec<(String, i64)> = ips
                     .iter()
-                    .filter(|(ip, _)| !ip.is_empty())
                     .map(|(ip, entry)| (ip.clone(), entry.last_seen))
                     .collect();
                 if rows.is_empty() {
@@ -579,6 +581,9 @@ pub(crate) fn snapshot() -> Snapshot {
             .online
             .iter()
             .filter_map(|(name, ips)| {
+                if ips.is_empty() {
+                    return None;
+                }
                 let email = name.strip_prefix("user>>>")?.strip_suffix(">>>online")?;
                 Some((email.to_owned(), ips.len() as u64))
             })
@@ -735,10 +740,20 @@ mod tests {
         assert!(online("alice@example", 1, Some("127.0.0.1".parse().expect("ip"))).is_none());
         assert!(online("alice@example", 1, Some("::1".parse().expect("ip"))).is_none());
         assert_eq!(snapshot().online.get("alice@example"), None);
+        assert_eq!(
+            online_count("user>>>alice@example>>>online"),
+            Some(0),
+            "the map is registered even though no loopback IP is tracked"
+        );
         let other = online("alice@example", 1, Some("127.0.0.2".parse().expect("ip")))
             .expect("the reference skips only the two localhost spellings");
         drop(other);
         assert_eq!(snapshot().online.get("alice@example"), None);
+        assert_eq!(
+            online_count("user>>>alice@example>>>online"),
+            Some(0),
+            "the drained map persists at zero, as the reference's registered map does"
+        );
         clear();
     }
 
@@ -779,12 +794,12 @@ mod tests {
             "the second flow still holds it"
         );
         drop(second);
-        assert_eq!(online_count(name), None);
+        assert_eq!(online_count(name), Some(0));
         clear();
     }
 
     #[test]
-    fn a_source_less_lease_counts_without_naming_an_ip() {
+    fn a_source_less_lease_reports_the_empty_ip_like_the_reference() {
         let _guard = test_lock();
         clear();
         let root = crate::json::parse(
@@ -796,9 +811,18 @@ mod tests {
         let lease = online("alice@example", 1, None).expect("tracked");
         let name = "user>>>alice@example>>>online";
         assert_eq!(online_count(name), Some(1));
-        assert_eq!(online_ips(name), Some(Vec::new()));
-        assert_eq!(online_user_stats(), Vec::<OnlineUser>::new());
+        let ips = online_ips(name).expect("the map");
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips[0].0, "");
+        assert!(ips[0].1 > 0, "last seen is set");
+        let stats = online_user_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].email, "alice@example");
+        assert_eq!(stats[0].ips.len(), 1);
+        assert_eq!(stats[0].ips[0].0, "");
         drop(lease);
+        assert_eq!(online_count(name), Some(0));
+        assert_eq!(online_user_stats(), Vec::<OnlineUser>::new());
         clear();
     }
 

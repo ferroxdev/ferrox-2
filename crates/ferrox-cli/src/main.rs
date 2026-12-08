@@ -404,8 +404,9 @@ fn up(options: &mut Options, paths: &mut Paths, serve: bool) -> i32 {
         && options.outbound == Some(Outbound::Foxy)
         && !options.warp
         && options.upstream.is_empty()
-        && std::fs::read_to_string(&paths.log)
-            .is_ok_and(|text| text.contains("the account plane answered 451"))
+        && read_tail(&paths.log, 64 * 1024)
+            .text
+            .contains("the account plane answered 451")
     {
         println!("the account plane answered 451 from this region: retrying once through WARP.");
         options.warp = true;
