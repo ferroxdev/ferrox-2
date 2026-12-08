@@ -131,11 +131,17 @@ fn ensure_parent_dir(path: &std::path::Path) -> bool {
             .symlink_metadata()
             .is_ok_and(|meta| meta.file_type().is_symlink())
         {
-            eprintln!(
-                "foxy: refusing to write the session through a symlinked directory: {}",
-                current.display()
-            );
-            return false;
+            // macOS system links (/var -> /private/var, /tmp -> /private/tmp) resolve to their canonical twin; anything else is a plant.
+            let system_link = std::fs::canonicalize(current).is_ok_and(|real| {
+                real.to_string_lossy() == format!("/private{}", current.display())
+            });
+            if !system_link {
+                eprintln!(
+                    "foxy: refusing to write the session through a symlinked directory: {}",
+                    current.display()
+                );
+                return false;
+            }
         }
         ancestor = current.parent();
     }

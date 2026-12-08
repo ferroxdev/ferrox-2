@@ -89,7 +89,7 @@ impl Store {
                 format!("{}: store is too large", path.display()),
             ));
         }
-        let mut store = serde_json::from_slice(&bytes).map_err(|error| {
+        let mut store: Self = serde_json::from_slice(&bytes).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: {error}", path.display()),

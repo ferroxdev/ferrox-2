@@ -25,7 +25,12 @@ pub(crate) fn hand_back(path: &std::path::Path) {
     let mut ancestor = path.parent();
     while let Some(dir) = ancestor {
         if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return;
+            // macOS system links (/var -> /private/var, /tmp -> /private/tmp) resolve to their canonical twin.
+            let system_link = std::fs::canonicalize(dir)
+                .is_ok_and(|real| real.to_string_lossy() == format!("/private{}", dir.display()));
+            if !system_link {
+                return;
+            }
         }
         ancestor = dir.parent();
     }
