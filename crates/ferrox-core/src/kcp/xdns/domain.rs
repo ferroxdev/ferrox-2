@@ -59,6 +59,7 @@ fn base32_value(byte: u8) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
 fn base32_decode(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0u8; decoded_len(data.len())];
     let len = base32_decode_prefix_into(data, &mut out)?;
@@ -83,8 +84,7 @@ fn base32_decode_prefix_into(prefix: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut produced = 0usize;
     let mut buffer: u32 = 0;
     let mut bits = 0u32;
-    let mut index = 0usize;
-    for &byte in prefix.iter().filter(|&&byte| byte != b'.') {
+    for (index, &byte) in prefix.iter().filter(|&&byte| byte != b'.').enumerate() {
         let value = base32_value(byte)?;
         buffer = (buffer << 5) | u32::from(value);
         bits += 5;
@@ -96,7 +96,6 @@ fn base32_decode_prefix_into(prefix: &[u8], out: &mut [u8]) -> Option<usize> {
             }
             produced += 1;
         }
-        index += 1;
     }
     Some(written)
 }
