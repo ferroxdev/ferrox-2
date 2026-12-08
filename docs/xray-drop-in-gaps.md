@@ -239,8 +239,9 @@ Each item names the checker that proves it:
    `ferrox-app-xdns::tests::a_closed_tcp_resolver_is_replaced_for_the_query`,
    `ferrox-app-dnsnet::tests::one_tcp_session_reuses_one_connection`,
    `ferrox-app-dnsnet::tests::one_h2_session_carries_two_queries_on_two_streams`,
-   `ferrox-app-dnsnet::tests::a_goaway_that_keeps_the_query_stream_stops_the_next_one`
-   and `ferrox-app-dnsnet::tests::a_non_200_answer_keeps_the_session_for_the_next_query`.
+   `ferrox-app-dnsnet::tests::a_goaway_that_keeps_the_query_stream_stops_the_next_one`,
+   `ferrox-app-dnsnet::tests::a_non_200_answer_keeps_the_session_for_the_next_query`
+   and `ferrox-app-xhttp_h3::tests::a_second_h3_open_completes_while_the_first_waits_for_credit`.
    Still open: masks after `xdns` on the client.
 4. **Reconciled: the `mldsa65` oracle row.** Checker:
    `scripts/check-mldsa65-oracle.sh` and
