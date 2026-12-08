@@ -183,8 +183,10 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeSpawn(
     let env_pairs = strings(&mut env, &env_pairs);
     match spawn(&argv, &env_pairs, tun_fd, true) {
         Ok((pid, read_fd)) => {
-            if let Ok(mut slot) = LOG_FD.lock() {
-                *slot = Some(read_fd);
+            if let Ok(mut slot) = LOG_FD.lock()
+                && let Some(old) = slot.replace(read_fd)
+            {
+                unsafe { libc::close(old) };
             }
             pid
         }
