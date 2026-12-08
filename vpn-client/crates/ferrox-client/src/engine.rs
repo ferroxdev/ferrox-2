@@ -287,11 +287,23 @@ fn engine_command(
             .map(PathBuf::from)
             .find(|path| path.is_file())
             .unwrap_or_else(|| PathBuf::from("sudo"));
-        let mut command = Command::new(sudo);
-        if use_askpass {
-            command.arg("-A");
+        let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+        let mut command = match (use_askpass, &pkexec) {
+            (true, _) => {
+                let mut command = Command::new(&sudo);
+                command.arg("-A");
+                command
+            }
+            (false, Some(pkexec)) if !cfg!(target_os = "macos") => Command::new(pkexec),
+            _ => Command::new(&sudo),
+        };
+        if use_askpass || pkexec.is_none() {
+            command.arg("--");
         }
-        command.arg("--").arg("/usr/bin/env");
+        command.arg("/usr/bin/env");
         for key in [
             "HOME",
             "XDG_CONFIG_HOME",
@@ -360,8 +372,18 @@ fn graphical_askpass_available() -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path)
-        .any(|dir| dir.join("zenity").is_file() || dir.join("kdialog").is_file())
+    std::env::split_paths(&path).any(|dir| {
+        [
+            "zenity",
+            "kdialog",
+            "ksshaskpass",
+            "gnome-ssh-askpass",
+            "lxqt-openssh-askpass",
+            "ssh-askpass",
+        ]
+        .iter()
+        .any(|prog| dir.join(prog).is_file())
+    })
 }
 
 /// The graphical password prompt `sudo -A` runs. A headless Unix host has no askpass, so that
@@ -400,6 +422,9 @@ fn askpass_script() -> &'static str {
     "#!/bin/sh
 if command -v zenity >/dev/null 2>&1; then exec zenity --password --title=\"Ferrox\"; fi
 if command -v kdialog >/dev/null 2>&1; then exec kdialog --password \"Ferrox needs administrator access\"; fi
+for prog in ksshaskpass gnome-ssh-askpass lxqt-openssh-askpass ssh-askpass; do
+  if command -v \"$prog\" >/dev/null 2>&1; then exec \"$prog\" \"Ferrox needs administrator access to open the TUN device\"; fi
+done
 printf '%s\n' \"no graphical password prompt is installed; run Ferrox with sudo\" >&2
 exit 1
 "

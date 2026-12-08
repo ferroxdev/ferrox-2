@@ -762,8 +762,9 @@ fn stun_binding(
         (server.to_owned(), 3478)
     };
     let deadline = Instant::now() + timeout;
-    let target = crate::psiphon_dns::resolve_with_deadline(dns, &host, port, Some(deadline))
-        .map_err(|error| format!("psiphon webrtc STUN {server}: {error}"))?
+    let resolved = crate::psiphon_dns::resolve_with_deadline(dns, &host, port, Some(deadline))
+        .map_err(|error| format!("psiphon webrtc STUN {server}: {error}"))?;
+    let target = crate::proxy::with_system_fallback(&host, port, resolved)
         .into_iter()
         .find(same_family)
         .ok_or_else(|| format!("psiphon webrtc STUN {server}: no address"))?;
@@ -852,8 +853,9 @@ fn resolve_nat_server(
     } else {
         (server.to_owned(), 3478)
     };
-    crate::psiphon_dns::resolve_with_deadline(dns, &host, port, Some(deadline))
-        .map_err(|error| format!("psiphon NAT discovery {server}: {error}"))?
+    let resolved = crate::psiphon_dns::resolve_with_deadline(dns, &host, port, Some(deadline))
+        .map_err(|error| format!("psiphon NAT discovery {server}: {error}"))?;
+    crate::proxy::with_system_fallback(&host, port, resolved)
         .into_iter()
         .find(|address| address.is_ipv6() == ipv6)
         .ok_or_else(|| format!("psiphon NAT discovery {server}: no address"))
