@@ -94982,6 +94982,19 @@ mod poll_relay {
             if self.ended {
                 return;
             }
+            // Diag only: quickack the source so consumed segments are acknowledged at once.
+            {
+                let one: libc::c_int = 1;
+                unsafe {
+                    libc::setsockopt(
+                        self.src.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_QUICKACK,
+                        (&raw const one).cast(),
+                        std::mem::size_of_val(&one) as libc::socklen_t,
+                    );
+                }
+            }
             if self.pipe.is_none() {
                 self.advance_copy();
                 return;
