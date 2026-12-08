@@ -33,12 +33,13 @@ import dev.ferrox.client.model.UpdateInfo
 import dev.ferrox.client.model.newId
 import dev.ferrox.client.model.nowMs
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Proxy
+import java.net.Socket
 import java.net.URL
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -1655,31 +1656,52 @@ class FerroxClient(context: Context) {
     }
 
     private fun fetchExit(port: Int): ExitInfo {
-        val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
-        val connection = (
-            URL("https://www.cloudflare.com/cdn-cgi/trace").openConnection(proxy)
-                as HttpURLConnection
-            ).apply {
-            connectTimeout = 30_000
-            readTimeout = 30_000
-        }
-        try {
-            val body = connection.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buffer = ByteArray(4096)
-                var total = 0
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0 || total > 16 * 1024) break
-                    total += read
-                    out.write(buffer, 0, read)
-                }
-                out.toString("UTF-8")
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), 10_000)
+            socket.soTimeout = 30_000
+            val out = socket.getOutputStream()
+            val input = DataInputStream(socket.getInputStream())
+            out.write(byteArrayOf(5, 1, 0))
+            out.flush()
+            val method = ByteArray(2)
+            input.readFully(method)
+            if (method[1].toInt() != 0) throw IOException("the front refused authentication")
+            val host = "www.cloudflare.com"
+            val name = host.toByteArray(Charsets.US_ASCII)
+            val connect = ByteArrayOutputStream()
+            connect.write(byteArrayOf(5, 1, 0, 3, name.size.toByte()))
+            connect.write(name)
+            connect.write(byteArrayOf(0, 80))
+            out.write(connect.toByteArray())
+            out.flush()
+            val head = ByteArray(4)
+            input.readFully(head)
+            if (head[1].toInt() != 0) {
+                throw IOException("the front could not reach the trace endpoint")
+            }
+            val addressBytes = when (head[3].toInt()) {
+                1 -> 4
+                4 -> 16
+                3 -> input.readUnsignedByte()
+                else -> 0
+            }
+            input.readFully(ByteArray(addressBytes + 2))
+            out.write(
+                "GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\n\r\n"
+                    .toByteArray(Charsets.US_ASCII),
+            )
+            out.flush()
+            val body = ByteArrayOutputStream()
+            val buffer = ByteArray(4096)
+            while (body.size() <= 16 * 1024) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                body.write(buffer, 0, read)
             }
             var ip = ""
             var country = ""
             var warp = false
-            for (line in body.lineSequence()) {
+            for (line in body.toString("UTF-8").lineSequence()) {
                 when {
                     line.startsWith("ip=") -> ip = line.removePrefix("ip=").trim()
                     line.startsWith("loc=") -> country = line.removePrefix("loc=").trim()
@@ -1690,8 +1712,6 @@ class FerroxClient(context: Context) {
                 throw IOException("the trace response carried no exit address")
             }
             return ExitInfo(ip, country.uppercase(), warp)
-        } finally {
-            connection.disconnect()
         }
     }
 
