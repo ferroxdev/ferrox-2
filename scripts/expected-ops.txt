@@ -364,7 +364,10 @@ ferrox_app::psiphon_quic::tests::word_varint_probe 131079 psiphon_quic::tests::t
 # Re-blessed 49816888 by math-30: main's 2af17e4d changes the psiphon broker and
 # its tests, and the same ferrox-app thin-LTO layout moved the flattened write
 # 4109 instructions; psiphon_shadowsocks.rs is untouched. The CI ops run.
-ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49816888 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
+# Re-blessed 49816876 by math-order4: the six new probe modules and their seeded
+# tests join the same ferrox-app bin, moving its thin-LTO layout by twelve
+# instructions; psiphon_shadowsocks.rs is untouched. The CI ops run.
+ferrox_app::psiphon_shadowsocks::tests::flattened_write_probe 49816876 psiphon_shadowsocks::tests::the_flattened_write_costs_the_copy
 # The fused size-line walk: 256 turns over a twelve-byte line, the first digit
 # changed each turn so the call is not hoisted. The hex run is parsed in place
 # and only a non-closing terminator pays a second, CRLF-only pass; the line is
@@ -437,7 +440,11 @@ ferrox_core::socks::request 895 socks::tests::the_client_writes_the_bytes_the_pi
 # the rebase moved the same ferrox-core test binary's thin-LTO layout again;
 # vless_encryption.rs is untouched and the seal still copies only the two
 # crossing records. The CI ops run.
-ferrox_core::vless_encryption::tests::sealed_write_probe 50877299 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
+# Re-blessed 50877312 on main deec257d: the seventh audit slice (#302) joins the
+# same ferrox-core test binary and moves its thin-LTO layout by thirteen
+# instructions; vless_encryption.rs is untouched and the seal still copies only
+# the two crossing records. The CI ops run.
+ferrox_core::vless_encryption::tests::sealed_write_probe 50877312 vless_encryption::tests::the_sealed_write_costs_the_seal_and_the_copy
 # The mux decode probe: 4096 decodes of one fixed New/domain frame, so the row
 # prices the frame walk and nothing else. The probe branch built from origin/main
 # read 634880 (155 a call); splitting the frame once and fusing the status with

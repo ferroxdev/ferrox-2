@@ -1017,6 +1017,72 @@ fn prefix_split(min: Duration, max: Duration) -> Option<Duration> {
 /// A best-effort byte generator for the prefix transform subset: literals, `\xNN` escapes,
 /// `.`, byte classes and `?`, `*`, `+` or `{n,m}` quantifiers.
 fn random_bytes(pattern: &str, limit: usize) -> Option<Vec<u8>> {
+    if pattern.is_ascii() {
+        random_bytes_ascii(pattern, limit)
+    } else {
+        random_bytes_chars(pattern, limit)
+    }
+}
+
+fn random_bytes_ascii(pattern: &str, limit: usize) -> Option<Vec<u8>> {
+    let bytes = pattern.as_bytes();
+    let mut out = Vec::with_capacity(pattern.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let atom = match bytes[at] {
+            b'^' | b'$' => {
+                at += 1;
+                continue;
+            }
+            b'\\' => {
+                let (atom, next) = byte_escape_bytes(bytes, at + 1)?;
+                at = next;
+                atom
+            }
+            b'[' => {
+                let mut end = at + 1;
+                while end < bytes.len() && bytes[end] != b']' {
+                    end += 1;
+                }
+                if end == bytes.len() {
+                    return None;
+                }
+                let class = parse_byte_class_bytes(&bytes[at + 1..end])?;
+                at = end + 1;
+                AsciiByteAtom::Class(class)
+            }
+            b'.' => {
+                at += 1;
+                AsciiByteAtom::Class(vec![(0, 255)])
+            }
+            b'(' | b')' | b'|' | b'*' | b'+' | b'?' | b'{' | b'}' => return None,
+            literal => {
+                at += 1;
+                AsciiByteAtom::Byte(literal)
+            }
+        };
+        let (low, high, next) = quantifier_bytes(bytes, at)?;
+        at = next;
+        let span = u32::from(high.saturating_sub(low)) + 1;
+        let count = if span == 1 {
+            low
+        } else {
+            low + u16::from(dial_random::<1>()[0]) % u16::try_from(span).unwrap_or(1)
+        };
+        for _ in 0..count {
+            match &atom {
+                AsciiByteAtom::Byte(byte) => out.push(*byte),
+                AsciiByteAtom::Class(ranges) => out.push(class_byte(ranges)?),
+            }
+        }
+        if out.len() > limit {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn random_bytes_chars(pattern: &str, limit: usize) -> Option<Vec<u8>> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = Vec::with_capacity(pattern.len());
     let mut at = 0;
@@ -1091,6 +1157,86 @@ fn class_byte(ranges: &[(u8, u8)]) -> Option<u8> {
         pick -= span;
     }
     None
+}
+
+enum AsciiByteAtom {
+    Byte(u8),
+    Class(Vec<(u8, u8)>),
+}
+
+fn byte_escape_bytes(bytes: &[u8], at: usize) -> Option<(AsciiByteAtom, usize)> {
+    match *bytes.get(at)? {
+        b'x' => {
+            let high = hex_byte(*bytes.get(at + 1)?)?;
+            let low = hex_byte(*bytes.get(at + 2)?)?;
+            Some((AsciiByteAtom::Byte(high * 16 + low), at + 3))
+        }
+        b'n' => Some((AsciiByteAtom::Byte(b'\n'), at + 1)),
+        b'r' => Some((AsciiByteAtom::Byte(b'\r'), at + 1)),
+        b't' => Some((AsciiByteAtom::Byte(b'\t'), at + 1)),
+        b'd' => Some((AsciiByteAtom::Class(vec![(b'0', b'9')]), at + 1)),
+        b'w' => Some((
+            AsciiByteAtom::Class(vec![(b'0', b'9'), (b'A', b'Z'), (b'_', b'_'), (b'a', b'z')]),
+            at + 1,
+        )),
+        b's' => Some((
+            AsciiByteAtom::Class(vec![(b'\t', b'\r'), (b' ', b' ')]),
+            at + 1,
+        )),
+        literal => Some((AsciiByteAtom::Byte(literal), at + 1)),
+    }
+}
+
+fn hex_byte(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_byte_class_bytes(class: &[u8]) -> Option<Vec<(u8, u8)>> {
+    if class.first() == Some(&b'^') {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(class.len() / 3 + 1);
+    let mut at = 0;
+    while at < class.len() {
+        let low = if class[at] == b'\\' {
+            let (atom, next) = byte_escape_bytes(class, at + 1)?;
+            at = next;
+            match atom {
+                AsciiByteAtom::Byte(byte) => byte,
+                AsciiByteAtom::Class(_) => return None,
+            }
+        } else {
+            let byte = class[at];
+            at += 1;
+            byte
+        };
+        if class.get(at) == Some(&b'-') && at + 1 < class.len() {
+            let high = if class[at + 1] == b'\\' {
+                let (atom, next) = byte_escape_bytes(class, at + 2)?;
+                at = next;
+                match atom {
+                    AsciiByteAtom::Byte(byte) => byte,
+                    AsciiByteAtom::Class(_) => return None,
+                }
+            } else {
+                let byte = class[at + 1];
+                at += 2;
+                byte
+            };
+            if low > high {
+                return None;
+            }
+            ranges.push((low, high));
+        } else {
+            ranges.push((low, low));
+        }
+    }
+    (!ranges.is_empty()).then_some(ranges)
 }
 
 enum ByteAtom {
@@ -1169,6 +1315,73 @@ fn char_byte_any(character: char) -> Option<u8> {
 /// literals, escapes, `.`, character classes and `?`, `*`, `+` or `{n,m}` quantifiers.
 /// Generate one hostname from a regex-like pattern, or `None` when it cannot.
 pub(crate) fn random_hostname(pattern: &str) -> Option<String> {
+    if pattern.is_ascii() {
+        random_hostname_ascii(pattern)
+    } else {
+        random_hostname_chars(pattern)
+    }
+}
+
+fn random_hostname_ascii(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let atom = match bytes[at] {
+            b'^' | b'$' => {
+                at += 1;
+                continue;
+            }
+            b'\\' => {
+                let literal = *bytes.get(at + 1)?;
+                at += 2;
+                AsciiHostAtom::Literal(literal)
+            }
+            b'[' => {
+                let mut end = at + 1;
+                while end < bytes.len() && bytes[end] != b']' {
+                    end += 1;
+                }
+                if end == bytes.len() {
+                    return None;
+                }
+                let class = parse_class_bytes(&bytes[at + 1..end])?;
+                at = end + 1;
+                AsciiHostAtom::Class(class)
+            }
+            b'.' => {
+                at += 1;
+                AsciiHostAtom::Class(vec![(b'a', b'z')])
+            }
+            b'(' | b')' | b'|' | b'*' | b'+' | b'?' | b'{' | b'}' => return None,
+            literal if literal.is_ascii_alphanumeric() || literal == b'-' || literal == b'_' => {
+                at += 1;
+                AsciiHostAtom::Literal(literal)
+            }
+            _ => return None,
+        };
+        let (low, high, next) = quantifier_bytes(bytes, at)?;
+        at = next;
+        let span = u32::from(high.saturating_sub(low)) + 1;
+        let count = if span == 1 {
+            low
+        } else {
+            low + u16::from(dial_random::<1>()[0]) % u16::try_from(span).unwrap_or(1)
+        };
+        for _ in 0..count {
+            match &atom {
+                AsciiHostAtom::Literal(literal) => out.push(char::from(*literal)),
+                AsciiHostAtom::Class(ranges) => out.push(char::from(class_byte(ranges)?)),
+            }
+        }
+        if out.len() > 253 {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn random_hostname_chars(pattern: &str) -> Option<String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
     let mut at = 0;
@@ -1225,6 +1438,83 @@ pub(crate) fn random_hostname(pattern: &str) -> Option<String> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+enum AsciiHostAtom {
+    Literal(u8),
+    Class(Vec<(u8, u8)>),
+}
+
+fn parse_class_bytes(class: &[u8]) -> Option<Vec<(u8, u8)>> {
+    if class.first() == Some(&b'^') {
+        return None;
+    }
+    let mut ranges = Vec::with_capacity(class.len() / 3 + 1);
+    let mut at = 0;
+    while at < class.len() {
+        let low = class_ldh_byte(class[at])?;
+        if class.get(at + 1) == Some(&b'-') {
+            let high = class_ldh_byte(*class.get(at + 2)?)?;
+            if low > high {
+                return None;
+            }
+            ranges.push((low, high));
+            at += 3;
+        } else {
+            ranges.push((low, low));
+            at += 1;
+        }
+    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
+fn class_ldh_byte(byte: u8) -> Option<u8> {
+    (byte.is_ascii_alphanumeric() || byte == b'-').then_some(byte)
+}
+
+fn repetition_bytes(text: &[u8], default: u16) -> Option<u16> {
+    if text.is_empty() {
+        return Some(default);
+    }
+    if !text.iter().all(u8::is_ascii_digit) {
+        return Some(default);
+    }
+    let mut value = 0u32;
+    for byte in text {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u32::from(*byte - b'0'))?;
+        if value > 32 {
+            return None;
+        }
+    }
+    Some(value as u16)
+}
+
+fn quantifier_bytes(bytes: &[u8], at: usize) -> Option<(u16, u16, usize)> {
+    match bytes.get(at) {
+        Some(b'?') => Some((0, 1, at + 1)),
+        Some(b'*') => Some((0, 8, at + 1)),
+        Some(b'+') => Some((1, 8, at + 1)),
+        Some(b'{') => {
+            let mut end = at + 1;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            let body = &bytes[at + 1..end.min(bytes.len())];
+            let next = (end + 1).min(bytes.len());
+            let (low, high) = if let Some(comma) = body.iter().position(|byte| *byte == b',') {
+                let low = repetition_bytes(&body[..comma], 1)?;
+                let high = repetition_bytes(&body[comma + 1..], low)?;
+                (low, high.max(low))
+            } else {
+                let count = repetition_bytes(body, 1)?;
+                (count, count)
+            };
+            Some((low, high, next))
+        }
+        _ => Some((1, 1, at)),
+    }
 }
 
 enum Atom {
@@ -8947,5 +9237,124 @@ mod query_cost {
         old_percent_encode_query(&query, &mut old);
         assert_eq!(fast, old);
         assert_eq!(query_fast(8), query_old(8));
+    }
+}
+
+#[cfg(test)]
+mod hostname_cost {
+    use super::*;
+
+    #[inline(never)]
+    fn hostname_fast(pattern: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                random_hostname(std::hint::black_box(pattern))
+                    .unwrap()
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn hostname_old(pattern: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                random_hostname_chars(std::hint::black_box(pattern))
+                    .unwrap()
+                    .len(),
+            );
+        }
+        total
+    }
+
+    fn seeded<T>(seed: u8, run: impl FnOnce() -> T) -> T {
+        let _scope = dial_seed_scope([seed; 32]);
+        run()
+    }
+
+    #[test]
+    fn the_ascii_path_matches_the_char_path() {
+        let patterns = [
+            r"[a-a]{8}\.example\.com",
+            r"[a-a0-0-]{4}\.test",
+            r"a{2,2}b",
+            r"\x[a-a]{3}",
+        ];
+        for (seed, pattern) in patterns.into_iter().enumerate() {
+            let seed = seed as u8;
+            assert_eq!(
+                seeded(seed, || random_hostname(pattern)),
+                seeded(seed, || random_hostname_chars(pattern))
+            );
+            assert_eq!(
+                seeded(seed, || hostname_fast(pattern, 4)),
+                seeded(seed, || hostname_old(pattern, 4))
+            );
+        }
+        for invalid in ["[^a]", "(a)", "a{"] {
+            assert_eq!(random_hostname(invalid), random_hostname_chars(invalid));
+        }
+    }
+}
+
+#[cfg(test)]
+mod bytes_cost {
+    use super::*;
+
+    #[inline(never)]
+    fn bytes_fast(pattern: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                random_bytes(std::hint::black_box(pattern), 253)
+                    .unwrap()
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn bytes_old(pattern: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                random_bytes_chars(std::hint::black_box(pattern), 253)
+                    .unwrap()
+                    .len(),
+            );
+        }
+        total
+    }
+
+    fn seeded<T>(seed: u8, run: impl FnOnce() -> T) -> T {
+        let _scope = dial_seed_scope([seed; 32]);
+        run()
+    }
+
+    #[test]
+    fn the_ascii_path_matches_the_char_path() {
+        let patterns = [
+            r"\x41\x42",
+            r"[a-a]{4}\.example",
+            r"a{2,2}b",
+            r"\n\r\t",
+            r"[a-a0-0-]{3}",
+        ];
+        for (seed, pattern) in patterns.into_iter().enumerate() {
+            let seed = seed as u8;
+            assert_eq!(
+                seeded(seed, || random_bytes(pattern, 253)),
+                seeded(seed, || random_bytes_chars(pattern, 253))
+            );
+            assert_eq!(
+                seeded(seed, || bytes_fast(pattern, 4)),
+                seeded(seed, || bytes_old(pattern, 4))
+            );
+        }
+        assert_eq!(random_bytes("[^a]", 253), random_bytes_chars("[^a]", 253));
     }
 }

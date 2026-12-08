@@ -476,9 +476,7 @@ impl<S: Read + Write> Write for TlsHelloFragmentor<S> {
             if buffer.is_empty() {
                 return Ok(0);
             }
-            let (first, second) = split_client_hello(buffer)?;
-            let mut encoded = first;
-            encoded.extend_from_slice(&second);
+            let (encoded, _) = split_client_hello(buffer)?;
             self.pending = Some(PendingHello { encoded, offset: 0 });
             match self.drain_pending() {
                 Ok(()) => Ok(buffer.len()),
@@ -553,7 +551,7 @@ impl<S: Read + Write + ferrox_core::tls::RecordAlignment> ferrox_core::tls::Reco
 
 /// Split the first TLS record at the start of the SNI host name, wrapping each
 /// half in its own record of the same content type and version.
-fn split_client_hello(record: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+fn split_client_hello(record: &[u8]) -> io::Result<(Vec<u8>, usize)> {
     let split = client_hello_sni_start(record).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -561,30 +559,32 @@ fn split_client_hello(record: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
         )
     })?;
     let payload = record.get(5..).unwrap_or_default();
-    let first = tls_record(
+    let mut encoded = Vec::with_capacity(10 + payload.len());
+    append_tls_record(
+        &mut encoded,
         record[0],
         [record[1], record[2]],
         payload.get(..split - 5).unwrap_or_default(),
     );
-    let second = tls_record(
+    let second_at = encoded.len();
+    append_tls_record(
+        &mut encoded,
         record[0],
         [record[1], record[2]],
         payload.get(split - 5..).unwrap_or_default(),
     );
-    Ok((first, second))
+    Ok((encoded, second_at))
 }
 
-fn tls_record(content_type: u8, version: [u8; 2], payload: &[u8]) -> Vec<u8> {
-    let mut record = Vec::with_capacity(5 + payload.len());
-    record.push(content_type);
-    record.extend_from_slice(&version);
-    record.extend_from_slice(
+fn append_tls_record(out: &mut Vec<u8>, content_type: u8, version: [u8; 2], payload: &[u8]) {
+    out.push(content_type);
+    out.extend_from_slice(&version);
+    out.extend_from_slice(
         &u16::try_from(payload.len())
             .unwrap_or(u16::MAX)
             .to_be_bytes(),
     );
-    record.extend_from_slice(payload);
-    record
+    out.extend_from_slice(payload);
 }
 
 /// The offset in `record` of the SNI host name, or `None` when the record is
@@ -799,7 +799,7 @@ mod tests {
     }
 
     /// A minimal `ClientHello`, with one SNI name when asked.
-    fn client_hello(sni: Option<&str>) -> Vec<u8> {
+    pub(super) fn client_hello(sni: Option<&str>) -> Vec<u8> {
         let mut extensions = Vec::new();
         if let Some(name) = sni {
             let mut data = Vec::new();
@@ -837,7 +837,9 @@ mod tests {
     /// The split leaves the SNI host name at the head of the second record.
     fn a_client_hello_splits_at_the_sni_host_name() {
         let record = client_hello(Some("example.com"));
-        let (first, second) = split_client_hello(&record).expect("split");
+        let (encoded, second_at) = split_client_hello(&record).expect("split");
+        let first = &encoded[..second_at];
+        let second = &encoded[second_at..];
         let mut joined = Vec::new();
         joined.extend_from_slice(&first[5..]);
         joined.extend_from_slice(&second[5..]);
@@ -857,9 +859,7 @@ mod tests {
             stream.write_all(&record).expect("write");
             stream.write_all(b"next").expect("next");
         }
-        let (first, second) = split_client_hello(&record).expect("split");
-        let mut expected = first;
-        expected.extend_from_slice(&second);
+        let (mut expected, _) = split_client_hello(&record).expect("split");
         expected.extend_from_slice(b"next");
         assert_eq!(inner.get_ref(), &expected);
     }
@@ -956,9 +956,7 @@ mod tests {
         );
         assert_eq!(stream.write(&record).expect("buffered hello"), record.len());
         stream.write_all(b"next").expect("drain then next");
-        let (first, second) = split_client_hello(&record).expect("split");
-        let mut expected = first;
-        expected.extend_from_slice(&second);
+        let (mut expected, _) = split_client_hello(&record).expect("split");
         expected.extend_from_slice(b"next");
         assert_eq!(stream.inner().out, expected);
     }
@@ -977,9 +975,7 @@ mod tests {
             0
         );
         stream.write_all(&record).expect("write");
-        let (first, second) = split_client_hello(&record).expect("split");
-        let mut expected = first;
-        expected.extend_from_slice(&second);
+        let (expected, _) = split_client_hello(&record).expect("split");
         assert_eq!(inner.get_ref(), &expected);
     }
 
@@ -1051,5 +1047,75 @@ mod tests {
         ));
         let error = stream.write(b"ping").expect_err("an expired write");
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
+#[cfg(test)]
+mod split_cost {
+    use super::*;
+
+    fn old_tls_record(content_type: u8, version: [u8; 2], payload: &[u8]) -> Vec<u8> {
+        let mut record = Vec::with_capacity(5 + payload.len());
+        record.push(content_type);
+        record.extend_from_slice(&version);
+        record.extend_from_slice(
+            &u16::try_from(payload.len())
+                .unwrap_or(u16::MAX)
+                .to_be_bytes(),
+        );
+        record.extend_from_slice(payload);
+        record
+    }
+
+    fn old_split(record: &[u8]) -> io::Result<Vec<u8>> {
+        let split = client_hello_sni_start(record).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "psiphon tls fragmentor: expected a ClientHello with SNI",
+            )
+        })?;
+        let payload = record.get(5..).unwrap_or_default();
+        let first = old_tls_record(
+            record[0],
+            [record[1], record[2]],
+            payload.get(..split - 5).unwrap_or_default(),
+        );
+        let second = old_tls_record(
+            record[0],
+            [record[1], record[2]],
+            payload.get(split - 5..).unwrap_or_default(),
+        );
+        let mut encoded = Vec::with_capacity(first.len() + second.len());
+        encoded.extend_from_slice(&first);
+        encoded.extend_from_slice(&second);
+        Ok(encoded)
+    }
+
+    #[inline(never)]
+    fn split_fast(record: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let (encoded, _) = super::split_client_hello(std::hint::black_box(record)).unwrap();
+            total = total.wrapping_add(encoded.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn split_old(record: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let encoded = old_split(std::hint::black_box(record)).unwrap();
+            total = total.wrapping_add(encoded.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_single_buffer_matches_the_two_records() {
+        let record = super::tests::client_hello(Some("example.com"));
+        let (fast, _) = super::split_client_hello(&record).unwrap();
+        assert_eq!(fast, old_split(&record).unwrap());
+        assert_eq!(split_fast(&record, 4), split_old(&record, 4));
     }
 }

@@ -727,3 +727,25 @@ engine-api  metrics::math_order3_cost::the_prometheus_label_costs_three_passes  
 engine-api  metrics::math_order3_cost::the_prometheus_label_costs_three_passes  ferrox_app::metrics::math_order3_cost::escape_old
 engine-observatory  observatory::math_order3_cost::the_probe_label_costs_the_format  ferrox_app::observatory::math_order3_cost::label_fast
 engine-observatory  observatory::math_order3_cost::the_probe_label_costs_the_format  ferrox_app::observatory::math_order3_cost::label_old
+
+# math-order4: literal runs and reusable read/padding buffers.
+carrier-psiphon  psiphon_dns::literal_cost::the_literal_run_matches_the_byte_loop  ferrox_app::psiphon_dns::literal_cost::generate_fast
+carrier-psiphon  psiphon_dns::literal_cost::the_literal_run_matches_the_byte_loop  ferrox_app::psiphon_dns::literal_cost::generate_old
+carrier-psiphon  psiphon_dns::literal_cost::the_text_run_matches_the_byte_append  ferrox_app::psiphon_dns::literal_cost::expand_fast
+carrier-psiphon  psiphon_dns::literal_cost::the_text_run_matches_the_byte_append  ferrox_app::psiphon_dns::literal_cost::expand_old
+carrier-psiphon  psiphon_light::fill_cost::the_unzeroed_wire_matches_the_resized_one  ferrox_app::psiphon_light::fill_cost::fill_fast
+carrier-psiphon  psiphon_light::fill_cost::the_unzeroed_wire_matches_the_resized_one  ferrox_app::psiphon_light::fill_cost::fill_old
+carrier-psiphon  psiphon_meek::pad_cost::the_reused_padding_buffer_matches_the_fresh_one  ferrox_app::psiphon_meek::pad_cost::pad_fast
+carrier-psiphon  psiphon_meek::pad_cost::the_reused_padding_buffer_matches_the_fresh_one  ferrox_app::psiphon_meek::pad_cost::pad_old
+carrier-psiphon  psiphon_fragment::split_cost::the_single_buffer_matches_the_two_records  ferrox_app::psiphon_fragment::split_cost::split_fast
+carrier-psiphon  psiphon_fragment::split_cost::the_single_buffer_matches_the_two_records  ferrox_app::psiphon_fragment::split_cost::split_old
+warp  warp_scan::prefix_cost::the_flat_walk_matches_the_staged_hosts  ferrox_app::warp_scan::prefix_cost::prefix_fast
+warp  warp_scan::prefix_cost::the_flat_walk_matches_the_staged_hosts  ferrox_app::warp_scan::prefix_cost::prefix_old
+warp  warp_scan::merge_cost::the_set_merge_matches_the_scan  ferrox_app::warp_scan::merge_cost::merge_fast
+warp  warp_scan::merge_cost::the_set_merge_matches_the_scan  ferrox_app::warp_scan::merge_cost::merge_probe_old
+warp  warp_scan::spread_cost::the_reserved_spread_matches_the_growing_one  ferrox_app::warp_scan::spread_cost::spread_fast
+warp  warp_scan::spread_cost::the_reserved_spread_matches_the_growing_one  ferrox_app::warp_scan::spread_cost::spread_probe_old
+carrier-psiphon  psiphon_ssh::hostname_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::hostname_cost::hostname_fast
+carrier-psiphon  psiphon_ssh::hostname_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::hostname_cost::hostname_old
+carrier-psiphon  psiphon_ssh::bytes_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::bytes_cost::bytes_fast
+carrier-psiphon  psiphon_ssh::bytes_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::bytes_cost::bytes_old
