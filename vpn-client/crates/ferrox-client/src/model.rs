@@ -243,10 +243,18 @@ pub struct DnsSettings {
     pub cache: bool,
     #[serde(default)]
     pub split: bool,
+    #[serde(default)]
+    pub tun_dns_hijack: bool,
+    #[serde(default = "hijack_address_default")]
+    pub tun_dns_hijack_address: String,
 }
 
 fn cache_default() -> bool {
     true
+}
+
+fn hijack_address_default() -> String {
+    "1.1.1.1".to_owned()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +542,8 @@ impl Default for Settings {
                 fake_dns: false,
                 cache: true,
                 split: false,
+                tun_dns_hijack: false,
+                tun_dns_hijack_address: "1.1.1.1".to_owned(),
             },
             lane: LaneSettings::default(),
             selected_profile: None,

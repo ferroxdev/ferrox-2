@@ -801,6 +801,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
     let h = handle.clone();
     let settings = state.settings.clone();
     ui.on_save_dns(move |form| {
+        let previous = settings.lock().expect("settings lock").dns.clone();
         let dns = DnsSettings {
             servers: split_list(form.servers.as_str()),
             doh_servers: split_list(form.doh.as_str()),
@@ -808,6 +809,7 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
             fake_dns: form.fake_dns,
             cache: form.cache,
             split: form.split,
+            ..previous
         };
         settings.lock().expect("settings lock").dns = dns.clone();
         h.post(Command::SetDns(dns));
