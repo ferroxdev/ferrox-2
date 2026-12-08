@@ -298,10 +298,7 @@ fn candidates(key: &Server) -> Vec<Session> {
                 && entry.session.shared.lock().is_ok_and(|conn| usable(&conn))
         });
         if server == key {
-            found = entries
-                .iter()
-                .map(|entry| entry.session.clone())
-                .collect();
+            found = entries.iter().map(|entry| entry.session.clone()).collect();
         }
         !entries.is_empty()
     });
@@ -1477,7 +1474,12 @@ fn authenticate(
     sock: &crate::quic::Datagram,
 ) -> Option<()> {
     if !inbound.hello_pending.is_empty() {
-        inbound.hello_pending = send_hello(conn, &inbound.hello_pending)?;
+        let Some(pending) = send_hello(conn, &inbound.hello_pending) else {
+            let _ = conn.close(false, 2, b"auth error");
+            crate::quic::flush_egress(conn, sock);
+            return None;
+        };
+        inbound.hello_pending = pending;
         crate::quic::flush_egress(conn, sock);
         if !inbound.hello_pending.is_empty() {
             return None;
@@ -1519,7 +1521,11 @@ fn authenticate(
             return None;
         }
     };
-    let (ok, pending) = answer_hello(conn, &hello, auths)?;
+    let Some((ok, pending)) = answer_hello(conn, &hello, auths) else {
+        let _ = conn.close(false, 2, b"auth error");
+        crate::quic::flush_egress(conn, sock);
+        return None;
+    };
     crate::quic::flush_egress(conn, sock);
     inbound.auth_buf.clear();
     inbound.hello_ok = ok;

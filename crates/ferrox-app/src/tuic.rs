@@ -2808,6 +2808,7 @@ fn drain_resolved(inner: &mut Inner, now: Instant, timeout: Duration) {
         }
         if now.duration_since(assoc.last) >= timeout {
             inner.udp.remove(&done.association);
+            inner.reassembly.retain(|key, _| key.0 != done.association);
             inner.resolving.retain(|key, _| key.0 != done.association);
             continue;
         }
@@ -3560,6 +3561,47 @@ mod tests {
         assert!(
             inner.udp.is_empty(),
             "an expired lookup does not recreate the association"
+        );
+    }
+
+    #[test]
+    fn an_idle_association_drops_its_fragments_with_a_late_resolution() {
+        let (mut inner, done) = empty_inner();
+        let generation = select_assoc(&mut inner, 9, false).expect("the association is recorded");
+        let key = (9u16, "example.test".to_owned(), 53u16);
+        inner.resolving.insert(
+            key,
+            Resolving {
+                generation,
+                payloads: vec![vec![1]],
+            },
+        );
+        inner.reassembly.insert(
+            (9, 700),
+            Parts {
+                total: 2,
+                address: None,
+                slots: vec![Some((0, 32)), None],
+                buffer: vec![0u8; 32],
+                received: 1,
+                at: Instant::now(),
+            },
+        );
+        let now = Instant::now() + Duration::from_secs(2);
+        done.send(ResolveDone {
+            association: 9,
+            host: "example.test".to_owned(),
+            port: 53,
+            target: None,
+            payload: vec![2],
+            generation,
+        })
+        .expect("the channel is open");
+        drain_resolved(&mut inner, now, Duration::from_secs(1));
+        assert!(inner.udp.is_empty(), "the idle association expires");
+        assert!(
+            inner.reassembly.is_empty(),
+            "its fragments expire with it, before a recreated association can reuse the id"
         );
     }
 

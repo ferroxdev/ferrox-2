@@ -147,7 +147,7 @@ func emitCases(w io.Writer) {
 		`GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nSec-WebSocket-Key: AQIDBAUGBwgJCgsMDQ4PEC==\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
 	serve(w, "path-1", "/other", "oracle.example", "-", "same",
 		`GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
-	serve(w, "host-1", "/tunnel", "other.example", "-", "v+",
+	serve(w, "host-1", "/tunnel", "other.example", "-", "same",
 		`GET /tunnel HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
 	serve(w, "query-1", "/tunnel", "oracle.example", "-", "same",
 		`GET /tunnel?ed=2048 HTTP/1.1\r\nHost: oracle.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)

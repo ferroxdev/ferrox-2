@@ -248,6 +248,9 @@ impl VeepnOut {
                         return Ok(Tunnel::H1(Box::new(lane)));
                     }
                     Err(ferrox_core::foxy::Failure::BlockedHost(status)) => {
+                        if probe == Some(at) {
+                            servers.silence[at].store(0, Ordering::Relaxed);
+                        }
                         return Err(Refusal {
                             why: format!("{target} is refused by the edge ({status})"),
                             code: 0x04,
@@ -1606,6 +1609,75 @@ mod tests {
                 .iter()
                 .all(|until| until.load(Ordering::Relaxed) <= foxy_account::epoch()),
             "an edge that named the target is not remembered as a gone one"
+        );
+    }
+
+    /// A probe that reaches a silenced edge and hears a refusal about the target has still proved the edge alive: its silence ends even though the walk stops.
+    #[test]
+    fn a_probed_edge_that_refuses_the_target_leaves_no_silence() {
+        let (roots, server) = crate::foxy::loopback::minted(b"http/1.1");
+        let api = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let api_port = api.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = api.accept() {
+                drop(stream);
+            }
+        });
+        let out = VeepnOut::new(
+            "DE".to_owned(),
+            &[format!("https://127.0.0.1:{api_port}")],
+            "00000000-0000-4000-8000-000000000000".to_owned(),
+            ferrox_core::tls::Anchors::from(roots.clone()),
+        )
+        .expect("lane");
+        let (one_port, one_hits) = forbidden_edge(&server);
+        let (two_port, two_hits) = forbidden_edge(&server);
+        let dials = vec![
+            crate::foxy::loopback::dial_for(
+                roots.clone(),
+                one_port,
+                Carrier::H1,
+                ferrox_core::foxy::pin::Pins::default(),
+            ),
+            crate::foxy::loopback::dial_for(
+                roots,
+                two_port,
+                Carrier::H1,
+                ferrox_core::foxy::pin::Pins::default(),
+            ),
+        ];
+        let silence: Vec<AtomicU64> = (0..dials.len()).map(|_| AtomicU64::new(0)).collect();
+        let silent = foxy_account::epoch().saturating_add(veepn::EDGE_SILENCE);
+        silence[0].store(silent, Ordering::Relaxed);
+        silence[1].store(silent, Ordering::Relaxed);
+        let seeded = Arc::new(Servers { dials, silence });
+        out.plane
+            .lock()
+            .expect("locks")
+            .lists
+            .insert("DE".to_owned(), (Arc::clone(&seeded), 4_000_000_000));
+
+        let refusal = out
+            .open("example.com:443")
+            .err()
+            .expect("the edge refuses this host");
+        assert_eq!(refusal.code, 0x04);
+        assert_eq!(
+            (
+                one_hits.load(Ordering::SeqCst),
+                two_hits.load(Ordering::SeqCst)
+            ),
+            (1, 0),
+            "a silent region probes one edge, and the answer about the target stops the walk"
+        );
+        assert_eq!(
+            seeded.silence[0].load(Ordering::Relaxed),
+            0,
+            "the probed edge answered, so it is live again"
+        );
+        assert!(
+            seeded.silence[1].load(Ordering::Relaxed) > foxy_account::epoch(),
+            "the edge that was not probed keeps its silence"
         );
     }
 

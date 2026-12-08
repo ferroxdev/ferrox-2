@@ -375,7 +375,6 @@ struct Shared {
     streams: Mutex<HashMap<u32, Arc<StreamState>>>,
     alive: AtomicBool,
     next_id: AtomicU32,
-    last_stream: AtomicU32,
     settings_received: AtomicBool,
     peer_version: AtomicU32,
     padding: Mutex<Arc<Padding>>,
@@ -404,7 +403,6 @@ impl Shared {
             streams: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             next_id: AtomicU32::new(1),
-            last_stream: AtomicU32::new(0),
             settings_received: AtomicBool::new(false),
             peer_version: AtomicU32::new(0),
             padding: Mutex::new(Arc::new(padding)),
@@ -1634,16 +1632,7 @@ fn read_server(
                 }
                 open_stream(session, &shared, stream_live, context, frame.stream);
             }
-            FIN => {
-                let state = shared
-                    .streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&frame.stream);
-                if let Some(state) = state {
-                    state.end(Terminal::Eof);
-                }
-            }
+            FIN => remote_fin(&shared, frame.stream),
             SETTINGS => {
                 if frame.payload.is_empty() {
                     continue;
@@ -1679,6 +1668,19 @@ fn read_server(
     shared.shutdown("anytls session ended");
 }
 
+/// A FIN ends the stream but holds its id until the worker closes, so no replacement starts mid-dial.
+fn remote_fin(shared: &Shared, id: u32) {
+    let state = shared
+        .streams
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+        .cloned();
+    if let Some(state) = state {
+        state.end(Terminal::Eof);
+    }
+}
+
 /// Admit one stream before its worker exists: per-session and listener-wide slots bound the
 /// threads an authenticated client can open independently of the bytes it queues.
 fn open_stream(
@@ -1688,10 +1690,6 @@ fn open_stream(
     context: &Arc<ServerContext>,
     id: u32,
 ) {
-    let previous = shared.last_stream.fetch_max(id, Ordering::Relaxed);
-    if id <= previous {
-        return;
-    }
     if shared
         .streams
         .lock()
@@ -2864,6 +2862,66 @@ mod tests {
         let bytes = written.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(bytes[0], FIN);
         assert_eq!(bytes.len(), HEADER);
+    }
+
+    #[test]
+    fn an_out_of_order_syn_is_admitted() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            Padding::new(b"stop=0").expect("parses"),
+            false,
+        ));
+        let session = Arc::new(Session {
+            shared: Arc::clone(&shared),
+            owner: None,
+        });
+        let context = Arc::new(ServerContext { freedom: false });
+        let live = Arc::new(AtomicUsize::new(0));
+        open_stream(&session, &shared, &live, &context, 2);
+        open_stream(&session, &shared, &live, &context, 1);
+        let held = shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(held.contains_key(&2), "the higher id is admitted");
+        assert!(
+            held.contains_key(&1),
+            "a lower id that was never seen is a new stream, not an old one"
+        );
+        drop(held);
+        shared.shutdown("test");
+    }
+
+    #[test]
+    fn a_remote_fin_leaves_the_id_for_its_worker_to_release() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(Shared::new(
+            Box::new(Sink(Arc::clone(&written))),
+            Padding::new(b"stop=0").expect("parses"),
+            false,
+        ));
+        let id = 11;
+        let state = Arc::new(shared.stream_state());
+        shared.insert_stream(id, &state);
+        remote_fin(&shared, id);
+        assert!(
+            shared
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&id),
+            "a FIN does not free the id while the worker may still dial"
+        );
+        shared.remove_stream(id);
+        assert!(
+            !shared
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&id),
+            "the worker's close releases it"
+        );
     }
 
     #[test]

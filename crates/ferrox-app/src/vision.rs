@@ -1764,18 +1764,24 @@ mod tests {
     }
 
     #[test]
-    fn a_continued_hello_does_not_sample_the_cipher_from_its_middle() {
+    fn a_split_server_hello_samples_the_cipher_once_from_its_head() {
         let mut tls = Tls::new();
-        tls.left[Direction::Read.index()] = 100;
-        tls.scan[Direction::Read.index()] = VersionScan::start();
+        tls.left[Direction::Read.index()] = 60;
         tls.shaped[Direction::Read.index()] = Shaped::Server;
-        let mut feed = Feeding::new(&tls, Direction::Read);
         let mut bytes = vec![0u8; 60];
-        bytes[43] = 0x40;
-        feed_extent(&bytes, &mut feed);
-        assert!(
-            !feed.sampled,
-            "a head that starts mid-record holds no cipher field"
+        bytes[43] = 10;
+        bytes[54] = 0x13;
+        bytes[55] = 0x02;
+        let mut first = Feeding::new(&tls, Direction::Read);
+        feed_extent(&bytes[..20], &mut first);
+        assert!(!first.sampled, "the cipher field has not arrived yet");
+        tls.commit(&first, Direction::Read);
+        let mut second = Feeding::new(&tls, Direction::Read);
+        feed_extent(&bytes[20..], &mut second);
+        assert!(second.sampled, "the continued head completes the field");
+        assert_eq!(
+            second.cipher, 0x1302,
+            "the cipher is read from the run's head, not from the middle of the continuation"
         );
     }
 
