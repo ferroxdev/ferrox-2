@@ -2956,8 +2956,13 @@ impl Handler {
                 }
             }
         };
-        if let Ok(mut heard) = leg.heard.lock() {
-            *heard = Instant::now();
+        {
+            let table = self.legs.table();
+            if let Some(entry) = table.get(&key)
+                && let Ok(mut heard) = entry.heard.lock()
+            {
+                *heard = Instant::now();
+            }
         }
         let mut frame = std::mem::take(&mut self.frame);
         let (front, tail) = crate::proxy::socks_udp_parts(&mut frame, &target, payload);
