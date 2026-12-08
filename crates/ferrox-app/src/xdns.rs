@@ -242,27 +242,81 @@ fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
         };
         return Some((host.to_owned(), port));
     }
-    if authority.matches(':').count() > 1 {
-        return Some((authority.to_owned(), None));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port))
-            if !host.is_empty()
-                && !port.is_empty()
-                && port.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            Some((host.to_owned(), Some(port.parse().ok()?)))
+    let mut colon = None;
+    for (at, byte) in authority.bytes().enumerate() {
+        if byte == b':' && colon.replace(at).is_some() {
+            return Some((authority.to_owned(), None));
         }
-        _ => Some((authority.to_owned(), None)),
     }
+    if let Some(at) = colon {
+        let host = &authority[..at];
+        let port = &authority[at + 1..];
+        if !host.is_empty() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some((host.to_owned(), Some(port.parse().ok()?)));
+        }
+    }
+    Some((authority.to_owned(), None))
+}
+
+fn port_digits(mut port: u16) -> usize {
+    let mut digits = 1;
+    while port >= 10 {
+        port /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn push_port(out: &mut String, mut port: u16) {
+    let mut digits = [0u8; 5];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (port % 10) as u8;
+        port /= 10;
+        if port == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("port digits are ascii"));
 }
 
 fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
+    let bracketed = host.contains(':');
+    let mut out =
+        String::with_capacity(host.len() + bracketed as usize * 2 + 1 + port_digits(port));
+    if bracketed {
+        out.push('[');
     }
+    out.push_str(host);
+    if bracketed {
+        out.push(']');
+    }
+    out.push(':');
+    push_port(&mut out, port);
+    out
+}
+
+fn h3_authority(host: &str, port: u16) -> String {
+    let bracketed = host.contains(':');
+    let suffix = if port == 443 {
+        0
+    } else {
+        1 + port_digits(port)
+    };
+    let mut out = String::with_capacity(host.len() + bracketed as usize * 2 + suffix);
+    if bracketed {
+        out.push('[');
+    }
+    out.push_str(host);
+    if bracketed {
+        out.push(']');
+    }
+    if port != 443 {
+        out.push(':');
+        push_port(&mut out, port);
+    }
+    out
 }
 
 struct Queue {
@@ -579,16 +633,7 @@ impl Carrier {
             }
         }
         let client = self.h3.as_ref().unwrap();
-        let authority = if spec.host.contains(':') {
-            format!("[{}]", spec.host)
-        } else {
-            spec.host.clone()
-        };
-        let authority = if spec.port == 443 {
-            authority
-        } else {
-            format!("{authority}:{}", spec.port)
-        };
+        let authority = h3_authority(&spec.host, spec.port);
         let head = format!(
             "POST {} HTTP/1.1\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\n",
             spec.path
@@ -690,5 +735,180 @@ mod tests {
         assert_eq!(&second[2..], b"two");
         let peers = server.join().expect("the server finishes");
         assert_eq!(peers[0], peers[1], "both queries ride one socket");
+    }
+}
+
+#[cfg(test)]
+mod math_order5_cost {
+    use super::{h3_authority, join_host_port, split_host_port};
+
+    fn old_split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+        if let Some(rest) = authority.strip_prefix('[') {
+            let (host, tail) = rest.split_once(']')?;
+            let port = match tail.strip_prefix(':') {
+                Some(port) if !port.is_empty() => Some(port.parse().ok()?),
+                Some(_) => return None,
+                None => None,
+            };
+            return Some((host.to_owned(), port));
+        }
+        if authority.matches(':').count() > 1 {
+            return Some((authority.to_owned(), None));
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port))
+                if !host.is_empty()
+                    && !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                Some((host.to_owned(), Some(port.parse().ok()?)))
+            }
+            _ => Some((authority.to_owned(), None)),
+        }
+    }
+
+    fn old_join_host_port(host: &str, port: u16) -> String {
+        if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    }
+
+    fn old_h3_authority(host: &str, port: u16) -> String {
+        let authority = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        if port == 443 {
+            authority
+        } else {
+            format!("{authority}:{port}")
+        }
+    }
+
+    #[inline(never)]
+    fn split_old(authority: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_split_host_port(std::hint::black_box(authority))
+                .map_or(0, |(host, port)| {
+                    host.len() + usize::from(port.unwrap_or(0))
+                });
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn split_fast(authority: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += split_host_port(std::hint::black_box(authority)).map_or(0, |(host, port)| {
+                host.len() + usize::from(port.unwrap_or(0))
+            });
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn join_old(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total +=
+                old_join_host_port(std::hint::black_box(host), std::hint::black_box(port)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn join_fast(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += join_host_port(std::hint::black_box(host), std::hint::black_box(port)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn h3_old(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += old_h3_authority(std::hint::black_box(host), std::hint::black_box(port)).len();
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn h3_fast(host: &str, port: u16, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += h3_authority(std::hint::black_box(host), std::hint::black_box(port)).len();
+        }
+        total
+    }
+
+    #[test]
+    fn the_xdns_endpoint_costs_one_format() {
+        for authority in [
+            "dns.example:53",
+            "dns.example",
+            "[2001:db8::1]:853",
+            "[2001:db8::1]",
+            "2001:db8::1",
+            "host:",
+            ":53",
+            "host:0",
+            "host:65535",
+            "host:65536",
+            "a:b:c",
+            "",
+        ] {
+            assert_eq!(
+                split_host_port(authority),
+                old_split_host_port(authority),
+                "{authority}"
+            );
+        }
+        for (host, port) in [
+            ("dns.example", 53),
+            ("2001:db8::1", 53),
+            ("[::1]", 53),
+            ("", 0),
+        ] {
+            assert_eq!(
+                join_host_port(host, port),
+                old_join_host_port(host, port),
+                "{host}:{port}"
+            );
+        }
+        assert_eq!(
+            split_fast("dns.example:53", 64),
+            split_old("dns.example:53", 64)
+        );
+        assert_eq!(
+            join_fast("2001:db8::1", 53, 64),
+            join_old("2001:db8::1", 53, 64)
+        );
+    }
+
+    #[test]
+    fn the_h3_authority_costs_one_format() {
+        for (host, port) in [
+            ("dns.example", 443),
+            ("dns.example", 8443),
+            ("2001:db8::1", 443),
+            ("2001:db8::1", 8443),
+        ] {
+            assert_eq!(
+                h3_authority(host, port),
+                old_h3_authority(host, port),
+                "{host}:{port}"
+            );
+        }
+        assert_eq!(
+            h3_fast("2001:db8::1", 8443, 64),
+            h3_old("2001:db8::1", 8443, 64)
+        );
     }
 }

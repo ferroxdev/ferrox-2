@@ -761,3 +761,11 @@ carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_path_costs_one_esc
 carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_path_costs_one_escape  ferrox_app::hysteria_realm::math_order5_cost::path_old
 engine-api  metrics::math_order5_cost::the_expvar_counters_cost_one_write  ferrox_app::metrics::math_order5_cost::rows_fast
 engine-api  metrics::math_order5_cost::the_expvar_counters_cost_one_write  ferrox_app::metrics::math_order5_cost::rows_old
+
+# math-order5: xdns endpoint and h3 authority joins.
+dns-outbound  xdns::math_order5_cost::the_xdns_endpoint_costs_one_format  ferrox_app::xdns::math_order5_cost::split_fast
+dns-outbound  xdns::math_order5_cost::the_xdns_endpoint_costs_one_format  ferrox_app::xdns::math_order5_cost::split_old
+dns-outbound  xdns::math_order5_cost::the_xdns_endpoint_costs_one_format  ferrox_app::xdns::math_order5_cost::join_fast
+dns-outbound  xdns::math_order5_cost::the_xdns_endpoint_costs_one_format  ferrox_app::xdns::math_order5_cost::join_old
+dns-outbound  xdns::math_order5_cost::the_h3_authority_costs_one_format  ferrox_app::xdns::math_order5_cost::h3_fast
+dns-outbound  xdns::math_order5_cost::the_h3_authority_costs_one_format  ferrox_app::xdns::math_order5_cost::h3_old
