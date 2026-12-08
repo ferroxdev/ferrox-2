@@ -10662,7 +10662,7 @@ fn serve_sealed_mux<S>(
 fn sealed_window(buffer: Option<usize>) -> usize {
     buffer
         .filter(|window| *window > 0)
-        .map_or(RELAY_SMALL_BUFFER, |window| {
+        .map_or(RELAY_BUFFER, |window| {
             window.clamp(RELAY_SMALL_BUFFER, RELAY_BUFFER)
         })
 }
