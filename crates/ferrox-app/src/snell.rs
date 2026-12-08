@@ -98,9 +98,7 @@ fn random_u32() -> u32 {
     u32::from_le_bytes(b)
 }
 
-// ---------------------------------------------------------------------------
-// BLAKE2b with a variable digest length (Argon2's H' and the v6 profile both
-// need unkeyed hashes at sizes a fixed typenum cannot spell).
+// BLAKE2b with a variable digest length (Argon2's H' and the v6 profile both need unkeyed hashes at sizes a fixed typenum cannot spell).
 
 const B2_IV: [u64; 8] = [
     0x6a09_e667_f3bc_c908,
@@ -199,10 +197,7 @@ fn blake2b_var(out_len: usize, parts: &[&[u8]]) -> Vec<u8> {
     full[..out_len].to_vec()
 }
 
-// ---------------------------------------------------------------------------
-// Argon2id key derivation at the reference parameters (t=3, m=8 KiB, p=1,
-// 32-byte output truncated to the 16-byte AES key). One lane, so the segment
-// walk is the reference's with the lane index pinned to zero.
+// Argon2id key derivation at the reference parameters (t=3, m=8 KiB, p=1, 32-byte output truncated to the 16-byte AES key). One lane, so the segment walk is the reference's with the lane index pinned to zero.
 
 type ABlock = [u64; 128];
 
@@ -433,11 +428,7 @@ fn parse_header(bytes: &[u8]) -> (usize, usize) {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Snell v6 shaped profile: every shaping choice (record prefix length,
-// padding length and content, chunk limits, salt placement, byte mixing) is a
-// deterministic function of the PSK through BLAKE2b-seeded SplitMix PRFs, so
-// both peers derive the same stream shape without negotiating it.
+// Snell v6 shaped profile: every shaping choice (record prefix length, padding length and content, chunk limits, salt placement, byte mixing) is a deterministic function of the PSK through BLAKE2b-seeded SplitMix PRFs, so both peers derive the same stream shape without negotiating it.
 
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 const DOMAIN_MUL: u64 = 0xd6e8_feb8_6659_fd93;
@@ -1094,12 +1085,7 @@ impl Profile {
     }
 }
 
-// ---------------------------------------------------------------------------
-// First-record padding for the v4/v5 record layer: the padding octets are
-// shaped to a target one-bit ratio against the payload they ride with (the
-// reference counts ones over complete 32-bit chunks and falls back to random
-// bytes outside the ratio band), then every other octet trades places with
-// the payload ciphertext.
+// First-record padding for the v4/v5 record layer: the padding octets are shaped to a target one-bit ratio against the payload they ride with (the reference counts ones over complete 32-bit chunks and falls back to random bytes outside the ratio band), then every other octet trades places with the payload ciphertext.
 
 fn random_int31() -> u32 {
     let mut b = [0u8; 4];
@@ -1175,10 +1161,7 @@ fn swap_interleave(padding: &mut [u8], cipher: &mut [u8]) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Record readers. One reader per direction: the first record carries the
-// salt (or, shaped, the salt block), the nonce walks one step per header and
-// per payload, and a zero-length payload is the half-close mark.
+// Record readers. One reader per direction: the first record carries the salt (or, shaped, the salt block), the nonce walks one step per header and per payload, and a zero-length payload is the half-close mark.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReaderKind {
@@ -1627,7 +1610,6 @@ impl RecordReader {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Record writers.
 
 enum WriterKind {
@@ -2350,12 +2332,7 @@ impl RecordWriter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Obfuscation prefixes. The http mode wraps the first write in a websocket-ish
-// upgrade head and drops everything to the first head terminator on the way
-// in; the tls mode lays the first write into a shaped ClientHello and frames
-// the rest as application-data records. The far side reads at fixed offsets
-// and never parses the shapes, so the random filler is free.
+// Obfuscation prefixes. The http mode wraps the first write in a websocket-ish upgrade head and drops everything to the first head terminator on the way in; the tls mode lays the first write into a shaped ClientHello and frames the rest as application-data records. The far side reads at fixed offsets and never parses the shapes, so the random filler is free.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObfsMode {
@@ -2381,8 +2358,7 @@ fn unix_date_gmt(secs: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    // Civil-from-days conversion; the reference stamps local time under a GMT
-    // label and the peer never reads the value, only the head terminator.
+    // Civil-from-days conversion; the reference stamps local time under a GMT label and the peer never reads the value, only the head terminator.
     let days = u64_as_i64(secs / 86_400);
     let secs_of_day = secs % 86_400;
     let (hour, minute, second) = (
@@ -2737,12 +2713,10 @@ impl ObfsReader {
             ObfsMode::Http => (TlsPhase::SkipToLen, 0),
             ObfsMode::Tls => {
                 if client_side {
-                    // First read lands on the server hello: its payload length
-                    // sits at 0x69, the payload at 0x6b.
+                    // First read lands on the server hello: its payload length sits at 0x69, the payload at 0x6b.
                     (TlsPhase::SkipToLen, 0x69)
                 } else {
-                    // First read lands on the client hello: its ticket length
-                    // sits at 0x8c, the payload at 0x8e.
+                    // First read lands on the client hello: its ticket length sits at 0x8c, the payload at 0x8e.
                     (TlsPhase::SkipToLen, TLS_OBFS_CLIENT_HELLO_OFFSET - 2)
                 }
             }
@@ -2927,9 +2901,7 @@ impl Read for ObfsReader {
     }
 }
 
-// ---------------------------------------------------------------------------
-// v6 first-record writers: the salt (or shaped salt block) rides the first
-// record, which the caller has already capped to one maximum record.
+// v6 first-record writers: the salt (or shaped salt block) rides the first record, which the caller has already capped to one maximum record.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum V6Mode {
@@ -2993,7 +2965,6 @@ fn first_writer_v6(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Request, reply, and packet addressing codecs.
 
 fn destination_host_port(dest: &Destination) -> (String, u16) {
@@ -3296,10 +3267,7 @@ fn read_udp_response_address(record: &[u8], cursor: &mut usize) -> Result<Socket
     Ok(SocketAddr::new(ip, port))
 }
 
-// ---------------------------------------------------------------------------
-// The v5 server's first-record salt replay cache: two bloom generations of
-// 500k salts at a 1e-10 false-positive rate, murmur-seeded like the
-// reference server.
+// The v5 server's first-record salt replay cache: two bloom generations of 500k salts at a 1e-10 false-positive rate, murmur-seeded like the reference server.
 
 fn murmur_hash(data: &[u8], seed: u32) -> u32 {
     let mut hash = seed ^ data.len() as u32;
@@ -3456,12 +3424,7 @@ fn admit_slot(counter: &Arc<AtomicUsize>, max: usize) -> Option<ActiveGuard> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Client: one TCP connection per flow, or a pooled sequential-reuse session
-// when the config asks for it. The pool holds at most ten sessions for 180
-// seconds; a pooled session is peek-watched so a peer that closed it while
-// idle is never handed to the next flow (the peeked byte, if any, is served
-// back to the next reader first).
+// Client: one TCP connection per flow, or a pooled sequential-reuse session when the config asks for it. The pool holds at most ten sessions for 180 seconds; a pooled session is peek-watched so a peer that closed it while idle is never handed to the next flow (the peeked byte, if any, is served back to the next reader first).
 
 const STATE_READY: u32 = 0;
 const STATE_ACTIVE: u32 = 1;
@@ -3746,8 +3709,7 @@ impl SnellOut {
         for old in closed {
             old.close();
         }
-        // A later flow may already have taken the session back; the watch
-        // only closes it if it is still pooled when a byte or EOF lands.
+        // A later flow may already have taken the session back; the watch only closes it if it is still pooled when a byte or EOF lands.
         if session.state.load(Ordering::SeqCst) == STATE_READY {
             session.start_watch();
         }
@@ -3906,8 +3868,7 @@ impl SnellOut {
                 }
                 writer_shared.finish(&writer_session, &writer_out, reusable);
             });
-        // Read pump: session -> client. The reply record is consumed first;
-        // its tail is the first payload bytes.
+        // Read pump: session -> client. The reply record is consumed first; its tail is the first payload bytes.
         let read_result: io::Result<()> = (|| {
             let mut reader = session
                 .reader
@@ -4276,11 +4237,7 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<SnellOut>, String> {
     }))
 }
 
-// ---------------------------------------------------------------------------
-// Server. One listener, one thread per connection, sequential logical
-// connections on a reuse tunnel. The target dial is direct (freedom-gated),
-// with the record reader's leftover bytes from the request record served as
-// the first stream bytes.
+// Server. One listener, one thread per connection, sequential logical connections on a reuse tunnel. The target dial is direct (freedom-gated), with the record reader's leftover bytes from the request record served as the first stream bytes.
 
 struct SnellServerConfig {
     version: u8,
@@ -4970,8 +4927,7 @@ fn serve_reuse_conn(session: &Arc<ServerSession>, mut target: Connection) -> Reu
 
 #[allow(clippy::too_many_lines)]
 fn serve_packet_tunnel(session: &Arc<ServerSession>) {
-    // The request record's leftover bytes are not a datagram; the reference
-    // releases that record whole on the UDP path.
+    // The request record's leftover bytes are not a datagram; the reference releases that record whole on the UDP path.
     session
         .reader
         .lock()
@@ -5015,10 +4971,7 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
             break;
         };
         let Some(dest) = dest else {
-            // The v5 server consumes an unknown family marker and forwards
-            // the rest with an empty destination; with no destination to
-            // dial the datagram goes nowhere, as it does at the reference
-            // router.
+            // The v5 server consumes an unknown family marker and forwards the rest with an empty destination; with no destination to dial the datagram goes nowhere, as it does at the reference router.
             continue;
         };
         if !session.cfg.freedom {
@@ -5083,12 +5036,7 @@ fn serve_packet_tunnel(session: &Arc<ServerSession>) {
     session.close();
 }
 
-// ---------------------------------------------------------------------------
-// Tests. The crypto and profile vectors are independent computations (Python
-// hashlib for BLAKE2b, Go's x/crypto Argon2 for the KDF, the pinned
-// sing-snell module for the v6 profile and shaped records at a fixed salt);
-// the loopback tests drive the real dial and serve paths over a socketpair
-// and a live echo target.
+// Tests. The crypto and profile vectors are independent computations (Python hashlib for BLAKE2b, Go's x/crypto Argon2 for the KDF, the pinned sing-snell module for the v6 profile and shaped records at a fixed salt); the loopback tests drive the real dial and serve paths over a socketpair and a live echo target.
 
 #[cfg(test)]
 mod tests {
@@ -5438,8 +5386,7 @@ mod tests {
         assert_eq!(cursor, out.len());
         assert_eq!(udp_request_addr_len(&v4), out.len());
 
-        // Unknown family: the v5 server reader consumes it and reports no
-        // destination; the common reader refuses it.
+        // Unknown family: the v5 server reader consumes it and reports no destination; the common reader refuses it.
         let unknown = vec![0x00, 0x09, 1, 2, 3];
         let mut cursor = 0;
         assert_eq!(
