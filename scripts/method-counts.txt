@@ -639,6 +639,10 @@ kcp segment-header-staging-copies-per-segment 0 ferrox-core-kcp::segment::tests:
 kcp segment-list-vectors-per-datagram 1 ferrox-core-kcp::connection::tests::a_datagram_leaves_the_callers_segment_buffer_ready_for_the_next
 kcp reader-wakeups-per-datagram 1 ferrox-core-kcp::connection::tests::a_datagram_wakes_the_reader_once_however_many_segments_it_carries
 kcp ack-wake-threshold-segments 16 ferrox-core-kcp::connection::tests::an_ack_batch_flushes_before_the_tick
+kcp xdns-ops-retired-instructions UNBLESSED scripts/count-ops.sh
+kcp xdns-syscalls-per-datagram UNBLESSED scripts/count-ops.sh
+kcp xdns-copies-per-datagram UNBLESSED scripts/count-ops.sh
+kcp xdns-seconds-per-datagram UNBLESSED CI bench.yml (no cell yet)
 kcp receiving-lock-acquisitions-per-multi-segment-datagram 1 ferrox-core-kcp::connection::tests::a_multi_segment_datagram_takes_the_receiving_lock_once
 kcp mask-families-implemented 9 ferrox-core-kcp::listener::tests::every_mask_family_echoes_over_loopback
 kcp filter-verdicts-from-one-list 5 ferrox-app-config::tests::a_finalmask_filter_reads_both_lists

@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::config::Config;
 use super::hop::{Hop, HopSpec};
 use super::icmp::{Client as IcmpClient, Server as IcmpServer};
+use super::xdns::{Resolver, XdnsClient, XdnsServer};
 
 /// The room a datagram is received into: the largest a KCP datagram can be.
 const DATAGRAM_MAX: usize = 65_536;
@@ -63,6 +64,7 @@ enum ClientSock {
     Plain(UdpSocket),
     Hop(Arc<Hop>),
     Icmp(Arc<IcmpClient>),
+    Xdns(Arc<XdnsClient>),
 }
 
 impl ClientSock {
@@ -71,6 +73,7 @@ impl ClientSock {
             Self::Plain(sock) => sock.send(data).map(|_| ()),
             Self::Hop(hop) => hop.send(data).map(|_| ()),
             Self::Icmp(icmp) => icmp.send(data),
+            Self::Xdns(xdns) => xdns.send(data),
         }
     }
 }
@@ -93,6 +96,7 @@ impl ClientSocket {
             ClientSock::Plain(sock) => sock.recv(buf),
             ClientSock::Hop(hop) => hop.recv(buf, Duration::from_millis(50)).map(|(n, _)| n),
             ClientSock::Icmp(icmp) => icmp.recv(buf),
+            ClientSock::Xdns(xdns) => xdns.recv(buf),
         }
     }
 }
@@ -111,6 +115,12 @@ fn peer_rejected(config: &Config, remote: SocketAddr) -> bool {
 }
 
 fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocket>> {
+    if config.xdns.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "kcp dial with xdns needs dial_xdns",
+        ));
+    }
     if peer_rejected(config, remote) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -149,6 +159,7 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
         ClientSock::Plain(sock) => sock.local_addr()?,
         ClientSock::Hop(hop) => hop.local_addr()?,
         ClientSock::Icmp(icmp) => icmp.local_addr(),
+        ClientSock::Xdns(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
     };
     let client = Arc::new(ClientSocket {
         sock,
@@ -235,6 +246,7 @@ fn start(
         },
         ClientSock::Hop(hop) => ClientSock::Hop(Arc::clone(hop)),
         ClientSock::Icmp(icmp) => ClientSock::Icmp(Arc::clone(icmp)),
+        ClientSock::Xdns(xdns) => ClientSock::Xdns(Arc::clone(xdns)),
     };
     // A masked dial wraps the socket writer in the encoder; an unmasked dial keeps the previous closure untouched.
     let noise = config.noise.as_ref().map(|noise| noise.fork());
@@ -319,11 +331,11 @@ pub fn dial_with(
             "kcp dial peer rejected by source filter",
         ));
     }
-    if config.icmp.is_some() {
+    if config.icmp.is_some() || config.xdns.is_some() {
         stop.store(true, Ordering::Relaxed);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "kcp dial over a caller socket cannot ride xicmp",
+            "kcp dial over a caller socket cannot ride xicmp or xdns",
         ));
     }
     let local = sock.local_addr().inspect_err(|_| {
@@ -367,6 +379,69 @@ pub fn dial_with(
     })
 }
 
+/// A dial whose KCP datagrams ride as DNS queries and answers instead of UDP.
+/// The `resolvers` are the app's transports; the config's `xdns` names the
+/// domains the queries are dressed in.
+///
+/// # Errors
+///
+/// The config lacks an `xdns` payload, combines it with another carrier, or the
+/// client cannot start.
+pub fn dial_xdns(
+    addr: SocketAddr,
+    config: Config,
+    conv: u16,
+    resolvers: Vec<Box<dyn Resolver>>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<Arc<Connection>> {
+    if let Err(error) = config.validate_for(addr.is_ipv6()) {
+        stop.store(true, Ordering::Relaxed);
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+    }
+    let Some(xdns_config) = config.xdns.clone() else {
+        stop.store(true, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "kcp dial with xdns needs an xdns block",
+        ));
+    };
+    if config.icmp.is_some() {
+        stop.store(true, Ordering::Relaxed);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "kcp dial cannot ride both xicmp and xdns",
+        ));
+    }
+    let client = match XdnsClient::new(&xdns_config, resolvers) {
+        Ok(client) => client,
+        Err(error) => {
+            stop.store(true, Ordering::Relaxed);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
+        }
+    };
+    let client = Arc::new(ClientSocket {
+        sock: ClientSock::Xdns(client),
+        local: SocketAddr::from(([0, 0, 0, 0], 0)),
+        remote: addr,
+        config: config.clone(),
+        sessions: Mutex::new(HashMap::new()),
+        live: AtomicU16::new(1),
+        cached: false,
+    });
+    let weak = Arc::downgrade(&client);
+    thread::Builder::new()
+        .name("kcp-feed".to_owned())
+        .spawn(move || feed_client(&weak))
+        .map_err(|e| {
+            stop.store(true, Ordering::Relaxed);
+            io::Error::other(format!("kcp feed thread: {e}"))
+        })?;
+    let fail_stop = Arc::clone(&stop);
+    start(&client, addr, config, conv, Some(stop)).inspect_err(|_| {
+        fail_stop.store(true, Ordering::Relaxed);
+    })
+}
+
 #[must_use]
 pub fn fresh_conversation() -> u16 {
     next_conversation()
@@ -378,6 +453,7 @@ pub fn fresh_conversation() -> u16 {
 enum ServerSock {
     Udp(Arc<UdpSocket>),
     Icmp(Arc<IcmpServer>),
+    Xdns(Arc<XdnsServer>),
 }
 
 impl ServerSock {
@@ -385,6 +461,7 @@ impl ServerSock {
         match self {
             Self::Udp(sock) => sock.recv_from(buf),
             Self::Icmp(icmp) => icmp.recv_from(buf),
+            Self::Xdns(xdns) => xdns.recv_from(buf),
         }
     }
 
@@ -392,6 +469,7 @@ impl ServerSock {
         match self {
             Self::Udp(sock) => sock.send_to(data, addr),
             Self::Icmp(icmp) => icmp.send_to(data, addr),
+            Self::Xdns(xdns) => xdns.send_to(data, addr),
         }
     }
 }
@@ -428,6 +506,12 @@ impl Listener {
 
     /// A listener over a socket the caller bound and armed, so an inbound's `sockopt` lands before the port is claimed.
     pub fn with_socket(sock: UdpSocket, config: Config) -> io::Result<Self> {
+        if config.xdns.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kcp listener with xdns needs with_xdns",
+            ));
+        }
         let local = sock.local_addr()?;
         config
             .validate_for(local.is_ipv6())
@@ -440,8 +524,41 @@ impl Listener {
     /// A listener over a `xicmp` server; accepted sessions key on the synthetic
     /// address a client id maps to, so a reply finds the record it recorded.
     pub fn with_icmp(icmp: Arc<IcmpServer>, config: Config) -> io::Result<Self> {
+        if config.xdns.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kcp listener cannot ride both xicmp and xdns",
+            ));
+        }
         let local = icmp.local_addr();
         Ok(Self::spawn(ServerSock::Icmp(icmp), local, config))
+    }
+
+    /// A listener whose KCP datagrams arrive as DNS queries on `sock`; accepted
+    /// sessions key on the synthetic `fd00::` address a client id maps to.
+    ///
+    /// # Errors
+    ///
+    /// The config lacks an `xdns` payload, or the server cannot start.
+    pub fn with_xdns(sock: UdpSocket, config: Config) -> io::Result<Self> {
+        let local = sock.local_addr()?;
+        config
+            .validate_for(local.is_ipv6())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let Some(xdns) = config.xdns.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kcp listener with xdns needs an xdns block",
+            ));
+        };
+        if config.icmp.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kcp listener cannot ride both xicmp and xdns",
+            ));
+        }
+        let server = XdnsServer::open(sock, &xdns)?;
+        Ok(Self::spawn(ServerSock::Xdns(server), local, config))
     }
 
     #[allow(clippy::too_many_lines)]

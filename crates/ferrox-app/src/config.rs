@@ -1840,6 +1840,7 @@ pub(crate) fn kcp_config(settings: Option<&Json>) -> Option<ferrox_core::kcp::Co
         filters: base.filters,
         hop: base.hop,
         icmp: base.icmp,
+        xdns: base.xdns,
         max_sessions,
     })
 }
@@ -2212,7 +2213,7 @@ pub(crate) enum Carrier {
         response: Option<Vec<u8>>,
     },
     Quic,
-    Kcp(ferrox_core::kcp::Config),
+    Kcp(KcpCarrier),
     Hysteria(ferrox_core::hysteria::Config),
     Masque,
     Xdrive {
@@ -2222,6 +2223,22 @@ pub(crate) enum Carrier {
     Unknown {
         network: String,
     },
+}
+
+/// One KCP carrier: the core config and, when the finalmask names `xdns`, the
+/// transports that carry the queries.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KcpCarrier {
+    pub(crate) config: ferrox_core::kcp::Config,
+    pub(crate) xdns: Option<Arc<crate::xdns::AppXdns>>,
+}
+
+impl std::ops::Deref for KcpCarrier {
+    type Target = ferrox_core::kcp::Config;
+
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
 }
 
 type Resolver = fn(Option<&Json>, &str) -> Carrier;
@@ -2403,12 +2420,16 @@ fn resolve_kcp(settings: Option<&Json>, network: &str) -> Carrier {
     config.filters = chain.filters;
     config.hop = chain.hop;
     config.icmp = chain.icmp;
+    config.xdns = chain.xdns.as_ref().map(|xdns| Arc::clone(&xdns.config));
     if config.validate_shape().is_err() {
         return Carrier::Unknown {
             network: network.to_owned(),
         };
     }
-    Carrier::Kcp(config)
+    Carrier::Kcp(KcpCarrier {
+        config,
+        xdns: chain.xdns,
+    })
 }
 
 /// The `finalmask.udp` chain for a KCP carrier, in config order. `Some(default)` means no finalmask
@@ -2425,6 +2446,7 @@ pub(crate) struct KcpMask {
     pub(crate) hop: Option<ferrox_core::kcp::HopSpec>,
     pub(crate) icmp: Option<Arc<ferrox_core::kcp::IcmpConfig>>,
     pub(crate) noise: Option<Arc<ferrox_core::kcp::NoiseStage>>,
+    pub(crate) xdns: Option<Arc<crate::xdns::AppXdns>>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2442,12 +2464,14 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
             hop: None,
             icmp: None,
             noise: None,
+            xdns: None,
         });
     };
     let mut stages = Vec::with_capacity(udp.len());
     let mut filters = Vec::new();
     let mut hop = None;
     let mut icmp = None;
+    let mut xdns = None;
     for entry in udp {
         let conf = entry.get("settings");
         match entry
@@ -2461,16 +2485,22 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
             }
             Some("salamander") => stages.push(salamander_stage(conf)?),
             Some("udphop") => {
-                if hop.is_some() || icmp.is_some() {
+                if hop.is_some() || icmp.is_some() || xdns.is_some() {
                     return None;
                 }
                 hop = Some(udphop_spec(conf)?);
             }
             Some("xicmp") => {
-                if icmp.is_some() || hop.is_some() {
+                if icmp.is_some() || hop.is_some() || xdns.is_some() {
                     return None;
                 }
                 icmp = Some(Arc::new(xicmp_config(conf)?));
+            }
+            Some("xdns") => {
+                if xdns.is_some() || hop.is_some() || icmp.is_some() {
+                    return None;
+                }
+                xdns = Some(Arc::new(crate::xdns::parse(conf)?));
             }
             Some("filter") => {
                 if let Some(stage) = source_filter(conf).ok()? {
@@ -2530,6 +2560,7 @@ pub(crate) fn kcp_mask(settings: Option<&Json>) -> Option<KcpMask> {
         hop,
         icmp,
         noise,
+        xdns,
     })
 }
 
@@ -4760,7 +4791,11 @@ mod tests {
         let Carrier::Kcp(config) = stream_carrier(Some(&doc)) else {
             panic!("a udphop kcp carrier");
         };
-        let hop = config.hop.expect("the hop rides the config");
+        let hop = config
+            .config
+            .hop
+            .as_ref()
+            .expect("the hop rides the config");
         assert!(hop.local && hop.remote && !hop.remote_once);
         assert_eq!(hop.interval, (7_000, 9_000));
         assert_eq!(hop.remote_ips.len(), 2);
@@ -4774,7 +4809,11 @@ mod tests {
         let Carrier::Kcp(config) = stream_carrier(Some(&per_conn)) else {
             panic!("a per-connection hop");
         };
-        let hop = config.hop.expect("the hop rides the config");
+        let hop = config
+            .config
+            .hop
+            .as_ref()
+            .expect("the hop rides the config");
         assert!(hop.remote_once && !hop.local && !hop.remote);
         assert_eq!(hop.interval, (30_000, 30_000));
 
@@ -4786,7 +4825,12 @@ mod tests {
             panic!("a zero interval uses the reference default");
         };
         assert_eq!(
-            config.hop.expect("the hop rides the config").interval,
+            config
+                .config
+                .hop
+                .as_ref()
+                .expect("the hop rides the config")
+                .interval,
             (30_000, 30_000)
         );
 
@@ -4807,6 +4851,58 @@ mod tests {
     }
 
     #[test]
+    fn a_xdns_stage_parses_domains_resolvers_and_rides_any_position() {
+        let doc = crate::json::parse(
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"n"}]}},{"type":"xdns","settings":{"domains":[{"names":["t.example.com"]}],"resolvers":[{"addrs":["127.0.0.1:53","[::1]:53"],"worker":2}],"extraPoll":1}}]}}"#,
+        )
+        .expect("parses");
+        let Carrier::Kcp(config) = stream_carrier(Some(&doc)) else {
+            panic!("an xdns kcp carrier");
+        };
+        let app = config
+            .xdns
+            .as_ref()
+            .expect("the xdns transports ride the carrier");
+        assert!(config.config.xdns.is_some(), "the core config names xdns");
+        assert_eq!(app.config.extra_poll, 1);
+        assert_eq!(app.config.domains.len(), 1);
+        assert_eq!(app.config.domains[0].name, "t.example.com");
+        assert_eq!(app.config.domains[0].len_limit, 255);
+        assert_eq!(app.config.domains[0].label_limit, 63);
+        assert!(
+            app.config.domains[0].types.is_empty(),
+            "types default later"
+        );
+        assert_eq!(app.config.resolvers.len(), 2);
+        assert_eq!(
+            app.config.resolvers[0].kind,
+            ferrox_core::kcp::ResolverKind::Udp
+        );
+        assert_eq!(app.config.resolvers[0].addr, "127.0.0.1:53");
+        assert_eq!(app.config.resolvers[1].addr, "[::1]:53");
+        assert!(config.noise.is_some(), "the noise stage still rides");
+    }
+
+    #[test]
+    fn a_refused_xdns_stage_refuses_the_carrier() {
+        for refused in [
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xdns"}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xdns","settings":{"domains":[],"resolvers":[{"addrs":["127.0.0.1"]}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"edns0":100}],"resolvers":[{"addrs":["127.0.0.1"]}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"]}],"resolvers":[{"addrs":["ftp://127.0.0.1"]}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"]}],"resolvers":[{"addrs":["https://dns.example/dns-query"]}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"]}],"resolvers":[{"addrs":["127.0.0.1"]}]}},{"type":"xdns","settings":{"domains":[{"names":["t.example.com"]}],"resolvers":[{"addrs":["127.0.0.1"]}]}}]}}"#,
+            r#"{"network":"kcp","finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal"}},{"type":"xdns","settings":{"domains":[{"names":["t.example.com"]}],"resolvers":[{"addrs":["127.0.0.1"]}]}}]}}"#,
+        ] {
+            let settings = crate::json::parse(refused).expect("parses");
+            assert!(
+                matches!(stream_carrier(Some(&settings)), Carrier::Unknown { .. }),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn a_xicmp_stage_parses_dgram_and_ips() {
         let doc = crate::json::parse(
             r#"{"network":"kcp","finalmask":{"udp":[{"type":"xicmp","settings":{"dgram":true,"ips":["192.0.2.1","2001:db8::1"]}}]}}"#,
@@ -4815,7 +4911,11 @@ mod tests {
         let Carrier::Kcp(config) = stream_carrier(Some(&doc)) else {
             panic!("a xicmp kcp carrier");
         };
-        let icmp = config.icmp.expect("the icmp carrier rides the config");
+        let icmp = config
+            .config
+            .icmp
+            .as_ref()
+            .expect("the icmp carrier rides the config");
         assert!(icmp.dgram);
         assert_eq!(
             icmp.ips,
@@ -4833,7 +4933,7 @@ mod tests {
         let Carrier::Kcp(config) = stream_carrier(Some(&bare)) else {
             panic!("a bare xicmp carrier");
         };
-        let icmp = config.icmp.expect("bare xicmp still rides");
+        let icmp = config.config.icmp.as_ref().expect("bare xicmp still rides");
         assert!(!icmp.dgram);
         assert_eq!(icmp.ips.len(), 0, "a bare xicmp names no address");
 

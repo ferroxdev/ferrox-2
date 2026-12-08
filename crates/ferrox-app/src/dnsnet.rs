@@ -11,7 +11,8 @@ use crate::h2::{
 use crate::sockopt::SocketOptions;
 use ferrox_core::tls::TlsProvider as _;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const H2_FRAME_MAX: usize = 16_384;
@@ -33,22 +34,66 @@ pub(crate) fn udp(
             Err(error) => return Err(error),
         }
     }
-    let addr = crate::sockopt::resolve_datagram(options, host, port)?;
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    let routes = crate::tun_route::route_read();
-    crate::tun_route::force_underlay();
-    let socket = crate::sockopt::datagram_at(options, addr, timeout)?;
-    socket
-        .send(query)
-        .map_err(|error| format!("dns udp send: {error}"))?;
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    drop(routes);
-    let mut response = vec![0u8; ferrox_core::dns::MESSAGE_MAX];
-    let read = socket
-        .recv(&mut response)
-        .map_err(|error| format!("dns udp receive: {error}"))?;
-    response.truncate(read);
-    Ok(response)
+    let mut session = UdpSession::open(host, port, options, timeout)?;
+    session.exchange(query, timeout)
+}
+
+/// One connected resolver socket reused by every query a worker sends. A DNS
+/// answer is matched by the resolver address the socket is connected to and the
+/// transaction id the client wrote, so a late answer cannot cross a query.
+pub(crate) struct UdpSession {
+    socket: UdpSocket,
+    response: Vec<u8>,
+}
+
+impl UdpSession {
+    pub(crate) fn open(
+        host: &str,
+        port: u16,
+        options: Option<&SocketOptions>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let addr = crate::sockopt::resolve_datagram(options, host, port)?;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let routes = crate::tun_route::route_read();
+        crate::tun_route::force_underlay();
+        let socket = crate::sockopt::datagram_at(options, addr, timeout)?;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        drop(routes);
+        Ok(Self {
+            socket,
+            response: vec![0u8; ferrox_core::dns::MESSAGE_MAX],
+        })
+    }
+
+    pub(crate) fn exchange(&mut self, query: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let wanted = query.get(..2).map(|id| [id[0], id[1]]);
+        self.socket
+            .send(query)
+            .map_err(|error| format!("dns udp send: {error}"))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("dns udp deadline".to_owned());
+            }
+            self.socket
+                .set_read_timeout(Some(left))
+                .map_err(|error| format!("dns udp timeout: {error}"))?;
+            let read = self
+                .socket
+                .recv(&mut self.response)
+                .map_err(|error| format!("dns udp receive: {error}"))?;
+            let answer = &self.response[..read];
+            if wanted.is_none()
+                || answer
+                    .get(..2)
+                    .is_some_and(|id| Some([id[0], id[1]]) == wanted)
+            {
+                return Ok(answer.to_vec());
+            }
+        }
+    }
 }
 
 pub(crate) fn udp_target(
@@ -82,17 +127,46 @@ pub(crate) fn tcp(
     timeout: Duration,
     local: bool,
 ) -> Result<Vec<u8>, String> {
-    let deadline = Instant::now() + timeout;
-    let mut stream = Timed {
-        inner: connect(host, port, tag, options, deadline, local)?,
-        deadline,
-    };
-    write_frame(&mut stream, query)?;
-    let reply = read_frame(&mut stream)?;
-    if Instant::now() >= deadline {
-        return Err("dns deadline".to_owned());
+    let mut session = TcpSession::open(host, port, tag, options, timeout, local)?;
+    session.exchange(query, timeout)
+}
+
+/// One length-framed resolver stream reused by every query a worker sends. A
+/// failed write or read drops the stream, so the next query reconnects instead
+/// of reading a stale frame.
+pub(crate) struct TcpSession {
+    stream: Connection,
+}
+
+impl TcpSession {
+    pub(crate) fn open(
+        host: &str,
+        port: u16,
+        tag: Option<&str>,
+        options: Option<&SocketOptions>,
+        timeout: Duration,
+        local: bool,
+    ) -> Result<Self, String> {
+        let deadline = Instant::now() + timeout;
+        let stream = connect(host, port, tag, options, deadline, local)?;
+        Ok(Self { stream })
     }
-    Ok(reply)
+
+    pub(crate) fn exchange(&mut self, query: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
+        self.stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|error| format!("dns stream timeout: {error}"))?;
+        self.stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|error| format!("dns stream write timeout: {error}"))?;
+        write_frame(&mut self.stream, query)?;
+        let reply = read_frame(&mut self.stream)?;
+        if Instant::now() >= deadline {
+            return Err("dns deadline".to_owned());
+        }
+        Ok(reply)
+    }
 }
 
 pub(crate) fn tls(
@@ -105,10 +179,10 @@ pub(crate) fn tls(
     local: bool,
 ) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
-    let stream = Timed {
-        inner: connect(host, port, tag, options, deadline, local)?,
+    let stream = Timed::new(
+        connect(host, port, tag, options, deadline, local)?,
         deadline,
-    };
+    );
     let config = std::sync::Arc::new(ferrox_core::tls::TlsConfig {
         server_name: host.to_owned(),
         alpn: Vec::new().into(),
@@ -161,10 +235,7 @@ pub(crate) fn doh(
     let stream = connect(host, port, tag, options, deadline, local)?;
     if cleartext {
         return exchange(
-            Timed {
-                inner: stream,
-                deadline,
-            },
+            Timed::new(stream, deadline),
             &authority,
             scheme,
             path,
@@ -192,17 +263,73 @@ pub(crate) fn doh(
         padding: None,
         ..Default::default()
     });
-    let mut tls = ferrox_core::tls::RustlsProvider::connect(
-        &config,
-        Timed {
-            inner: stream,
-            deadline,
-        },
-    )
-    .map_err(|error| format!("dns doh tls: {error}"))?;
+    let mut tls = ferrox_core::tls::RustlsProvider::connect(&config, Timed::new(stream, deadline))
+        .map_err(|error| format!("dns doh tls: {error}"))?;
     tls.handshake()
         .map_err(|error| format!("dns doh handshake: {error}"))?;
     exchange(Unbounded(tls), &authority, scheme, path, query, deadline)
+}
+
+/// One TLS-authenticated HTTP/2 resolver connection a worker keeps across
+/// queries. A protocol or timeout error closes it; the next query reconnects.
+pub(crate) struct DohTlsSession {
+    inner: H2Session<Unbounded<ferrox_core::tls::RustlsProvider<Timed>>>,
+    deadline: Arc<Mutex<Instant>>,
+}
+
+impl DohTlsSession {
+    pub(crate) fn open(
+        host: &str,
+        port: u16,
+        path: &str,
+        tls: Option<&ferrox_core::tls::TlsConfig>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let authority = doh_authority(host, port, 443);
+        let deadline = Instant::now() + timeout;
+        let stream = connect(host, port, None, None, deadline, true)?;
+        let config = match tls {
+            Some(tls) => {
+                let mut tls = tls.clone();
+                if tls.alpn.is_empty() {
+                    tls.alpn = vec![b"h2".to_vec()].into();
+                }
+                std::sync::Arc::new(tls)
+            }
+            None => std::sync::Arc::new(ferrox_core::tls::TlsConfig {
+                server_name: host.to_owned(),
+                alpn: vec![b"h2".to_vec()].into(),
+                roots: crate::quic::system_roots(),
+                resumption: true,
+                ..Default::default()
+            }),
+        };
+        let (stream, shared) = Timed::shared(stream, deadline);
+        let mut tls = ferrox_core::tls::RustlsProvider::connect(&config, stream)
+            .map_err(|error| format!("dns doh tls: {error}"))?;
+        tls.handshake()
+            .map_err(|error| format!("dns doh handshake: {error}"))?;
+        let inner = H2Session::open(Unbounded(tls), &authority, "https", path, deadline)?;
+        Ok(Self {
+            inner,
+            deadline: shared,
+        })
+    }
+
+    pub(crate) fn exchange_status(
+        &mut self,
+        query: &[u8],
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let deadline = Instant::now() + timeout;
+        *self.deadline.lock().unwrap() = deadline;
+        self.inner.exchange_status(query, deadline)
+    }
+
+    #[must_use]
+    pub(crate) fn reusable(&self) -> bool {
+        self.inner.reusable()
+    }
 }
 
 pub(crate) fn doq(
@@ -426,18 +553,26 @@ fn doh_authority(host: &str, port: u16, default_port: u16) -> String {
     out
 }
 
-fn send_doh(
+fn send_preface(stream: &mut impl Write) -> Result<(), String> {
+    const ENABLE_PUSH_OFF: [u8; 6] = [0, 2, 0, 0, 0, 0];
+    stream
+        .write_all(crate::h2::MAGIC)
+        .map_err(|error| format!("dns doh preface: {error}"))?;
+    frame(stream, T_SETTINGS, 0, 0, &ENABLE_PUSH_OFF)?;
+    stream
+        .flush()
+        .map_err(|error| format!("dns doh flush: {error}"))
+}
+
+fn send_request(
     stream: &mut impl Write,
     authority: &str,
     scheme: &str,
     path: &str,
     query: &[u8],
+    id: u32,
 ) -> Result<(), String> {
     let path = if path.is_empty() { "/" } else { path };
-    stream
-        .write_all(crate::h2::MAGIC)
-        .map_err(|error| format!("dns doh preface: {error}"))?;
-    frame(stream, T_SETTINGS, 0, 0, &[])?;
     let mut digits = [0u8; 20];
     let length = decimal(&mut digits, query.len());
     let headers = [
@@ -449,8 +584,14 @@ fn send_doh(
         ("accept", "application/dns-message"),
         ("content-length", length),
     ];
-    frame(stream, T_HEADERS, F_END_HEADERS, 1, &block_encode(&headers))?;
-    frame(stream, T_DATA, F_END, 1, query)?;
+    frame(
+        stream,
+        T_HEADERS,
+        F_END_HEADERS,
+        id,
+        &block_encode(&headers),
+    )?;
+    frame(stream, T_DATA, F_END, id, query)?;
     stream
         .flush()
         .map_err(|error| format!("dns doh flush: {error}"))
@@ -483,12 +624,35 @@ fn read_doh_frame<S: Read + ReadDeadline>(
 /// A connection that re-arms its socket timeout from one absolute deadline before every read and write, so a TLS handshake and the exchange behind it cannot each spend the whole budget.
 struct Timed {
     inner: Connection,
-    deadline: Instant,
+    deadline: Arc<Mutex<Instant>>,
 }
 
 impl Timed {
+    fn new(inner: Connection, deadline: Instant) -> Self {
+        Self {
+            inner,
+            deadline: Arc::new(Mutex::new(deadline)),
+        }
+    }
+
+    fn shared(inner: Connection, deadline: Instant) -> (Self, Arc<Mutex<Instant>>) {
+        let shared = Arc::new(Mutex::new(deadline));
+        (
+            Self {
+                inner,
+                deadline: Arc::clone(&shared),
+            },
+            shared,
+        )
+    }
+
+    fn set_deadline(&self, deadline: Instant) {
+        *self.deadline.lock().unwrap() = deadline;
+    }
+
     fn left(&self) -> std::io::Result<Duration> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let deadline = *self.deadline.lock().unwrap();
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -519,7 +683,8 @@ impl Write for Timed {
 }
 
 impl ReadDeadline for Timed {
-    fn arm(&mut self, _remaining: Duration) -> std::io::Result<()> {
+    fn arm(&mut self, remaining: Duration) -> std::io::Result<()> {
+        self.set_deadline(Instant::now() + remaining);
         Ok(())
     }
 }
@@ -532,100 +697,215 @@ fn exchange(
     query: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
-    let mut stream = Bounded {
-        inner: stream,
-        deadline,
-        expired: false,
-    };
-    send_doh(&mut stream, authority, scheme, path, query)?;
-    let mut decoder = Decoder::default();
-    let mut block = Vec::new();
-    let mut body = Vec::new();
-    let mut status = None;
-    let mut headers_open = false;
-    let mut end_stream = false;
-    loop {
-        if Instant::now() >= deadline {
-            return Err("dns doh deadline".to_owned());
+    let mut session = H2Session::open(stream, authority, scheme, path, deadline)?;
+    session.exchange(query, deadline)
+}
+
+/// One HTTP/2 connection reused by every DNS query a worker sends. The HPACK
+/// decoder and the odd stream ids move with the connection; a protocol or
+/// timeout error closes it so the next query opens a fresh connection instead
+/// of reading a stale frame.
+struct H2Session<S> {
+    stream: Bounded<S>,
+    decoder: Decoder,
+    next_id: u32,
+    goaway: u32,
+    authority: String,
+    scheme: String,
+    path: String,
+    open: bool,
+}
+
+impl<S: Read + Write + ReadDeadline> H2Session<S> {
+    pub(crate) fn open(
+        stream: S,
+        authority: &str,
+        scheme: &str,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        let mut stream = Bounded {
+            inner: stream,
+            deadline,
+            expired: false,
+        };
+        send_preface(&mut stream)?;
+        Ok(Self {
+            stream,
+            decoder: Decoder::default(),
+            next_id: 1,
+            goaway: u32::MAX,
+            authority: authority.to_owned(),
+            scheme: scheme.to_owned(),
+            path: path.to_owned(),
+            open: true,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn reusable(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn exchange(&mut self, query: &[u8], deadline: Instant) -> Result<Vec<u8>, String> {
+        let (status, body) = self.exchange_status(query, deadline)?;
+        if status == 200 {
+            Ok(body)
+        } else {
+            Err(format!("dns doh answered {status}"))
         }
-        let (kind, flags, payload, id) = read_doh_frame(&mut stream)?;
-        match kind {
-            T_SETTINGS => {
-                if flags & F_ACK == 0 {
-                    frame(&mut stream, T_SETTINGS, F_ACK, 0, &[])?;
-                }
+    }
+
+    pub(crate) fn exchange_status(
+        &mut self,
+        query: &[u8],
+        deadline: Instant,
+    ) -> Result<(u16, Vec<u8>), String> {
+        if !self.open || self.next_id > 0x7fff_ffff {
+            self.open = false;
+            return Err("dns doh session closed".to_owned());
+        }
+        if self.next_id > self.goaway {
+            self.open = false;
+            return Err("dns doh goaway excludes the query stream".to_owned());
+        }
+        self.stream.deadline = deadline;
+        self.stream.expired = false;
+        let result = self.exchange_inner(query, deadline);
+        if result.is_err() {
+            self.open = false;
+        }
+        result
+    }
+
+    fn exchange_inner(
+        &mut self,
+        query: &[u8],
+        deadline: Instant,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let id = self.next_id;
+        self.next_id = id.saturating_add(2);
+        send_request(
+            &mut self.stream,
+            &self.authority,
+            &self.scheme,
+            &self.path,
+            query,
+            id,
+        )?;
+        let mut block = Vec::new();
+        let mut body = Vec::new();
+        let mut status = None;
+        let mut headers_open = false;
+        let mut end_stream = false;
+        loop {
+            if Instant::now() >= deadline {
+                return Err("dns doh deadline".to_owned());
             }
-            T_PING => {
-                if flags & F_ACK == 0 {
-                    frame(&mut stream, T_PING, F_ACK, 0, &payload)?;
+            let (kind, flags, payload, frame_id) = read_doh_frame(&mut self.stream)?;
+            match kind {
+                T_SETTINGS => {
+                    if flags & F_ACK == 0 {
+                        frame(&mut self.stream, T_SETTINGS, F_ACK, 0, &[])?;
+                    }
                 }
-            }
-            T_HEADERS | T_CONT => {
-                let payload = if kind == T_HEADERS {
-                    unframe(flags, &payload, true)?
-                } else {
-                    &payload
-                };
-                if block.len() + payload.len() > ferrox_core::dns::MESSAGE_MAX {
-                    return Err("dns doh headers over the message bound".to_owned());
+                T_PING => {
+                    if flags & F_ACK == 0 {
+                        frame(&mut self.stream, T_PING, F_ACK, 0, &payload)?;
+                    }
                 }
-                block.extend_from_slice(payload);
-                if flags & F_END_HEADERS != 0 {
-                    decoder
-                        .decode(&block, &mut |name, value| {
-                            if name == b":status" {
-                                status = Some(String::from_utf8_lossy(value).into_owned());
-                            }
-                        })
-                        .ok_or("dns doh headers")?;
-                    block.clear();
-                    headers_open = false;
-                } else {
-                    headers_open = true;
+                T_HEADERS | T_CONT => {
+                    if frame_id != id {
+                        return Err(format!("dns doh unexpected stream {frame_id}"));
+                    }
+                    let payload = if kind == T_HEADERS {
+                        unframe(flags, &payload, true)?
+                    } else {
+                        &payload
+                    };
+                    if block.len() + payload.len() > ferrox_core::dns::MESSAGE_MAX {
+                        return Err("dns doh headers over the message bound".to_owned());
+                    }
+                    block.extend_from_slice(payload);
+                    if flags & F_END_HEADERS != 0 {
+                        if let Some(found) = headers_status(&mut self.decoder, &block)? {
+                            status = Some(found);
+                        }
+                        block.clear();
+                        headers_open = false;
+                    } else {
+                        headers_open = true;
+                    }
+                    if kind == T_HEADERS && flags & F_END != 0 {
+                        end_stream = true;
+                    }
+                    if end_stream && !headers_open {
+                        break;
+                    }
                 }
-                if kind == T_HEADERS && flags & F_END != 0 {
-                    end_stream = true;
-                }
-                if end_stream && !headers_open {
-                    break;
-                }
-            }
-            T_DATA => {
-                if id == 1 {
+                T_DATA => {
+                    if frame_id != id {
+                        return Err(format!("dns doh unexpected stream {frame_id}"));
+                    }
                     let payload = unframe(flags, &payload, false)?;
                     if body.len() + payload.len() > ferrox_core::dns::MESSAGE_MAX {
                         return Err("dns doh answer over the message bound".to_owned());
                     }
                     body.extend_from_slice(payload);
+                    if flags & F_END != 0 {
+                        end_stream = true;
+                    }
+                    if end_stream && !headers_open {
+                        break;
+                    }
                 }
-                if flags & F_END != 0 {
-                    end_stream = true;
+                T_RST => {
+                    if frame_id != id {
+                        return Err(format!("dns doh unexpected stream {frame_id}"));
+                    }
+                    return Err("dns doh stream reset".to_owned());
                 }
-                if end_stream && !headers_open {
-                    break;
+                0x05 => return Err("dns doh server push is refused".to_owned()),
+                T_GOAWAY => {
+                    let last = goaway_last(&payload);
+                    self.goaway = self.goaway.min(last);
+                    if last < id {
+                        return Err("dns doh goaway excludes the query stream".to_owned());
+                    }
                 }
+                _ => {}
             }
-            T_RST => return Err("dns doh stream reset".to_owned()),
-            T_GOAWAY => {
-                let last = payload.get(..4).map_or(0, |bytes| {
-                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7fff_ffff
-                });
-                if last < 1 {
-                    return Err("dns doh goaway excludes the query stream".to_owned());
-                }
-            }
-            _ => {}
         }
+        if Instant::now() >= deadline {
+            return Err("dns doh deadline".to_owned());
+        }
+        Ok((parse_status(status)?, body))
     }
-    if Instant::now() >= deadline {
-        return Err("dns doh deadline".to_owned());
-    }
-    match status.as_deref() {
-        Some("200") => {}
-        Some(other) => return Err(format!("dns doh answered {other}")),
-        None => return Err("dns doh answered no status".to_owned()),
-    }
-    Ok(body)
+}
+
+fn parse_status(status: Option<String>) -> Result<u16, String> {
+    status
+        .ok_or_else(|| "dns doh answered no status".to_owned())?
+        .parse::<u16>()
+        .map_err(|_| "dns doh answered an invalid status".to_owned())
+}
+
+fn goaway_last(payload: &[u8]) -> u32 {
+    payload.get(..4).map_or(0, |bytes| {
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & 0x7fff_ffff
+    })
+}
+
+fn headers_status(decoder: &mut Decoder, block: &[u8]) -> Result<Option<String>, String> {
+    let mut status = None;
+    decoder
+        .decode(block, &mut |name, value| {
+            if name == b":status" {
+                status = Some(String::from_utf8_lossy(value).into_owned());
+            }
+        })
+        .ok_or_else(|| "dns doh headers".to_owned())?;
+    Ok(status)
 }
 
 /// The payload without the padding and priority fields a frame's flags announce, so a valid
@@ -660,12 +940,259 @@ fn frame(stream: &mut impl Write, kind: u8, flags: u8, id: u32, body: &[u8]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{doh_authority, exchange, read_frame};
+    use super::{H2Session, TcpSession, UdpSession, doh_authority, exchange, read_frame};
     use crate::h2::{
         F_END, F_END_HEADERS, F_PADDED, T_CONT, T_DATA, T_GOAWAY, T_HEADERS, T_SETTINGS,
         block_encode, frame_head,
     };
     use std::io::{Cursor, Read, Write};
+    use std::net::{TcpListener, UdpSocket};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn h2_response_status(id: u32, code: &str, body: &[u8]) -> Vec<u8> {
+        let status = block_encode(&[(":status", code)]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, id));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(body.len(), T_DATA, F_END, id));
+        wire.extend_from_slice(body);
+        wire
+    }
+
+    fn h2_response(id: u32, body: &[u8]) -> Vec<u8> {
+        h2_response_status(id, "200", body)
+    }
+
+    #[test]
+    fn a_non_200_answer_keeps_the_session_for_the_next_query() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_SETTINGS, 0, 0));
+        wire.extend_from_slice(&h2_response_status(1, "500", b"boom"));
+        wire.extend_from_slice(&h2_response(3, b"two"));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut session = H2Session::open(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            deadline,
+        )
+        .expect("the h2 session opens");
+        let error = session
+            .exchange(b"q1", deadline)
+            .expect_err("a 500 is refused as an answer");
+        assert!(error.contains("500"), "{error}");
+        assert!(session.reusable(), "an http status is not a broken session");
+        assert_eq!(
+            session.exchange(b"q2", deadline).expect("the next answer"),
+            b"two"
+        );
+    }
+
+    #[test]
+    fn a_goaway_that_keeps_the_query_stream_stops_the_next_one() {
+        let status = block_encode(&[(":status", "200")]);
+        let body = b"answer";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_SETTINGS, 0, 0));
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(4, T_GOAWAY, 0, 0));
+        wire.extend_from_slice(&1u32.to_be_bytes());
+        wire.extend_from_slice(&frame_head(body.len(), T_DATA, F_END, 1));
+        wire.extend_from_slice(body);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut session = H2Session::open(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            deadline,
+        )
+        .expect("the h2 session opens");
+        assert_eq!(session.exchange(b"q1", deadline).expect("the answer"), body);
+        let error = session
+            .exchange(b"q2", deadline)
+            .expect_err("the drained session refuses a new stream");
+        assert!(error.contains("goaway"), "{error}");
+        assert!(!session.reusable(), "a drained session is replaced");
+    }
+
+    #[test]
+    fn a_trailer_keeps_the_status_the_headers_set() {
+        let status = block_encode(&[(":status", "200")]);
+        let trailer = block_encode(&[("x-trailer", "done")]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_SETTINGS, 0, 0));
+        wire.extend_from_slice(&frame_head(status.len(), T_HEADERS, F_END_HEADERS, 1));
+        wire.extend_from_slice(&status);
+        wire.extend_from_slice(&frame_head(6, T_DATA, 0, 1));
+        wire.extend_from_slice(b"answer");
+        wire.extend_from_slice(&frame_head(
+            trailer.len(),
+            T_HEADERS,
+            F_END_HEADERS | F_END,
+            1,
+        ));
+        wire.extend_from_slice(&trailer);
+        let body = exchange(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            b"query",
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("trailers do not erase the status");
+        assert_eq!(body, b"answer");
+    }
+
+    #[test]
+    fn one_h2_session_carries_two_queries_on_two_streams() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&frame_head(0, T_SETTINGS, 0, 0));
+        wire.extend_from_slice(&h2_response(1, b"one"));
+        wire.extend_from_slice(&h2_response(3, b"two"));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut session = H2Session::open(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            deadline,
+        )
+        .expect("the h2 session opens");
+        assert_eq!(
+            session.exchange(b"q1", deadline).expect("the first answer"),
+            b"one"
+        );
+        assert!(session.reusable(), "a clean exchange keeps the session");
+        assert_eq!(
+            session
+                .exchange(b"q2", deadline)
+                .expect("the second answer"),
+            b"two"
+        );
+    }
+
+    #[test]
+    fn an_h2_answer_for_another_stream_closes_the_session() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&h2_response(3, b"wrong"));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut session = H2Session::open(
+            Wire {
+                read: Cursor::new(wire),
+            },
+            "dns.example",
+            "https",
+            "/dns-query",
+            deadline,
+        )
+        .expect("the h2 session opens");
+        assert!(
+            session
+                .exchange(b"q1", deadline)
+                .expect_err("the mismatched stream is refused")
+                .contains("unexpected stream")
+        );
+        assert!(!session.reusable(), "the mismatched stream closes it");
+        assert_eq!(
+            session
+                .exchange(b"q2", deadline)
+                .expect_err("a closed session refuses"),
+            "dns doh session closed"
+        );
+    }
+
+    #[test]
+    fn one_tcp_session_reuses_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("the tcp listener binds");
+        let port = listener.local_addr().expect("the tcp address").port();
+        let (accepted, first) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the tcp accept");
+            accepted.send(()).expect("the accept is observed");
+            for answer in [b"one".as_slice(), b"two".as_slice()] {
+                let mut head = [0u8; 2];
+                stream.read_exact(&mut head).expect("the query length");
+                let length = usize::from(u16::from_be_bytes(head));
+                let mut query = vec![0u8; length];
+                stream.read_exact(&mut query).expect("the query");
+                stream
+                    .write_all(&(answer.len() as u16).to_be_bytes())
+                    .expect("the answer length");
+                stream.write_all(answer).expect("the answer");
+            }
+        });
+        let mut session =
+            TcpSession::open("127.0.0.1", port, None, None, Duration::from_secs(2), true)
+                .expect("the tcp session opens");
+        first
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the server accepts");
+        assert_eq!(
+            session
+                .exchange(b"q1", Duration::from_secs(2))
+                .expect("the first answer"),
+            b"one"
+        );
+        assert_eq!(
+            session
+                .exchange(b"q2", Duration::from_secs(2))
+                .expect("the second answer"),
+            b"two"
+        );
+        server.join().expect("the server finishes");
+    }
+
+    #[test]
+    fn one_udp_session_keeps_one_source_port() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("the udp server binds");
+        let port = server.local_addr().expect("the udp address").port();
+        let server = std::thread::spawn(move || {
+            let mut peers = Vec::new();
+            for answer in [b"one".as_slice(), b"two".as_slice()] {
+                let mut query = [0u8; 64];
+                let (read, peer) = server.recv_from(&mut query).expect("the udp query");
+                peers.push(peer);
+                let mut stale = vec![query[0] ^ 0xff, query[1]];
+                stale.extend_from_slice(answer);
+                server.send_to(&stale, peer).expect("the stale udp answer");
+                server
+                    .send_to(&[query[0]], peer)
+                    .expect("the short udp answer");
+                let mut reply = vec![query[0], query[1]];
+                reply.extend_from_slice(answer);
+                server.send_to(&reply, peer).expect("the udp answer");
+                assert!(read > 1, "the query carries an id");
+            }
+            peers
+        });
+        let mut session = UdpSession::open("127.0.0.1", port, None, Duration::from_secs(2))
+            .expect("the udp session opens");
+        let first = session
+            .exchange(b"q1", Duration::from_secs(2))
+            .expect("the first answer");
+        assert_eq!(&first[..2], b"q1");
+        assert_eq!(&first[2..], b"one");
+        let second = session
+            .exchange(b"q2", Duration::from_secs(2))
+            .expect("the second answer");
+        assert_eq!(&second[..2], b"q2");
+        assert_eq!(&second[2..], b"two");
+        let peers = server.join().expect("the server finishes");
+        assert_eq!(peers[0], peers[1], "both queries ride one socket");
+    }
 
     /// The framed answer's room is zeroed once before the read fills it.
     #[test]
@@ -804,9 +1331,9 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
-    /// A peer that only sends empty data frames cannot stretch the query past its absolute deadline.
+    /// A peer that only sends zero stream data frames is refused without stretching the query.
     #[test]
-    fn an_endless_doh_stream_ends_at_the_query_deadline() {
+    fn an_endless_doh_stream_is_refused_without_stretching_the_deadline() {
         let started = std::time::Instant::now();
         let answer = exchange(
             Endless,
@@ -816,7 +1343,12 @@ mod tests {
             b"query",
             std::time::Instant::now() + std::time::Duration::from_millis(50),
         );
-        assert_eq!(answer, Err("dns doh deadline".to_owned()));
+        assert!(
+            answer
+                .expect_err("the stream is refused")
+                .contains("stream"),
+            "the zero stream is named"
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 

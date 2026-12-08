@@ -26,6 +26,8 @@ pub struct Config {
     pub hop: Option<HopSpec>,
     /// The `xicmp` carrier a dial or listener rides instead of a UDP socket.
     pub icmp: Option<Arc<crate::kcp::icmp::IcmpConfig>>,
+    /// The `xdns` tunnel a dial or listener rides instead of a UDP socket.
+    pub xdns: Option<Arc<super::xdns::XdnsConfig>>,
     /// The sessions one listener admits before it drops a new conversation.
     pub max_sessions: usize,
 }
@@ -44,6 +46,7 @@ impl Default for Config {
             filters: Vec::new(),
             hop: None,
             icmp: None,
+            xdns: None,
             max_sessions: DEFAULT_MAX_SESSIONS,
         }
     }
@@ -62,6 +65,11 @@ impl PartialEq for Config {
             && self.hop == other.hop
             && self.max_sessions == other.max_sessions
             && match (&self.icmp, &other.icmp) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && match (&self.xdns, &other.xdns) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,

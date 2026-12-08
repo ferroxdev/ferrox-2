@@ -120,7 +120,7 @@ These are rows the matrix marks partial or that code shows are incomplete:
   cannot where the reference needs both, and it does not read Linux
   `IP_PKTINFO`, so a multi-homed server replies from the source the kernel
   picks rather than the address the request arrived on.
-  Missing xray types: **`xdns`**.
+  `xdns` ships both roles on KCP over pooled UDP/TCP/DoH-H2/H3 resolvers.
   Freedom's separate `noises` field ships at `proxy.rs:31606`.
 - **dial sockopt.** `mark`, `tcpFastOpen`, `tcpCongestion`, `tcpUserTimeout`,
   `tcpMaxSeg`, `interface`, `customSockopt` and `dialerProxy` are parsed and
@@ -220,7 +220,10 @@ Each item names the checker that proves it:
 2. **Reconciled: the prose and the protobuf table.** Checker:
    `scripts/check-method-superset.sh`, the `xray_pb.rs` tun tests and the
    `transport_internet.go` removed-feature verdict; no work remains.
-3. **finalmask `xdns`.** `xicmp` ships both roles, with checkers
+3. **Reconciled: finalmask `xdns`.** `xdns` ships both roles, with checkers
+   `ferrox-core-kcp::xdns::tests::a_datagram_rides_as_a_dns_query_and_answer`
+   and `ferrox-app-config::tests::a_xdns_stage_parses_domains_resolvers_and_rides_any_position`;
+   `xicmp` ships both roles, with checkers
    `ferrox-app-config::tests::a_xicmp_stage_parses_dgram_and_ips` and
    `xray_pb::tests::a_udp_xicmp_mask_decodes_dgram_and_ips`; `noise` ships both
    roles for item lists and Lua scripts
@@ -228,7 +231,18 @@ Each item names the checker that proves it:
    `udphop` ships as a client-only KCP/masque stage; its checker is
    `ferrox-app-config::tests::a_udphop_stage_parses_its_modes_interval_and_destinations`
    plus `ferrox-app-quic::tests::a_finalmask_hop_spreads_its_datagrams_over_more_than_one_server_port`,
-   with reference conformance in CI. Remaining: `xdns`.
+   with reference conformance in CI. Resolver transports are pooled per worker:
+   UDP, TCP, DoH-H2 and DoH-H3 keep one session across successful exchanges,
+   replace a failed reuse and retry the query once on the fresh session, and the
+   UDP session refuses an answer whose transaction id is not the query's. Checkers:
+   `ferrox-app-xdns::tests::one_udp_worker_keeps_one_resolver_socket`,
+   `ferrox-app-xdns::tests::a_closed_tcp_resolver_is_replaced_for_the_query`,
+   `ferrox-app-dnsnet::tests::one_tcp_session_reuses_one_connection`,
+   `ferrox-app-dnsnet::tests::one_h2_session_carries_two_queries_on_two_streams`,
+   `ferrox-app-dnsnet::tests::a_goaway_that_keeps_the_query_stream_stops_the_next_one`,
+   `ferrox-app-dnsnet::tests::a_non_200_answer_keeps_the_session_for_the_next_query`
+   and `ferrox-app-xhttp_h3::tests::a_second_h3_open_completes_while_the_first_waits_for_credit`.
+   Still open: masks after `xdns` on the client.
 4. **Reconciled: the `mldsa65` oracle row.** Checker:
    `scripts/check-mldsa65-oracle.sh` and
    `ferrox-core-reality::tests::mldsa65_binding_matches_the_pinned_go_oracle`.
