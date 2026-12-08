@@ -349,6 +349,7 @@ pub enum Error {
     Status(u8),
     Network(u8),
     Family(u8),
+    Payload(u16),
     Truncated,
 }
 
@@ -366,6 +367,7 @@ impl fmt::Display for Error {
             Self::Status(byte) => write!(f, "status {byte:#04x} is not a frame status"),
             Self::Network(byte) => write!(f, "network {byte:#04x} is not a transport"),
             Self::Family(byte) => write!(f, "address family {byte:#04x} is not one"),
+            Self::Payload(len) => write!(f, "payload {len} exceeds {CHUNK_MAX}"),
             Self::Truncated => write!(f, "metadata ends inside a field it promised"),
         }
     }
@@ -438,7 +440,11 @@ pub fn decode(buf: &[u8], tail: NewTail) -> Result<(Incoming<'_>, usize), Error>
         let (&len, payload) = rest
             .split_first_chunk::<2>()
             .ok_or_else(|| Error::short(consumed + 2, buf.len()))?;
-        let len = usize::from(u16::from_be_bytes(len));
+        let len = u16::from_be_bytes(len);
+        if usize::from(len) > CHUNK_MAX {
+            return Err(Error::Payload(len));
+        }
+        let len = usize::from(len);
         let body = payload
             .get(..len)
             .ok_or_else(|| Error::short(consumed + 2 + len, buf.len()))?;
@@ -554,6 +560,7 @@ pub struct Sessions<T> {
     slots: Vec<Slot<T>>,
     mask: usize,
     live: usize,
+    closed: usize,
     cap: usize,
 }
 
@@ -565,13 +572,14 @@ impl<T> Sessions<T> {
 
     #[must_use]
     pub fn with_cap(cap: usize) -> Self {
-        let cap = cap.max(1);
+        let cap = cap.clamp(1, ID_SPACE);
         let len = cap.saturating_mul(2).max(4).next_power_of_two();
         let slots = (0..len).map(|_| Slot::Empty).collect();
         Self {
             slots,
             mask: len - 1,
             live: 0,
+            closed: 0,
             cap,
         }
     }
@@ -624,17 +632,38 @@ impl<T> Sessions<T> {
             if self.live >= self.cap {
                 return None;
             }
-            self.slots[at] = Slot::Live(id, value);
-            self.live += 1;
+            self.install(at, id, value);
             return Some(None);
         }
         if self.live >= self.cap {
             return None;
         }
         let at = free?;
-        self.live += 1;
-        self.slots[at] = Slot::Live(id, value);
+        self.install(at, id, value);
         Some(None)
+    }
+
+    fn install(&mut self, at: usize, id: u16, value: T) {
+        if matches!(self.slots[at], Slot::Closed(_)) {
+            self.closed = self.closed.saturating_sub(1);
+        }
+        self.slots[at] = Slot::Live(id, value);
+        self.live += 1;
+    }
+
+    fn rebuild(&mut self) {
+        let mut slots: Vec<Slot<T>> = (0..self.slots.len()).map(|_| Slot::Empty).collect();
+        for slot in self.slots.drain(..) {
+            if let Slot::Live(id, value) = slot {
+                let mut at = self.mask & usize::from(id);
+                while !matches!(slots[at], Slot::Empty) {
+                    at = (at + 1) & self.mask;
+                }
+                slots[at] = Slot::Live(id, value);
+            }
+        }
+        self.slots = slots;
+        self.closed = 0;
     }
 
     #[must_use]
@@ -659,6 +688,10 @@ impl<T> Sessions<T> {
         match std::mem::replace(&mut self.slots[at], Slot::Closed(id)) {
             Slot::Live(_, value) => {
                 self.live -= 1;
+                self.closed += 1;
+                if self.closed * 2 > self.slots.len() {
+                    self.rebuild();
+                }
                 Some(value)
             }
             _ => None,
@@ -1599,5 +1632,51 @@ mod tests {
             Some(None),
             "the freed slot takes a small id"
         );
+    }
+
+    #[test]
+    fn a_cap_cannot_outgrow_the_id_space() {
+        let sessions = Sessions::<()>::with_cap(usize::MAX);
+        assert_eq!(sessions.cap(), ID_SPACE);
+        assert_eq!(sessions.slot_count(), ID_SPACE * 2);
+    }
+
+    #[test]
+    fn close_reclaims_tombstones_so_the_table_does_not_fill_with_them() {
+        let mut sessions = Sessions::<u32>::with_cap(8);
+        for id in 0..2048u16 {
+            assert_eq!(sessions.open(id, u32::from(id)), Some(None));
+            assert_eq!(sessions.close(id), Some(u32::from(id)));
+        }
+        assert_eq!(sessions.live(), 0);
+        assert!(
+            sessions.closed <= sessions.slot_count() / 2,
+            "tombstones {} of {} slots",
+            sessions.closed,
+            sessions.slot_count()
+        );
+        assert_eq!(sessions.open(7, 7), Some(None));
+        assert_eq!(sessions.get(7), Some(&7));
+    }
+
+    fn data_frame(len: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&4u16.to_be_bytes());
+        buf.extend_from_slice(&[0, 1, 0x02, DATA]);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend(std::iter::repeat_n(0u8, usize::from(len)));
+        buf
+    }
+
+    #[test]
+    fn a_payload_over_the_chunk_max_is_refused() {
+        assert_eq!(
+            decode(&data_frame(8193), NewTail::Forward),
+            Err(Error::Payload(8193))
+        );
+        let chunk = data_frame(8192);
+        let (frame, used) = decode(&chunk, NewTail::Forward).expect("decodes");
+        assert_eq!(frame.data.map(<[u8]>::len), Some(8192));
+        assert_eq!(used, 2 + 4 + 2 + 8192);
     }
 }

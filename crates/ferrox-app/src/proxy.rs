@@ -37640,6 +37640,7 @@ fn serve_dns_tcp(mut client: Connection, dns: &DnsOut, asked: &Destination) {
                     return;
                 }
             }
+            ferrox_core::dns::Step::Reject => return,
             ferrox_core::dns::Step::Forward => {
                 if lane.is_none() {
                     let Some(target) = dest.socket() else {
@@ -37694,6 +37695,7 @@ fn serve_dns_udp(relay: &UdpSocket, dns: &DnsOut, peer: Option<IpAddr>) {
                     break;
                 }
             }
+            ferrox_core::dns::Step::Reject => break,
             ferrox_core::dns::Step::Forward => {
                 let target = dns_dest(dns, &Destination::Address(dest));
                 let Some(up_addr) = target.socket() else {
