@@ -101,7 +101,7 @@ def allowed(a, b, c, d, f):
 bad = 0
 for f in files:
     try:
-        text = open(f, encoding="utf-8", errors="replace", timeout=60).read()
+        text = open(f, encoding="utf-8", errors="replace").read()
     except OSError:
         continue
     for n, line in enumerate(text.splitlines(), 1):
