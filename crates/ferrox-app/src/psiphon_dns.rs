@@ -1101,11 +1101,8 @@ pub(crate) fn resolve_fronting(
                 }
             }
         }
-        Ok(crate::proxy::with_system_fallback(
-            host,
-            port,
-            with_port(&addresses, port),
-        ))
+        let resolved = crate::proxy::with_system_fallback(host, port, with_port(&addresses, port));
+        fronting_drop_hijacked(config, host, port, resolved, deadline)
     }
 }
 
@@ -1119,12 +1116,12 @@ fn fronting_drop_hijacked(
     resolved: Vec<SocketAddr>,
     deadline: Option<Instant>,
 ) -> io::Result<Vec<SocketAddr>> {
-    if !crate::proxy::is_public_hostname(host)
-        || resolved
-            .iter()
-            .any(|addr| crate::proxy::is_global_ip(addr.ip()))
-    {
+    if !crate::proxy::is_public_hostname(host) {
         return Ok(resolved);
+    }
+    // Keep only the real CDN answer; the hijack can ride beside it in the same list.
+    if let Some(global) = fronting_global_only(resolved) {
+        return Ok(global);
     }
     let alternate = resolve_with_mode(config, host, port, deadline, Some(true))
         .map_or_default(|addrs| crate::proxy::with_system_fallback(host, port, addrs));
@@ -2475,6 +2472,21 @@ mod tests {
             super::fronting_drop_hijacked(&config, "front.example", 443, global.clone(), None)
                 .expect("global answer"),
             global
+        );
+    }
+
+    #[test]
+    /// A mixed answer keeps the real CDN and never the hijacked address beside it.
+    fn a_mixed_fronting_answer_keeps_only_the_global() {
+        let config = Config::from_servers(&[]);
+        let resolved = vec![
+            "10.10.34.36:443".parse().expect("hijack"),
+            "192.0.2.9:443".parse().expect("edge"),
+        ];
+        assert_eq!(
+            super::fronting_drop_hijacked(&config, "front.example", 443, resolved, None)
+                .expect("mixed"),
+            vec!["192.0.2.9:443".parse().expect("edge")]
         );
     }
 
