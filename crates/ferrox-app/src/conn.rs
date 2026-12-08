@@ -2208,7 +2208,7 @@ impl Connection {
     pub(crate) fn wide_buffers(&self) {
         use std::os::fd::AsRawFd;
         let fd = self.as_raw_fd();
-        let mib: libc::__c_int = 4 * 1024 * 1024;
+        let mib: libc::c_int = 4 * 1024 * 1024;
         for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
             unsafe {
                 libc::setsockopt(
