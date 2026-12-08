@@ -85,7 +85,7 @@ pub struct Service {
 /// it dials.
 #[must_use]
 pub fn parse_root_desc(xml: &str) -> Option<(Option<String>, Service)> {
-    let url_base = xml_tag(xml, "URLBase").map(str::to_owned);
+    let url_base = xml_tag(xml, "URLBase");
     let mut rest = xml;
     while let Some((after_open, _)) = local_tag_open(rest, "service") {
         let (block, consumed) = element_between(after_open, "service")?;
@@ -104,16 +104,57 @@ fn service_in(block: &str) -> Option<Service> {
     }
     let control_url = xml_tag(block, "controlURL")?;
     Some(Service {
-        service_type: service_type.to_owned(),
-        control_url: control_url.to_owned(),
+        service_type,
+        control_url,
     })
 }
 
 /// Read one tag's contents exactly as the description writes them, accepting a namespace prefix.
-fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let (after_open, _) = local_tag_open(xml, tag)?;
     let (body, _) = element_between(after_open, tag)?;
-    Some(body)
+    Some(xml_unescape(body))
+}
+
+/// Decode the entity and character references XML defines, once, preserving ordinary text.
+fn xml_unescape(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(end) = after.find(';') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let name = &after[..end];
+        let decoded = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => name
+                .strip_prefix("#x")
+                .or_else(|| name.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| name.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        if let Some(c) = decoded {
+            out.push(c);
+        } else {
+            out.push('&');
+            out.push_str(name);
+            out.push(';');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Find `<tag>` or `<prefix:tag>` and return the bytes after the opening tag plus its offset.
@@ -244,6 +285,9 @@ pub fn join_control(url_base: Option<&str>, control: &str) -> String {
         .find('/')
         .map(|at| at + scheme_end + 3);
     let origin = authority_end.map_or(base, |at| &base[..at]);
+    if let Some(network_path) = control.strip_prefix("//") {
+        return resolve_dot_segments(&format!("{}://{network_path}", &base[..scheme_end]));
+    }
     if control.starts_with('/') {
         return resolve_dot_segments(&format!("{origin}{control}"));
     }
@@ -302,10 +346,15 @@ fn resolve_dot_segments(url: &str) -> String {
 #[must_use]
 pub fn split_url(url: &str) -> Option<(String, u16, String)> {
     let (scheme, rest) = url.split_once("://")?;
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let path = if authority_end < rest.len() {
-        rest[authority_end..].to_owned()
+        let tail = &rest[authority_end..];
+        if tail.starts_with('/') {
+            tail.to_owned()
+        } else {
+            format!("/{tail}")
+        }
     } else {
         "/".to_owned()
     };
@@ -500,7 +549,7 @@ mod tests {
         let reply = r"<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.7</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
         assert_eq!(
             parse_external_ip(reply),
-            Some(IpAddr::V4([203, 0, 113, 7].into()))
+            Some(IpAddr::V4([192, 0, 2, 1].into()))
         );
     }
 
@@ -516,5 +565,44 @@ mod tests {
             Some(("192.168.1.1".to_owned(), 80, "/ctl".to_owned()))
         );
         assert_eq!(split_url("http://"), None);
+    }
+
+    #[test]
+    fn an_empty_path_keeps_its_query_out_of_the_host() {
+        assert_eq!(
+            split_url("http://192.168.1.1?x=1"),
+            Some(("192.168.1.1".to_owned(), 80, "/?x=1".to_owned()))
+        );
+        assert_eq!(
+            split_url("http://192.168.1.1#frag"),
+            Some(("192.168.1.1".to_owned(), 80, "/#frag".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_network_path_reference_replaces_the_authority() {
+        assert_eq!(
+            join_control(
+                Some("http://192.168.1.1/root.xml"),
+                "//192.168.1.2:5000/ctl"
+            ),
+            "http://192.168.1.2:5000/ctl"
+        );
+        assert_eq!(
+            join_control(Some("http://192.168.1.1/root.xml"), "/igd//ctl"),
+            "http://192.168.1.1/igd//ctl"
+        );
+    }
+
+    #[test]
+    fn xml_references_are_decoded_once() {
+        let xml = r"<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl?a=1&amp;b=2</controlURL></service></root>";
+        let (_, service) = parse_root_desc(xml).expect("a service");
+        assert_eq!(service.control_url, "/ctl?a=1&b=2");
+        let reply = r"<root><NewExternalIPAddress>192&#46;0.2.1</NewExternalIPAddress></root>";
+        assert_eq!(
+            parse_external_ip(reply),
+            Some(IpAddr::V4([192, 0, 2, 1].into()))
+        );
     }
 }

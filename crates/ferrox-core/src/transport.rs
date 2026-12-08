@@ -155,20 +155,30 @@ fn atoi(text: &str) -> i64 {
     if digits.is_empty() {
         return 0;
     }
-    let mut value: i64 = 0;
+    let mut magnitude: u64 = 0;
     for byte in digits.bytes() {
         if !byte.is_ascii_digit() {
             return 0;
         }
-        let Some(next) = value
+        match magnitude
             .checked_mul(10)
-            .and_then(|value| value.checked_add(i64::from(byte - b'0')))
-        else {
-            return if negative { i64::MIN } else { i64::MAX };
-        };
-        value = next;
+            .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+        {
+            Some(next) => magnitude = next,
+            None => return if negative { i64::MIN } else { i64::MAX },
+        }
     }
-    if negative { -value } else { value }
+    if negative {
+        if magnitude > 1u64 << 63 {
+            i64::MIN
+        } else {
+            magnitude.cast_signed().wrapping_neg()
+        }
+    } else if magnitude > i64::MAX as u64 {
+        i64::MAX
+    } else {
+        magnitude.cast_signed()
+    }
 }
 
 const URL_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -353,15 +363,21 @@ fn is_public_host(host: &str) -> bool {
     if h.eq_ignore_ascii_case("localhost") {
         return false;
     }
-    if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
-        return !(v4.is_loopback()
+    let public_v4 = |v4: std::net::Ipv4Addr| {
+        !(v4.is_loopback()
             || v4.is_private()
             || v4.is_link_local()
             || v4.is_multicast()
             || v4.is_unspecified()
-            || v4.is_broadcast());
+            || v4.is_broadcast())
+    };
+    if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
+        return public_v4(v4);
     }
     if let Ok(v6) = h.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return public_v4(v4);
+        }
         return !(v6.is_loopback()
             || v6.is_multicast()
             || v6.is_unique_local()
@@ -438,6 +454,9 @@ mod tests {
             ("fd12:3456::1", false),
             ("::", false),
             ("ff02::1", false),
+            ("::ffff:10.10.10.10", false),
+            ("::ffff:127.0.0.1", false),
+            ("::ffff:198.51.100.3", true),
         ] {
             let (verdict, counts) = crate::alloc_count::measure(|| is_public_host(host));
             assert_eq!(verdict, want, "{host}");
@@ -517,6 +536,12 @@ mod tests {
             ("9223372036854775808", i64::MAX),
             ("-9223372036854775808", i64::MIN),
             ("-9223372036854775809", i64::MIN),
+            ("9223372036854775808x", 0),
+            ("-9223372036854775808x", 0),
+            ("18446744073709551616", i64::MAX),
+            ("18446744073709551616x", i64::MAX),
+            ("99999999999999999999x", i64::MAX),
+            ("-99999999999999999999x", i64::MIN),
         ] {
             assert_eq!(atoi(text), want, "{text}");
         }

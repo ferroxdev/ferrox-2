@@ -26,6 +26,22 @@ pub const MAPPED_ADDRESS: u16 = 0x0001;
 /// The RFC 5780 `CHANGE-REQUEST` attribute that asks the server to answer from another address.
 pub const CHANGE_REQUEST: u16 = 0x0003;
 
+/// The `MESSAGE-INTEGRITY` attribute, comprehension-required but not decoded here.
+const MESSAGE_INTEGRITY: u16 = 0x0008;
+
+/// The RFC 8489 `MESSAGE-INTEGRITY-SHA256` attribute, comprehension-required and not decoded.
+const MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
+
+/// Whether an attribute is comprehension-required and not one this decoder knows, which RFC 5389
+/// section 7.3.3 makes fatal to the transaction.
+const fn unhandled_required(attribute: u16) -> bool {
+    attribute < 0x8000
+        && !matches!(
+            attribute,
+            XOR_MAPPED_ADDRESS | MAPPED_ADDRESS | MESSAGE_INTEGRITY | MESSAGE_INTEGRITY_SHA256
+        )
+}
+
 /// The RFC 5780 `OTHER-ADDRESS` attribute carrying the alternate server address.
 pub const OTHER_ADDRESS: u16 = 0x802C;
 
@@ -130,6 +146,7 @@ pub fn decode_binding_attributes(
                 mapped_plain = mapped(value, transaction, false);
             }
             OTHER_ADDRESS => other_address = mapped(value, transaction, false),
+            _ if unhandled_required(attribute) => return None,
             _ => {}
         }
         offset += 4 + ((size + 3) & !3);
@@ -162,6 +179,7 @@ pub fn decode_binding_response(
         return None;
     }
     let body = &packet[..HEADER_LEN + length];
+    let mut xor = None;
     let mut plain = None;
     let mut offset = HEADER_LEN;
     while offset + 4 <= body.len() {
@@ -172,16 +190,17 @@ pub fn decode_binding_response(
         };
         match attribute {
             XOR_MAPPED_ADDRESS => {
-                if let Some(address) = mapped(value, transaction, true) {
-                    return Some(address);
+                if xor.is_none() {
+                    xor = mapped(value, transaction, true);
                 }
             }
             MAPPED_ADDRESS if plain.is_none() => plain = mapped(value, transaction, false),
+            _ if unhandled_required(attribute) => return None,
             _ => {}
         }
         offset += 4 + ((size + 3) & !3);
     }
-    plain
+    xor.or(plain)
 }
 
 /// Unmask one mapped or XOR-mapped address value. The port and, for the XOR form, the address ride
@@ -516,6 +535,91 @@ mod tests {
             (counts.allocs, counts.bytes, counts.zeroed),
             (0, 0, 0),
             "4096 exchanges take no heap at all"
+        );
+    }
+
+    fn push_attribute(body: &mut Vec<u8>, attribute: u16, value: &[u8]) {
+        body.extend_from_slice(&attribute.to_be_bytes());
+        body.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        body.extend_from_slice(value);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+    }
+
+    fn frame(transaction: &[u8; TRANSACTION_SIZE], body: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(HEADER_LEN + body.len());
+        packet.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+        packet.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&COOKIE.to_be_bytes());
+        packet.extend_from_slice(transaction);
+        packet.extend_from_slice(body);
+        packet
+    }
+
+    fn xor_value(address: Ipv4Addr, port: u16) -> Vec<u8> {
+        let mut value = vec![0, 0x01];
+        value.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
+        let mut octets = address.octets();
+        for (octet, cookie) in octets.iter_mut().zip(COOKIE.to_be_bytes()) {
+            *octet ^= cookie;
+        }
+        value.extend_from_slice(&octets);
+        value
+    }
+
+    #[test]
+    fn an_unknown_required_attribute_rejects_the_response() {
+        let transaction = [9u8; TRANSACTION_SIZE];
+        let mut body = Vec::new();
+        push_attribute(
+            &mut body,
+            XOR_MAPPED_ADDRESS,
+            &xor_value(Ipv4Addr::new(203, 0, 113, 7), 8000),
+        );
+        push_attribute(&mut body, 0x1234, &[]);
+        let packet = frame(&transaction, &body);
+        assert!(decode_binding_response(&packet, &transaction).is_none());
+        assert!(decode_binding_attributes(&packet, &transaction).is_none());
+    }
+
+    #[test]
+    fn an_unknown_optional_attribute_is_ignored() {
+        let transaction = [9u8; TRANSACTION_SIZE];
+        let mut body = Vec::new();
+        push_attribute(
+            &mut body,
+            XOR_MAPPED_ADDRESS,
+            &xor_value(Ipv4Addr::new(203, 0, 113, 7), 8000),
+        );
+        push_attribute(&mut body, 0x8234, &[]);
+        let packet = frame(&transaction, &body);
+        assert_eq!(
+            decode_binding_response(&packet, &transaction),
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                8000
+            ))
+        );
+    }
+
+    #[test]
+    fn an_sha256_integrity_attribute_is_known() {
+        let transaction = [9u8; TRANSACTION_SIZE];
+        let mut body = Vec::new();
+        push_attribute(
+            &mut body,
+            XOR_MAPPED_ADDRESS,
+            &xor_value(Ipv4Addr::new(203, 0, 113, 7), 8000),
+        );
+        push_attribute(&mut body, MESSAGE_INTEGRITY_SHA256, &[0u8; 32]);
+        let packet = frame(&transaction, &body);
+        assert_eq!(
+            decode_binding_response(&packet, &transaction),
+            Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                8000
+            ))
         );
     }
 }

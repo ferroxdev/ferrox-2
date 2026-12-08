@@ -21,6 +21,11 @@ pub fn fill_exact_from(
     src: &[u8],
     dst: &mut [u8],
 ) -> u64 {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "source and destination must be the same length"
+    );
     let blocks = blocks_for(dst.len());
     assert!(
         blocks <= u64::from(u32::MAX) - u64::from(start_block),
@@ -66,6 +71,11 @@ pub fn fill_exact_with_head_from(
     src: &[u8],
     dst: &mut [u8],
 ) -> u64 {
+    assert_eq!(
+        src.len(),
+        dst.len(),
+        "source and destination must be the same length"
+    );
     let blocks = blocks_for(dst.len() + 64);
     assert!(
         blocks <= u64::from(u32::MAX) - u64::from(start_block),
@@ -300,5 +310,30 @@ mod tests {
             buf, [0u8; 64],
             "the guard must fire before any keystream is written"
         );
+    }
+
+    #[test]
+    fn a_length_mismatch_is_refused_before_writing() {
+        let key = [7u8; 32];
+        let nonce = [9u8; 12];
+        let src = [1u8; 512];
+        let mut dst = [0xAAu8; 513];
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fill_exact_from(&key, &nonce, 0, &src, &mut dst)
+        }));
+        assert!(r.is_err(), "a byte the source lacks must be refused");
+        assert!(dst.iter().all(|&byte| byte == 0xAA), "nothing was written");
+
+        let mut head = [0x55u8; 32];
+        let mut headed = [0xAAu8; 513];
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fill_exact_with_head_from(&key, &nonce, 0, &mut head, &src, &mut headed)
+        }));
+        assert!(r.is_err(), "the headed helper refuses the same mismatch");
+        assert!(
+            headed.iter().all(|&byte| byte == 0xAA),
+            "nothing was written"
+        );
+        assert_eq!(head, [0x55u8; 32], "the head was not touched");
     }
 }

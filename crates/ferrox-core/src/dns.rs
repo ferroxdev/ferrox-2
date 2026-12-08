@@ -182,16 +182,25 @@ fn read_u32(msg: &[u8], at: usize) -> Option<u32> {
 /// The name packed the way the reference's builder packs it: a root one zero
 /// byte, otherwise every label prefixed and a zero byte after the last.
 fn pack_name(out: &mut Vec<u8>, name: &[u8]) -> Option<()> {
+    if name.is_empty() {
+        return None;
+    }
     if name == b"." {
         out.push(0);
         return Some(());
     }
-    for label in name[..name.len() - 1].split(|&byte| byte == b'.') {
+    let labels = name.strip_suffix(b".").unwrap_or(name);
+    if labels.is_empty() {
+        return None;
+    }
+    let mut wire = 1usize;
+    for label in labels.split(|&byte| byte == b'.') {
         let len = label.len();
-        if len > 63 {
+        if len > 63 || len == 0 {
             return None;
         }
-        if len == 0 {
+        wire = wire.checked_add(len + 1)?;
+        if wire > 255 {
             return None;
         }
         out.push(len as u8);
@@ -271,10 +280,11 @@ std::thread_local! {
     static NAME_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The name a rule matches: borrowed when already lowercase, else folded once into the one stack buffer this owns — never once per rule.
+/// The name a rule matches: borrowed when already lowercase, else folded once into the one buffer this owns — never once per rule.
 struct Fold<'q> {
     borrowed: Option<&'q str>,
     folded: Option<([u8; NAME_MAX], usize)>,
+    folded_unicode: Option<String>,
 }
 
 impl<'q> Fold<'q> {
@@ -282,6 +292,7 @@ impl<'q> Fold<'q> {
         let mut fold = Self {
             borrowed: None,
             folded: None,
+            folded_unicode: None,
         };
         let name = question.name();
         let Some(matchable) = name.get(..name.len().saturating_sub(1)) else {
@@ -290,17 +301,25 @@ impl<'q> Fold<'q> {
         let Ok(text) = std::str::from_utf8(matchable) else {
             return fold;
         };
-        if !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        if text.is_ascii() {
+            if !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                fold.borrowed = Some(text);
+                return fold;
+            }
+            #[cfg(test)]
+            NAME_FOLDS.with(|folds| folds.set(folds.get() + 1));
+            let mut bytes = [0u8; NAME_MAX];
+            let lower = &mut bytes[..text.len()];
+            lower.copy_from_slice(text.as_bytes());
+            lower.make_ascii_lowercase();
+            fold.folded = Some((bytes, text.len()));
+            return fold;
+        }
+        if text.chars().all(|c| c.to_lowercase().next() == Some(c)) {
             fold.borrowed = Some(text);
             return fold;
         }
-        #[cfg(test)]
-        NAME_FOLDS.with(|folds| folds.set(folds.get() + 1));
-        let mut bytes = [0u8; NAME_MAX];
-        let lower = &mut bytes[..text.len()];
-        lower.copy_from_slice(text.as_bytes());
-        lower.make_ascii_lowercase();
-        fold.folded = Some((bytes, text.len()));
+        fold.folded_unicode = Some(lower_simply(text));
         fold
     }
 
@@ -308,9 +327,22 @@ impl<'q> Fold<'q> {
         if let Some(text) = self.borrowed {
             return Some(text);
         }
+        if let Some(text) = self.folded_unicode.as_deref() {
+            return Some(text);
+        }
         let (bytes, len) = self.folded.as_ref()?;
         std::str::from_utf8(&bytes[..*len]).ok()
     }
+}
+
+/// Go's `strings.ToLower` maps each rune once; full Unicode lowering can expand one rune into
+/// several (U+0130 becomes `i` plus a combining dot), which the reference never does.
+fn lower_simply(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.extend(c.to_lowercase().take(1));
+    }
+    out
 }
 
 impl Rule {
@@ -337,12 +369,14 @@ impl Rule {
 }
 
 /// What the lane writes for one message: the bytes it answers with, the whole
-/// message forwarded through the tunnel unchanged, or nothing at all.
+/// message forwarded through the tunnel unchanged, nothing at all, or a root
+/// rejection the lane ends the connection on.
 #[derive(Debug)]
 pub enum Step {
     Reply(Vec<u8>),
     Forward,
     Quiet,
+    Reject,
 }
 
 /// The decision the reference's handler makes per query: the rules in order,
@@ -359,11 +393,19 @@ pub fn decide(message: &[u8], rules: &[Rule], lookup: &dyn Fn(&[u8]) -> Resolve)
     };
     let decision = |action, rcode: u16| match action {
         Action::Drop => Step::Quiet,
-        Action::Return => reject(question.id, question.qtype, question.name(), rcode)
-            .map_or(Step::Quiet, Step::Reply),
+        Action::Return => {
+            if question.name() == b"." {
+                Step::Reject
+            } else {
+                reject(question.id, question.qtype, question.name(), rcode)
+                    .map_or(Step::Quiet, Step::Reply)
+            }
+        }
         Action::Hijack => {
             if Action::applies_by_type(question.qtype) {
                 resolve_step(&question, lookup)
+            } else if question.name() == b"." {
+                Step::Reject
             } else {
                 reject(question.id, question.qtype, question.name(), rcode)
                     .map_or(Step::Quiet, Step::Reply)
@@ -422,8 +464,12 @@ pub fn ip_answer(
         28 => 16,
         _ => 4,
     };
-    let mut out =
-        Vec::with_capacity(HEADER + question.name().len() + 6 + records.len() * (16 + width));
+    let capacity = HEADER
+        .saturating_add(question.name().len())
+        .saturating_add(6)
+        .saturating_add(records.len().saturating_mul(16 + width))
+        .min(MESSAGE_MAX + 1);
+    let mut out = Vec::with_capacity(capacity);
     write_header(&mut out, question.id, rcode, 1, 0);
     pack_name(&mut out, question.name())?;
     out.extend_from_slice(&question.qtype.to_be_bytes());
@@ -431,9 +477,28 @@ pub fn ip_answer(
     let pointer = packed_answer_name(question.name());
     let mut answers = 0usize;
     for ip in records {
-        if ip.len() != width {
+        let mapped_v4;
+        let mapped_v6;
+        let ip: &[u8] = if ip.len() == width {
+            ip
+        } else if width == 4 && ip.len() == 16 {
+            let Ok(raw) = <[u8; 16]>::try_from(ip.as_slice()) else {
+                continue;
+            };
+            let Some(v4) = std::net::Ipv6Addr::from(raw).to_ipv4_mapped() else {
+                continue;
+            };
+            mapped_v4 = v4.octets();
+            &mapped_v4
+        } else if width == 16 && ip.len() == 4 {
+            let Ok(raw) = <[u8; 4]>::try_from(ip.as_slice()) else {
+                continue;
+            };
+            mapped_v6 = std::net::Ipv4Addr::from(raw).to_ipv6_mapped().octets();
+            &mapped_v6
+        } else {
             continue;
-        }
+        };
         out.extend_from_slice(pointer);
         out.extend_from_slice(&question.qtype.to_be_bytes());
         out.extend_from_slice(&1u16.to_be_bytes());
@@ -441,9 +506,12 @@ pub fn ip_answer(
         out.extend_from_slice(&(ip.len() as u16).to_be_bytes());
         out.extend_from_slice(ip);
         answers += 1;
+        if out.len() > MESSAGE_MAX {
+            return None;
+        }
     }
     // The answer count is patched once the records are packed, so the list is walked once instead of counted and then packed.
-    out[6..8].copy_from_slice(&(answers as u16).to_be_bytes());
+    out[6..8].copy_from_slice(&u16::try_from(answers).ok()?.to_be_bytes());
     Some(out)
 }
 
@@ -655,7 +723,7 @@ mod tests {
         match decision {
             Step::Reply(reply) => frame(&reply, case.tcp),
             Step::Forward => frame(&case.feed, case.tcp),
-            Step::Quiet => Vec::new(),
+            Step::Quiet | Step::Reject => Vec::new(),
         }
     }
 
@@ -886,6 +954,152 @@ mod tests {
             "one fold for three domain rules"
         );
     }
+    #[test]
+    fn an_undotted_name_packs_every_label() {
+        let mut dotted = Vec::new();
+        pack_name(&mut dotted, b"example.com.").expect("packs the fqdn");
+        let mut plain = Vec::new();
+        pack_name(&mut plain, b"example.com").expect("packs the name");
+        assert_eq!(dotted, plain, "the missing trailing dot changes nothing");
+    }
+
+    #[test]
+    fn an_empty_name_is_refused() {
+        assert!(pack_name(&mut Vec::new(), b"").is_none());
+    }
+
+    #[test]
+    fn a_name_over_255_wire_bytes_is_refused() {
+        let mut name = vec![b'a'; 63];
+        for _ in 0..3 {
+            name.push(b'.');
+            name.extend(std::iter::repeat_n(b'a', 63));
+        }
+        name.push(b'.');
+        assert!(pack_name(&mut Vec::new(), &name).is_none());
+    }
+
+    #[test]
+    fn padding_past_the_opt_length_is_refused() {
+        let too_long = Edns {
+            client_ip: None,
+            padding: 65_532,
+        };
+        assert!(build_query(1, b"example.com.", 1, Some(too_long)).is_none());
+        let fits = Edns {
+            client_ip: None,
+            padding: 65_531,
+        };
+        assert!(build_query(1, b"example.com.", 1, Some(fits)).is_some());
+    }
+
+    fn long_wire_name() -> Vec<u8> {
+        let mut msg = Vec::new();
+        for _ in 0..4 {
+            msg.push(63);
+            msg.extend(std::iter::repeat_n(b'a', 63));
+        }
+        msg.push(0);
+        msg
+    }
+
+    #[test]
+    fn an_owner_name_over_255_wire_bytes_is_refused() {
+        let msg = long_wire_name();
+        let mut at = 0;
+        assert!(read_wire_name(&msg, &mut at).is_none());
+        let mut at = 0;
+        assert!(skip_wire_name(&msg, &mut at).is_none());
+    }
+
+    #[test]
+    fn a_mapped_ipv6_address_becomes_an_a_record() {
+        let question = parse_query(&query(1, "example.com.", 1)).expect("parses");
+        let v4 = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        let mapped = v4.to_ipv6_mapped().octets().to_vec();
+        let answer = ip_answer(&question, 0, 60, &[mapped]).expect("answers");
+        assert_eq!(u16::from_be_bytes([answer[6], answer[7]]), 1);
+        assert!(answer.ends_with(&v4.octets()));
+
+        let native = std::net::Ipv6Addr::LOCALHOST.octets().to_vec();
+        let skipped = ip_answer(&question, 0, 60, &[native]).expect("answers");
+        assert_eq!(u16::from_be_bytes([skipped[6], skipped[7]]), 0);
+
+        let aaaa = parse_query(&query(1, "example.com.", 28)).expect("parses");
+        let widened = ip_answer(&aaaa, 0, 60, &[v4.octets().to_vec()]).expect("answers");
+        assert_eq!(u16::from_be_bytes([widened[6], widened[7]]), 1);
+        assert!(widened.ends_with(&v4.to_ipv6_mapped().octets()));
+    }
+
+    #[test]
+    fn a_reply_over_the_message_cap_is_refused() {
+        let question = parse_query(&query(1, "example.com.", 1)).expect("parses");
+        let too_many = vec![vec![192, 0, 2, 1]; 512];
+        assert!(ip_answer(&question, 0, 60, &too_many).is_none());
+        let fits = vec![vec![192, 0, 2, 1]; 8];
+        let answer = ip_answer(&question, 0, 60, &fits).expect("answers");
+        assert!(answer.len() <= MESSAGE_MAX);
+    }
+
+    #[test]
+    fn a_rejected_root_query_ends_the_lane() {
+        let message = query(1, ".", 1);
+        let rules = vec![Rule {
+            qtypes: Vec::new(),
+            domains: None,
+            action: Action::Return,
+            rcode: 0,
+        }];
+        assert!(matches!(
+            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            Step::Reject
+        ));
+    }
+
+    #[test]
+    fn a_hijacked_root_query_of_another_type_ends_the_lane() {
+        let message = query(1, ".", 15);
+        let rules = vec![Rule {
+            qtypes: Vec::new(),
+            domains: None,
+            action: Action::Hijack,
+            rcode: 0,
+        }];
+        assert!(matches!(
+            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            Step::Reject
+        ));
+    }
+
+    #[test]
+    fn a_non_ascii_name_is_folded_before_matching() {
+        let message = query(1, "É.example.", 1);
+        let rules = vec![Rule {
+            qtypes: Vec::new(),
+            domains: Some(Matcher::new(|name: &str| name == "é.example")),
+            action: Action::Direct,
+            rcode: 0,
+        }];
+        assert!(matches!(
+            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            Step::Forward
+        ));
+    }
+
+    #[test]
+    fn a_dotted_capital_i_lowers_the_way_go_does() {
+        let message = query(1, "İ.example.", 1);
+        let rules = vec![Rule {
+            qtypes: Vec::new(),
+            domains: Some(Matcher::new(|name: &str| name == "i.example")),
+            action: Action::Direct,
+            rcode: 0,
+        }];
+        assert!(matches!(
+            decide(&message, &rules, &|_| Resolve::AnsweredEmpty),
+            Step::Forward
+        ));
+    }
 }
 
 /// The EDNS0 settings a query carries: the client subnet the reference puts in
@@ -905,17 +1119,18 @@ impl Edns {
     }
 
     /// The OPT option bytes this carries: one ECS option (a 4-byte header plus the 3- or 12-byte mask) and/or one padding option (a 4-byte header plus its pad).
-    fn rdata_len(&self) -> usize {
-        let ecs = match self.client_ip {
+    fn rdata_len(&self) -> Option<usize> {
+        let ecs: usize = match self.client_ip {
             Some(std::net::IpAddr::V4(_)) => 8 + 3,
             Some(std::net::IpAddr::V6(_)) => 8 + 12,
             None => 0,
         };
-        ecs + if self.padding == 0 {
+        let padding = if self.padding == 0 {
             0
         } else {
-            4 + self.padding
-        }
+            4usize.checked_add(self.padding)?
+        };
+        ecs.checked_add(padding)
     }
 }
 
@@ -925,13 +1140,25 @@ impl Edns {
 /// DNSSEC-OK bit is set. The name is the FQDN form the reference's `Fqdn` keeps, trailing
 /// dot included, so `pack_name` drops the final dot as the reference does.
 pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Option<Vec<u8>> {
-    if name.is_empty() {
+    if name.is_empty() || name.len() > 255 {
         return None;
     }
-    let opt_len = edns
-        .filter(Edns::is_some)
-        .map_or(0, |edns| 11 + edns.rdata_len());
-    let mut out = Vec::with_capacity(HEADER + name.len() + 16 + opt_len);
+    let opt = edns.filter(Edns::is_some);
+    let opt_len = match opt {
+        Some(edns) => {
+            let body = edns.rdata_len()?;
+            if body > usize::from(u16::MAX) {
+                return None;
+            }
+            11usize.checked_add(body)?
+        }
+        None => 0,
+    };
+    let capacity = HEADER
+        .checked_add(name.len())?
+        .checked_add(16)?
+        .checked_add(opt_len)?;
+    let mut out = Vec::with_capacity(capacity);
     let mut head = [0u8; HEADER];
     head[..2].copy_from_slice(&id.to_be_bytes());
     head[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
@@ -940,11 +1167,11 @@ pub fn build_query(id: u16, name: &[u8], qtype: u16, edns: Option<Edns>) -> Opti
     pack_name(&mut out, name)?;
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
-    let Some(edns) = edns.filter(Edns::is_some) else {
+    let Some(edns) = opt else {
         return Some(out);
     };
     // The capacity above already covers the answer and its options, so the query is one allocation.
-    let body_len = edns.rdata_len();
+    let body_len = edns.rdata_len()?;
     out[10..12].copy_from_slice(&1u16.to_be_bytes());
     out.push(0);
     out.extend_from_slice(&41u16.to_be_bytes());
@@ -1048,6 +1275,7 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
     let mut cursor = next;
     let mut after = None;
     let mut pointers = 0u32;
+    let mut wire = 1usize;
     loop {
         let start = *msg.get(cursor)?;
         if start & POINTER_HIGH == POINTER_HIGH {
@@ -1076,6 +1304,10 @@ fn skip_wire_name(msg: &[u8], at: &mut usize) -> Option<()> {
         if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
             return None;
         }
+        wire = wire.checked_add(span + 1)?;
+        if wire > 255 {
+            return None;
+        }
         cursor = end;
     }
 }
@@ -1086,6 +1318,7 @@ fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
     let mut cursor = *at;
     let mut after = None;
     let mut pointers = 0u32;
+    let mut wire = 1usize;
     loop {
         let start = *msg.get(cursor)?;
         if start & POINTER_HIGH == POINTER_HIGH {
@@ -1112,6 +1345,10 @@ fn read_wire_name(msg: &[u8], at: &mut usize) -> Option<String> {
         }
         let end = cursor.checked_add(span + 1)?;
         if end > msg.len() || msg[cursor + 1..end].contains(&b'.') {
+            return None;
+        }
+        wire = wire.checked_add(span + 1)?;
+        if wire > 255 {
             return None;
         }
         if !name.is_empty() {
