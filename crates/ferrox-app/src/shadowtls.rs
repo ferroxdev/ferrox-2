@@ -480,7 +480,7 @@ impl Read for Reader {
                     let take = buf.len().min(frame.len() - 5);
                     buf[..take].copy_from_slice(&frame[5..5 + take]);
                     if take < frame.len() - 5 {
-                        self.pending = frame[5 + take..].to_vec();
+                        stash(&mut self.pending, &frame[5 + take..]);
                         self.at = 0;
                     }
                     return Ok(take);
@@ -525,7 +525,7 @@ impl Read for Reader {
                             let take = buf.len().min(frame.len() - 9);
                             buf[..take].copy_from_slice(&frame[9..9 + take]);
                             if take < frame.len() - 9 {
-                                self.pending = frame[9 + take..].to_vec();
+                                stash(&mut self.pending, &frame[9 + take..]);
                                 self.at = 0;
                             }
                             return Ok(take);
@@ -542,6 +542,11 @@ impl Read for Reader {
             }
         }
     }
+}
+
+fn stash(pending: &mut Vec<u8>, data: &[u8]) {
+    pending.clear();
+    pending.extend_from_slice(data);
 }
 
 struct Writer {
@@ -2855,5 +2860,47 @@ mod math_order3_cost {
         let mut old = fast.clone();
         assert_eq!(xor_fast(&mut fast, &mask, 4), xor_old(&mut old, &mask, 4));
         assert_eq!(fast, old);
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::stash;
+
+    fn old_stash(pending: &mut Vec<u8>, data: &[u8]) {
+        *pending = data.to_vec();
+    }
+
+    #[inline(never)]
+    fn stash_old(data: &[u8], rounds: usize) -> usize {
+        let mut pending = Vec::with_capacity(512);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            old_stash(&mut pending, std::hint::black_box(data));
+            total = total.wrapping_add(pending.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn stash_fast(data: &[u8], rounds: usize) -> usize {
+        let mut pending = Vec::with_capacity(512);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            stash(&mut pending, std::hint::black_box(data));
+            total = total.wrapping_add(pending.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_partial_record_reuses_its_staging_vector() {
+        let data = vec![0xa5u8; 777];
+        let mut old = Vec::with_capacity(1024);
+        let mut fast = Vec::with_capacity(1024);
+        old_stash(&mut old, &data);
+        stash(&mut fast, &data);
+        assert_eq!(fast, old);
+        assert_eq!(stash_fast(&data, 64), stash_old(&data, 64));
     }
 }

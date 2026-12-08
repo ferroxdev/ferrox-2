@@ -308,7 +308,7 @@ impl Shared {
         let mut id = [0u8; 8];
         id.copy_from_slice(&decoded[..8]);
         let client = ClientId::from_raw(id);
-        let resp = Resp::new(message.clone(), Arc::clone(&domain), edns0);
+        let resp = Resp::new(&message, Arc::clone(&domain), edns0);
         if !self.push_rec(Rec { resp, client, addr }) {
             message.header.set_response(true);
             message.header.set_authoritative(true);

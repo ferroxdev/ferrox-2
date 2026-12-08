@@ -32,6 +32,7 @@ fn decoded_len(n: usize) -> usize {
     n / 8 * 5 + n % 8 * 5 / 8
 }
 
+#[cfg(test)]
 fn base32_encode(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(encoded_len(data.len()));
     let mut buffer: u32 = 0;
@@ -290,13 +291,32 @@ impl Domain {
     }
 
     pub fn encode(&self, data: &[u8]) -> Option<Name> {
-        let encoded = base32_encode(data);
-        let mut out =
-            Vec::with_capacity(encoded.len() + encoded.len() / self.label_limit.max(1) + 64);
-        for chunk in encoded.chunks(self.label_limit.max(1)) {
-            for byte in chunk {
-                out.push(byte.to_ascii_lowercase());
+        let label = self.label_limit.max(1);
+        let encoded = encoded_len(data.len());
+        let mut out = Vec::with_capacity(encoded + encoded / label + self.name.data_len() + 2);
+        let mut buffer: u32 = 0;
+        let mut bits = 0u32;
+        let mut written = 0usize;
+        for &byte in data {
+            buffer = (buffer << 8) | u32::from(byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPHABET[((buffer >> bits) & 31) as usize].to_ascii_lowercase());
+                written += 1;
+                if written.is_multiple_of(label) {
+                    out.push(b'.');
+                }
             }
+        }
+        if bits > 0 {
+            out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize].to_ascii_lowercase());
+            written += 1;
+            if written.is_multiple_of(label) {
+                out.push(b'.');
+            }
+        }
+        if written > 0 && !written.is_multiple_of(label) {
             out.push(b'.');
         }
         out.extend_from_slice(self.name.data());
@@ -471,6 +491,73 @@ mod math_order5_cost {
         assert_eq!(
             decode_fast(&domain, &mut [0u8; 255], &name, 64),
             decode_old(&domain, &mut [0u8; 255], &name, 64)
+        );
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::*;
+
+    fn old_encode(domain: &Domain, data: &[u8]) -> Option<Name> {
+        let encoded = base32_encode(data);
+        let mut out =
+            Vec::with_capacity(encoded.len() + encoded.len() / domain.label_limit.max(1) + 64);
+        for chunk in encoded.chunks(domain.label_limit.max(1)) {
+            for byte in chunk {
+                out.push(byte.to_ascii_lowercase());
+            }
+            out.push(b'.');
+        }
+        out.extend_from_slice(domain.name.data());
+        if out.len() > 254 {
+            return None;
+        }
+        Some(Name::from_wire_presentation(out))
+    }
+
+    #[inline(never)]
+    fn encode_old(domain: &Domain, data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_encode(domain, std::hint::black_box(data))
+                    .as_ref()
+                    .map_or(0, Name::data_len),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn encode_fast(domain: &Domain, data: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                domain
+                    .encode(std::hint::black_box(data))
+                    .as_ref()
+                    .map_or(0, Name::data_len),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_xdns_name_encodes_into_the_caller() {
+        let domain = Domain::new("example.com", 255, 63, &[TYPE_TXT], 0).expect("domain");
+        for len in [0usize, 1, 7, 8, 31, 32, 64, 255] {
+            let data: Vec<u8> = (0..len).map(|index| (index * 37 + 64) as u8).collect();
+            assert_eq!(
+                domain.encode(&data).as_ref().map(Name::data),
+                old_encode(&domain, &data).as_ref().map(Name::data),
+                "{len}"
+            );
+        }
+        let data: Vec<u8> = (0..64).map(|index| (index * 37 + 64) as u8).collect();
+        assert_eq!(
+            encode_fast(&domain, &data, 64),
+            encode_old(&domain, &data, 64)
         );
     }
 }

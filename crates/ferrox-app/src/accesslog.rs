@@ -386,10 +386,6 @@ pub(crate) fn record(
     if sink_slot().is_none() {
         return;
     }
-    let source = source.map_or_else(
-        || "unknown".to_owned(),
-        |source| address(source, mask4, mask6),
-    );
     let masked_destination = if mask4 < 32 || mask6 != 128 {
         destination
             .to_string()
@@ -399,9 +395,9 @@ pub(crate) fn record(
     } else {
         None
     };
-    let mut line = String::with_capacity(64 + source.len());
+    let mut line = String::with_capacity(64 + 45);
     line.push_str("from ");
-    line.push_str(&source);
+    push_source(&mut line, source, mask4, mask6);
     line.push(' ');
     line.push_str(if accepted { "accepted " } else { "rejected " });
     if let Some(destination) = masked_destination {
@@ -633,6 +629,13 @@ fn address(address: SocketAddr, mask4: u8, mask6: i64) -> String {
     let mut out = String::with_capacity(45);
     push_address(&mut out, address, mask4, mask6);
     out
+}
+
+fn push_source(out: &mut String, source: Option<SocketAddr>, mask4: u8, mask6: i64) {
+    match source {
+        Some(source) => push_address(out, source, mask4, mask6),
+        None => out.push_str("unknown"),
+    }
 }
 
 fn push_address(out: &mut String, address: SocketAddr, mask4: u8, mask6: i64) {
@@ -1729,5 +1732,64 @@ mod braced_cost {
         super::push_escaped_codepoints(&mut fast, value);
         old_codepoints(&mut old, value);
         assert_eq!(fast, old);
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::{address, push_source};
+    use std::net::SocketAddr;
+
+    #[inline(never)]
+    fn source_old(source: Option<SocketAddr>, mask4: u8, mask6: i64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let source = std::hint::black_box(source);
+            let text = source.map_or_else(
+                || "unknown".to_owned(),
+                |source| address(source, mask4, mask6),
+            );
+            let mut out = String::with_capacity(64 + text.len());
+            out.push_str("from ");
+            out.push_str(&text);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn source_fast(source: Option<SocketAddr>, mask4: u8, mask6: i64, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut out = String::with_capacity(64 + 45);
+            out.push_str("from ");
+            push_source(&mut out, std::hint::black_box(source), mask4, mask6);
+            total = total.wrapping_add(out.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_access_source_costs_no_staging_string() {
+        for source in [
+            Some("192.0.2.10:1234".parse().expect("address")),
+            Some("[2001:db8::1]:443".parse().expect("address")),
+            None,
+        ] {
+            let mut old = String::from("from ");
+            if let Some(source) = source {
+                old.push_str(&address(source, 24, 48));
+            } else {
+                old.push_str("unknown");
+            }
+            let mut fast = String::from("from ");
+            push_source(&mut fast, source, 24, 48);
+            assert_eq!(fast, old);
+        }
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("address");
+        assert_eq!(
+            source_fast(Some(source), 24, 48, 64),
+            source_old(Some(source), 24, 48, 64)
+        );
     }
 }

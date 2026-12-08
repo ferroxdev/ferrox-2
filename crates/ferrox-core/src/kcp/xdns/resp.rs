@@ -6,24 +6,26 @@ use std::sync::Arc;
 
 use super::Domain;
 use super::dns::{
-    CLASS_INET, Header, Message, Name, RData, Resource, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_OPT,
-    TYPE_TXT,
+    CLASS_INET, Header, Message, Name, Question, RData, Resource, TYPE_A, TYPE_AAAA, TYPE_CNAME,
+    TYPE_OPT, TYPE_TXT,
 };
 
 const OPT_SIZE: i64 = 1 + 2 + 2 + 4 + 2;
 
 pub(super) struct Resp {
-    msg: Message,
+    id: u16,
+    question: Option<Question>,
     domain: Arc<Domain>,
     edns0: u16,
     cap: i64,
 }
 
 impl Resp {
-    pub(super) fn new(msg: Message, domain: Arc<Domain>, edns0: u16) -> Self {
+    pub(super) fn new(msg: &Message, domain: Arc<Domain>, edns0: u16) -> Self {
         if msg.header.response() {
             return Self {
-                msg,
+                id: msg.header.id,
+                question: msg.questions.first().cloned(),
                 domain,
                 edns0,
                 cap: 0,
@@ -62,7 +64,8 @@ impl Resp {
             _ => 0,
         };
         Self {
-            msg,
+            id: msg.header.id,
+            question: msg.questions.first().cloned(),
             domain,
             edns0,
             cap,
@@ -75,12 +78,12 @@ impl Resp {
 
     #[allow(clippy::too_many_lines)]
     pub(super) fn encode(&self, data: &[u8]) -> Vec<u8> {
-        let Some(question) = self.msg.questions.first().cloned() else {
+        let Some(question) = self.question.clone() else {
             return Vec::new();
         };
         let mut answer = Message {
             header: Header {
-                id: self.msg.header.id,
+                id: self.id,
                 bits: Header::QR | Header::AA,
             },
             questions: vec![question.clone()],
@@ -267,4 +270,77 @@ fn fragments(len: usize, first: usize, step: usize) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::super::dns::{
+        CLASS_INET, Header, Message, Name, Question, RData, Resource, TYPE_A, TYPE_TXT,
+    };
+    use super::{Domain, Resp};
+    use std::sync::Arc;
+
+    fn message() -> Message {
+        let name = Name::from_ascii("example.com").expect("name");
+        let resource = |index: u8| Resource {
+            name: name.clone(),
+            rtype: TYPE_A,
+            class: CLASS_INET,
+            ttl: 60,
+            rdata: RData::Txt(vec![vec![index; 16]]),
+        };
+        Message {
+            header: Header {
+                id: 0x1234,
+                bits: Header::RD,
+            },
+            questions: vec![
+                Question {
+                    name: name.clone(),
+                    qtype: TYPE_TXT,
+                    qclass: CLASS_INET,
+                },
+                Question {
+                    name,
+                    qtype: TYPE_A,
+                    qclass: CLASS_INET,
+                },
+            ],
+            answers: (0..4).map(resource).collect(),
+            authorities: (4..6).map(resource).collect(),
+            additionals: (6..8).map(resource).collect(),
+        }
+    }
+
+    #[inline(never)]
+    fn resp_old(msg: &Message, domain: &Arc<Domain>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let cloned = std::hint::black_box(msg).clone();
+            let resp = Resp::new(&cloned, Arc::clone(domain), 1232);
+            total = total.wrapping_add(resp.encode(std::hint::black_box(b"payload")).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn resp_fast(msg: &Message, domain: &Arc<Domain>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let resp = Resp::new(std::hint::black_box(msg), Arc::clone(domain), 1232);
+            total = total.wrapping_add(resp.encode(std::hint::black_box(b"payload")).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_response_clones_only_the_question_it_answers() {
+        let domain = Arc::new(Domain::new("example.com", 255, 63, &[TYPE_TXT], 0).expect("domain"));
+        let msg = message();
+        let cloned = msg.clone();
+        let old = Resp::new(&cloned, Arc::clone(&domain), 1232).encode(b"payload");
+        let fast = Resp::new(&msg, Arc::clone(&domain), 1232).encode(b"payload");
+        assert_eq!(fast, old);
+        assert_eq!(resp_fast(&msg, &domain, 64), resp_old(&msg, &domain, 64));
+    }
 }

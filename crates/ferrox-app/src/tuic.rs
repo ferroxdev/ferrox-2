@@ -533,12 +533,8 @@ impl TuicOut {
         let Some(lane) = self.lane() else {
             return;
         };
-        let (host, port): (Cow<'_, str>, u16) = match target {
-            Destination::Name(host, port) => (Cow::Borrowed(host.as_str()), *port),
-            Destination::Address(address) => (Cow::Owned(address.ip().to_string()), address.port()),
-        };
-        let mut header = Vec::with_capacity(host.len() + 5);
-        if wire::encode_connect(host.as_ref(), port, &mut header).is_err() {
+        let mut header = Vec::new();
+        if !encode_destination(target, &mut header) {
             return;
         }
         let single = self.lanes.lock().map_or(true, |lanes| {
@@ -719,6 +715,13 @@ impl TuicOut {
             flush_pending(&mut conn, &lane.sock, &mut pending, &lane.next_uni);
         }
     }
+}
+
+fn encode_destination(destination: &Destination, out: &mut Vec<u8>) -> bool {
+    let Some((address, port)) = destination_wire(destination) else {
+        return false;
+    };
+    wire::encode_connect_address(address, port, out).is_ok()
 }
 
 fn destination_wire(destination: &Destination) -> Option<(wire::Address<'_>, u16)> {
@@ -4051,5 +4054,62 @@ mod uuid_cost {
         assert_eq!(super::uuid_bytes(text), old_uuid(text));
         let dashed = "00112233-4455-6677-8899-aabbccddeeff";
         assert_eq!(super::uuid_bytes(dashed), old_uuid(dashed));
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::{Destination, encode_destination};
+    use ferrox_core::tuic as wire;
+    use std::borrow::Cow;
+
+    fn old_header(target: &Destination, out: &mut Vec<u8>) -> bool {
+        let (host, port): (Cow<'_, str>, u16) = match target {
+            Destination::Name(host, port) => (Cow::Borrowed(host.as_str()), *port),
+            Destination::Address(address) => (Cow::Owned(address.ip().to_string()), address.port()),
+        };
+        out.clear();
+        wire::encode_connect(host.as_ref(), port, out).is_ok()
+    }
+
+    #[inline(never)]
+    fn header_old(target: &Destination, rounds: usize) -> usize {
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let ok = old_header(std::hint::black_box(target), &mut out);
+            total = total.wrapping_add(out.len() + usize::from(ok));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn header_fast(target: &Destination, rounds: usize) -> usize {
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            out.clear();
+            let ok = encode_destination(std::hint::black_box(target), &mut out);
+            total = total.wrapping_add(out.len() + usize::from(ok));
+        }
+        total
+    }
+
+    #[test]
+    fn the_connect_address_skips_the_display_round_trip() {
+        for target in [
+            Destination::Name("example.test".to_owned(), 443),
+            Destination::Address("192.0.2.10:443".parse().expect("address")),
+            Destination::Address("[2001:db8::1]:443".parse().expect("address")),
+        ] {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            assert_eq!(
+                old_header(&target, &mut old),
+                encode_destination(&target, &mut new)
+            );
+            assert_eq!(old, new);
+            assert_eq!(header_fast(&target, 64), header_old(&target, 64));
+        }
     }
 }

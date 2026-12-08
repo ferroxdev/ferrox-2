@@ -88,12 +88,12 @@ impl Padding {
         let md5 = format!("{:x}", md5::compute(raw));
         let mut records = BTreeMap::new();
         for (key, value) in &scheme {
+            if !canonical_key(key) {
+                continue;
+            }
             let Ok(packet) = key.parse::<u32>() else {
                 continue;
             };
-            if packet.to_string() != *key {
-                continue;
-            }
             let mut steps = Vec::new();
             for item in value.split(',') {
                 if item == "c" {
@@ -2189,6 +2189,12 @@ fn padding_scheme(node: &Json) -> Option<String> {
     })
 }
 
+fn canonical_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|byte| byte.is_ascii_digit())
+        && (key.len() == 1 || key.as_bytes()[0] != b'0')
+}
+
 fn parse_settings(payload: &[u8]) -> BTreeMap<String, String> {
     let mut parsed = BTreeMap::new();
     let text = String::from_utf8_lossy(payload);
@@ -3502,5 +3508,60 @@ mod tests {
         assert_eq!(previous_spent, new_spent);
         let old_spent = settings_bytes_old(2, Some("ferrox"), Some("abc"), 4096);
         assert_eq!(old_spent, new_spent);
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::canonical_key;
+
+    fn old_key(key: &str) -> bool {
+        let Ok(packet) = key.parse::<u32>() else {
+            return false;
+        };
+        packet.to_string() == key
+    }
+
+    fn fast_key(key: &str) -> bool {
+        canonical_key(key) && key.parse::<u32>().is_ok()
+    }
+
+    #[inline(never)]
+    fn key_old(key: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(old_key(std::hint::black_box(key)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_fast(key: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += usize::from(fast_key(std::hint::black_box(key)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_padding_key_costs_no_spelling() {
+        for key in [
+            "0",
+            "1",
+            "42",
+            "4294967295",
+            "00",
+            "01",
+            "+1",
+            "-1",
+            "",
+            " 1",
+            "1 ",
+            "4294967296",
+        ] {
+            assert_eq!(fast_key(key), old_key(key), "{key:?}");
+        }
+        assert_eq!(key_fast("5001000", 64), key_old("5001000", 64));
     }
 }
