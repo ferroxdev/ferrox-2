@@ -256,11 +256,10 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.ferrox.client</string>
-<key>ProgramArguments</key><array><string>{}</string><string>--minimized</string></array>
+<key>ProgramArguments</key><array><string>{escaped}</string><string>--minimized</string></array>
 <key>RunAtLoad</key><true/>
 </dict></plist>
-"#,
-            escaped
+"#
         );
         fs::write(&path, plist).map_err(|error| format!("{}: {error}", path.display()))
     }
