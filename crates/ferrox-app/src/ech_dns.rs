@@ -1,5 +1,7 @@
 use crate::sockopt::SocketOptions;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,10 @@ enum Answer {
 
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
+thread_local! {
+    static CACHE_KEY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
 pub(crate) fn resolve(
     text: &str,
     server_name: &str,
@@ -30,14 +36,10 @@ pub(crate) fn resolve(
         return ferrox_core::tls::normalize_ech_config_list(bytes);
     }
     let (name, server) = split(text, server_name)?;
-    let key = match options {
-        Some(options) => format!("{server}|{name}|{}", options.cache_key()),
-        None => format!("{server}|{name}"),
-    };
     let cache = CACHE.get_or_init(Default::default);
     let stale = {
         let kept = cache.lock().map_err(|_| "ech: cache poisoned")?;
-        kept.get(&key).cloned()
+        with_cache_key(server, &name, options, |key| kept.get(key).cloned())
     };
     if let Some((expires, bytes)) = &stale
         && *expires > Instant::now()
@@ -51,7 +53,9 @@ pub(crate) fn resolve(
         Ok((bytes, ttl)) => {
             let expires = Instant::now() + Duration::from_secs(u64::from(ttl.max(1)));
             let mut kept = cache.lock().map_err(|_| "ech: cache poisoned")?;
-            cache_store(&mut kept, key, expires, bytes.clone());
+            with_cache_key(server, &name, options, |key| {
+                cache_store(&mut kept, key.to_owned(), expires, bytes.clone());
+            });
             Ok(bytes)
         }
         Err(why) => stale
@@ -63,6 +67,25 @@ pub(crate) fn resolve(
             .map(|(_, bytes)| bytes)
             .ok_or_else(|| format!("ech: {why}")),
     }
+}
+
+fn with_cache_key<R>(
+    server: &str,
+    name: &str,
+    options: Option<&SocketOptions>,
+    use_key: impl FnOnce(&str) -> R,
+) -> R {
+    CACHE_KEY.with_borrow_mut(|key| {
+        key.clear();
+        key.push_str(server);
+        key.push('|');
+        key.push_str(name);
+        if let Some(options) = options {
+            key.push('|');
+            let _ = write!(key, "{options:?}");
+        }
+        use_key(key)
+    })
 }
 
 /// How long past expiry a refresh failure may still serve the stale config: bounded, so suppressing the DNS endpoint cannot pin a rotated-out key forever.
@@ -757,5 +780,80 @@ mod tests {
         assert_eq!(ech, [9, 8, 7]);
         assert_eq!(ttl, 300);
         assert!(worker.join().unwrap() > 2);
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::{SocketOptions, with_cache_key};
+
+    fn old_key(server: &str, name: &str, options: Option<&SocketOptions>) -> String {
+        match options {
+            Some(options) => format!("{server}|{name}|{}", options.cache_key()),
+            None => format!("{server}|{name}"),
+        }
+    }
+
+    #[inline(never)]
+    fn key_old(server: &str, name: &str, options: Option<&SocketOptions>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_key(
+                    std::hint::black_box(server),
+                    std::hint::black_box(name),
+                    std::hint::black_box(options),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn key_fast(server: &str, name: &str, options: Option<&SocketOptions>, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(with_cache_key(
+                std::hint::black_box(server),
+                std::hint::black_box(name),
+                std::hint::black_box(options),
+                str::len,
+            ));
+        }
+        total
+    }
+
+    #[test]
+    fn the_ech_cache_key_reuses_one_buffer() {
+        let settings =
+            crate::json::parse(r#"{"domainStrategy":"useipv4","tcpFastOpen":false}"#).unwrap();
+        let options = crate::sockopt::parse(Some(&settings)).unwrap();
+        let default = SocketOptions::default();
+        for options in [None, Some(&default), options.as_ref()] {
+            assert_eq!(
+                with_cache_key(
+                    "https://192.0.2.53/dns-query",
+                    "example.test",
+                    options,
+                    str::to_owned,
+                ),
+                old_key("https://192.0.2.53/dns-query", "example.test", options)
+            );
+        }
+        assert_eq!(
+            key_fast(
+                "https://192.0.2.53/dns-query",
+                "example.test",
+                options.as_ref(),
+                64
+            ),
+            key_old(
+                "https://192.0.2.53/dns-query",
+                "example.test",
+                options.as_ref(),
+                64
+            )
+        );
     }
 }

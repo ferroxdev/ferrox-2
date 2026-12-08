@@ -562,12 +562,11 @@ fn run_transforms<'a>(
     transforms: &[Transform],
     mut value: std::borrow::Cow<'a, [u8]>,
 ) -> io::Result<std::borrow::Cow<'a, [u8]>> {
-    let mut replacement = Vec::new();
     for transform in transforms {
         if !transform.find.is_match(value.as_ref()) {
             continue;
         }
-        replacement.clear();
+        let mut replacement = Vec::new();
         let mut work = 0;
         generate(&transform.replacement, &mut replacement, &mut work).map_err(|why| {
             io::Error::new(
@@ -3103,84 +3102,6 @@ mod literal_cost {
         assert_eq!(
             expand_fast(replacement, &captures, 4),
             expand_old(replacement, &captures, 4)
-        );
-    }
-}
-
-#[cfg(test)]
-mod math_order6_cost {
-    use super::{Node, Transform, generate, replace_bounded, run_transforms};
-    use std::borrow::Cow;
-    use std::io;
-
-    fn old_transforms<'a>(
-        transforms: &[Transform],
-        mut value: Cow<'a, [u8]>,
-    ) -> io::Result<Cow<'a, [u8]>> {
-        for transform in transforms {
-            if !transform.find.is_match(value.as_ref()) {
-                continue;
-            }
-            let mut replacement = Vec::new();
-            let mut work = 0;
-            generate(&transform.replacement, &mut replacement, &mut work)
-                .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
-            value = Cow::Owned(replace_bounded(
-                &transform.find,
-                &replacement,
-                value.as_ref(),
-            )?);
-        }
-        Ok(value)
-    }
-
-    fn transforms() -> Vec<Transform> {
-        ["a", "b"]
-            .into_iter()
-            .map(|find| Transform {
-                find: regex::bytes::Regex::new(find).expect("regex"),
-                replacement: Node::Literal(b"xy".to_vec()),
-            })
-            .collect()
-    }
-
-    #[inline(never)]
-    fn transforms_old(transforms: &[Transform], packet: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_transforms(transforms, Cow::Borrowed(std::hint::black_box(packet)))
-                    .expect("transform")
-                    .len(),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn transforms_fast(transforms: &[Transform], packet: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                run_transforms(transforms, Cow::Borrowed(std::hint::black_box(packet)))
-                    .expect("transform")
-                    .len(),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_transform_reuses_one_replacement() {
-        let transforms = transforms();
-        let packet = b"aaaabbbb";
-        assert_eq!(
-            run_transforms(&transforms, Cow::Borrowed(packet)).expect("fast"),
-            old_transforms(&transforms, Cow::Borrowed(packet)).expect("old")
-        );
-        assert_eq!(
-            transforms_fast(&transforms, packet, 64),
-            transforms_old(&transforms, packet, 64)
         );
     }
 }

@@ -602,19 +602,16 @@ pub(crate) fn head_parts(head: &str) -> Option<HeadParts> {
         let (name, value) = header.split_once(':')?;
         let name = name.trim();
         let value = value.trim();
-        match name.len() {
-            4 if name.eq_ignore_ascii_case("host") => {}
-            6 if name.eq_ignore_ascii_case("cookie") => {
+        match name.to_ascii_lowercase().as_str() {
+            "host" | "connection" | "content-length" | "transfer-encoding" => {}
+            "referer" => referrer = Some(value.to_owned()),
+            "cookie" => {
                 for cookie in value.split(';') {
                     if let Some((key, value)) = cookie.trim().split_once('=') {
                         cookies.push((key.to_owned(), value.to_owned()));
                     }
                 }
             }
-            7 if name.eq_ignore_ascii_case("referer") => referrer = Some(value.to_owned()),
-            10 if name.eq_ignore_ascii_case("connection") => {}
-            14 if name.eq_ignore_ascii_case("content-length") => {}
-            17 if name.eq_ignore_ascii_case("transfer-encoding") => {}
             _ => headers.push((name.to_owned(), value.to_owned())),
         }
     }
@@ -1165,102 +1162,5 @@ mod math_order2_cost {
             super::http_url(authority, true, "/index.html"),
             old_http_url(authority, true, "/index.html")
         );
-    }
-}
-
-#[cfg(test)]
-mod math_order6_cost {
-    use super::{HeadParts, head_parts};
-
-    fn old_head_parts(head: &str) -> Option<HeadParts> {
-        let (first, rest) = head.split_once("\r\n")?;
-        let mut line = first.split(' ');
-        let method = line.next()?.to_owned();
-        let target = line.next()?.to_owned();
-        let mut referrer = None;
-        let mut headers = Vec::new();
-        let mut cookies = Vec::new();
-        for header in rest.split("\r\n") {
-            if header.is_empty() {
-                break;
-            }
-            let (name, value) = header.split_once(':')?;
-            let name = name.trim();
-            let value = value.trim();
-            match name.to_ascii_lowercase().as_str() {
-                "host" | "connection" | "content-length" | "transfer-encoding" => {}
-                "referer" => referrer = Some(value.to_owned()),
-                "cookie" => {
-                    for cookie in value.split(';') {
-                        if let Some((key, value)) = cookie.trim().split_once('=') {
-                            cookies.push((key.to_owned(), value.to_owned()));
-                        }
-                    }
-                }
-                _ => headers.push((name.to_owned(), value.to_owned())),
-            }
-        }
-        Some(HeadParts {
-            method,
-            target,
-            referrer,
-            headers,
-            cookies,
-        })
-    }
-
-    fn width(parts: &HeadParts) -> usize {
-        parts.method.len()
-            + parts.target.len()
-            + parts.referrer.as_ref().map_or(0, String::len)
-            + parts
-                .headers
-                .iter()
-                .map(|(name, value)| name.len() + value.len())
-                .sum::<usize>()
-            + parts
-                .cookies
-                .iter()
-                .map(|(name, value)| name.len() + value.len())
-                .sum::<usize>()
-    }
-
-    #[inline(never)]
-    fn parts_old(head: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_head_parts(std::hint::black_box(head))
-                    .as_ref()
-                    .map_or(0, width),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn parts_fast(head: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                head_parts(std::hint::black_box(head))
-                    .as_ref()
-                    .map_or(0, width),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_header_name_costs_no_lowercase_copy() {
-        let head = "POST /a?b=c HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nReferer: https://example.com/x\r\nCookie: a=1; b=2\r\nContent-Length: 0\r\nX-Test: yes\r\n\r\n";
-        let old = old_head_parts(head).expect("old");
-        let new = head_parts(head).expect("new");
-        assert_eq!(new.method, old.method);
-        assert_eq!(new.target, old.target);
-        assert_eq!(new.referrer, old.referrer);
-        assert_eq!(new.headers, old.headers);
-        assert_eq!(new.cookies, old.cookies);
-        assert_eq!(parts_fast(head, 64), parts_old(head, 64));
     }
 }

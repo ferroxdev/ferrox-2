@@ -774,29 +774,28 @@ dns-outbound  kcp::xdns::domain::math_order5_cost::the_xdns_name_decodes_into_th
 
 # math-order6: registry hits, log sources and record staging.
 engine-api  stats::math_order6_cost::the_registered_counter_costs_one_lookup  ferrox_app::stats::math_order6_cost::counter_old
-# math-order6: registry hits, log sources and record staging.
 engine-api  stats::math_order6_cost::the_registered_counter_costs_one_lookup  ferrox_app::stats::math_order6_cost::counter_fast
 engine-api  accesslog::math_order6_cost::the_access_source_costs_no_staging_string  ferrox_app::accesslog::math_order6_cost::source_old
 engine-api  accesslog::math_order6_cost::the_access_source_costs_no_staging_string  ferrox_app::accesslog::math_order6_cost::source_fast
 anytls  anytls::math_order6_cost::the_padding_key_costs_no_spelling  ferrox_app::anytls::math_order6_cost::key_old
 anytls  anytls::math_order6_cost::the_padding_key_costs_no_spelling  ferrox_app::anytls::math_order6_cost::key_fast
+security-ech  ech_dns::math_order6_cost::the_ech_cache_key_reuses_one_buffer  ferrox_app::ech_dns::math_order6_cost::key_old
+security-ech  ech_dns::math_order6_cost::the_ech_cache_key_reuses_one_buffer  ferrox_app::ech_dns::math_order6_cost::key_fast
 shadowtls  shadowtls::math_order6_cost::the_partial_record_reuses_its_staging_vector  ferrox_app::shadowtls::math_order6_cost::stash_old
 shadowtls  shadowtls::math_order6_cost::the_partial_record_reuses_its_staging_vector  ferrox_app::shadowtls::math_order6_cost::stash_fast
 
-# math-order6: connect addresses, xdns names, DoH status, transforms.
+# math-order6: connect addresses, xdns names and DoH status.
 tuic  tuic::math_order6_cost::the_connect_address_skips_the_display_round_trip  ferrox_app::tuic::math_order6_cost::header_old
 tuic  tuic::math_order6_cost::the_connect_address_skips_the_display_round_trip  ferrox_app::tuic::math_order6_cost::header_fast
 dns-outbound  kcp::xdns::domain::math_order6_cost::the_xdns_name_encodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order6_cost::encode_old
 dns-outbound  kcp::xdns::domain::math_order6_cost::the_xdns_name_encodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order6_cost::encode_fast
 dns-outbound  dnsnet::math_order6_cost::the_doh_status_costs_no_string  ferrox_app::dnsnet::math_order6_cost::status_old
 dns-outbound  dnsnet::math_order6_cost::the_doh_status_costs_no_string  ferrox_app::dnsnet::math_order6_cost::status_fast
-carrier-psiphon  psiphon_dns::math_order6_cost::the_transform_reuses_one_replacement  ferrox_app::psiphon_dns::math_order6_cost::transforms_old
-carrier-psiphon  psiphon_dns::math_order6_cost::the_transform_reuses_one_replacement  ferrox_app::psiphon_dns::math_order6_cost::transforms_fast
 
-# math-order6: header names and QUIC address reuse.
-carrier-foxy  browser_dialer::math_order6_cost::the_header_name_costs_no_lowercase_copy  ferrox_app::browser_dialer::math_order6_cost::parts_old
-carrier-foxy  browser_dialer::math_order6_cost::the_header_name_costs_no_lowercase_copy  ferrox_app::browser_dialer::math_order6_cost::parts_fast
+# math-order6: QUIC address reuse.
 carrier-quic  quic::math_order6_addr_cost::the_noise_address_costs_no_string  ferrox_app::quic::math_order6_addr_cost::addr_old
 carrier-quic  quic::math_order6_addr_cost::the_noise_address_costs_no_string  ferrox_app::quic::math_order6_addr_cost::addr_fast
+
+# math-order6: the xdns response keeps only the question.
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_old
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_fast
