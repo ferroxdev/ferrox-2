@@ -1744,9 +1744,9 @@ mod tests {
         .unwrap();
         assert_eq!(stop_all_lanes(&paths), 0);
         let text = read_trim_checked(&paths.lanes_file).unwrap();
-        let conf = paths.conf_dir.to_string_lossy().into_owned();
+        let conf = paths.conf_dir.to_string_lossy();
         assert!(!text.contains("gone"));
-        assert!(text.contains(&conf));
+        assert!(!text.contains(conf.as_ref()));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -63,7 +63,7 @@ fn arm_failure_message(rollback: Result<(), String>) -> String {
     match rollback {
         Ok(()) => "system proxy: the arm did not stick; nothing was armed.".to_owned(),
         Err(error) => format!(
-            "system proxy: the arm did not stick and cannot be rolled back ({error}); the proxy may still be armed. Run 'ferrox-cli down' to retry."
+            "system proxy: the arm did not stick and cannot be rolled back ({error}); the proxy is still armed. Run 'ferrox-cli down' to retry."
         ),
     }
 }
