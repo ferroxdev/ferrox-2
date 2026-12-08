@@ -3244,6 +3244,8 @@ fn report_ladder_rates() {
 
 fn no_delay(stream: &Connection) {
     let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    stream.wide_mss();
 }
 
 /// Startup ends here: xray answers a config error with `Failed to start:` on stdout and status 23,
@@ -7972,6 +7974,8 @@ fn serve_accepted(
         return;
     }
     let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    stream.wide_mss();
     let _cap = budgets::cap_handshake(budget.saturating_sub(waited));
     crate::sniff::install_current(sniffing);
     let (stream, role) = match role {

@@ -2203,6 +2203,23 @@ impl Connection {
         }
     }
 
+    /// Diag only: force the loopback MSS so a window-derived clamp cannot shrink segments.
+    #[cfg(unix)]
+    pub(crate) fn wide_mss(&self) {
+        use std::os::fd::AsRawFd;
+        let fd = self.as_raw_fd();
+        let mss: libc::c_int = 65483;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_MAXSEG,
+                (&raw const mss).cast(),
+                std::mem::size_of_val(&mss) as libc::socklen_t,
+            );
+        }
+    }
+
     /// Wait for this socket to have something to read, without taking a byte or blocking the
     /// caller's own reads: a relay leg parks here so it can hold nothing while it waits. `Ok(true)`
     /// is readiness, the peer's end included, which the next read then reports; `Ok(false)` is the
