@@ -2864,7 +2864,7 @@ fn relay_datagrams(
         match whole {
             Ok(Some((address, payload))) => {
                 let blocked = inbound.plan.as_ref().is_some_and(|plan| {
-                    asked_of(address.as_str()).is_some_and(|asked| {
+                    asked_of(address).is_some_and(|asked| {
                         plan.tier2_blocked(&asked, crate::router::Network::Udp)
                     })
                 });
