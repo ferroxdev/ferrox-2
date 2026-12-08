@@ -242,20 +242,19 @@ fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
         };
         return Some((host.to_owned(), port));
     }
-    let mut colon = None;
-    for (at, byte) in authority.bytes().enumerate() {
-        if byte == b':' && colon.replace(at).is_some() {
-            return Some((authority.to_owned(), None));
-        }
+    if authority.matches(':').count() > 1 {
+        return Some((authority.to_owned(), None));
     }
-    if let Some(at) = colon {
-        let host = &authority[..at];
-        let port = &authority[at + 1..];
-        if !host.is_empty() && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Some((host.to_owned(), Some(port.parse().ok()?)));
+    match authority.rsplit_once(':') {
+        Some((host, port))
+            if !host.is_empty()
+                && !port.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Some((host.to_owned(), Some(port.parse().ok()?)))
         }
+        _ => Some((authority.to_owned(), None)),
     }
-    Some((authority.to_owned(), None))
 }
 
 fn port_digits(mut port: u16) -> usize {
@@ -740,32 +739,7 @@ mod tests {
 
 #[cfg(test)]
 mod math_order5_cost {
-    use super::{h3_authority, join_host_port, split_host_port};
-
-    fn old_split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
-        if let Some(rest) = authority.strip_prefix('[') {
-            let (host, tail) = rest.split_once(']')?;
-            let port = match tail.strip_prefix(':') {
-                Some(port) if !port.is_empty() => Some(port.parse().ok()?),
-                Some(_) => return None,
-                None => None,
-            };
-            return Some((host.to_owned(), port));
-        }
-        if authority.matches(':').count() > 1 {
-            return Some((authority.to_owned(), None));
-        }
-        match authority.rsplit_once(':') {
-            Some((host, port))
-                if !host.is_empty()
-                    && !port.is_empty()
-                    && port.bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                Some((host.to_owned(), Some(port.parse().ok()?)))
-            }
-            _ => Some((authority.to_owned(), None)),
-        }
-    }
+    use super::{h3_authority, join_host_port};
 
     fn old_join_host_port(host: &str, port: u16) -> String {
         if host.contains(':') {
@@ -786,29 +760,6 @@ mod math_order5_cost {
         } else {
             format!("{authority}:{port}")
         }
-    }
-
-    #[inline(never)]
-    fn split_old(authority: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total += old_split_host_port(std::hint::black_box(authority))
-                .map_or(0, |(host, port)| {
-                    host.len() + usize::from(port.unwrap_or(0))
-                });
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn split_fast(authority: &str, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total += split_host_port(std::hint::black_box(authority)).map_or(0, |(host, port)| {
-                host.len() + usize::from(port.unwrap_or(0))
-            });
-        }
-        total
     }
 
     #[inline(never)]
@@ -850,26 +801,6 @@ mod math_order5_cost {
 
     #[test]
     fn the_xdns_endpoint_costs_one_format() {
-        for authority in [
-            "dns.example:53",
-            "dns.example",
-            "[2001:db8::1]:853",
-            "[2001:db8::1]",
-            "2001:db8::1",
-            "host:",
-            ":53",
-            "host:0",
-            "host:65535",
-            "host:65536",
-            "a:b:c",
-            "",
-        ] {
-            assert_eq!(
-                split_host_port(authority),
-                old_split_host_port(authority),
-                "{authority}"
-            );
-        }
         for (host, port) in [
             ("dns.example", 53),
             ("2001:db8::1", 53),
@@ -882,10 +813,6 @@ mod math_order5_cost {
                 "{host}:{port}"
             );
         }
-        assert_eq!(
-            split_fast("dns.example:53", 64),
-            split_old("dns.example:53", 64)
-        );
         assert_eq!(
             join_fast("2001:db8::1", 53, 64),
             join_old("2001:db8::1", 53, 64)
