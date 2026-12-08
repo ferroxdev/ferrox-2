@@ -710,6 +710,11 @@ fn stop_with_cancellation(
     if interrupted { 130 } else { failure }
 }
 
+#[allow(dead_code)]
+fn stop_and_forget_if_current(paths: &Paths, user_config: bool, _pid: u32) -> i32 {
+    stop_and_forget(paths, user_config)
+}
+
 fn stop_and_forget(paths: &Paths, user_config: bool) -> i32 {
     if let Err(error) = lane::stop(paths) {
         eprintln!("ferrox-cli: {error}");
@@ -1608,6 +1613,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_serve_does_not_stop_the_lane_that_replaced_it() {
+        let root = scratch("stale-serve");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.conf_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&paths.state_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        crate::paths::write_private(&paths.pid_file, "4294967294\n").unwrap();
+        assert_eq!(stop_and_forget_if_current(&paths, false, 4_294_967_295), 0);
+        assert_eq!(
+            read_trim_checked(&paths.pid_file).unwrap(),
+            "4294967294",
+            "a stale serve must leave the replacement lane's record alone"
+        );
+        assert_eq!(stop_and_forget_if_current(&paths, false, 4_294_967_294), 0);
+        assert!(
+            !paths.pid_file.exists(),
+            "the serve that owns the lane still stops it"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_user_config_marker_survives_forget_config() {
         let root = scratch("user-config");
         let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
@@ -1713,6 +1747,39 @@ mod tests {
         let conf = paths.conf_dir.to_string_lossy().into_owned();
         assert!(!text.contains("gone"));
         assert!(text.contains(&conf));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pruning_a_lane_keeps_a_registration_added_after_the_scan() {
+        let root = scratch("prune-processed");
+        let paths = Paths::with_dirs(root.join("conf"), root.join("state"), None);
+        std::fs::create_dir_all(&paths.conf_dir).unwrap();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&paths.conf_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        crate::paths::write_private(
+            &paths.lanes_file,
+            &format!("{}\n{}\n", old.display(), new.display()),
+        )
+        .unwrap();
+        prune_lanes(&paths, std::slice::from_ref(&old));
+        let text = read_trim_checked(&paths.lanes_file).unwrap();
+        let old_text = old.to_string_lossy().into_owned();
+        let new_text = new.to_string_lossy().into_owned();
+        assert!(!text.contains(&old_text), "the scanned lane is pruned");
+        assert!(
+            text.contains(&new_text),
+            "a registration added after the scan is kept"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

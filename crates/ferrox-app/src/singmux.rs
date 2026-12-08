@@ -2299,6 +2299,7 @@ mod tests {
     use std::io::Read;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc::{Sender, channel};
+    use std::time::Duration;
 
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2366,6 +2367,128 @@ mod tests {
         assert!(
             session.dead(),
             "DATA beyond the advertised connection window closes the carrier"
+        );
+    }
+
+    #[test]
+    fn dropping_an_h2_stream_returns_its_queued_credit() {
+        let session = idle_session(Protocol::H2Mux, None);
+        let stream = session.attach(2).expect("stream");
+        let before = session.recv_window.state.lock().expect("window").value;
+        session.deliver_credit(2, b"xy", true, 2);
+        drop(stream);
+        let after = session.recv_window.state.lock().expect("window").value;
+        assert_eq!(
+            after, before,
+            "credit for a reply nobody read must return to the connection"
+        );
+    }
+
+    #[test]
+    fn dropping_h2_replies_returns_their_queued_credit() {
+        let session = idle_session(Protocol::H2Mux, None);
+        let mut stream = session.attach(2).expect("stream");
+        let replies = stream.take_replies().expect("replies");
+        let before = session.recv_window.state.lock().expect("window").value;
+        session.deliver_credit(2, b"xy", true, 2);
+        drop(stream);
+        drop(replies);
+        let after = session.recv_window.state.lock().expect("window").value;
+        assert_eq!(
+            after, before,
+            "the owner of a moved reply queue returns its credit when it drops"
+        );
+    }
+
+    #[test]
+    fn a_slow_carrier_open_does_not_hold_the_session_pool() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate_open = Arc::clone(&gate);
+        let entered_open = Arc::clone(&entered);
+        let calls_open = Arc::clone(&calls);
+        let pool = Pool::new(Protocol::Smux, false, 8, move || {
+            if calls_open.fetch_add(1, Ordering::SeqCst) == 0 {
+                *entered_open.0.lock().expect("entered") = true;
+                entered_open.1.notify_all();
+                let mut open = gate_open.0.lock().expect("gate");
+                while !*open {
+                    open = gate_open.1.wait(open).expect("gate");
+                }
+            }
+            let (client, server) = pair();
+            let read = server.try_clone().ok()?;
+            let write = server.try_clone().ok()?;
+            let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = client.shutdown(Shutdown::Both);
+            });
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(write),
+                close,
+            })
+        });
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let first = {
+            let pool = Arc::clone(&pool);
+            let target = target.clone();
+            std::thread::spawn(move || pool.dial(&target))
+        };
+        {
+            let mut seen = entered.0.lock().expect("entered");
+            while !*seen {
+                seen = entered.1.wait(seen).expect("entered");
+            }
+        }
+        let (done, waited) = channel();
+        let worker = std::thread::spawn({
+            let pool = Arc::clone(&pool);
+            move || {
+                let flow = pool.dial(&target);
+                let _ = done.send(flow.is_some());
+            }
+        });
+        let waited = waited.recv_timeout(Duration::from_secs(1));
+        {
+            let mut open = gate.0.lock().expect("gate");
+            *open = true;
+            gate.1.notify_all();
+        }
+        let _ = first.join().expect("first dial");
+        worker.join().expect("second dial");
+        assert_eq!(
+            waited,
+            Ok(true),
+            "a second dial must not wait behind an unrelated carrier open"
+        );
+    }
+
+    #[test]
+    fn a_smux_burst_waits_for_the_stream_instead_of_resetting_it() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(2).expect("stream");
+        let reader = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => all.extend_from_slice(&buf[..n]),
+                }
+            }
+            all
+        });
+        let chunk = vec![7u8; 32 * 1024];
+        for _ in 0..3 {
+            session.deliver(2, &chunk, false);
+        }
+        session.deliver(2, &[], true);
+        let got = reader.join().expect("reader");
+        assert_eq!(
+            got.len(),
+            3 * 32 * 1024,
+            "a burst larger than the queue must wait for the reader, not reset the stream"
         );
     }
 

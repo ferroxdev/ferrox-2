@@ -1087,6 +1087,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unmapped_fake_pool_address_still_overrides_on_fakedns() {
+        let name = "sniff::tests::an_unmapped_fake_pool_address_still_overrides_on_fakedns";
+        if !crate::conn::in_a_quiet_process(name) {
+            return;
+        }
+        let root = crate::json::parse(
+            r#"{"dns":{"servers":["fakedns"],"queryStrategy":"UseIP4"},"fakeDns":{"ipPool":"198.18.0.0/15","poolSize":32768}}"#,
+        )
+        .expect("root");
+        crate::dnsapp::install(&root).expect("installs the pool");
+        let value = crate::json::parse(
+            r#"{"enabled":true,"destOverride":["fakedns+others"],"metadataOnly":false,"routeOnly":false}"#,
+        )
+        .expect("sniffing");
+        let sniffing = parse(Some(&value)).expect("parses").expect("configured");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let writer = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accepts");
+            std::io::Write::write_all(&mut peer, b"GET / HTTP/1.1\r\nHost: unmapped.test\r\n\r\n")
+                .expect("writes");
+        });
+        let client =
+            crate::conn::Connection::from(std::net::TcpStream::connect(address).expect("connects"));
+        let asked = Destination::Address("198.18.200.7:80".parse().expect("fake address"));
+        let (found, _) = sniffing.inspect(&asked, Network::Tcp, &client, false);
+        writer.join().expect("joins");
+        let found = found.expect("the probe recovers the name");
+        assert_eq!(found.domain, "unmapped.test");
+        assert!(
+            found.fake_ip,
+            "membership in the fake pool is what marks the address fake"
+        );
+        assert!(
+            found.override_destination,
+            "an evicted reverse mapping must not lose the fakedns override"
+        );
+    }
+
+    #[test]
     fn a_fake_dns_hit_reports_the_payload_protocol_and_overrides_on_fakedns() {
         let value = crate::json::parse(
             r#"{"enabled":true,"destOverride":["fakedns+others"],"metadataOnly":false,"routeOnly":false}"#,

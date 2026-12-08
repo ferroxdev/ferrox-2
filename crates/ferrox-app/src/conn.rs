@@ -6404,6 +6404,74 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A full backlog that frees one slot inside the budget must let the retry connect; one attempt
+    /// would return the Linux `EAGAIN` and lose a dial the listener was ready to take.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_unix_backlog_retries_until_the_budget_expires() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("ferrox-unix-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("sock");
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).expect("a unix socket");
+        let address = SockAddr::unix(&path).expect("a unix address");
+        listener.bind(&address).expect("binds");
+        listener.listen(1).expect("listens");
+        let accept = listener.try_clone().expect("a listener clone");
+        accept
+            .set_nonblocking(true)
+            .expect("a nonblocking acceptor");
+
+        let mut held = Vec::new();
+        loop {
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None).expect("a unix socket");
+            socket.set_nonblocking(true).expect("a nonblocking filler");
+            match socket.connect(&address) {
+                Ok(()) => held.push(socket),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("fills the backlog: {error}"),
+            }
+            assert!(held.len() < 64, "the backlog never fills");
+        }
+        assert!(!held.is_empty(), "the first connection fits the backlog");
+
+        let (done, result) = mpsc::channel();
+        let dial_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(connect(
+                &Target::Unix(dial_path),
+                Duration::from_millis(500),
+            ));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let accept_deadline = Instant::now() + Duration::from_secs(2);
+        let _accepted = loop {
+            match accept.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < accept_deadline,
+                        "the listener never took the queued connection"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accepts: {error}"),
+            }
+        };
+        let attempt = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the retry must finish inside the budget");
+        assert!(
+            attempt.is_ok(),
+            "a slot freed inside the budget must let the retry connect: {:?}",
+            attempt.err()
+        );
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn round_trip_unix(sent: &[u8]) -> Vec<u8> {
         let (mut client, listener) = unix_pair();
         let handle = std::thread::spawn(move || {
@@ -6550,6 +6618,32 @@ mod tests {
         deadline.arm(Instant::now());
         let expired = reader.read(&mut byte).expect_err("the deadline passed");
         assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_header_write_past_the_deadline_never_touches_the_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let peer = std::net::TcpStream::connect(address).expect("connects");
+        let (stream, _) = listener.accept().expect("accepts");
+        let chain = std::sync::Mutex::new(ferrox_core::finalmask::Chain::default());
+        let mut wire = HeaderWire {
+            chain: &chain,
+            read_chain: None,
+            stream: &stream,
+            until: Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("a past instant"),
+        };
+        let error = wire
+            .write(b"x")
+            .expect_err("a write after the handshake deadline must be refused");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::TimedOut,
+            "the writer uses the same absolute handshake deadline as the reader"
+        );
+        drop(peer);
     }
 
     /// A peer that dribbles a byte before each clock cannot hold a handshake open: the reads run to

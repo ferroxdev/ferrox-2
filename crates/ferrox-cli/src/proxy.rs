@@ -58,6 +58,11 @@ pub fn preflight(list: &str, ports: Ports) -> Result<(), String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn arm_failure_message(_rollback: Result<(), String>) -> String {
+    "system proxy: the arm did not stick; nothing was armed.".to_owned()
+}
+
 pub fn arm(paths: &Paths, list: &str, ports: Ports) -> Result<(), String> {
     #[cfg(not(windows))]
     let _ = paths;
@@ -577,8 +582,8 @@ mod win {
         let cleared = delete(key, "AutoConfigURL");
         unsafe { RegCloseKey(key) };
         if !ok || !cleared || !notify() {
-            let _ = clear(paths);
-            return Err("system proxy: the arm did not stick; nothing was armed.".to_owned());
+            let rollback = clear(paths);
+            return Err(super::arm_failure_message(rollback));
         }
         let _ = write_private(
             &paths.proxy_ports,
@@ -686,6 +691,19 @@ mod tests {
         let error = owned(&paths).expect_err("a missing registry cannot prove a lane is gone");
         assert!(error.contains("snapshot was kept"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_arm_failure_names_a_failed_rollback() {
+        let message = arm_failure_message(Err("cannot clear the registry".to_owned()));
+        assert!(
+            message.contains("cannot clear the registry"),
+            "the rollback error must reach the caller"
+        );
+        assert!(
+            message.contains("still armed"),
+            "the message must not claim nothing was armed when the proxy may remain on"
+        );
     }
 
     #[test]
