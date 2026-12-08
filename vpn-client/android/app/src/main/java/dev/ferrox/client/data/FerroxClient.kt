@@ -1659,8 +1659,8 @@ class FerroxClient(context: Context) {
             URL("https://www.cloudflare.com/cdn-cgi/trace").openConnection(proxy)
                 as HttpURLConnection
             ).apply {
-            connectTimeout = 10_000
-            readTimeout = 10_000
+            connectTimeout = 30_000
+            readTimeout = 30_000
         }
         try {
             val body = connection.inputStream.use { input ->

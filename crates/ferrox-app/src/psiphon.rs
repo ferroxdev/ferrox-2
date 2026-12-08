@@ -853,6 +853,7 @@ impl PortList {
 
 #[derive(Debug, Clone)]
 struct FrontedOverride {
+    #[allow(dead_code)]
     override_id: Option<String>,
     dials: Vec<String>,
     snis: Vec<String>,
@@ -8911,9 +8912,6 @@ fn push_override_candidates(
     for fronted in &settings.fronted_overrides {
         if !apply || !fronted.matches(meek) {
             continue;
-        }
-        if let Some(id) = fronted.override_id.as_deref() {
-            eprintln!("psiphon: applying fronted override {id}");
         }
         let dials: Vec<(String, u16)> = if fronted.dials.is_empty() {
             vec![(meek.dial.clone(), meek.port)]
