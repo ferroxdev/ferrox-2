@@ -1697,14 +1697,14 @@ impl Proxy {
             return Err("psiphon: upstream proxy host name is not valid".to_owned());
         }
         let mut last = String::new();
-        for address in crate::psiphon_dns::resolve_with_deadline(
+        let resolved = crate::psiphon_dns::resolve_with_deadline(
             &self.dns,
             &self.host,
             self.port,
             Some(deadline),
         )
-        .map_err(|error| format!("psiphon: upstream proxy resolve {}: {error}", self.host))?
-        {
+        .map_err(|error| format!("psiphon: upstream proxy resolve {}: {error}", self.host))?;
+        for address in crate::proxy::with_system_fallback(&self.host, self.port, resolved) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err("psiphon: upstream proxy deadline expired".to_owned());

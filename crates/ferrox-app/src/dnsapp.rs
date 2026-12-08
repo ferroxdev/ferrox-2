@@ -707,7 +707,10 @@ impl Resolver {
             {
                 Some((ips, ttl))
             }
-            other => candidate().or(other),
+            other => match candidate() {
+                Some((ips, ttl)) => Some((Self::globals_first(ips), ttl)),
+                None => other,
+            },
         }
     }
 
@@ -725,6 +728,12 @@ impl Resolver {
             return cached.clone();
         }
         let resolved = Self::bootstrap_resolve_uncached(name);
+        match &resolved {
+            Some((ips, _)) if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip)) => {
+                eprintln!("dns bootstrap: {key} -> {ips:?}");
+            }
+            _ => eprintln!("dns bootstrap: {key} -> no global answer"),
+        }
         let wait = match &resolved {
             Some((_, ttl)) => Duration::from_secs(u64::from((*ttl).clamp(1, 300))),
             None => Duration::from_secs(30),
@@ -820,8 +829,18 @@ impl Resolver {
         if ips.is_empty() {
             None
         } else {
-            Some((ips, if ttl == u32::MAX { DEFAULT_TTL } else { ttl }))
+            Some((
+                Self::globals_first(ips),
+                if ttl == u32::MAX { DEFAULT_TTL } else { ttl },
+            ))
         }
+    }
+
+    fn globals_first(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+        let (global, rest): (Vec<_>, Vec<_>) = ips
+            .into_iter()
+            .partition(|ip| crate::proxy::is_global_ip(*ip));
+        [global, rest].concat()
     }
 
     fn bootstrap_records(
@@ -2809,11 +2828,26 @@ mod resolver_tests {
             panic!("a global answer must not consult the bootstrap")
         });
         assert_eq!(untouched, good);
+        let reordered =
+            Resolver::prefer_bootstrap("edge.example", None, || Some((vec![hijack, global], 60)))
+                .expect("bootstrap answer");
+        assert_eq!(reordered.0, vec![global, hijack]);
         let local = Some((vec![hijack], 300));
         let untouched_local = Resolver::prefer_bootstrap("host.local", local.clone(), || {
             panic!("a non-public name must not consult the bootstrap")
         });
         assert_eq!(untouched_local, local);
+    }
+
+    #[test]
+    fn globals_first_puts_a_late_global_answer_ahead_of_an_early_forgery() {
+        let hijack: IpAddr = "10.10.34.36".parse().unwrap();
+        let global: IpAddr = "192.0.2.34".parse().unwrap();
+        assert_eq!(
+            Resolver::globals_first(vec![hijack, global]),
+            vec![global, hijack]
+        );
+        assert_eq!(Resolver::globals_first(vec![hijack]), vec![hijack]);
     }
 
     /// The resolver follows a truncated UDP reply to TCP on the same endpoint, so a short answer
