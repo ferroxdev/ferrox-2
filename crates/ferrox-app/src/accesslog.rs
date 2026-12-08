@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard};
 
@@ -132,15 +131,6 @@ impl SinkWorker {
 }
 
 static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
-
-/// Access lines dropped because the writer's bounded queue was full: a stalled sink sheds log lines instead of stalling flows.
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-
-/// How many access lines the full writer queue has dropped.
-#[allow(dead_code)]
-pub(crate) fn dropped_lines() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
-}
 
 fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
     if let Some(w) = writer.as_mut() {
@@ -433,10 +423,8 @@ pub(crate) fn record(
     }
     line.push('\n');
     let slot = sink_slot();
-    if let Some(worker) = slot.as_ref()
-        && worker.tx.try_send(SinkMsg::Line(line)).is_err()
-    {
-        DROPPED.fetch_add(1, Ordering::Relaxed);
+    if let Some(worker) = slot.as_ref() {
+        let _ = worker.tx.send(SinkMsg::Line(line));
     }
 }
 
