@@ -2848,6 +2848,8 @@ fn io(
     };
     let mut unsent: Option<Vec<u8>> = None;
     let mut keepalive_at = keepalive.map(|period| Instant::now() + period);
+    let stats_probe = std::env::var_os("FERROX_QUIC_STATS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let mut stats_at = Instant::now();
     loop {
         if !alive.load(Ordering::Relaxed) {
             let _ = conn.close(false, 0, b"retired");
@@ -2937,6 +2939,12 @@ fn io(
             }
         } else if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(before.sent_bytes));
+        }
+        if stats_probe && stats_at.elapsed() >= Duration::from_millis(500) {
+            stats_at = Instant::now();
+            if let Some(line) = quic::stats_line(&conn) {
+                eprintln!("quicstats cli {line}");
+            }
         }
     }
 }
@@ -4143,6 +4151,8 @@ fn worker(
         flow: Vec::new(),
         flow_at: 0,
     };
+    let stats_probe = std::env::var_os("FERROX_QUIC_STATS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let mut stats_at = Instant::now();
     loop {
         if conn.is_closed() {
             return;
@@ -4209,6 +4219,12 @@ fn worker(
         quic::flush_egress(&mut conn, &sock);
         if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(sent_bytes_before));
+        }
+        if stats_probe && stats_at.elapsed() >= Duration::from_millis(500) {
+            stats_at = Instant::now();
+            if let Some(line) = quic::stats_line(&conn) {
+                eprintln!("quicstats srv {line}");
+            }
         }
     }
 }

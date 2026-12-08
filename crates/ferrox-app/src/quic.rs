@@ -1053,6 +1053,26 @@ const SEND_SLOTS: usize = 64;
 #[cfg(target_os = "linux")]
 const GSO_SEGMENTS: usize = 48;
 
+/// One line of connection counters for a gated profile run.
+pub(crate) fn stats_line(conn: &QuicheConnection) -> Option<String> {
+    let stats = conn.stats();
+    let path = conn.path_stats().next()?;
+    Some(format!(
+        "cwnd={} rtt_us={} delivery_rate={} dgram_recv={} dgram_sent={} dgram_lost={} pto={} lost={} retrans={} recv_bytes={} sent_bytes={}",
+        path.cwnd,
+        path.rtt.as_micros(),
+        path.delivery_rate,
+        path.dgram_recv,
+        path.dgram_sent,
+        path.dgram_lost,
+        path.total_pto_count,
+        stats.lost,
+        stats.retrans,
+        stats.recv_bytes,
+        stats.sent_bytes,
+    ))
+}
+
 pub(crate) fn flush_egress(conn: &mut QuicheConnection, sock: &Datagram) {
     sock.retry_held();
     if sock.held.holding.load(Ordering::Relaxed) {

@@ -85,12 +85,14 @@ jobs:
           AETHER_BIN: ${{ github.workspace }}/upstream/aether/aether/target/release/aether
           FERROX_UPSTREAM_HANDOFF: "1"
           PROFILE: ${{ inputs.profile }}
+          FERROX_QUIC_STATS: ${{ inputs.profile && '1' || '0' }}
         run: |
           mkdir -p target/warp-parity
           cp scripts/run-aether.py target/warp-parity/aether-adapter
           chmod +x target/warp-parity/aether-adapter
           if [ "${PROFILE:-}" = "true" ]; then
             mkdir -p target/warp-parity/wchan
+            mkdir -p target/warp-parity/quicstats
             mv target/release/ferrox-app target/release/ferrox-app.real
             cat > target/release/ferrox-app <<'EOF'
           #!/bin/sh
@@ -104,7 +106,7 @@ jobs:
               sleep 0.1
             done
           ) > "$here/../warp-parity/wchan/app.$$.txt" &
-          exec "$here/ferrox-app.real" "$@"
+          exec "$here/ferrox-app.real" "$@" 2>>"$here/../warp-parity/quicstats/app.$$.err"
           EOF
             chmod +x target/release/ferrox-app
             ./scripts/run-benchmark-matrix.sh \
@@ -119,6 +121,11 @@ jobs:
             for f in target/warp-parity/wchan/app.*.txt; do
               echo "=== $f ==="
               grep -v '^---$' "$f" | sort | uniq -c | sort -rn | head -15
+            done
+            for f in target/warp-parity/quicstats/app.*.err; do
+              [ -e "$f" ] || continue
+              echo "=== $f ==="
+              grep -h quicstats "$f" | tail -12 || true
             done
           else
             ./scripts/run-benchmark-matrix.sh \
@@ -156,6 +163,7 @@ jobs:
             target/warp-parity/report.md
             target/warp-parity/results.json
             target/warp-parity/wchan/
+            target/warp-parity/quicstats/
             target/warp-parity/local-nested/
             target/warp-parity/logs/
             target/warp-parity/runs/**/logs/
