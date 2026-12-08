@@ -3931,7 +3931,9 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
                 loop {
                     match tunnel.sender.try_send(packet) {
                         Ok(()) => break true,
-                        Err(mpsc::TrySendError::Full(p)) if std::time::Instant::now() < deadline => {
+                        Err(mpsc::TrySendError::Full(p))
+                            if std::time::Instant::now() < deadline =>
+                        {
                             packet = p;
                             std::thread::sleep(Duration::from_micros(100));
                         }
