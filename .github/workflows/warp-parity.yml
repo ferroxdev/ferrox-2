@@ -112,7 +112,7 @@ jobs:
               --out target/warp-parity/local-nested \
               --engines "xray-core,ferrox,aether=$PWD/target/warp-parity/aether-adapter" \
               --only warp-masque \
-              --repeats 1 \
+              --repeats 3 \
               --no-build \
               --bench-bin target/release/ferrox-bench || true
             mv -f target/release/ferrox-app.real target/release/ferrox-app
