@@ -1014,11 +1014,14 @@ mod tests {
         let url = HttpUrl::parse(&webhook.url).expect("parses");
         // A parallel test may hold every resolver slot for a moment; saturation is not the verdict.
         let mut refused = webhook.dial(&url, Instant::now() + Duration::from_secs(5), true);
-        while refused
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.contains("saturated"))
-        {
+        for _ in 0..1000 {
+            if !refused
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("saturated"))
+            {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
             refused = webhook.dial(&url, Instant::now() + Duration::from_secs(5), true);
         }
@@ -1030,11 +1033,14 @@ mod tests {
             "localhost resolves only locally and must be refused: {refused:?}"
         );
         let mut unfiltered = webhook.dial(&url, Instant::now() + Duration::from_secs(5), false);
-        while unfiltered
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.contains("saturated"))
-        {
+        for _ in 0..1000 {
+            if !unfiltered
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("saturated"))
+            {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
             unfiltered = webhook.dial(&url, Instant::now() + Duration::from_secs(5), false);
         }
