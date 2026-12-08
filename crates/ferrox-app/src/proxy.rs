@@ -95546,6 +95546,7 @@ mod poll_relay {
         let mut jobs: Vec<Job> = Vec::new();
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(64);
         let mut owners: Vec<Owner> = Vec::with_capacity(64);
+        let mut spin: u32 = 0;
         loop {
             jobs.extend(worker.take());
             for job in &mut jobs {
@@ -95606,11 +95607,19 @@ mod poll_relay {
                     Job::Udp(flow) => flow.arm(&mut pfds, &mut owners, job_index),
                 }
             }
-            let timeout = poll_timeout(&jobs);
+            let timeout = if spin > 0 {
+                spin -= 1;
+                0
+            } else {
+                poll_timeout(&jobs)
+            };
             let answered =
                 unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
             if answered < 0 {
                 continue;
+            }
+            if answered > 0 {
+                spin = 200;
             }
             for job in &mut jobs {
                 if let Job::Splice(flow) = job
