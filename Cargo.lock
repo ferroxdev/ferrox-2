@@ -893,6 +893,7 @@ dependencies = [
  "foreign-types",
  "getrandom 0.4.3",
  "hkdf",
+ "hmac",
  "libc",
  "maxminddb",
  "md5",

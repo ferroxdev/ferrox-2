@@ -17,12 +17,15 @@ const PSK_MODES_DHE: [u8; 2] = [0x01, 0x01];
 
 /// A built hello and everything a retry has to keep: the same random, session id,
 /// GREASE, ECH cover and ALPN, with only the key share the server asked for.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Hello {
     pub msg: Vec<u8>,
     pub random: [u8; 32],
     pub session_id: [u8; 32],
     /// A shaped hello that omits the legacy session id entirely.
     session_id_empty: bool,
+    /// A shaped hello that offers no ticket resumption, so a TLS 1.3 server sends no ticket.
+    omit_psk_modes: bool,
     pub shares: Vec<Share>,
     profile: &'static Profile,
     /// A config's `cipherSuites` list, which the stock hello puts where a preset's table would.
@@ -155,6 +158,7 @@ impl Hello {
             random,
             session_id,
             session_id_empty: false,
+            omit_psk_modes: false,
             shares,
             profile,
             ciphers: Some(ciphers),
@@ -558,6 +562,7 @@ impl Hello {
             random: self.random,
             session_id: self.session_id,
             session_id_empty: self.session_id_empty,
+            omit_psk_modes: self.omit_psk_modes,
             shares,
             profile: self.profile,
             ciphers: self.ciphers.clone(),
@@ -709,6 +714,13 @@ impl Hello {
     /// `NoDefaultTLSSessionIDProbability`.
     pub(crate) fn clear_session_id(&mut self) {
         self.session_id_empty = true;
+        self.msg = self.encode(None);
+    }
+
+    /// Drops the `psk_modes` offer, so a TLS 1.3 server sees no resumption request and sends no
+    /// post-handshake ticket.
+    pub(crate) fn omit_psk_modes(&mut self) {
+        self.omit_psk_modes = true;
         self.msg = self.encode(None);
     }
 
@@ -930,6 +942,9 @@ impl Hello {
         let mut entries: Vec<Entry<'a>> = Vec::with_capacity(self.profile.exts.len() + 1);
         let mut grease_exts = 0usize;
         for ext in self.profile.exts {
+            if self.omit_psk_modes && ext.kind == PSK_MODES {
+                continue;
+            }
             if let Some(entry) = self.entry(ext, shares, &mut grease_exts, sni, ech) {
                 entries.push(entry);
             }
@@ -1171,6 +1186,7 @@ impl Hello {
             random: [0u8; 32],
             session_id: [0u8; 32],
             session_id_empty: false,
+            omit_psk_modes: false,
             shares: keys::canonical(groups),
             profile,
             ciphers: None,
@@ -2208,6 +2224,31 @@ mod tests {
             .find(|ext| kind(ext) == 0x002b)
             .expect("the hello names its versions");
         assert_eq!(&versions[4..], &[0x02, 0x03, 0x03], "1.2 only");
+    }
+
+    /// A v2 cover sends no ticket when the hello drops `psk_modes`: a preset offers resumption,
+    /// and the flag removes the offer.
+    #[test]
+    fn omitting_psk_modes_drops_the_resumption_offer() {
+        let profile = Fingerprint::resolve("chrome")
+            .expect("a preset name resolves")
+            .profile()
+            .expect("a shaped profile");
+        let mut hello = Hello::build(profile, "example.com", &[], false, &[], None)
+            .expect("the preset hello builds");
+        assert!(
+            extensions(&hello.msg[4..])
+                .iter()
+                .any(|ext| kind(ext) == PSK_MODES),
+            "the preset offers resumption"
+        );
+        hello.omit_psk_modes();
+        assert!(
+            extensions(&hello.msg[4..])
+                .iter()
+                .all(|ext| kind(ext) != PSK_MODES),
+            "the flag drops the offer"
+        );
     }
 
     /// A config's `maxVersion` narrows a preset hello: the version list, the TLS 1.3 suites, the

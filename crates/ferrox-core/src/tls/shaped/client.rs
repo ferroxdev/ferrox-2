@@ -254,6 +254,14 @@ impl<S: Stream> Session<S> {
         Ok(session)
     }
 
+    /// Drop the hello's ticket-resumption offer before the handshake, so a TLS 1.3 server sends no
+    /// ticket whose delivery would land after the handshake.
+    pub(crate) fn omit_session_tickets(&mut self) {
+        if let Some(hello) = self.hello.as_mut() {
+            hello.omit_psk_modes();
+        }
+    }
+
     /// The `masterKeyLog` this session hands its secrets to, set after a caller-built hello as REALITY sets it.
     pub(crate) fn set_key_log(&mut self, log: Option<Arc<crate::tls::MasterKeyLog>>) {
         self.key_log = log.map(|log| {

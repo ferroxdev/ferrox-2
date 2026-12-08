@@ -4,7 +4,8 @@ use crate::conn::Connection;
 use crate::json::Json;
 use crate::proxy::{self, Destination};
 use ferrox_core::tls::{RecordAlignment, TlsConfig, TlsProvider as _};
-use ring::hmac;
+use hmac::{KeyInit as _, Mac as _};
+use sha1::Sha1;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -117,19 +118,16 @@ struct Authorized {
     read: Option<Hmac>,
 }
 
-type Hmac = hmac::Context;
-
-fn key(password: &str) -> hmac::Key {
-    hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, password.as_bytes())
-}
+type Hmac = hmac::Hmac<Sha1>;
 
 fn context(password: &str) -> Hmac {
-    Hmac::with_key(&key(password))
+    Hmac::new_from_slice(password.as_bytes()).expect("HMAC accepts any key length")
 }
 
 fn tag(context: &Hmac) -> [u8; 20] {
+    let sum = context.clone().finalize().into_bytes();
     let mut out = [0u8; 20];
-    out.copy_from_slice(context.clone().sign().as_ref());
+    out.copy_from_slice(&sum);
     out
 }
 
@@ -160,10 +158,12 @@ fn read_frame_into<R: Read>(reader: &mut R, frame: &mut Vec<u8>) -> io::Result<(
     reader.read_exact(&mut header)?;
     let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
     frame.clear();
-    frame.reserve(5 + length + TAG);
     frame.extend_from_slice(&header);
-    frame.resize(5 + length, 0);
-    reader.read_exact(&mut frame[5..])?;
+    frame.reserve(length);
+    let read = reader.take(length as u64).read_to_end(frame)?;
+    if read != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(())
 }
 
@@ -336,12 +336,11 @@ impl Tap {
             return Ok(frame);
         };
         let cipher = &frame[9..];
-        let mut check = hash.clone();
-        check.update(cipher);
-        if !crate::proxy::constant_time_eq(&tag(&check)[..TAG], &frame[5..9]) {
+        hash.update(cipher);
+        let sum = tag(hash);
+        if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
             return Err(io::Error::other("shadowtls v3: handshake HMAC mismatch"));
         }
-        hash.update(cipher);
         let plain_len = frame.len() - 9;
         xor(
             &mut frame[9..],
@@ -452,6 +451,8 @@ struct Reader {
     frame: Vec<u8>,
     at: usize,
     pending_end: usize,
+    /// The payload bytes of a v2 record still to read straight into a caller buffer.
+    remaining: usize,
 }
 
 impl Read for Reader {
@@ -469,23 +470,21 @@ impl Read for Reader {
             match self.version {
                 Version::V1 => return self.io.read(buf),
                 Version::V2 => {
-                    read_frame_into(&mut self.io, &mut self.frame)?;
-                    self.at = 0;
-                    self.pending_end = 0;
-                    let frame = &self.frame;
-                    if frame[0] != 23 {
-                        return Err(io::Error::other(format!(
-                            "shadowtls v2: unexpected record type {}",
-                            frame[0]
-                        )));
+                    if self.remaining == 0 {
+                        let mut header = [0u8; 5];
+                        self.io.read_exact(&mut header)?;
+                        if header[0] != 23 {
+                            return Err(io::Error::other(format!(
+                                "shadowtls v2: unexpected record type {}",
+                                header[0]
+                            )));
+                        }
+                        self.remaining = usize::from(u16::from_be_bytes([header[3], header[4]]));
                     }
-                    let take = buf.len().min(frame.len() - 5);
-                    buf[..take].copy_from_slice(&frame[5..5 + take]);
-                    if take < frame.len() - 5 {
-                        self.at = 5 + take;
-                        self.pending_end = frame.len();
-                    }
-                    return Ok(take);
+                    let take = buf.len().min(self.remaining);
+                    let read = self.io.read(&mut buf[..take])?;
+                    self.remaining -= read;
+                    return Ok(read);
                 }
                 Version::V3 => {
                     if let Err(error) = read_frame_into(&mut self.io, &mut self.frame) {
@@ -499,11 +498,9 @@ impl Read for Reader {
                         21 => return Err(io::Error::other("shadowtls v3: remote alert")),
                         23 if frame.len() >= 9 && frame[1] == 3 && frame[2] == 3 => {
                             if let Some(ignore) = self.ignore.as_mut() {
-                                let mut check = ignore.clone();
-                                check.update(&frame[9..]);
-                                if crate::proxy::constant_time_eq(&tag(&check)[..TAG], &frame[5..9])
+                                ignore.update(&frame[9..]);
+                                if crate::proxy::constant_time_eq(&tag(ignore)[..TAG], &frame[5..9])
                                 {
-                                    ignore.update(&frame[9..]);
                                     continue;
                                 }
                                 self.ignore = None;
@@ -512,16 +509,14 @@ impl Read for Reader {
                                 send_alert(&mut self.io);
                                 return Err(io::Error::other("shadowtls v3: no record key"));
                             };
-                            let mut check = hash.clone();
-                            check.update(&frame[9..]);
-                            let sum = tag(&check);
+                            hash.update(&frame[9..]);
+                            let sum = tag(hash);
                             if !crate::proxy::constant_time_eq(&sum[..TAG], &frame[5..9]) {
                                 send_alert(&mut self.io);
                                 return Err(io::Error::other(
                                     "shadowtls v3: application HMAC mismatch",
                                 ));
                             }
-                            hash.update(&frame[9..]);
                             hash.update(&sum[..TAG]);
                             if frame.len() == 9 {
                                 continue;
@@ -1159,11 +1154,28 @@ fn client_certificate(options: &Json) -> Result<Option<Json>, String> {
     Ok(Some(object(entry)))
 }
 
+fn handoff_v1(client: &Connection, state: &TlsState) -> bool {
+    if state.version != Version::V1 {
+        return false;
+    }
+    if !state.prefix.is_empty()
+        && let Ok(mut front) = client.try_clone()
+        && front.write_all(&state.prefix).is_err()
+    {
+        return true;
+    }
+    let _ = state.io.set_read_timeout(None);
+    let _ = state.io.set_write_timeout(None);
+    crate::proxy::relay_handoff(client, &state.io);
+    true
+}
+
 impl ShadowTlsOut {
     pub(crate) fn edge(&self) -> Option<SocketAddr> {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn dial(self: &Arc<Self>, client: &Connection, _target: &Destination) {
         let Some(edge) = self.edge() else {
             return;
@@ -1185,6 +1197,9 @@ impl ShadowTlsOut {
         if self.version == Version::V3 && self.strict && !state.tls13 {
             eprintln!("shadowtls outbound: strict mode needs TLS 1.3");
             let _ = state.io.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        if handoff_v1(client, &state) {
             return;
         }
         let keys = if state.version == Version::V3 {
@@ -1240,6 +1255,7 @@ impl ShadowTlsOut {
                     frame: Vec::new(),
                     at: 0,
                     pending_end: 0,
+                    remaining: 0,
                 };
                 let mut out = front_read;
                 pump(&mut reader, &mut out);
@@ -1272,6 +1288,9 @@ impl ShadowTlsOut {
         let tap = Tap::new(raw, self.version, self.password.clone());
         let mut session = ferrox_core::tls::connect(&self.tls, tap)
             .map_err(|error| io::Error::other(format!("shadowtls TLS: {error}")))?;
+        if self.version == Version::V2 {
+            session.omit_session_tickets();
+        }
         if let Some(timeout) = self.handshake_timeout
             && let Some(deadline) = Instant::now().checked_add(timeout)
         {
@@ -2062,6 +2081,17 @@ fn serve_inner(
         }
     };
     let version = config.version;
+    if version == Version::V1 {
+        if let Some(first) = leftover.as_deref()
+            && !first.is_empty()
+        {
+            let mut sink = detour.try_clone()?;
+            sink.write_all(first)?;
+        }
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
+        crate::proxy::relay_handoff(client, &detour);
+        return Ok(());
+    }
     let password = authorized
         .password
         .clone()
@@ -2120,6 +2150,7 @@ fn serve_inner(
                 frame: Vec::new(),
                 at: 0,
                 pending_end: 0,
+                remaining: 0,
             };
             pump(&mut reader, &mut detour);
             let _ = detour.shutdown(std::net::Shutdown::Write);
@@ -2291,6 +2322,7 @@ mod tests {
             frame: Vec::new(),
             at: 0,
             pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2331,6 +2363,7 @@ mod tests {
             frame: Vec::new(),
             at: 0,
             pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 5];
         reader.read_exact(&mut got).unwrap();
@@ -2338,6 +2371,41 @@ mod tests {
         let mut got = [0u8; 6];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"second");
+    }
+
+    #[test]
+    fn v2_reads_the_payload_straight_into_the_caller() {
+        let (mut source, server) = tcp_pair();
+        source
+            .write_all(&record(23, [3, 3], b"hello world"))
+            .unwrap();
+        source.flush().unwrap();
+        drop(source);
+        let mut reader = Reader {
+            io: Prefixed {
+                inner: server,
+                prefix: Vec::new(),
+                at: 0,
+            },
+            version: Version::V2,
+            read: None,
+            ignore: None,
+            frame: Vec::new(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let mut first = [0u8; 5];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"hello");
+        assert_eq!(
+            reader.frame.capacity(),
+            0,
+            "a v2 payload never enters the frame buffer"
+        );
+        let mut rest = [0u8; 6];
+        reader.read_exact(&mut rest).unwrap();
+        assert_eq!(&rest, b" world");
     }
 
     #[test]
@@ -2375,6 +2443,7 @@ mod tests {
             frame: Vec::new(),
             at: 0,
             pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 8];
         reader.read_exact(&mut got).unwrap();
@@ -2417,6 +2486,7 @@ mod tests {
             frame: Vec::with_capacity(9 + payload.len() + TAG),
             at: 0,
             pending_end: 0,
+            remaining: 0,
         };
         let capacity = reader.frame.capacity();
         let pointer = reader.frame.as_ptr();
@@ -2512,6 +2582,32 @@ mod tests {
     }
 
     #[test]
+    fn v3_handshake_chain_carries_payloads_without_their_tags() {
+        let (tap_side, _peer) = tcp_pair();
+        let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
+        let random = [3u8; 32];
+        let mask = kdf("secret", &random);
+        tap.authorized = true;
+        tap.random = Some(random);
+        tap.mask = Some(mask);
+        let mut chain = context("secret");
+        tap.read_hmac = Some(chain.clone());
+        for payload in [&b"one"[..], &b"two"[..]] {
+            let mut cipher = payload.to_vec();
+            xor(&mut cipher, &mask);
+            chain.update(&cipher);
+            let sum = tag(&chain);
+            let mut body = sum[..TAG].to_vec();
+            body.extend_from_slice(&cipher);
+            let mut frame = vec![23, 3, 3];
+            frame.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(&body);
+            tap.process(frame).unwrap();
+        }
+        assert!(tap.authorized);
+    }
+
+    #[test]
     fn v3_application_data_without_a_record_key_revokes_authorization() {
         let (tap_side, _peer) = tcp_pair();
         let mut tap = Tap::new(tap_side, Version::V3, "secret".to_owned());
@@ -2549,6 +2645,7 @@ mod tests {
             frame: Vec::new(),
             at: 0,
             pending_end: 0,
+            remaining: 0,
         };
         let mut got = [0u8; 1];
         reader.read_exact(&mut got).unwrap();
@@ -2875,4 +2972,3 @@ mod math_order3_cost {
         assert_eq!(fast, old);
     }
 }
-
