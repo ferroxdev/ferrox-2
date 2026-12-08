@@ -220,10 +220,20 @@ fn random_profile() -> &'static Profile {
             "helloqq_11_1",
         ];
         let mut seed = [0u8; 8];
-        let _ = getrandom::fill(&mut seed);
+        if getrandom::fill(&mut seed).is_err() {
+            seed = fallback_seed();
+        }
         let pick = usize::from(u16::from_le_bytes([seed[0], seed[1]])) % POOL.len();
         profiles::profile(POOL[pick]).expect("the pool names pinned profiles")
     })
+}
+
+/// Entropy when the OS source fails: a fresh `RandomState` hash, never the constant that would pin one profile forever.
+fn fallback_seed() -> [u8; 8] {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+    hasher.finish().to_le_bytes()
 }
 
 /// A randomized spec is drawn once per process, as xray seeds its preset once:

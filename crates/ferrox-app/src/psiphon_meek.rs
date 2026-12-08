@@ -1015,6 +1015,7 @@ pub(crate) struct MeekHttp {
 struct MeekFailure {
     message: String,
     rejected: bool,
+    retry_after: Option<Duration>,
 }
 
 impl MeekFailure {
@@ -1022,7 +1023,18 @@ impl MeekFailure {
         Self {
             message: format!("psiphon meek status {status}"),
             rejected: true,
+            retry_after: None,
         }
+    }
+
+    fn rejected_with(status: u16, headers: &[(String, String)]) -> Self {
+        let mut failure = Self::rejected(status);
+        failure.retry_after = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+            .map(|seconds| Duration::from_secs(seconds).min(Duration::from_secs(60)));
+        failure
     }
 }
 
@@ -1031,6 +1043,7 @@ impl From<String> for MeekFailure {
         Self {
             message,
             rejected: false,
+            retry_after: None,
         }
     }
 }
@@ -1276,6 +1289,7 @@ impl MeekHttp {
         }
         let poll = body.is_empty();
         let mut sender = self.request_padding.take();
+        let padded_on = sender.is_some();
         let result = (|| -> Result<usize, String> {
             let body = match sender.as_mut() {
                 Some(sender) => sender.padded(body)?,
@@ -1290,16 +1304,19 @@ impl MeekHttp {
                 match self.exchange_into(body, &mut sink, max_body) {
                     Ok(()) => break,
                     Err(failure) => {
+                        // A padded attempt that may have reached the server has moved its cipher; resending (identically or re-padded) desyncs the pair, so the relay re-establishes instead.
                         let retry = !self.preconnected
                             && sink.written == 0
                             && attempts < MAX_REQUEST_RETRIES
+                            && !padded_on
                             && (poll || failure.rejected || self.stream.is_none());
                         self.stream = None;
                         if !retry {
                             return Err(failure.message);
                         }
                         attempts += 1;
-                        std::thread::sleep(Duration::from_millis(50 * u64::from(attempts)));
+                        let backoff = Duration::from_millis(50 * u64::from(attempts));
+                        std::thread::sleep(failure.retry_after.unwrap_or_default().max(backoff));
                         self.open()?;
                     }
                 }
@@ -1640,19 +1657,48 @@ impl MeekHttp {
                 headers.push(("Cookie", cookie));
             }
         }
+        let mut deduped: Vec<(&str, &str)> = Vec::with_capacity(headers.len());
+        let mut cookie_parts: Vec<&str> = Vec::new();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("cookie") {
+                cookie_parts.push(value);
+                continue;
+            }
+            if deduped
+                .iter()
+                .any(|(held, _)| held.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            deduped.push((name, value));
+        }
+        let cookie_joined = cookie_parts.join("; ");
+        if !cookie_parts.is_empty() {
+            deduped.push(("Cookie", &cookie_joined));
+        }
+        let mut headers = deduped;
         let timeout = self.budget()?;
         if let Some(MeekStream::H3(h3)) = self.stream.as_mut() {
             headers.retain(|(name, _)| !is_hop_by_hop(name));
+            let lowered: Vec<(String, &str)> = headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), *value))
+                .collect();
+            let lowered_refs: Vec<(&str, &str)> = lowered
+                .iter()
+                .map(|(name, value)| (name.as_str(), *value))
+                .collect();
             let reply = h3.round_trip(
                 host,
                 self.path,
-                &headers,
+                &lowered_refs,
                 body,
                 timeout,
                 h3_read_chunk(self.limit_buffer_sizes),
             )?;
             if reply.status != 200 {
-                return Err(MeekFailure::rejected(reply.status));
+                self.absorb_cookie(&reply.headers);
+                return Err(MeekFailure::rejected_with(reply.status, &reply.headers));
             }
             self.absorb_cookie(&reply.headers);
             let body = reply.body;
@@ -1691,7 +1737,8 @@ impl MeekHttp {
             reply = crate::foxy_account::read_head(&mut reader)
                 .map_err(|_| "psiphon meek response".to_owned())?;
             if reply.status != 200 {
-                return Err(MeekFailure::rejected(reply.status));
+                self.absorb_cookie(&reply.headers);
+                return Err(MeekFailure::rejected_with(reply.status, &reply.headers));
             }
             connection_close = crate::foxy_account::connection_closes(&reply.headers);
             if let Some(receiver) = self.response_padding.as_mut() {
@@ -1699,7 +1746,7 @@ impl MeekHttp {
                     &mut reader,
                     &reply.headers,
                     chunk,
-                    max_body.min(crate::foxy_account::MAX_BODY),
+                    max_body.min(8 * 1024 * 1024),
                 )
                 .map_err(|_| "psiphon meek response".to_owned())?;
                 let body = receiver.strip(&body)?;

@@ -143,7 +143,7 @@ fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
 }
 
 fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
-    let (tx, rx) = mpsc::sync_channel(1024);
+    let (tx, rx) = mpsc::sync_channel(64);
     let handle = std::thread::Builder::new()
         .name("ferrox-accesslog".to_owned())
         .spawn(move || {

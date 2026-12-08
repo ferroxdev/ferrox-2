@@ -9586,26 +9586,41 @@ fn apply_dial_port_limits(
     kept
 }
 
-/// The `PrioritizeTunnelProtocols` order: matching servers with an allowed port lead the list.
+/// The `PrioritizeTunnelProtocols` order: matching servers lead the list in the configured protocol order.
 fn prioritize_servers(servers: &mut Vec<Server>, protocols: &[String], count: usize) {
     if protocols.is_empty() || count == 0 {
         return;
     }
-    let mut priority = Vec::with_capacity(count.min(servers.len()));
-    let mut rest = Vec::with_capacity(servers.len());
-    for server in servers.drain(..) {
-        let matches = server_dial_port(&server).is_some_and(|(protocol, _)| {
-            protocols
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(protocol))
-        });
-        if matches && priority.len() < count {
-            priority.push(server);
-        } else {
-            rest.push(server);
+    let rank_of = |server: &Server| -> Option<usize> {
+        let protocol = server_dial_port(server).map(|(name, _)| name).or_else(|| {
+            server
+                .inproxy
+                .as_ref()
+                .map(|destination| destination.protocol)
+                .or_else(|| {
+                    server
+                        .tls_inproxy
+                        .as_ref()
+                        .map(|destination| destination.protocol)
+                })
+        })?;
+        protocols
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(protocol))
+    };
+    let mut ranked: Vec<(usize, usize, Server)> = Vec::new();
+    let mut rest: Vec<Server> = Vec::with_capacity(servers.len());
+    for (index, server) in servers.drain(..).enumerate() {
+        match rank_of(&server) {
+            Some(rank) => ranked.push((rank, index, server)),
+            None => rest.push(server),
         }
     }
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    let mut priority: Vec<Server> = ranked.into_iter().map(|(_, _, server)| server).collect();
+    let overflow: Vec<Server> = priority.split_off(count.min(priority.len()));
     priority.extend(rest);
+    priority.extend(overflow);
     *servers = priority;
 }
 
@@ -10096,7 +10111,7 @@ pub(crate) fn server_from_entry_json(
     let region = entry
         .get("region")
         .and_then(Json::as_str)
-        .map(str::to_owned);
+        .map(|code| ferrox_core::psiphon::region(code).unwrap_or_else(|| code.to_owned()));
     let provider_id = entry
         .get("providerID")
         .and_then(Json::as_str)

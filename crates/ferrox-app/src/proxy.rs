@@ -954,7 +954,13 @@ fn serve_inbounds_counted(
                         }
                     }
                     "hysteria" => {
-                        if serve_hysteria_inbound(address, inbound, freedom, label) {
+                        if serve_hysteria_inbound(
+                            address,
+                            inbound,
+                            freedom,
+                            label,
+                            tier2_plan.clone(),
+                        ) {
                             inbounds += 1;
                         }
                     }
@@ -2215,6 +2221,7 @@ fn serve_hysteria_thread(
             quic.as_ref(),
             realm.as_deref(),
             cancel.as_ref(),
+            None,
         );
         if let Some(stop) = worker_stop {
             stop.mark_closed();
@@ -6810,7 +6817,10 @@ fn portal_inbound(protocol: &str) -> bool {
 
 /// Protocols whose per-flow handler consults the route plan, so a reachable block lane is a refusal, not a wrong dial.
 fn block_ok_inbound(protocol: &str) -> bool {
-    matches!(canonical_protocol(protocol), "naive" | "tuic" | "anytls")
+    matches!(
+        canonical_protocol(protocol),
+        "naive" | "tuic" | "anytls" | "hysteria"
+    )
 }
 
 /// Whether a tag names a reverse portal the inbound carries.
@@ -19134,7 +19144,11 @@ fn serve_vless_kcp(
 }
 
 /// Hysteria v2 flow: acknowledge before dialing, so a refused dial reads as EOF rather than as a refusal.
-fn serve_hysteria_flow(mut flow: crate::hysteria::Flow, freedom: bool) {
+fn serve_hysteria_flow(
+    mut flow: crate::hysteria::Flow,
+    freedom: bool,
+    plan: Option<&Arc<RoutePlan>>,
+) {
     let _jobs = RelayJobsGuard::new();
     if !freedom {
         return;
@@ -19155,6 +19169,16 @@ fn serve_hysteria_flow(mut flow: crate::hysteria::Flow, freedom: bool) {
         flow.close();
         return;
     };
+    if let Some(plan) = plan {
+        let asked = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => Destination::Address(std::net::SocketAddr::new(ip, port)),
+            Err(_) => Destination::Name(host.to_owned(), port),
+        };
+        if plan.tier2_blocked(&asked, crate::router::Network::Tcp) {
+            flow.close();
+            return;
+        }
+    }
     let Some(target) = freedom_or_endpoint(host, port) else {
         flow.close();
         return;
@@ -19178,12 +19202,18 @@ fn serve_hysteria_flow(mut flow: crate::hysteria::Flow, freedom: bool) {
 }
 
 /// The `hysteria` inbound: v2 over the hysteria transport, users' passwords as auths; v1 over the binary control stream; other versions refused.
-fn serve_hysteria_inbound(address: &str, inbound: &Json, freedom: bool, path: &str) -> bool {
+fn serve_hysteria_inbound(
+    address: &str,
+    inbound: &Json,
+    freedom: bool,
+    path: &str,
+    plan: Option<Arc<RoutePlan>>,
+) -> bool {
     let settings = inbound.get("settings");
     let version =
         crate::config::hysteria_version(settings.and_then(|node| node.get("version"))).unwrap_or(2);
     if version == 1 {
-        return serve_hysteria_v1_inbound(address, inbound, freedom, path);
+        return serve_hysteria_v1_inbound(address, inbound, freedom, path, plan);
     }
     if version != 2 {
         eprintln!("hysteria inbound in {path} is not version 1 or 2: serves nothing");
@@ -19239,8 +19269,9 @@ fn serve_hysteria_inbound(address: &str, inbound: &Json, freedom: bool, path: &s
         .as_ref()
         .and_then(|params| params.cc)
         .unwrap_or(ferrox_core::hysteria::Congestion::Bbr);
+    let loop_plan = plan.clone();
     let serve: crate::hysteria::Serve = Arc::new(move |flow| {
-        serve_hysteria_flow(flow, freedom);
+        serve_hysteria_flow(flow, freedom, plan.as_ref());
     });
     let masq = crate::config::masquerade_from_stream(Some(stream));
     let realm = match crate::config::hysteria_realm_for_stream(Some(stream), hy) {
@@ -19264,13 +19295,20 @@ fn serve_hysteria_inbound(address: &str, inbound: &Json, freedom: bool, path: &s
             quic.as_ref(),
             realm.as_ref(),
             v6_only,
+            loop_plan,
         );
     });
     true
 }
 
 /// The v1 inbound: the binary control stream, users' `auth` strings, and the same stream/datagram shapes under ALPN `hysteria`.
-fn serve_hysteria_v1_inbound(address: &str, inbound: &Json, freedom: bool, path: &str) -> bool {
+fn serve_hysteria_v1_inbound(
+    address: &str,
+    inbound: &Json,
+    freedom: bool,
+    path: &str,
+    plan: Option<Arc<RoutePlan>>,
+) -> bool {
     let settings = inbound.get("settings");
     let auths: Vec<String> = settings
         .and_then(|node| node.get("users"))
@@ -19306,18 +19344,37 @@ fn serve_hysteria_v1_inbound(address: &str, inbound: &Json, freedom: bool, path:
     };
     let owned = address.to_owned();
     let v6_only = crate::sockopt::inbound_v6_only(inbound.get("streamSettings"));
+    let loop_plan = plan.clone();
     let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
-        serve_hysteria_v1_flow(flow, &host, port, freedom);
+        serve_hysteria_v1_flow(flow, &host, port, freedom, plan.as_ref());
     });
     thread::spawn(move || {
-        crate::hysteria_v1::serve_loop(&owned, &auths, &identity, &serve, &config, v6_only);
+        crate::hysteria_v1::serve_loop(
+            &owned, &auths, &identity, &serve, &config, v6_only, loop_plan,
+        );
     });
     true
 }
 
-fn serve_hysteria_v1_flow(mut flow: crate::hysteria::Flow, host: &str, port: u16, freedom: bool) {
+fn serve_hysteria_v1_flow(
+    mut flow: crate::hysteria::Flow,
+    host: &str,
+    port: u16,
+    freedom: bool,
+    plan: Option<&Arc<RoutePlan>>,
+) {
     if !freedom {
         return;
+    }
+    if let Some(plan) = plan {
+        let asked = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => Destination::Address(std::net::SocketAddr::new(ip, port)),
+            Err(_) => Destination::Name(host.to_owned(), port),
+        };
+        if plan.tier2_blocked(&asked, crate::router::Network::Tcp) {
+            flow.close();
+            return;
+        }
     }
     let Some(target) = freedom_or_endpoint(host, port) else {
         let mut reply = Vec::with_capacity(8);
@@ -21557,6 +21614,7 @@ fn serve_vmess_hysteria_inbound(
             config.quic.as_ref(),
             config.realm.as_deref(),
             cancel.as_ref(),
+            None,
         );
         if let Some(stop) = worker_stop {
             stop.mark_closed();
@@ -32213,6 +32271,10 @@ fn relay_trojan_with_fallbacks<S>(
         }
     }
     if n < 58 || window[56] != b'\r' || !key.iter().any(|key| key_agrees(&window[..56], key)) {
+        // A recognized password hash is the wire credential: a malformed or stalled probe after it is dropped, never forwarded to the cover dest in the clear.
+        if n >= 56 && key.iter().any(|key| key_agrees(&window[..56], key)) {
+            return;
+        }
         let Some(raw) = raw.as_ref() else {
             return;
         };
@@ -65699,6 +65761,69 @@ mod tests {
         );
     }
 
+    /// A malformed probe after a valid password hash is dropped whole: the hash is the wire
+    /// credential, so forwarding it to the cover dest would hand it out in the clear.
+    #[test]
+    fn a_trojan_probe_with_a_valid_key_is_dropped_not_forwarded() {
+        let (cert, key, client) = tls_cert_json();
+        let cover = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let cover_port = cover.local_addr().expect("addr").port();
+        let cover_got = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&cover_got);
+        thread::spawn(move || {
+            let Ok((mut socket, _)) = cover.accept() else {
+                return;
+            };
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 1024];
+            loop {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if let Ok(mut got) = recorded.lock() {
+                            got.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        });
+        let inbound = crate::json::parse(&format!(
+            r#"{{"protocol": "trojan",
+                "settings": {{"clients": [{{"password": "secret"}}],
+                    "fallbacks": [{{"dest": "127.0.0.1:{cover_port}", "xver": 1}}]}},
+                "streamSettings": {{"network": "tcp", "security": "tls",
+                    "tlsSettings": {{"certificates": [{{"certificate": {cert}, "key": {key}}}]}}}}}}"#
+        ))
+        .expect("parses");
+        let probe = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let address = format!("127.0.0.1:{port}");
+        assert!(serve_trojan_inbound(&address, &inbound, true, None));
+        let waited = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "trojan listener never bound"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let addr: SocketAddr = address.parse().expect("addr");
+        let mut session = dial_tls_session(&addr, &client, None).expect("dialled");
+        let mut probe_bytes = trojan_key("secret").to_vec();
+        probe_bytes.extend_from_slice(b"aa");
+        session.write_all(&probe_bytes).expect("writes");
+        let mut buf = [0u8; 64];
+        let read = session.read(&mut buf);
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the malformed authenticated probe is dropped, not answered: {read:?}"
+        );
+        thread::sleep(Duration::from_millis(300));
+        let got = cover_got.lock().expect("records");
+        assert!(got.is_empty(), "the cover dest received nothing: {got:?}");
+    }
+
     /// A per-process offset below the ephemeral range: two worktrees' suites share these fixed
     /// probe ports, and a leaked suite must not take another's.
     fn trojan_probe_base() -> u16 {
@@ -81925,7 +82050,7 @@ mod tests {
     }
 
     fn hysteria_v2_loop(auth: &str) -> (u16, Vec<Vec<u8>>) {
-        let serve: crate::hysteria::Serve = Arc::new(|flow| serve_hysteria_flow(flow, true));
+        let serve: crate::hysteria::Serve = Arc::new(|flow| serve_hysteria_flow(flow, true, None));
         hysteria_loop_serve(auth, "", ferrox_core::hysteria::Masquerade::NotFound, serve)
     }
 
@@ -82640,6 +82765,7 @@ mod tests {
                 &masq,
                 &serve,
                 std::time::Duration::from_secs(60),
+                None,
                 None,
                 None,
                 None,
@@ -84735,6 +84861,7 @@ mod tests {
                 None,
                 None,
                 Some(&cancel),
+                None,
             );
             worker_stop.mark_closed();
         });
@@ -84861,7 +84988,7 @@ mod tests {
         let port = sock.local_addr().expect("addr").port();
         let auth = auth.to_owned();
         let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
-            serve_hysteria_v1_flow(flow, &host, port, true);
+            serve_hysteria_v1_flow(flow, &host, port, true, None);
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -85131,7 +85258,7 @@ mod tests {
         let identity = crate::config::tls_identity_from_settings(stream).expect("identity");
         let config = crate::config::hysteria_v1_config(Some(stream)).expect("config");
         let serve: crate::hysteria_v1::Serve = Arc::new(move |flow, host, port| {
-            serve_hysteria_v1_flow(flow, &host, port, true);
+            serve_hysteria_v1_flow(flow, &host, port, true, None);
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         thread::spawn(move || {

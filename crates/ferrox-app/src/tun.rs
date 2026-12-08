@@ -18,6 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, UdpSocket};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::io::FromRawFd;
@@ -790,7 +791,7 @@ const PING_PONG_SPIN: std::time::Duration = std::time::Duration::from_micros(40)
 /// Answers in a row that may miss before a flow stops waiting: a conversation answers inside the window every time, where a bulk upload's peer never does, and paying the wait four times once costs a flow less than a millisecond.
 const PING_PONG_MISSES: u32 = 4;
 
-/// Emit one segment an upstream read already landed in `buf[body..body + n]` and whose sequence the reader reserved under its gate, returning the cursor it carried. The response thread and the queue's inline serve share it, so the GSO split and the bytes cannot drift apart; bytes a device did not accept are consumed and cannot be re-read, so a refusal is an error both callers end the flow on.
+/// Emit one segment an upstream read already landed in `buf[body..body + n]` and whose sequence the reader reserved under its gate, returning the cursor it carried. The response thread and the queue's inline serve share it, so the GSO split and the bytes cannot drift apart; a device refusal retries inside a short budget (the bytes are held here), because a transient ring-full cannot un-consume them.
 #[allow(clippy::too_many_arguments)]
 fn emit_upstream(
     flow: &Flow,
@@ -801,7 +802,7 @@ fn emit_upstream(
     max: usize,
     src: (IpAddr, u16),
     dst: (IpAddr, u16),
-    write: impl FnOnce(&[u8], bool) -> io::Result<bool>,
+    mut write: impl FnMut(&[u8], bool) -> io::Result<bool>,
 ) -> io::Result<u32> {
     let head = ip_header_len(src.0, dst.0).ok_or(io::ErrorKind::InvalidInput)?;
     let body = head + 20;
@@ -821,10 +822,23 @@ fn emit_upstream(
     ) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    match write(&buf[..body + n], gso) {
-        Ok(true) => Ok(ack),
-        Ok(false) => Err(io::ErrorKind::WriteZero.into()),
-        Err(error) => Err(error),
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match write(&buf[..body + n], gso) {
+            Ok(true) => return Ok(ack),
+            Ok(false) => {
+                if flow.signaled.load(Relaxed) || Instant::now() >= deadline {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -2499,6 +2513,8 @@ struct Leg {
     id: u64,
     socket: Arc<UdpSocket>,
     stop: Arc<AtomicBool>,
+    /// The last outbound datagram on this leg: a one-way flow's leg lives while it keeps sending.
+    heard: Arc<Mutex<Instant>>,
     relay: Option<SocketAddr>,
     #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     association: Option<SocketAddr>,
@@ -2911,6 +2927,7 @@ impl Handler {
                         }
                     };
                     let stop = Arc::new(AtomicBool::new(false));
+                    let heard = Arc::new(Mutex::new(Instant::now()));
                     let socket = Arc::new(open_leg(
                         &self.device,
                         relay,
@@ -2924,12 +2941,14 @@ impl Handler {
                         &self.flows.ended_tx,
                         control,
                         &stop,
+                        Arc::clone(&heard),
                     )?);
                     self.legs.watch(&stop);
                     vacant.insert(Leg {
                         id,
                         socket: Arc::clone(&socket),
                         stop: Arc::clone(&stop),
+                        heard,
                         relay: direct,
                         association,
                     });
@@ -2937,6 +2956,14 @@ impl Handler {
                 }
             }
         };
+        {
+            let table = self.legs.table();
+            if let Some(entry) = table.get(&key)
+                && let Ok(mut heard) = entry.heard.lock()
+            {
+                *heard = Instant::now();
+            }
+        }
         let mut frame = std::mem::take(&mut self.frame);
         let (front, tail) = crate::proxy::socks_udp_parts(&mut frame, &target, payload);
         let sent = crate::proxy::send_two(&leg, front, tail);
@@ -3127,11 +3154,14 @@ impl Handler {
             false,
             &mut emit,
         );
-        let _ = self
+        let delivered = self
             .device
-            .write_packet_stopping(&emit, self.stopping.as_deref());
+            .write_packet_stopping(&emit, self.stopping.as_deref())
+            .unwrap_or(false);
         self.emit = emit;
-        flow.last_acked.store(rcv, Relaxed);
+        if delivered {
+            flow.last_acked.store(rcv, Relaxed);
+        }
     }
 
     /// Take the answer a request-and-reply earns, on the queue thread that still holds the flow, so the transaction costs no response-thread wake. A non-blocking read never waits and the stream hands each byte to exactly one reader, so a flow thread parked in its own read keeps what this leaves. A flow learns whether an answer is due: it waits one exchange window while answers have been landing, and a bulk upload's four misses cost a millisecond once and leave it one non-blocking read per segment.
@@ -3592,7 +3622,14 @@ impl Handler {
                     false,
                     &mut pkt,
                 );
-                let _ = dev_writer.write_packet(&pkt);
+                let fin_deadline = Instant::now() + Duration::from_millis(250);
+                loop {
+                    match dev_writer.write_packet(&pkt) {
+                        Ok(true) => break,
+                        _ if Instant::now() >= fin_deadline => break,
+                        _ => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
             }
             if half_closed {
                 // The FIN above closed the download; the upload stays until the device's FIN or a stall budget, never reaped by a removal queued before it. A segment that moves the receive window is progress, so an upload longer than one budget is not cut on the clock.
@@ -3780,6 +3817,7 @@ fn open_leg(
     ended: &mpsc::Sender<Ended>,
     control: Option<Connection>,
     stop: &Arc<AtomicBool>,
+    heard: Arc<Mutex<Instant>>,
 ) -> io::Result<UdpSocket> {
     let leg = crate::proxy::relay_leg_armed(relay, idle)?;
     let reader = leg.try_clone()?;
@@ -3800,7 +3838,10 @@ fn open_leg(
         let mut armed = None;
         while !stop.load(Relaxed) {
             let now = std::time::Instant::now();
-            let Some(left) = idle.checked_sub(now.saturating_duration_since(last_heard)) else {
+            let outbound = heard
+                .lock()
+                .map_or(last_heard, |heard| (*heard).max(last_heard));
+            let Some(left) = idle.checked_sub(now.saturating_duration_since(outbound)) else {
                 break;
             };
             if left.is_zero() {
@@ -3813,11 +3854,7 @@ fn open_leg(
             }
             let n = match reader.recv(&mut buf) {
                 Ok(n) => {
-                    let now = std::time::Instant::now();
-                    if now.saturating_duration_since(last_heard) >= idle {
-                        break;
-                    }
-                    last_heard = now;
+                    last_heard = std::time::Instant::now();
                     n
                 }
                 Err(error)

@@ -1919,8 +1919,19 @@ pub(crate) type UsersRef = std::sync::Arc<Users>;
 
 impl Users {
     pub(crate) fn with(entries: Vec<User>) -> UsersRef {
+        let mut unique: Vec<User> = Vec::with_capacity(entries.len());
+        for user in entries {
+            if unique.iter().any(|held| held.id == user.id) {
+                eprintln!(
+                    "vmess: a second entry for one user id ({}) is dropped; the first entry wins",
+                    user.email
+                );
+            } else {
+                unique.push(user);
+            }
+        }
         std::sync::Arc::new(Self {
-            entries: std::sync::Mutex::new(entries),
+            entries: std::sync::Mutex::new(unique),
             portals: std::sync::Mutex::new(None),
         })
     }
@@ -3394,6 +3405,33 @@ mod tests {
         let uuid = [0x11u8; 16];
         assert_ne!(instruction_key(&uuid), uuid);
         assert_eq!(instruction_key(&uuid), instruction_key(&uuid));
+    }
+
+    #[test]
+    fn duplicate_user_ids_keep_only_the_first_entry() {
+        let id = [7u8; 16];
+        let users = Users::with(vec![
+            User {
+                level: 0,
+                email: "first".to_owned(),
+                id,
+                no_termination: false,
+            },
+            User {
+                level: 1,
+                email: "second".to_owned(),
+                id,
+                no_termination: false,
+            },
+        ]);
+        let listed = users.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].email, "first");
+        assert!(
+            !users.remove_email("second"),
+            "the shadowed entry was never held"
+        );
+        assert!(users.remove_email("first"));
     }
 
     #[test]

@@ -33,6 +33,8 @@ fn unix_now() -> i64 {
 #[derive(Debug)]
 pub(crate) struct Observatory {
     snapshot: Mutex<Arc<[Observed]>>,
+    /// Bumped by every spawn: a superseded probe loop stops at its next turn instead of publishing over the new loop's snapshot.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Observatory {
@@ -53,6 +55,7 @@ impl Observatory {
     pub(crate) fn seeded(statuses: &[Observed]) -> Arc<Self> {
         Arc::new(Self {
             snapshot: Mutex::new(Arc::from(statuses.to_vec())),
+            generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -64,6 +67,7 @@ pub(crate) fn configure(root: &Json) -> Result<Option<Arc<Observatory>>, String>
     Ok(parse(root)?.map(|_| {
         Arc::new(Observatory {
             snapshot: Mutex::new(Arc::from(Vec::new())),
+            generation: std::sync::atomic::AtomicU64::new(0),
         })
     }))
 }
@@ -327,7 +331,6 @@ fn targets(
         })
         .collect();
     tags.sort_by(|left, right| left.0.cmp(&right.0));
-    tags.truncate(64);
     tags.into_iter()
         .filter_map(|(tag, config)| {
             if let Some(target) = route.and_then(|route| route.probe_target(&tag)) {
@@ -347,6 +350,9 @@ fn targets(
                 }
             }
         })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .take(64)
         .collect()
 }
 
@@ -358,9 +364,20 @@ fn spawn_legacy(
 ) {
     let targets = targets(root, &config.selectors, route);
     let observatory = Arc::clone(observatory);
+    let generation = observatory
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
     std::thread::spawn(move || {
         let mut statuses: Vec<Observed> = Vec::new();
         loop {
+            if observatory
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != generation
+            {
+                return;
+            }
             if targets.is_empty() {
                 std::thread::sleep(config.interval);
                 continue;
@@ -390,6 +407,13 @@ fn spawn_legacy(
                 continue;
             }
             for (tag, outbound) in &targets {
+                if observatory
+                    .generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != generation
+                {
+                    return;
+                }
                 let result = probe(outbound, &config.url, "GET", Duration::from_secs(5), false);
                 update_legacy_status(&mut statuses, &observatory, tag, &result);
                 std::thread::sleep(config.interval);
@@ -452,6 +476,10 @@ fn spawn_burst(
 ) {
     let targets = targets(root, &config.selectors, route);
     let observatory = Arc::clone(observatory);
+    let generation = observatory
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
     std::thread::spawn(move || {
         let window = config
             .settings
@@ -459,6 +487,13 @@ fn spawn_burst(
             .saturating_mul(config.settings.samples as u32);
         if targets.is_empty() {
             loop {
+                if observatory
+                    .generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != generation
+                {
+                    return;
+                }
                 std::thread::sleep(window);
             }
         }
@@ -472,6 +507,13 @@ fn spawn_burst(
             Duration::ZERO,
         );
         loop {
+            if observatory
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != generation
+            {
+                return;
+            }
             std::thread::sleep(window);
             burst_check(
                 &observatory,
@@ -994,6 +1036,23 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn an_unbuildable_tag_does_not_starve_the_probe_cap() {
+        let mut text = String::from(r#"{"outbounds":[{"tag":"p00","protocol":"no-such-protocol"}"#);
+        for index in 1..=64u16 {
+            use std::fmt::Write as _;
+            let _ = write!(text, r#",{{"tag":"p{index:02}","protocol":"freedom"}}"#);
+        }
+        text.push_str("]}");
+        let root = crate::json::parse(&text).expect("parses");
+        let built = targets(&root, &["p".to_owned()], None);
+        assert_eq!(built.len(), 64);
+        assert!(
+            built.iter().any(|(tag, _)| tag == "p64"),
+            "the last valid tag survives the cap"
+        );
+    }
+
+    #[test]
     fn a_probe_target_label_hides_credentials_and_query() {
         let label =
             probe_target_label("https://user:s3cr3t@127.0.0.1:9/generate_204?token=s3cr3t2");
@@ -1005,6 +1064,7 @@ mod tests {
     fn a_failed_legacy_probe_keeps_the_reference_delay() {
         let observatory = Observatory {
             snapshot: Mutex::new(Arc::from(Vec::new())),
+            generation: std::sync::atomic::AtomicU64::new(0),
         };
         let mut statuses = Vec::new();
         update_legacy_status(
@@ -1410,6 +1470,7 @@ mod tests {
         )];
         let observatory = Observatory {
             snapshot: Mutex::new(Arc::from(Vec::new())),
+            generation: std::sync::atomic::AtomicU64::new(0),
         };
         let mut results = Vec::new();
         burst_check(

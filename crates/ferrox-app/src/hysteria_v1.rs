@@ -866,6 +866,7 @@ impl UdpLane {
 
 #[derive(Default)]
 struct UdpLane {
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
     sessions: HashSet<u32>,
     flows: HashMap<u32, UdpFlow>,
     pending: HashMap<u32, PendingUdp>,
@@ -1214,6 +1215,7 @@ fn relay_datagrams(
     let Ok(mut lane) = lane_handle.lock() else {
         return;
     };
+    let plan = lane.plan.clone();
     let now = now_nanos();
     while let Ok(data) = conn.dgram_recv_buf() {
         let Ok(message) = wire::decode_udp(&data) else {
@@ -1247,12 +1249,21 @@ fn relay_datagrams(
                         }
                         peer
                     };
-                    if let Some(peer) = peer {
+                    let blocked = plan.as_ref().is_some_and(|plan| {
+                        let asked = match host.parse::<std::net::IpAddr>() {
+                            Ok(ip) => crate::proxy::Destination::Address(
+                                std::net::SocketAddr::new(ip, port),
+                            ),
+                            Err(_) => crate::proxy::Destination::Name(host.to_owned(), port),
+                        };
+                        plan.tier2_blocked(&asked, crate::router::Network::Udp)
+                    });
+                    if let Some(peer) = peer.filter(|_| !blocked) {
                         flow.assocs.flush(at);
                         let _ = flow
                             .target
                             .send_to(message.payload, target_addr(&flow.target, peer));
-                    } else if flow.assocs.waiting < MAX_PENDING_DATAGRAMS {
+                    } else if peer.is_none() && flow.assocs.waiting < MAX_PENDING_DATAGRAMS {
                         queued = flow.assocs.enqueue(at, message.payload);
                     }
                 }
@@ -1349,7 +1360,15 @@ fn resolve_pending(
             .map(std::iter::Iterator::collect)
     })
     .and_then(|addrs| crate::proxy::global_first(addrs).into_iter().next());
-    let Some(peer) = peer else {
+    let blocked = lane.lock().is_ok_and(|lane| {
+        lane.plan.as_ref().is_some_and(|plan| {
+            plan.tier2_blocked(
+                &crate::proxy::Destination::Name(host.clone(), port),
+                crate::router::Network::Udp,
+            )
+        })
+    });
+    let Some(peer) = peer.filter(|_| !blocked) else {
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
         {
@@ -1451,12 +1470,18 @@ fn resolve_dest(
     let Ok(mut lane) = handle.lock() else {
         return;
     };
+    let blocked = lane.plan.as_ref().is_some_and(|plan| {
+        plan.tier2_blocked(
+            &crate::proxy::Destination::Name(host.clone(), port),
+            crate::router::Network::Udp,
+        )
+    });
     if let Some(flow) = lane.flows.get_mut(&session)
         && flow.generation == generation
         && let Some(at) = flow.assocs.find(&host, port)
     {
         flow.assocs.list[at].resolving = false;
-        if let Some(peer) = peer {
+        if let Some(peer) = peer.filter(|_| !blocked) {
             flow.assocs.list[at].dest = Some(peer);
             flow.assocs.drain(at, |payload| {
                 let _ = flow
@@ -1579,6 +1604,7 @@ struct Router<'a> {
     auths: &'a [String],
     serve: &'a Serve,
     udp_idle: Duration,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
     routes: HashMap<Vec<u8>, Inbound>,
     by_initial_dcid: HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
 }
@@ -1625,7 +1651,10 @@ impl Router<'_> {
             served: HashSet::new(),
             wakes: HashMap::new(),
             send: StreamWake::new(),
-            udp: Arc::new(Mutex::new(UdpLane::default())),
+            udp: Arc::new(Mutex::new(UdpLane {
+                plan: self.plan.clone(),
+                ..UdpLane::default()
+            })),
             next_udp: 1,
             initial_dcid: initial_dcid.to_vec(),
             peer: from,
@@ -1829,6 +1858,7 @@ pub(crate) fn serve_loop(
     serve: &Serve,
     config: &ferrox_core::hysteria::Config,
     v6_only: bool,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
     let Some(bound) = address.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
         return;
@@ -1837,7 +1867,7 @@ pub(crate) fn serve_loop(
         return;
     };
     let local = sock.local_addr().unwrap_or(bound);
-    serve_socket(sock, local, auths, identity, serve, config, None);
+    serve_socket(sock, local, auths, identity, serve, config, None, plan);
 }
 
 /// Serve a socket the caller already bound, so a test can name the port before the worker starts and
@@ -1854,9 +1884,10 @@ pub(crate) fn serve_bound(
     let Ok(local) = sock.local_addr() else {
         return;
     };
-    serve_socket(sock, local, auths, identity, serve, config, ready);
+    serve_socket(sock, local, auths, identity, serve, config, ready, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_socket(
     sock: UdpSocket,
     local: SocketAddr,
@@ -1865,6 +1896,7 @@ fn serve_socket(
     serve: &Serve,
     config: &ferrox_core::hysteria::Config,
     ready: Option<&dyn Fn()>,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
     let Some(mut template) = server_config(identity, config.cc, config.quic.as_ref()) else {
         eprintln!("hysteria v1 inbound on {local} cannot build its quic tls: serves nothing");
@@ -1880,6 +1912,7 @@ fn serve_socket(
         auths,
         serve,
         udp_idle: Duration::from_secs(config.udp_idle),
+        plan,
         routes: HashMap::new(),
         by_initial_dcid: HashMap::new(),
     };
@@ -2398,6 +2431,7 @@ mod tests {
             auths: &auths,
             serve: &handler,
             udp_idle: Duration::from_secs(60),
+            plan: None,
             routes: table,
             by_initial_dcid: by_original,
         };
@@ -2480,6 +2514,7 @@ mod tests {
                 auths: &auths,
                 serve: &handler,
                 udp_idle,
+                plan: None,
                 routes: by_scid,
                 by_initial_dcid: HashMap::new(),
             };
@@ -2552,6 +2587,7 @@ mod tests {
                     ..ferrox_core::hysteria::Config::default()
                 },
                 false,
+                None,
             );
         });
 
