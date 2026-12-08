@@ -185,12 +185,8 @@ pub fn start(
     })?;
     let pid = child.id();
     let recent = Arc::new(Mutex::new(Vec::<String>::new()));
-    if let Some(stdout) = child.stdout.take() {
-        pump(stdout, events.clone(), Arc::clone(&recent), false);
-    }
-    if let Some(stderr) = child.stderr.take() {
-        pump(stderr, events.clone(), Arc::clone(&recent), true);
-    }
+    let tun_ready_flag = Arc::new(AtomicBool::new(false));
+    spawn_pumps(&mut child, events, &recent, &tun_ready_flag);
 
     let ready_timeout = if settings.tun {
         Duration::from_secs(120)
@@ -209,7 +205,7 @@ pub fn start(
             ));
         }
         // Latch the ready line: the recent-log ring can evict it before the probe lands.
-        tun_seen |= settings.tun && tun_ready(&recent);
+        tun_seen |= settings.tun && (tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent));
         let probe = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
         if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
             && (!settings.tun || tun_seen)
@@ -409,11 +405,32 @@ exit 1
 "
 }
 
+fn spawn_pumps(
+    child: &mut std::process::Child,
+    events: &EventSink,
+    recent: &Arc<Mutex<Vec<String>>>,
+    ready: &Arc<AtomicBool>,
+) {
+    if let Some(stdout) = child.stdout.take() {
+        pump(
+            stdout,
+            events.clone(),
+            Arc::clone(recent),
+            false,
+            Some(Arc::clone(ready)),
+        );
+    }
+    if let Some(stderr) = child.stderr.take() {
+        pump(stderr, events.clone(), Arc::clone(recent), true, None);
+    }
+}
+
 fn pump<R: std::io::Read + Send + 'static>(
     stream: R,
     events: EventSink,
     recent: Arc<Mutex<Vec<String>>>,
     stderr: bool,
+    ready: Option<Arc<AtomicBool>>,
 ) {
     thread::Builder::new()
         .name("ferrox-engine-log".to_owned())
@@ -432,6 +449,12 @@ fn pump<R: std::io::Read + Send + 'static>(
                         }
                         if text.is_empty() {
                             continue;
+                        }
+                        if text.starts_with("tun inbound: interface ")
+                            && text.contains(" up (stack ")
+                            && let Some(flag) = &ready
+                        {
+                            flag.store(true, Ordering::Relaxed);
                         }
                         if let Ok(mut lines) = recent.lock() {
                             if lines.len() >= 64 {

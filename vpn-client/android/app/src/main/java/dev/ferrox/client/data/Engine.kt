@@ -115,6 +115,7 @@ class Engine(
             "ferrox-client-${System.currentTimeMillis()}.json",
             config.json,
         )
+        ensureGeoAssets()
         val stopFile = File(store.stateDir, "engine-${System.nanoTime()}.stop")
         stopFile.delete()
         var running: Process? = null
@@ -224,6 +225,19 @@ class Engine(
             launch.stopFile.delete()
         }
         launch.configFile.delete()
+    }
+
+    private fun ensureGeoAssets() {
+        val dir = File(store.stateDir, "assets").apply { mkdirs() }
+        for (name in listOf("geosite.dat", "geoip.dat")) {
+            val target = File(dir, name)
+            if (target.isFile && target.length() > 0) continue
+            runCatching {
+                context.assets.open("geo/$name").use { input ->
+                    target.outputStream().use { out -> input.copyTo(out) }
+                }
+            }
+        }
     }
 
     private fun startNativeLogPump() {
