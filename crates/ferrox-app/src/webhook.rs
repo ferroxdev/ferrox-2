@@ -336,8 +336,7 @@ impl Webhook {
         let mut headers = self.headers.clone();
         let mut method = "POST";
         let mut body = body;
-        // The configured URL may name a local service by design; a hop another origin sends
-        // the chain to may not land on a local address merely because its name resolves there.
+        // The configured URL may name a local service; a cross-origin hop may not resolve there.
         let mut global_only = false;
         for _ in 0..=10 {
             url.userinfo.clone_from(&credentials);
@@ -438,9 +437,7 @@ impl Webhook {
     }
 
     /// The address the URL names: the socket path it carries, or the first address its host resolves
-    /// to. Each attempt spends only what the one deadline has left, including resolution. A
-    /// cross-origin redirect hop (`global_only`) dials global addresses only, so a name another
-    /// origin controls cannot land the POST on this host's own services by resolving there.
+    /// to. Each attempt spends only what the one deadline has left, including resolution.
     fn dial(
         &self,
         url: &HttpUrl,

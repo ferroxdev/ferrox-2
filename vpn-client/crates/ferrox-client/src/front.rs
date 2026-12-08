@@ -655,8 +655,7 @@ fn serve_http(
         }
         return relay(client, upstream, target.label(), meter);
     }
-    // Collected first: scanning for Host must not consume the headers it scans past, and
-    // every header but the proxy ones rides the rewritten request to the target.
+    // Collected first, so scanning for Host consumes no header it scans past.
     let header_lines: Vec<&str> = lines.collect();
     let host_header = header_lines.iter().find_map(|line| {
         line.split_once(':')
