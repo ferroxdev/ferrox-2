@@ -169,8 +169,25 @@ impl TcpSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tls(
     host: &str,
+    port: u16,
+    query: &[u8],
+    tag: Option<&str>,
+    options: Option<&SocketOptions>,
+    timeout: Duration,
+    local: bool,
+) -> Result<Vec<u8>, String> {
+    tls_named(host, host, port, query, tag, options, timeout, local)
+}
+
+/// A TLS resolver query dialled at `host` but authenticated as `server_name`, so an
+/// address-literal bootstrap can present the resolver's own name instead of its IP.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tls_named(
+    host: &str,
+    server_name: &str,
     port: u16,
     query: &[u8],
     tag: Option<&str>,
@@ -184,7 +201,7 @@ pub(crate) fn tls(
         deadline,
     );
     let config = std::sync::Arc::new(ferrox_core::tls::TlsConfig {
-        server_name: host.to_owned(),
+        server_name: server_name.to_owned(),
         alpn: Vec::new().into(),
         roots: crate::quic::system_roots(),
         cert_pins: std::sync::Arc::default(),
@@ -228,8 +245,28 @@ pub(crate) fn doh(
     timeout: Duration,
     local: bool,
 ) -> Result<Vec<u8>, String> {
+    doh_named(
+        host, host, port, path, cleartext, query, tag, options, timeout, local,
+    )
+}
+
+/// A `DoH` query dialled at `host` but authenticated and addressed as `server_name`, so an
+/// address-literal bootstrap can present the resolver's own name instead of its IP.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn doh_named(
+    host: &str,
+    server_name: &str,
+    port: u16,
+    path: &str,
+    cleartext: bool,
+    query: &[u8],
+    tag: Option<&str>,
+    options: Option<&SocketOptions>,
+    timeout: Duration,
+    local: bool,
+) -> Result<Vec<u8>, String> {
     let default_port = if cleartext { 80 } else { 443 };
-    let authority = doh_authority(host, port, default_port);
+    let authority = doh_authority(server_name, port, default_port);
     let scheme = if cleartext { "http" } else { "https" };
     let deadline = Instant::now() + timeout;
     let stream = connect(host, port, tag, options, deadline, local)?;
@@ -244,7 +281,7 @@ pub(crate) fn doh(
         );
     }
     let config = std::sync::Arc::new(ferrox_core::tls::TlsConfig {
-        server_name: host.to_owned(),
+        server_name: server_name.to_owned(),
         alpn: vec![b"h2".to_vec()].into(),
         roots: crate::quic::system_roots(),
         cert_pins: std::sync::Arc::default(),
