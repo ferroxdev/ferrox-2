@@ -137,6 +137,7 @@ static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// How many access lines the full writer queue has dropped.
+#[allow(dead_code)]
 pub(crate) fn dropped_lines() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }

@@ -32271,6 +32271,10 @@ fn relay_trojan_with_fallbacks<S>(
         }
     }
     if n < 58 || window[56] != b'\r' || !key.iter().any(|key| key_agrees(&window[..56], key)) {
+        // A recognized password hash is the wire credential: a malformed or stalled probe after it is dropped, never forwarded to the cover dest in the clear.
+        if n >= 56 && key.iter().any(|key| key_agrees(&window[..56], key)) {
+            return;
+        }
         let Some(raw) = raw.as_ref() else {
             return;
         };
@@ -65755,6 +65759,69 @@ mod tests {
             got.ends_with(b"hello\n"),
             "the cover site echoes the probe: {got:?}"
         );
+    }
+
+    /// A malformed probe after a valid password hash is dropped whole: the hash is the wire
+    /// credential, so forwarding it to the cover dest would hand it out in the clear.
+    #[test]
+    fn a_trojan_probe_with_a_valid_key_is_dropped_not_forwarded() {
+        let (cert, key, client) = tls_cert_json();
+        let cover = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let cover_port = cover.local_addr().expect("addr").port();
+        let cover_got = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&cover_got);
+        thread::spawn(move || {
+            let Ok((mut socket, _)) = cover.accept() else {
+                return;
+            };
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 1024];
+            loop {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if let Ok(mut got) = recorded.lock() {
+                            got.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        });
+        let inbound = crate::json::parse(&format!(
+            r#"{{"protocol": "trojan",
+                "settings": {{"clients": [{{"password": "secret"}}],
+                    "fallbacks": [{{"dest": "127.0.0.1:{cover_port}", "xver": 1}}]}},
+                "streamSettings": {{"network": "tcp", "security": "tls",
+                    "tlsSettings": {{"certificates": [{{"certificate": {cert}, "key": {key}}}]}}}}}}"#
+        ))
+        .expect("parses");
+        let probe = crate::conn::test_bind("127.0.0.1:0").expect("binds");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let address = format!("127.0.0.1:{port}");
+        assert!(serve_trojan_inbound(&address, &inbound, true, None));
+        let waited = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "trojan listener never bound"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let addr: SocketAddr = address.parse().expect("addr");
+        let mut session = dial_tls_session(&addr, &client, None).expect("dialled");
+        let mut probe_bytes = trojan_key("secret").to_vec();
+        probe_bytes.extend_from_slice(b"aa");
+        session.write_all(&probe_bytes).expect("writes");
+        let mut buf = [0u8; 64];
+        let read = session.read(&mut buf);
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the malformed authenticated probe is dropped, not answered: {read:?}"
+        );
+        thread::sleep(Duration::from_millis(300));
+        let got = cover_got.lock().expect("records");
+        assert!(got.is_empty(), "the cover dest received nothing: {got:?}");
     }
 
     /// A per-process offset below the ephemeral range: two worktrees' suites share these fixed

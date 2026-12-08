@@ -10096,7 +10096,7 @@ pub(crate) fn server_from_entry_json(
     let region = entry
         .get("region")
         .and_then(Json::as_str)
-        .map(str::to_owned);
+        .map(|code| ferrox_core::psiphon::region(code).unwrap_or_else(|_| code.to_owned()));
     let provider_id = entry
         .get("providerID")
         .and_then(Json::as_str)

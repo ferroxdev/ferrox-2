@@ -3127,11 +3127,14 @@ impl Handler {
             false,
             &mut emit,
         );
-        let _ = self
+        let delivered = self
             .device
-            .write_packet_stopping(&emit, self.stopping.as_deref());
+            .write_packet_stopping(&emit, self.stopping.as_deref())
+            .unwrap_or(false);
         self.emit = emit;
-        flow.last_acked.store(rcv, Relaxed);
+        if delivered {
+            flow.last_acked.store(rcv, Relaxed);
+        }
     }
 
     /// Take the answer a request-and-reply earns, on the queue thread that still holds the flow, so the transaction costs no response-thread wake. A non-blocking read never waits and the stream hands each byte to exactly one reader, so a flow thread parked in its own read keeps what this leaves. A flow learns whether an answer is due: it waits one exchange window while answers have been landing, and a bulk upload's four misses cost a millisecond once and leave it one non-blocking read per segment.

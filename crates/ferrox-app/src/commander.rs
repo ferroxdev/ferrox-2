@@ -373,6 +373,15 @@ impl Api {
                 .map(crate::conn::Target::Ip)
                 .collect()
         };
+        if targets.iter().any(|target| match target {
+            crate::conn::Target::Ip(addr) => !addr.ip().is_loopback(),
+            #[cfg(any(unix, windows))]
+            crate::conn::Target::Unix(_) => false,
+        }) {
+            return Err(format!(
+                "commander listen address {address} is not loopback; the management API has no credential, so it serves loopback and unix sockets only"
+            ));
+        }
         let mut last = None;
         let mut listener = None;
         for target in &targets {
@@ -1379,6 +1388,9 @@ impl Api {
         let raw = request_bytes(request, 1)
             .ok_or_else(|| (3, "AddOutbound carries no handler".to_owned()))?;
         let tag = crate::xray_pb::handler_tag(raw);
+        if tag.is_empty() {
+            return Err((2, "empty handler tag".to_owned()));
+        }
         if !tag.is_empty() && self.routed() && tag == self.config.tag {
             return Err((2, format!("existing tag found: {tag}")));
         }
@@ -2526,6 +2538,16 @@ mod tests {
             .expect("timeout");
         client.write_all(h2::MAGIC).expect("writes the preface");
         (client, waited)
+    }
+
+    #[test]
+    fn a_non_loopback_listen_address_is_refused_without_a_credential() {
+        let api = Api::new(ApiConfig {
+            listen: Some("0.0.0.0:0".to_owned()),
+            ..ApiConfig::default()
+        });
+        let err = api.serve_listen().expect_err("refused");
+        assert!(err.contains("not loopback"), "{err}");
     }
 
     fn handler_connection(idle: Duration) -> (Connection, std::sync::mpsc::Receiver<()>) {

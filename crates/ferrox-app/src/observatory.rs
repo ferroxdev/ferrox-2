@@ -327,7 +327,6 @@ fn targets(
         })
         .collect();
     tags.sort_by(|left, right| left.0.cmp(&right.0));
-    tags.truncate(64);
     tags.into_iter()
         .filter_map(|(tag, config)| {
             if let Some(target) = route.and_then(|route| route.probe_target(&tag)) {
@@ -347,6 +346,9 @@ fn targets(
                 }
             }
         })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .take(64)
         .collect()
 }
 
@@ -992,6 +994,23 @@ fn random_below(limit: u64) -> u64 {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn an_unbuildable_tag_does_not_starve_the_probe_cap() {
+        let mut text =
+            String::from(r#"{"outbounds":[{"tag":"p00","protocol":"no-such-protocol"}]"#);
+        for index in 1..=64u16 {
+            text.push_str(&format!(r#",{{"tag":"p{index:02}","protocol":"freedom"}}"#));
+        }
+        text.push_str("]}");
+        let root = crate::json::parse(&text).expect("parses");
+        let built = targets(&root, &["p".to_owned()], None);
+        assert_eq!(built.len(), 64);
+        assert!(
+            built.iter().any(|(tag, _)| tag == "p64"),
+            "the last valid tag survives the cap"
+        );
+    }
 
     #[test]
     fn a_probe_target_label_hides_credentials_and_query() {
