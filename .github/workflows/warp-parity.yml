@@ -16,6 +16,11 @@ on:
         required: false
         default: "3"
         type: string
+      profile:
+        description: "Capture a perf profile of the local nested MASQUE cell"
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: "0 6 * * 1"
 
@@ -78,20 +83,36 @@ jobs:
         env:
           AETHER_BIN: ${{ github.workspace }}/upstream/aether/aether/target/release/aether
           FERROX_UPSTREAM_HANDOFF: "1"
+          PROFILE: ${{ inputs.profile }}
         run: |
           mkdir -p target/warp-parity
           cp scripts/run-aether.py target/warp-parity/aether-adapter
           chmod +x target/warp-parity/aether-adapter
-          ./scripts/run-benchmark-matrix.sh \
-            --tier standard \
-            --out target/warp-parity/local-nested \
-            --engines "xray-core,ferrox,aether=$PWD/target/warp-parity/aether-adapter" \
-            --only warp-masque \
-            --only warp-gool \
-            --only warp-mim \
-            --repeats 3 \
-            --no-build \
-            --bench-bin target/release/ferrox-bench
+          if [ "${PROFILE:-}" = "true" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq strace || true
+            strace -f -c -o target/warp-parity/strace.txt -- \
+              ./scripts/run-benchmark-matrix.sh \
+                --tier standard \
+                --out target/warp-parity/local-nested \
+                --engines "xray-core,ferrox,aether=$PWD/target/warp-parity/aether-adapter" \
+                --only warp-masque \
+                --repeats 1 \
+                --no-build \
+                --bench-bin target/release/ferrox-bench || true
+            cat target/warp-parity/strace.txt || true
+          else
+            ./scripts/run-benchmark-matrix.sh \
+              --tier standard \
+              --out target/warp-parity/local-nested \
+              --engines "xray-core,ferrox,aether=$PWD/target/warp-parity/aether-adapter" \
+              --only warp-masque \
+              --only warp-gool \
+              --only warp-mim \
+              --repeats 3 \
+              --no-build \
+              --bench-bin target/release/ferrox-bench
+          fi
       - name: publish the report
         if: always()
         run: |
@@ -115,6 +136,7 @@ jobs:
           path: |
             target/warp-parity/report.md
             target/warp-parity/results.json
+            target/warp-parity/strace.txt
             target/warp-parity/local-nested/
             target/warp-parity/logs/
             target/warp-parity/runs/**/logs/
