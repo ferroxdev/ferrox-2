@@ -670,11 +670,11 @@ impl Resolver {
             {
                 Some((ips, ttl))
             }
-            other => Self::doh_bootstrap(name).or(other),
+            other => Self::bootstrap_resolve(name).or(other),
         }
     }
 
-    fn doh_bootstrap(name: &str) -> Option<(Vec<IpAddr>, u32)> {
+    fn bootstrap_resolve(name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let mut ips: Vec<IpAddr> = Vec::new();
         let mut ttl = u32::MAX;
         for host in ["1.1.1.1", "8.8.8.8"] {
@@ -683,70 +683,124 @@ impl Resolver {
                 let Some(query) = build_query(0, qname.as_bytes(), family.qtype(), None) else {
                     continue;
                 };
-                let Ok(response) = crate::dnsnet::doh(
-                    host,
-                    443,
-                    "/dns-query",
-                    false,
-                    &query,
-                    None,
-                    None,
-                    Duration::from_secs(5),
-                    true,
-                ) else {
-                    continue;
-                };
-                if response.get(2).is_none_or(|flags| flags & 0x80 == 0) {
-                    continue;
-                }
-                if !ferrox_core::dns::answer_matches_question(
-                    &response,
-                    qname.as_bytes(),
-                    family.qtype(),
-                ) {
-                    continue;
-                }
-                let Some(answer) = parse_answer(&response) else {
-                    continue;
-                };
-                if answer.rcode != 0 {
-                    continue;
-                }
-                let Some(reachable) =
-                    ferrox_core::dns::reachable_owners(&response, qname.as_bytes())
-                else {
-                    continue;
-                };
-                for record in &answer.records {
-                    if !reachable.contains(&record.owner)
-                        || record.kind != family.qtype()
-                        || record.class != 1
-                        || record.rdata.len() != family.width()
-                    {
-                        continue;
-                    }
-                    let ip = match family {
-                        Family::A => IpAddr::V4(Ipv4Addr::new(
-                            record.rdata[0],
-                            record.rdata[1],
-                            record.rdata[2],
-                            record.rdata[3],
-                        )),
-                        Family::Aaaa => {
-                            let mut octets = [0u8; 16];
-                            octets.copy_from_slice(&record.rdata);
-                            IpAddr::V6(Ipv6Addr::from(octets))
-                        }
+                let mut fallback: Option<(Vec<IpAddr>, u32)> = None;
+                for transport in 0..3 {
+                    let response = match transport {
+                        0 => crate::dnsnet::doh(
+                            host,
+                            443,
+                            "/dns-query",
+                            false,
+                            &query,
+                            None,
+                            None,
+                            Duration::from_secs(3),
+                            true,
+                        ),
+                        1 => crate::dnsnet::tls(
+                            host,
+                            853,
+                            &query,
+                            None,
+                            None,
+                            Duration::from_secs(3),
+                            true,
+                        ),
+                        _ => crate::dnsnet::tcp(
+                            host,
+                            53,
+                            &query,
+                            None,
+                            None,
+                            Duration::from_secs(3),
+                            true,
+                        ),
                     };
-                    if !ips.contains(&ip) {
-                        ips.push(ip);
+                    let Ok(response) = response else {
+                        continue;
+                    };
+                    let Some((found, found_ttl)) =
+                        Self::bootstrap_records(&response, qname.as_bytes(), family)
+                    else {
+                        continue;
+                    };
+                    if found.iter().any(|ip| crate::proxy::is_global_ip(*ip)) {
+                        for ip in found {
+                            if !ips.contains(&ip) {
+                                ips.push(ip);
+                            }
+                        }
+                        ttl = ttl.min(found_ttl.max(1));
+                        fallback = None;
+                        break;
                     }
-                    ttl = ttl.min(record.ttl.max(1));
+                    if fallback.is_none() {
+                        fallback = Some((found, found_ttl));
+                    }
+                }
+                if let Some((found, found_ttl)) = fallback {
+                    for ip in found {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                    ttl = ttl.min(found_ttl.max(1));
                 }
             }
             if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip)) {
                 break;
             }
+        }
+        if ips.is_empty() {
+            None
+        } else {
+            Some((ips, if ttl == u32::MAX { DEFAULT_TTL } else { ttl }))
+        }
+    }
+
+    fn bootstrap_records(
+        response: &[u8],
+        qname: &[u8],
+        family: Family,
+    ) -> Option<(Vec<IpAddr>, u32)> {
+        if response.get(2).is_none_or(|flags| flags & 0x80 == 0) {
+            return None;
+        }
+        if !ferrox_core::dns::answer_matches_question(response, qname, family.qtype()) {
+            return None;
+        }
+        let answer = parse_answer(response)?;
+        if answer.id != 0 || answer.rcode != 0 {
+            return None;
+        }
+        let reachable = ferrox_core::dns::reachable_owners(response, qname)?;
+        let mut ips = Vec::new();
+        let mut ttl = u32::MAX;
+        for record in &answer.records {
+            if !reachable.contains(&record.owner)
+                || record.kind != family.qtype()
+                || record.class != 1
+                || record.rdata.len() != family.width()
+            {
+                continue;
+            }
+            let ip = match family {
+                Family::A => IpAddr::V4(Ipv4Addr::new(
+                    record.rdata[0],
+                    record.rdata[1],
+                    record.rdata[2],
+                    record.rdata[3],
+                )),
+                Family::Aaaa => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&record.rdata);
+                    IpAddr::V6(Ipv6Addr::from(octets))
+                }
+            };
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+            ttl = ttl.min(record.ttl.max(1));
         }
         if ips.is_empty() {
             None
@@ -2651,6 +2705,24 @@ mod resolver_tests {
         assert!(
             !truncated_reply(&query, &other),
             "another transaction is not this reply"
+        );
+    }
+
+    #[test]
+    fn bootstrap_records_accept_a_matching_answer() {
+        let query = build_query(0, b"example.com.", 1, None).expect("query");
+        let question = parse_query(&query).expect("question");
+        let answer = ip_answer(&question, 0, 60, &[vec![192, 0, 2, 34]]).expect("answer");
+        let (ips, ttl) =
+            Resolver::bootstrap_records(&answer, b"example.com.", Family::A).expect("records");
+        assert_eq!(ips, vec!["192.0.2.34".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ttl, 60);
+        let mismatched = ip_answer(&question, 0, 60, &[vec![10, 10, 34, 36]]).expect("answer");
+        let (ips, _) = Resolver::bootstrap_records(&mismatched, b"other.example.", Family::A)
+            .unwrap_or_default();
+        assert!(
+            ips.is_empty(),
+            "an answer for another name is not this lookup"
         );
     }
 

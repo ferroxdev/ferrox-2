@@ -136,6 +136,7 @@ class Front private constructor(
             upstreamPort: Int,
             username: String = "",
             password: String = "",
+            onError: (String) -> Unit = {},
         ): Front {
             if (allowLan && (username.isBlank() || password.isEmpty())) {
                 throw IllegalArgumentException("LAN proxy requires a username and password")
@@ -164,10 +165,10 @@ class Front private constructor(
             val slots = Semaphore(MAX_FLOWS)
             val flows = ConcurrentHashMap.newKeySet<Socket>()
             val threads = mutableListOf<Thread>()
-            threads += acceptLoop("ferrox-front-socks", socks, stop, slots, flows) { client ->
+            threads += acceptLoop("ferrox-front-socks", socks, stop, slots, flows, onError) { client ->
                 serveSocks(client, upstreamPort, meter, credential)
             }
-            threads += acceptLoop("ferrox-front-http", http, stop, slots, flows) { client ->
+            threads += acceptLoop("ferrox-front-http", http, stop, slots, flows, onError) { client ->
                 serveHttp(client, upstreamPort, meter, credential)
             }
             return Front(socks.localPort, http.localPort, meter, stop, socks, http, flows, threads)
@@ -181,6 +182,7 @@ private fun acceptLoop(
     stop: AtomicBoolean,
     slots: Semaphore,
     flows: MutableSet<Socket>,
+    onError: (String) -> Unit,
     handler: (Socket) -> Unit,
 ): Thread {
     val thread = Thread {
@@ -209,7 +211,14 @@ private fun acceptLoop(
             }
             flow.name = "ferrox-front-flow"
             flow.isDaemon = true
-            flow.start()
+            try {
+                flow.start()
+            } catch (error: Exception) {
+                flows -= client
+                bestEffort { client.close() }
+                slots.release()
+                onError("flow start failed: ${error.message}")
+            }
         }
     }
     thread.name = name
