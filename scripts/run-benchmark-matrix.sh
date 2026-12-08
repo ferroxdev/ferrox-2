@@ -159,6 +159,8 @@ selftest_gaps() {
     || { echo "selftest: Hysteria v1 lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine anytls-tls-raw-down-8)" == sing-box ]] \
     || { echo "selftest: AnyTLS lost its sing-box reference" >&2; failed=1; }
+  [[ "$(matrix_reference_engine snell-raw-down-8)" == sing-box ]] \
+    || { echo "selftest: Snell lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine tuic-raw-down-8)" == sing-box ]] \
     || { echo "selftest: TUIC lost its sing-box reference" >&2; failed=1; }
   [[ "$(matrix_reference_engine warp-masque-down-8)" == aether ]] \
@@ -194,6 +196,14 @@ selftest_gaps() {
     || { echo "selftest: sing-box stopped serving TUIC" >&2; failed=1; }
   matrix_server_serves sing-box anytls-tls-raw-down-8 \
     || { echo "selftest: sing-box stopped serving AnyTLS" >&2; failed=1; }
+  matrix_server_serves sing-box snell-raw-down-8 \
+    || { echo "selftest: sing-box stopped serving Snell" >&2; failed=1; }
+  matrix_engine_skip_reason xray-core snell-raw-down-8 client \
+    | grep -q "no Snell client" \
+    || { echo "selftest: the xray-core Snell client skip lost its reason" >&2; failed=1; }
+  matrix_engine_skip_reason zeronet snell-raw-down-8 server \
+    | grep -q "Snell server comparators" \
+    || { echo "selftest: the ZeroNet Snell server skip lost its reason" >&2; failed=1; }
   matrix_engine_skip_reason xray-core-rust tuic-raw-down-8 client >/dev/null \
     && { echo "selftest: the xray-core-rust TUIC client is skipped" >&2; failed=1; }
   matrix_engine_skip_reason zeronet tuic-raw-down-8 client >/dev/null \

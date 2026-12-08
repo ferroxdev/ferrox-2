@@ -93,6 +93,7 @@ mod shadowsocks2022;
 mod shadowtls;
 mod shutdown;
 mod singmux;
+mod snell;
 mod sniff;
 mod sockopt;
 mod socks;

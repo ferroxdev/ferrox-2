@@ -7,6 +7,7 @@ SS2022_PASSWORD="MDEyMzQ1Njc4OUFCQ0RFRg=="
 HYSTERIA_AUTH="matrix-hysteria-auth"
 HYSTERIA_V1_OBFS="matrix-hysteria-v1-xplus"
 ANYTLS_PASSWORD="matrix-anytls-password"
+SNELL_PSK="matrix-snell-psk-0123456789"
 TUIC_PASSWORD="matrix-tuic-password"
 SHADOWTLS_PASSWORD="matrix-shadowtls-password"
 VLESS_ENC_CLIENT="mlkem768x25519plus.native.1rtt.2KpP3KYKjxF9Rew2c-oAq0YdFawg9Lhc6yzMrSWfZcAzN8O2MrVQEHCAKfOVdCyDAvIEI-gcswjOvDCsZcTPiFITitJt1SGrYsjF4pc_7cua3CNgZ5qUBrZEKRGvcQkdpYswh2ozDxApJParJXa8s-h9YeEWRKG8aGhwQhBq5RVIepsFaAa2SDQA7YUn2rBWKFmJc9gngJQfDftticxhWPC0h9BMgBxx5tiU46tNu1ifyjaWOcVoIwtxfFCSv-p2btNHJJeBOAdQ61dC46qdO2CzujO4clRz0TrB2tliQBi0BKVG8mgYtxZFOGoDtre3sTYO6CS5xExmcOp9zUrHBeoFo5quBZFr5nZ84pQ0NrYBigwemDFE0htQM1YHCFESm1eY_sWSfRGkCLC2KqVXh0cClKjIF2Fazgaoy6qACttDccd0YVtVzFgyNAi1tKXKjNMhgZIyx5e_QmhjJcdDCOS0tzE-ecJRggZ31XzLlPVCeeiuliwJ_UzOWXHOJ0wYiwwtiZhQYIwF7GqHBmF6hrqbSLm0Pau5wLKSUdc3OgjGxWMs34okmnoIvTWoA1Am-IKxCISsCdy-iqFghasCdruLb7luKgMT7soJ95NY0LQOn4FSonEZPKIP_rBvmKJJWyOtl6qThFNzfYBQD2pTM4aXZKrOrYB7kbI_CPqM9dE740IM-suSyoEBCSi8NCB6feoMw5PNdTRDhnyuFPjKL3o_61gMjJwsW8Vq3CKMVByMJXq8QqCmQlyRXxhFVTcNdAYOeePA_JczfWIOGzCIc5wuuAHFxzfAfpWMtlEe3BMxYySXEBTG8meB7nYULth9XorFvYyM7giO4_h7YGqZEfe5hDxnAUpN00nLEwaWNfhaq9x4p7KkCEG6xIFzBhN__7OJUTgARjCagHAxBgSWDCY8qqHI4ZYpzxTI8qkPvTRZBylJZkOhGKdI_XCb9ulTy0cpeeAIF2Fw_UF7RKQ7IrnF1Ycza7MFQzd1i6wPE8fDgBFE1Jgfi_Fg8UsZtSS_q_xnV-pqOPAkDcK9MDt7obIejfHPaKTBZfa-_kp-67l_TRaudHCWoDQ4mtaZcTRo8kNX4BZ1ibUqytYU-IucCfnG32iOlVxCSzA_2CiQqvgiApu3KfiqekBM2YoaIoDEFzmwJVlsSvMDufCf3mo43YhkQFdEHxFLkpgS4WcGPCK59PuM8lNzlDXCvkeNY2lwN8yv7sI06YCz31Q38gqNjsmrBPRYTOQ550Ag8UoTE5dZUOUfhMMaomIYOnA2zUpU_tWy-Vq-F8AL8vVyjEtJRunGY-Q1D9qIaCI1YHmiKQLACiOwR6RDu-Ok0SmtCKeI9iNfqYgbnYyXP2VVIGcpw7uIwVeW_bVMnYqZIgzL4_kMQqGwmGImusoHKvNhRVc6wrkzCdhbXpmAK0nIhtSde4Q9JYqrTVmQBGRLLEc9tAK8-4ydcvJJ3PWCablnEASktKvInUh3g0xQ2teRoqC_fXCi--E0VySRQ7CGWmA8RxNJmvA2WakGplG5QhoK8hSNiIgXmXph_MQO6M34HQtfqyHVqeItfyOmgns747xGrPs"
@@ -107,7 +108,7 @@ matrix_warp_needs_external_reference() {
 # standalone protocols name the engine that carries them at this pin.
 matrix_reference_engine() {
   case "$1" in
-    hysteria-v1-* | anytls-* | tuic-* | shadowtls-*) printf '%s\n' sing-box ;;
+    hysteria-v1-* | anytls-* | tuic-* | shadowtls-* | snell-*) printf '%s\n' sing-box ;;
     warp-*) printf '%s\n' aether ;;
     *) printf '%s\n' xray-core ;;
   esac
@@ -172,6 +173,7 @@ matrix_server_serves() {
     sing-box:anytls-*) return 0 ;;
     sing-box:tuic-*) return 0 ;;
     sing-box:shadowtls-*) return 0 ;;
+    sing-box:snell-*) return 0 ;;
     xray-core:*-quic-*) return 1 ;;
     sing-box:vless-quic-*) return 0 ;;
     sing-box:*) return 1 ;;
@@ -320,6 +322,21 @@ matrix_engine_skip_reason() {
         printf '%s\n' "corduit's VLESS carries only raw TLS or REALITY"; return 0 ;;
     esac
     return 1
+  fi
+  if [[ "$id" == snell-* ]]; then
+    if [[ "$role" == server && "$engine" != ferrox && "$engine" != sing-box ]]; then
+      printf '%s\n' "ferrox and sing-box are the Snell server comparators in this cell"
+      return 0
+    fi
+    if [[ "$role" == client ]]; then
+      case "$engine" in
+        ferrox | sing-box) ;;
+        *)
+          printf '%s\n' "$engine at this pin has no Snell client"
+          return 0
+          ;;
+      esac
+    fi
   fi
   if [[ "$id" == anytls-* ]]; then
     if [[ "$role" == server && "$engine" != ferrox && "$engine" != sing-box ]]; then
@@ -1309,6 +1326,16 @@ vmess_server() { echo "\"protocol\": \"vmess\", \"settings\": {\"clients\": [{\"
 vmess_client() { echo "\"tag\": \"proxy\", \"protocol\": \"vmess\", \"settings\": {\"vnext\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"users\": [{\"id\": \"$UUID\", \"security\": \"auto\"}]}]}" ; }
 anytls_server() { echo "\"protocol\": \"anytls\", \"settings\": {\"users\": [{\"password\": \"$ANYTLS_PASSWORD\"}]}"; }
 anytls_client() { echo "\"tag\": \"proxy\", \"protocol\": \"anytls\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $1, \"password\": \"$ANYTLS_PASSWORD\"}]}"; }
+snell_server() {
+  local version="$1" settings="\"version\": $1, \"psk\": \"$SNELL_PSK\""
+  if [[ -n "${2:-}" ]]; then settings+=", \"obfs_mode\": \"${2}\""; fi
+  echo "\"protocol\": \"snell\", \"settings\": {$settings}"
+}
+snell_client() {
+  local version="$1" port="$2" settings="\"version\": $1, \"psk\": \"$SNELL_PSK\""
+  if [[ -n "${3:-}" ]]; then settings+=", \"obfs_mode\": \"${3}\""; fi
+  echo "\"tag\": \"proxy\", \"protocol\": \"snell\", \"settings\": {\"servers\": [{\"address\": \"127.0.0.1\", \"port\": $port}], $settings}"
+}
 shadowtls_variant() {
   case "$1" in
     shadowtls-v1-*) echo v1 ;;
@@ -1433,6 +1460,9 @@ scenario_config() {
   case "$1" in
     shadowtls-*) shadowtls_server_config "$1" "$port" "$cover" "$inner" ;;
     anytls-tls-raw-*) server_config "$(anytls_server), $(tls_server_settings)" "$(anytls_client "$port"), $(tls_client_settings)" "$port" ;;
+    snell-v6-raw-*) server_config "$(snell_server 6)" "$(snell_client 6 "$port")" "$port" ;;
+    snell-obfs-http-raw-*) server_config "$(snell_server 5 http)" "$(snell_client 4 "$port" http)" "$port" ;;
+    snell-raw-*) server_config "$(snell_server 5)" "$(snell_client 4 "$port")" "$port" ;;
     tuic-raw-*) server_config "$(tuic_server), $(tuic_tls_server_settings)" "$(tuic_client "$port"), $(tuic_tls_client_settings)" "$port" ;;
     vless-raw-routed-*) routed_server_config "$(vless_server ', "streamSettings": {"network": "tcp"}')" "$(vless_client ', "streamSettings": {"network": "tcp"}' "$port")" "$port" ;;
     vless-raw-mux-*) protocol_scenario vless raw "$port" "$cover" mux ;;
@@ -1589,6 +1619,11 @@ standard_scenarios() {
   echo "anytls-tls-raw-down-8 download 8 256 65536"
   echo "anytls-tls-raw-up-1 upload 1 2048 65536"
   echo "anytls-tls-raw-duplex-8 full-duplex 8 128 65536"
+  echo "snell-raw-down-8 download 8 256 65536"
+  echo "snell-raw-up-1 upload 1 2048 65536"
+  echo "snell-raw-duplex-8 full-duplex 8 128 65536"
+  echo "snell-v6-raw-down-8 download 8 256 65536"
+  echo "snell-obfs-http-raw-down-8 download 8 256 65536"
   echo "tuic-raw-down-8 download 8 256 65536"
   echo "tuic-raw-up-1 upload 1 2048 65536"
   echo "tuic-raw-duplex-8 full-duplex 8 128 65536"
