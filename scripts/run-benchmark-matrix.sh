@@ -974,7 +974,10 @@ PY
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
       mkdir -p "$PROFILE_DIR"
-      (while true; do date +%s.%N; ss -u -tinp 2>/dev/null | grep -A1 -E "State|pid=$server_pid,"; ps -T -p "$server_pid" -o tid,pcpu,time,comm --no-headers 2>/dev/null; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
+      perf record -F 997 -g --call-graph fp -p "$server_pid" \
+        -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
+      perf_pid=$!
+      (while true; do date +%s.%N; ss -uanp 2>/dev/null | grep -A1 -E "State|pid=$server_pid,"; ps -T -p "$server_pid" -o tid,pcpu,time,comm --no-headers 2>/dev/null; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
       ss_pid=$!
       sleep 1
     fi
