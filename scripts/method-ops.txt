@@ -749,3 +749,15 @@ carrier-psiphon  psiphon_ssh::hostname_cost::the_ascii_path_matches_the_char_pat
 carrier-psiphon  psiphon_ssh::hostname_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::hostname_cost::hostname_old
 carrier-psiphon  psiphon_ssh::bytes_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::bytes_cost::bytes_fast
 carrier-psiphon  psiphon_ssh::bytes_cost::the_ascii_path_matches_the_char_path  ferrox_app::psiphon_ssh::bytes_cost::bytes_old
+
+# math-order5: realm body, paths, and tiny JSON fields.
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_body_costs_one_address_list  ferrox_app::hysteria_realm::math_order5_cost::addresses_fast
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_body_costs_one_address_list  ferrox_app::hysteria_realm::math_order5_cost::addresses_old
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_body_costs_one_address_list  ferrox_app::hysteria_realm::math_order5_cost::address_list_fast
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_body_costs_one_address_list  ferrox_app::hysteria_realm::math_order5_cost::address_list_old
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_path_costs_one_escape  ferrox_app::hysteria_realm::math_order5_cost::sanitize_fast
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_path_costs_one_escape  ferrox_app::hysteria_realm::math_order5_cost::sanitize_old
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_path_costs_one_escape  ferrox_app::hysteria_realm::math_order5_cost::path_fast
+carrier-hysteria  hysteria_realm::math_order5_cost::the_realm_path_costs_one_escape  ferrox_app::hysteria_realm::math_order5_cost::path_old
+engine-api  metrics::math_order5_cost::the_expvar_counters_cost_one_write  ferrox_app::metrics::math_order5_cost::rows_fast
+engine-api  metrics::math_order5_cost::the_expvar_counters_cost_one_write  ferrox_app::metrics::math_order5_cost::rows_old
