@@ -39351,7 +39351,44 @@ pub(crate) fn relay_upgraded(
     }
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
-    relay_handoff(client, target);
+    // Diag only: read-ahead queued copy, the comparator's pipe shape.
+    fn queued_copy(mut src: Connection, mut dst: Connection) {
+        use std::io::{Read, Write};
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        for chunk in rx {
+            if dst.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+        let _ = dst.shutdown(Shutdown::Write);
+        let _ = reader.join();
+    }
+    let (Ok(cr), Ok(tr), Ok(tw), Ok(cw)) = (
+        client.try_clone(),
+        target.try_clone(),
+        target.try_clone(),
+        client.try_clone(),
+    ) else {
+        return;
+    };
+    let up = std::thread::spawn(move || queued_copy(cr, tw));
+    queued_copy(tr, cw);
+    let _ = up.join();
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
