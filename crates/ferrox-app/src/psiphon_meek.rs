@@ -997,6 +997,7 @@ pub(crate) struct MeekHttp {
     response_padding: Option<PaddingReceiver>,
     http_transform: Option<std::sync::Arc<Vec<crate::psiphon_dns::Transform>>>,
     front_index: usize,
+    pinned: bool,
     alpn_warned: bool,
     preconnected: bool,
     limit_buffer_sizes: bool,
@@ -1082,6 +1083,7 @@ impl MeekHttp {
             response_padding,
             http_transform: transform,
             front_index: 0,
+            pinned: false,
             alpn_warned: false,
             preconnected: false,
             limit_buffer_sizes: false,
@@ -1144,6 +1146,7 @@ impl MeekHttp {
             response_padding: None,
             http_transform: transform,
             front_index: 0,
+            pinned: false,
             alpn_warned: false,
             preconnected: false,
             limit_buffer_sizes: false,
@@ -1202,6 +1205,7 @@ impl MeekHttp {
             response_padding,
             http_transform: transform,
             front_index: 0,
+            pinned: false,
             alpn_warned: false,
             preconnected: true,
             limit_buffer_sizes: false,
@@ -1296,6 +1300,9 @@ impl MeekHttp {
                     }
                 }
             }
+            if sink.written > 0 {
+                self.pinned = true;
+            }
             if coin_probability(self.profile.redial_tls) && !self.preconnected {
                 self.stream = None;
             }
@@ -1314,9 +1321,16 @@ impl MeekHttp {
         let timeout = self.budget()?;
         let deadline = request_deadline(timeout);
         let mut last = "psiphon meek: no front to dial".to_owned();
-        let fronts = self.meek.fronts.len().max(1);
+        // A live session is bound to its handshake origin; a reconnect redials that same front.
+        let fronts = if self.pinned {
+            1
+        } else {
+            self.meek.fronts.len().max(1)
+        };
         for _ in 0..fronts {
-            self.rotate_front();
+            if !self.pinned {
+                self.rotate_front();
+            }
             if Self::remaining(deadline, timeout).is_none() {
                 break;
             }
@@ -2034,6 +2048,31 @@ mod tests {
         http.rotate_front();
         assert_eq!(http.meek.dial, "second.example");
         assert_eq!(http.meek.sni, "");
+    }
+
+    #[test]
+    fn a_pinned_front_redials_the_same_origin() {
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the first front");
+        let first_port = first.local_addr().expect("first address").port();
+        let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the second front");
+        let second_port = second.local_addr().expect("second address").port();
+        let meek = Meek {
+            dial: Ipv4Addr::LOCALHOST.to_string(),
+            port: second_port,
+            fronts: vec![
+                (Ipv4Addr::LOCALHOST.to_string(), first_port),
+                (Ipv4Addr::LOCALHOST.to_string(), second_port),
+            ],
+            hosts: vec!["cdn.example".to_owned()],
+            https: false,
+            quic: false,
+            ..entry()
+        };
+        let mut http = MeekHttp::new_plain(meek, None, Duration::from_secs(8), "/");
+        http.pinned = true;
+        http.open().expect("the pinned front reconnects");
+        assert_eq!(http.meek.port, second_port);
+        assert_eq!(http.front_index, 0);
     }
 
     #[test]

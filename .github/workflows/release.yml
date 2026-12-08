@@ -382,6 +382,36 @@ jobs:
           pkg="ferrox-${VERSION#v}-${NAME}-slint"
           rm -rf "$pkg" && mkdir -p "$pkg"
           cp "$app" "$gui" "$pkg/"
+          # The engine resolves geosite/geoip from its own directory first, so a
+          # packaged GUI needs the data beside the binaries or any non-private
+          # geosite/geoip rule fails at start.
+          geo_ok=0
+          for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
+            if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o geosite.dat.gz "https://github.com/$src/releases/latest/download/geosite.dat.gz" \
+               && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o geoip.dat.gz "https://github.com/$src/releases/latest/download/geoip.dat.gz" \
+               && gzip -dc geosite.dat.gz > "$pkg/geosite.dat" \
+               && gzip -dc geoip.dat.gz > "$pkg/geoip.dat" \
+               && [ -s "$pkg/geosite.dat" ] && [ -s "$pkg/geoip.dat" ]; then
+              geo_ok=1
+            elif curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o "$pkg/geosite.dat" "https://github.com/$src/releases/latest/download/geosite.dat" \
+               && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                 -o "$pkg/geoip.dat" "https://github.com/$src/releases/latest/download/geoip.dat" \
+               && [ -s "$pkg/geosite.dat" ] && [ -s "$pkg/geoip.dat" ]; then
+              geo_ok=1
+            fi
+            if [ "$geo_ok" = 1 ]; then
+              echo "geo assets from $src"
+              break
+            fi
+          done
+          rm -f geosite.dat.gz geoip.dat.gz
+          if [ "$geo_ok" != 1 ]; then
+            echo "::error::geo assets unavailable; the GUI package cannot resolve non-private geosite/geoip rules"
+            exit 1
+          fi
           if [ "$windows" = 1 ]; then
             curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
               -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
