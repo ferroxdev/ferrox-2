@@ -212,6 +212,10 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeStop(
     if pid <= 0 {
         return 1;
     }
+    // Only a child this process still owns may be signalled: a recycled pid is not ours to kill.
+    if wait_pid(pid, false) != 0 {
+        return 1;
+    }
     unsafe { libc::kill(pid, libc::SIGTERM) };
     for _ in 0..80 {
         if wait_pid(pid, false) != 0 {
@@ -233,14 +237,8 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeIsRunning(
     if pid <= 0 {
         return 0;
     }
-    let waited = wait_pid(pid, false);
-    if waited == 0 {
-        return 1;
-    }
-    if waited > 0 {
-        return 0;
-    }
-    u8::from(unsafe { libc::kill(pid, 0) } == 0)
+    // Only a child this process still owns counts as running; a recycled pid is not the engine.
+    u8::from(wait_pid(pid, false) == 0)
 }
 
 #[unsafe(no_mangle)]
