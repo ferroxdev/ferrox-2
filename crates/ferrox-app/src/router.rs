@@ -553,6 +553,7 @@ impl<'a> Attributes<'a> {
             .map(|(_, value)| value.as_ref())
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries
             .iter()
@@ -4630,11 +4631,13 @@ impl IpMatcher {
     }
 
     /// Whether any set holds a range wider than one address, so its order follows the reference's buckets.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn has_buckets(&self) -> bool {
         self.sets.iter().any(|(set, _)| set.has_buckets())
     }
 
     /// Match with a Lua userdata's reverse override or pending flip, without cloning the parsed sets.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn matches_override(&self, ip: IpAddr, reverse: Option<bool>, flip: bool) -> bool {
         self.sets.iter().any(|(set, own)| {
             let reverse = reverse.unwrap_or(if flip { !*own } else { *own });
@@ -4643,6 +4646,7 @@ impl IpMatcher {
     }
 
     /// A list matches only when one set, with its own reverse applied, accepts every address.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn matches_all_override(
         &self,
         ips: &[IpAddr],
@@ -4666,6 +4670,7 @@ struct RangeSet {
 }
 
 impl RangeSet {
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     fn has_buckets(&self) -> bool {
         self.v4.iter().any(|(start, end)| start != end)
             || self.v6.iter().any(|(start, end)| start != end)
@@ -5711,6 +5716,7 @@ impl Assets {
         }
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn cached(dirs: Vec<PathBuf>, shared: AssetCache) -> Self {
         Self {
             dirs,
