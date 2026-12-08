@@ -1267,7 +1267,23 @@ pub(crate) fn bind_datagram_inbound(
 /// A bound TCP listener, with `v6only` and MPTCP chosen before the bind that fixes its family.
 pub(crate) fn bind_tcp(addr: SocketAddr, v6_only: bool, mptcp: bool) -> io::Result<TcpListener> {
     if !v6_only && !mptcp {
-        return TcpListener::bind(addr);
+        let listener = TcpListener::bind(addr)?;
+        // Diag only: accepted sockets inherit this listener's segment clamp.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mss: libc::c_int = 65483;
+            unsafe {
+                libc::setsockopt(
+                    listener.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_MAXSEG,
+                    (&raw const mss).cast(),
+                    std::mem::size_of_val(&mss) as libc::socklen_t,
+                );
+            }
+        }
+        return Ok(listener);
     }
     let bind_once = |mptcp: bool| -> io::Result<TcpListener> {
         let socket = tcp_socket(domain_of(addr), mptcp)?;
