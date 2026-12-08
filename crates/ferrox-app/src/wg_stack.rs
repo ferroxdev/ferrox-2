@@ -1469,21 +1469,42 @@ pub(crate) fn client(
     let mut stack = ClientStack::new(&config, to_tunnel, headroom);
     stack.routes = routes;
     stack.device.recycle = recycle;
+    let probe = std::env::var_os("FERROX_QUIC_STATS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let mut acc = TurnAcc::default();
+    let mut at = StdInstant::now();
     loop {
         while let Ok(flow) = flows.try_recv() {
             if let Err(error) = stack.connect(flow) {
                 eprintln!("wireguard client: {error}");
             }
         }
-        if client_turn(&mut stack, &packets) {
+        if client_turn(&mut stack, &packets, &mut acc) {
             return;
+        }
+        if probe && at.elapsed() >= Duration::from_millis(500) {
+            at = StdInstant::now();
+            eprintln!(
+                "wgstats cli drain_ms={} poll_ms={} wait_ms={}",
+                acc.drain_ns / 1_000_000,
+                acc.poll_ns / 1_000_000,
+                acc.wait_ns / 1_000_000,
+            );
+            acc = TurnAcc::default();
         }
     }
 }
 
 /// One client turn, or true once the tunnel is closed.
-fn client_turn(stack: &mut ClientStack, packets: &Packets) -> bool {
+#[derive(Default)]
+struct TurnAcc {
+    drain_ns: u128,
+    poll_ns: u128,
+    wait_ns: u128,
+}
+
+fn client_turn(stack: &mut ClientStack, packets: &Packets, acc: &mut TurnAcc) -> bool {
     let mut closed = false;
+    let t_drain = StdInstant::now();
     for _ in 0..RX_BURST {
         match packets.try_recv() {
             Ok(packet) => receive_client(stack, packet),
@@ -1494,18 +1515,26 @@ fn client_turn(stack: &mut ClientStack, packets: &Packets) -> bool {
             }
         }
     }
+    acc.drain_ns += t_drain.elapsed().as_nanos();
+    let t_poll = StdInstant::now();
     let progressed = stack.poll();
+    acc.poll_ns += t_poll.elapsed().as_nanos();
     if closed {
         return true;
     }
     if progressed {
         return false;
     }
+    let t_wait = StdInstant::now();
     match packets.recv_timeout(TICK) {
         Ok(packet) => receive_client(stack, packet),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            acc.wait_ns += t_wait.elapsed().as_nanos();
+            return true;
+        }
     }
+    acc.wait_ns += t_wait.elapsed().as_nanos();
     false
 }
 
@@ -1587,8 +1616,8 @@ pub(crate) fn serve_tun_device(
                     break;
                 }
             }
-        }
-        let progressed = stack.poll();
+    }
+    let progressed = stack.poll();
         if closed {
             return;
         }
@@ -4386,7 +4415,7 @@ mod tests {
         stack.flows[0].pending_up = vec![b'u'; 512];
         stack.flows[0].pending_up_at = 0;
         assert!(
-            !client_turn(&mut stack, &packets),
+            !client_turn(&mut stack, &packets, &mut TurnAcc::default()),
             "a live tunnel keeps the client turning"
         );
         assert!(

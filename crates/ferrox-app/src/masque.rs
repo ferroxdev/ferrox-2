@@ -2850,7 +2850,12 @@ fn io(
     let mut keepalive_at = keepalive.map(|period| Instant::now() + period);
     let stats_probe = std::env::var_os("FERROX_QUIC_STATS").as_deref() == Some(std::ffi::OsStr::new("1"));
     let mut stats_at = Instant::now();
+    let mut iter_ns = 0u128;
+    let mut recv_ns = 0u128;
+    let mut deliver_ns = 0u128;
+    let mut send_ns = 0u128;
     loop {
+        let t_iter = Instant::now();
         if !alive.load(Ordering::Relaxed) {
             let _ = conn.close(false, 0, b"retired");
             break;
@@ -2873,6 +2878,7 @@ fn io(
             }
         }
         let before = conn.stats();
+        let t_send = Instant::now();
         while let Some(packet) = unsent.take().or_else(|| from_tunnel.try_recv().ok()) {
             match send_datagram(&mut conn, stream, &packet) {
                 Emission::Queued => {}
@@ -2890,7 +2896,11 @@ fn io(
             }
         }
         quic::flush_egress(&mut conn, sock);
-        if !quic::pump_once(&mut conn, sock, local, LANE_WAKE) || conn.is_closed() {
+        send_ns += t_send.elapsed().as_nanos();
+        let t_recv = Instant::now();
+        let pumped = quic::pump_once(&mut conn, sock, local, LANE_WAKE);
+        recv_ns += t_recv.elapsed().as_nanos();
+        if !pumped || conn.is_closed() {
             break;
         }
         if moved && quic::path_failed(&mut conn, local) {
@@ -2914,6 +2924,7 @@ fn io(
         if withdrew || control.done {
             break;
         }
+        let t_deliver = Instant::now();
         while let Ok(datagram) = conn.dgram_recv_buf() {
             let Some((id, packet)) = connectip::datagram_split(&datagram) else {
                 continue;
@@ -2924,6 +2935,7 @@ fn io(
             let offset = datagram.len() - packet.len();
             deliver_owned(&to_stack, &routes, datagram, offset);
         }
+        deliver_ns += t_deliver.elapsed().as_nanos();
         if let Some(period) = keepalive {
             let now = Instant::now();
             let after = conn.stats();
@@ -2940,11 +2952,22 @@ fn io(
         } else if let Some(pacer) = pacer.as_mut() {
             pacer.account(conn.stats().sent_bytes.saturating_sub(before.sent_bytes));
         }
+        iter_ns += t_iter.elapsed().as_nanos();
         if stats_probe && stats_at.elapsed() >= Duration::from_millis(500) {
             stats_at = Instant::now();
             if let Some(line) = quic::stats_line(&conn) {
-                eprintln!("quicstats cli {line}");
+                eprintln!(
+                    "quicstats cli {line} iter_ms={} recv_ms={} deliver_ms={} send_ms={}",
+                    iter_ns / 1_000_000,
+                    recv_ns / 1_000_000,
+                    deliver_ns / 1_000_000,
+                    send_ns / 1_000_000,
+                );
             }
+            iter_ns = 0;
+            recv_ns = 0;
+            deliver_ns = 0;
+            send_ns = 0;
         }
     }
 }
