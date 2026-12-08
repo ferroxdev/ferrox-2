@@ -3922,7 +3922,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
             .and_then(|tunnels| tunnels.get(&destination).cloned());
         if let Some(tunnel) = tunnel {
             // Diag: block on a full queue so backpressure reaches the stack instead of dropping.
-            if tunnel.sender.send(packet).is_ok() {
+            if tunnel.sender.send_timeout(packet, Duration::from_millis(5)).is_ok() {
                 // Wake after the packet is visible, so a worker that cleared `pending` finds it.
                 if let Some(wake) = &tunnel.wake
                     && !tunnel.pending.swap(true, Ordering::Release)
