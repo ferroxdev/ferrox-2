@@ -956,14 +956,16 @@ pub fn wait_fronts(list: &str, ports: Ports, paths: &Paths) -> bool {
 pub fn wait_tun(paths: &Paths) -> bool {
     for _ in 0..600 {
         let text = crate::read_tail(&paths.log, 1024 * 1024).text;
-        if text.lines().any(|line| {
-            line.starts_with("tun inbound: interface ") && line.contains(" up (stack ")
-        }) {
+        if text
+            .lines()
+            .any(|line| line.starts_with("tun inbound: interface ") && line.contains(" up (stack "))
+        {
             return true;
         }
-        if text.lines().any(|line| {
-            line.starts_with("tun inbound:") && !line.contains(" up (stack ")
-        }) {
+        if text
+            .lines()
+            .any(|line| line.starts_with("tun inbound:") && !line.contains(" up (stack "))
+        {
             return false;
         }
         if !running(paths) {

@@ -2362,6 +2362,8 @@ thread_local! {
     static PROBE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// The addresses a happy-eyeballs resolution armed for the next TCP dial.
     static DIAL_RACE: std::cell::RefCell<Option<(SocketAddr, Vec<SocketAddr>)>> = const { std::cell::RefCell::new(None) };
+    /// Whether the socks/http front already wrote its grant for this flow, so a sniff-picked Foxy/VeePN lane does not write a second one.
+    static FRONT_GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Arm the next TCP dial to `primary` with the whole answer, so a resolution on this thread
@@ -32929,6 +32931,20 @@ fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Han
             },
         )),
     };
+    let granted = !matches!(
+        first.as_ref().map_or(out, |(lane, _)| &**lane),
+        Outbound::Foxy(_) | Outbound::Veepn(_)
+    );
+    FRONT_GRANTED.with(|cell| cell.set(granted));
+    if granted {
+        let grant = match handshake.version {
+            crate::socks::Version::V5 => Front::Socks.grant_line(),
+            crate::socks::Version::V4 => ferrox_core::socks::grant4(),
+        };
+        if client.write_all(grant).is_err() {
+            return;
+        }
+    }
     let (dial, out, tag) = first.map_or_else(
         || {
             let (dial, out, tag) = sniff_lane(out, &handshake.asked, &client, user, level);
@@ -32948,15 +32964,6 @@ fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Han
             )
         },
     );
-    if !matches!(&*out, Outbound::Foxy(_) | Outbound::Veepn(_)) {
-        let grant = match handshake.version {
-            crate::socks::Version::V5 => Front::Socks.grant_line(),
-            crate::socks::Version::V4 => ferrox_core::socks::grant4(),
-        };
-        if client.write_all(grant).is_err() {
-            return;
-        }
-    }
     let asked = dial.as_ref().unwrap_or(&handshake.asked);
     serve_connect(
         client,
@@ -33918,7 +33925,18 @@ fn serve_connect(
     tag: Option<&str>,
     facts: FlowFacts<'_>,
 ) {
-    serve_connect_at(client, out, asked, front, prefix, tag, facts, 0);
+    let front_granted = FRONT_GRANTED.with(|cell| cell.take());
+    serve_connect_at(
+        client,
+        out,
+        asked,
+        front,
+        prefix,
+        tag,
+        facts,
+        0,
+        front_granted,
+    );
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -33931,6 +33949,7 @@ fn serve_connect_at(
     tag: Option<&str>,
     facts: FlowFacts<'_>,
     depth: u8,
+    front_granted: bool,
 ) {
     if let Outbound::Group(group) = out {
         let Some((leaf, member)) = group.resolve_bound(crate::router::Network::Tcp) else {
@@ -33948,6 +33967,7 @@ fn serve_connect_at(
             Some(leaf.as_ref()),
             facts,
             depth + 1,
+            front_granted,
         );
     }
     let tag = tag.map(str::to_owned).or_else(default_outbound_tag);
@@ -34039,10 +34059,10 @@ fn serve_connect_at(
         return;
     }
     if let Outbound::Foxy(foxy) = out {
-        return serve_foxy_front(client, foxy, asked, front, prefix);
+        return serve_foxy_front(client, foxy, asked, front, prefix, front_granted);
     }
     if let Outbound::Veepn(lane) = out {
-        return serve_veepn_front(client, lane, asked, front, prefix);
+        return serve_veepn_front(client, lane, asked, front, prefix, front_granted);
     }
     if let Outbound::Freedom(freedom) = out {
         serve_connect_freedom(&client, freedom, asked, prefix);
@@ -34886,11 +34906,13 @@ fn serve_foxy_front(
     asked: &Destination,
     front: Front,
     prefix: &[u8],
+    front_granted: bool,
 ) {
     match foxy_open(foxy, asked) {
         FoxyOpen::Tunnel(tunnel, edge) => {
             let mut tunnel = *tunnel;
-            if prefix.is_empty() && client.write_all(front.grant_line()).is_err() {
+            if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err()
+            {
                 return;
             }
             if !prefix.is_empty() && tunnel.write_all(prefix).is_err() {
@@ -34914,6 +34936,7 @@ fn serve_foxy_front(
                 return;
             };
             if prefix.is_empty()
+                && !front_granted
                 && let Some(grant) = front.direct_grant()
                 && client.write_all(grant).is_err()
             {
@@ -34938,6 +34961,7 @@ fn serve_veepn_front(
     asked: &Destination,
     front: Front,
     prefix: &[u8],
+    front_granted: bool,
 ) {
     let mut tunnel = match lane.open(&asked.authority()) {
         Ok(tunnel) => tunnel,
@@ -34947,7 +34971,7 @@ fn serve_veepn_front(
             return;
         }
     };
-    if prefix.is_empty() && client.write_all(front.grant_line()).is_err() {
+    if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err() {
         return;
     }
     if !prefix.is_empty() && tunnel.write_all(prefix).is_err() {
@@ -35513,6 +35537,14 @@ fn serve_http(mut client: Connection, out: &Outbound, accounts: &SocksAccounts) 
                     },
                 )),
             };
+            let granted = !matches!(
+                first.as_ref().map_or(out, |(lane, _)| &**lane),
+                Outbound::Foxy(_) | Outbound::Veepn(_)
+            );
+            FRONT_GRANTED.with(|cell| cell.set(granted));
+            if granted && client.write_all(Front::Http.grant_line()).is_err() {
+                return;
+            }
             let (dial, out, tag) = first.map_or_else(
                 || {
                     let (dial, out, tag) = sniff_lane(out, &asked, &client, user, level);
@@ -35532,11 +35564,6 @@ fn serve_http(mut client: Connection, out: &Outbound, accounts: &SocksAccounts) 
                     )
                 },
             );
-            if !matches!(&*out, Outbound::Foxy(_) | Outbound::Veepn(_))
-                && client.write_all(Front::Http.grant_line()).is_err()
-            {
-                return;
-            }
             let asked = dial.as_ref().unwrap_or(&asked);
             serve_connect(
                 client,
