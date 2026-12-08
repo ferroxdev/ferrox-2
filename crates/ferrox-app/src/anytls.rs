@@ -1369,12 +1369,14 @@ pub(crate) fn outbound(root: &Json) -> Result<Option<AnyTlsOut>, String> {
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn serve_inbound(
     address: &str,
     inbound: &Json,
     path: &str,
     freedom: bool,
     stop: Option<Arc<proxy::Stop>>,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) -> bool {
     let settings = inbound.get("settings");
     let mut passwords = Vec::new();
@@ -1462,12 +1464,21 @@ pub(crate) fn serve_inbound(
                 continue;
             };
             let tls = tls.clone();
+            let plan = plan.clone();
             let passwords = passwords.clone();
             let padding = padding.clone();
             let stream_live = Arc::clone(&stream_live);
             std::thread::spawn(move || {
                 let _slot = slot;
-                serve_connection(stream, tls, &passwords, padding, freedom, &stream_live);
+                serve_connection(
+                    stream,
+                    tls,
+                    &passwords,
+                    padding,
+                    freedom,
+                    plan,
+                    &stream_live,
+                );
             });
         }
         drop(listener);
@@ -1515,6 +1526,7 @@ fn serve_connection(
     passwords: &[[u8; PASSWORD_LEN]],
     padding: Padding,
     freedom: bool,
+    plan: Option<Arc<proxy::RoutePlan>>,
     stream_live: &Arc<AtomicUsize>,
 ) {
     let deadline = Instant::now() + crate::budgets::handshake();
@@ -1593,12 +1605,13 @@ fn serve_connection(
         shared: Arc::new(Shared::with_shutdown(writer, padding, true, Some(raw))),
         owner: None,
     });
-    let context = Arc::new(ServerContext { freedom });
+    let context = Arc::new(ServerContext { freedom, plan });
     read_server(&mut *reader, &session, &context, stream_live);
 }
 
 struct ServerContext {
     freedom: bool,
+    plan: Option<Arc<proxy::RoutePlan>>,
 }
 
 fn read_server(
@@ -1747,6 +1760,15 @@ fn serve_stream(stream: AnyTlsStream, context: &ServerContext) {
         Address::Name(host, port) => crate::proxy::Destination::Name(host, port),
         Address::Address(address) => crate::proxy::Destination::Address(address),
     };
+    if context
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.tier2_blocked(&asked, crate::router::Network::Tcp))
+    {
+        stream.synack(b"anytls: blocked");
+        stream.close();
+        return;
+    }
     let resolved = crate::proxy::direct_destination(&asked)
         .filter(|address| !crate::proxy::direct_blocked(crate::router::Network::Tcp, *address));
     let Some(address) = resolved else {
@@ -2876,7 +2898,10 @@ mod tests {
             shared: Arc::clone(&shared),
             owner: None,
         });
-        let context = Arc::new(ServerContext { freedom: false });
+        let context = Arc::new(ServerContext {
+            freedom: false,
+            plan: None,
+        });
         let live = Arc::new(AtomicUsize::new(0));
         open_stream(&session, &shared, &live, &context, 2);
         open_stream(&session, &shared, &live, &context, 1);

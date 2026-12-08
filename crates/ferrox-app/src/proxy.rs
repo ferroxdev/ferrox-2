@@ -837,6 +837,17 @@ fn serve_inbounds_counted(
                 stop.track_sessions();
             }
             let handler_tag = inbound_tag(inbound);
+            let tier2_plan = route
+                .as_ref()
+                .filter(|_| block_ok_inbound(protocol))
+                .map(|shared| {
+                    Arc::new(RoutePlan::new(
+                        Arc::clone(shared),
+                        handler_tag.clone(),
+                        inbound_name(inbound),
+                        false,
+                    ))
+                });
             let handler_raw = seed.and_then(|seed| {
                 let tag = handler_tag.as_deref().unwrap_or_default();
                 seed.inbounds
@@ -954,6 +965,7 @@ fn serve_inbounds_counted(
                             label,
                             freedom,
                             handler_stop.clone(),
+                            tier2_plan.clone(),
                         ) {
                             if let Some(stop) = &handler_stop {
                                 handler_stops.push((Arc::clone(stop), address.clone()));
@@ -968,6 +980,7 @@ fn serve_inbounds_counted(
                             label,
                             freedom,
                             handler_stop.clone(),
+                            tier2_plan.clone(),
                         ) {
                             if let Some(stop) = &handler_stop {
                                 handler_stops.push((Arc::clone(stop), address.clone()));
@@ -998,6 +1011,7 @@ fn serve_inbounds_counted(
                             freedom,
                             handler_stop.as_ref(),
                             &mut wake_address,
+                            tier2_plan.clone(),
                         );
                         if listeners > 0 {
                             if let Some(stop) = &handler_stop {
@@ -1292,6 +1306,7 @@ fn serve_inbounds_counted(
                         canonical_protocol(protocol),
                         "vless" | "naive" | "hysteria" | "tuic" | "anytls"
                     ),
+                    block_ok_inbound(protocol),
                 );
             }
             let handler_users = vmess_users;
@@ -2347,6 +2362,8 @@ thread_local! {
     static PROBE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// The addresses a happy-eyeballs resolution armed for the next TCP dial.
     static DIAL_RACE: std::cell::RefCell<Option<(SocketAddr, Vec<SocketAddr>)>> = const { std::cell::RefCell::new(None) };
+    /// Whether the socks/http front already wrote its grant for this flow, so a sniff-picked Foxy/VeePN lane does not write a second one.
+    static FRONT_GRANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Arm the next TCP dial to `primary` with the whole answer, so a resolution on this thread
@@ -4122,6 +4139,7 @@ struct ServerInbound {
     networks: Vec<crate::router::Network>,
     portal: bool,
     redirects: bool,
+    block_ok: bool,
 }
 
 /// Routing once its assets are read: the rules, every outbound a rule names, and the first
@@ -4383,20 +4401,25 @@ impl RouteShared {
         networks: &[crate::router::Network],
         portal: bool,
         redirects: bool,
+        block_ok: bool,
     ) {
         let mut inbounds = self
             .server_inbounds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inbounds
-            .iter()
-            .any(|inbound| inbound.tag == tag && inbound.networks.as_slice() == networks)
-        {
+        if !inbounds.iter().any(|inbound| {
+            inbound.tag == tag
+                && inbound.networks.as_slice() == networks
+                && inbound.portal == portal
+                && inbound.redirects == redirects
+                && inbound.block_ok == block_ok
+        }) {
             inbounds.push(ServerInbound {
                 tag,
                 networks: networks.to_vec(),
                 portal,
                 redirects,
+                block_ok,
             });
         }
     }
@@ -4482,6 +4505,7 @@ impl RouteShared {
                     &out,
                     inbound.portal,
                     inbound.redirects,
+                    inbound.block_ok,
                 ))?;
             }
         }
@@ -4730,6 +4754,7 @@ impl Runtime {
                     &inbound.networks,
                     inbound.portal,
                     inbound.redirects,
+                    inbound.block_ok,
                 )
             })
             .collect();
@@ -4771,6 +4796,7 @@ impl Runtime {
                     &inbound.networks,
                     inbound.portal,
                     inbound.redirects,
+                    inbound.block_ok,
                 )
             })
             .collect();
@@ -4852,6 +4878,7 @@ impl Runtime {
                 &inbound.networks,
                 inbound.portal,
                 inbound.redirects,
+                inbound.block_ok,
             )) {
                 balancer.force(&previous);
                 return Err(reason);
@@ -5151,6 +5178,17 @@ impl RoutePlan {
             ..FlowFacts::default()
         };
         self.pick_with_protocol(asked, network, client, facts)
+    }
+
+    pub(crate) fn tier2_blocked(
+        &self,
+        asked: &Destination,
+        network: crate::router::Network,
+    ) -> bool {
+        !matches!(
+            &*self.pick(asked, network, None, None),
+            Outbound::Freedom(_)
+        )
     }
 
     fn pick_with_protocol(
@@ -5997,6 +6035,7 @@ fn route_shared_with_api(
                     canonical_protocol(protocol),
                     "vless" | "naive" | "hysteria" | "tuic" | "anytls"
                 ),
+                block_ok: block_ok_inbound(protocol),
             })
         })
         .collect();
@@ -6437,6 +6476,7 @@ fn prove_server_route(shared: &RouteShared, inbound: &Json, label: &str) {
         &networks,
         portal,
         redirects,
+        block_ok_inbound(protocol),
     )) {
         exit(&format!("bad config {label}: {error}"));
     }
@@ -6462,6 +6502,32 @@ fn handler_direct_with(
     !group && direct_tag_with(shared, tag, candidate, redirects)
 }
 
+fn handler_block(shared: &RouteShared, tag: &str) -> bool {
+    handler_block_with(shared, tag, None)
+}
+
+fn handler_block_with(
+    shared: &RouteShared,
+    tag: &str,
+    candidate: Option<(&str, &Outbound)>,
+) -> bool {
+    if let Some((name, out)) = candidate
+        && name == tag
+    {
+        return matches!(out, Outbound::Block(_));
+    }
+    if shared.changed.load(Ordering::Relaxed) {
+        let dynamic = shared
+            .dynamic
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dynamic.removed.contains(tag) {
+            return false;
+        }
+    }
+    matches!(shared.member(tag), Some(Outbound::Block(_)))
+}
+
 /// A server inbound's fixed direct dial, as the rules that reach it must see it.
 fn server_proof<'a>(
     shared: &'a RouteShared,
@@ -6469,6 +6535,7 @@ fn server_proof<'a>(
     networks: &'a [crate::router::Network],
     portal: bool,
     redirects: bool,
+    block_ok: bool,
 ) -> crate::router::ServerProof<'a> {
     let default_direct = if let Some(tag) = shared.default_tag.as_deref() {
         handler_direct(shared, tag, redirects)
@@ -6489,6 +6556,7 @@ fn server_proof<'a>(
         direct_policy: Box::new(move |named| {
             !portal || !blocks || default_tag.as_deref() == Some(named)
         }),
+        block: Box::new(move |named| block_ok && handler_block(shared, named)),
         portal_rule: Box::new(move |rule| {
             portal
                 && portal_tag(shared, rule.target())
@@ -6549,6 +6617,7 @@ fn redirect_proves(
 
 /// One server inbound's proof against a candidate outbound that is not published yet, so an
 /// `AddOutbound` cannot replace a proven direct lane with a blocked one.
+#[allow(clippy::too_many_arguments)]
 fn server_proof_for_candidate<'a>(
     shared: &'a RouteShared,
     inbound: Option<&'a str>,
@@ -6557,6 +6626,7 @@ fn server_proof_for_candidate<'a>(
     candidate: &'a Outbound,
     portal: bool,
     redirects: bool,
+    block_ok: bool,
 ) -> crate::router::ServerProof<'a> {
     let direct =
         move |named: &str| handler_direct_with(shared, named, Some((tag, candidate)), redirects);
@@ -6581,6 +6651,9 @@ fn server_proof_for_candidate<'a>(
         direct: Box::new(direct),
         direct_policy: Box::new(move |named| {
             !portal || !blocks || default_tag.as_deref() == Some(named)
+        }),
+        block: Box::new(move |named| {
+            block_ok && handler_block_with(shared, named, Some((tag, candidate)))
         }),
         portal_rule: Box::new(move |rule| {
             portal
@@ -6733,6 +6806,11 @@ fn direct_tag_with(
 /// Whether an inbound protocol attaches reverse portals, so a rule naming one is served rather than dialed.
 fn portal_inbound(protocol: &str) -> bool {
     matches!(canonical_protocol(protocol), "vless" | "vmess")
+}
+
+/// Protocols whose per-flow handler consults the route plan, so a reachable block lane is a refusal, not a wrong dial.
+fn block_ok_inbound(protocol: &str) -> bool {
+    matches!(canonical_protocol(protocol), "naive" | "tuic" | "anytls")
 }
 
 /// Whether a tag names a reverse portal the inbound carries.
@@ -32854,10 +32932,12 @@ fn serve_socks_connected(mut client: Connection, out: &Outbound, handshake: &Han
             },
         )),
     };
-    if !matches!(
+    let granted = !matches!(
         first.as_ref().map_or(out, |(lane, _)| &**lane),
         Outbound::Foxy(_) | Outbound::Veepn(_)
-    ) {
+    );
+    FRONT_GRANTED.with(|cell| cell.set(granted));
+    if granted {
         let grant = match handshake.version {
             crate::socks::Version::V5 => Front::Socks.grant_line(),
             crate::socks::Version::V4 => ferrox_core::socks::grant4(),
@@ -32943,6 +33023,7 @@ fn serve_lane(
             tag,
             FlowFacts::default(),
             depth,
+            false,
         );
     });
     match dial_report {
@@ -33846,7 +33927,18 @@ fn serve_connect(
     tag: Option<&str>,
     facts: FlowFacts<'_>,
 ) {
-    serve_connect_at(client, out, asked, front, prefix, tag, facts, 0);
+    let front_granted = FRONT_GRANTED.with(std::cell::Cell::take);
+    serve_connect_at(
+        client,
+        out,
+        asked,
+        front,
+        prefix,
+        tag,
+        facts,
+        0,
+        front_granted,
+    );
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -33859,6 +33951,7 @@ fn serve_connect_at(
     tag: Option<&str>,
     facts: FlowFacts<'_>,
     depth: u8,
+    front_granted: bool,
 ) {
     if let Outbound::Group(group) = out {
         let Some((leaf, member)) = group.resolve_bound(crate::router::Network::Tcp) else {
@@ -33876,6 +33969,7 @@ fn serve_connect_at(
             Some(leaf.as_ref()),
             facts,
             depth + 1,
+            front_granted,
         );
     }
     let tag = tag.map(str::to_owned).or_else(default_outbound_tag);
@@ -33925,6 +34019,7 @@ fn serve_connect_at(
                     lane_tag.as_deref(),
                     facts,
                     depth + 1,
+                    front_granted,
                 );
             }
         }
@@ -33938,6 +34033,7 @@ fn serve_connect_at(
                 tag.as_deref(),
                 facts,
                 depth + 1,
+                front_granted,
             );
         }
         return;
@@ -33967,10 +34063,10 @@ fn serve_connect_at(
         return;
     }
     if let Outbound::Foxy(foxy) = out {
-        return serve_foxy_front(client, foxy, asked, front, prefix);
+        return serve_foxy_front(client, foxy, asked, front, prefix, front_granted);
     }
     if let Outbound::Veepn(lane) = out {
-        return serve_veepn_front(client, lane, asked, front, prefix);
+        return serve_veepn_front(client, lane, asked, front, prefix, front_granted);
     }
     if let Outbound::Freedom(freedom) = out {
         serve_connect_freedom(&client, freedom, asked, prefix);
@@ -34814,11 +34910,13 @@ fn serve_foxy_front(
     asked: &Destination,
     front: Front,
     prefix: &[u8],
+    front_granted: bool,
 ) {
     match foxy_open(foxy, asked) {
         FoxyOpen::Tunnel(tunnel, edge) => {
             let mut tunnel = *tunnel;
-            if prefix.is_empty() && client.write_all(front.grant_line()).is_err() {
+            if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err()
+            {
                 return;
             }
             if !prefix.is_empty() && tunnel.write_all(prefix).is_err() {
@@ -34842,6 +34940,7 @@ fn serve_foxy_front(
                 return;
             };
             if prefix.is_empty()
+                && !front_granted
                 && let Some(grant) = front.direct_grant()
                 && client.write_all(grant).is_err()
             {
@@ -34866,6 +34965,7 @@ fn serve_veepn_front(
     asked: &Destination,
     front: Front,
     prefix: &[u8],
+    front_granted: bool,
 ) {
     let mut tunnel = match lane.open(&asked.authority()) {
         Ok(tunnel) => tunnel,
@@ -34875,7 +34975,7 @@ fn serve_veepn_front(
             return;
         }
     };
-    if prefix.is_empty() && client.write_all(front.grant_line()).is_err() {
+    if prefix.is_empty() && !front_granted && client.write_all(front.grant_line()).is_err() {
         return;
     }
     if !prefix.is_empty() && tunnel.write_all(prefix).is_err() {
@@ -35441,11 +35541,12 @@ fn serve_http(mut client: Connection, out: &Outbound, accounts: &SocksAccounts) 
                     },
                 )),
             };
-            if !matches!(
+            let granted = !matches!(
                 first.as_ref().map_or(out, |(lane, _)| &**lane),
                 Outbound::Foxy(_) | Outbound::Veepn(_)
-            ) && client.write_all(Front::Http.grant_line()).is_err()
-            {
+            );
+            FRONT_GRANTED.with(|cell| cell.set(granted));
+            if granted && client.write_all(Front::Http.grant_line()).is_err() {
                 return;
             }
             let (dial, out, tag) = first.map_or_else(
@@ -52500,6 +52601,7 @@ mod tests {
             &[crate::router::Network::Tcp, crate::router::Network::Udp],
             false,
             true,
+            false,
         );
         let runtime = Runtime::new(None, Some(Arc::clone(&shared)), true, Arc::clone(&portals));
         let rules =
@@ -86588,12 +86690,12 @@ mod tests {
         )
         .expect("shared");
         let networks = [crate::router::Network::Tcp, crate::router::Network::Udp];
-        let trojan = server_proof(&shared, Some("in"), &networks, false, false);
+        let trojan = server_proof(&shared, Some("in"), &networks, false, false, false);
         assert!(
             !trojan.default_direct,
             "an untagged redirect does not prove a trojan route"
         );
-        let vless = server_proof(&shared, Some("in"), &networks, false, true);
+        let vless = server_proof(&shared, Some("in"), &networks, false, true, false);
         assert!(
             vless.default_direct,
             "the selected startup redirect proves a vless route"
@@ -86608,7 +86710,7 @@ mod tests {
         )
         .expect("shared");
         assert!(
-            server_proof(&plain, Some("in"), &networks, false, false).default_direct,
+            server_proof(&plain, Some("in"), &networks, false, false, false).default_direct,
             "an untagged plain freedom still proves a trojan route"
         );
     }

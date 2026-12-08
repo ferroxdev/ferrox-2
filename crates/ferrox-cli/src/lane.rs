@@ -955,12 +955,18 @@ pub fn wait_fronts(list: &str, ports: Ports, paths: &Paths) -> bool {
 /// Wait for the app's readiness line: the device is open and its routes are in.
 pub fn wait_tun(paths: &Paths) -> bool {
     for _ in 0..600 {
-        if let Some(text) = read_trim(&paths.log)
-            && text.lines().any(|line| {
-                line.starts_with("tun inbound: interface ") && line.contains(" up (stack ")
-            })
+        let text = crate::read_tail(&paths.log, 1024 * 1024).text;
+        if text
+            .lines()
+            .any(|line| line.starts_with("tun inbound: interface ") && line.contains(" up (stack "))
         {
             return true;
+        }
+        if text
+            .lines()
+            .any(|line| line.starts_with("tun inbound:") && !line.contains(" up (stack "))
+        {
+            return false;
         }
         if !running(paths) {
             return false;

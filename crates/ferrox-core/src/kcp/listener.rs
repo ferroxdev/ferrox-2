@@ -31,7 +31,7 @@ type Writer = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
 static NEXT_CONVERSATION: AtomicU16 = AtomicU16::new(1);
 
 fn next_conversation() -> u16 {
-    NEXT_CONVERSATION.fetch_add(1, Ordering::Relaxed).max(1)
+    NEXT_CONVERSATION.fetch_add(1, Ordering::Relaxed) % 65535 + 1
 }
 
 fn parse_segments(buf: &[u8], out: &mut Vec<Segment>, take: &super::segment::TakePayload<'_>) {
@@ -181,12 +181,31 @@ fn client_for(remote: SocketAddr, config: &Config) -> io::Result<Arc<ClientSocke
     Ok(client)
 }
 
-fn release_client(client: &Arc<ClientSocket>, conv: u16) {
-    client
+fn release_client(
+    client: &Arc<ClientSocket>,
+    conv: u16,
+    session: &Mutex<Option<Weak<Connection>>>,
+) {
+    let closing = session
+        .lock()
+        .ok()
+        .and_then(|cell| cell.as_ref().and_then(Weak::upgrade));
+    let mut sessions = client
         .sessions
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&conv);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let remove = match sessions.get(&conv) {
+        None => false,
+        Some(held) => match (held.upgrade(), &closing) {
+            (None, _) => true,
+            (Some(current), Some(closing)) => Arc::ptr_eq(&current, closing),
+            (Some(_), None) => false,
+        },
+    };
+    if remove {
+        sessions.remove(&conv);
+    }
+    drop(sessions);
     if !client.cached {
         return;
     }
@@ -216,7 +235,7 @@ fn feed_client(weak: &Weak<ClientSocket>) {
                 let session = client
                     .sessions
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&conv)
                     .and_then(Weak::upgrade);
                 let Some(session) = session else {
@@ -244,11 +263,24 @@ fn start(
     conv: u16,
     stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<Arc<Connection>> {
+    let mut conv = conv;
+    for _ in 0..65535 {
+        let in_use = client
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&conv);
+        if !in_use {
+            break;
+        }
+        conv = next_conversation();
+    }
     let sock_w = match &client.sock {
         ClientSock::Plain(sock) => match sock.try_clone() {
             Ok(sock) => ClientSock::Plain(sock),
             Err(e) => {
-                release_client(client, conv);
+                let unstarted = Mutex::new(None);
+                release_client(client, conv, &unstarted);
                 return Err(e);
             }
         },
@@ -285,8 +317,10 @@ fn start(
         })
     };
     let closer_client = Arc::clone(client);
+    let closer_session = Arc::new(Mutex::new(None));
+    let closer_cell = Arc::clone(&closer_session);
     let closer = Box::new(move || {
-        release_client(&closer_client, conv);
+        release_client(&closer_client, conv, &closer_cell);
         if let Some(stop) = stop.as_ref() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -301,10 +335,13 @@ fn start(
         closer,
         config,
     );
+    if let Ok(mut cell) = closer_session.lock() {
+        *cell = Some(Arc::downgrade(&connection));
+    }
     client
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(conv, Arc::downgrade(&connection));
     connection.start();
     Ok(connection)
@@ -1114,7 +1151,7 @@ mod tests {
             .inner
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, Arc::clone(&session));
 
         let (done, seen) = mpsc::channel();
@@ -1473,7 +1510,7 @@ mod tests {
         // The recorded datagram: srtp counter outermost, opening to a segment carrying this session's conversation id.
         let wire = recorded
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .expect("relay saw a datagram");
         assert_eq!(&wire[..4], &[0, 0, 0, 1], "srtp outside on the wire");

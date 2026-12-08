@@ -97,7 +97,7 @@ impl Engine {
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        let _ = self.child.kill();
+        kill_group(&mut self.child);
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.stop_path);
         let _ = fs::remove_file(&self.config_path);
@@ -124,6 +124,19 @@ fn terminate(child: &mut Child) {
 
 #[cfg(not(unix))]
 fn terminate(child: &mut Child) {
+    let _ = child.kill();
+}
+
+fn kill_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid != 0 {
+            unsafe {
+                libc::kill(-pid.cast_signed(), libc::SIGKILL);
+            }
+        }
+    }
     let _ = child.kill();
 }
 
@@ -186,7 +199,15 @@ pub fn start(
     let pid = child.id();
     let recent = Arc::new(Mutex::new(Vec::<String>::new()));
     let tun_ready_flag = Arc::new(AtomicBool::new(false));
-    spawn_pumps(&mut child, events, &recent, &tun_ready_flag);
+    let tun_failed_flag = Arc::new(AtomicBool::new(false));
+    spawn_pumps(
+        &mut child,
+        events,
+        &recent,
+        &tun_ready_flag,
+        &tun_failed_flag,
+    );
+    let needs_tun_line = settings.tun && matches!(kind, EngineKind::Ferrox);
 
     let ready_timeout = if settings.tun {
         Duration::from_secs(120)
@@ -204,16 +225,33 @@ pub fn start(
                 if tail.is_empty() { "" } else { ":\n" }
             ));
         }
+        if needs_tun_line && tun_failed_flag.load(Ordering::Relaxed) {
+            terminate(&mut child);
+            kill_group(&mut child);
+            let _ = child.wait();
+            cleanup_run_files(&stop_path, &config_path, helper.as_ref());
+            let tail = recent_tail(&recent);
+            return Err(format!(
+                "the TUN device failed to start{}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                }
+            ));
+        }
         // Latch the ready line: the recent-log ring can evict it before the probe lands.
-        tun_seen |= settings.tun && (tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent));
+        tun_seen |=
+            needs_tun_line && (tun_ready_flag.load(Ordering::Relaxed) || tun_ready(&recent));
         let probe = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
         if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)).is_ok()
-            && (!settings.tun || tun_seen)
+            && (!needs_tun_line || tun_seen)
         {
             break;
         }
         if Instant::now() >= deadline {
             terminate(&mut child);
+            kill_group(&mut child);
             let _ = child.wait();
             cleanup_run_files(&stop_path, &config_path, helper.as_ref());
             let tail = recent_tail(&recent);
@@ -435,6 +473,7 @@ fn spawn_pumps(
     events: &EventSink,
     recent: &Arc<Mutex<Vec<String>>>,
     ready: &Arc<AtomicBool>,
+    failed: &Arc<AtomicBool>,
 ) {
     if let Some(stdout) = child.stdout.take() {
         pump(
@@ -443,10 +482,18 @@ fn spawn_pumps(
             Arc::clone(recent),
             false,
             Some(Arc::clone(ready)),
+            Some(Arc::clone(failed)),
         );
     }
     if let Some(stderr) = child.stderr.take() {
-        pump(stderr, events.clone(), Arc::clone(recent), true, None);
+        pump(
+            stderr,
+            events.clone(),
+            Arc::clone(recent),
+            true,
+            None,
+            Some(Arc::clone(failed)),
+        );
     }
 }
 
@@ -456,6 +503,7 @@ fn pump<R: std::io::Read + Send + 'static>(
     recent: Arc<Mutex<Vec<String>>>,
     stderr: bool,
     ready: Option<Arc<AtomicBool>>,
+    failed: Option<Arc<AtomicBool>>,
 ) {
     thread::Builder::new()
         .name("ferrox-engine-log".to_owned())
@@ -478,6 +526,12 @@ fn pump<R: std::io::Read + Send + 'static>(
                         if text.starts_with("tun inbound: interface ")
                             && text.contains(" up (stack ")
                             && let Some(flag) = &ready
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        if text.starts_with("tun inbound:")
+                            && !text.contains(" up (stack ")
+                            && let Some(flag) = &failed
                         {
                             flag.store(true, Ordering::Relaxed);
                         }

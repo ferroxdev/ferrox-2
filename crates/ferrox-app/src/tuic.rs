@@ -1617,6 +1617,7 @@ pub(crate) fn serve_inbound(
     path: &str,
     freedom: bool,
     stop: Option<Arc<proxy::Stop>>,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) -> bool {
     let users = users(inbound);
     if users.is_empty() {
@@ -1698,6 +1699,7 @@ pub(crate) fn serve_inbound(
             udp_timeout,
             meter,
             signal,
+            plan,
         );
         if let Some(stop) = stop {
             stop.mark_closed();
@@ -1718,6 +1720,7 @@ fn run(
     udp_timeout: Duration,
     meter: crate::stats::Meter,
     signal: Option<Arc<AtomicBool>>,
+    plan: Option<Arc<proxy::RoutePlan>>,
 ) {
     let stop = signal.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let mut retry_secret = [0u8; 32];
@@ -1742,6 +1745,7 @@ fn run(
         udp_sockets: Arc::new(AtomicUsize::new(0)),
         retry_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &retry_secret),
         used_retry: HashMap::new(),
+        plan,
         touched: Vec::new(),
         touched_ids: HashSet::new(),
         dead: HashSet::new(),
@@ -1831,6 +1835,7 @@ struct Server {
     udp_sockets: Arc<AtomicUsize>,
     retry_key: ring::hmac::Key,
     used_retry: HashMap<Vec<u8>, Instant>,
+    plan: Option<Arc<proxy::RoutePlan>>,
     /// Sessions this worker owed a turn at the end of a batch, kept so each batch reuses one capacity.
     touched: Vec<Arc<Session>>,
     /// The identities in `touched`, so a burst's repeat visit is one hash, not a walk of the list.
@@ -1874,6 +1879,7 @@ struct Inner {
     resolve_done: Sender<ResolveDone>,
     resolved: Receiver<ResolveDone>,
     udp_sockets: Arc<AtomicUsize>,
+    plan: Option<Arc<proxy::RoutePlan>>,
     udp_buf: Vec<u8>,
     udp_frame: Vec<u8>,
     readable: Vec<u64>,
@@ -2113,6 +2119,7 @@ impl Server {
                 resolve_done,
                 resolved,
                 udp_sockets: Arc::clone(&self.udp_sockets),
+                plan: self.plan.clone(),
                 udp_buf: Vec::new(),
                 udp_frame: Vec::new(),
                 readable: Vec::new(),
@@ -2232,10 +2239,11 @@ impl Server {
                         .with_stop(Arc::clone(&self.stop))
                         .with_meter(self.meter.clone());
                         let freedom = self.freedom;
+                        let plan = self.plan.clone();
                         self.live.fetch_add(1, Ordering::SeqCst);
                         let worker = LiveWorker(Arc::clone(&self.live));
                         let _ = thread::Builder::new()
-                            .spawn(move || serve_tcp(stream, freedom, worker));
+                            .spawn(move || serve_tcp(stream, freedom, worker, plan.as_ref()));
                     }
                 }
                 2 => read_uni(&mut conn, state, id, self.freedom),
@@ -2559,7 +2567,12 @@ fn constant_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn serve_tcp(mut stream: QuicStream, freedom: bool, worker: LiveWorker) {
+fn serve_tcp(
+    mut stream: QuicStream,
+    freedom: bool,
+    worker: LiveWorker,
+    plan: Option<&Arc<proxy::RoutePlan>>,
+) {
     if !freedom {
         stream.close();
         drop(stream);
@@ -2579,6 +2592,16 @@ fn serve_tcp(mut stream: QuicStream, freedom: bool, worker: LiveWorker) {
         drop(stream);
         return;
     };
+    if plan.as_ref().is_some_and(|plan| {
+        plan.tier2_blocked(
+            &crate::proxy::Destination::Name(host.clone(), port),
+            crate::router::Network::Tcp,
+        )
+    }) {
+        stream.close();
+        drop(stream);
+        return;
+    }
     let Some(target) = proxy::direct_destination(&crate::proxy::Destination::Name(host, port))
         .filter(|address| !proxy::direct_blocked(crate::router::Network::Tcp, *address))
     else {
@@ -2747,6 +2770,17 @@ fn accept_packet(inner: &mut Inner, packet: &wire::Packet<'_>, stream: bool, now
     let Some((destination, payload)) = take_packet(&mut inner.reassembly, packet, now) else {
         return;
     };
+    let asked = match &destination {
+        Destination::Address(address) => crate::proxy::Destination::Address(*address),
+        Destination::Name(host, port) => crate::proxy::Destination::Name(host.clone(), *port),
+    };
+    if inner
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.tier2_blocked(&asked, crate::router::Network::Udp))
+    {
+        return;
+    }
     match destination {
         Destination::Address(target) => {
             deliver_udp(inner, packet.association, target, &payload, now);
@@ -3194,6 +3228,7 @@ mod tests {
                 resolve_done: done.clone(),
                 resolved,
                 udp_sockets: Arc::new(AtomicUsize::new(0)),
+                plan: None,
                 udp_buf: Vec::new(),
                 udp_frame: Vec::new(),
                 readable: Vec::new(),

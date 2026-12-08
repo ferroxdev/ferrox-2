@@ -149,7 +149,7 @@ class Engine(
                 val tunReady = AtomicBoolean(false)
                 val tunFailed = AtomicBoolean(false)
                 startNativeLogPump(tunReady, tunFailed)
-                if (awaitReady(socksPort, null, pid, timeoutMs, tun != null, tunReady, tunFailed)) {
+                if (awaitReady(socksPort, null, pid, timeoutMs, tun != null, tunReady, tunFailed, generation)) {
                     if (generation != startGeneration.get()) {
                         runCatching { nativeStop(pid) }
                         configFile.delete()
@@ -166,6 +166,10 @@ class Engine(
         }
         val launches = resolveLaunches(settings)
         for ((label, argv) in launches) {
+            if (generation != startGeneration.get()) {
+                configFile.delete()
+                throw EngineException("engine start was cancelled")
+            }
             val builder = ProcessBuilder(argv + listOf("run", "-c", configFile.absolutePath))
             builder.directory(store.root)
             builder.redirectErrorStream(true)
@@ -197,6 +201,7 @@ class Engine(
                     tun != null,
                     tunReady,
                     tunFailed,
+                    generation,
                 )
             ) {
                 if (generation != startGeneration.get()) {
@@ -260,9 +265,8 @@ class Engine(
             ready.set(true)
         }
         if (
-            line.startsWith("tun inbound: could not open the device") ||
-                line.startsWith("tun inbound: could not install the routes") ||
-                line.startsWith("tun handler ended")
+            line.startsWith("tun handler ended") ||
+                (line.startsWith("tun inbound:") && !line.contains(" up (stack "))
         ) {
             failed.set(true)
         }
@@ -510,9 +514,11 @@ class Engine(
         requireTun: Boolean,
         tunReady: AtomicBoolean,
         tunFailed: AtomicBoolean,
+        generation: Long,
     ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            if (generation != startGeneration.get()) return false
             if (tunFailed.get()) return false
             val alive = process?.isAlive
                 ?: (spawnLoaded && runCatching { nativeIsRunning(pidValue) }.getOrDefault(false))

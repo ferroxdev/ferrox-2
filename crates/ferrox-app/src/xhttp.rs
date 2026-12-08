@@ -2079,6 +2079,18 @@ fn extract_padding<'a>(
         }
         return query_param(target, "x_padding");
     }
+    match settings.x_padding_placement {
+        Placement::Cookie => return header_cookie(text, &settings.x_padding_key),
+        Placement::Header => {
+            return crate::proxy::header_value_in(text, &settings.x_padding_header);
+        }
+        Placement::QueryInHeader => {
+            return crate::proxy::header_value_in(text, &settings.x_padding_header)
+                .and_then(|value| query_param(value, &settings.x_padding_key));
+        }
+        Placement::Query => return query_param(target, &settings.x_padding_key),
+        _ => {}
+    }
     if let Some(cookie) = header_cookie(text, &settings.x_padding_key) {
         return Some(cookie);
     }
@@ -2160,6 +2172,7 @@ struct SessionState {
     next_seq: u64,
     ended: bool,
     downlink: bool,
+    readers: u64,
     last_seen: std::time::Instant,
     /// The 200 a plain H1 POST owed, written by whichever half ends the session.
     response: Option<DeferredResponse>,
@@ -2307,6 +2320,7 @@ fn fresh_session(id: &str) -> Arc<Session> {
             next_seq: 0,
             ended: false,
             downlink: false,
+            readers: 0,
             last_seen: std::time::Instant::now(),
             response: None,
         }),
@@ -2490,6 +2504,9 @@ fn end_session_of(id: &str, token: &std::sync::Weak<crate::quic::ConnectionToken
 /// An h2 connection owns the sessions its streams opened, so its death can end them; a bare H1 request has no carrier to bind to. An h3 sid from a foreign connection is refused before anything is answered.
 fn bound_session(sid: &str, stream: Option<&StreamOut>, downlink: bool) -> Option<Arc<Session>> {
     let session = get_or_create_session(sid);
+    if downlink && session.state.lock().expect("session lock").readers > 0 {
+        return None;
+    }
     if let Some(stream) = stream {
         if !stream.claim(&session, sid) {
             return None;
@@ -2628,6 +2645,7 @@ struct SessionReader {
 
 impl SessionReader {
     fn new(session: Arc<Session>, id: String) -> Self {
+        session.state.lock().expect("session lock").readers += 1;
         Self {
             session,
             id,
@@ -2854,10 +2872,17 @@ impl crate::proxy::WindowRead for SessionReader {
 
 impl Drop for SessionReader {
     fn drop(&mut self) {
-        if !self.id.is_empty() {
-            remove_session_if_owned(&self.id, self.session.as_ref());
+        let last = {
+            let mut state = self.session.state.lock().expect("session lock");
+            state.readers = state.readers.saturating_sub(1);
+            state.readers == 0
+        };
+        if last {
+            if !self.id.is_empty() {
+                remove_session_if_owned(&self.id, self.session.as_ref());
+            }
+            close_session(&self.session);
         }
-        close_session(&self.session);
     }
 }
 
@@ -4286,6 +4311,15 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn a_second_downlink_bind_is_refused_while_a_reader_lives() {
+        let session = get_or_create_session("dup-downlink-test");
+        let reader = SessionReader::new(Arc::clone(&session), "dup-downlink-test".to_owned());
+        assert!(bound_session("dup-downlink-test", None, true).is_none());
+        drop(reader);
+        assert!(bound_session("dup-downlink-test", None, true).is_some());
     }
 
     #[test]
@@ -7983,6 +8017,7 @@ mod tests {
                 next_seq: 0,
                 ended: true,
                 downlink: false,
+                readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
             }),
@@ -8008,6 +8043,7 @@ mod tests {
                 next_seq: 0,
                 ended: true,
                 downlink: false,
+                readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
             }),
@@ -8037,6 +8073,7 @@ mod tests {
                 next_seq: 0,
                 ended: false,
                 downlink: false,
+                readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
             }),
@@ -8069,6 +8106,7 @@ mod tests {
                 next_seq: 0,
                 ended: false,
                 downlink: false,
+                readers: 0,
                 last_seen: std::time::Instant::now(),
                 response: None,
             }),

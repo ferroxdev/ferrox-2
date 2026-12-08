@@ -581,7 +581,7 @@ impl Connection {
                         .timeout();
                     self.sending
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .process_segment(current, &a, rto);
                     self.data_output.signal();
                     // An ack slides the window; wake the flush now instead of waiting out the tick for the pump's write.
@@ -625,7 +625,7 @@ impl Connection {
                     self.ctx
                         .round_trip
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .update_peer_rto(c.peer_rto, current);
                 }
             }
