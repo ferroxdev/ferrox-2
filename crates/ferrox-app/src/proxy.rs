@@ -39351,7 +39351,103 @@ pub(crate) fn relay_upgraded(
     }
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
-    relay_handoff(client, target);
+    // Diag only: read-ahead ring with batched writev, the comparator's pipe shape.
+    fn queued_copy(mut src: Connection, mut dst: Connection) {
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Condvar, Mutex};
+        struct Ring {
+            chunks: VecDeque<Vec<u8>>,
+            done: bool,
+        }
+        let ring = Arc::new((
+            Mutex::new(Ring {
+                chunks: VecDeque::new(),
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let reader_ring = Arc::clone(&ring);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = buf[..n].to_vec();
+                        let (lock, cvar) = &*reader_ring;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.chunks.len() >= 64 {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        guard.chunks.push_back(chunk);
+                        cvar.notify_one();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let (lock, cvar) = &*reader_ring;
+            lock.lock().unwrap().done = true;
+            cvar.notify_all();
+        });
+        let (lock, cvar) = &*ring;
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        'outer: loop {
+            batch.clear();
+            {
+                let mut guard = lock.lock().unwrap();
+                while guard.chunks.is_empty() && !guard.done {
+                    guard = cvar.wait(guard).unwrap();
+                }
+                if guard.chunks.is_empty() && guard.done {
+                    break;
+                }
+                while let Some(chunk) = guard.chunks.pop_front() {
+                    batch.push(chunk);
+                    if batch.len() >= 16 {
+                        break;
+                    }
+                }
+                cvar.notify_one();
+            }
+            let mut parts: Vec<std::io::IoSlice<'_>> =
+                batch.iter().map(|c| std::io::IoSlice::new(c)).collect();
+            while !parts.is_empty() {
+                match dst.write_vectored(&parts) {
+                    Ok(0) => break 'outer,
+                    Ok(n) => {
+                        let mut left = n;
+                        while left > 0 {
+                            let first_len = parts[0].len();
+                            if left < first_len {
+                                parts[0] = std::io::IoSlice::new(&parts[0][left..]);
+                                left = 0;
+                            } else {
+                                left -= first_len;
+                                parts.remove(0);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break 'outer,
+                }
+            }
+        }
+        let _ = dst.shutdown(Shutdown::Write);
+        let _ = reader.join();
+    }
+    let (Ok(cr), Ok(tr), Ok(tw), Ok(cw)) = (
+        client.try_clone(),
+        target.try_clone(),
+        target.try_clone(),
+        client.try_clone(),
+    ) else {
+        return;
+    };
+    let up = std::thread::spawn(move || queued_copy(cr, tw));
+    queued_copy(tr, cw);
+    let _ = up.join();
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
