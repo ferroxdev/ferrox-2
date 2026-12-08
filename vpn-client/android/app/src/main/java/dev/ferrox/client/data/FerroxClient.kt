@@ -728,6 +728,7 @@ class FerroxClient(context: Context) {
     private fun onEngineLog(line: String) {
         val level = when {
             line.contains("ERROR", ignoreCase = true) -> LogLevel.ERROR
+            line.startsWith("dns bootstrap:") -> LogLevel.WARN
             line.contains("WARN", ignoreCase = true) -> LogLevel.WARN
             line.contains("DEBUG", ignoreCase = true) -> LogLevel.DEBUG
             line.contains("TRACE", ignoreCase = true) -> LogLevel.TRACE

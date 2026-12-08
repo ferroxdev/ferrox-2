@@ -765,7 +765,10 @@ impl Resolver {
                 let mut fallback: Option<(Vec<IpAddr>, u32)> = None;
                 for transport in 0..4 {
                     let response = match transport {
-                        0 if !dns_name.is_empty() => crate::dnsnet::doh_named(
+                        0..=2 if dns_name.is_empty() => {
+                            Err("tcp-only bootstrap resolver".to_owned())
+                        }
+                        0 => crate::dnsnet::doh_named(
                             host,
                             dns_name,
                             443,
@@ -774,10 +777,10 @@ impl Resolver {
                             &query,
                             None,
                             None,
-                            Duration::from_secs(2),
+                            Duration::from_secs(3),
                             true,
                         ),
-                        1 if !dns_name.is_empty() => crate::dnsnet::doh(
+                        1 => crate::dnsnet::doh(
                             host,
                             443,
                             "/dns-query",
@@ -785,17 +788,17 @@ impl Resolver {
                             &query,
                             None,
                             None,
-                            Duration::from_secs(2),
+                            Duration::from_secs(3),
                             true,
                         ),
-                        2 if !dns_name.is_empty() => crate::dnsnet::tls_named(
+                        2 => crate::dnsnet::tls_named(
                             host,
                             dns_name,
                             853,
                             &query,
                             None,
                             None,
-                            Duration::from_secs(2),
+                            Duration::from_secs(3),
                             true,
                         ),
                         _ => crate::dnsnet::tcp(
