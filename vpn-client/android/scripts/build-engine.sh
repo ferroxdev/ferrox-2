@@ -28,6 +28,27 @@ case "${1:-release}" in
 esac
 
 api=26
+# Pinned to one immutable tag per source and verified by hash: these ship in the APK.
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+geo_tag() {
+  case "$1" in
+    FDeghy/Iran-v2ray-rules) echo 202612081550 ;;
+    Loyalsoldier/v2ray-rules-dat) echo 202612072204 ;;
+    runetfreedom/russia-v2ray-rules-dat) echo 202612080432 ;;
+  esac
+}
+geo_sha256() {
+  case "$1/$2" in
+    FDeghy/Iran-v2ray-rules/geosite.dat.gz) echo 44bb35f0e035508bd59442b3498b048d75636a812dc5b2713290ab3c00c3e6ff ;;
+    FDeghy/Iran-v2ray-rules/geoip.dat.gz) echo f6997d10a21750ee210ca009c5af8892e346db01f9d487cfdbe9355caae7cb02 ;;
+    FDeghy/Iran-v2ray-rules/geosite.dat) echo c40dd6e5a65bd14e1f5a3d881e68c7cf8da583d275b5df1151c7de765b089cde ;;
+    FDeghy/Iran-v2ray-rules/geoip.dat) echo bb6ce24c031f9d22130e83c40b13e9483bad662dcf3c63dc3879b7763a6e086a ;;
+    Loyalsoldier/v2ray-rules-dat/geosite.dat) echo a663d9d784d01d49cf4fdd1bde073fa84f4fb831696fe098c04eda88ef886784 ;;
+    Loyalsoldier/v2ray-rules-dat/geoip.dat) echo 00e3003d790c8e28cc5a177d296226dc0f630c296382abd00e6222064ecdc5a0 ;;
+    runetfreedom/russia-v2ray-rules-dat/geosite.dat) echo f3990c612876f94f79b58a0d08d73643a150909950f923046285fc68429f9ffc ;;
+    runetfreedom/russia-v2ray-rules-dat/geoip.dat) echo c85eff994bec05525cbced5268fa35c5fc56d10e5a6afb72b5304742c4fa080e ;;
+  esac
+}
 build() {
     target=$1
     abi=$2
@@ -60,15 +81,26 @@ build() {
         if [ ! -s "$geo_dir/$f" ]; then
             ok=0
             for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
+                tag=$(geo_tag "$src")
                 if curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
-                    -o "$geo_dir/$f.tmp" "https://github.com/$src/releases/latest/download/$f" \
+                    -o "$geo_dir/$f.gz" "https://github.com/$src/releases/download/$tag/$f.gz" \
+                    && [ "$(sha256_of "$geo_dir/$f.gz")" = "$(geo_sha256 "$src" "$f.gz")" ] \
+                    && gzip -dc "$geo_dir/$f.gz" > "$geo_dir/$f.tmp" && [ -s "$geo_dir/$f.tmp" ]; then
+                    mv "$geo_dir/$f.tmp" "$geo_dir/$f"
+                    ok=1
+                    break
+                fi
+                rm -f "$geo_dir/$f.gz" "$geo_dir/$f.tmp"
+                if curl -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
+                    -o "$geo_dir/$f.tmp" "https://github.com/$src/releases/download/$tag/$f" \
+                    && [ "$(sha256_of "$geo_dir/$f.tmp")" = "$(geo_sha256 "$src" "$f")" ] \
                     && [ -s "$geo_dir/$f.tmp" ]; then
                     mv "$geo_dir/$f.tmp" "$geo_dir/$f"
                     ok=1
                     break
                 fi
             done
-            rm -f "$geo_dir/$f.tmp"
+            rm -f "$geo_dir/$f.gz" "$geo_dir/$f.tmp"
             if [ "$ok" != 1 ]; then
                 echo "warning: geo asset $f unavailable; the engine will stage it at runtime" >&2
             fi
