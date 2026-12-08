@@ -549,7 +549,7 @@ mod tests {
         let reply = r"<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.7</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
         assert_eq!(
             parse_external_ip(reply),
-            Some(IpAddr::V4([192, 0, 2, 1].into()))
+            Some(IpAddr::V4([203, 0, 113, 7].into()))
         );
     }
 
