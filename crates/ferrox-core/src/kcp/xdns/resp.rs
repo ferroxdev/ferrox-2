@@ -301,7 +301,7 @@ mod math_order6_cost {
                     qclass: CLASS_INET,
                 },
                 Question {
-                    name,
+                    name: name.clone(),
                     qtype: TYPE_A,
                     qclass: CLASS_INET,
                 },
