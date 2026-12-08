@@ -863,7 +863,7 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<Arc<proxy::R
                 }
                 let read =
                     packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
-                        if plan.is_some_and(|plan| {
+                        if plan.as_ref().is_some_and(|plan| {
                             plan.tier2_blocked(&target, crate::router::Network::Udp)
                         }) {
                             return;
@@ -1851,9 +1851,10 @@ impl H2Service for NaiveH2Service {
             };
             let stream = NaiveStream::new(Box::new(reader), Box::new(writer), End::H2(out), true);
             let reset = stream.clone();
+            let uot_plan = self.plan.clone();
             let spawned = std::thread::Builder::new()
                 .name("ferrox-naive-uot".to_owned())
-                .spawn(move || serve_uot_stream(&stream, version, self.plan.clone()));
+                .spawn(move || serve_uot_stream(&stream, version, uot_plan));
             if spawned.is_err() {
                 reset.abort();
                 return false;

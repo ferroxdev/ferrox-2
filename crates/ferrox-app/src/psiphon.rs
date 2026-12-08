@@ -13862,7 +13862,6 @@ mod tests {
         let candidate = crate::psiphon_cdn::ScanCandidate {
             ip: "192.0.2.9".to_owned(),
             sni: "scan.example".to_owned(),
-            sni_locked: false,
         };
         lock(&settings.cdn_scan_state).record(&candidate, true);
         let mut servers = vec![scan_test_server()];
@@ -15377,6 +15376,7 @@ mod tests {
             port: 80,
             host: "cdn.example".to_owned(),
             sni: String::new(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
@@ -15507,6 +15507,7 @@ mod tests {
             port: 80,
             host: "cdn.example".to_owned(),
             sni: String::new(),
+            sni_locked: false,
             public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
             obfuscated_key: "mk".to_owned(),
             disable_sni: false,
