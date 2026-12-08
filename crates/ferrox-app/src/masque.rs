@@ -4259,7 +4259,7 @@ fn worker(
             stats_at = Instant::now();
             if let Some(line) = quic::stats_line(&conn) {
                 eprintln!(
-                    "quicstats srv {line} iter_ms={} wait_ms={} service_ms={} send_ms={}",
+                    "quicstats srv w={worker_id} {line} iter_ms={} wait_ms={} service_ms={} send_ms={}",
                     iter_ns / 1_000_000,
                     wait_ns / 1_000_000,
                     service_ns / 1_000_000,
