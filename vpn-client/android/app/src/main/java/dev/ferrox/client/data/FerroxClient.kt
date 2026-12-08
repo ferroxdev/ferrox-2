@@ -39,6 +39,8 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -2023,7 +2025,19 @@ class FerroxClient(context: Context) {
         } catch (error: Exception) {
             throw IOException("Cannot resolve subscription host: ${error.message}")
         }
-        if (addresses.any { it.isLoopbackAddress || it.isSiteLocalAddress || it.isLinkLocalAddress || it.isAnyLocalAddress }) {
+        if (
+            addresses.any { address ->
+                val bytes = address.address
+                address.isLoopbackAddress ||
+                    address.isSiteLocalAddress ||
+                    address.isLinkLocalAddress ||
+                    address.isAnyLocalAddress ||
+                    (address is Inet6Address && (bytes[0].toInt() and 0xfe) == 0xfc) ||
+                    (address is Inet4Address &&
+                        (bytes[0].toInt() and 0xff) == 100 &&
+                        (bytes[1].toInt() and 0xff) in 64..127)
+            }
+        ) {
             throw IOException("Refusing a subscription URL on a local address")
         }
     }
