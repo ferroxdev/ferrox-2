@@ -4314,6 +4314,15 @@ mod tests {
     }
 
     #[test]
+    fn a_second_downlink_bind_is_refused_while_a_reader_lives() {
+        let session = get_or_create_session("dup-downlink-test");
+        let reader = SessionReader::new(Arc::clone(&session), "dup-downlink-test".to_owned());
+        assert!(bound_session("dup-downlink-test", None, true).is_none());
+        drop(reader);
+        assert!(bound_session("dup-downlink-test", None, true).is_some());
+    }
+
+    #[test]
     fn tokenish_carry_matches_the_recompute_on_every_probe() {
         let mut targets: Vec<usize> = (0..=64).collect();
         targets.extend([251, 997, 1500]);
