@@ -1616,7 +1616,6 @@ impl Inner {
                         .then(|| crate::psiphon_cdn::ScanCandidate {
                             ip: meek.dial.clone(),
                             sni: sni.to_owned(),
-                            sni_locked: false,
                         })
                 });
                 let mut use_inproxy = select_inproxy(
@@ -10458,6 +10457,7 @@ fn meek_entry(
             port,
             host: host.clone(),
             sni,
+            sni_locked: false,
             public_key,
             obfuscated_key,
             disable_sni,
@@ -10572,6 +10572,7 @@ fn meek_entry(
         port,
         host,
         sni,
+        sni_locked: false,
         public_key,
         obfuscated_key,
         disable_sni,

@@ -1064,7 +1064,7 @@ pub(crate) fn resolve_fronting(
 ) -> io::Result<Vec<SocketAddr>> {
     let mut addresses = Vec::new();
     if let Some(address) = provider.and_then(|provider| config.steering_get(provider)) {
-        addresses.push(SocketAddr::new(address, port));
+        addresses.push(address);
     }
     let steered = !addresses.is_empty();
     if coin(config.preresolved_probability) {
@@ -1081,8 +1081,9 @@ pub(crate) fn resolve_fronting(
     } else {
         if steered && let Ok(dns) = resolve_with_deadline(config, host, port, deadline) {
             for addr in dns {
-                if !addresses.contains(&addr) && addresses.len() < 16 {
-                    addresses.push(addr);
+                let ip = addr.ip();
+                if !addresses.contains(&ip) && addresses.len() < 16 {
+                    addresses.push(ip);
                 }
             }
         }

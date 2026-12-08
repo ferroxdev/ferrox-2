@@ -1011,7 +1011,7 @@ fn serve_inbounds_counted(
                             freedom,
                             handler_stop.as_ref(),
                             &mut wake_address,
-                            tier2_plan,
+                            tier2_plan.clone(),
                         );
                         if listeners > 0 {
                             if let Some(stop) = &handler_stop {

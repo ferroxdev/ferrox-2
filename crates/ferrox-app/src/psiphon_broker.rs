@@ -570,6 +570,7 @@ impl Client {
             port: front.port,
             host: front.host.clone(),
             sni,
+            sni_locked: false,
             public_key: String::new(),
             obfuscated_key: String::new(),
             disable_sni: front.disable_sni,

@@ -759,7 +759,7 @@ fn send_uot_udp(socket: &UdpSocket, payload: &[u8], target: SocketAddr, connecte
 /// One `UoT` stream from a client: read its datagrams, carry each to a fresh UDP socket, and frame
 /// every reply back on the same stream. A name is resolved here, as the reference's `UoT` router does.
 #[allow(clippy::too_many_lines)]
-fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<&Arc<proxy::RoutePlan>>) {
+fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<Arc<proxy::RoutePlan>>) {
     let (connect, fixed) = if version == 2 {
         let mut request = stream.clone();
         let Ok(request) = read_uot_request(&mut request) else {
@@ -1853,7 +1853,7 @@ impl H2Service for NaiveH2Service {
             let reset = stream.clone();
             let spawned = std::thread::Builder::new()
                 .name("ferrox-naive-uot".to_owned())
-                .spawn(move || serve_uot_stream(&stream, version, self.plan.as_ref()));
+                .spawn(move || serve_uot_stream(&stream, version, self.plan.clone()));
             if spawned.is_err() {
                 reset.abort();
                 return false;
@@ -1971,7 +1971,7 @@ fn serve_h3(
     let out = H3StreamOut::new(Wire::Server(stream.clone()), stream.owner());
     let stream = NaiveStream::new(Box::new(reader), Box::new(writer), End::H3(out), true);
     if let Some(version) = uot {
-        serve_uot_stream(&stream, version, plan);
+        serve_uot_stream(&stream, version, plan.cloned());
     } else if let Some(upstream) = upstream {
         proxy::relay_naive_stream(&upstream, stream);
     }
