@@ -336,6 +336,8 @@ impl Webhook {
         let mut headers = self.headers.clone();
         let mut method = "POST";
         let mut body = body;
+        // The configured URL may name a local service; a cross-origin hop may not resolve there.
+        let mut global_only = false;
         for _ in 0..=10 {
             url.userinfo.clone_from(&credentials);
             if url.userinfo.is_some() && !url.tls {
@@ -350,7 +352,7 @@ impl Webhook {
                     "refuses configured headers over plaintext http to a remote host".to_owned(),
                 );
             }
-            let connection = self.dial(&url, deadline)?;
+            let connection = self.dial(&url, deadline, global_only)?;
             let mut connection = DeadlineConnection::new(connection, deadline);
             let request = request_bytes_method(&url, &headers, body, method);
             let (status, location) = if url.tls {
@@ -405,6 +407,7 @@ impl Webhook {
                 } else {
                     credentials = None;
                     headers.clear();
+                    global_only = true;
                 }
                 url = next;
                 if matches!(status, 301..=303) {
@@ -435,7 +438,12 @@ impl Webhook {
 
     /// The address the URL names: the socket path it carries, or the first address its host resolves
     /// to. Each attempt spends only what the one deadline has left, including resolution.
-    fn dial(&self, url: &HttpUrl, deadline: Instant) -> Result<Connection, String> {
+    fn dial(
+        &self,
+        url: &HttpUrl,
+        deadline: Instant,
+        global_only: bool,
+    ) -> Result<Connection, String> {
         if Instant::now() >= deadline {
             return Err("the webhook budget ended before a dial".to_owned());
         }
@@ -448,6 +456,9 @@ impl Webhook {
             .parse::<std::net::IpAddr>()
         {
             let addr = std::net::SocketAddr::new(ip, url.port);
+            if global_only && !crate::proxy::is_global_ip(ip) {
+                return Err(format!("{addr}: refuses a redirect to a local address"));
+            }
             return crate::conn::connect(&Target::Ip(addr), left(deadline))
                 .map_err(|error| format!("{addr}: {error}"));
         }
@@ -471,7 +482,17 @@ impl Webhook {
         let resolved = receiver
             .recv_timeout(left(deadline))
             .map_err(|_| format!("{} resolution ran past the webhook budget", url.host))?;
-        for address in resolved.map_err(|error| format!("{}: {error}", url.host))? {
+        let mut resolved = resolved.map_err(|error| format!("{}: {error}", url.host))?;
+        if global_only {
+            resolved.retain(|address| crate::proxy::is_global_ip(address.ip()));
+            if resolved.is_empty() {
+                return Err(format!(
+                    "{} resolves only to local addresses; refuses a redirect there",
+                    url.host
+                ));
+            }
+        }
+        for address in resolved {
             if Instant::now() >= deadline {
                 break;
             }
@@ -979,10 +1000,57 @@ mod tests {
         assert_eq!(slots.len(), MAX_IN_FLIGHT, "every resolver slot is held");
         let webhook = notifier(&format!("http://127.0.0.1:{port}/hook"));
         let url = HttpUrl::parse(&webhook.url).expect("parses");
-        let dialed = webhook.dial(&url, Instant::now() + Duration::from_secs(5));
+        let dialed = webhook.dial(&url, Instant::now() + Duration::from_secs(5), false);
         assert!(dialed.is_ok(), "a numeric host needs no resolution");
         drop(slots);
         acceptor.join().expect("acceptor");
+    }
+
+    /// A cross-origin redirect names the next host: a name that resolves only to this host's
+    /// own addresses must not land the POST there, whatever the literal check passes.
+    #[test]
+    fn a_redirect_name_resolving_only_locally_is_refused() {
+        let webhook = notifier("http://localhost:9/hook");
+        let url = HttpUrl::parse(&webhook.url).expect("parses");
+        // A parallel test may hold every resolver slot for a moment; saturation is not the verdict.
+        let mut refused = webhook.dial(&url, Instant::now() + Duration::from_secs(5), true);
+        for _ in 0..1000 {
+            if !refused
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("saturated"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            refused = webhook.dial(&url, Instant::now() + Duration::from_secs(5), true);
+        }
+        let refused = refused.as_ref().err().cloned();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|error| error.contains("resolves only to local addresses")),
+            "localhost resolves only locally and must be refused: {refused:?}"
+        );
+        let mut unfiltered = webhook.dial(&url, Instant::now() + Duration::from_secs(5), false);
+        for _ in 0..1000 {
+            if !unfiltered
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("saturated"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            unfiltered = webhook.dial(&url, Instant::now() + Duration::from_secs(5), false);
+        }
+        let unfiltered = unfiltered.as_ref().err().cloned();
+        assert!(
+            unfiltered
+                .as_deref()
+                .is_some_and(|error| !error.contains("resolves only to local addresses")),
+            "the configured URL keeps the unfiltered dial: {unfiltered:?}"
+        );
     }
 
     #[test]

@@ -1245,7 +1245,7 @@ fn fetch(url: &str, outbound: &Outbound, writer: &mut impl Write) -> Result<(), 
     let mut redirects = 0;
     loop {
         let mut redirect: Option<Option<String>> = None;
-        request_any(&current, Some(outbound), None, &mut |head, body| {
+        request_any(&current, Some(outbound), None, false, &mut |head, body| {
             if (300..400).contains(&head.status) {
                 redirect = Some(head.header("location").map(str::to_owned));
                 return Ok(());
@@ -1275,20 +1275,28 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "remote fetch budget overflows".to_owned())?;
     let mut current = url.to_owned();
     let mut redirects = 0;
+    // The configured URL may be LAN-hosted; a cross-origin hop may not resolve locally.
+    let mut global_only = false;
     loop {
         let mut redirect: Option<Option<String>> = None;
         let mut answer = None;
-        request_any(&current, None, Some(deadline), &mut |head, body| {
-            if (300..400).contains(&head.status) {
-                redirect = Some(head.header("location").map(str::to_owned));
-                return Ok(());
-            }
-            check_body_status(head)?;
-            let mut bytes = Vec::new();
-            write_stream_body(head, body, &mut bytes)?;
-            answer = Some(bytes);
-            Ok(())
-        })?;
+        request_any(
+            &current,
+            None,
+            Some(deadline),
+            global_only,
+            &mut |head, body| {
+                if (300..400).contains(&head.status) {
+                    redirect = Some(head.header("location").map(str::to_owned));
+                    return Ok(());
+                }
+                check_body_status(head)?;
+                let mut bytes = Vec::new();
+                write_stream_body(head, body, &mut bytes)?;
+                answer = Some(bytes);
+                Ok(())
+            },
+        )?;
         if let Some(location) = redirect {
             if redirects >= 20 {
                 return Err("stopped after 20 redirects".to_owned());
@@ -1296,7 +1304,15 @@ pub(crate) fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
             redirects += 1;
             let location =
                 location.ok_or_else(|| "redirected without a Location header".to_owned())?;
-            current = resolve_remote_location(&current, &location)?;
+            let resolved = resolve_remote_location(&current, &location)?;
+            let same = HttpUrl::parse(&current).is_ok_and(|from| {
+                HttpUrl::parse(&resolved)
+                    .is_ok_and(|to| from.authority.eq_ignore_ascii_case(&to.authority))
+            });
+            if !same {
+                global_only = true;
+            }
+            current = resolved;
             continue;
         }
         return answer.ok_or_else(|| "the fetch answered no body".to_owned());
@@ -1586,6 +1602,7 @@ fn request_any(
     url: &str,
     outbound: Option<&Outbound>,
     deadline: Option<Instant>,
+    global_only: bool,
     consume: &mut dyn FnMut(&ResponseHead, &mut dyn BufRead) -> Result<(), String>,
 ) -> Result<(), String> {
     let url = HttpUrl::parse(url)?;
@@ -1598,7 +1615,7 @@ fn request_any(
             crate::proxy::probe_stream(outbound, &destination, fetch_budget(deadline)?)
                 .ok_or_else(|| format!("cannot dial {}", url.authority))?
         }
-        None => direct_stream(&url, deadline)?,
+        None => direct_stream(&url, deadline, global_only)?,
     };
     let mut stream = DeadlineIo::new(stream, deadline);
     if !url.tls {
@@ -2135,6 +2152,7 @@ impl Write for DeadlineIo {
 fn direct_stream(
     url: &HttpUrl,
     deadline: Option<Instant>,
+    global_only: bool,
 ) -> Result<crate::conn::Connection, String> {
     use std::net::ToSocketAddrs as _;
     if let Some(proxy) = proxy_for(url.tls, &url.host, &|key| std::env::var(key).ok()) {
@@ -2165,6 +2183,16 @@ fn direct_stream(
             .map(std::iter::Iterator::collect)
     })
     .ok_or_else(|| format!("cannot resolve {} within its budget", url.authority))?;
+    let mut addresses = addresses;
+    if global_only {
+        addresses.retain(|address| crate::proxy::is_global_ip(address.ip()));
+        if addresses.is_empty() {
+            return Err(format!(
+                "{} resolves only to local addresses; refuses a redirect there",
+                url.authority
+            ));
+        }
+    }
     let mut last = None;
     for address in addresses {
         let left = fetch_budget(deadline)?
@@ -3339,6 +3367,28 @@ mod tests {
         )
         .expect("a full-body 206 reads");
         assert_eq!(body, b"ok");
+    }
+
+    /// A cross-origin redirect names the next host: a name resolving only to this host's own
+    /// addresses must not land the fetch there, whatever the literal check passes. The
+    /// configured URL keeps the unfiltered dial, so a LAN-hosted rule set still fetches.
+    #[test]
+    fn a_redirect_name_resolving_only_locally_is_refused() {
+        let url = HttpUrl::parse("http://localhost:9/rules").expect("parses");
+        let refused = direct_stream(&url, None, true).err();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|error| error.contains("resolves only to local addresses")),
+            "localhost resolves only locally and must be refused: {refused:?}"
+        );
+        let unfiltered = direct_stream(&url, None, false).err();
+        assert!(
+            unfiltered
+                .as_deref()
+                .is_some_and(|error| !error.contains("resolves only to local addresses")),
+            "the configured URL keeps the unfiltered dial: {unfiltered:?}"
+        );
     }
 
     #[test]

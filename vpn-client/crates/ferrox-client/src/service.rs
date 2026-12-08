@@ -1764,7 +1764,32 @@ fn front_credentials(settings: &Settings) -> Option<(String, String)> {
     }
 }
 
+/// The URL as far as an error or log may carry it: scheme and authority only, never the
+/// userinfo, path or query a subscription URL keeps its credential in.
+fn url_label(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "the subscription URL".to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if scheme.is_empty() || host.is_empty() {
+        return "the subscription URL".to_owned();
+    }
+    format!("{scheme}://{host}")
+}
+
 fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, String> {
+    let label = url_label(&subscription.url);
+    let scrub = |error: String| {
+        if subscription.url.is_empty() {
+            error
+        } else {
+            error.replace(&subscription.url, &label)
+        }
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
@@ -1773,7 +1798,7 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
     let mut response = agent
         .get(&subscription.url)
         .call()
-        .map_err(|error| format!("{}: {error}", subscription.url))?;
+        .map_err(|error| scrub(format!("{label}: {error}")))?;
     let mut body = String::new();
     {
         use std::io::Read as _;
@@ -1782,10 +1807,10 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
             .as_reader()
             .take(10 * 1024 * 1024 + 1)
             .read_to_string(&mut body)
-            .map_err(|error| format!("{}: {error}", subscription.url))?;
+            .map_err(|error| scrub(format!("{label}: {error}")))?;
     }
     if body.len() > 10 * 1024 * 1024 {
-        return Err(format!("{}: subscription is too large", subscription.url));
+        return Err(format!("{label}: subscription is too large"));
     }
     let format = if subscription.format == crate::model::SubscriptionFormat::V2ray {
         import::detect_format(&body)
@@ -1793,4 +1818,24 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
         subscription.format
     };
     import::parse_subscription(&body, format).map_err(|error: ImportError| error.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_label;
+
+    #[test]
+    fn a_subscription_label_keeps_no_credential() {
+        assert_eq!(
+            url_label("https://user:hunter2@host.example:8443/sub?token=SECRET#frag"),
+            "https://host.example:8443"
+        );
+        assert_eq!(
+            url_label("https://a:b@c@host.example/sub"),
+            "https://host.example"
+        );
+        assert_eq!(url_label("http://host.example/sub"), "http://host.example");
+        assert_eq!(url_label("not a url"), "the subscription URL");
+        assert_eq!(url_label("https:///sub"), "the subscription URL");
+    }
 }

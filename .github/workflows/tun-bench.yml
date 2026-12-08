@@ -65,11 +65,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
@@ -153,7 +155,7 @@ jobs:
           ./scripts/fetch-upstream.sh --only xray-core
           echo "XRAY_SHA=$(git -C upstream/xray-core rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         if: contains(format(' {0} ', inputs.engines), ' xray ') || (contains(format(' {0} ', inputs.engines), ' singbox-head ') || contains(format(' {0} ', inputs.engines), ' singbox-head-system ') || contains(format(' {0} ', inputs.engines), ' singbox-head-gvisor ') || contains(format(' {0} ', inputs.engines), ' sing-tun-head ') || contains(format(' {0} ', inputs.engines), ' sing-tun-head-system ') || contains(format(' {0} ', inputs.engines), ' sing-tun-head-gvisor '))
         with:
           go-version: stable
@@ -233,7 +235,7 @@ jobs:
             printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: tun-bench-${{ github.run_id }}
@@ -247,11 +249,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
@@ -307,7 +311,7 @@ jobs:
           cat tun-raw-results/runner.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           cat tun-raw-results/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: tun-raw-${{ github.run_id }}

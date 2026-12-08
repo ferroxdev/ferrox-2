@@ -354,12 +354,19 @@ pub(crate) fn restart() -> Result<(), String> {
 fn open_access(access: Option<&str>) -> Result<Option<Box<dyn Write + Send>>, String> {
     match access {
         Some("-") => Ok(Some(Box::new(std::io::stdout()))),
-        Some(path) => OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map(|file| Some(Box::new(file) as Box<dyn Write + Send>))
-            .map_err(|error| format!("cannot open access log `{path}`: {error}")),
+        Some(path) => {
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            options
+                .open(path)
+                .map(|file| Some(Box::new(file) as Box<dyn Write + Send>))
+                .map_err(|error| format!("cannot open access log `{path}`: {error}"))
+        }
         None => Ok(None),
     }
 }
@@ -1637,6 +1644,29 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_created_access_log_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-access-mode-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("creates the log directory");
+        let path = dir.join("access.log");
+        let _writer = open_access(Some(path.to_str().expect("utf-8 path")))
+            .expect("opens")
+            .expect("a file writer");
+        let mode = std::fs::metadata(&path)
+            .expect("the created log")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "the access log carries flow metadata");
     }
 }
 
