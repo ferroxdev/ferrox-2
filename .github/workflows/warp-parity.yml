@@ -56,6 +56,8 @@ jobs:
         with:
           shared-key: warp-parity
       - name: build the engine and the harness
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ inputs.profile == true && '2' || '0' }}
         run: cargo build --locked --release -p ferrox-app -p ferrox-bench
       - name: build the reference
         run: |
@@ -91,15 +93,26 @@ jobs:
           chmod +x target/warp-parity/aether-adapter
           if [ "${PROFILE:-}" = "true" ]; then
             sudo apt-get update -qq || true
-            sudo apt-get install -y -qq strace >/dev/null 2>&1 || true
+            sudo apt-get install -y -qq linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+            sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null 2>&1 || true
+            sudo sysctl -w kernel.kptr_restrict=0 >/dev/null 2>&1 || true
           fi
-          if [ "${PROFILE:-}" = "true" ] && command -v strace >/dev/null 2>&1; then
-            mkdir -p target/warp-parity/strace
+          PERF=""
+          if [ "${PROFILE:-}" = "true" ]; then
+            PERF="$(command -v perf 2>/dev/null || true)"
+            if [ -z "$PERF" ]; then
+              for c in /usr/lib/linux-tools/*/perf; do [ -x "$c" ] && PERF="$c" && break; done
+            fi
+            if [ -n "$PERF" ] && ! "$PERF" stat -e cycles -- true >/dev/null 2>&1; then PERF=""; fi
+          fi
+          if [ -n "$PERF" ]; then
+            mkdir -p target/warp-parity/perf
             mv target/release/ferrox-app target/release/ferrox-app.real
-            printf '%s\n' '#!/bin/sh' \
-              'here=$(dirname "$0")' \
-              'exec strace -f -c -o "$here/../warp-parity/strace/app.$$.txt" -- "$here/ferrox-app.real" "$@"' \
-              > target/release/ferrox-app
+            cat > target/release/ferrox-app <<EOF
+          #!/bin/sh
+          here=\$(dirname "\$0")
+          exec $PERF record -F 999 -g --call-graph dwarf -o "\$here/../warp-parity/perf/app.\$\$.data" -- "\$here/ferrox-app.real" "\$@"
+          EOF
             chmod +x target/release/ferrox-app
             ./scripts/run-benchmark-matrix.sh \
               --tier standard \
@@ -110,9 +123,9 @@ jobs:
               --no-build \
               --bench-bin target/release/ferrox-bench || true
             mv -f target/release/ferrox-app.real target/release/ferrox-app
-            for f in target/warp-parity/strace/app.*.txt; do
+            for f in target/warp-parity/perf/app.*.data; do
               echo "=== $f ==="
-              head -22 "$f"
+              "$PERF" report -i "$f" --stdio -g graph,0.5,caller --percent-limit 1 2>/dev/null | head -40 || true
             done
           else
             ./scripts/run-benchmark-matrix.sh \
@@ -149,7 +162,7 @@ jobs:
           path: |
             target/warp-parity/report.md
             target/warp-parity/results.json
-            target/warp-parity/strace/
+            target/warp-parity/perf/
             target/warp-parity/local-nested/
             target/warp-parity/logs/
             target/warp-parity/runs/**/logs/
