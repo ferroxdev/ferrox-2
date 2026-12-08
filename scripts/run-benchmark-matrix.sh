@@ -969,13 +969,13 @@ PY
     perf_pid=""
     client_perf_pid=""
     client_strace_pid=""
+    ss_pid=""
     profiling=""
     if [[ -n "${PROFILE_DIR:-}" && "$server" == "${PROFILE_SERVER:-ferrox}" ]]; then
       profiling=1
       mkdir -p "$PROFILE_DIR"
-      perf record -F 997 -g --call-graph fp -p "$server_pid" \
-        -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
-      perf_pid=$!
+      (while true; do date +%s.%N; ss -u -tinp 2>/dev/null | grep -A1 -E "State|pid=$server_pid,"; ps -T -p "$server_pid" -o tid,pcpu,time,comm --no-headers 2>/dev/null; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
+      ss_pid=$!
       sleep 1
     fi
     vendor="$cpu_class"
@@ -1004,10 +1004,12 @@ PY
       # The client engine is a fresh child per repeat, so a pid attach misses all but one; a system-wide window for the cell catches whichever repeat is live, filtered by comm at report time.
       "${bench_cmd[@]}" >>"$celldir/stdout.log" 2>&1 &
       bench_pid=$!
-      perf record -F 997 -g --call-graph fp -a \
-        -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
-      client_perf_pid=$!
-      if command -v strace >/dev/null 2>&1; then
+      if false; then
+        perf record -F 997 -g --call-graph fp -a \
+          -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
+        client_perf_pid=$!
+      fi
+      if false; then
         strace -f -c -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
         client_strace_pid=$!
       fi
@@ -1040,6 +1042,10 @@ PY
     if [[ -n "$client_strace_pid" ]]; then
       kill -INT "$client_strace_pid" 2>/dev/null || true
       wait "$client_strace_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$ss_pid" ]]; then
+      kill "$ss_pid" 2>/dev/null || true
+      wait "$ss_pid" 2>/dev/null || true
     fi
     matrix_stop_server
     {
