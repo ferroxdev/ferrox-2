@@ -39411,25 +39411,33 @@ pub(crate) fn relay_upgraded(
                 }
                 cvar.notify_one();
             }
-            let mut parts: Vec<std::io::IoSlice<'_>> =
-                batch.iter().map(|c| std::io::IoSlice::new(c)).collect();
-            while !parts.is_empty() {
+            let mut at = 0usize;
+            let mut off = 0usize;
+            'write: while at < batch.len() {
+                let parts: Vec<std::io::IoSlice<'_>> = batch[at..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        std::io::IoSlice::new(if i == 0 { &c[off..] } else { c.as_slice() })
+                    })
+                    .collect();
                 match dst.write_vectored(&parts) {
                     Ok(0) => break 'outer,
                     Ok(n) => {
                         let mut left = n;
                         while left > 0 {
-                            let first_len = parts[0].len();
-                            if left < first_len {
-                                parts[0] = std::io::IoSlice::new(&parts[0][left..]);
+                            let room = batch[at].len() - off;
+                            if left < room {
+                                off += left;
                                 left = 0;
                             } else {
-                                left -= first_len;
-                                parts.remove(0);
+                                left -= room;
+                                at += 1;
+                                off = 0;
                             }
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue 'write,
                     Err(_) => break 'outer,
                 }
             }
