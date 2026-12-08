@@ -132,7 +132,12 @@ fun parseLinks(text: String): ImportResult.Profiles {
         if (link.isEmpty()) continue
         val profile = parseLink(link)
         if (profile == null) {
-            warnings += "Skipped ${link.take(24)}"
+            val scheme = link.substringBefore("://")
+            warnings += if (link.contains("://") && scheme.isNotEmpty() && scheme.all { it.isLetter() }) {
+                "Skipped a $scheme link"
+            } else {
+                "Skipped a malformed link"
+            }
         } else {
             profiles += profile
         }
