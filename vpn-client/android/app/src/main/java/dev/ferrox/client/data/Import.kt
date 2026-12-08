@@ -74,7 +74,13 @@ fun importText(text: String, hint: ImportHint = ImportHint.AUTO): ImportResult {
         }
     }
 
-    if (looksLikeSubscriptionUrl(trimmed)) return ImportResult.SubscriptionUrl(trimmed)
+    if (looksLikeSubscriptionUrl(trimmed)) {
+        return if (trimmed.startsWith("https://", ignoreCase = true)) {
+            ImportResult.SubscriptionUrl(trimmed)
+        } else {
+            ImportResult.Error("Subscription URLs must use https://")
+        }
+    }
 
     if (trimmed.contains("://")) {
         val result = parseLinks(trimmed)
