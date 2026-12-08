@@ -1938,16 +1938,14 @@ const MAX_COVER_FILE: u64 = 16 * 1024 * 1024;
 fn read_cover(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file)
-        .take(MAX_COVER_FILE + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_COVER_FILE {
+    if file.metadata()?.len() > MAX_COVER_FILE {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "cover file too large",
         ));
     }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

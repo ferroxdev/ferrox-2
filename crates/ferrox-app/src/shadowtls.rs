@@ -2456,7 +2456,7 @@ mod tests {
         let outbound =
             crate::json::parse(r#"{"tls": {"enabled": true, "insecure": true}}"#).unwrap();
         let tls = tls_config(&outbound, "edge.example", "secret", Version::V3).unwrap();
-        assert_eq!(tls.min_version, None);
+        assert_eq!(tls.min_version, Some(0x0304));
         assert_eq!(tls.max_version, None);
         assert_eq!(tls.session_id_hmac.as_deref(), Some(&b"secret"[..]));
     }
