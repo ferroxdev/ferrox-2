@@ -5,7 +5,7 @@ use crate::json::Json;
 use crate::proxy::{self, Destination};
 use ferrox_core::tls::{RecordAlignment, TlsConfig, TlsProvider as _};
 use ring::hmac;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -185,6 +185,21 @@ fn record(kind: u8, version: [u8; 2], body: &[u8]) -> Vec<u8> {
 fn write_all(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
     stream.write_all(data)?;
     stream.flush()
+}
+
+fn write_vectored_all<W: Write + ?Sized>(
+    writer: &mut W,
+    mut parts: &mut [IoSlice<'_>],
+) -> io::Result<()> {
+    while !parts.is_empty() {
+        match writer.write_vectored(parts) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut parts, written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn is_timeout(error: &io::Error) -> bool {
@@ -539,28 +554,37 @@ struct Writer {
 }
 
 impl Writer {
+    fn write_parts(&mut self, header: [u8; 5], tag: &[u8], body: &[u8]) -> io::Result<()> {
+        if self.io.has_mask() {
+            let mut out = std::mem::take(&mut self.scratch);
+            out.clear();
+            out.reserve(header.len() + tag.len() + body.len());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            let result = self.io.write_all(&out);
+            self.scratch = out;
+            result
+        } else {
+            let mut parts = [IoSlice::new(&header), IoSlice::new(tag), IoSlice::new(body)];
+            write_vectored_all(&mut self.io, &mut parts)
+        }
+    }
+
     fn write_record(&mut self, chunks: &[u8]) -> io::Result<()> {
         match self.version {
             Version::V1 => self.io.write_all(chunks),
             Version::V2 => {
                 let prefix = self.v2_sum.take();
                 let body_len = chunks.len() + prefix.map_or(0, |_| V2_TAG);
-                let mut out = std::mem::take(&mut self.scratch);
-                out.clear();
-                out.reserve(5 + body_len);
-                out.extend_from_slice(&[23, 3, 3]);
-                out.extend_from_slice(
+                let mut header = [23, 3, 3, 0, 0];
+                header[3..].copy_from_slice(
                     &u16::try_from(body_len)
                         .map_err(|_| io::Error::other("shadowtls v2: record too long"))?
                         .to_be_bytes(),
                 );
-                if let Some(sum) = prefix {
-                    out.extend_from_slice(&sum);
-                }
-                out.extend_from_slice(chunks);
-                let result = self.io.write_all(&out);
-                self.scratch = out;
-                result
+                let prefix = prefix.as_ref().map_or(&[][..], |sum| &sum[..]);
+                self.write_parts(header, prefix, chunks)
             }
             Version::V3 => {
                 let mut hash = self
@@ -572,20 +596,13 @@ impl Writer {
                 hash.update(&sum[..TAG]);
                 self.write = Some(hash);
                 let body_len = TAG + chunks.len();
-                let mut out = std::mem::take(&mut self.scratch);
-                out.clear();
-                out.reserve(5 + body_len);
-                out.extend_from_slice(&[23, 3, 3]);
-                out.extend_from_slice(
+                let mut header = [23, 3, 3, 0, 0];
+                header[3..].copy_from_slice(
                     &u16::try_from(body_len)
                         .map_err(|_| io::Error::other("shadowtls v3: record too long"))?
                         .to_be_bytes(),
                 );
-                out.extend_from_slice(&sum[..TAG]);
-                out.extend_from_slice(chunks);
-                let result = self.io.write_all(&out);
-                self.scratch = out;
-                result
+                self.write_parts(header, &sum[..TAG], chunks)
             }
         }
     }
@@ -613,9 +630,15 @@ impl Writer {
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(buf);
-        if self.pending.len() >= MAX_PLAIN {
-            self.drain(false)?;
+        if self.pending.is_empty() && buf.len() >= MAX_PLAIN {
+            for chunk in buf.chunks(MAX_PLAIN) {
+                self.write_record(chunk)?;
+            }
+        } else {
+            self.pending.extend_from_slice(buf);
+            if self.pending.len() >= MAX_PLAIN {
+                self.drain(false)?;
+            }
         }
         Ok(buf.len())
     }
@@ -2557,6 +2580,43 @@ mod tests {
             config.detour_target.as_ref(),
             Some(&("127.0.0.1".to_owned(), 1080))
         );
+    }
+
+    #[test]
+    fn a_full_record_write_does_not_stage_the_payload() {
+        let (client, _server) = tcp_pair();
+        let payload = vec![0x5a; MAX_PLAIN];
+        let mut writer = Writer {
+            io: client,
+            version: Version::V2,
+            write: None,
+            v2_sum: None,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+        };
+        let ((), counts) =
+            ferrox_core::alloc_count::measure(|| writer.write_all(&payload).unwrap());
+        assert_eq!(counts.allocs, 0, "a full record copies the payload");
+        assert_eq!(writer.scratch.capacity(), 0);
+        assert_eq!(writer.pending.capacity(), 0);
+    }
+
+    #[test]
+    fn a_write_past_the_record_limit_keeps_its_tail_record() {
+        let (client, mut server) = tcp_pair();
+        let mut writer = Writer {
+            io: client,
+            version: Version::V2,
+            write: None,
+            v2_sum: None,
+            pending: Vec::new(),
+            scratch: Vec::new(),
+        };
+        writer.write_all(&vec![0x5a; MAX_PLAIN + 1]).unwrap();
+        let first = read_frame(&mut server).unwrap();
+        assert_eq!(first.len() - 5, MAX_PLAIN);
+        let second = read_frame(&mut server).unwrap();
+        assert_eq!(second.len() - 5, 1);
     }
 
     #[test]

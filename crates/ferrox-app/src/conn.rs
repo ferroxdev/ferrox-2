@@ -1893,7 +1893,6 @@ impl Connection {
     /// Whether a codec lies between this connection and the socket. A masked frame cannot report a
     /// partial plaintext take — its encoded length is not the caller's — so the relay keeps the blocking
     /// `write_slices` for it instead of the nonblocking shortcut.
-    #[cfg(unix)]
     pub(crate) fn has_mask(&self) -> bool {
         match self {
             Connection::Masked(masked) => !masked.is_plain(),
