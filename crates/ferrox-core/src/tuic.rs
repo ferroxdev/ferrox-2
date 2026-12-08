@@ -203,6 +203,14 @@ pub fn encode_auth(uuid: &[u8; 16], token: &[u8; TOKEN_LEN], out: &mut Vec<u8>) 
 
 pub fn encode_connect(host: &str, port: u16, out: &mut Vec<u8>) -> Result<(), FrameError> {
     let address = Address::of(host).ok_or(FrameError::EmptyName)?;
+    encode_connect_address(address, port, out)
+}
+
+pub fn encode_connect_address(
+    address: Address<'_>,
+    port: u16,
+    out: &mut Vec<u8>,
+) -> Result<(), FrameError> {
     out.reserve(2 + address.wire_len() + 2);
     match address {
         Address::V4(octets) => {

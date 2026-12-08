@@ -390,6 +390,12 @@ impl BufferPool {
 
 thread_local! {
     static BUFFERS: RefCell<BufferPool> = const { RefCell::new(BufferPool::new()) };
+    static ADDRESS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn push_socket_addr(out: &mut String, to: SocketAddr) {
+    out.clear();
+    let _ = std::fmt::write(out, format_args!("{to}"));
 }
 
 // The pool takes this thread's sends have made, so a test can show a sweep of empty slots borrows nothing until quiche fills one.
@@ -4154,15 +4160,17 @@ impl Datagram {
             return self.send_layered(buf, to, buf);
         };
         if let Some(noise) = mask.noise.as_ref() {
-            let addr = to.to_string();
-            let mut last = None;
-            let written = noise.write(buf, &addr, &mut |wire| {
-                last = Some(self.send_layered(wire, to, wire));
+            return ADDRESS.with_borrow_mut(|addr| {
+                push_socket_addr(addr, to);
+                let mut last = None;
+                let written = noise.write(buf, addr, &mut |wire| {
+                    last = Some(self.send_layered(wire, to, wire));
+                });
+                if written.is_none() {
+                    return Err(std::io::Error::other("no entropy for the mask"));
+                }
+                last.unwrap_or(Ok(0))
             });
-            if written.is_none() {
-                return Err(std::io::Error::other("no entropy for the mask"));
-            }
-            return last.unwrap_or(Ok(0));
         }
         let Ok(mut encoder) = mask.encoder.lock() else {
             return Err(std::io::Error::other("the udp mask encoder is gone"));
@@ -10621,5 +10629,44 @@ mod tests {
             !path.exists(),
             "a failed stage left its partial file behind"
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order6_addr_cost {
+    use super::push_socket_addr;
+    use std::net::SocketAddr;
+
+    #[inline(never)]
+    fn addr_old(to: SocketAddr, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(std::hint::black_box(to).to_string().len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn addr_fast(to: SocketAddr, rounds: usize) -> usize {
+        let mut addr = String::with_capacity(48);
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            push_socket_addr(&mut addr, std::hint::black_box(to));
+            total = total.wrapping_add(addr.len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_noise_address_costs_no_string() {
+        for to in [
+            "192.0.2.10:1234".parse().expect("address"),
+            "[2001:db8::1]:443".parse().expect("address"),
+        ] {
+            let mut fast = String::new();
+            push_socket_addr(&mut fast, to);
+            assert_eq!(fast, to.to_string());
+            assert_eq!(addr_fast(to, 64), addr_old(to, 64));
+        }
     }
 }

@@ -845,7 +845,7 @@ impl<S: Read + Write + ReadDeadline> H2Session<S> {
         )?;
         let mut block = Vec::new();
         let mut body = Vec::new();
-        let mut status = None;
+        let mut status: Option<Result<u16, ()>> = None;
         let mut headers_open = false;
         let mut end_stream = false;
         loop {
@@ -933,11 +933,12 @@ impl<S: Read + Write + ReadDeadline> H2Session<S> {
     }
 }
 
-fn parse_status(status: Option<String>) -> Result<u16, String> {
-    status
-        .ok_or_else(|| "dns doh answered no status".to_owned())?
-        .parse::<u16>()
-        .map_err(|_| "dns doh answered an invalid status".to_owned())
+fn parse_status(status: Option<Result<u16, ()>>) -> Result<u16, String> {
+    match status {
+        Some(Ok(status)) => Ok(status),
+        Some(Err(())) => Err("dns doh answered an invalid status".to_owned()),
+        None => Err("dns doh answered no status".to_owned()),
+    }
 }
 
 fn goaway_last(payload: &[u8]) -> u32 {
@@ -946,16 +947,23 @@ fn goaway_last(payload: &[u8]) -> u32 {
     })
 }
 
-fn headers_status(decoder: &mut Decoder, block: &[u8]) -> Result<Option<String>, String> {
+fn headers_status(decoder: &mut Decoder, block: &[u8]) -> Result<Option<Result<u16, ()>>, String> {
     let mut status = None;
     decoder
         .decode(block, &mut |name, value| {
             if name == b":status" {
-                status = Some(String::from_utf8_lossy(value).into_owned());
+                status = Some(parse_status_value(value));
             }
         })
         .ok_or_else(|| "dns doh headers".to_owned())?;
     Ok(status)
+}
+
+fn parse_status_value(value: &[u8]) -> Result<u16, ()> {
+    std::str::from_utf8(value)
+        .map_err(|_| ())?
+        .parse::<u16>()
+        .map_err(|_| ())
 }
 
 /// The payload without the padding and priority fields a frame's flags announce, so a valid
@@ -1661,5 +1669,54 @@ mod math_order3_cost {
             );
         }
         assert_eq!(length_fast(4096, 4), length_old(4096, 4));
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::parse_status_value;
+
+    fn old_status(value: &[u8]) -> Result<u16, ()> {
+        String::from_utf8_lossy(value)
+            .into_owned()
+            .parse::<u16>()
+            .map_err(|_| ())
+    }
+
+    #[inline(never)]
+    fn status_old(value: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total =
+                total.wrapping_add(old_status(std::hint::black_box(value)).map_or(0, usize::from));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn status_fast(value: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                parse_status_value(std::hint::black_box(value)).map_or(0, usize::from),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_doh_status_costs_no_string() {
+        for value in [
+            b"200".as_slice(),
+            b"404",
+            b"",
+            b"20a",
+            b" 200",
+            b"200 ",
+            b"\xff20",
+        ] {
+            assert_eq!(parse_status_value(value), old_status(value), "{value:?}");
+        }
+        assert_eq!(status_fast(b"200", 64), status_old(b"200", 64));
     }
 }

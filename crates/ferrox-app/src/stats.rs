@@ -38,11 +38,12 @@ struct Registry {
 
 impl Registry {
     fn counter(&mut self, name: &str) -> Arc<Counter> {
-        Arc::clone(
-            self.counters
-                .entry(name.to_owned())
-                .or_insert_with(|| Arc::new(Counter::default())),
-        )
+        if let Some(counter) = self.counters.get(name) {
+            return Arc::clone(counter);
+        }
+        let counter = Arc::new(Counter::default());
+        self.counters.insert(name.to_owned(), Arc::clone(&counter));
+        counter
     }
 
     fn online_add(&mut self, name: &str, ip: &str, now: i64) {
@@ -830,5 +831,55 @@ mod tests {
     fn a_stats_section_that_is_not_an_object_is_refused() {
         let root = crate::json::parse(r#"{"stats":true}"#).expect("parses");
         assert!(install(&root).expect_err("not an object").contains("stats"));
+    }
+}
+
+#[cfg(test)]
+mod math_order6_cost {
+    use super::{Counter, Registry};
+    use std::sync::Arc;
+
+    fn old_counter(registry: &mut Registry, name: &str) -> Arc<Counter> {
+        Arc::clone(
+            registry
+                .counters
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(Counter::default())),
+        )
+    }
+
+    #[inline(never)]
+    fn counter_old(registry: &mut Registry, name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += Arc::strong_count(&old_counter(registry, std::hint::black_box(name)));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn counter_fast(registry: &mut Registry, name: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total += Arc::strong_count(&registry.counter(std::hint::black_box(name)));
+        }
+        total
+    }
+
+    #[test]
+    fn the_registered_counter_costs_one_lookup() {
+        let name = "inbound>>>tag>>>traffic>>>uplink";
+        let mut registry = Registry::default();
+        registry
+            .counters
+            .insert(name.to_owned(), Arc::new(Counter::default()));
+        assert!(Arc::ptr_eq(
+            &old_counter(&mut registry, name),
+            &registry.counter(name)
+        ));
+        assert_eq!(
+            counter_fast(&mut registry, name, 64),
+            counter_old(&mut registry, name, 64)
+        );
     }
 }
