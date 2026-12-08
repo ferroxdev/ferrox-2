@@ -122,7 +122,7 @@ pub(crate) const DEFAULT_MTU: usize = 1280;
 /// The smallest inner MTU the stack segments a peer's MSS for, and the nested lane's own floor.
 const MIN_MTU: usize = 576;
 pub(crate) const QUEUE: usize = 512;
-/// How long the dispatcher waits for room in one tunnel's queue before dropping: long enough for a worker's acknowledgement grain to free a slot, short enough that one slow tunnel cannot starve the rest for long.
+/// How long the dispatcher waits for room in one h3 tunnel's queue before dropping: long enough for a worker's acknowledgement grain to free a slot, short enough that one slow tunnel cannot starve the rest for long.
 const DISPATCH_WAIT: Duration = Duration::from_millis(5);
 /// The h2 inbox never drops a reliable segment: it holds more than the transmit
 /// buffers a closed window can strand, while a hard ceiling still paces a peer
@@ -3923,17 +3923,23 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
             .ok()
             .and_then(|tunnels| tunnels.get(&destination).cloned());
         if let Some(tunnel) = tunnel {
-            // A full queue waits briefly for room instead of dropping: a drop makes the inner TCP time out.
-            let deadline = std::time::Instant::now() + DISPATCH_WAIT;
-            let queued = loop {
-                match tunnel.sender.try_send(packet) {
-                    Ok(()) => break true,
-                    Err(mpsc::TrySendError::Full(p)) if std::time::Instant::now() < deadline => {
-                        packet = p;
-                        std::thread::sleep(Duration::from_micros(100));
+            // An h3 tunnel's full queue waits briefly for room instead of dropping: a drop makes the
+            // inner TCP time out. An h2 tunnel (no wake channel) keeps the drop: its worker drains
+            // in batches behind its own window and the dispatcher must not park behind it.
+            let queued = if tunnel.wake.is_some() {
+                let deadline = std::time::Instant::now() + DISPATCH_WAIT;
+                loop {
+                    match tunnel.sender.try_send(packet) {
+                        Ok(()) => break true,
+                        Err(mpsc::TrySendError::Full(p)) if std::time::Instant::now() < deadline => {
+                            packet = p;
+                            std::thread::sleep(Duration::from_micros(100));
+                        }
+                        Err(_) => break false,
                     }
-                    Err(_) => break false,
                 }
+            } else {
+                tunnel.sender.try_send(packet).is_ok()
             };
             if queued {
                 // Wake after the packet is visible, so a worker that cleared `pending` finds it.
