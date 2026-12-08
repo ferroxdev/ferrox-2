@@ -3907,7 +3907,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
         {
             return;
         }
-        let packet = match from_stack.recv_timeout(Duration::from_millis(100)) {
+        let mut packet = match from_stack.recv_timeout(Duration::from_millis(100)) {
             Ok(packet) => packet,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -3921,8 +3921,19 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
             .ok()
             .and_then(|tunnels| tunnels.get(&destination).cloned());
         if let Some(tunnel) = tunnel {
-            // Diag: block on a full queue so backpressure reaches the stack instead of dropping.
-            if tunnel.sender.send_timeout(packet, Duration::from_millis(5)).is_ok() {
+            // Diag: wait briefly for queue room so backpressure reaches the stack instead of dropping.
+            let deadline = std::time::Instant::now() + Duration::from_millis(5);
+            let queued = loop {
+                match tunnel.sender.try_send(packet) {
+                    Ok(()) => break true,
+                    Err(mpsc::TrySendError::Full(p)) if std::time::Instant::now() < deadline => {
+                        packet = p;
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    Err(_) => break false,
+                }
+            };
+            if queued {
                 // Wake after the packet is visible, so a worker that cleared `pending` finds it.
                 if let Some(wake) = &tunnel.wake
                     && !tunnel.pending.swap(true, Ordering::Release)
