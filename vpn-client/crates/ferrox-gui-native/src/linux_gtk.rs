@@ -64,6 +64,8 @@ struct Widgets {
     dns_fake: Switch,
     dns_cache: Switch,
     dns_split: Switch,
+    dns_tun_hijack: Switch,
+    dns_tun_hijack_address: Entry,
     logs_view: TextView,
     log_search: SearchEntry,
     log_level: ComboBoxText,
@@ -570,6 +572,8 @@ fn build_pages(state: &Shared, window: &ApplicationWindow, stack: &Stack) -> Rc<
         dns_fake: dns_w.fake,
         dns_cache: dns_w.cache,
         dns_split: dns_w.split,
+        dns_tun_hijack: dns_w.tun_hijack,
+        dns_tun_hijack_address: dns_w.tun_hijack_address,
         logs_view: logs_w.view,
         log_search: logs_w.search,
         log_level: logs_w.level,
@@ -1174,6 +1178,8 @@ struct DnsWidgets {
     fake: Switch,
     cache: Switch,
     split: Switch,
+    tun_hijack: Switch,
+    tun_hijack_address: Entry,
 }
 
 fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets) {
@@ -1228,11 +1234,13 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
     let fake = Switch::new();
     let cache = Switch::new();
     let split = Switch::new();
+    let tun_hijack = Switch::new();
     let toggles = GtkBox::new(Orientation::Horizontal, 16);
     for (label_text, switch) in [
         ("Fake DNS", &fake),
         ("Cache", &cache),
         ("Split DNS", &split),
+        ("TUN DNS hijack", &tun_hijack),
     ] {
         let cell = GtkBox::new(Orientation::Horizontal, 6);
         cell.append(&Label::new(Some(label_text)));
@@ -1240,6 +1248,12 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
         toggles.append(&cell);
     }
     page.append(&toggles);
+    let hijack_label = Label::new(Some("TUN HIJACK ADDRESS"));
+    hijack_label.set_halign(gtk4::Align::Start);
+    page.append(&hijack_label);
+    let tun_hijack_address = Entry::new();
+    tun_hijack_address.set_placeholder_text(Some("1.1.1.1"));
+    page.append(&tun_hijack_address);
     let save = Button::with_label("Save DNS");
     save.add_css_class("suggested-action");
     save.set_halign(gtk4::Align::Start);
@@ -1252,6 +1266,8 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
         let fake = fake.clone();
         let cache = cache.clone();
         let split = split.clone();
+        let tun_hijack = tun_hijack.clone();
+        let tun_hijack_address = tun_hijack_address.clone();
         save.connect_clicked(move |_| {
             let mut state = state.borrow_mut();
             state.settings.dns.servers = split_list(&servers.text());
@@ -1260,6 +1276,8 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             state.settings.dns.fake_dns = fake.is_active();
             state.settings.dns.cache = cache.is_active();
             state.settings.dns.split = split.is_active();
+            state.settings.dns.tun_dns_hijack = tun_hijack.is_active();
+            state.settings.dns.tun_dns_hijack_address = tun_hijack_address.text().to_string();
             state.send(Command::SetDns(state.settings.dns.clone()));
         });
     }
@@ -1272,6 +1290,8 @@ fn dns_page(state: &Shared, _window: &ApplicationWindow) -> (GtkBox, DnsWidgets)
             fake,
             cache,
             split,
+            tun_hijack,
+            tun_hijack_address,
         },
     )
 }
@@ -2038,6 +2058,9 @@ fn populate_settings(w: &Widgets, settings: &Settings) {
     w.dns_fake.set_active(settings.dns.fake_dns);
     w.dns_cache.set_active(settings.dns.cache);
     w.dns_split.set_active(settings.dns.split);
+    w.dns_tun_hijack.set_active(settings.dns.tun_dns_hijack);
+    w.dns_tun_hijack_address
+        .set_text(&settings.dns.tun_dns_hijack_address);
     w.lanes_kind
         .set_active(Some(lane_kind_index(settings.lane.kind)));
     w.lanes_region.set_text(&settings.lane.region);
