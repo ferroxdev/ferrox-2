@@ -253,7 +253,7 @@ pub(crate) fn dial_underlay() -> Option<(IpAddr, String, Option<u32>)> {
     None
 }
 
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub(crate) enum PinOutcome {
     Uncaptured,
     Pinned,
@@ -437,19 +437,19 @@ impl Plan {
     }
 
     /// The prefixes the plan captures, in install order.
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn routes(&self) -> &[(IpAddr, u8)] {
         &self.routes
     }
 
     /// The prefixes the plan leaves where they were.
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn keep(&self) -> &[(IpAddr, u8)] {
         &self.keep
     }
 
     /// The server edges the plan pins to whatever underlay carries them now.
-    #[cfg_attr(target_os = "android", allow(dead_code))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     pub(crate) fn pins(&self) -> &[(IpAddr, u8)] {
         &self.pins
     }

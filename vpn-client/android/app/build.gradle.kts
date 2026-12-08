@@ -4,6 +4,15 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val androidKeystoreFile = providers.environmentVariable("ANDROID_KEYSTORE_FILE").orNull
+val releaseRequested = gradle.startParameter.taskNames.any { task ->
+    val name = task.substringAfter(':').lowercase()
+    name.contains("release") || name == "build" || name == "assemble" || name == "bundle"
+}
+if (releaseRequested && androidKeystoreFile.isNullOrBlank()) {
+    throw GradleException("ANDROID_KEYSTORE_FILE is required to sign a release APK; refusing the debug key")
+}
+
 android {
     namespace = "dev.ferrox.client"
     compileSdk {
@@ -24,9 +33,8 @@ android {
 
     signingConfigs {
         create("release") {
-            val keystoreFile = providers.environmentVariable("ANDROID_KEYSTORE_FILE").orNull
-            if (!keystoreFile.isNullOrBlank()) {
-                storeFile = file(keystoreFile)
+            if (!androidKeystoreFile.isNullOrBlank()) {
+                storeFile = file(androidKeystoreFile)
                 storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
                 keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
                 keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
@@ -42,13 +50,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = if (
-                providers.environmentVariable("ANDROID_KEYSTORE_FILE").orNull.isNullOrBlank()
-            ) {
-                signingConfigs.getByName("debug")
-            } else {
-                signingConfigs.getByName("release")
-            }
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

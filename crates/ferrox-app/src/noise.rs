@@ -3,19 +3,30 @@ use ferrox_core::finalmask::Range;
 use ferrox_core::kcp::{
     Item, Items, NoisePacket, NoiseSegment, NoiseSource, NoiseStage, SegmentKind,
 };
+#[cfg(not(target_os = "ios"))]
 use mlua::{
     Error as LuaError, HookTriggers, Lua, LuaOptions, StdLib, UserData, UserDataMethods, Value,
     Variadic, VmState,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+#[cfg(not(target_os = "ios"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(not(target_os = "ios"))]
+use std::sync::{Mutex, PoisonError};
+#[cfg(not(target_os = "ios"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "ios"))]
 const MAX_PACKETS: usize = 64;
+#[cfg(not(target_os = "ios"))]
 const MAX_BYTES: usize = 65_535;
+#[cfg(not(target_os = "ios"))]
 const MAX_VALUE: f64 = 65_535.0;
+#[cfg(not(target_os = "ios"))]
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(not(target_os = "ios"))]
 const SCRIPT_INIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
@@ -321,6 +332,7 @@ fn segment(key: &str, arg: &str) -> Option<NoiseSegment> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[derive(Debug, Default)]
 struct PlanState {
     packets: Mutex<Vec<NoisePacket>>,
@@ -328,6 +340,7 @@ struct PlanState {
     open: AtomicBool,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl PlanState {
     fn reset(&self) {
         self.packets
@@ -343,8 +356,10 @@ impl PlanState {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 struct Plan(Arc<PlanState>);
 
+#[cfg(not(target_os = "ios"))]
 impl Plan {
     fn room(&self, bytes: usize) -> mlua::Result<()> {
         if !self.0.open.load(Ordering::Relaxed) {
@@ -385,6 +400,7 @@ impl Plan {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl UserData for Plan {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("Add", |_, this, (packet, delay): (Value, Option<Value>)| {
@@ -413,6 +429,7 @@ impl UserData for Plan {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn number_value(value: &Value) -> Option<f64> {
     match value {
         Value::Number(number) => Some(*number),
@@ -422,6 +439,7 @@ fn number_value(value: &Value) -> Option<f64> {
 }
 
 #[allow(clippy::cast_precision_loss)]
+#[cfg(not(target_os = "ios"))]
 fn script_number(value: &Value) -> Option<f64> {
     match value {
         Value::String(text) => {
@@ -434,6 +452,7 @@ fn script_number(value: &Value) -> Option<f64> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn parse_script_int(text: &str) -> Option<i64> {
     let (negative, text) = match text.as_bytes().first()? {
         b'+' => (false, &text[1..]),
@@ -463,10 +482,12 @@ fn parse_script_int(text: &str) -> Option<i64> {
     Some(if negative { -number } else { number })
 }
 
+#[cfg(not(target_os = "ios"))]
 fn required_number(value: &Value, message: &str) -> mlua::Result<f64> {
     script_number(value).ok_or_else(|| LuaError::RuntimeError(message.to_owned()))
 }
 
+#[cfg(not(target_os = "ios"))]
 fn optional_delay(value: Option<&Value>) -> mlua::Result<Option<f64>> {
     match value {
         None | Some(Value::Nil) => Ok(None),
@@ -476,6 +497,7 @@ fn optional_delay(value: Option<&Value>) -> mlua::Result<Option<f64>> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn parse_delay(delay: Option<f64>) -> mlua::Result<Duration> {
     match delay {
         None => Ok(Duration::ZERO),
@@ -488,6 +510,7 @@ fn parse_delay(delay: Option<f64>) -> mlua::Result<Duration> {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn random_bytes(size: f64, what: &str) -> mlua::Result<Vec<u8>> {
     if !size.is_finite() || !(0.0..=MAX_VALUE).contains(&size) {
         return Err(LuaError::RuntimeError(format!(
@@ -500,6 +523,7 @@ fn random_bytes(size: f64, what: &str) -> mlua::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn install(lua: &Lua) -> mlua::Result<()> {
     let noise = lua.create_table()?;
     noise.set(
@@ -586,6 +610,7 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     sandbox(lua)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn sandbox(lua: &Lua) -> mlua::Result<()> {
     lua.load(
         r##"
@@ -647,13 +672,20 @@ math.randomseed = nil
 }
 
 #[derive(Debug)]
+#[cfg_attr(
+    target_os = "ios",
+    allow(dead_code, reason = "ios has no Lua runtime; load always refuses")
+)]
 struct ScriptNoise {
+    #[cfg(not(target_os = "ios"))]
     lua: Mutex<Lua>,
     source: Vec<u8>,
     name: String,
+    #[cfg(not(target_os = "ios"))]
     plan: Arc<PlanState>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl ScriptNoise {
     fn load(path: &str) -> Result<Self, String> {
         let name = resolve(path)?;
@@ -673,6 +705,7 @@ impl ScriptNoise {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl NoiseSource for ScriptNoise {
     fn emit(&self, addr: &str, _counter: &AtomicU32, send: &mut dyn FnMut(NoisePacket)) {
         let mut lua = self.lua.lock().unwrap_or_else(PoisonError::into_inner);
@@ -708,12 +741,29 @@ impl NoiseSource for ScriptNoise {
     }
 }
 
+#[cfg(target_os = "ios")]
+impl ScriptNoise {
+    fn load(path: &str) -> Result<Self, String> {
+        let _ = resolve(path)?;
+        Err(format!(
+            "noise script `{path}`: this platform has no Lua runtime, so the script cannot run"
+        ))
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl NoiseSource for ScriptNoise {
+    fn emit(&self, _addr: &str, _counter: &AtomicU32, _send: &mut dyn FnMut(NoisePacket)) {}
+}
+
+#[cfg(not(target_os = "ios"))]
 enum ScriptError {
     Reported(String),
     Missing(String),
     Lua(LuaError),
 }
 
+#[cfg(not(target_os = "ios"))]
 fn call(lua: &Lua, state: &Arc<PlanState>, addr: &str) -> Result<(), ScriptError> {
     let handle = lua
         .globals()
@@ -756,10 +806,12 @@ fn call(lua: &Lua, state: &Arc<PlanState>, addr: &str) -> Result<(), ScriptError
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn state(source: &[u8], name: &str) -> Result<Lua, String> {
     state_with(source, name, SCRIPT_INIT_TIMEOUT)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn state_with(source: &[u8], name: &str, timeout: Duration) -> Result<Lua, String> {
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS,
@@ -845,7 +897,7 @@ fn resolve(path: &str) -> Result<PathBuf, String> {
     Err(format!("noise script `{path}`: file not found"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "ios")))]
 mod tests {
     use super::*;
 

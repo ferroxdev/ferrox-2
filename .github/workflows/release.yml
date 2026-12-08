@@ -139,20 +139,45 @@ jobs:
           # over to the next; all three down ships without the dat files
           # (the engine then falls back to system asset paths) instead of
           # sinking the whole package.
+          # Pinned to one immutable release tag per source; re-pin when the tag's assets rotate.
+          geo_tag() {
+            case "$1" in
+              FDeghy/Iran-v2ray-rules) echo 202612081550 ;;
+              Loyalsoldier/v2ray-rules-dat) echo 202612072204 ;;
+              runetfreedom/russia-v2ray-rules-dat) echo 202612080432 ;;
+            esac
+          }
+          geo_sha256() {
+            case "$1/$2" in
+              FDeghy/Iran-v2ray-rules/geosite.dat.gz) echo 44bb35f0e035508bd59442b3498b048d75636a812dc5b2713290ab3c00c3e6ff ;;
+              FDeghy/Iran-v2ray-rules/geoip.dat.gz) echo f6997d10a21750ee210ca009c5af8892e346db01f9d487cfdbe9355caae7cb02 ;;
+              FDeghy/Iran-v2ray-rules/geosite.dat) echo c40dd6e5a65bd14e1f5a3d881e68c7cf8da583d275b5df1151c7de765b089cde ;;
+              FDeghy/Iran-v2ray-rules/geoip.dat) echo bb6ce24c031f9d22130e83c40b13e9483bad662dcf3c63dc3879b7763a6e086a ;;
+              Loyalsoldier/v2ray-rules-dat/geosite.dat) echo a663d9d784d01d49cf4fdd1bde073fa84f4fb831696fe098c04eda88ef886784 ;;
+              Loyalsoldier/v2ray-rules-dat/geoip.dat) echo 00e3003d790c8e28cc5a177d296226dc0f630c296382abd00e6222064ecdc5a0 ;;
+              runetfreedom/russia-v2ray-rules-dat/geosite.dat) echo f3990c612876f94f79b58a0d08d73643a150909950f923046285fc68429f9ffc ;;
+              runetfreedom/russia-v2ray-rules-dat/geoip.dat) echo c85eff994bec05525cbced5268fa35c5fc56d10e5a6afb72b5304742c4fa080e ;;
+            esac
+          }
+          sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
           GEO_OK=0
           for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
             if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o geosite.dat.gz "https://github.com/$src/releases/latest/download/geosite.dat.gz" \
+                 -o geosite.dat.gz "https://github.com/$src/releases/download/$(geo_tag "$src")/geosite.dat.gz" \
+               && [ "$(sha256_of geosite.dat.gz)" = "$(geo_sha256 "$src" geosite.dat.gz)" ] \
                && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o geoip.dat.gz "https://github.com/$src/releases/latest/download/geoip.dat.gz" \
+                 -o geoip.dat.gz "https://github.com/$src/releases/download/$(geo_tag "$src")/geoip.dat.gz" \
+               && [ "$(sha256_of geoip.dat.gz)" = "$(geo_sha256 "$src" geoip.dat.gz)" ] \
                && gzip -dc geosite.dat.gz > "$PKG/geosite.dat" \
                && gzip -dc geoip.dat.gz > "$PKG/geoip.dat" \
                && [ -s "$PKG/geosite.dat" ] && [ -s "$PKG/geoip.dat" ]; then
               GEO_OK=1
             elif curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o "$PKG/geosite.dat" "https://github.com/$src/releases/latest/download/geosite.dat" \
+                 -o "$PKG/geosite.dat" "https://github.com/$src/releases/download/$(geo_tag "$src")/geosite.dat" \
+               && [ "$(sha256_of "$PKG/geosite.dat")" = "$(geo_sha256 "$src" geosite.dat)" ] \
                && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o "$PKG/geoip.dat" "https://github.com/$src/releases/latest/download/geoip.dat" \
+                 -o "$PKG/geoip.dat" "https://github.com/$src/releases/download/$(geo_tag "$src")/geoip.dat" \
+               && [ "$(sha256_of "$PKG/geoip.dat")" = "$(geo_sha256 "$src" geoip.dat)" ] \
                && [ -s "$PKG/geosite.dat" ] && [ -s "$PKG/geoip.dat" ]; then
               GEO_OK=1
             fi
@@ -171,6 +196,8 @@ jobs:
             # beside the binary so `--vpn` works without a separate install.
             curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
               -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+            if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum wintun.zip | cut -d' ' -f1)"; else got="$(shasum -a 256 wintun.zip | cut -d' ' -f1)"; fi
+            [ "$got" = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51" ] || { echo "::error::wintun.zip hash mismatch"; exit 1; }
             rm -rf wintun && 7z x wintun.zip -y >/dev/null
             dll="$(find wintun -path '*/bin/amd64/wintun.dll' -print -quit)"
             [ -n "$dll" ] || { echo "::error::wintun.zip has no amd64 DLL"; exit 1; }
@@ -388,20 +415,45 @@ jobs:
           # The engine resolves geosite/geoip from its own directory first, so a
           # packaged GUI needs the data beside the binaries or any non-private
           # geosite/geoip rule fails at start.
+          # Pinned to one immutable release tag per source; re-pin when the tag's assets rotate.
+          geo_tag() {
+            case "$1" in
+              FDeghy/Iran-v2ray-rules) echo 202612081550 ;;
+              Loyalsoldier/v2ray-rules-dat) echo 202612072204 ;;
+              runetfreedom/russia-v2ray-rules-dat) echo 202612080432 ;;
+            esac
+          }
+          geo_sha256() {
+            case "$1/$2" in
+              FDeghy/Iran-v2ray-rules/geosite.dat.gz) echo 44bb35f0e035508bd59442b3498b048d75636a812dc5b2713290ab3c00c3e6ff ;;
+              FDeghy/Iran-v2ray-rules/geoip.dat.gz) echo f6997d10a21750ee210ca009c5af8892e346db01f9d487cfdbe9355caae7cb02 ;;
+              FDeghy/Iran-v2ray-rules/geosite.dat) echo c40dd6e5a65bd14e1f5a3d881e68c7cf8da583d275b5df1151c7de765b089cde ;;
+              FDeghy/Iran-v2ray-rules/geoip.dat) echo bb6ce24c031f9d22130e83c40b13e9483bad662dcf3c63dc3879b7763a6e086a ;;
+              Loyalsoldier/v2ray-rules-dat/geosite.dat) echo a663d9d784d01d49cf4fdd1bde073fa84f4fb831696fe098c04eda88ef886784 ;;
+              Loyalsoldier/v2ray-rules-dat/geoip.dat) echo 00e3003d790c8e28cc5a177d296226dc0f630c296382abd00e6222064ecdc5a0 ;;
+              runetfreedom/russia-v2ray-rules-dat/geosite.dat) echo f3990c612876f94f79b58a0d08d73643a150909950f923046285fc68429f9ffc ;;
+              runetfreedom/russia-v2ray-rules-dat/geoip.dat) echo c85eff994bec05525cbced5268fa35c5fc56d10e5a6afb72b5304742c4fa080e ;;
+            esac
+          }
+          sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
           geo_ok=0
           for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
             if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o geosite.dat.gz "https://github.com/$src/releases/latest/download/geosite.dat.gz" \
+                 -o geosite.dat.gz "https://github.com/$src/releases/download/$(geo_tag "$src")/geosite.dat.gz" \
+               && [ "$(sha256_of geosite.dat.gz)" = "$(geo_sha256 "$src" geosite.dat.gz)" ] \
                && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o geoip.dat.gz "https://github.com/$src/releases/latest/download/geoip.dat.gz" \
+                 -o geoip.dat.gz "https://github.com/$src/releases/download/$(geo_tag "$src")/geoip.dat.gz" \
+               && [ "$(sha256_of geoip.dat.gz)" = "$(geo_sha256 "$src" geoip.dat.gz)" ] \
                && gzip -dc geosite.dat.gz > "$pkg/geosite.dat" \
                && gzip -dc geoip.dat.gz > "$pkg/geoip.dat" \
                && [ -s "$pkg/geosite.dat" ] && [ -s "$pkg/geoip.dat" ]; then
               geo_ok=1
             elif curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o "$pkg/geosite.dat" "https://github.com/$src/releases/latest/download/geosite.dat" \
+                 -o "$pkg/geosite.dat" "https://github.com/$src/releases/download/$(geo_tag "$src")/geosite.dat" \
+               && [ "$(sha256_of "$pkg/geosite.dat")" = "$(geo_sha256 "$src" geosite.dat)" ] \
                && curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-                 -o "$pkg/geoip.dat" "https://github.com/$src/releases/latest/download/geoip.dat" \
+                 -o "$pkg/geoip.dat" "https://github.com/$src/releases/download/$(geo_tag "$src")/geoip.dat" \
+               && [ "$(sha256_of "$pkg/geoip.dat")" = "$(geo_sha256 "$src" geoip.dat)" ] \
                && [ -s "$pkg/geosite.dat" ] && [ -s "$pkg/geoip.dat" ]; then
               geo_ok=1
             fi
@@ -418,6 +470,8 @@ jobs:
           if [ "$windows" = 1 ]; then
             curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
               -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+            if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum wintun.zip | cut -d' ' -f1)"; else got="$(shasum -a 256 wintun.zip | cut -d' ' -f1)"; fi
+            [ "$got" = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51" ] || { echo "::error::wintun.zip hash mismatch"; exit 1; }
             rm -rf wintun && 7z x wintun.zip -y >/dev/null
             dll="$(find wintun -path '*/bin/amd64/wintun.dll' -print -quit)"
             [ -n "$dll" ] || { echo "::error::wintun.zip has no amd64 DLL"; exit 1; }
@@ -710,10 +764,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          tag=2026.12.07
+          sha256=d03d599838f0f3c6e10f0784882a63c990b0b78f57f5d1fbafb421f5a92908ec
           tmp="$(mktemp)"
-          if curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+          if curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
               -o "$tmp" \
-              https://github.com/mojolabs-id/GeoLite2-Database/releases/latest/download/GeoLite2-Country.mmdb; then
+              "https://github.com/mojolabs-id/GeoLite2-Database/releases/download/$tag/GeoLite2-Country.mmdb" \
+              && echo "$sha256  $tmp" | sha256sum --check --status; then
             mv "$tmp" GeoLite2-Country.mmdb
             gh release upload "$VERSION" GeoLite2-Country.mmdb --clobber
           else

@@ -146,8 +146,10 @@ jobs:
 
       - name: fetch sing-box
         run: |
-          curl -sSLf "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VERSION/sing-box-$SINGBOX_VERSION-linux-amd64.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP"
+          tarball="$RUNNER_TEMP/sing-box-$SINGBOX_VERSION-linux-amd64.tar.gz"
+          curl -sSLf -o "$tarball" "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VERSION/sing-box-$SINGBOX_VERSION-linux-amd64.tar.gz"
+          echo "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968  $tarball" | sha256sum --check --status
+          tar xzf "$tarball" -C "$RUNNER_TEMP"
 
       - name: fetch xray-core
         if: contains(format(' {0} ', inputs.engines), ' xray ')
@@ -180,6 +182,7 @@ jobs:
         run: |
           curl -sSLf -o "$RUNNER_TEMP/t2s.zip" \
             "https://github.com/xjasonlyu/tun2socks/releases/download/v$TUN2SOCKS_VERSION/tun2socks-linux-amd64.zip"
+          echo "a612baa287a3b6de6221f74fd02b442a50888508227ecf51e1288a5ccbb77381  $RUNNER_TEMP/t2s.zip" | sha256sum --check --status
           unzip -q -o "$RUNNER_TEMP/t2s.zip" -d "$RUNNER_TEMP/tun2socks"
           chmod +x "$RUNNER_TEMP/tun2socks/tun2socks-linux-amd64"
 

@@ -966,6 +966,7 @@ impl Resolver {
         self.lookup_with(name, v4, v6, fake, false)
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn script_servers(&self) -> Vec<(String, usize)> {
         self.servers
             .iter()
@@ -974,6 +975,7 @@ impl Resolver {
             .collect()
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn script_query(
         &self,
         index: usize,
@@ -985,6 +987,7 @@ impl Resolver {
         self.query_server(index, name, v4, v6, fake, false, Ok(None))
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn script_lookup(
         self: &Arc<Self>,
         name: &str,

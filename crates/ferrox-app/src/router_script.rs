@@ -67,16 +67,19 @@ impl Drop for DnsHeld {
 }
 
 /// Whether this thread is running the top-level chunk of this router, where a DNS query must not re-enter that same script; a query routed through another live router still sees its committed policy.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) fn initializing_script(router: usize) -> bool {
     INITIALIZING.with(Cell::get) == Some(router)
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) fn with_script_initializing<T>(router: usize, run: impl FnOnce() -> T) -> T {
     let previous = INITIALIZING.with(|flag| flag.replace(Some(router)));
     let _restore = InitializingScript(previous);
     run()
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 struct InitializingScript(Option<usize>);
 
 impl Drop for InitializingScript {
@@ -145,6 +148,7 @@ pub(crate) struct ScriptRoute {
 }
 
 #[derive(Clone)]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) struct ScriptCallbacks {
     pub(crate) resolve: Arc<Resolver>,
     pub(crate) pick: Arc<Picker>,
@@ -233,6 +237,7 @@ impl std::fmt::Debug for ScriptRouter {
 
 #[cfg(target_os = "ios")]
 impl ScriptRouter {
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn parse_in(path: &str, dirs: Vec<PathBuf>) -> Result<Self, String> {
         let resolved = resolve(path, &dirs)?;
         Self::parse_resolved(&resolved)

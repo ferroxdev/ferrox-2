@@ -1781,8 +1781,80 @@ fn url_label(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+/// The scheme and host of a subscription URL, parsed without a `url` dependency so the
+/// guard sees exactly the authority `ureq` will dial.
+fn subscription_host(url: &str) -> Result<String, String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("{}: not a URL", url_label(url)))?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("{}: unsupported scheme '{scheme}'", url_label(url)));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(stripped) = hostport.strip_prefix('[') {
+        stripped.split_once(']').map_or(stripped, |(host, _)| host)
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    if host.is_empty() {
+        return Err(format!("{}: no host", url_label(url)));
+    }
+    Ok(host.to_owned())
+}
+
+/// Whether a host names this machine or a private/link-local network: a subscription
+/// fetch must never reach the loopback, the LAN, or a cloud metadata endpoint by URL.
+fn subscription_refuses_local(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                    || v4.is_multicast()
+                    || v4.octets()[0] == 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segments = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (segments[0] & 0xfe00) == 0xfc00
+                    || (segments[0] & 0xffc0) == 0xfe80
+                    || (segments[0] & 0xff00) == 0xff00
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_loopback()
+                            || v4.is_private()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                    })
+            }
+        };
+    }
+    // Integer/hex/shorthand IPv4 (2130706433, 0x7f000001, 127.1) evade std's parser but resolve local.
+    !host.is_empty()
+        && (host.chars().all(|c| c.is_ascii_digit() || c == '.')
+            || host.to_ascii_lowercase().starts_with("0x"))
+}
+
 fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, String> {
     let label = url_label(&subscription.url);
+    let host = subscription_host(&subscription.url)?;
+    if subscription_refuses_local(&host) {
+        return Err(format!(
+            "{label}: refusing a subscription URL on a local address"
+        ));
+    }
     let scrub = |error: String| {
         if subscription.url.is_empty() {
             error
@@ -1822,7 +1894,40 @@ fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::url_label;
+    use super::{fetch_subscription, url_label};
+    use crate::model::{Subscription, SubscriptionFormat};
+
+    fn sub(url: &str) -> Subscription {
+        Subscription {
+            url: url.to_owned(),
+            format: SubscriptionFormat::V2ray,
+            ..Subscription::default()
+        }
+    }
+
+    #[test]
+    fn a_subscription_url_on_a_local_host_is_refused() {
+        for url in [
+            "http://127.0.0.1:1/sub",
+            "https://localhost/sub",
+            "http://169.254.169.254/latest/meta-data",
+            "https://[::1]/sub",
+            "http://10.0.0.1/sub",
+            "http://2130706433/sub",
+            "http://0x7f000001/sub",
+            "http://127.1/sub",
+            "ftp://example.com/sub",
+        ] {
+            let error = match fetch_subscription(&sub(url)) {
+                Ok(_) => panic!("{url} was fetched"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("local address") || error.contains("unsupported scheme"),
+                "{url}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn a_subscription_label_keeps_no_credential() {

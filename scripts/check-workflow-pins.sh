@@ -14,6 +14,7 @@ while IFS= read -r line; do
     echo "::error::workflow action not pinned to a full commit SHA: $line" >&2
     fail=1
   fi
-done < <(grep -rhE '^[[:space:]]*(- )?uses:[[:space:]]*[A-Za-z0-9]' .github/workflows/*.yml)
+done < <(find .github/workflows .github/actions -type f \( -name '*.yml' -o -name '*.yaml' \) \
+  -exec grep -hE '^[[:space:]]*(- )?uses:[[:space:]]*[A-Za-z0-9]' {} +)
 
 exit "$fail"

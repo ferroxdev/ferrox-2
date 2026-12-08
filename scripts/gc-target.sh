@@ -272,9 +272,9 @@ reclaim_temp_forges() {
     fi
   done < <(
     if [[ -n "$age" ]]; then
-      find "$tmp" -maxdepth 3 -type d -name 'ferrox-*target*' -mmin "+$age" 2>/dev/null
+      find "$tmp" -maxdepth 3 -user "$(id -u)" -type d -name 'ferrox-*target*' -mmin "+$age" 2>/dev/null
     else
-      find "$tmp" -maxdepth 3 -type d -name 'ferrox-*target*' 2>/dev/null
+      find "$tmp" -maxdepth 3 -user "$(id -u)" -type d -name 'ferrox-*target*' 2>/dev/null
     fi
   )
 }

@@ -183,8 +183,10 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeSpawn(
     let env_pairs = strings(&mut env, &env_pairs);
     match spawn(&argv, &env_pairs, tun_fd, true) {
         Ok((pid, read_fd)) => {
-            if let Ok(mut slot) = LOG_FD.lock() {
-                *slot = Some(read_fd);
+            if let Ok(mut slot) = LOG_FD.lock()
+                && let Some(old) = slot.replace(read_fd)
+            {
+                unsafe { libc::close(old) };
             }
             pid
         }
@@ -212,6 +214,10 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeStop(
     if pid <= 0 {
         return 1;
     }
+    // Only a child this process still owns may be signalled: a recycled pid is not ours to kill.
+    if wait_pid(pid, false) != 0 {
+        return 1;
+    }
     unsafe { libc::kill(pid, libc::SIGTERM) };
     for _ in 0..80 {
         if wait_pid(pid, false) != 0 {
@@ -233,14 +239,8 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeIsRunning(
     if pid <= 0 {
         return 0;
     }
-    let waited = wait_pid(pid, false);
-    if waited == 0 {
-        return 1;
-    }
-    if waited > 0 {
-        return 0;
-    }
-    u8::from(unsafe { libc::kill(pid, 0) } == 0)
+    // Only a child this process still owns counts as running; a recycled pid is not the engine.
+    u8::from(wait_pid(pid, false) == 0)
 }
 
 #[unsafe(no_mangle)]
@@ -257,13 +257,36 @@ pub extern "system" fn Java_dev_ferrox_client_data_Engine_nativeRunCommand(
         return std::ptr::null_mut();
     };
     let mut collected = Vec::new();
+    let mut overflowed = false;
     if read_fd >= 0 {
         let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
-        let _ = file.read_to_end(&mut collected);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    collected.extend_from_slice(&chunk[..read]);
+                    if collected.len() > 1024 * 1024 {
+                        overflowed = true;
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    if overflowed {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
     let (waited, status) = wait_status(pid);
-    let text = String::from_utf8_lossy(&collected).into_owned();
-    let success = waited == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+    let text = if overflowed {
+        "output exceeded 1 MiB".to_owned()
+    } else {
+        String::from_utf8_lossy(&collected).into_owned()
+    };
+    let success =
+        !overflowed && waited == pid && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
     if success {
         match env.new_string(&text) {
             Ok(value) => value.into_raw(),

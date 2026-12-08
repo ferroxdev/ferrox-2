@@ -1,11 +1,13 @@
 package dev.ferrox.client.data
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import android.os.PersistableBundle
 import androidx.core.content.ContextCompat
 import dev.ferrox.client.vpn.FerroxVpnService
 import dev.ferrox.client.vpn.FerroxWidgetProvider
@@ -1728,9 +1730,12 @@ class FerroxClient(context: Context) {
                         toast(ToastLevel.ERROR, "$title failed")
                         return@onSuccess
                     }
-                    val clipboard = appContext.getSystemService(ClipboardManager::class.java)
-                    clipboard?.setPrimaryClip(ClipData.newPlainText(title, text))
-                    log(LogLevel.INFO, "tools", "$title: $text")
+                    val clip = ClipData.newPlainText(title, text)
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                    appContext.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(clip)
+                    log(LogLevel.INFO, "tools", "$title generated")
                     toast(ToastLevel.SUCCESS, "$title copied")
                 }
                 .onFailure { toast(ToastLevel.ERROR, it.message ?: "$title failed") }
@@ -1970,8 +1975,8 @@ class FerroxClient(context: Context) {
     private fun fetch(url: String): String {
         var parsed = URL(url)
         repeat(6) {
-            if (parsed.protocol != "http" && parsed.protocol != "https") {
-                throw IOException("Unsupported URL scheme")
+            if (parsed.protocol != "https") {
+                throw IOException("Unsupported URL scheme; subscription and update URLs must be https")
             }
             requirePublicHost(parsed.host.orEmpty())
             val connection = parsed.openConnection() as HttpURLConnection

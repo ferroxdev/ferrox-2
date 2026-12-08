@@ -2154,12 +2154,26 @@ fn direct_stream(
     deadline: Option<Instant>,
     global_only: bool,
 ) -> Result<crate::conn::Connection, String> {
+    // A redirect hop skips the hop so the global-only filter below decides where the name may land.
+    let proxy = if global_only {
+        None
+    } else {
+        proxy_for(url.tls, &url.host, &|key| std::env::var(key).ok())
+    };
+    direct_stream_with_proxy(url, deadline, global_only, proxy.as_ref())
+}
+
+fn direct_stream_with_proxy(
+    url: &HttpUrl,
+    deadline: Option<Instant>,
+    global_only: bool,
+    proxy: Option<&crate::foxy::UpstreamProxy>,
+) -> Result<crate::conn::Connection, String> {
     use std::net::ToSocketAddrs as _;
-    if let Some(proxy) = proxy_for(url.tls, &url.host, &|key| std::env::var(key).ok()) {
-        // The hop resolves the destination, so a proxied fetch skips the local lookup entirely.
-        if let Ok(stream) = crate::foxy::tcp_via(&proxy, &url.host, url.port) {
-            return Ok(stream);
-        }
+    if !global_only && let Some(proxy) = proxy {
+        // The hop resolves the destination; its failure is the error, never a direct dial past it.
+        return crate::foxy::tcp_via(proxy, &url.host, url.port)
+            .map_err(|_| format!("cannot dial {} through the configured proxy", url.authority));
     }
     let budget = fetch_budget(deadline)?;
     let addresses = crate::proxy::resolve_bounded(&url.host, url.port, budget, |host, port| {
@@ -3388,6 +3402,32 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| !error.contains("resolves only to local addresses")),
             "the configured URL keeps the unfiltered dial: {unfiltered:?}"
+        );
+    }
+
+    #[test]
+    fn a_configured_proxy_failure_is_the_error_not_a_direct_dial() {
+        let url = HttpUrl::parse("http://example.com/rules").expect("parses");
+        let proxy = crate::foxy::upstream_proxy("http://127.0.0.1:9").expect("proxy");
+        let refused = direct_stream_with_proxy(&url, None, false, Some(&proxy)).err();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|error| error.contains("through the configured proxy")),
+            "a dead hop must surface, not fall back to a direct dial: {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_redirect_hop_ignores_the_configured_proxy() {
+        let url = HttpUrl::parse("http://localhost:9/rules").expect("parses");
+        let proxy = crate::foxy::upstream_proxy("http://127.0.0.1:9").expect("proxy");
+        let refused = direct_stream_with_proxy(&url, None, true, Some(&proxy)).err();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|error| error.contains("resolves only to local addresses")),
+            "the redirect filter decides, not the hop's resolution: {refused:?}"
         );
     }
 
