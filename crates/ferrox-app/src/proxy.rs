@@ -95646,8 +95646,8 @@ mod poll_relay {
     /// one per flow, doubled from the cores and capped at sixteen.
     fn worker_count() -> usize {
         match std::thread::available_parallelism() {
-            Ok(count) => (count.get() * 2).clamp(8, 16),
-            Err(_) => 8,
+            Ok(count) => count.get().clamp(2, 4),
+            Err(_) => 4,
         }
     }
 
