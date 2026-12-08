@@ -602,21 +602,20 @@ pub(crate) fn head_parts(head: &str) -> Option<HeadParts> {
         let (name, value) = header.split_once(':')?;
         let name = name.trim();
         let value = value.trim();
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("transfer-encoding")
-        {
-        } else if name.eq_ignore_ascii_case("referer") {
-            referrer = Some(value.to_owned());
-        } else if name.eq_ignore_ascii_case("cookie") {
-            for cookie in value.split(';') {
-                if let Some((key, value)) = cookie.trim().split_once('=') {
-                    cookies.push((key.to_owned(), value.to_owned()));
+        match name.len() {
+            4 if name.eq_ignore_ascii_case("host") => {}
+            6 if name.eq_ignore_ascii_case("cookie") => {
+                for cookie in value.split(';') {
+                    if let Some((key, value)) = cookie.trim().split_once('=') {
+                        cookies.push((key.to_owned(), value.to_owned()));
+                    }
                 }
             }
-        } else {
-            headers.push((name.to_owned(), value.to_owned()));
+            7 if name.eq_ignore_ascii_case("referer") => referrer = Some(value.to_owned()),
+            10 if name.eq_ignore_ascii_case("connection") => {}
+            14 if name.eq_ignore_ascii_case("content-length") => {}
+            17 if name.eq_ignore_ascii_case("transfer-encoding") => {}
+            _ => headers.push((name.to_owned(), value.to_owned())),
         }
     }
     Some(HeadParts {

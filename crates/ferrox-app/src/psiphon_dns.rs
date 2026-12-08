@@ -3149,12 +3149,9 @@ mod math_order6_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                old_transforms(
-                    transforms,
-                    Cow::Owned(std::hint::black_box(packet).to_vec()),
-                )
-                .expect("transform")
-                .len(),
+                old_transforms(transforms, Cow::Borrowed(std::hint::black_box(packet)))
+                    .expect("transform")
+                    .len(),
             );
         }
         total
@@ -3165,12 +3162,9 @@ mod math_order6_cost {
         let mut total = 0usize;
         for _ in 0..rounds {
             total = total.wrapping_add(
-                run_transforms(
-                    transforms,
-                    Cow::Owned(std::hint::black_box(packet).to_vec()),
-                )
-                .expect("transform")
-                .len(),
+                run_transforms(transforms, Cow::Borrowed(std::hint::black_box(packet)))
+                    .expect("transform")
+                    .len(),
             );
         }
         total

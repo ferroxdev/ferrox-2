@@ -30,7 +30,10 @@ pub(crate) fn resolve(
         return ferrox_core::tls::normalize_ech_config_list(bytes);
     }
     let (name, server) = split(text, server_name)?;
-    let key = cache_key(server, &name, options);
+    let key = match options {
+        Some(options) => format!("{server}|{name}|{}", options.cache_key()),
+        None => format!("{server}|{name}"),
+    };
     let cache = CACHE.get_or_init(Default::default);
     let stale = {
         let kept = cache.lock().map_err(|_| "ech: cache poisoned")?;
@@ -59,13 +62,6 @@ pub(crate) fn resolve(
             })
             .map(|(_, bytes)| bytes)
             .ok_or_else(|| format!("ech: {why}")),
-    }
-}
-
-fn cache_key(server: &str, name: &str, options: Option<&SocketOptions>) -> String {
-    match options {
-        Some(options) => format!("{server}|{name}|{options:?}"),
-        None => format!("{server}|{name}"),
     }
 }
 
@@ -761,80 +757,5 @@ mod tests {
         assert_eq!(ech, [9, 8, 7]);
         assert_eq!(ttl, 300);
         assert!(worker.join().unwrap() > 2);
-    }
-}
-
-#[cfg(test)]
-mod math_order6_cost {
-    use super::{SocketOptions, cache_key};
-
-    fn old_key(server: &str, name: &str, options: Option<&SocketOptions>) -> String {
-        match options {
-            Some(options) => {
-                let options = format!("{options:?}");
-                format!("{server}|{name}|{options}")
-            }
-            None => format!("{server}|{name}"),
-        }
-    }
-
-    #[inline(never)]
-    fn key_old(server: &str, name: &str, options: Option<&SocketOptions>, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                old_key(
-                    std::hint::black_box(server),
-                    std::hint::black_box(name),
-                    std::hint::black_box(options),
-                )
-                .len(),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn key_fast(server: &str, name: &str, options: Option<&SocketOptions>, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                cache_key(
-                    std::hint::black_box(server),
-                    std::hint::black_box(name),
-                    std::hint::black_box(options),
-                )
-                .len(),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_ech_cache_key_costs_one_format() {
-        let settings =
-            crate::json::parse(r#"{"domainStrategy":"useipv4","tcpFastOpen":false}"#).unwrap();
-        let options = crate::sockopt::parse(Some(&settings)).unwrap();
-        let default = SocketOptions::default();
-        for options in [None, Some(&default), options.as_ref()] {
-            assert_eq!(
-                cache_key("https://192.0.2.53/dns-query", "example.test", options),
-                old_key("https://192.0.2.53/dns-query", "example.test", options)
-            );
-        }
-        assert_eq!(
-            key_fast(
-                "https://192.0.2.53/dns-query",
-                "example.test",
-                options.as_ref(),
-                64
-            ),
-            key_old(
-                "https://192.0.2.53/dns-query",
-                "example.test",
-                options.as_ref(),
-                64
-            )
-        );
     }
 }

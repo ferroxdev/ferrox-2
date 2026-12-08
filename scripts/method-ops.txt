@@ -772,15 +772,14 @@ dns-outbound  xdns::math_order5_cost::the_h3_authority_costs_one_format  ferrox_
 dns-outbound  kcp::xdns::domain::math_order5_cost::the_xdns_name_decodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order5_cost::decode_fast
 dns-outbound  kcp::xdns::domain::math_order5_cost::the_xdns_name_decodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order5_cost::decode_old
 
-# math-order6: registry hits, log sources, settings keys, ECH keys, record staging.
+# math-order6: registry hits, log sources and record staging.
 engine-api  stats::math_order6_cost::the_registered_counter_costs_one_lookup  ferrox_app::stats::math_order6_cost::counter_old
+# math-order6: registry hits, log sources and record staging.
 engine-api  stats::math_order6_cost::the_registered_counter_costs_one_lookup  ferrox_app::stats::math_order6_cost::counter_fast
 engine-api  accesslog::math_order6_cost::the_access_source_costs_no_staging_string  ferrox_app::accesslog::math_order6_cost::source_old
 engine-api  accesslog::math_order6_cost::the_access_source_costs_no_staging_string  ferrox_app::accesslog::math_order6_cost::source_fast
 anytls  anytls::math_order6_cost::the_padding_key_costs_no_spelling  ferrox_app::anytls::math_order6_cost::key_old
 anytls  anytls::math_order6_cost::the_padding_key_costs_no_spelling  ferrox_app::anytls::math_order6_cost::key_fast
-security-ech  ech_dns::math_order6_cost::the_ech_cache_key_costs_one_format  ferrox_app::ech_dns::math_order6_cost::key_old
-security-ech  ech_dns::math_order6_cost::the_ech_cache_key_costs_one_format  ferrox_app::ech_dns::math_order6_cost::key_fast
 shadowtls  shadowtls::math_order6_cost::the_partial_record_reuses_its_staging_vector  ferrox_app::shadowtls::math_order6_cost::stash_old
 shadowtls  shadowtls::math_order6_cost::the_partial_record_reuses_its_staging_vector  ferrox_app::shadowtls::math_order6_cost::stash_fast
 
@@ -794,11 +793,9 @@ dns-outbound  dnsnet::math_order6_cost::the_doh_status_costs_no_string  ferrox_a
 carrier-psiphon  psiphon_dns::math_order6_cost::the_transform_reuses_one_replacement  ferrox_app::psiphon_dns::math_order6_cost::transforms_old
 carrier-psiphon  psiphon_dns::math_order6_cost::the_transform_reuses_one_replacement  ferrox_app::psiphon_dns::math_order6_cost::transforms_fast
 
-# math-order6: header names and QUIC pool/address reuse.
+# math-order6: header names and QUIC address reuse.
 carrier-foxy  browser_dialer::math_order6_cost::the_header_name_costs_no_lowercase_copy  ferrox_app::browser_dialer::math_order6_cost::parts_old
 carrier-foxy  browser_dialer::math_order6_cost::the_header_name_costs_no_lowercase_copy  ferrox_app::browser_dialer::math_order6_cost::parts_fast
-carrier-quic  quic::math_order6_cost::the_buffer_class_is_found_once  ferrox_app::quic::math_order6_cost::take_old
-carrier-quic  quic::math_order6_cost::the_buffer_class_is_found_once  ferrox_app::quic::math_order6_cost::take_fast
 carrier-quic  quic::math_order6_addr_cost::the_noise_address_costs_no_string  ferrox_app::quic::math_order6_addr_cost::addr_old
 carrier-quic  quic::math_order6_addr_cost::the_noise_address_costs_no_string  ferrox_app::quic::math_order6_addr_cost::addr_fast
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_old

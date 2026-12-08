@@ -368,8 +368,8 @@ impl BufferPool {
         {
             self.probes += self.classes.len();
         }
-        let (_, class) = self.classes.iter_mut().find(|entry| entry.0 == len)?;
-        let bytes = class.pop()?;
+        let at = self.classes.iter().position(|(class, _)| *class == len)?;
+        let bytes = self.classes[at].1.pop()?;
         self.cached -= bytes.len();
         Some(bytes)
     }
@@ -10629,47 +10629,6 @@ mod tests {
             !path.exists(),
             "a failed stage left its partial file behind"
         );
-    }
-}
-
-#[cfg(test)]
-mod math_order6_cost {
-    use super::BufferPool;
-
-    fn old_take(pool: &mut BufferPool, len: usize) -> Option<Vec<u8>> {
-        let at = pool.classes.iter().position(|(class, _)| *class == len)?;
-        let bytes = pool.classes[at].1.pop()?;
-        pool.cached -= bytes.len();
-        Some(bytes)
-    }
-
-    #[inline(never)]
-    fn take_old(rounds: usize) -> usize {
-        let mut pool = BufferPool::new();
-        pool.classes.push((64, vec![vec![7u8; 64]; rounds]));
-        pool.cached = 64 * rounds;
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(old_take(&mut pool, 64).map_or(0, |bytes| bytes.len()));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn take_fast(rounds: usize) -> usize {
-        let mut pool = BufferPool::new();
-        pool.classes.push((64, vec![vec![7u8; 64]; rounds]));
-        pool.cached = 64 * rounds;
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(pool.take(64).map_or(0, |bytes| bytes.len()));
-        }
-        total
-    }
-
-    #[test]
-    fn the_buffer_class_is_found_once() {
-        assert_eq!(take_fast(64), take_old(64));
     }
 }
 

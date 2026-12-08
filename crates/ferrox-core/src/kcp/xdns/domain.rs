@@ -296,27 +296,29 @@ impl Domain {
         let mut out = Vec::with_capacity(encoded + encoded / label + self.name.data_len() + 2);
         let mut buffer: u32 = 0;
         let mut bits = 0u32;
-        let mut written = 0usize;
+        let mut column = 0usize;
         for &byte in data {
             buffer = (buffer << 8) | u32::from(byte);
             bits += 8;
             while bits >= 5 {
                 bits -= 5;
                 out.push(ALPHABET[((buffer >> bits) & 31) as usize].to_ascii_lowercase());
-                written += 1;
-                if written.is_multiple_of(label) {
+                column += 1;
+                if column == label {
                     out.push(b'.');
+                    column = 0;
                 }
             }
         }
         if bits > 0 {
             out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize].to_ascii_lowercase());
-            written += 1;
-            if written.is_multiple_of(label) {
+            column += 1;
+            if column == label {
                 out.push(b'.');
+                column = 0;
             }
         }
-        if written > 0 && !written.is_multiple_of(label) {
+        if column != 0 {
             out.push(b'.');
         }
         out.extend_from_slice(self.name.data());
