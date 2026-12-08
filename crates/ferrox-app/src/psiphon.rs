@@ -141,7 +141,8 @@ const DIAL_WORKERS: usize = 10;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 const FLAP_WINDOW: Duration = Duration::from_secs(120);
 const HOLD_OFF_LIMIT: Duration = Duration::from_secs(60);
-const DIAL_STACK: usize = 16 * 1024 * 1024;
+// The flow thread dials inline (TLS/H2/ObfuscatedSSH/PSK), so it needs the full budget; 16 MiB aborted the engine under panic = "abort".
+const DIAL_STACK: usize = 128 * 1024 * 1024;
 
 /// A thread that may run the tunnel's dial path, which nests the whole protocol
 /// stack on its stack.
@@ -12873,7 +12874,7 @@ mod tests {
 
     #[test]
     fn a_flow_thread_can_carry_the_handshake() {
-        const { assert!(DIAL_STACK >= 16 * 1024 * 1024) };
+        const { assert!(DIAL_STACK >= 32 * 1024 * 1024) };
     }
 
     #[cfg(unix)]

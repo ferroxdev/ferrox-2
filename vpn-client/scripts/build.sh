@@ -19,13 +19,36 @@ cp "$engine" "$client/target/$profile/$(basename -- "$engine")"
 echo "engine copied to $client/target/$profile/$(basename -- "$engine")"
 # Data assets and the Windows TUN driver sit beside the engine binary, where
 # the engine's asset search and the TUN loader look first.
+fetch_geo_asset() {
+    asset=$1
+    dest="$client/target/$profile/$asset"
+    for src in FDeghy/Iran-v2ray-rules Loyalsoldier/v2ray-rules-dat runetfreedom/russia-v2ray-rules-dat; do
+        if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                -o "$dest.gz" "https://github.com/$src/releases/latest/download/$asset.gz" \
+            && gzip -dc "$dest.gz" > "$dest" && [ -s "$dest" ]; then
+            rm -f "$dest.gz"
+            return 0
+        fi
+        rm -f "$dest.gz"
+        if curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+                -o "$dest" "https://github.com/$src/releases/latest/download/$asset" \
+            && [ -s "$dest" ]; then
+            return 0
+        fi
+    done
+    rm -f "$dest"
+    return 1
+}
 for asset in geosite.dat geoip.dat; do
     if [ -f "$root/$asset" ]; then
         cp "$root/$asset" "$client/target/$profile/$asset"
     elif [ -n "${FERROX_ASSET_DIR:-}" ] && [ -f "$FERROX_ASSET_DIR/$asset" ]; then
         cp "$FERROX_ASSET_DIR/$asset" "$client/target/$profile/$asset"
+    elif command -v curl >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1 \
+        && fetch_geo_asset "$asset"; then
+        echo "geo asset $asset fetched beside the engine"
     else
-        echo "warning: $asset not found; geosite/geoip rules will fail until it sits beside ferrox-app" >&2
+        echo "warning: $asset not found and could not be fetched; geosite/geoip rules will fail until it sits beside ferrox-app (or set FERROX_ASSET_DIR)" >&2
     fi
 done
 if [ -f "$root/target/$profile/wintun.dll" ]; then

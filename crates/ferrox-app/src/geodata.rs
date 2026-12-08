@@ -2137,6 +2137,12 @@ fn direct_stream(
     deadline: Option<Instant>,
 ) -> Result<crate::conn::Connection, String> {
     use std::net::ToSocketAddrs as _;
+    if let Some(proxy) = proxy_for(url.tls, &url.host, &|key| std::env::var(key).ok()) {
+        // The hop resolves the destination, so a proxied fetch skips the local lookup entirely.
+        if let Ok(stream) = crate::foxy::tcp_via(&proxy, &url.host, url.port) {
+            return Ok(stream);
+        }
+    }
     let budget = fetch_budget(deadline)?;
     let addresses = crate::proxy::resolve_bounded(&url.host, url.port, budget, |host, port| {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -2179,6 +2185,59 @@ fn direct_stream(
         Some(error) => format!("cannot dial {}: {error}", url.authority),
         None => format!("cannot resolve {}", url.authority),
     })
+}
+
+/// The configured hop for a fetch: `HTTPS_PROXY` for an https asset, `HTTP_PROXY` for a plain one,
+/// and `ALL_PROXY` when neither names one. A host listed in `NO_PROXY` dials direct instead.
+fn proxy_for(
+    tls: bool,
+    host: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<crate::foxy::UpstreamProxy> {
+    if no_proxy_matches(host, get("NO_PROXY").or_else(|| get("no_proxy")).as_deref()) {
+        return None;
+    }
+    let keys: &[&str] = if tls {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let raw = keys
+        .iter()
+        .find_map(|key| get(key))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())?;
+    // A bare `host:port` names an HTTP proxy; an `https://` hop is still plain CONNECT to it.
+    let text = if raw.contains("://") {
+        raw
+    } else {
+        format!("http://{raw}")
+    };
+    crate::foxy::upstream_proxy(&text)
+}
+
+/// Whether a `NO_PROXY` list exempts a host: a bare `*` exempts everything, an entry matches the
+/// host itself or any subdomain of it, and a port or bracket in the entry does not change the host.
+fn no_proxy_matches(host: &str, list: Option<&str>) -> bool {
+    let Some(list) = list else {
+        return false;
+    };
+    let host = host.trim_matches('.').to_ascii_lowercase();
+    list.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            if entry == "*" {
+                return true;
+            }
+            let entry = entry.trim_start_matches('.').to_ascii_lowercase();
+            let entry = entry.split('/').next().unwrap_or("");
+            let entry = entry
+                .strip_prefix('[')
+                .map_or(entry, |rest| rest.split(']').next().unwrap_or(""));
+            let entry = entry.split(':').next().unwrap_or("");
+            !entry.is_empty() && (host == entry || host.ends_with(&format!(".{entry}")))
+        })
 }
 
 fn write_request(url: &HttpUrl, stream: &mut impl Write) -> Result<(), String> {
@@ -3696,5 +3755,30 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn an_https_fetch_uses_the_configured_proxy_unless_no_proxy_names_the_host() {
+        let env = |key: &str| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:8080".to_owned()),
+            "NO_PROXY" => Some("github.com, .internal".to_owned()),
+            _ => None,
+        };
+        let proxy = proxy_for(true, "example.com", &env).expect("the https proxy is chosen");
+        assert!(proxy.http());
+        assert!(
+            proxy_for(true, "api.github.com", &env).is_none(),
+            "no_proxy exempts the host and its subdomains"
+        );
+        assert!(
+            proxy_for(false, "example.com", &env).is_none(),
+            "only an https proxy is named"
+        );
+    }
+
+    #[test]
+    fn a_bare_host_port_proxy_is_an_http_hop() {
+        let env = |key: &str| (key == "ALL_PROXY").then_some("127.0.0.1:1080".to_owned());
+        assert!(proxy_for(true, "example.com", &env).is_some());
     }
 }
