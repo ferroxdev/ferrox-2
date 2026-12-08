@@ -19,6 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_TTL: u32 = 300;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(4);
+const BOOTSTRAP_RESOLVERS: [(&str, &str); 8] = [
+    ("1.1.1.1", "cloudflare-dns.com"),
+    ("1.0.0.1", "cloudflare-dns.com"),
+    ("8.8.8.8", "dns.google"),
+    ("8.8.4.4", "dns.google"),
+    ("9.9.9.9", "dns.quad9.net"),
+    ("149.112.112.112", "dns.quad9.net"),
+    ("94.140.14.14", "dns.adguard-dns.com"),
+    ("94.140.15.15", "dns.adguard-dns.com"),
+];
+type BootstrapCache = HashMap<String, (Option<(Vec<IpAddr>, u32)>, Instant)>;
 const HOSTS_TTL: u32 = 10;
 const RESOLVE_CACHE_CAP: usize = 4096;
 pub(crate) const FAKE_V4_POOL: &str = "198.18.0.0/15";
@@ -650,7 +661,15 @@ impl Resolver {
     }
 
     pub(crate) fn lookup(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
-        self.lookup_inner(name, false, false).records()
+        let found = self.lookup_inner(name, false, false).records();
+        let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
+        Self::prefer_bootstrap(name, found, || {
+            if from_hosts {
+                None
+            } else {
+                Self::bootstrap_resolve(name)
+            }
+        })
     }
 
     /// Whether this resolver is the TUN's hijack address, which is reachable only while its
@@ -663,6 +682,24 @@ impl Resolver {
     /// for the proxy's own name would ask the proxy it is trying to open.
     pub(crate) fn lookup_local(self: &Arc<Self>, name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let found = self.lookup_inner(name, false, true).records();
+        let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
+        Self::prefer_bootstrap(name, found, || {
+            if from_hosts {
+                None
+            } else {
+                Self::bootstrap_resolve(name)
+            }
+        })
+    }
+
+    fn prefer_bootstrap<F>(
+        name: &str,
+        found: Option<(Vec<IpAddr>, u32)>,
+        candidate: F,
+    ) -> Option<(Vec<IpAddr>, u32)>
+    where
+        F: FnOnce() -> Option<(Vec<IpAddr>, u32)>,
+    {
         match found {
             Some((ips, ttl))
                 if ips.iter().any(|ip| crate::proxy::is_global_ip(*ip))
@@ -670,14 +707,41 @@ impl Resolver {
             {
                 Some((ips, ttl))
             }
-            other => Self::bootstrap_resolve(name).or(other),
+            other => candidate().or(other),
         }
     }
 
+    fn bootstrap_cache() -> &'static Mutex<BootstrapCache> {
+        static CACHE: OnceLock<Mutex<BootstrapCache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
     fn bootstrap_resolve(name: &str) -> Option<(Vec<IpAddr>, u32)> {
+        let key = name.trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(held) = Self::bootstrap_cache().lock()
+            && let Some((cached, expires)) = held.get(&key)
+            && *expires > Instant::now()
+        {
+            return cached.clone();
+        }
+        let resolved = Self::bootstrap_resolve_uncached(name);
+        let wait = match &resolved {
+            Some((_, ttl)) => Duration::from_secs(u64::from((*ttl).clamp(1, 300))),
+            None => Duration::from_secs(30),
+        };
+        if let Ok(mut held) = Self::bootstrap_cache().lock() {
+            if held.len() >= 4096 {
+                held.clear();
+            }
+            held.insert(key, (resolved.clone(), Instant::now() + wait));
+        }
+        resolved
+    }
+
+    fn bootstrap_resolve_uncached(name: &str) -> Option<(Vec<IpAddr>, u32)> {
         let mut ips: Vec<IpAddr> = Vec::new();
         let mut ttl = u32::MAX;
-        for host in ["1.1.1.1", "8.8.8.8"] {
+        for (host, dns_name) in BOOTSTRAP_RESOLVERS {
             for family in [Family::A, Family::Aaaa] {
                 let qname = fqdn(name);
                 let Some(query) = build_query(0, qname.as_bytes(), family.qtype(), None) else {
@@ -686,8 +750,9 @@ impl Resolver {
                 let mut fallback: Option<(Vec<IpAddr>, u32)> = None;
                 for transport in 0..3 {
                     let response = match transport {
-                        0 => crate::dnsnet::doh(
+                        0 => crate::dnsnet::doh_named(
                             host,
+                            dns_name,
                             443,
                             "/dns-query",
                             false,
@@ -697,8 +762,9 @@ impl Resolver {
                             Duration::from_secs(3),
                             true,
                         ),
-                        1 => crate::dnsnet::tls(
+                        1 => crate::dnsnet::tls_named(
                             host,
+                            dns_name,
                             853,
                             &query,
                             None,
@@ -2724,6 +2790,30 @@ mod resolver_tests {
             ips.is_empty(),
             "an answer for another name is not this lookup"
         );
+    }
+
+    #[test]
+    fn a_private_answer_for_a_public_name_yields_to_the_bootstrap() {
+        let hijack: IpAddr = "10.10.34.36".parse().unwrap();
+        let global: IpAddr = "192.0.2.34".parse().unwrap();
+        let found = Some((vec![hijack], 300));
+        let preferred =
+            Resolver::prefer_bootstrap("edge.example", found.clone(), || Some((vec![global], 60)))
+                .expect("bootstrap answer");
+        assert_eq!(preferred, (vec![global], 60));
+        let kept = Resolver::prefer_bootstrap("edge.example", found, || None)
+            .expect("hijack answer kept when bootstrap has nothing");
+        assert_eq!(kept.0, vec![hijack]);
+        let good = Some((vec![global], 300));
+        let untouched = Resolver::prefer_bootstrap("edge.example", good.clone(), || {
+            panic!("a global answer must not consult the bootstrap")
+        });
+        assert_eq!(untouched, good);
+        let local = Some((vec![hijack], 300));
+        let untouched_local = Resolver::prefer_bootstrap("host.local", local.clone(), || {
+            panic!("a non-public name must not consult the bootstrap")
+        });
+        assert_eq!(untouched_local, local);
     }
 
     /// The resolver follows a truncated UDP reply to TCP on the same endpoint, so a short answer

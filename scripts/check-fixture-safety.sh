@@ -69,7 +69,10 @@ def allowed(a, b, c, d, f):
     if a == 198 and b in (18, 19):
         # RFC 2544 benchmarking space, the reference FakeDNS pool's default.
         return True
-    if (a, b, c, d) in ((1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4)) and f in DEFAULT_DNS:
+    if (a, b, c, d) in (
+        (1, 1, 1, 1), (1, 0, 0, 1), (8, 8, 8, 8), (8, 8, 4, 4),
+        (9, 9, 9, 9), (149, 112, 112, 112), (94, 140, 14, 14), (94, 140, 15, 15),
+    ) and f in DEFAULT_DNS:
         # The TUN and Psiphon resolver defaults are runtime data in the flags
         # and their help text, not fixtures.
         return True
