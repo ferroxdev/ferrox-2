@@ -43,6 +43,10 @@ use crate::wireguard::{DeviceConfig, PeerConfig};
 /// The receive side of one flow: a peer may have this much in flight before a
 /// window update, which is the reference's order of magnitude.
 const TCP_RECV_BUFFER: usize = 1024 * 1024;
+/// A client dial's receive ring is the download window; the wire is fragmented
+/// to the tunnel MTU regardless, so half the listener's still carries a fast
+/// link and halves the resident pages of every flow it dials.
+const DIAL_RECV_BUFFER: usize = 512 * 1024;
 /// The send side of one flow: a stream moves this queue per round trip, and a
 /// tunnel's round trip is milliseconds, so the queue bounds a fast link.
 const TCP_SEND_BUFFER: usize = 1024 * 1024;
@@ -67,7 +71,7 @@ const DNS_PORT_BASE: u16 = 60000;
 const DNS_PORT_SPAN: u16 = 5535;
 static NEXT_DNS_PORT: AtomicU16 = AtomicU16::new(0);
 /// One racing candidate's two socket buffers.
-const RACE_BYTES: usize = TCP_RECV_BUFFER + TCP_SEND_BUFFER;
+const RACE_BYTES: usize = DIAL_RECV_BUFFER + TCP_SEND_BUFFER;
 /// The most memory every flow's extra candidates may reserve together.
 const RACE_BUDGET: usize = 256 * 1024 * 1024;
 /// The most listeners one inbound may hold across every destination port. Each
@@ -1883,7 +1887,7 @@ impl ClientStack {
                 break;
             };
             let mut socket = TcpSocket::new(
-                SocketBuffer::new(vec![0u8; TCP_RECV_BUFFER]),
+                SocketBuffer::new(vec![0u8; DIAL_RECV_BUFFER]),
                 SocketBuffer::new(vec![0u8; TCP_SEND_BUFFER]),
             );
             socket.set_nagle_enabled(false);
