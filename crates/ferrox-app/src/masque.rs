@@ -3923,9 +3923,7 @@ fn dispatch(shared: &Shared, from_stack: Receiver<Vec<u8>>, stop: Option<Arc<Ato
             .ok()
             .and_then(|tunnels| tunnels.get(&destination).cloned());
         if let Some(tunnel) = tunnel {
-            // An h3 tunnel's full queue waits briefly for room instead of dropping: a drop makes the
-            // inner TCP time out. An h2 tunnel (no wake channel) keeps the drop: its worker drains
-            // in batches behind its own window and the dispatcher must not park behind it.
+            // An h3 tunnel's full queue waits briefly for room instead of dropping (a drop makes the inner TCP time out); an h2 tunnel keeps the drop, its worker draining in batches behind its own window.
             let queued = if tunnel.wake.is_some() {
                 let deadline = std::time::Instant::now() + DISPATCH_WAIT;
                 loop {
