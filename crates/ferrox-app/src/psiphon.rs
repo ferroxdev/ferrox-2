@@ -11587,7 +11587,7 @@ fn transfer_endpoint(
         let raw = &spec.addresses[(start + offset) % spec.addresses.len()];
         let (hostpat, patport) = split_fronting_address_with(raw, 443);
         let dial = if hostpat.parse::<IpAddr>().is_ok() {
-            Some(hostpat.to_owned())
+            Some(hostpat)
         } else {
             crate::psiphon_ssh::random_hostname(&hostpat)
         };
@@ -11632,6 +11632,26 @@ fn transfer_headers(root: &TransferRoot) -> Vec<(&str, &str)> {
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     headers
+}
+
+/// The coin-gated protocol limits the signed-list path applies, shared so the OSL path selects identically.
+fn gated_protocols(settings: &Settings) -> (&[String], &[String], usize) {
+    let protocols: &[String] = if coin(settings.limit_protocols_probability) {
+        &settings.protocols
+    } else {
+        &[]
+    };
+    let initial: &[String] = if coin(settings.initial_limit_probability) {
+        &settings.initial_protocols
+    } else {
+        &[]
+    };
+    let initial_count = if initial.is_empty() {
+        0
+    } else {
+        settings.initial_count
+    };
+    (protocols, initial, initial_count)
 }
 
 /// Download, authenticate and decrypt the seeded OSLs under the root this attempt selects.
@@ -11716,21 +11736,7 @@ fn fetch_osl_entries(
     let servers = filter_region(servers, settings);
     let dial_ports =
         coin(settings.dial_ports_probability).then_some(settings.dial_ports.as_slice());
-    let protocols: &[String] = if coin(settings.limit_protocols_probability) {
-        &settings.protocols
-    } else {
-        &[]
-    };
-    let initial: &[String] = if coin(settings.initial_limit_probability) {
-        &settings.initial_protocols
-    } else {
-        &[]
-    };
-    let initial_count = if initial.is_empty() {
-        0
-    } else {
-        settings.initial_count
-    };
+    let (protocols, initial, initial_count) = gated_protocols(settings);
     let mut selected = select_protocols_with(
         servers,
         protocols,

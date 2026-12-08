@@ -6617,6 +6617,7 @@ fn redirect_proves(
 
 /// One server inbound's proof against a candidate outbound that is not published yet, so an
 /// `AddOutbound` cannot replace a proven direct lane with a blocked one.
+#[allow(clippy::too_many_arguments)]
 fn server_proof_for_candidate<'a>(
     shared: &'a RouteShared,
     inbound: Option<&'a str>,
@@ -33926,7 +33927,7 @@ fn serve_connect(
     tag: Option<&str>,
     facts: FlowFacts<'_>,
 ) {
-    let front_granted = FRONT_GRANTED.with(|cell| cell.take());
+    let front_granted = FRONT_GRANTED.with(std::cell::Cell::take);
     serve_connect_at(
         client,
         out,

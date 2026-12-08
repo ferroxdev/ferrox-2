@@ -2243,7 +2243,7 @@ impl Server {
                         self.live.fetch_add(1, Ordering::SeqCst);
                         let worker = LiveWorker(Arc::clone(&self.live));
                         let _ = thread::Builder::new()
-                            .spawn(move || serve_tcp(stream, freedom, worker, plan));
+                            .spawn(move || serve_tcp(stream, freedom, worker, plan.as_ref()));
                     }
                 }
                 2 => read_uni(&mut conn, state, id, self.freedom),
@@ -2571,7 +2571,7 @@ fn serve_tcp(
     mut stream: QuicStream,
     freedom: bool,
     worker: LiveWorker,
-    plan: Option<Arc<proxy::RoutePlan>>,
+    plan: Option<&Arc<proxy::RoutePlan>>,
 ) {
     if !freedom {
         stream.close();

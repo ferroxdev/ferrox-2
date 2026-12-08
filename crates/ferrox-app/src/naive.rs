@@ -865,7 +865,7 @@ fn serve_uot_stream(stream: &NaiveStream, version: u8, plan: Option<Arc<proxy::R
                 let read =
                     packets.next_with(&mut reader, connect, fixed.as_ref(), |target, payload| {
                         if plan.as_ref().is_some_and(|plan| {
-                            plan.tier2_blocked(&target, crate::router::Network::Udp)
+                            plan.tier2_blocked(target, crate::router::Network::Udp)
                         }) {
                             return;
                         }
@@ -3487,6 +3487,7 @@ impl StartGate {
 
 type Start = Box<dyn FnOnce(ListenerExit, Arc<StartGate>) + Send>;
 
+#[allow(clippy::too_many_arguments)]
 fn tcp_start(
     address: &str,
     path: &str,
@@ -3550,6 +3551,7 @@ fn tcp_start(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quic_start(
     address: &str,
     path: &str,
