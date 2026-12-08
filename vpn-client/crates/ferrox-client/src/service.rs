@@ -1499,6 +1499,7 @@ impl Service {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(15)))
                     .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
+                    .https_only(true)
                     .build()
                     .into();
                 let result = agent
