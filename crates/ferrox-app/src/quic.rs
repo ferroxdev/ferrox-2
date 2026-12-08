@@ -710,6 +710,7 @@ impl Drop for StageCleanup<'_> {
 ///
 /// The datagram is the whole arithmetic of a QUIC lane's syscall count. A packet carries 1350 bytes of UDP payload instead of the 1200 quiche defaults to, so a megabyte leaves in 776 datagrams rather than 874 — 11.2 percent fewer sends, fewer ACKs, and fewer receive interrupts for the same bytes, and the lane's own receive buffer is already exactly this wide, so what it advertises is what it can hold.
 pub(crate) fn tune_transport(config: &mut quiche::Config) {
+    config.enable_pacing(false);
     config.set_max_idle_timeout(IDLE_TIMEOUT_MS);
     // Resumption rides one stored session per edge, so a later dial leaves with 0-RTT.
     config.enable_early_data();
