@@ -283,6 +283,8 @@ fn veepn_regions(paths: &Paths, filter: &str) -> Result<(), String> {
             "-sS",
             "--max-time",
             "20",
+            "--max-filesize",
+            "1048576",
             "https://antpeak.com/v3/location/extension/",
         ])
         .output();

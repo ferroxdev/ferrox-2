@@ -232,7 +232,7 @@ private data class ProxyCredential(val user: String, val pass: String)
 private fun sameSecret(left: String, right: String): Boolean =
     MessageDigest.isEqual(left.toByteArray(Charsets.UTF_8), right.toByteArray(Charsets.UTF_8))
 
-private sealed class Target {
+internal sealed class Target {
     abstract val port: Int
     abstract val label: String
 
@@ -709,8 +709,8 @@ private fun indexOfHeaderEnd(bytes: ByteArray): Int {
     return -1
 }
 
-private fun parseAuthority(text: String, defaultPort: Int? = null): Target? {
-    val trimmed = text.trim()
+internal fun parseAuthority(text: String, defaultPort: Int? = null): Target? {
+    val trimmed = text.trim().substringAfterLast('@')
     if (trimmed.isEmpty()) return null
     val host: String
     val port: Int

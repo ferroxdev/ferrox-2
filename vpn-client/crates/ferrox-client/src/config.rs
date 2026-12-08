@@ -136,9 +136,18 @@ const WARP_HOP_TAG: &str = "ferrox-warp-hop";
 
 fn lane_dir() -> Result<std::path::PathBuf, String> {
     let dir = crate::storage::data_dir().join("lane-accounts");
-    std::fs::create_dir_all(&dir)
-        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    secure_lane_dir(&dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
     Ok(dir)
+}
+
+fn secure_lane_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 fn lane_outbound(lane: &LaneSettings, upstream: Option<&str>) -> Result<Value, String> {
@@ -714,7 +723,7 @@ fn stable_udid() -> Result<String, String> {
         bytes[14],
         bytes[15]
     );
-    std::fs::write(&path, format!("{value}\n"))
+    crate::storage::write_private(&path, format!("{value}\n").as_bytes())
         .map_err(|error| format!("cannot save the device id: {error}"))?;
     Ok(value)
 }
@@ -1758,6 +1767,34 @@ mod tests {
             import.token.is_none(),
             "an outside token file must not be read"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_dir_and_its_device_id_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "ferrox-lane-mode-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let lane = dir.join("lane-accounts");
+        secure_lane_dir(&lane).expect("creates the lane dir");
+        let udid = lane.join("veepn.udid");
+        crate::storage::write_private(&udid, b"device-id\n").expect("writes the device id");
+        let dir_mode = std::fs::metadata(&lane)
+            .expect("lane dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&udid)
+            .expect("device id file")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dir_mode, 0o700, "the lane dir holds credentials");
+        assert_eq!(file_mode, 0o600, "the device id is owner-only");
     }
 
     #[test]

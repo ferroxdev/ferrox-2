@@ -45893,11 +45893,11 @@ fn send_parts(
             msg.msg_namelen = len;
         }
         msg.msg_iov = parts.as_mut_ptr();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             msg.msg_iovlen = parts.len().try_into().unwrap_or(0);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             msg.msg_iovlen = parts.len();
         }
