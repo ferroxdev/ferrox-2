@@ -1007,7 +1007,7 @@ PY
       perf record -F 997 -g --call-graph fp -a \
         -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
       client_perf_pid=$!
-      if command -v strace >/dev/null 2>&1; then
+      if false; then
         strace -f -c -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
         client_strace_pid=$!
       fi
