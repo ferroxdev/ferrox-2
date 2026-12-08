@@ -90,18 +90,30 @@ jobs:
           cp scripts/run-aether.py target/warp-parity/aether-adapter
           chmod +x target/warp-parity/aether-adapter
           if [ "${PROFILE:-}" = "true" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq strace || true
-            strace -f -c -o target/warp-parity/strace.txt -- \
-              ./scripts/run-benchmark-matrix.sh \
-                --tier standard \
-                --out target/warp-parity/local-nested \
-                --engines "xray-core,ferrox,aether=$PWD/target/warp-parity/aether-adapter" \
-                --only warp-masque \
-                --repeats 1 \
-                --no-build \
-                --bench-bin target/release/ferrox-bench || true
-            cat target/warp-parity/strace.txt || true
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq strace >/dev/null 2>&1 || true
+          fi
+          if [ "${PROFILE:-}" = "true" ] && command -v strace >/dev/null 2>&1; then
+            mkdir -p target/warp-parity/strace
+            mv target/release/ferrox-app target/release/ferrox-app.real
+            printf '%s\n' '#!/bin/sh' \
+              'here=$(dirname "$0")' \
+              'exec strace -f -c -o "$here/../warp-parity/strace/app.$$.txt" -- "$here/ferrox-app.real" "$@"' \
+              > target/release/ferrox-app
+            chmod +x target/release/ferrox-app
+            ./scripts/run-benchmark-matrix.sh \
+              --tier standard \
+              --out target/warp-parity/local-nested \
+              --engines "xray-core,ferrox,aether=$PWD/target/warp-parity/aether-adapter" \
+              --only warp-masque \
+              --repeats 1 \
+              --no-build \
+              --bench-bin target/release/ferrox-bench || true
+            mv -f target/release/ferrox-app.real target/release/ferrox-app
+            for f in target/warp-parity/strace/app.*.txt; do
+              echo "=== $f ==="
+              head -22 "$f"
+            done
           else
             ./scripts/run-benchmark-matrix.sh \
               --tier standard \
@@ -137,7 +149,7 @@ jobs:
           path: |
             target/warp-parity/report.md
             target/warp-parity/results.json
-            target/warp-parity/strace.txt
+            target/warp-parity/strace/
             target/warp-parity/local-nested/
             target/warp-parity/logs/
             target/warp-parity/runs/**/logs/
