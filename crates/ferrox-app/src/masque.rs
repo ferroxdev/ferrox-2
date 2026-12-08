@@ -121,13 +121,13 @@ const DEFAULT_REMOTE_DNS: [IpAddr; 4] = [
 pub(crate) const DEFAULT_MTU: usize = 1280;
 /// The smallest inner MTU the stack segments a peer's MSS for, and the nested lane's own floor.
 const MIN_MTU: usize = 576;
-pub(crate) const QUEUE: usize = 512;
+pub(crate) const QUEUE: usize = 4096;
 /// The h2 inbox never drops a reliable segment: it holds more than the transmit
 /// buffers a closed window can strand, while a hard ceiling still paces a peer
 /// that stops reading.
 pub(crate) const H2_INBOX: usize = 8192;
 /// Datagrams a worker queues from the demultiplexer before the demultiplexer drops new ones, so a peer sending faster than its worker drains cannot grow process memory.
-const H3_INGRESS_DEPTH: usize = 256;
+const H3_INGRESS_DEPTH: usize = 2048;
 /// Datagrams a client may hold before its stack attaches, and their total bytes.
 pub(crate) const EARLY_PACKETS: usize = 64;
 pub(crate) const EARLY_BYTES: usize = 1 << 20;
@@ -139,7 +139,7 @@ const CAPSULE_CAP: usize = 1 << 20;
 /// reference queues 32, and a peer that drains slower drops what the wire
 /// delivers above its own receive queue, which the inner TCP then backs off
 /// from for seconds.
-const DGRAM_INFLIGHT: usize = 32;
+const DGRAM_INFLIGHT: usize = 1024;
 /// The client queues a whole stack batch, not the acknowledgement's grain; the server keeps `DGRAM_INFLIGHT`.
 const DGRAM_SEND_QUEUE: usize = QUEUE;
 /// A burst the reader has not drained is a lost DATAGRAM and a second of inner TCP RTO; aether asks up to 7 MiB of its lanes.
