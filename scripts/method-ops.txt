@@ -769,5 +769,5 @@ dns-outbound  xdns::math_order5_cost::the_h3_authority_costs_one_format  ferrox_
 dns-outbound  xdns::math_order5_cost::the_h3_authority_costs_one_format  ferrox_app::xdns::math_order5_cost::h3_old
 
 # math-order5: xdns names decode straight into the caller's buffer.
-dns-outbound  domain::math_order5_cost::the_xdns_name_decodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order5_cost::decode_fast
-dns-outbound  domain::math_order5_cost::the_xdns_name_decodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order5_cost::decode_old
+dns-outbound  kcp::xdns::domain::math_order5_cost::the_xdns_name_decodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order5_cost::decode_fast
+dns-outbound  kcp::xdns::domain::math_order5_cost::the_xdns_name_decodes_into_the_caller  ferrox_core::kcp::xdns::domain::math_order5_cost::decode_old
