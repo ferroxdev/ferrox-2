@@ -977,7 +977,8 @@ PY
       perf record -F 997 -g --call-graph fp -p "$server_pid" \
         -o "$PROFILE_DIR/$cell.perf.data" -- sleep 600 &
       perf_pid=$!
-      (while true; do ss -tinp 2>/dev/null | grep -A1 -E "State|pid=$server_pid," ; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
+      { cat /proc/sys/net/ipv4/tcp_rmem /proc/sys/net/ipv4/tcp_wmem /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null; } > "$PROFILE_DIR/$cell.sysctl.txt" 2>/dev/null || true
+      (while true; do date +%s.%N; ss -tin 2>/dev/null | grep -A1 -E "State|127.0.0.1" ; sleep 0.02; done > "$PROFILE_DIR/$cell.ss.txt" 2>/dev/null) &
       ss_pid=$!
       sleep 1
     fi
