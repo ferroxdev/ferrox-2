@@ -1768,7 +1768,7 @@ mod tests {
         let mut tls = Tls::new();
         tls.left[Direction::Read.index()] = 60;
         tls.shaped[Direction::Read.index()] = Shaped::Server;
-        let mut bytes = vec![0u8; 60];
+        let mut bytes = [0u8; 60];
         bytes[43] = 10;
         bytes[54] = 0x13;
         bytes[55] = 0x02;
