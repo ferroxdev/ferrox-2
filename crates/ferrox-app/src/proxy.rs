@@ -33022,6 +33022,7 @@ fn serve_lane(
             tag,
             FlowFacts::default(),
             depth,
+            false,
         );
     });
     match dial_report {
@@ -34017,6 +34018,7 @@ fn serve_connect_at(
                     lane_tag.as_deref(),
                     facts,
                     depth + 1,
+                    front_granted,
                 );
             }
         }
@@ -34030,6 +34032,7 @@ fn serve_connect_at(
                 tag.as_deref(),
                 facts,
                 depth + 1,
+                front_granted,
             );
         }
         return;
