@@ -1343,6 +1343,11 @@ private fun tunInbound(settings: Settings, fd: Int): JsonObject {
         put("stack", "hev")
         put("gso", false)
         put("fd", fd)
+        val hijackAddress = settings.dns.tunDnsHijackAddress.trim()
+        if (settings.dns.tunDnsHijack && hijackAddress.isNotEmpty()) {
+            put("dns_mode", "hijack")
+            put("dns_address", buildJsonArray { add(hijackAddress) })
+        }
     }
     return buildJsonObject {
         put("tag", "tun-in")

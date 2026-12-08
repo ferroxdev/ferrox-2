@@ -141,6 +141,8 @@ data class DnsSettings(
     @SerialName("fake_dns") val fakeDns: Boolean = false,
     val cache: Boolean = true,
     val split: Boolean = false,
+    @SerialName("tun_dns_hijack") val tunDnsHijack: Boolean = false,
+    @SerialName("tun_dns_hijack_address") val tunDnsHijackAddress: String = "1.1.1.1",
 )
 
 @Serializable
