@@ -9091,8 +9091,8 @@ fn push_fronted_variant(
         // The plain-HTTP front consumes only the dial address and Host header.
         meek.sni.clear();
         meek.disable_sni = true;
-    } else if override_rules && meek.quic && !meek.disable_sni && is_ip_literal(sni) {
-        // A QUIC CDN edge reached by IP keeps a routable fronting name in SNI.
+    } else if override_rules && !meek.disable_sni && is_ip_literal(sni) {
+        // rustls drops an IP SNI, so a CDN edge dialed by IP keeps a routable front name.
         let fallback = if is_ip_literal(&original_dial) {
             original_sni.as_str()
         } else {
@@ -15034,8 +15034,9 @@ mod tests {
         let meek = servers
             .iter()
             .filter_map(|server| server.meek.as_ref())
-            .find(|meek| meek.dial == "23.215.0.206" && meek.sni == "23.215.0.206")
+            .find(|meek| meek.dial == "23.215.0.206")
             .expect("edge candidate");
+        assert_eq!(meek.sni, "front.example");
         assert_eq!(meek.alpn, vec![b"http/1.1".to_vec()]);
         assert_eq!(meek.alpn, vec![b"http/1.1".to_vec()]);
         assert!(

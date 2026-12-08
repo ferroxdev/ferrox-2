@@ -956,12 +956,24 @@ fn system_addresses(
 }
 
 /// Resolve with an optional absolute deadline shared by every query attempt.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_with_deadline(
     config: &Config,
     host: &str,
     port: u16,
     deadline: Option<Instant>,
+) -> io::Result<Vec<SocketAddr>> {
+    resolve_with_mode(config, host, port, deadline, None)
+}
+
+/// The shared resolver; `prefer_alternate` overrides the configured coin so a front the
+/// system resolver answered with a hijacked address is resolved through the alternates.
+#[allow(clippy::too_many_lines)]
+fn resolve_with_mode(
+    config: &Config,
+    host: &str,
+    port: u16,
+    deadline: Option<Instant>,
+    prefer_alternate: Option<bool>,
 ) -> io::Result<Vec<SocketAddr>> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
@@ -970,7 +982,8 @@ pub(crate) fn resolve_with_deadline(
     if let Some(addresses) = config.cache_addrs(name.as_ref(), port) {
         return Ok(addresses);
     }
-    let prefer_alternate = coin(config.prefer_alternate_probability);
+    let prefer_alternate =
+        prefer_alternate.unwrap_or_else(|| coin(config.prefer_alternate_probability));
     let mut system_timeout: Option<io::Error> = None;
     if !prefer_alternate {
         match system_addresses(host, port, deadline) {
@@ -1076,8 +1089,9 @@ pub(crate) fn resolve_fronting(
         }
     }
     if addresses.is_empty() {
-        resolve_with_deadline(config, host, port, deadline)
-            .map(|addrs| crate::proxy::with_system_fallback(host, port, addrs))
+        let resolved = resolve_with_deadline(config, host, port, deadline)
+            .map(|addrs| crate::proxy::with_system_fallback(host, port, addrs))?;
+        fronting_drop_hijacked(config, host, port, resolved, deadline)
     } else {
         if steered && let Ok(dns) = resolve_with_deadline(config, host, port, deadline) {
             for addr in dns {
@@ -1093,6 +1107,42 @@ pub(crate) fn resolve_fronting(
             with_port(&addresses, port),
         ))
     }
+}
+
+/// A public front never dials a private answer: on a hijacked network the system resolver
+/// returns one, and only the alternate servers can supply the real CDN IP. Retry through
+/// them, keep just the global answers, and fail the front when no real answer exists.
+fn fronting_drop_hijacked(
+    config: &Config,
+    host: &str,
+    port: u16,
+    resolved: Vec<SocketAddr>,
+    deadline: Option<Instant>,
+) -> io::Result<Vec<SocketAddr>> {
+    if !crate::proxy::is_public_hostname(host)
+        || resolved
+            .iter()
+            .any(|addr| crate::proxy::is_global_ip(addr.ip()))
+    {
+        return Ok(resolved);
+    }
+    let alternate = resolve_with_mode(config, host, port, deadline, Some(true))
+        .map_or_default(|addrs| crate::proxy::with_system_fallback(host, port, addrs));
+    fronting_global_only(alternate).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "fronting host resolved only to a hijacked private address",
+        )
+    })
+}
+
+/// The global addresses an alternate lookup returned, or none when it too only saw the hijack.
+fn fronting_global_only(addrs: Vec<SocketAddr>) -> Option<Vec<SocketAddr>> {
+    let global: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| crate::proxy::is_global_ip(addr.ip()))
+        .collect();
+    (!global.is_empty()).then(|| crate::proxy::global_first(global))
 }
 
 /// Preferred servers first when the coin lands, then the configured alternates.
@@ -2392,6 +2442,40 @@ mod tests {
             super::resolve_fronting(&config, Some("provider"), "front.example", 443, None)
                 .expect("resolve");
         assert_eq!(addresses, vec!["192.0.2.10:443".parse().expect("address")]);
+    }
+
+    #[test]
+    /// A hijacked private answer for a public front is dropped, keeping only the real edge.
+    fn a_hijacked_fronting_answer_is_dropped() {
+        assert!(
+            super::fronting_global_only(vec!["10.10.34.36:443".parse().expect("address")])
+                .is_none()
+        );
+        assert_eq!(
+            super::fronting_global_only(vec![
+                "10.10.34.36:443".parse().expect("address"),
+                "192.0.2.9:443".parse().expect("address"),
+            ]),
+            Some(vec!["192.0.2.9:443".parse().expect("address")])
+        );
+    }
+
+    #[test]
+    /// The filter only touches a public front's private answer; an IP dial and a global answer pass.
+    fn a_private_answer_only_matters_for_a_public_front() {
+        let config = Config::from_servers(&[]);
+        let private = vec!["10.10.34.36:443".parse().expect("address")];
+        assert_eq!(
+            super::fronting_drop_hijacked(&config, "10.10.34.36", 443, private.clone(), None)
+                .expect("ip dial"),
+            private
+        );
+        let global = vec!["192.0.2.9:443".parse().expect("address")];
+        assert_eq!(
+            super::fronting_drop_hijacked(&config, "front.example", 443, global.clone(), None)
+                .expect("global answer"),
+            global
+        );
     }
 
     #[test]
