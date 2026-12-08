@@ -95,17 +95,19 @@ def cert_spki(cert_path):
 
 
 def edge_spki(edge, sni):
-    """Read the edge's verified leaf certificate and return its SubjectPublicKeyInfo as base64."""
+    """Read the edge's leaf certificate and return its SubjectPublicKeyInfo as base64: the client pins this key (`allowInsecure`), so the fetch does not chain-verify."""
     host, _, port = edge.rpartition(":")
     if not host:
         host, port = edge, "443"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
     try:
         with socket.create_connection((host, int(port)), timeout=60) as raw:
-            context = ssl.create_default_context()
             with context.wrap_socket(raw, server_hostname=sni) as tls:
                 certificate = tls.getpeercert(binary_form=True)
     except (OSError, ValueError, ssl.SSLError) as error:
-        fail(f"the Cloudflare edge at {edge} presented no verified certificate: {error}")
+        fail(f"could not read the Cloudflare edge certificate at {edge}: {error}")
     if not certificate:
         fail("the Cloudflare edge presented no certificate")
     path = pathlib.Path("target/warp-parity/edge.pem")
