@@ -39351,7 +39351,16 @@ pub(crate) fn relay_upgraded(
     }
     let _ = client.set_read_timeout(None);
     let _ = target.set_read_timeout(None);
-    relay_handoff(client, target);
+    // Diag only: blocking copy relay (thread per direction, no poll arm) to price the wake mechanism.
+    let (Ok(cr), Ok(tr), Ok(tw), Ok(cw)) = (
+        client.try_clone(),
+        target.try_clone(),
+        target.try_clone(),
+        client.try_clone(),
+    ) else {
+        return;
+    };
+    relay_owned_with(cr, tw, tr, cw, None, false);
 }
 
 /// Shut both sides of an established relay down when its inbound stops, so the join that follows
