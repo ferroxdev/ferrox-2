@@ -1594,6 +1594,7 @@ struct Inbound {
     udp: HashMap<u32, UdpFlow>,
     /// The listener's `brutalDown`, answered as this client's `hysteria-cc-rx` hint.
     cc_rx: u64,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
 }
 
 /// One datagram association: the target socket the router relays through, the reassembly its inbound fragments run through, the last activity the idle reap watches, and the flag that tells its reader thread to end. A UDP socket cannot be shut down to wake a blocked read, so the reader polls on the timeout and watches the flag the reap sets.
@@ -2748,6 +2749,19 @@ fn reply_allowed(stop: &AtomicBool, conn: &QuicheConnection) -> bool {
 }
 
 /// Fold every datagram that arrived on this connection into its session's reassembly and relay the whole messages to their target sockets, raising an association on a session's first datagram. A datagram before auth is not for the lane yet, and a reassembly that rejects a forged fragment retires its session.
+fn asked_of(address: &str) -> Option<crate::proxy::Destination> {
+    let (host, port_text) = address.rsplit_once(':')?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port_text.parse().ok()?;
+    Some(match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::proxy::Destination::Address(std::net::SocketAddr::new(ip, port)),
+        Err(_) => crate::proxy::Destination::Name(host.to_owned(), port),
+    })
+}
+
 fn relay_datagrams(
     inbound: &mut Inbound,
     sock: &Arc<crate::quic::Datagram>,
@@ -2783,6 +2797,13 @@ fn relay_datagrams(
                 if full {
                     continue;
                 }
+                if inbound.plan.as_ref().is_some_and(|plan| {
+                    asked_of(&message.address).is_some_and(|asked| {
+                        plan.tier2_blocked(&asked, crate::router::Network::Udp)
+                    })
+                }) {
+                    continue;
+                }
                 let Some(peer) = target_peer(message.address) else {
                     continue;
                 };
@@ -2797,7 +2818,12 @@ fn relay_datagrams(
         let forged = whole.is_err();
         match whole {
             Ok(Some((address, payload))) => {
-                if let Some(peer) = target_peer(address) {
+                let blocked = inbound.plan.as_ref().is_some_and(|plan| {
+                    asked_of(&address).is_some_and(|asked| {
+                        plan.tier2_blocked(&asked, crate::router::Network::Udp)
+                    })
+                });
+                if !blocked && let Some(peer) = target_peer(address) {
                     let _ = flow.target.send_to(payload, target_addr(flow.mapped, peer));
                 }
             }
@@ -2824,6 +2850,8 @@ struct Router<'a> {
     udp_idle: Duration,
     /// This server's `brutalDown`, answered as the client's `hysteria-cc-rx` hint.
     cc_rx: u64,
+    /// The route plan a block lane is refused through per flow, when this inbound consults one.
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
     /// Whether an accepted connection advertises the token a peer resets it with; the reference's default, off only when `disableStatelessReset` names it.
     stateless_reset: bool,
     /// The relays this listener's flows handed to the lane pool; shutdown waits for it before the socket is released.
@@ -3028,6 +3056,7 @@ impl Router<'_> {
             wakes: Driver::with_drain(Arc::clone(&self.drain)),
             udp: HashMap::new(),
             cc_rx: self.cc_rx,
+            plan: self.plan.clone(),
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
             self.forget(&key, &old);
@@ -3385,11 +3414,14 @@ pub(crate) fn serve_loop(
     quic: Option<&hysteria::QuicParams>,
     realm: Option<&ferrox_core::realm::Config>,
     v6_only: bool,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
     let Some(prepared) = prepare(address, identity, cc, obfs_password, quic, v6_only) else {
         return;
     };
-    serve_prepared(prepared, auths, masq, serve, udp_idle, quic, realm, None);
+    serve_prepared(
+        prepared, auths, masq, serve, udp_idle, quic, realm, None, plan,
+    );
 }
 
 struct RealmStop<'a> {
@@ -3423,6 +3455,7 @@ pub(crate) fn serve_prepared(
     quic: Option<&hysteria::QuicParams>,
     realm: Option<&ferrox_core::realm::Config>,
     stop: Option<&Arc<AtomicBool>>,
+    plan: Option<Arc<crate::proxy::RoutePlan>>,
 ) {
     let Prepared {
         sock,
@@ -3454,6 +3487,7 @@ pub(crate) fn serve_prepared(
         realm_state,
         udp_idle,
         cc_rx: quic.map_or(0, |params| params.brutal_down),
+        plan,
         stateless_reset: quic.is_none_or(|params| !params.disable_stateless_reset),
         drain: RelayDrain::new(),
         routes: HashMap::new(),
@@ -4281,6 +4315,7 @@ mod tests {
             wakes: Driver::new(),
             udp: HashMap::new(),
             cc_rx: 0,
+            plan: None,
         }
     }
 
@@ -4686,6 +4721,7 @@ mod tests {
             wakes: Driver::new(),
             udp: HashMap::new(),
             cc_rx: 0,
+            plan: None,
         };
         let auths: Vec<String> = Vec::new();
         let masq = Masquerade::NotFound;
@@ -4828,6 +4864,7 @@ mod tests {
                     wakes: Driver::new(),
                     udp,
                     cc_rx: 0,
+                    plan: None,
                 },
             );
             let mut router = Router {
@@ -4839,6 +4876,7 @@ mod tests {
                 realm_state: None,
                 udp_idle,
                 cc_rx: 0,
+                plan: None,
                 stateless_reset: false,
                 drain: RelayDrain::new(),
                 routes: by_scid,
@@ -4880,6 +4918,7 @@ mod tests {
             realm_state: None,
             udp_idle: Duration::from_secs(60),
             cc_rx: 0,
+            plan: None,
             stateless_reset: false,
             drain: RelayDrain::new(),
             routes: HashMap::new(),
@@ -5001,6 +5040,7 @@ mod tests {
             realm_state: None,
             udp_idle: Duration::from_secs(60),
             cc_rx: 0,
+            plan: None,
             stateless_reset: false,
             drain: RelayDrain::new(),
             routes: HashMap::from([(
@@ -5018,6 +5058,7 @@ mod tests {
                     wakes: Driver::new(),
                     udp: HashMap::new(),
                     cc_rx: 0,
+                    plan: None,
                 },
             )]),
             by_client_cid: HashMap::from([(client, key.clone())]),
