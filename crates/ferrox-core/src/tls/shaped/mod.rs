@@ -228,12 +228,12 @@ fn random_profile() -> &'static Profile {
     })
 }
 
-/// Entropy when the OS source fails: time and pid mixed, never the constant that would pin one profile forever.
+/// Entropy when the OS source fails: a fresh RandomState hash, never the constant that would pin one profile forever.
 fn fallback_seed() -> [u8; 8] {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |span| span.as_nanos() as u64);
-    (nanos ^ u64::from(std::process::id()).rotate_left(32)).to_le_bytes()
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+    hasher.finish().to_le_bytes()
 }
 
 /// A randomized spec is drawn once per process, as xray seeds its preset once:

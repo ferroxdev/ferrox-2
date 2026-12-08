@@ -105,8 +105,8 @@ mod tests {
     #[test]
     fn expired_keys_leave_the_window() {
         let mut set = Set {
-            scopes: HashMap::new(),
-            max_age: Duration::ZERO,
+            scopes: std::collections::HashMap::new(),
+            max_age: std::time::Duration::ZERO,
         };
         assert!(set.fresh(b"scope", b"key"));
         assert!(

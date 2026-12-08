@@ -3408,7 +3408,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn duplicate_user_ids_keep_only_the_first_entry() {
         let id = [7u8; 16];
         let users = Users::with(vec![
