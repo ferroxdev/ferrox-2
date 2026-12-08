@@ -420,6 +420,31 @@ impl Queue {
         Push::Queued
     }
 
+    /// Smux has no per-stream window, so a burst is backpressure rather than a reset: the demux
+    /// waits until the reader drains a slot, as the reference's stream does.
+    fn push_blocking(&self, msg: Msg) -> Push {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if state.closed {
+                return Push::Closed;
+            }
+            if state.queued.saturating_add(msg.data.len()) <= self.limit {
+                state.queued += msg.data.len();
+                state.messages.push_back(msg);
+                drop(state);
+                self.space.notify_all();
+                return Push::Queued;
+            }
+            state = self
+                .space
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
     fn pop(&self) -> Option<Msg> {
         let mut state = match self.state.lock() {
             Ok(state) => state,
@@ -1189,11 +1214,17 @@ impl Inner {
             self.credit(id, credit);
             return;
         }
-        match queue.push(Msg {
+        let msg = Msg {
             data: data.to_vec(),
             end,
             credit,
-        }) {
+        };
+        let pushed = if self.protocol == Protocol::Smux {
+            queue.push_blocking(msg)
+        } else {
+            queue.push(msg)
+        };
+        match pushed {
             Push::Queued => {
                 if end {
                     queue.close();
@@ -1870,6 +1901,32 @@ impl Drop for Stream {
         if !self.closed.load(Ordering::Relaxed) {
             self.finish();
         }
+        self.inner.release(self.id);
+        let mut credit = 0;
+        {
+            let mut state = match self.buffer.lock() {
+                Ok(state) => state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            credit += state.buffer.drain(..).map(|msg| msg.credit).sum::<usize>();
+            state.at = 0;
+        }
+        if let Some(replies) = self.replies.take() {
+            while let Some(msg) = replies.try_pop() {
+                credit += msg.credit;
+            }
+        }
+        self.inner.defer_credit(credit);
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        let mut credit = 0;
+        while let Some(msg) = self.queue.try_pop() {
+            credit += msg.credit;
+        }
+        self.inner.defer_credit(credit);
     }
 }
 
@@ -2000,6 +2057,7 @@ impl Flow {
 pub(crate) struct UdpFlow {
     writer: Mutex<StreamWriter>,
     closed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl UdpFlow {
@@ -2018,11 +2076,13 @@ impl UdpFlow {
     }
 
     pub(crate) fn close(self) {
+        self.stopped.store(true, Ordering::Relaxed);
         let writer = match self.writer.into_inner() {
             Ok(writer) => writer,
             Err(poisoned) => poisoned.into_inner(),
         };
         writer.finish();
+        writer.inner.release(writer.id);
     }
 }
 
@@ -2090,17 +2150,19 @@ impl Pool {
     }
 
     pub(crate) fn dial(&self, target: &Destination) -> Option<Flow> {
-        let mut sessions = match self.sessions.lock() {
-            Ok(sessions) => sessions,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        sessions.retain(|session| !session.dead());
-        for session in sessions.iter() {
-            if stream_count(session) >= self.cap {
-                continue;
-            }
-            if let Some(flow) = open_on(session, target) {
-                return Some(flow);
+        {
+            let mut sessions = match self.sessions.lock() {
+                Ok(sessions) => sessions,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            sessions.retain(|session| !session.dead());
+            for session in sessions.iter() {
+                if stream_count(session) >= self.cap {
+                    continue;
+                }
+                if let Some(flow) = open_on(session, target) {
+                    return Some(flow);
+                }
             }
         }
         let uplink = (self.open)()?;
@@ -2115,22 +2177,29 @@ impl Pool {
             session.session.finish();
             return None;
         };
-        sessions.push(session.session);
-        Some(flow)
-    }
-
-    pub(crate) fn dial_udp(&self, target: &Destination, deliver: &Deliver) -> Option<UdpFlow> {
         let mut sessions = match self.sessions.lock() {
             Ok(sessions) => sessions,
             Err(poisoned) => poisoned.into_inner(),
         };
         sessions.retain(|session| !session.dead());
-        for session in sessions.iter() {
-            if stream_count(session) >= self.cap {
-                continue;
-            }
-            if let Some(flow) = open_udp_on(session, target, deliver) {
-                return Some(flow);
+        sessions.push(session.session);
+        Some(flow)
+    }
+
+    pub(crate) fn dial_udp(&self, target: &Destination, deliver: &Deliver) -> Option<UdpFlow> {
+        {
+            let mut sessions = match self.sessions.lock() {
+                Ok(sessions) => sessions,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            sessions.retain(|session| !session.dead());
+            for session in sessions.iter() {
+                if stream_count(session) >= self.cap {
+                    continue;
+                }
+                if let Some(flow) = open_udp_on(session, target, deliver) {
+                    return Some(flow);
+                }
             }
         }
         let uplink = (self.open)()?;
@@ -2145,6 +2214,11 @@ impl Pool {
             session.session.finish();
             return None;
         };
+        let mut sessions = match self.sessions.lock() {
+            Ok(sessions) => sessions,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        sessions.retain(|session| !session.dead());
         sessions.push(session.session);
         Some(flow)
     }
@@ -2173,21 +2247,27 @@ fn open_udp_on(session: &Inner, target: &Destination, deliver: &Deliver) -> Opti
     }
     let writer = stream.writer();
     let closed = Arc::clone(&stream.closed);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let reader_stopped = Arc::clone(&stopped);
     let deliver = Arc::clone(deliver);
-    std::thread::spawn(move || read_udp_packets(stream, &deliver));
+    std::thread::spawn(move || read_udp_packets(stream, &deliver, &reader_stopped));
     Some(UdpFlow {
         writer: Mutex::new(writer),
         closed,
+        stopped,
     })
 }
 
-fn read_udp_packets(mut stream: Stream, deliver: &Deliver) {
+fn read_udp_packets(mut stream: Stream, deliver: &Deliver, stopped: &AtomicBool) {
     let mut status = [0u8; 1];
     if stream.read_exact(&mut status).is_err() || status[0] != 0 {
         return;
     }
     let mut data = Vec::new();
     loop {
+        if stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let mut head = [0u8; 2];
         if stream.read_exact(&mut head).is_err() {
             return;
@@ -2197,6 +2277,9 @@ fn read_udp_packets(mut stream: Stream, deliver: &Deliver) {
             data.resize(len, 0);
         }
         if len > 0 && stream.read_exact(&mut data[..len]).is_err() {
+            return;
+        }
+        if stopped.load(Ordering::Relaxed) {
             return;
         }
         deliver(&data[..len], None);
@@ -2287,6 +2370,7 @@ mod tests {
     use std::io::Read;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc::{Sender, channel};
+    use std::time::Duration;
 
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -2299,7 +2383,7 @@ mod tests {
     #[test]
     fn a_duplicate_stream_id_keeps_the_live_flow() {
         let session = idle_session(Protocol::Smux, None);
-        assert!(session.attach(2).is_some(), "the first SYN opens the flow");
+        let live = session.attach(2).expect("the first SYN opens the flow");
         assert!(
             session.attach(2).is_none(),
             "a second SYN for a live stream is refused"
@@ -2310,6 +2394,7 @@ mod tests {
                 .lock()
                 .is_ok_and(|sinks| sinks.contains_key(&2))
         );
+        drop(live);
     }
 
     #[test]
@@ -2354,6 +2439,128 @@ mod tests {
         assert!(
             session.dead(),
             "DATA beyond the advertised connection window closes the carrier"
+        );
+    }
+
+    #[test]
+    fn dropping_an_h2_stream_returns_its_queued_credit() {
+        let session = idle_session(Protocol::H2Mux, None);
+        let stream = session.attach(2).expect("stream");
+        let before = session.recv_window.state.lock().expect("window").value;
+        session.deliver_credit(2, b"xy", true, 2);
+        drop(stream);
+        let after = session.recv_window.state.lock().expect("window").value;
+        assert_eq!(
+            after, before,
+            "credit for a reply nobody read must return to the connection"
+        );
+    }
+
+    #[test]
+    fn dropping_h2_replies_returns_their_queued_credit() {
+        let session = idle_session(Protocol::H2Mux, None);
+        let mut stream = session.attach(2).expect("stream");
+        let replies = stream.take_replies().expect("replies");
+        let before = session.recv_window.state.lock().expect("window").value;
+        session.deliver_credit(2, b"xy", true, 2);
+        drop(stream);
+        drop(replies);
+        let after = session.recv_window.state.lock().expect("window").value;
+        assert_eq!(
+            after, before,
+            "the owner of a moved reply queue returns its credit when it drops"
+        );
+    }
+
+    #[test]
+    fn a_slow_carrier_open_does_not_hold_the_session_pool() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate_open = Arc::clone(&gate);
+        let entered_open = Arc::clone(&entered);
+        let calls_open = Arc::clone(&calls);
+        let pool = Pool::new(Protocol::Smux, false, 8, move || {
+            if calls_open.fetch_add(1, Ordering::SeqCst) == 0 {
+                *entered_open.0.lock().expect("entered") = true;
+                entered_open.1.notify_all();
+                let mut open = gate_open.0.lock().expect("gate");
+                while !*open {
+                    open = gate_open.1.wait(open).expect("gate");
+                }
+            }
+            let (client, server) = pair();
+            let read = server.try_clone().ok()?;
+            let write = server.try_clone().ok()?;
+            let close: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = client.shutdown(Shutdown::Both);
+            });
+            Some(Uplink {
+                read: Box::new(read),
+                write: Box::new(write),
+                close,
+            })
+        });
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let first = {
+            let pool = Arc::clone(&pool);
+            let target = target.clone();
+            std::thread::spawn(move || pool.dial(&target))
+        };
+        {
+            let mut seen = entered.0.lock().expect("entered");
+            while !*seen {
+                seen = entered.1.wait(seen).expect("entered");
+            }
+        }
+        let (done, waited) = channel();
+        let worker = std::thread::spawn({
+            let pool = Arc::clone(&pool);
+            move || {
+                let flow = pool.dial(&target);
+                let _ = done.send(flow.is_some());
+            }
+        });
+        let waited = waited.recv_timeout(Duration::from_secs(1));
+        {
+            let mut open = gate.0.lock().expect("gate");
+            *open = true;
+            gate.1.notify_all();
+        }
+        let _ = first.join().expect("first dial");
+        worker.join().expect("second dial");
+        assert_eq!(
+            waited,
+            Ok(true),
+            "a second dial must not wait behind an unrelated carrier open"
+        );
+    }
+
+    #[test]
+    fn a_smux_burst_waits_for_the_stream_instead_of_resetting_it() {
+        let session = idle_session(Protocol::Smux, None);
+        let mut stream = session.attach(2).expect("stream");
+        let reader = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => all.extend_from_slice(&buf[..n]),
+                }
+            }
+            all
+        });
+        let chunk = vec![7u8; 32 * 1024];
+        for _ in 0..3 {
+            session.deliver(2, &chunk, false);
+        }
+        session.deliver(2, &[], true);
+        let got = reader.join().expect("reader");
+        assert_eq!(
+            got.len(),
+            3 * 32 * 1024,
+            "a burst larger than the queue must wait for the reader, not reset the stream"
         );
     }
 
@@ -3140,7 +3347,7 @@ mod tests {
     }
 
     #[test]
-    fn an_overfull_stream_resets_without_waiting_for_the_carrier() {
+    fn a_closed_stream_resets_without_waiting_for_the_carrier() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (session, held) = held_session(Box::new(GateWriter {
@@ -3152,8 +3359,8 @@ mod tests {
         let deliver = Arc::clone(&session);
         let (done, waited) = channel();
         let worker = std::thread::spawn(move || {
-            deliver.deliver_credit(1, &vec![0u8; 64 * 1024], false, 0);
-            deliver.deliver_credit(1, b"x", false, 0);
+            deliver.deliver(1, b"", true);
+            deliver.deliver(1, b"", false);
             let _ = done.send(());
         });
         assert_eq!(
@@ -3177,7 +3384,7 @@ mod tests {
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the overfull stream sends its own Smux FIN after the gate opens"
+                "the closed stream sends its own Smux FIN after the gate opens"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -3355,6 +3562,26 @@ mod tests {
         inner
     }
 
+    /// Closing a UDP flow retires the reader's sink, so the reader is woken instead of left blocked
+    /// on a reply queue nobody will close.
+    #[test]
+    fn closing_a_udp_flow_wakes_its_reader() {
+        let session = idle_session(Protocol::Smux, None);
+        let target = Destination::Name("example.com".to_owned(), 443);
+        let deliver: Deliver = Arc::new(|_, _| {});
+        let flow = open_udp_on(&session, &target, &deliver).expect("flow");
+        assert_eq!(
+            session.sinks.lock().expect("sinks").len(),
+            1,
+            "the reader owns one sink"
+        );
+        flow.close();
+        assert!(
+            session.sinks.lock().expect("sinks").is_empty(),
+            "close must retire the sink so the reader returns"
+        );
+    }
+
     /// The two H2 window frames are built on the stack: a repeat credit costs no heap buffer.
     #[test]
     fn an_h2_credit_writes_from_the_stack() {
@@ -3435,8 +3662,9 @@ mod tests {
                     seen.extend_from_slice(data);
                 }
             });
-            let ((), counts) =
-                ferrox_core::alloc_count::measure(|| read_udp_packets(stream, &deliver));
+            let ((), counts) = ferrox_core::alloc_count::measure(|| {
+                read_udp_packets(stream, &deliver, &AtomicBool::new(false));
+            });
             let bytes = seen.lock().expect("seen").clone();
             (counts, bytes)
         };

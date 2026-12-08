@@ -589,6 +589,7 @@ struct Reader {
     raw: Vec<u8>,
     pending: Vec<u8>,
     at: usize,
+    peek_at: usize,
 }
 
 impl Reader {
@@ -605,6 +606,7 @@ impl Reader {
             raw: Vec::new(),
             pending: Vec::with_capacity(READ_CHUNK),
             at: 0,
+            peek_at: 0,
         }
     }
 
@@ -636,22 +638,26 @@ impl Reader {
         }
         let mut empty_fills = 0u32;
         loop {
-            if self.pending.len() > self.at {
-                let n = (self.pending.len() - self.at).min(buf.len());
-                buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+            if self.peek_at < self.pending.len() {
+                let n = (self.pending.len() - self.peek_at).min(buf.len());
+                buf[..n].copy_from_slice(&self.pending[self.peek_at..self.peek_at + n]);
+                self.peek_at += n;
                 return Ok(n);
             }
-            self.pending.clear();
-            self.at = 0;
+            let before = self.pending.len();
             if !self.fill(inner)? {
                 return Ok(0);
             }
-            empty_fills += 1;
-            if empty_fills > MAX_EMPTY_FILLS {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "sudoku: too many chunks without decodable bytes",
-                ));
+            if self.pending.len() == before {
+                empty_fills += 1;
+                if empty_fills > MAX_EMPTY_FILLS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "sudoku: too many chunks without decodable bytes",
+                    ));
+                }
+            } else {
+                empty_fills = 0;
             }
         }
     }
@@ -660,6 +666,7 @@ impl Reader {
         if self.pending.len() <= self.at {
             self.pending.clear();
             self.at = 0;
+            self.peek_at = 0;
             return None;
         }
         let n = (self.pending.len() - self.at).min(buf.len());
@@ -668,6 +675,9 @@ impl Reader {
         if self.at == self.pending.len() {
             self.pending.clear();
             self.at = 0;
+            self.peek_at = 0;
+        } else {
+            self.peek_at = self.at;
         }
         Some(n)
     }
@@ -1467,6 +1477,60 @@ mod tests {
             }
         }
         panic!("some byte value must decode to nothing in the default table");
+    }
+
+    #[test]
+    fn a_second_peek_reads_the_chunk_that_arrived_later() {
+        struct Split<'a> {
+            wire: &'a [u8],
+            at: usize,
+            boundary: usize,
+            calls: usize,
+        }
+        impl Read for Split<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                let end = if self.calls == 1 {
+                    self.boundary
+                } else {
+                    self.wire.len()
+                };
+                let take = (end - self.at).min(buf.len());
+                buf[..take].copy_from_slice(&self.wire[self.at..self.at + take]);
+                self.at += take;
+                Ok(take)
+            }
+        }
+
+        let config = stage("hunter2", "", &[]);
+        let request = b"GET / HTTP/1.1\r\n";
+        let host = b"Host: later.test\r\n";
+        let mut writer = config.open_write(MaskRole::Client);
+        let mut wire = Vec::new();
+        writer
+            .write(&mut wire, request)
+            .expect("encodes the request");
+        let boundary = wire.len();
+        writer.write(&mut wire, host).expect("encodes the host");
+        let mut reader = config.open_read(MaskRole::Server);
+        let mut source = Split {
+            wire: &wire,
+            at: 0,
+            boundary,
+            calls: 0,
+        };
+        let mut ahead = [0u8; 256];
+        let first = reader
+            .peek_from(&mut source, &mut ahead)
+            .expect("peeks the first chunk");
+        let second = reader
+            .peek_from(&mut source, &mut ahead[first..])
+            .expect("peeks the later chunk");
+        let peeked = &ahead[..first + second];
+        assert!(
+            peeked.windows(host.len()).any(|window| window == host),
+            "a peek must advance through bytes decoded after the first chunk"
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_LINE: usize = 64 * 1024;
 const MAX_SSE_EVENT: usize = 64 * 1024;
+const MAX_PUNCH_THREADS: usize = 64;
 
 fn read_line_bounded<R: BufRead>(reader: &mut R, line: &mut String, limit: usize) -> Option<bool> {
     line.clear();
@@ -356,7 +357,9 @@ impl Client {
         stream.flush().ok()?;
         let mut reader = BufReader::new(stream);
         let mut head = String::new();
-        reader.read_line(&mut head).ok()?;
+        if !read_line_bounded(&mut reader, &mut head, MAX_HTTP_LINE)? {
+            return None;
+        }
         let status = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
         if !(200..300).contains(&status) {
             return None;
@@ -364,7 +367,7 @@ impl Client {
         let mut chunked = false;
         loop {
             let mut line = String::new();
-            if reader.read_line(&mut line).ok()? == 0 {
+            if !read_line_bounded(&mut reader, &mut line, MAX_HTTP_LINE)? {
                 return None;
             }
             if line == "\r\n" || line == "\n" {
@@ -1276,13 +1279,28 @@ pub(crate) fn serve_registration(
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let current_locals = shared_locals
+            let cached = shared_locals
                 .lock()
                 .ok()
                 .map_or_else(|| locals.clone(), |guard| guard.clone());
+            let discovered =
+                stun_discover_via_state(&state, &sock, &config.stun_servers, config.family);
+            let mut current_locals = fresh_locals(discovered, cached);
+            if let Some(mapping) = config.port_mapping.filter(|mapping| mapping.enabled)
+                && let Some(external) =
+                    port_mapping_external(sock.local_addr().ok(), mapping.timeout, mapping.lifetime)
+                && !current_locals.contains(&external)
+            {
+                current_locals.push(external);
+                current_locals.sort_unstable();
+                current_locals.dedup();
+            }
             let expanded = realm::punch_candidates(&current_locals, &peer_addresses, config.family);
-            if expanded.is_empty() {
+            if expanded.is_empty() || punches.len() >= MAX_PUNCH_THREADS {
                 continue;
+            }
+            if let Ok(mut guard) = shared_locals.lock() {
+                guard.clone_from(&current_locals);
             }
             let _ = events_client.connect_response(
                 &config.id,
@@ -1297,7 +1315,7 @@ pub(crate) fn serve_registration(
             let punch_state = std::sync::Arc::clone(&state);
             let punch_sock = std::sync::Arc::clone(&sock);
             let punch_stop = std::sync::Arc::clone(&stop);
-            punches.push(std::thread::spawn(move || {
+            if let Ok(handle) = std::thread::Builder::new().spawn(move || {
                 let _ = punch_via_state(
                     &punch_state,
                     &punch_sock,
@@ -1305,7 +1323,9 @@ pub(crate) fn serve_registration(
                     &expanded,
                     Some(&punch_stop),
                 );
-            }));
+            }) {
+                punches.push(handle);
+            }
         }
         punches.retain(|handle| !handle.is_finished());
         state.clear_events();
@@ -1396,6 +1416,15 @@ fn heartbeat_loop(
             guard.clone_from(&next);
         }
     }
+}
+
+/// The locals a punch announces: a fresh discovery wins over the cached set, because a NAT rebind
+/// between heartbeats would otherwise advertise an address no longer reachable.
+fn fresh_locals(discovered: Option<Vec<SocketAddr>>, cached: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut locals = discovered.unwrap_or(cached);
+    locals.sort_unstable();
+    locals.dedup();
+    locals
 }
 
 /// Ask the local gateway for a UDP mapping of `local` and read its external address back: SSDP
@@ -1975,6 +2004,49 @@ mod tests {
             counts.allocs, 0,
             "a foreign packet allocated a pending-punch copy"
         );
+    }
+
+    #[test]
+    fn a_punch_uses_fresh_locals_over_the_cached_set() {
+        let cached = vec!["192.0.2.1:1".parse().expect("cached")];
+        let fresh = vec!["198.51.100.1:1".parse().expect("fresh")];
+        assert_eq!(
+            fresh_locals(Some(fresh.clone()), cached.clone()),
+            fresh,
+            "a rebind between heartbeats must announce the new address"
+        );
+        assert_eq!(
+            fresh_locals(None, cached.clone()),
+            cached,
+            "a failed discovery falls back to the last good set"
+        );
+    }
+
+    /// The events head is read with the same ceiling as every other HTTP head: a status or header
+    /// line that never ends cannot grow the buffer without bound.
+    #[test]
+    fn an_unbounded_events_header_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut reply = b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec();
+            reply.extend(std::iter::repeat_n(b'a', MAX_HTTP_LINE + 1));
+            reply.extend_from_slice(b"\r\n\r\n");
+            let _ = stream.write_all(&reply);
+        });
+        let client = Client {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            token: String::new(),
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(
+            client.open_events("slot", "", stop, |_| true).is_none(),
+            "a header line over the ceiling ends the open"
+        );
+        server.join().expect("joins");
     }
 
     #[test]

@@ -793,6 +793,7 @@ struct UdpFlow {
     assocs: Assocs,
     last: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    generation: u64,
 }
 
 struct PendingUdp {
@@ -832,7 +833,7 @@ impl UdpFlow {
 impl UdpLane {
     /// A datagram that queued a payload is the only one whose sweep can start resolver work; the
     /// free-slot paths keep their own lane-wide resume.
-    fn resume_if(&mut self, session: u32, due: bool) -> Vec<(u32, String, u16)> {
+    fn resume_if(&mut self, session: u32, due: bool) -> Vec<(u32, String, u16, u64)> {
         if !due {
             return Vec::new();
         }
@@ -840,21 +841,23 @@ impl UdpLane {
         let Some(flow) = self.flows.get_mut(&session) else {
             return Vec::new();
         };
+        let generation = flow.generation;
         let mut spawn = Vec::new();
         for (host, port) in flow.assocs.start_waiting(room) {
-            spawn.push((session, host, port));
+            spawn.push((session, host, port, generation));
         }
         spawn
     }
 
-    fn start_waiting(&mut self, room: usize) -> Vec<(u32, String, u16)> {
+    fn start_waiting(&mut self, room: usize) -> Vec<(u32, String, u16, u64)> {
         let mut spawn = Vec::new();
         for (session, flow) in &mut self.flows {
             if spawn.len() >= room {
                 break;
             }
+            let generation = flow.generation;
             for (host, port) in flow.assocs.start_waiting(room - spawn.len()) {
-                spawn.push((*session, host, port));
+                spawn.push((*session, host, port, generation));
             }
         }
         spawn
@@ -920,6 +923,7 @@ struct Inbound {
     udp: Arc<Mutex<UdpLane>>,
     next_udp: u32,
     initial_dcid: Vec<u8>,
+    peer: SocketAddr,
 }
 
 /// Drop served/wake entries for streams no thread holds, so sequential churn on one connection cannot grow either map without bound.
@@ -1016,6 +1020,7 @@ fn open_udp(
     sock: &Arc<crate::quic::Datagram>,
     session: u32,
     peer: SocketAddr,
+    generation: u64,
 ) -> Option<UdpFlow> {
     let target = bind_target(peer)?;
     target.set_read_timeout(Some(UDP_POLL)).ok()?;
@@ -1035,6 +1040,7 @@ fn open_udp(
         assocs: Assocs::default(),
         last,
         stop,
+        generation,
     })
 }
 
@@ -1262,10 +1268,10 @@ fn relay_datagrams(
                 spawn = lane.resume_if(session, queued);
             }
             lane.resolving += spawn.len();
-            for (session, host, port) in spawn {
+            for (session, host, port, generation) in spawn {
                 std::thread::spawn({
                     let lane = Arc::clone(&lane_handle);
-                    move || resolve_dest(lane, session, host, port)
+                    move || resolve_dest(lane, session, host, port, generation)
                 });
             }
             continue;
@@ -1353,7 +1359,7 @@ fn resolve_pending(
         resume_lane(&lane);
         return;
     };
-    let Some(mut flow) = open_udp(&shared, &sock, session, peer) else {
+    let Some(mut flow) = open_udp(&shared, &sock, session, peer, token) else {
         if let Ok(mut lane) = lane.lock()
             && lane.pending.get(&session).is_some_and(|p| p.token == token)
         {
@@ -1402,10 +1408,10 @@ fn resolve_pending(
     let spawns = guard.start_waiting(room);
     guard.resolving += spawns.len();
     drop(guard);
-    for (session, host, port) in spawns {
+    for (session, host, port, generation) in spawns {
         std::thread::spawn({
             let lane = Arc::clone(&lane);
-            move || resolve_dest(lane, session, host, port)
+            move || resolve_dest(lane, session, host, port, generation)
         });
     }
 }
@@ -1419,16 +1425,22 @@ fn resume_lane(lane: &Arc<Mutex<UdpLane>>) {
     let spawn = guard.start_waiting(room);
     guard.resolving += spawn.len();
     drop(guard);
-    for (session, host, port) in spawn {
+    for (session, host, port, generation) in spawn {
         std::thread::spawn({
             let lane = Arc::clone(lane);
-            move || resolve_dest(lane, session, host, port)
+            move || resolve_dest(lane, session, host, port, generation)
         });
     }
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn resolve_dest(handle: Arc<Mutex<UdpLane>>, session: u32, host: String, port: u16) {
+fn resolve_dest(
+    handle: Arc<Mutex<UdpLane>>,
+    session: u32,
+    host: String,
+    port: u16,
+    generation: u64,
+) {
     let mut resolving = Resolving::new(Arc::clone(&handle));
     let peer = crate::proxy::resolve_bounded(&host, port, UDP_RESOLVE_BUDGET, |host, port| {
         (host, port)
@@ -1440,6 +1452,7 @@ fn resolve_dest(handle: Arc<Mutex<UdpLane>>, session: u32, host: String, port: u
         return;
     };
     if let Some(flow) = lane.flows.get_mut(&session)
+        && flow.generation == generation
         && let Some(at) = flow.assocs.find(&host, port)
     {
         flow.assocs.list[at].resolving = false;
@@ -1459,10 +1472,10 @@ fn resolve_dest(handle: Arc<Mutex<UdpLane>>, session: u32, host: String, port: u
     let spawn = lane.start_waiting(room);
     lane.resolving += spawn.len();
     drop(lane);
-    for (session, host, port) in spawn {
+    for (session, host, port, generation) in spawn {
         std::thread::spawn({
             let handle = Arc::clone(&handle);
-            move || resolve_dest(handle, session, host, port)
+            move || resolve_dest(handle, session, host, port, generation)
         });
     }
 }
@@ -1567,7 +1580,7 @@ struct Router<'a> {
     serve: &'a Serve,
     udp_idle: Duration,
     routes: HashMap<Vec<u8>, Inbound>,
-    by_initial_dcid: HashMap<Vec<u8>, Vec<u8>>,
+    by_initial_dcid: HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
 }
 
 impl Router<'_> {
@@ -1615,19 +1628,22 @@ impl Router<'_> {
             udp: Arc::new(Mutex::new(UdpLane::default())),
             next_udp: 1,
             initial_dcid: initial_dcid.to_vec(),
+            peer: from,
         };
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
-            forget_route(&mut self.by_initial_dcid, &key, &old.initial_dcid);
+            forget_route(&mut self.by_initial_dcid, &key, &old.initial_dcid, old.peer);
         }
         if !initial_dcid.is_empty() {
-            self.by_initial_dcid.insert(initial_dcid.to_vec(), key);
+            self.by_initial_dcid
+                .insert((initial_dcid.to_vec(), from), key);
         }
     }
 
-    /// The route a retransmitted Initial names, if one already carries it: its DCID is the key it arrives under.
-    fn initial_route(&self, dcid: &[u8]) -> Option<Vec<u8>> {
+    /// The route a retransmitted Initial names, if one already carries it: its DCID and the peer
+    /// that sent it are the key, so a second client cannot retransmit its way into this one.
+    fn initial_route(&self, dcid: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
         self.by_initial_dcid
-            .get(dcid)
+            .get(&(dcid.to_vec(), from))
             .filter(|key| self.routes.contains_key(key.as_slice()))
             .cloned()
     }
@@ -1733,7 +1749,7 @@ impl Router<'_> {
                 return true;
             };
             if conn.is_closed() {
-                forget_route(by_initial_dcid, key, &inbound.initial_dcid);
+                forget_route(by_initial_dcid, key, &inbound.initial_dcid, inbound.peer);
                 if let Ok(mut lane) = inbound.udp.lock() {
                     for flow in lane.flows.values() {
                         flow.stop.store(true, Ordering::Relaxed);
@@ -1924,13 +1940,18 @@ fn serve_socket(
 }
 
 /// Drop a route's reverse names when they still point at it, so a reaped lane leaves no stale lookup.
-fn forget_route(by_initial_dcid: &mut HashMap<Vec<u8>, Vec<u8>>, key: &[u8], initial_dcid: &[u8]) {
+fn forget_route(
+    by_initial_dcid: &mut HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
+    key: &[u8],
+    initial_dcid: &[u8],
+    peer: SocketAddr,
+) {
     if !initial_dcid.is_empty()
         && by_initial_dcid
-            .get(initial_dcid)
+            .get(&(initial_dcid.to_vec(), peer))
             .is_some_and(|held| held.as_slice() == key)
     {
-        by_initial_dcid.remove(initial_dcid);
+        by_initial_dcid.remove(&(initial_dcid.to_vec(), peer));
     }
 }
 
@@ -1957,7 +1978,7 @@ fn route_packet(
     if initial {
         if router.routes.contains_key(dcid) {
             router.drive(dcid, packet, from);
-        } else if let Some(key) = router.initial_route(dcid) {
+        } else if let Some(key) = router.initial_route(dcid, from) {
             router.drive(&key, packet, from);
         } else {
             router.accept(packet, from, template, dcid);
@@ -2356,6 +2377,7 @@ mod tests {
                 udp: Arc::new(Mutex::new(UdpLane::default())),
                 next_udp: 1,
                 initial_dcid: initial,
+                peer: "127.0.0.1:1".parse().expect("peer"),
             }
         };
         let first_key = vec![1u8; SCID_LEN];
@@ -2364,8 +2386,9 @@ mod tests {
         table.insert(first_key.clone(), make_inbound(1, vec![4u8; 8]));
         table.insert(second_key.clone(), make_inbound(2, vec![6u8; 8]));
         let mut by_original = HashMap::new();
-        by_original.insert(vec![4u8; 8], first_key.clone());
-        by_original.insert(vec![6u8; 8], second_key.clone());
+        let peer: SocketAddr = "127.0.0.1:1".parse().expect("peer");
+        by_original.insert((vec![4u8; 8], peer), first_key.clone());
+        by_original.insert((vec![6u8; 8], peer), second_key.clone());
         let auths: Vec<String> = Vec::new();
         let handler: Serve = Arc::new(|_, _, _| {});
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -2379,14 +2402,19 @@ mod tests {
             by_initial_dcid: by_original,
         };
         assert_eq!(
-            router.initial_route(&[9u8; 8]),
+            router.initial_route(&[9u8; 8], peer),
             None,
             "an unknown initial DCID cannot ride a matching client source CID"
         );
         assert_eq!(
-            router.initial_route(&[4u8; 8]),
+            router.initial_route(&[4u8; 8], peer),
             Some(first_key),
             "a retransmitted Initial still reaches its own route"
+        );
+        assert_eq!(
+            router.initial_route(&[4u8; 8], "203.0.113.1:1".parse().expect("other peer")),
+            None,
+            "the same initial DCID from another peer cannot ride this route"
         );
     }
 
@@ -2422,6 +2450,7 @@ mod tests {
                     assocs: Assocs::default(),
                     last: Arc::new(AtomicU64::new(stamp)),
                     stop: Arc::clone(&stop),
+                    generation: 0,
                 },
             );
             let auths: Vec<String> = Vec::new();
@@ -2441,6 +2470,7 @@ mod tests {
                     udp: Arc::new(Mutex::new(lane)),
                     next_udp: 2,
                     initial_dcid: vec![3u8; 8],
+                    peer,
                 },
             );
             let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -2736,6 +2766,7 @@ mod tests {
             assocs: Assocs::default(),
             last: Arc::new(AtomicU64::new(now_nanos())),
             stop: Arc::new(AtomicBool::new(false)),
+            generation: 0,
         };
         let old = now_nanos().saturating_sub(1_000_000_000);
         for index in 0..MAX_UDP_ASSOCIATIONS {
@@ -2769,6 +2800,7 @@ mod tests {
             assocs: Assocs::default(),
             last: Arc::new(AtomicU64::new(now_nanos())),
             stop: Arc::new(AtomicBool::new(false)),
+            generation: 0,
         };
         for index in 0..MAX_UDP_ASSOCIATIONS {
             let host = format!("held{index}.test");
@@ -2788,6 +2820,31 @@ mod tests {
         assert_eq!(flow.assocs.waiting, MAX_UDP_ASSOCIATIONS - 1);
     }
 
+    /// A resolver that started for one flow must not write its address into the flow that replaced
+    /// it under the same session id.
+    #[test]
+    fn a_stale_dns_result_does_not_land_on_a_new_flow_generation() {
+        let lane = Arc::new(Mutex::new(UdpLane::default()));
+        let target = UdpSocket::bind("127.0.0.1:0").expect("binds");
+        let mut flow = UdpFlow {
+            target: Arc::new(target),
+            assocs: Assocs::default(),
+            last: Arc::new(AtomicU64::new(now_nanos())),
+            stop: Arc::new(AtomicBool::new(false)),
+            generation: 7,
+        };
+        let at = flow.assocs.insert("127.0.0.1", 53, 0).expect("room");
+        flow.assocs.list[at].resolving = true;
+        lane.lock().expect("lane").flows.insert(1, flow);
+        resolve_dest(Arc::clone(&lane), 1, "127.0.0.1".to_owned(), 53, 8);
+        let lane = lane.lock().expect("lane");
+        let flow = lane.flows.get(&1).expect("flow");
+        assert!(
+            flow.assocs.list[0].dest.is_none(),
+            "a result from generation 8 must not land on generation 7"
+        );
+    }
+
     /// A datagram that queued no payload does not walk the waiting lists, and a queued one walks
     /// only its own flow.
     #[test]
@@ -2800,6 +2857,7 @@ mod tests {
                 assocs: Assocs::default(),
                 last: Arc::new(AtomicU64::new(now_nanos())),
                 stop: Arc::new(AtomicBool::new(false)),
+                generation: 0,
             };
             let at = flow.assocs.insert("queued.test", 53, 0).expect("room");
             flow.assocs.enqueue(at, &[1]);
@@ -2811,6 +2869,7 @@ mod tests {
         let spawn = lane.resume_if(0, true);
         assert_eq!(spawn.len(), 1, "only the sending flow's queue is started");
         assert_eq!(spawn[0].0, 0, "the spawn names the sending session");
+        assert_eq!(spawn[0].3, 0, "the spawn names the flow generation");
         let walked: usize = lane.flows.values().map(|flow| flow.assocs.waited).sum();
         assert_eq!(walked, 1, "a due sweep walks one flow, not every flow");
     }

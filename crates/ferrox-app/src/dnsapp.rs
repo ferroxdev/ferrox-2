@@ -1012,6 +1012,10 @@ impl Resolver {
         self.fake.as_ref().and_then(|fake| fake.domain_of(ip))
     }
 
+    pub(crate) fn in_fake_pool(&self, ip: IpAddr) -> bool {
+        self.fake.as_ref().is_some_and(|fake| fake.contains(ip))
+    }
+
     fn lookup_inner(self: &Arc<Self>, name: &str, fake_enabled: bool, force_local: bool) -> Lookup {
         let (v4, v6) = self.strategy.families();
         self.lookup_with(name, v4, v6, fake_enabled, force_local)
@@ -2439,6 +2443,12 @@ impl FakePools {
         }
         None
     }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.pools
+            .iter()
+            .any(|pool| pool.lock().is_ok_and(|pool| pool.contains(ip)))
+    }
 }
 
 /// One name the pool holds: the recency order is threaded through these slots, so a hit is two index writes instead of a walk of every held name, and the name is held once where the name map, the reverse map and the queue each kept a copy.
@@ -2530,6 +2540,20 @@ impl FakePool {
             Family::A => IpAddr::V4(Ipv4Addr::from(value as u32)),
             Family::Aaaa => IpAddr::V6(Ipv6Addr::from(value)),
         }
+    }
+
+    /// A reverse mapping is evicted with the name it belonged to, but an address it handed out
+    /// remains in the pool, so membership answers for every address in the CIDR.
+    fn contains(&self, ip: IpAddr) -> bool {
+        let value = match (self.family, ip) {
+            (Family::A, IpAddr::V4(ip)) => u128::from(u32::from(ip)),
+            (Family::Aaaa, IpAddr::V6(ip)) => u128::from(ip),
+            _ => return false,
+        };
+        let Some(span) = 1u128.checked_shl(self.rooms) else {
+            return true;
+        };
+        value >= self.base && value - self.base < span
     }
 
     /// Writes the name and its answer into the slot a freed one left behind, or appends one, and links it at the newest end: the name is one allocation, shared by the map's key and the slot rather than copied into three.

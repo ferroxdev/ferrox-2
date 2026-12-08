@@ -119,12 +119,18 @@ impl Sniffing {
             return (None, Vec::new());
         }
         let fake = match asked {
-            Destination::Address(address) => {
-                crate::dnsapp::installed().and_then(|resolver| resolver.domain_of(address.ip()))
-            }
+            Destination::Address(address) => crate::dnsapp::installed().and_then(|resolver| {
+                if let Some(domain) = resolver.domain_of(address.ip()) {
+                    Some((domain, true))
+                } else {
+                    resolver
+                        .in_fake_pool(address.ip())
+                        .then_some((String::new(), false))
+                }
+            }),
             Destination::Name(_, _) => None,
         };
-        if let Some(domain) = fake {
+        if let Some((domain, mapped_domain)) = fake {
             let mapped = self.result_for(asked, "fakedns", "fakedns", domain.clone(), true);
             if self.metadata_only {
                 return (Some(mapped), Vec::new());
@@ -136,6 +142,11 @@ impl Sniffing {
                 }
                 let (detected, attrs) = self.probe_tcp(asked, client, want_attrs, &mut buffer);
                 let found = detected.map_or(mapped, |found| {
+                    let domain = if mapped_domain {
+                        domain
+                    } else {
+                        found.domain.clone()
+                    };
                     self.result_for(asked, found.protocol, "fakedns", domain, true)
                 });
                 (Some(found), attrs)
@@ -226,8 +237,10 @@ impl Sniffing {
             return None;
         }
         if let Destination::Address(address) = asked
-            && let Some(domain) =
-                crate::dnsapp::installed().and_then(|resolver| resolver.domain_of(address.ip()))
+            && let Some(resolver) = crate::dnsapp::installed()
+            && let Some(domain) = resolver
+                .domain_of(address.ip())
+                .or_else(|| resolver.in_fake_pool(address.ip()).then_some(String::new()))
         {
             return Some(self.result(asked, "fakedns", domain, true));
         }
@@ -1083,6 +1096,46 @@ mod tests {
             (counts.allocs, counts.bytes),
             (base.allocs, base.bytes),
             "the sniff's cost does not follow the datagram's size, so the packet is not copied"
+        );
+    }
+
+    #[test]
+    fn an_unmapped_fake_pool_address_still_overrides_on_fakedns() {
+        let name = "sniff::tests::an_unmapped_fake_pool_address_still_overrides_on_fakedns";
+        if !crate::conn::in_a_quiet_process(name) {
+            return;
+        }
+        let root = crate::json::parse(
+            r#"{"dns":{"servers":["fakedns"],"queryStrategy":"UseIP4"},"fakeDns":{"ipPool":"198.18.0.0/15","poolSize":32768}}"#,
+        )
+        .expect("root");
+        crate::dnsapp::install(&root).expect("installs the pool");
+        let value = crate::json::parse(
+            r#"{"enabled":true,"destOverride":["fakedns+others"],"metadataOnly":false,"routeOnly":false}"#,
+        )
+        .expect("sniffing");
+        let sniffing = parse(Some(&value)).expect("parses").expect("configured");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let writer = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accepts");
+            std::io::Write::write_all(&mut peer, b"GET / HTTP/1.1\r\nHost: unmapped.test\r\n\r\n")
+                .expect("writes");
+        });
+        let client =
+            crate::conn::Connection::from(std::net::TcpStream::connect(address).expect("connects"));
+        let asked = Destination::Address("198.18.200.7:80".parse().expect("fake address"));
+        let (found, _) = sniffing.inspect(&asked, Network::Tcp, &client, false);
+        writer.join().expect("joins");
+        let found = found.expect("the probe recovers the name");
+        assert_eq!(found.domain, "unmapped.test");
+        assert!(
+            found.fake_ip,
+            "membership in the fake pool is what marks the address fake"
+        );
+        assert!(
+            found.override_destination,
+            "an evicted reverse mapping must not lose the fakedns override"
         );
     }
 

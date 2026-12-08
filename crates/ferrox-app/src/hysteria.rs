@@ -2555,10 +2555,11 @@ fn udp_reader(
     }
 }
 
-/// The one datagram flow a client association currently relays: the session id its datagrams carry (never reused on the connection, so a late server packet cannot misroute to a new flow) and the destination the socks front asked for, which is what a reply is re-wrapped with.
+/// The one datagram flow a client association currently relays: the session id its datagrams carry and the destination the socks front asked for, which is what a reply is re-wrapped with and checked against so a late packet for a retired destination cannot land on the new one.
 struct Association {
     session_id: u32,
     destination: SocketAddr,
+    address: String,
 }
 
 /// What the writer and the reader of one client association share: the flow now relayed, the reassembly its fragments feed, and the client address the lane is pinned to, stored once so neither path takes a lock to read it. Only the writer rotates a flow, and only after the connection lock is held, so the reader never relays against a half-applied change and a retired flow's late datagrams land on the floor rather than on the new association.
@@ -2581,7 +2582,7 @@ fn rotate(lane: &Lane, state: &mut LaneState, association: Association, source: 
     let _ = lane.source.set(source);
 }
 
-/// The client's UDP uplink over the hysteria carrier: read the relay socket, put every datagram on the connection's datagram lane, and let a companion thread drive the connection and carry replies back. One destination at a time — a change rotates the association, stamping a fresh session id that the connection has never used, over a connection of its own: the pool is a TCP instrument, its staleness caught by a flow's reply deadline a datagram send has no answer to, so a lane dials fresh and is live from the first packet. The relay's read timeout, `budgets::udp_idle()`, is already armed where the front was raised, so silence ends the loop and retires the association with its reader; a server that refused the lane in auth is answered in silence, as the references do. Salamander obfuscation, when the outbound names it, is already wrapped at the `quic::Datagram` seam by `connect`, so no byte of this path changes when the password is set.
+/// The client's UDP uplink over the hysteria carrier: read the relay socket, put every datagram on the connection's datagram lane, and let a companion thread drive the connection and carry replies back. One destination at a time — a change rotates the association's destination and address under the same session id: the server routes by the address field, and a reply is matched against both, so a late packet for the retired destination is dropped rather than relabelled. The relay's read timeout, `budgets::udp_idle()`, is already armed where the front was raised, so silence ends the loop and retires the association with its reader; a server that refused the lane in auth is answered in silence, as the references do. Salamander obfuscation, when the outbound names it, is already wrapped at the `quic::Datagram` seam by `connect`, so no byte of this path changes when the password is set.
 pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::IpAddr>) {
     let Some(session) = connect(dial) else {
         return;
@@ -2608,8 +2609,8 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     // One wire buffer and one packet buffer, kept at capacity across the association's life so a steady relay never reallocates. The fragment list is born in the loop because its messages borrow the message's own bytes.
     let mut wire = Vec::with_capacity(UDP_TARGET_BUF + 64);
     let mut packet = 0u16;
-    // Ids the lane stamps, taken in order and never reused on this connection, so a late reply to a retired flow cannot land on a new one.
-    let mut next_id = 1u32;
+    // One session id for the lane: the address names the destination, so a stale reply is dropped by the match in `take_reply`.
+    let session_id = 1u32;
     // The flow now relayed, cached off the rotation: the id it stamps, the destination compared per packet, and the string the wire's address field borrows — so no steady packet re-formats the address or takes the flow lock.
     let mut relayed: Option<(u32, SocketAddr, String)> = None;
     while let Ok((n, src)) = relay.recv_from(&mut buf) {
@@ -2634,8 +2635,6 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
             break;
         };
         if relayed.as_ref().is_none_or(|(_, held, _)| *held != dest) {
-            let id = next_id;
-            next_id += 1;
             let address = dest.to_string();
             let Ok(mut state) = lane.state.lock() else {
                 break;
@@ -2644,12 +2643,13 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
                 &lane,
                 &mut state,
                 Association {
-                    session_id: id,
+                    session_id,
                     destination: dest,
+                    address: address.clone(),
                 },
                 src,
             );
-            relayed = Some((id, dest, address));
+            relayed = Some((session_id, dest, address));
         }
         let Some((session_id, _, address)) = &relayed else {
             continue;
@@ -2693,7 +2693,7 @@ fn take_reply<'a>(
 ) -> Option<(SocketAddr, SocketAddr, &'a [u8])> {
     let mut state = lane.state.lock().ok()?;
     let association = state.flow.as_ref()?;
-    if message.session != association.session_id {
+    if message.session != association.session_id || message.address != association.address {
         return None;
     }
     let destination = association.destination;
@@ -5406,6 +5406,7 @@ mod tests {
             Association {
                 session_id: 7,
                 destination: "127.0.0.1:7001".parse().expect("addr"),
+                address: "a".to_owned(),
             },
             "127.0.0.1:5001".parse().expect("addr"),
         );
@@ -5433,12 +5434,14 @@ mod tests {
         let old = Association {
             session_id: 7,
             destination: "127.0.0.1:7001".parse().expect("addr"),
+            address: "a".to_owned(),
         };
         let source = "127.0.0.1:5001".parse().expect("addr");
         let lane = lane_with(
             Association {
                 session_id: 7,
                 destination: old.destination,
+                address: old.address.clone(),
             },
             source,
         );
@@ -5461,6 +5464,7 @@ mod tests {
             state.flow = Some(Association {
                 session_id: 8,
                 destination: "127.0.0.1:7002".parse().expect("addr"),
+                address: "a".to_owned(),
             });
             state.defrag = Defrag::new();
         }
@@ -5471,16 +5475,43 @@ mod tests {
     }
 
     #[test]
+    fn a_late_reply_for_a_retired_destination_is_dropped() {
+        let lane = lane_with(
+            Association {
+                session_id: 7,
+                destination: "127.0.0.1:7001".parse().expect("addr"),
+                address: "127.0.0.1:7001".to_owned(),
+            },
+            "127.0.0.1:5001".parse().expect("addr"),
+        );
+        let mut assembled = Vec::new();
+        let stale = UdpMessage {
+            session: 7,
+            packet: 0,
+            frag: 0,
+            frags: 1,
+            address: "127.0.0.1:7002",
+            payload: b"late",
+        };
+        assert!(
+            take_reply(&lane, &stale, &mut assembled, || {}).is_none(),
+            "the same session id must not carry another destination's reply"
+        );
+    }
+
+    #[test]
     fn a_reader_holds_the_flow_until_it_has_the_source() {
         let old = Association {
             session_id: 7,
             destination: "127.0.0.1:7001".parse().expect("addr"),
+            address: "a".to_owned(),
         };
         let source = "127.0.0.1:5001".parse().expect("addr");
         let lane = Arc::new(lane_with(
             Association {
                 session_id: 7,
                 destination: old.destination,
+                address: old.address.clone(),
             },
             source,
         ));
@@ -5527,6 +5558,7 @@ mod tests {
             Association {
                 session_id: 7,
                 destination: "127.0.0.1:7001".parse().expect("addr"),
+                address: "a".to_owned(),
             },
             source,
         ));
@@ -5553,6 +5585,7 @@ mod tests {
             Association {
                 session_id: 8,
                 destination,
+                address: "a".to_owned(),
             },
             source,
         );
@@ -5583,6 +5616,7 @@ mod tests {
             Association {
                 session_id: 7,
                 destination: "127.0.0.1:7001".parse().expect("addr"),
+                address: "a".to_owned(),
             },
             "127.0.0.1:5001".parse().expect("addr"),
         );
@@ -5600,6 +5634,7 @@ mod tests {
                 Association {
                     session_id: 8,
                     destination: "127.0.0.1:7002".parse().expect("addr"),
+                    address: "a".to_owned(),
                 },
                 "127.0.0.1:5002".parse().expect("addr"),
             );

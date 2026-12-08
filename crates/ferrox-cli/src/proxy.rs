@@ -58,6 +58,16 @@ pub fn preflight(list: &str, ports: Ports) -> Result<(), String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn arm_failure_message(rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => "system proxy: the arm did not stick; nothing was armed.".to_owned(),
+        Err(error) => format!(
+            "system proxy: the arm did not stick and cannot be rolled back ({error}); the proxy is still armed. Run 'ferrox-cli down' to retry."
+        ),
+    }
+}
+
 pub fn arm(paths: &Paths, list: &str, ports: Ports) -> Result<(), String> {
     #[cfg(not(windows))]
     let _ = paths;
@@ -242,11 +252,26 @@ pub fn clear(paths: &Paths) -> Result<(), String> {
         if !owned(paths)? {
             return Ok(());
         }
-        let _ = std::fs::remove_file(&paths.proxy_ports);
-        let _ = std::fs::remove_file(&paths.proxy_state);
-        let _ = std::fs::remove_file(&paths.proxy_owner);
-        Ok(())
+        retire(paths)
     }
+}
+
+/// Remove the files a restore leaves behind, reporting a snapshot that could not be retired so a
+/// clean restore is never printed over a file that is still on disk.
+fn retire(paths: &Paths) -> Result<(), String> {
+    for path in [&paths.proxy_ports, &paths.proxy_state, &paths.proxy_owner] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "system proxy: cannot remove {} ({error}); the snapshot was kept.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn armed_endpoint(paths: &Paths) -> Option<String> {
@@ -562,8 +587,8 @@ mod win {
         let cleared = delete(key, "AutoConfigURL");
         unsafe { RegCloseKey(key) };
         if !ok || !cleared || !notify() {
-            let _ = clear(paths);
-            return Err("system proxy: the arm did not stick; nothing was armed.".to_owned());
+            let rollback = clear(paths);
+            return Err(super::arm_failure_message(rollback));
         }
         let _ = write_private(
             &paths.proxy_ports,
@@ -589,9 +614,7 @@ mod win {
         let text = match read_trim_checked(&paths.proxy_state) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let _ = std::fs::remove_file(&paths.proxy_ports);
-                let _ = std::fs::remove_file(&paths.proxy_owner);
-                return Ok(());
+                return super::retire(paths);
             }
             Err(error) => {
                 return Err(format!(
@@ -618,10 +641,7 @@ mod win {
                     .to_owned(),
             );
         }
-        let _ = std::fs::remove_file(&paths.proxy_ports);
-        let _ = std::fs::remove_file(&paths.proxy_state);
-        let _ = std::fs::remove_file(&paths.proxy_owner);
-        Ok(())
+        super::retire(paths)
     }
 }
 
@@ -676,6 +696,19 @@ mod tests {
         let error = owned(&paths).expect_err("a missing registry cannot prove a lane is gone");
         assert!(error.contains("snapshot was kept"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_arm_failure_names_a_failed_rollback() {
+        let message = arm_failure_message(Err("cannot clear the registry".to_owned()));
+        assert!(
+            message.contains("cannot clear the registry"),
+            "the rollback error must reach the caller"
+        );
+        assert!(
+            message.contains("still armed"),
+            "the message must not claim nothing was armed when the proxy may remain on"
+        );
     }
 
     #[test]
@@ -778,6 +811,23 @@ mod tests {
         let dir = workspace("absent");
         let paths = Paths::with_dirs(dir.join("conf"), dir.join("state"), None);
         assert_eq!(owned(&paths), Ok(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_snapshot_that_cannot_be_removed_is_reported_not_cleared() {
+        let dir = workspace("retire-fails");
+        let paths = Paths::with_dirs(dir.join("conf"), dir.join("state"), None);
+        std::fs::create_dir_all(&paths.state_dir).expect("state");
+        std::fs::create_dir_all(&paths.proxy_state).expect("snapshot blocker");
+        crate::paths::write_private(&paths.proxy_owner, &owner_text(&paths)).expect("owner file");
+        let error = clear(&paths).expect_err("a directory cannot be removed as a snapshot");
+        assert!(error.contains("snapshot was kept"), "{error}");
+        assert!(
+            paths.proxy_owner.exists(),
+            "the owner must stay so a later clear can retry"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
