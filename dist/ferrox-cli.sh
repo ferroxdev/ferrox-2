@@ -1201,10 +1201,11 @@ load_lane_meta() {
 }
 
 foxy_outbound() {
-  python3 - "$EMAIL" "$PASSWORD" "$CODE" "$COUNTRY" "$CITY" "$CARRIER" "$FXA_USER_AGENT" "$UPSTREAM" "$TOKEN_FILE" "$EXCLUDE_DOMAINS" "$EXCLUDE_PORTS" <<'PY'
-import json, sys
+  FERROX_FOXY_PASSWORD="$PASSWORD" python3 - "$EMAIL" "" "$CODE" "$COUNTRY" "$CITY" "$CARRIER" "$FXA_USER_AGENT" "$UPSTREAM" "$TOKEN_FILE" "$EXCLUDE_DOMAINS" "$EXCLUDE_PORTS" <<'PY'
+import json, os, sys
 
-email, password, code, country, city, carrier, fxa_user_agent, upstream, token_file, domains, ports = sys.argv[1:12]
+email, _, code, country, city, carrier, fxa_user_agent, upstream, token_file, domains, ports = sys.argv[1:12]
+password = os.environ.get("FERROX_FOXY_PASSWORD", "")
 
 def split_domains(raw):
     names = []
@@ -1378,9 +1379,10 @@ PY
 # that were asked for; unsupported client fields are named as ignored by the lane.
 psiphon_outbound() {
   local state="${PSIPHON_DIR:-${AETHER_PSIPHON_DIR:-$CONF_DIR/psiphon${INSTANCE:+-$INSTANCE}}}"
+  FERROX_PSIPHON_PASS="$PSIPHON_PASS" FERROX_PSIPHON_EXCHANGE_KEY="$PSIPHON_EXCHANGE_KEY" \
   python3 - "$PSIPHON_BIN" "$state" "$PSIPHON_LISTEN" "$PSIPHON_HTTP" "$PSIPHON_REGION" \
     "$PSIPHON_SHAPE" "$PSIPHON_READY" "$PSIPHON_BASE" "$PSIPHON_ENTRIES" "$UPSTREAM" \
-    "$PSIPHON_SPLIT" "$PSIPHON_SPLIT_REGIONS" "$PSIPHON_USER" "$PSIPHON_PASS" \
+    "$PSIPHON_SPLIT" "$PSIPHON_SPLIT_REGIONS" "$PSIPHON_USER" "" \
     "$PSIPHON_POOL" "$PSIPHON_WORKERS" "$PSIPHON_AGGRESSIVE" "$PSIPHON_FEATURES" \
     "$PSIPHON_LATENCY" "$PSIPHON_CDN_PROFILE" "$PSIPHON_GEOIP" "$PSIPHON_REJECT_CENSORED" \
     "$PSIPHON_REJECT_COUNTRIES" "$PSIPHON_COMPARTMENT" "$PSIPHON_DISABLE_TIMEOUTS" \
@@ -1389,10 +1391,10 @@ psiphon_outbound() {
     "$PSIPHON_EMIT_BYTES" "$PSIPHON_CONDUIT_MODE" "$PSIPHON_CONDUIT_TIMEOUT" \
     "$PSIPHON_SHARE" "$PSIPHON_SERVER_LISTS" "$PSIPHON_OSL" "$PSIPHON_ENTRY_KEY" \
     "$PSIPHON_LIST_KEY" \
-    "$PSIPHON_EXCHANGE_KEY" "$PSIPHON_CDN_IPS" "$PSIPHON_CDN_SNI" "$PSIPHON_CDN_SETS" \
+    "" "$PSIPHON_CDN_IPS" "$PSIPHON_CDN_SNI" "$PSIPHON_CDN_SETS" \
     "$PSIPHON_UNSAFE_ALERTS" "$PSIPHON_LOCATION_PRECISION" "$PSIPHON_SHARE_PORT" \
     "$PSIPHON_SHARE_HTTP" <<'PY'
-import json, sys
+import json, os, sys
 
 (binary, state, listen, http, region, shape, ready, base, entries, upstream,
  split, split_regions, user, password, pool, workers, aggressive, features,
@@ -1401,6 +1403,8 @@ import json, sys
  additional_params, establish_timeout, emit_bytes, conduit_mode, conduit_timeout,
  share, server_lists, osl, entry_key, list_key, exchange_key, cdn_ips, cdn_sni,
  cdn_sets, unsafe_alerts, location_precision, share_port, share_http) = sys.argv[1:]
+password = os.environ.get("FERROX_PSIPHON_PASS", "")
+exchange_key = os.environ.get("FERROX_PSIPHON_EXCHANGE_KEY", "")
 settings = {"dataRootDirectory": state}
 if binary:
     settings["binary"] = binary
@@ -1840,9 +1844,11 @@ PY
 }
 
 trojan_outbound() {
-  python3 - "$TROJAN" "$PASSWORD" <<'PY'
-import json, sys
-hostport, password = sys.argv[1:3]
+  FERROX_TROJAN_PASSWORD="$PASSWORD" python3 - "$TROJAN" "" <<'PY'
+import json, os, sys
+
+hostport, _ = sys.argv[1:3]
+password = os.environ.get("FERROX_TROJAN_PASSWORD", "")
 host, _, port = hostport.rpartition(":")
 if not host or not port.isdigit():
     sys.exit("--trojan wants HOST:PORT and --password PW")
@@ -1856,9 +1862,10 @@ PY
 }
 
 ss_outbound() {
-  python3 - "$SS" "$SS_METHOD" "$PASSWORD" <<'PY'
-import json, sys
-hostport, method, password = sys.argv[1:4]
+  FERROX_SS_PASSWORD="$PASSWORD" python3 - "$SS" "$SS_METHOD" "" <<'PY'
+import json, os, sys
+hostport, method, _ = sys.argv[1:4]
+password = os.environ.get("FERROX_SS_PASSWORD", "")
 host, _, port = hostport.rpartition(":")
 if not host or not port.isdigit():
     sys.exit("--ss wants HOST:PORT, --method and --password")
