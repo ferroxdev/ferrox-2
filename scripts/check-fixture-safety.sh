@@ -49,11 +49,6 @@ CLIENT_DNS = {
     "vpn-client/android/app/src/main/java/dev/ferrox/client/vpn/FerroxVpnService.kt",
 }
 ROUTE_TESTS = {"vpn-client/android/app/src/test/java/dev/ferrox/client/vpn/RoutePlanTest.kt"}
-TRACE = {
-    "crates/ferrox-cli/src/probe.rs",
-    "vpn-client/crates/ferrox-client/src/service.rs",
-    "vpn-client/android/app/src/main/java/dev/ferrox/client/data/FerroxClient.kt",
-}
 def allowed(a, b, c, d, f):
     if f in ROUTE_TESTS:
         # Route-plan arithmetic asserts split prefixes, not connection targets.
@@ -97,9 +92,6 @@ def allowed(a, b, c, d, f):
     if (a == 188 and b == 114) or (a, b, c) == (172, 65, 251):
         # Cloudflare's other WARP edge ranges, also runtime scan data in warp_scan.rs.
         return f in SCAN
-    if (a, b, c, d) == (104, 16, 132, 229):
-        # The exit trace's Cloudflare anycast edge is runtime data, not a fixture.
-        return f in TRACE
     if (a, b, c, d) in (
         (23, 215, 0, 206), (23, 215, 0, 203), (23, 212, 250, 91),
         (23, 212, 250, 78), (23, 12, 147, 13), (23, 12, 147, 29),

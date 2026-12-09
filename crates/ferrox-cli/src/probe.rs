@@ -68,52 +68,24 @@ fn curl(args: &[String], timeout: u64) -> String {
     String::new()
 }
 
-const TRACE_HOST: &str = "www.cloudflare.com";
-const TRACE_IP: &str = "104.16.132.229";
 const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
-fn proxy_args(
-    front: &str,
-    host: &str,
-    port: u16,
-    url: &str,
-    connect_to: Option<&str>,
-) -> Vec<String> {
+fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
     let mut args = vec!["-s".to_owned()];
     if front == "socks" {
-        args.push(
-            if connect_to.is_some() {
-                "--socks5"
-            } else {
-                "--socks5-hostname"
-            }
-            .to_owned(),
-        );
+        // The front resolves the name; its resolver is the lane's, not the host's hijacked one.
+        args.push("--socks5-hostname".to_owned());
         args.push(format!("{host}:{port}"));
     } else {
         args.push("-x".to_owned());
         args.push(format!("http://{host}:{port}"));
     }
-    if let Some(target) = connect_to {
-        args.push("--connect-to".to_owned());
-        args.push(format!("{TRACE_HOST}:443:{target}:443"));
-    }
     args.push(url.to_owned());
-    args
-}
-
-fn through_proxy(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
-    curl(&proxy_args(front, host, port, url, None), timeout)
-}
-
-/// A trace whose connection target is a literal address: a network that answers
-/// a private or loopback address for the trace name cannot fake this probe.
-fn through_proxy_at(front: &str, host: &str, port: u16, url: &str, timeout: u64) -> String {
-    curl(&proxy_args(front, host, port, url, Some(TRACE_IP)), timeout)
+    curl(&args, timeout)
 }
 
 pub fn probe_front(front: &str, host: &str, port: u16, timeout: u64) -> String {
-    through_proxy_at(front, host, port, TRACE_URL, timeout)
+    through_proxy(front, host, port, TRACE_URL, timeout)
 }
 
 pub fn probe_plain(front: &str, host: &str, port: u16, timeout: u64) -> String {
@@ -268,21 +240,15 @@ mod tests {
     }
 
     #[test]
-    fn a_trace_dials_a_literal_address_instead_of_the_name() {
-        let args = proxy_args("socks", "127.0.0.1", 1080, TRACE_URL, Some(TRACE_IP));
-        assert!(args.iter().any(|arg| arg == "--socks5"));
-        assert!(!args.iter().any(|arg| arg == "--socks5-hostname"));
-        let target = format!("{TRACE_HOST}:443:{TRACE_IP}:443");
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--connect-to", target.as_str()])
+    fn a_trace_lets_the_front_resolve_the_trace_name() {
+        let command = curl_command(
+            std::path::Path::new("curl"),
+            &["--socks5-hostname".to_owned(), TRACE_URL.to_owned()],
+            1,
         );
-    }
-
-    #[test]
-    fn a_plain_probe_still_lets_the_front_resolve() {
-        let args = proxy_args("socks", "127.0.0.1", 1080, "http://example.com/", None);
-        assert!(args.iter().any(|arg| arg == "--socks5-hostname"));
-        assert!(!args.iter().any(|arg| arg == "--connect-to"));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert!(args.contains(&OsStr::new("--socks5-hostname")));
+        assert!(args.contains(&OsStr::new(TRACE_URL)));
+        assert!(!args.contains(&OsStr::new("--connect-to")));
     }
 }

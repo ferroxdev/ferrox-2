@@ -43,6 +43,8 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -1675,14 +1677,13 @@ class FerroxClient(context: Context) {
             val method = ByteArray(2)
             input.readFully(method)
             if (method[1].toInt() != 0) throw IOException("the front refused authentication")
-            // Dial the trace by literal address and keep the name in the Host
-            // header, so a hijacked resolver cannot make a working lane read
-            // as dead.
-            val traceIp = byteArrayOf(104, 16, 132.toByte(), 229.toByte())
+            // The front resolves the trace name with the lane's resolver; the
+            // probe then speaks TLS on 443, which Foxy and VeePN both carry.
+            val traceHost = "www.cloudflare.com"
             val connect = ByteArrayOutputStream()
-            connect.write(byteArrayOf(5, 1, 0, 1))
-            connect.write(traceIp)
-            connect.write(byteArrayOf(0, 80))
+            connect.write(byteArrayOf(5, 1, 0, 3, traceHost.length.toByte()))
+            connect.write(traceHost.toByteArray(Charsets.US_ASCII))
+            connect.write(byteArrayOf(1, 0xBB.toByte()))
             out.write(connect.toByteArray())
             out.flush()
             val head = ByteArray(4)
@@ -1697,15 +1698,24 @@ class FerroxClient(context: Context) {
                 else -> 0
             }
             input.readFully(ByteArray(addressBytes + 2))
-            out.write(
-                "GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\n\r\n"
+            val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                .createSocket(socket, traceHost, 443, true) as SSLSocket
+            tls.soTimeout = 30_000
+            val parameters = tls.sslParameters
+            parameters.endpointIdentificationAlgorithm = "HTTPS"
+            tls.sslParameters = parameters
+            tls.startHandshake()
+            val tlsOut = tls.outputStream
+            tlsOut.write(
+                "GET /cdn-cgi/trace HTTP/1.1\r\nHost: $traceHost\r\nConnection: close\r\n\r\n"
                     .toByteArray(Charsets.US_ASCII),
             )
-            out.flush()
+            tlsOut.flush()
             val body = ByteArrayOutputStream()
             val buffer = ByteArray(4096)
+            val tlsIn = tls.inputStream
             while (body.size() <= 16 * 1024) {
-                val read = input.read(buffer)
+                val read = tlsIn.read(buffer)
                 if (read < 0) break
                 body.write(buffer, 0, read)
             }
