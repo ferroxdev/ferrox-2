@@ -1860,49 +1860,110 @@ fn subscription_refuses_local(host: &str) -> bool {
             || host.to_ascii_lowercase().starts_with("0x"))
 }
 
+fn scheme_of(url: &str) -> &str {
+    url.split_once("://").map_or("", |(scheme, _)| scheme)
+}
+
+/// Resolve a redirect `Location` against the URL that carried it, without a `url`
+/// dependency: an absolute URL, a protocol-relative authority, an absolute path, a
+/// query-only reference, or a path relative to the base directory.
+fn redirect_url(base: &str, location: &str) -> Option<String> {
+    if location.contains("://") {
+        return Some(location.to_owned());
+    }
+    if location.is_empty() || location.starts_with('#') {
+        return None;
+    }
+    let scheme = scheme_of(base);
+    let (_, rest) = base.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let origin = &base[..scheme.len() + 3 + authority_end];
+    if let Some(rest) = location.strip_prefix("//") {
+        return Some(format!("{scheme}://{rest}"));
+    }
+    let path = &rest[authority_end..];
+    if location.starts_with('/') {
+        return Some(format!("{origin}{location}"));
+    }
+    if location.starts_with('?') {
+        let path_end = path.find(['?', '#']).unwrap_or(path.len());
+        return Some(format!("{origin}{}{location}", &path[..path_end]));
+    }
+    let base_path = path.split(['?', '#']).next().unwrap_or("");
+    let dir = if base_path.is_empty() {
+        "/"
+    } else {
+        &base_path[..base_path.rfind('/').map_or(0, |index| index + 1)]
+    };
+    Some(format!("{origin}{dir}{location}"))
+}
+
 fn fetch_subscription(subscription: &Subscription) -> Result<Vec<Profile>, String> {
     let label = url_label(&subscription.url);
-    let host = subscription_host(&subscription.url)?;
-    if subscription_refuses_local(&host) {
-        return Err(format!(
-            "{label}: refusing a subscription URL on a local address"
-        ));
-    }
-    let scrub = |error: String| {
-        if subscription.url.is_empty() {
+    let scrub = |error: String, url: &str| {
+        if url.is_empty() {
             error
         } else {
-            error.replace(&subscription.url, &label)
+            error.replace(url, &url_label(url))
         }
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(format!("ferrox-client/{}", env!("CARGO_PKG_VERSION")))
+        .max_redirects(0)
         .build()
         .into();
-    let mut response = agent
-        .get(&subscription.url)
-        .call()
-        .map_err(|error| scrub(format!("{label}: {error}")))?;
-    let mut body = String::new();
-    {
-        use std::io::Read as _;
-        response
-            .body_mut()
-            .as_reader()
-            .take(10 * 1024 * 1024 + 1)
-            .read_to_string(&mut body)
-            .map_err(|error| scrub(format!("{label}: {error}")))?;
+    let mut current = subscription.url.clone();
+    let mut secure = scheme_of(&current).eq_ignore_ascii_case("https");
+    // ureq would follow a public URL onto the loopback or LAN, so each hop is rechecked.
+    for _ in 0..=10 {
+        let host = subscription_host(&current)?;
+        if subscription_refuses_local(&host) {
+            return Err(format!(
+                "{label}: refusing a subscription URL on a local address"
+            ));
+        }
+        let mut response = agent
+            .get(&current)
+            .call()
+            .map_err(|error| scrub(format!("{label}: {error}"), &current))?;
+        if (300..400).contains(&response.status().as_u16()) {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| format!("{label}: redirect without a location"))?;
+            let next = redirect_url(&current, location.trim())
+                .ok_or_else(|| format!("{label}: cannot resolve a redirect"))?;
+            let next_secure = scheme_of(&next).eq_ignore_ascii_case("https");
+            if secure && !next_secure {
+                return Err(format!("{label}: refusing a redirect that drops https"));
+            }
+            current = next;
+            secure = next_secure;
+            continue;
+        }
+        let mut body = String::new();
+        {
+            use std::io::Read as _;
+            response
+                .body_mut()
+                .as_reader()
+                .take(10 * 1024 * 1024 + 1)
+                .read_to_string(&mut body)
+                .map_err(|error| scrub(format!("{label}: {error}"), &current))?;
+        }
+        if body.len() > 10 * 1024 * 1024 {
+            return Err(format!("{label}: subscription is too large"));
+        }
+        let format = if subscription.format == crate::model::SubscriptionFormat::V2ray {
+            import::detect_format(&body)
+        } else {
+            subscription.format
+        };
+        return import::parse_subscription(&body, format).map_err(|error: ImportError| error.0);
     }
-    if body.len() > 10 * 1024 * 1024 {
-        return Err(format!("{label}: subscription is too large"));
-    }
-    let format = if subscription.format == crate::model::SubscriptionFormat::V2ray {
-        import::detect_format(&body)
-    } else {
-        subscription.format
-    };
-    import::parse_subscription(&body, format).map_err(|error: ImportError| error.0)
+    Err(format!("{label}: too many redirects"))
 }
 
 #[cfg(test)]
@@ -1957,6 +2018,36 @@ mod tests {
                 assert!(subscription_refuses_local(host), "{host} was not refused");
             }
         }
+    }
+
+    #[test]
+    fn a_redirect_resolves_against_its_base() {
+        use super::redirect_url;
+        assert_eq!(
+            redirect_url("https://a.example/x/y", "https://b.example/z").as_deref(),
+            Some("https://b.example/z")
+        );
+        assert_eq!(
+            redirect_url("https://a.example/x/y", "//b.example/z").as_deref(),
+            Some("https://b.example/z")
+        );
+        assert_eq!(
+            redirect_url("https://a.example/x/y", "/z").as_deref(),
+            Some("https://a.example/z")
+        );
+        assert_eq!(
+            redirect_url("https://a.example/x/y", "z").as_deref(),
+            Some("https://a.example/x/z")
+        );
+        assert_eq!(
+            redirect_url("https://a.example/x/y?q=1", "?r=2").as_deref(),
+            Some("https://a.example/x/y?r=2")
+        );
+        assert_eq!(
+            redirect_url("https://a.example", "z").as_deref(),
+            Some("https://a.example/z")
+        );
+        assert_eq!(redirect_url("https://a.example/x", "#f"), None);
     }
 
     #[test]
