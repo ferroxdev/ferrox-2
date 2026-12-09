@@ -705,7 +705,13 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     #[cfg(test)]
     HANDSHAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let roots = dial.roots.as_deref().unwrap_or(&[]);
-    let (sock, mut peer, local) = crate::quic::udp_to_server(&dial.address, dial.port)?;
+    let (flow_source, flow_sockopts) = crate::proxy::flow_bind_settings();
+    let (sock, mut peer, local) = crate::quic::udp_to_server_with_source(
+        &dial.address,
+        dial.port,
+        flow_sockopts.as_deref(),
+        flow_source,
+    )?;
     if let Some(realm) = dial.config.realm.as_deref() {
         peer = crate::hysteria_realm::dial_peer(&sock, realm)?;
     }
@@ -778,7 +784,9 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
             (None, _) => crate::quic::Datagram::plain(sock),
         },
     };
-    let sock = gso(sock, dial.config.quic.as_ref());
+    let sock = gso(sock, dial.config.quic.as_ref())
+        .with_options(flow_sockopts.clone())
+        .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
     let keep_alive = dial
@@ -815,7 +823,7 @@ pub(crate) fn connect(dial: &Dial) -> Option<Session> {
     session.udp_supported = udp;
     session.cc_rx = advertised_cc_rx;
     session.rx_pacer =
-        (advertised_cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(advertised_cc_rx))));
+        (advertised_cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(advertised_cc_rx))));
     Some(session)
 }
 
@@ -877,7 +885,7 @@ impl Pacer {
     pub(crate) fn new(rate_bps: u64) -> Self {
         Self {
             rate: rate_bps as f64,
-            tokens: 262_144.0,
+            tokens: (262_144.0f64).min(rate_bps as f64),
             last: Instant::now(),
         }
     }
@@ -926,6 +934,8 @@ pub(crate) struct Flow {
     drain: Option<Arc<RelayDrain>>,
     /// The advertised receive-rate bucket on a client dial's flow; `None` (unpaced) on server flows.
     pacer: Option<Arc<Mutex<Pacer>>>,
+    /// The peer-advertised send-rate bucket on a server flow; `None` (unpaced) on client flows.
+    write_pacer: Option<Arc<Mutex<Pacer>>>,
 }
 
 impl Flow {
@@ -937,6 +947,11 @@ impl Flow {
 
     pub(crate) fn with_wake(mut self, wake: Option<Arc<StreamWake>>) -> Self {
         self.wake = wake;
+        self
+    }
+
+    pub(crate) fn with_write_pacer(mut self, pacer: Option<Arc<Mutex<Pacer>>>) -> Self {
+        self.write_pacer = pacer;
         self
     }
 
@@ -961,7 +976,7 @@ impl Flow {
         self.session.cc_rx = session.cc_rx;
         self.session.rx_pacer.clone_from(&session.rx_pacer);
         self.pacer = session.rx_pacer.clone().or_else(|| {
-            (session.cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
+            (session.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
         });
         self
     }
@@ -1001,6 +1016,7 @@ impl Flow {
             meter: crate::stats::Meter::default(),
             drain: None,
             pacer: None,
+            write_pacer: None,
         }
     }
 
@@ -1197,6 +1213,47 @@ impl Write for Flow {
         if buf.is_empty() {
             return Ok(0);
         }
+        if let Some(pacer) = self.write_pacer.clone() {
+            // Pace in chunks the bucket can satisfy (its burst caps a single wait), committing only bytes the stream accepted; a partial accept returns what landed so the caller's write_all resumes the rest.
+            let mut total = 0usize;
+            while total < buf.len() {
+                let end = (total + 64 * 1024).min(buf.len());
+                let chunk = &buf[total..end];
+                loop {
+                    let deficit = {
+                        let mut bucket = pacer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        bucket.wait_for(Instant::now(), chunk.len())
+                    };
+                    match deficit {
+                        None => break,
+                        Some(deficit) => {
+                            let closed = self
+                                .session
+                                .shared
+                                .lock()
+                                .map_or(true, |conn| conn.is_closed());
+                            if closed {
+                                return if total > 0 { Ok(total) } else { Err(broken()) };
+                            }
+                            std::thread::sleep(deficit.min(STREAM_POLL));
+                        }
+                    }
+                }
+                let (_, written) =
+                    send_all_metered(&self.session, self.stream, chunk, false, Some(&self.meter));
+                pacer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .commit(written);
+                total += written;
+                if written < chunk.len() {
+                    break;
+                }
+            }
+            return if total > 0 { Ok(total) } else { Err(broken()) };
+        }
         let (_, written) =
             send_all_metered(&self.session, self.stream, buf, false, Some(&self.meter));
         if written > 0 {
@@ -1244,8 +1301,9 @@ fn open_flow_with_reply(
         meter: crate::stats::Meter::default(),
         drain: None,
         pacer: session.rx_pacer.clone().or_else(|| {
-            (session.cc_rx >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
+            (session.cc_rx > 0).then(|| Arc::new(Mutex::new(Pacer::new(session.cc_rx))))
         }),
+        write_pacer: None,
     })
 }
 
@@ -1740,6 +1798,7 @@ fn serve_stream(
     masq: &Masquerade,
     wake: Arc<StreamWake>,
     send_wake: Arc<StreamWake>,
+    pacer: Option<Arc<Mutex<Pacer>>>,
 ) {
     let mut head = Vec::with_capacity(8);
     let mut room = Unfilled::<64>::new();
@@ -1811,6 +1870,7 @@ fn serve_stream(
     if let Some(drain) = wake.drain.clone() {
         flow = flow.with_drain(drain);
     }
+    flow = flow.with_write_pacer(pacer);
     flow.wake = Some(wake);
     flow = flow.with_send_wake(send_wake);
     // The prefix stays in the buffer and the cursor steps over it, so no payload byte is moved.
@@ -2551,7 +2611,18 @@ fn wire_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// A datagram address as the wire spells it: a literal needs no resolver, and a hostname rides the installed resolver (bounded and cached), never a fresh system lookup per datagram.
+/// Names whose background resolution is already running, so a datagram flood to one fresh name spawns one resolver thread, not one per packet.
+static RESOLVING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn resolving() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    RESOLVING
+        .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A datagram address as the wire spells it: a literal needs no resolver, and a hostname rides the installed resolver (bounded and cached), never a fresh system lookup per datagram. A cache miss never resolves on the caller's thread (the router sweep): it drops this datagram and resolves in the background, so the client's retry lands on the populated cache.
 fn target_peer(address: &str) -> Option<SocketAddr> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Some(addr);
@@ -2562,7 +2633,20 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
     let port: u16 = port.parse().ok()?;
-    crate::proxy::resolve_endpoint(host, port)
+    if let Some(addrs) = crate::proxy::cached_lookup(host, port) {
+        return addrs.first().copied();
+    }
+    let key = format!("{host}:{port}");
+    if resolving().insert(key.clone()) {
+        let host = host.to_owned();
+        std::thread::spawn(move || {
+            if let Some(addr) = crate::proxy::resolve_endpoint(&host, port) {
+                crate::proxy::remember_lookup(&host, port, &[addr]);
+            }
+            resolving().remove(&key);
+        });
+    }
+    None
 }
 
 /// Bring one datagram association up over a target socket of either family, and hand a reader thread the same socket so its replies return over the lane. `None` when no socket can be raised, and the datagram is then dropped.
@@ -3203,8 +3287,7 @@ fn auth_exchange(
             (_, 0) => 0,
             (own, peer) => own.min(peer),
         };
-        inbound.peer_pacer =
-            (effective >= 65_536).then(|| Arc::new(Mutex::new(Pacer::new(effective))));
+        inbound.peer_pacer = (effective > 0).then(|| Arc::new(Mutex::new(Pacer::new(effective))));
         Some(Auth::Ok)
     } else {
         Some(Auth::Refused)
@@ -3392,6 +3475,7 @@ impl Router<'_> {
                 };
                 let thread_masq = Arc::clone(masq);
                 let thread_send = Arc::clone(&inbound.wakes.send);
+                let thread_pacer = inbound.peer_pacer.clone();
                 let local = *local;
                 streams.push(std::thread::spawn(move || {
                     let _slot = slot;
@@ -3405,6 +3489,7 @@ impl Router<'_> {
                         &thread_masq,
                         wake,
                         thread_send,
+                        thread_pacer,
                     );
                 }));
             }
@@ -3828,6 +3913,39 @@ mod tests {
             bucket.wait_for(later, 65_536),
             Some(deficit),
             "the delivered read was charged exactly once"
+        );
+    }
+
+    /// A low negotiated rate still arms a bucket whose burst scales to the rate: the second chunk waits about a second at 8 kB/s instead of sailing unpaced.
+    #[test]
+    fn a_low_rate_bucket_scales_its_burst_to_the_rate() {
+        let start = Instant::now();
+        let mut bucket = Pacer::new(8_000);
+        assert_eq!(
+            bucket.wait_for(start, 8_000),
+            None,
+            "one second of burst is free"
+        );
+        bucket.commit(8_000);
+        assert_eq!(
+            bucket.wait_for(start, 8_000),
+            Some(Duration::from_secs(1)),
+            "the next second-sized chunk waits a second"
+        );
+    }
+
+    /// A literal target peer passes through; a fresh name misses the cache and resolves in the background instead of stalling the sweep.
+    #[test]
+    fn a_cache_miss_target_peer_never_resolves_inline() {
+        assert_eq!(
+            target_peer("192.0.2.9:443"),
+            Some("192.0.2.9:443".parse().expect("addr"))
+        );
+        assert_eq!(target_peer("nonexistent.invalid:443"), None);
+        assert_eq!(
+            target_peer("nonexistent.invalid:443"),
+            None,
+            "an in-flight name stays a miss, spawned once"
         );
     }
 

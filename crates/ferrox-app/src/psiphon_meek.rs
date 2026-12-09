@@ -122,6 +122,14 @@ impl PaddingSender {
         self.consumed
     }
 
+    /// Re-derive the cipher under a renewed cookie, restarting the stream: the next request presents the new cookie, and the server derives its stream from it afresh.
+    fn rekey(&mut self, cookie: &str) -> Result<(), String> {
+        self.cipher = padding_cipher(&self.key, cookie, &self.direction)?;
+        cookie.clone_into(&mut self.cookie);
+        self.consumed = 0;
+        Ok(())
+    }
+
     /// Rebuild the cipher and fast-forward it to `consumed`, discarding the intervening keystream.
     fn restore(&mut self, consumed: u64) -> Result<(), String> {
         self.cipher = padding_cipher(&self.key, &self.cookie, &self.direction)?;
@@ -1478,20 +1486,19 @@ impl MeekHttp {
             self.open()?;
         }
         let poll = body.is_empty();
+        let raw_body = body;
         let mut sender = self.request_padding.take();
         let padded_on = sender.is_some();
         let result = (|| -> Result<usize, String> {
             // Snapshot before padding advances the cipher: a front-rejected attempt never reached the server, so restoring the snapshot resends the identical bytes without desyncing the pair.
             let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
+            let cookie_snapshot = self.cookie.as_ref().map(|(_, value)| value.clone());
             // Owned for the attempt (bounded by the sender's limit check) so a retry can restore the cipher while the identical bytes are resent.
-            let body_owned;
-            let body = match sender.as_mut() {
-                Some(sender) => {
-                    body_owned = sender.padded(body)?.to_vec();
-                    &body_owned
-                }
-                None => body,
+            let mut owned: Option<Vec<u8>> = match sender.as_mut() {
+                Some(sender) => Some(sender.padded(body)?.to_vec()),
+                None => None,
             };
+            let mut body = owned.as_deref().unwrap_or(raw_body);
             let mut sink = CountingWriter {
                 inner: sink,
                 written: 0,
@@ -1511,10 +1518,25 @@ impl MeekHttp {
                         if !retry {
                             return Err(failure.message);
                         }
-                        if let (Some(sender), Some(snapshot)) = (sender.as_mut(), cipher_snapshot)
-                            && sender.restore(snapshot).is_err()
-                        {
-                            return Err(failure.message);
+                        // A cookie renewed during the rejected attempt changes what the resend must be: rekey and re-pad from the raw body instead of restoring the old stream.
+                        let renewed = match (&self.cookie, &cookie_snapshot) {
+                            (Some((_, current)), Some(old)) if current != old => {
+                                Some(current.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(sender) = sender.as_mut() {
+                            if let Some(new_cookie) = &renewed {
+                                if sender.rekey(new_cookie).is_err() {
+                                    return Err(failure.message);
+                                }
+                                owned = Some(sender.padded(raw_body)?.to_vec());
+                                body = owned.as_deref().unwrap_or(&[]);
+                            } else if let Some(snapshot) = cipher_snapshot
+                                && sender.restore(snapshot).is_err()
+                            {
+                                return Err(failure.message);
+                            }
                         }
                         attempts += 1;
                         let backoff = Duration::from_millis(50 * u64::from(attempts));
@@ -1532,6 +1554,13 @@ impl MeekHttp {
             Ok(sink.written)
         })();
         self.request_padding = sender;
+        // Absorb during the exchange could not rekey the taken sender: if the cookie moved, rebuild its stream now so the next request pads under the cookie it presents.
+        if let (Some(sender), Some((_, current))) =
+            (self.request_padding.as_mut(), self.cookie.as_ref())
+            && sender.cookie != *current
+        {
+            let _ = sender.rekey(current);
+        }
         result
     }
 
@@ -2649,6 +2678,29 @@ mod tests {
             .expect("strips")
             .to_vec();
         assert_eq!(stripped, b"answer");
+    }
+
+    /// A sender rekeyed mid-session pads under the new cookie from a fresh stream, byte-identical to a sender built for that cookie.
+    #[test]
+    fn a_rekeyed_sender_pads_under_the_new_cookie() {
+        let config = PaddingConfig {
+            omit: 0.0,
+            min: 8,
+            max: 16,
+        };
+        let mut sender =
+            PaddingSender::new("key", "cookie0", b"requests", config, 1024).expect("sender");
+        let _first = sender.pad(b"first").expect("pads");
+        sender.rekey("renewed").expect("rekeys");
+        let wire = sender.pad(b"second").expect("pads");
+        let mut fresh =
+            PaddingSender::new("key", "renewed", b"requests", config, 1024).expect("sender");
+        assert_eq!(wire, fresh.pad(b"second").expect("pads"));
+        let mut receiver = PaddingReceiver::new("key", "renewed", b"requests").expect("receiver");
+        let mut sink = Vec::new();
+        receiver.feed(&wire, &mut sink).expect("feeds");
+        receiver.finish().expect("clean");
+        assert_eq!(sink, b"second");
     }
 
     /// An empty poll's padding never exceeds the connection's request limit, whatever the shaping range drew.

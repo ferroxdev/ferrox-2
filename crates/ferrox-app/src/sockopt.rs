@@ -868,7 +868,13 @@ impl SocketOptions {
                 })
                 .ok_or_else(|| format!("ech: resolve {host}: deadline exceeded"))?
             }
-            // No ECH deadline armed: the installed resolver is authoritative when one is configured (never the bare system resolver just because sockopts exist); with none installed, the system answer is bounded like every other lookup here.
+            // No ECH deadline armed: the installed resolver is authoritative when one is configured (never the bare system resolver just because sockopts exist); with none installed, the system answer is bounded like every other lookup here. A literal short-circuits before the resolver, so the resolver's own transport dialing a literal server never trips its reentrancy guard.
+            None if host.parse::<std::net::IpAddr>().is_ok() => {
+                vec![SocketAddr::new(
+                    host.parse::<std::net::IpAddr>().expect("just parsed"),
+                    port,
+                )]
+            }
             None => match crate::dnsapp::installed() {
                 Some(resolver) => resolver
                     .lookup_local(host)
@@ -1171,14 +1177,32 @@ pub(crate) fn resolve_datagram(
     host: &str,
     port: u16,
 ) -> Result<SocketAddr, String> {
-    match options {
-        Some(options) => options.resolve(host, port),
-        None => (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("ech: resolve {host}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("ech: {host} resolved to nothing")),
+    if let Some(options) = options {
+        return options.resolve(host, port);
     }
+    // No options: the installed resolver is authoritative when configured, and the system answer is budget-bounded either way (never a bare unbounded getaddrinfo on a session thread). A literal never enters the resolver at all, so a nested call from the resolver's own transport cannot fail on the reentrancy guard.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    if let Some(resolver) = crate::dnsapp::installed() {
+        return resolver
+            .lookup_local(host)
+            .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
+            .ok_or_else(|| format!("ech: {host} resolved to nothing"));
+    }
+    crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })
+    .and_then(|mut addrs| {
+        if addrs.is_empty() {
+            None
+        } else {
+            Some(addrs.remove(0))
+        }
+    })
+    .ok_or_else(|| format!("ech: {host} resolved to nothing"))
 }
 
 /// The same socket when the caller already resolved the endpoint.
@@ -1219,6 +1243,46 @@ pub(crate) fn datagram_at(
     Ok(UdpSocket::from(socket))
 }
 
+/// Resolve a config bind address inside the dial budget: a literal is itself, a name goes through the bounded resolver (installed first), never an unbounded startup `getaddrinfo`.
+fn resolve_bind_addrs(address: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let nothing = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{address} resolves to nothing"),
+        )
+    };
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return Err(nothing());
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port.parse().map_err(|_| nothing())?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if let Some(resolver) = crate::dnsapp::installed()
+        && let Some((ips, _)) = resolver.lookup_local(host)
+        && !ips.is_empty()
+    {
+        return Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
+    }
+    crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })
+    .filter(|addrs| !addrs.is_empty())
+    .ok_or_else(nothing)
+}
+
 /// Bind a carrier's datagram socket, options first: a device bind or a mark has to land before the
 /// bind that fixes the route, or the kernel picks the path the option was meant to replace.
 pub(crate) fn bind_datagram(
@@ -1226,7 +1290,7 @@ pub(crate) fn bind_datagram(
     address: &str,
 ) -> io::Result<UdpSocket> {
     let mut refused = None;
-    for addr in address.to_socket_addrs()? {
+    for addr in resolve_bind_addrs(address)? {
         match bind_datagram_at(options, addr) {
             Ok(sock) => return Ok(sock),
             Err(error) => refused = Some(error),
@@ -1322,11 +1386,8 @@ pub(crate) fn bind_tcp_address(
     v6_only: bool,
     mptcp: bool,
 ) -> io::Result<TcpListener> {
-    if !v6_only && !mptcp {
-        return TcpListener::bind(address);
-    }
     let mut refused = None;
-    for addr in address.to_socket_addrs()? {
+    for addr in resolve_bind_addrs(address)? {
         match bind_tcp(addr, v6_only, mptcp) {
             Ok(listener) => return Ok(listener),
             Err(error) => refused = Some(error),

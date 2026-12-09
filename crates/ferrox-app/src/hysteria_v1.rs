@@ -84,7 +84,13 @@ fn client_config(dial: &Dial, roots: &[Vec<u8>]) -> Option<quiche::Config> {
 #[allow(clippy::too_many_lines)]
 fn connect(dial: &Dial) -> Option<Session> {
     let roots = dial.roots.as_deref().unwrap_or(&[]);
-    let (sock, peer, local) = crate::quic::udp_to_server(&dial.address, dial.port)?;
+    let (flow_source, flow_sockopts) = crate::proxy::flow_bind_settings();
+    let (sock, peer, local) = crate::quic::udp_to_server_with_source(
+        &dial.address,
+        dial.port,
+        flow_sockopts.as_deref(),
+        flow_source,
+    )?;
     let cid = crate::quic::hysteria_client_cid(dial.config.quic.as_ref())?;
     let mut config = client_config(dial, roots)?;
     crate::quic::apply_lane_congestion(
@@ -133,7 +139,9 @@ fn connect(dial: &Dial) -> Option<Session> {
             Some(xplus) => crate::quic::Datagram::xplus(sock, xplus),
             None => crate::quic::Datagram::plain(sock),
         },
-    };
+    }
+    .with_options(flow_sockopts.clone())
+    .with_source(flow_source);
     let net = crate::quic::network_generation();
     crate::quic::drive_handshake(&mut conn, &sock, local)?;
     let keep_alive = dial
@@ -194,7 +202,7 @@ fn connect(dial: &Dial) -> Option<Session> {
     }
     // The server's send rate is this client's receive budget, paced exactly as the v2 lane paces its reads.
     session.cc_rx = server.send_bps;
-    session.rx_pacer = (server.send_bps >= 65_536)
+    session.rx_pacer = (server.send_bps > 0)
         .then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(server.send_bps))));
     Some(session)
 }
@@ -842,6 +850,16 @@ struct UdpFlow {
 struct PendingUdp {
     token: u64,
     assocs: Assocs,
+    /// When the resolution started: a stranded pending (resolver panic, poisoned lane lock) is reaped with the flows instead of holding its association slot forever.
+    stamp: u64,
+}
+
+impl UdpLane {
+    /// Drop pending resolutions older than the idle budget; a resolver completing afterwards finds no entry and stops its flow through the existing token checks.
+    fn reap_pending(&mut self, now: u64, idle_nanos: u64) {
+        self.pending
+            .retain(|_, pending| now.saturating_sub(pending.stamp) <= idle_nanos);
+    }
 }
 
 impl UdpFlow {
@@ -1384,7 +1402,11 @@ fn relay_datagrams(
                 *resolving += 1;
                 let mut assocs = Assocs::default();
                 let _ = assocs.insert(host, port, 0);
-                let inserted = vacant.insert(PendingUdp { token, assocs });
+                let inserted = vacant.insert(PendingUdp {
+                    token,
+                    assocs,
+                    stamp: now_nanos(),
+                });
                 let owned = host.to_owned();
                 std::thread::spawn({
                     let lane = Arc::clone(&lane_handle);
@@ -1597,7 +1619,7 @@ fn arm_peer_pacer(inbound: &mut Inbound, brutal_up: u64) {
         (own, peer) => own.min(peer),
     };
     let pacer =
-        (effective >= 65_536).then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(effective))));
+        (effective > 0).then(|| Arc::new(Mutex::new(crate::hysteria::Pacer::new(effective))));
     if let Ok(mut lane) = inbound.udp.lock() {
         lane.peer_pacer = pacer;
     }
@@ -1908,6 +1930,7 @@ impl Router<'_> {
             crate::quic::flush_egress(&mut conn, sock);
             inbound.send.bump();
             if let Ok(mut lane) = inbound.udp.lock() {
+                lane.reap_pending(now, idle_nanos);
                 lane.flows.retain(|_, flow| {
                     let idle = now.saturating_sub(flow.last.load(Ordering::Relaxed)) > idle_nanos;
                     if idle {
@@ -1935,6 +1958,7 @@ fn serve_tcp_or_udp(
     wake: &Arc<StreamWake>,
     send: &Arc<StreamWake>,
 ) {
+    let pacer = lane.lock().ok().and_then(|lane| lane.peer_pacer.clone());
     let mut flow = Flow::from_parts(
         Arc::clone(shared),
         Arc::clone(sock),
@@ -1945,6 +1969,7 @@ fn serve_tcp_or_udp(
         false,
     )
     .with_wake(Some(Arc::clone(wake)))
+    .with_write_pacer(pacer)
     .with_send_wake(Arc::clone(send));
     let deadline = Instant::now() + crate::quic::HANDSHAKE_TIMEOUT;
     let Some((udp, host, port)) = read_request(&mut flow, deadline) else {
@@ -2656,6 +2681,31 @@ mod tests {
         assert!(
             !reaps(Duration::from_secs(60), 6_000_000_000),
             "sixty seconds keeps it"
+        );
+    }
+
+    /// A stranded pending resolution is reaped with the flows: its association slot frees and a late resolver completion finds no entry.
+    #[test]
+    fn a_stranded_pending_resolution_is_reaped() {
+        let mut lane = UdpLane::default();
+        lane.pending.insert(
+            7,
+            PendingUdp {
+                token: 1,
+                assocs: Assocs::default(),
+                stamp: 0,
+            },
+        );
+        lane.reap_pending(1_000_000_000, 5_000_000_000);
+        assert_eq!(
+            lane.pending.len(),
+            1,
+            "a one-second-old pending survives a five-second budget"
+        );
+        lane.reap_pending(6_000_000_000, 5_000_000_000);
+        assert!(
+            lane.pending.is_empty(),
+            "a six-second-old pending is reaped"
         );
     }
 

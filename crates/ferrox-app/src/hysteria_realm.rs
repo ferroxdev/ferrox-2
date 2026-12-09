@@ -242,12 +242,24 @@ impl Client {
         read_timeout: Option<Duration>,
         on_connect: impl FnOnce(TcpStream) -> bool,
     ) -> Option<(DynStream, TcpStream)> {
-        let address: SocketAddr = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .or_else(|_| format!("{}:{}", self.host, self.port).to_socket_addrs())
-            .ok()?
-            .next()?;
-        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).ok()?;
+        let candidates = crate::proxy::resolve_bounded(
+            self.host.as_str(),
+            self.port,
+            crate::budgets::dial(),
+            |host, port| {
+                (host, port)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect)
+            },
+        )?;
+        let mut stream = None;
+        for address in candidates {
+            if let Ok(connected) = TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+                stream = Some(connected);
+                break;
+            }
+        }
+        let stream = stream?;
         let interrupt = stream.try_clone().ok()?;
         if !on_connect(stream.try_clone().ok()?) {
             return None;
@@ -1593,8 +1605,10 @@ fn reachable_client(client: std::net::IpAddr, host: &str, port: u16) -> Option<s
     } else {
         "[::]:0"
     };
+    // A gateway host from SSDP is never resolved here: probe only literal addresses, so a spoofed LOCATION cannot make this process query a stranger's name.
+    let ip: std::net::IpAddr = host.parse().ok()?;
     let probe = std::net::UdpSocket::bind(bind).ok()?;
-    probe.connect((host, port)).ok()?;
+    probe.connect(SocketAddr::new(ip, port)).ok()?;
     let ip = probe.local_addr().ok()?.ip();
     (!ip.is_unspecified()).then_some(ip)
 }
@@ -1741,7 +1755,9 @@ fn http_exchange(
     soap_action: Option<(&str, &str)>,
     body: Option<&[u8]>,
 ) -> Option<String> {
-    let address: SocketAddr = (host, port).to_socket_addrs().ok()?.next()?;
+    // UPnP control hosts are link-local literals: a name here arrived via SSDP and is refused before any resolve or dial.
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    let address = SocketAddr::new(ip, port);
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));

@@ -11531,7 +11531,7 @@ struct Resolved {
 
 static RESOLVED: Mutex<Option<HashMap<u16, HashMap<String, Resolved>>>> = Mutex::new(None);
 
-fn cached_lookup(host: &str, port: u16) -> Option<Arc<[SocketAddr]>> {
+pub(crate) fn cached_lookup(host: &str, port: u16) -> Option<Arc<[SocketAddr]>> {
     let mut cache = RESOLVED.lock().ok()?;
     let entries = cache.as_mut()?;
     let per_port = entries.get_mut(&port)?;
@@ -11566,7 +11566,7 @@ pub(crate) fn forget_lookup(host: &str, port: u16) {
     per_port.remove(host);
 }
 
-fn remember_lookup(host: &str, port: u16, addrs: &[SocketAddr]) -> Arc<[SocketAddr]> {
+pub(crate) fn remember_lookup(host: &str, port: u16, addrs: &[SocketAddr]) -> Arc<[SocketAddr]> {
     let stored: Arc<[SocketAddr]> = Arc::from(addrs);
     let Ok(mut cache) = RESOLVED.lock() else {
         return stored;
@@ -19956,12 +19956,34 @@ fn kcp_dial_session(
         return ferrox_core::kcp::dial(server, config.clone(), conv).ok();
     }
     let options = DIAL_SOCKOPTS.with(|cell| cell.borrow().clone());
+    // Rotation rebinds must re-apply this outbound's egress options; a dialer-proxy lane refuses rotation binds outright so a move can never plain-bind a direct socket past its shim.
+    let bind_hook: Option<ferrox_core::kcp::BindHook> = options.as_ref().map(|options| {
+        let options = Arc::clone(options);
+        Arc::new(
+            move |sock: &std::net::UdpSocket, dest: SocketAddr| -> std::io::Result<()> {
+                if options.dialer_proxy().is_some() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                let raw = socket2::Socket::from(sock.try_clone()?);
+                options.apply_to_datagram(&raw, dest)?;
+                crate::sockopt::apply_underlay(Some(options.as_ref()), &raw, dest, false)
+            },
+        ) as ferrox_core::kcp::BindHook
+    });
     let dialer = options
         .as_deref()
         .and_then(|options| options.dialer_proxy().map(|tag| (tag, options)));
     if let Some((tag, options)) = dialer {
         let (socket, stop) = dial_udp_through_proxy(server, tag, options)?;
-        return ferrox_core::kcp::dial_with(socket, server, config.clone(), conv, stop).ok();
+        return ferrox_core::kcp::dial_with_hook(
+            socket,
+            server,
+            config.clone(),
+            conv,
+            stop,
+            bind_hook,
+        )
+        .ok();
     }
     let source = flow_source().ok()?;
     if source.is_none() && options.is_none() {
@@ -19976,7 +19998,7 @@ fn kcp_dial_session(
     let socket = crate::sockopt::bind_datagram_at(options.as_deref(), bind).ok()?;
     socket.connect(server).ok()?;
     let stop = Arc::new(AtomicBool::new(false));
-    ferrox_core::kcp::dial_with(socket, server, config.clone(), conv, stop).ok()
+    ferrox_core::kcp::dial_with_hook(socket, server, config.clone(), conv, stop, bind_hook).ok()
 }
 
 fn dial_trojan_kcp(
@@ -37742,17 +37764,8 @@ fn dial_dns(target: &SocketAddr, tcp: bool) -> Option<DnsUpstream> {
         let _ = stream.set_read_timeout(Some(DNS_IDLE));
         Some(DnsUpstream::Tcp(stream))
     } else {
-        let bind_ip = if target.is_ipv6() {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        } else {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-        };
-        let Ok(socket) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)) else {
-            return None;
-        };
-        let Ok(()) = socket.connect(target) else {
-            return None;
-        };
+        // Same egress binding as the TCP sibling: flow source, socket options and TUN underlay all apply to the UDP lane.
+        let socket = flow_datagram(*target)?;
         let _ = socket.set_read_timeout(Some(DNS_IDLE));
         Some(DnsUpstream::Udp(socket))
     }

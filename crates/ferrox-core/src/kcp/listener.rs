@@ -365,6 +365,18 @@ pub fn dial_with(
     conv: u16,
     stop: Arc<AtomicBool>,
 ) -> io::Result<Arc<Connection>> {
+    dial_with_hook(sock, addr, config, conv, stop, None)
+}
+
+/// `dial_with` with a bind hook for hop rotations, so the carrier's egress options survive every move.
+pub fn dial_with_hook(
+    sock: UdpSocket,
+    addr: SocketAddr,
+    config: Config,
+    conv: u16,
+    stop: Arc<AtomicBool>,
+    bind_hook: Option<super::hop::BindHook>,
+) -> io::Result<Arc<Connection>> {
     if let Err(error) = config.validate_for(addr.is_ipv6()) {
         stop.store(true, Ordering::Relaxed);
         return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
@@ -387,13 +399,15 @@ pub fn dial_with(
         stop.store(true, Ordering::Relaxed);
     })?;
     let sock = match config.hop.as_ref() {
-        Some(spec) if hop_active(spec) => match Hop::adopt(spec.clone(), sock, addr) {
-            Ok(hop) => ClientSock::Hop(Arc::new(hop)),
-            Err(error) => {
-                stop.store(true, Ordering::Relaxed);
-                return Err(error);
+        Some(spec) if hop_active(spec) => {
+            match Hop::adopt_with(spec.clone(), sock, addr, bind_hook) {
+                Ok(hop) => ClientSock::Hop(Arc::new(hop)),
+                Err(error) => {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
             }
-        },
+        }
         _ => {
             arm_timeouts(&sock).inspect_err(|_| {
                 stop.store(true, Ordering::Relaxed);

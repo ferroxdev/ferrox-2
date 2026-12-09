@@ -2984,6 +2984,7 @@ impl Hopper {
         interval_ms: (u64, u64),
         bind: &'static str,
         first: &UdpSocket,
+        settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
     ) -> std::io::Result<Self> {
         ports.sort_unstable();
         ports.dedup();
@@ -2992,7 +2993,9 @@ impl Hopper {
         let port = ferrox_core::hysteria::pick_next(&ports, server.port(), entropy() as usize);
         let until = Instant::now()
             + Duration::from_millis(ferrox_core::hysteria::stay_ms(interval_ms, entropy()));
-        let (source, sockopts) = crate::proxy::flow_bind_settings();
+        let captured = crate::proxy::flow_bind_settings();
+        let source = settings.0.or(captured.0);
+        let sockopts = settings.1.or(captured.1);
         Ok(Self {
             server,
             ports,
@@ -3022,6 +3025,7 @@ impl Hopper {
         server: SocketAddr,
         spec: &ferrox_core::kcp::HopSpec,
         first: &UdpSocket,
+        settings: (Option<IpAddr>, Option<Arc<crate::sockopt::SocketOptions>>),
     ) -> std::io::Result<Self> {
         let mut ports = spec.remote_ports.clone();
         if ports.is_empty() {
@@ -3042,7 +3046,9 @@ impl Hopper {
         } else {
             server.port()
         };
-        let (source, sockopts) = crate::proxy::flow_bind_settings();
+        let captured = crate::proxy::flow_bind_settings();
+        let source = settings.0.or(captured.0);
+        let sockopts = settings.1.or(captured.1);
         if first
             .local_addr()
             .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6())
@@ -3867,7 +3873,12 @@ impl Datagram {
     ) -> std::io::Result<Self> {
         if spec.local || spec.remote || spec.remote_once {
             clear_gro(&self.sock);
-            self.hop = Some(Arc::new(Hopper::from_spec(server, spec, &self.sock)?));
+            self.hop = Some(Arc::new(Hopper::from_spec(
+                server,
+                spec,
+                &self.sock,
+                (self.fixed_source, self.options.clone()),
+            )?));
         }
         Ok(self)
     }
@@ -4037,7 +4048,14 @@ impl Datagram {
         window: ferrox_core::hysteria::Gecko,
     ) -> std::io::Result<Self> {
         clear_gro(first);
-        let hop = Arc::new(Hopper::open(server, ports, interval_ms, bind, first)?);
+        let hop = Arc::new(Hopper::open(
+            server,
+            ports,
+            interval_ms,
+            bind,
+            first,
+            (None, None),
+        )?);
         Ok(Self {
             sock: first.try_clone()?,
             relay: None,
@@ -4072,7 +4090,7 @@ impl Datagram {
         obfs: Option<Mask>,
     ) -> std::io::Result<Self> {
         clear_gro(first);
-        let hopper = Hopper::open(server, ports, interval_ms, bind, first)?;
+        let hopper = Hopper::open(server, ports, interval_ms, bind, first, (None, None))?;
         Ok(Self {
             sock: first.try_clone()?,
             relay: None,

@@ -426,7 +426,7 @@ impl UdpMessage<'_> {
         } else if self.payload.len() > MAX_UDP_PAYLOAD {
             return Err(RequestError::Invalid);
         }
-        if self.frags == 0 || (self.frags > 1 && self.frag >= self.frags) {
+        if self.frags == 0 || self.frag >= self.frags {
             return Err(RequestError::Invalid);
         }
         Ok(())
@@ -1855,6 +1855,22 @@ mod tests {
                 assert_eq!(bare, checked, "length {len}");
             }
         }
+    }
+
+    /// A lone fragment must name index zero: `frags == 1` with `frag > 0` is malformed wire input, not a whole datagram.
+    #[test]
+    fn a_lone_fragment_with_a_nonzero_index_is_invalid() {
+        let bad = UdpMessage {
+            session: 7,
+            packet: 42,
+            frag: 1,
+            frags: 1,
+            address: "edge.example:443",
+            payload: b"x",
+        };
+        assert_eq!(bad.validate(), Err(RequestError::Invalid));
+        let good = UdpMessage { frag: 0, ..bad };
+        assert_eq!(good.validate(), Ok(()));
     }
 
     /// The fragments' wire bytes, 512 runs of a 3000-byte payload split at 1200, folded through the

@@ -131,17 +131,46 @@ impl Drop for DoneGuard {
     }
 }
 
+/// Joiner threads detached by bounded shutdowns, reaped opportunistically on the next shutdown so a permanently parked writer cannot accumulate unbounded threads.
+static RETIRED: std::sync::OnceLock<Mutex<Vec<std::thread::JoinHandle<()>>>> =
+    std::sync::OnceLock::new();
+
+fn retired() -> std::sync::MutexGuard<'static, Vec<std::thread::JoinHandle<()>>> {
+    RETIRED
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl SinkWorker {
     fn shutdown(mut self) {
         // Bounded: a writer parked in a blocked write must not hold process exit or a sink swap hostage.
         let _ = self.tx.try_send(SinkMsg::Shutdown);
         if let Some(handle) = self.handle.take() {
+            let mut parked = retired();
+            let mut finished = Vec::new();
+            let mut still = Vec::new();
+            for joiner in parked.drain(..) {
+                if joiner.is_finished() {
+                    finished.push(joiner);
+                } else {
+                    still.push(joiner);
+                }
+            }
+            *parked = still;
+            drop(parked);
+            for joiner in finished {
+                let _ = joiner.join();
+            }
             let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
+            let joiner = std::thread::spawn(move || {
                 let _ = handle.join();
                 let _ = tx.send(());
             });
             let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            if !joiner.is_finished() {
+                retired().push(joiner);
+            }
         }
     }
 }
@@ -150,6 +179,9 @@ static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 
 /// A batch flushes mid-drain at this size, so a SIGKILL takes at most the queue, one capped batch and caller-held lines.
 const BATCH_CAP: usize = 8192;
+
+/// The most bytes one queued access line may carry, however large a caller-sized field was.
+const MAX_LINE: usize = 4096;
 
 /// Append one line, flushing at the cap so a flood cannot grow the in-memory batch without bound.
 fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, line: &str) {
@@ -209,6 +241,7 @@ fn spawn_writer(writer: Box<dyn Write + Send>) -> SinkWorker {
     let thread_done = std::sync::Arc::clone(&done);
     let handle = std::thread::Builder::new()
         .name("ferrox-accesslog".to_owned())
+        .stack_size(256 * 1024)
         .spawn(move || {
             let _done = DoneGuard(thread_done);
             let mut batch = String::new();
@@ -375,11 +408,17 @@ fn parse_mask(text: &str) -> Result<(u8, i64), String> {
 pub(crate) fn install(root: &Json) -> Result<Config, String> {
     let config = parse(root)?;
     let writer = open_access(config.access.as_deref())?;
-    let mut slot = sink_slot();
-    if let Some(old) = slot.take() {
+    // Take the old worker out under a short lock, then run its (bounded) shutdown with no guard held: records see an empty slot and drop promptly instead of convoying behind a parked writer.
+    let old = sink_slot().take();
+    if let Some(old) = old {
         old.shutdown();
     }
-    *slot = writer.map(spawn_writer);
+    {
+        let mut slot = sink_slot();
+        if slot.is_none() {
+            *slot = writer.map(spawn_writer);
+        }
+    }
     *lock() = Some(config.clone());
     Ok(config)
 }
@@ -392,16 +431,14 @@ pub(crate) fn restart() -> Result<(), String> {
         return Ok(());
     };
     let writer = open_access(config.access.as_deref())?;
-    let mut slot = sink_slot();
-    if slot.is_some() {
+    // Clone the sender under a short lock; the swap send and its bounded ack wait run with no guard held, so record() never convoys behind a parked writer.
+    let tx = {
+        let slot = sink_slot();
+        slot.as_ref().map(|worker| worker.tx.clone())
+    };
+    if let Some(tx) = tx {
         let (ack_tx, ack_rx) = mpsc::channel();
-        // Bounded swap: a writer parked in a blocked write must not hold the slot (and every record behind it) forever.
-        match slot
-            .as_ref()
-            .expect("checked above")
-            .tx
-            .try_send(SinkMsg::Swap(writer, ack_tx))
-        {
+        match tx.try_send(SinkMsg::Swap(writer, ack_tx)) {
             Ok(()) => {
                 let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
             }
@@ -413,14 +450,21 @@ pub(crate) fn restart() -> Result<(), String> {
                 let SinkMsg::Swap(next, _) = message else {
                     unreachable!("the swap send owns this message shape");
                 };
-                if let Some(old) = slot.take() {
+                let old = sink_slot().take();
+                if let Some(old) = old {
                     old.shutdown();
                 }
-                *slot = next.map(spawn_writer);
+                let mut slot = sink_slot();
+                if slot.is_none() {
+                    *slot = next.map(spawn_writer);
+                }
             }
         }
     } else {
-        *slot = writer.map(spawn_writer);
+        let mut slot = sink_slot();
+        if slot.is_none() {
+            *slot = writer.map(spawn_writer);
+        }
     }
     Ok(())
 }
@@ -494,6 +538,14 @@ pub(crate) fn record(
     if !email.is_empty() {
         line.push_str(" email: ");
         push_escaped(&mut line, email);
+    }
+    // One queued line is bounded however large a caller-sized field was: the channel's 64 lines plus the writer batch stay within a fixed multiple of this cap.
+    if line.len() > MAX_LINE - 1 {
+        let mut end = MAX_LINE - 1;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
     }
     line.push('\n');
     // Clone the sender under a short lock and send outside it: a slow sink stalls this flow's send, never every producer queued on the slot mutex. A dead writer clears the slot so later records short-circuit instead of formatting into a disconnected channel.
@@ -2095,6 +2147,93 @@ mod tests {
             "the dropped batch releases its capacity: {}",
             batch.capacity()
         );
+    }
+
+    /// A caller-sized field lands as exactly one bounded line, whatever its size.
+    #[test]
+    fn a_huge_field_lands_as_one_bounded_line() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-huge-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        install(&access_root(&path)).expect("access log installs");
+        let huge = format!("{}.example", "x".repeat(100_000));
+        record(
+            Some("192.0.2.10:1234".parse().expect("source")),
+            true,
+            &huge,
+            None,
+            "",
+            "",
+        );
+        flush();
+        let text = std::fs::read_to_string(&path).expect("reads the line");
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(text.lines().count(), 1, "one physical line: {text:.80}...");
+        assert!(text.len() <= 4096, "bounded at the cap: {}", text.len());
+        assert!(text.ends_with('\n'));
+    }
+
+    /// Installing over a parked writer completes (bounded shutdown) without the gate ever being released, and records during the window return promptly instead of convoying on the slot.
+    #[test]
+    fn install_over_a_parked_writer_does_not_block_records() {
+        let _guard = crate::stats::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "ferrox-access-reinstall-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        let other = std::env::temp_dir().join(format!(
+            "ferrox-access-reinstall2-{}-{}.log",
+            std::process::id(),
+            line!()
+        ));
+        install(&access_root(&path)).expect("access log installs");
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        {
+            let mut slot = sink_slot();
+            if let Some(old) = slot.take() {
+                old.shutdown();
+            }
+            *slot = Some(spawn_writer(Box::new(BlockingWriter {
+                gate: std::sync::Arc::clone(&gate),
+            })));
+        }
+        let source: SocketAddr = "192.0.2.10:1234".parse().expect("source");
+        // Park the writer: one record fills its flush.
+        record(Some(source), true, &"198.51.100.7:443", None, "", "");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (done_tx, done_rx) = mpsc::channel();
+        let root = access_root(&other);
+        std::thread::spawn(move || {
+            let _ = done_tx.send(install(&root).is_ok());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (rec_tx, rec_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            record(Some(source), true, &"198.51.100.7:443", None, "", "");
+            let _ = rec_tx.send(());
+        });
+        let recorded = rec_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        let installed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or(false);
+        {
+            let (lock, ready) = &*gate;
+            *lock.lock().expect("gate") = true;
+            ready.notify_all();
+        }
+        shutdown();
+        install(&crate::json::parse("{}").expect("parses")).expect("clears the sink");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&other);
+        assert!(recorded, "a record during reinstall returns promptly");
+        assert!(installed, "install over a parked writer completes bounded");
     }
 }
 

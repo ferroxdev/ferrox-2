@@ -207,29 +207,25 @@ pub(crate) mod android {
             .map(|pair| pair.split('=').next().unwrap_or(pair.as_str()))
             .collect();
         let mut merged: Vec<CString> = Vec::new();
-        // Snapshot the pointer array first: reading each string in place while another thread setenvs is a torn-read window.
-        let snapshot: Vec<*mut c_char> = unsafe {
-            let mut out = Vec::new();
+        // Copy each string the moment its pointer is read: a concurrent setenv racing this walk is POSIX UB regardless, and copying in the same step keeps the window at one read+copy instead of a full pointer-array linger.
+        unsafe {
             let mut index = 0;
             loop {
                 let ptr = *environ.add(index);
                 if ptr.is_null() {
                     break;
                 }
-                out.push(ptr);
+                let existing = std::ffi::CStr::from_ptr(ptr);
+                let owned = existing.to_string_lossy();
+                let name = owned.split('=').next().unwrap_or("");
+                if (drop_tun && name == "FERROX_TUN_FD") || keys.contains(&name) {
+                    index += 1;
+                    continue;
+                }
+                if let Ok(value) = CString::new(existing.to_bytes()) {
+                    merged.push(value);
+                }
                 index += 1;
-            }
-            out
-        };
-        for ptr in snapshot {
-            let existing = unsafe { std::ffi::CStr::from_ptr(ptr) };
-            let owned = existing.to_string_lossy();
-            let name = owned.split('=').next().unwrap_or("");
-            if (drop_tun && name == "FERROX_TUN_FD") || keys.contains(&name) {
-                continue;
-            }
-            if let Ok(value) = CString::new(existing.to_bytes()) {
-                merged.push(value);
             }
         }
         merged.extend(pure::c_strings(&overrides)?);
@@ -311,11 +307,23 @@ pub(crate) mod android {
                     .raw_os_error()
                     .unwrap_or(127);
                 let bytes = errno.to_ne_bytes();
-                let _ = libc::write(
-                    err_write,
-                    std::ptr::addr_of!(bytes).cast::<libc::c_void>(),
-                    bytes.len(),
-                );
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let n = libc::write(
+                        err_write,
+                        bytes[off..].as_ptr().cast::<libc::c_void>(),
+                        bytes.len() - off,
+                    );
+                    if n > 0 {
+                        off += n as usize;
+                    } else if n < 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                    {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
                 libc::_exit(127);
             }
         }
@@ -333,26 +341,73 @@ pub(crate) mod android {
             }
             return Err(-1);
         }
+        // Bounded verdict wait: poll in slices, reaping-checking between them, so a child wedged pre-exec cannot park this thread forever. Any bytes at all are a failure verdict (full errno or a torn partial write); EOF with none is exec success.
         let mut verdict = [0u8; 4];
         let mut got = 0usize;
+        let mut exec_failed = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
         while got < verdict.len() {
-            let read = unsafe {
-                libc::read(
-                    err_read,
-                    verdict[got..].as_mut_ptr().cast::<libc::c_void>(),
-                    verdict.len() - got,
-                )
+            let mut pfd = libc::pollfd {
+                fd: err_read,
+                events: libc::POLLIN,
+                revents: 0,
             };
-            if read > 0 {
-                got += read as usize;
-            } else if read == 0 {
+            let ready = unsafe { libc::poll(&raw mut pfd, 1, 100) };
+            if ready > 0 {
+                let read = unsafe {
+                    libc::read(
+                        err_read,
+                        verdict[got..].as_mut_ptr().cast::<libc::c_void>(),
+                        verdict.len() - got,
+                    )
+                };
+                if read > 0 {
+                    got += read as usize;
+                    continue;
+                }
+                if read == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+                continue;
+            }
+            if ready < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
                 break;
-            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            }
+            // Slice elapsed with no verdict yet: a finished child closed the write end, so one last read settles it without blocking.
+            if wait_pid(pid, false) != 0 {
+                loop {
+                    let read = unsafe {
+                        libc::read(
+                            err_read,
+                            verdict[got..].as_mut_ptr().cast::<libc::c_void>(),
+                            verdict.len() - got,
+                        )
+                    };
+                    if read > 0 {
+                        got += read as usize;
+                        if got == verdict.len() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                exec_failed = true;
                 break;
             }
         }
         unsafe { libc::close(err_read) };
-        if got == verdict.len() {
+        if exec_failed || got > 0 {
             let _ = wait_pid(pid, true);
             if capture {
                 unsafe { libc::close(read_fd) };
@@ -524,7 +579,12 @@ pub(crate) mod android {
         if success {
             match env.new_string(&text) {
                 Ok(value) => value.into_raw(),
-                Err(_) => std::ptr::null_mut(),
+                // An encode failure is not a spawn failure: throw so the caller never re-runs a command that already ran.
+                Err(_) => {
+                    let _ =
+                        env.throw_new("java/lang/Exception", "command result could not be encoded");
+                    std::ptr::null_mut()
+                }
             }
         } else {
             let _ = env.throw_new("java/lang/Exception", &text);
