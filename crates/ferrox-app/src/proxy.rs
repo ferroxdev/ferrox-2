@@ -2712,6 +2712,7 @@ pub(crate) fn dial_through_proxy(
         deadline,
         crate::reverse::loopback_pair,
         false,
+        false,
     )
 }
 
@@ -2730,6 +2731,7 @@ fn dial_through_proxy_stream(
         deadline,
         crate::reverse::stream_pair,
         cfg!(unix),
+        true,
     )
 }
 
@@ -2740,6 +2742,7 @@ fn dial_through_pipe(
     deadline: Option<Instant>,
     pair: fn() -> Option<(Connection, Connection)>,
     frame_peer: bool,
+    codec: bool,
 ) -> std::io::Result<Connection> {
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(std::io::Error::new(
@@ -2775,6 +2778,24 @@ fn dial_through_pipe(
             shared.strategies.get(tag).copied(),
         )
     };
+    if codec
+        && let Some(Outbound::ShadowTls(shadowtls)) = shared.outbound_ref(tag)
+        && shadowtls.can_stream()
+    {
+        let _deadline = ProbeDeadlineGuard::enter(deadline);
+        let _source = SendThroughGuard::enter(source);
+        let _sockopts = DialSockoptsGuard::enter(sockopts);
+        let _target = TargetStrategyGuard::enter(strategy);
+        let stream = shadowtls.dial_stream(&Destination::Address(target))?;
+        return Ok(if frame_peer {
+            Connection::Proxied {
+                inner: Box::new(stream),
+                peer: target,
+            }
+        } else {
+            stream
+        });
+    }
     let (client, server) =
         pair().ok_or_else(|| std::io::Error::other("dialerProxy: no loopback pipe"))?;
     let (client, server) = if frame_peer {
@@ -39853,6 +39874,11 @@ fn relay_handoff_with(
     let Ok(client_write) = client.try_clone() else {
         return;
     };
+    // A fused codec's reads block on a whole record, so a poll clock would cut one in half: drive it with a blocking copy.
+    if target_write.is_codec() || client_write.is_codec() {
+        relay_codec(client_read, target_write, target_read, client_write);
+        return;
+    }
     // Windows' readiness wakeup costs more than the copy: two blocking legs match the comparator and park in the kernel instead of polling.
     #[cfg(windows)]
     if answer.is_none()
@@ -40190,6 +40216,49 @@ fn poll_handoff(
     client_write: Connection,
 ) -> (RelayEnd, RelayEnd) {
     poll_copy::handoff(client_read, target_write, target_read, client_write)
+}
+
+/// A fused codec leg copies blocking, one thread each way, because a record cannot resume past a
+/// timed-out read: the plaintext goes straight through the codec, no lane and no poll clock.
+fn relay_codec(
+    client_read: Connection,
+    target_write: Connection,
+    target_read: Connection,
+    client_write: Connection,
+) {
+    for connection in [&client_read, &target_read, &target_write, &client_write] {
+        let _ = connection.set_read_timeout(None);
+        let _ = connection.set_write_timeout(None);
+    }
+    let close: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let flow = RelayFinish::new(false, close, None);
+    let first = Arc::clone(&flow);
+    let done = RelayPool::global().run(move || {
+        codec_copy(&client_read, &target_write);
+        first.mark_ended();
+        first.lane_done();
+    });
+    codec_copy(&target_read, &client_write);
+    flow.mark_ended();
+    flow.lane_done();
+    join(&done);
+}
+
+fn codec_copy(mut src: &Connection, mut dst: &Connection) {
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        match src.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if dst.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = dst.shutdown(Shutdown::Write);
 }
 
 /// The direct Windows relay moves a pooled window batch through one `WSARecv` and one `WSASend`.

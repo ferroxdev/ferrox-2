@@ -6,7 +6,7 @@ use crate::proxy::{self, Destination};
 use ferrox_core::tls::{RecordAlignment, TlsConfig, TlsProvider as _};
 use hmac::{KeyInit as _, Mac as _};
 use sha1::Sha1;
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -441,6 +441,57 @@ struct PostKeys {
     read: Hmac,
     write: Hmac,
     ignore: Option<Hmac>,
+}
+
+/// A plaintext stream over a ShadowTLS tunnel: reads decode a record and writes frame one, so a
+/// dialerProxy hop hands this straight to the relay instead of splitting the codec behind a pipe.
+/// Each direction owns its own lock, because the blocking relay drives the two from two threads.
+pub(crate) struct CodecStream {
+    reader: Mutex<Reader>,
+    writer: Mutex<Writer>,
+}
+
+impl std::fmt::Debug for CodecStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CodecStream")
+    }
+}
+
+impl CodecStream {
+    pub(crate) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read(buf)
+    }
+
+    pub(crate) fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        match bufs.iter_mut().find(|buf| !buf.is_empty()) {
+            Some(buf) => self.read(buf),
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(buf)
+    }
+
+    pub(crate) fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match bufs.iter().find(|buf| !buf.is_empty()) {
+            Some(buf) => self.write(buf),
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        self.writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flush()
+    }
 }
 
 /// Temporary latency probe: with `FERROX_HOP_TRACE` set, records the wall time attributed to each
@@ -1309,6 +1360,10 @@ impl ShadowTlsOut {
         proxy::resolve_outbound(&self.address, self.port)
     }
 
+    pub(crate) fn can_stream(&self) -> bool {
+        self.version != Version::V1
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn dial(self: &Arc<Self>, client: &Connection, _target: &Destination) {
         let Some(edge) = self.edge() else {
@@ -1426,6 +1481,87 @@ impl ShadowTlsOut {
             let _ = state.io.shutdown(std::net::Shutdown::Both);
             let _ = client.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// Establish the tunnel and return the plaintext stream a fused dialerProxy hands the relay,
+    /// so the codec runs on the relay's leg instead of behind a loopback pipe and a second stage.
+    pub(crate) fn dial_stream(self: &Arc<Self>, _target: &Destination) -> io::Result<Connection> {
+        if self.version == Version::V1 {
+            return Err(io::Error::other("shadowtls v1 has no framed stream"));
+        }
+        let edge = self
+            .edge()
+            .ok_or_else(|| io::Error::other("shadowtls: cannot resolve the edge"))?;
+        let raw = proxy::dial_or_report(&edge)
+            .ok_or_else(|| io::Error::other("shadowtls: the edge dial failed"))?;
+        let open_raw = raw
+            .try_clone()
+            .map_err(|error| io::Error::other(format!("shadowtls: {error}")))?;
+        let mut state = self.open(open_raw)?;
+        if self.version == Version::V3 && self.strict && !state.tls13 {
+            let _ = state.io.shutdown(std::net::Shutdown::Both);
+            return Err(io::Error::other(
+                "shadowtls outbound: strict mode needs TLS 1.3",
+            ));
+        }
+        let keys = if state.version == Version::V3 {
+            state.post_keys()?
+        } else {
+            PostKeys {
+                read: context(""),
+                write: context(""),
+                ignore: None,
+            }
+        };
+        let raw_read = state
+            .io
+            .try_clone()
+            .map_err(|error| io::Error::other(format!("shadowtls: {error}")))?;
+        let raw_write = state
+            .io
+            .try_clone()
+            .map_err(|error| io::Error::other(format!("shadowtls: {error}")))?;
+        let inner = state
+            .io
+            .try_clone()
+            .map_err(|error| io::Error::other(format!("shadowtls: {error}")))?;
+        let version = state.version;
+        let prefix = std::mem::take(&mut state.prefix);
+        let read_ignore = keys.ignore;
+        let (read_hash, write_hash) = if version == Version::V3 {
+            (Some(keys.read), Some(keys.write))
+        } else {
+            (None, None)
+        };
+        let v2_sum = state.v2_sum;
+        let reader = Reader {
+            io: Prefixed {
+                inner: raw_read,
+                prefix,
+                at: 0,
+            },
+            version,
+            read: read_hash,
+            ignore: read_ignore,
+            frame: Vec::new(),
+            at: 0,
+            pending_end: 0,
+            remaining: 0,
+        };
+        let writer = Writer {
+            io: raw_write,
+            version,
+            write: write_hash,
+            v2_sum,
+            scratch: Vec::new(),
+        };
+        Ok(Connection::Codec {
+            inner: Box::new(inner),
+            codec: Arc::new(CodecStream {
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+            }),
+        })
     }
 
     fn open(&self, raw: Connection) -> io::Result<TlsState> {
