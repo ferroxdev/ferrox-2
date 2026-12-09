@@ -3044,7 +3044,7 @@ fn send_datagram(conn: &mut QuicheConnection, stream: u64, packet: &[u8]) -> Emi
 }
 
 /// The outcome of handing the server's own fragment buffer to quiche. The packet comes back on a full queue so the loop can flush and retry it.
-enum Owned {
+enum OwnedSend {
     Queued,
     Full(Vec<u8>),
     TooLarge(Vec<u8>),
@@ -3056,9 +3056,9 @@ fn send_owned_datagram(
     stream: u64,
     packet: Vec<u8>,
     headroom: usize,
-) -> Owned {
+) -> OwnedSend {
     let Some(max) = conn.dgram_max_writable_len() else {
-        return Owned::Full(packet);
+        return OwnedSend::Full(packet);
     };
     let overhead = frames::quic_varint_len(stream / 4) + 1;
     let payload = packet.len().saturating_sub(headroom);
@@ -3067,15 +3067,15 @@ fn send_owned_datagram(
             .checked_sub(overhead)
             .and_then(|mtu| connectip::icmp_too_large(&packet[headroom..], mtu))
         else {
-            return Owned::Queued;
+            return OwnedSend::Queued;
         };
-        return Owned::TooLarge(icmp);
+        return OwnedSend::TooLarge(icmp);
     }
     // `headroom` is at least DATAGRAM_PREFIX_MAX, which no varint-and-context prefix exceeds, so the prefix lands in the reserved bytes before the packet.
     let (full, datagram) = frame_owned_datagram(stream, packet, headroom, overhead);
     match conn.dgram_send_buf(datagram) {
-        Err(quiche::Error::Done) => Owned::Full(full.to_vec()),
-        _ => Owned::Queued,
+        Err(quiche::Error::Done) => OwnedSend::Full(full.to_vec()),
+        _ => OwnedSend::Queued,
     }
 }
 
@@ -4280,8 +4280,8 @@ fn worker(
             loop {
                 match send_owned_datagram(&mut conn, stream, packet, connectip::DATAGRAM_PREFIX_MAX)
                 {
-                    Owned::Queued => break,
-                    Owned::TooLarge(icmp) => {
+                    OwnedSend::Queued => break,
+                    OwnedSend::TooLarge(icmp) => {
                         let _ = shared.packets.send(Packet {
                             peer: [0u8; 32],
                             bytes: icmp,
@@ -4289,12 +4289,12 @@ fn worker(
                         });
                         break;
                     }
-                    Owned::Full(again) if !flushed => {
+                    OwnedSend::Full(again) if !flushed => {
                         quic::flush_egress(&mut conn, &sock);
                         flushed = true;
                         packet = again;
                     }
-                    Owned::Full(again) => {
+                    OwnedSend::Full(again) => {
                         tunnel.unsent = Some(again);
                         break 'packets;
                     }
