@@ -15072,6 +15072,7 @@ mod tests {
             .filter_map(|server| server.meek.as_ref())
             .find(|meek| {
                 meek.dial == "23.215.0.206"
+                    && meek.sni == "a.akamaihd.net"
                     && meek
                         .verify_server_names
                         .iter()
