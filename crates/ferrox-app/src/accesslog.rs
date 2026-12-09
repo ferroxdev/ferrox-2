@@ -145,13 +145,15 @@ fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, lin
 
 fn flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
     if let Some(w) = writer.as_mut() {
-        while !batch.is_empty() {
-            match w.write(batch.as_bytes()) {
+        let mut written = 0usize;
+        while written < batch.len() {
+            match w.write(&batch.as_bytes()[written..]) {
                 Ok(0) | Err(_) => break,
-                Ok(written) => {
-                    batch.drain(..written);
-                }
+                Ok(count) => written += count,
             }
+        }
+        if written > 0 {
+            batch.drain(..written);
         }
         // A sink that never accepts again must not grow the batch without bound.
         if batch.len() > 1024 * 1024 {
@@ -1901,5 +1903,90 @@ mod math_order6_cost {
             source_fast(Some(source), 24, 48, 64),
             source_old(Some(source), 24, 48, 64)
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ChunkWriter {
+        chunk: usize,
+        written: Arc<AtomicUsize>,
+    }
+
+    impl std::io::Write for ChunkWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let count = self.chunk.min(buf.len());
+            self.written.fetch_add(count, Ordering::Relaxed);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn old_flush_batch(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String) {
+        if let Some(w) = writer.as_mut() {
+            while !batch.is_empty() {
+                match w.write(batch.as_bytes()) {
+                    Ok(0) | Err(_) => break,
+                    Ok(written) => {
+                        batch.drain(..written);
+                    }
+                }
+            }
+            if batch.len() > 1024 * 1024 {
+                batch.clear();
+            }
+            let _ = w.flush();
+        }
+    }
+
+    #[inline(never)]
+    fn flush_fast(batch: &str, chunk: usize, rounds: usize) -> usize {
+        let written = Arc::new(AtomicUsize::new(0));
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(ChunkWriter {
+            chunk,
+            written: Arc::clone(&written),
+        }));
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut current = batch.to_owned();
+            super::flush_batch(&mut writer, &mut current);
+            total = total.wrapping_add(current.len());
+        }
+        total.wrapping_add(written.load(Ordering::Relaxed))
+    }
+
+    #[inline(never)]
+    fn flush_old(batch: &str, chunk: usize, rounds: usize) -> usize {
+        let written = Arc::new(AtomicUsize::new(0));
+        let mut writer: Option<Box<dyn Write + Send>> = Some(Box::new(ChunkWriter {
+            chunk,
+            written: Arc::clone(&written),
+        }));
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            let mut current = batch.to_owned();
+            old_flush_batch(&mut writer, &mut current);
+            total = total.wrapping_add(current.len());
+        }
+        total.wrapping_add(written.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn the_access_batch_costs_one_drain() {
+        let batch = "line\n".repeat(4096);
+        for chunk in [1usize, 7, 64, 8192] {
+            assert_eq!(
+                flush_fast(&batch, chunk, 2),
+                flush_old(&batch, chunk, 2),
+                "chunk {chunk}"
+            );
+        }
     }
 }

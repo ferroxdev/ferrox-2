@@ -121,6 +121,14 @@ impl Server {
     }
 }
 
+fn lowercase_cow(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn local_name(name: &str) -> bool {
     !name.contains('.')
@@ -927,8 +935,11 @@ impl Resolver {
     pub(crate) fn hosts_ips(self: &Arc<Self>, name: &str) -> Option<Vec<IpAddr>> {
         let mut name = std::borrow::Cow::Borrowed(name.trim_end_matches('.'));
         for _ in 0..=5 {
-            let lower = name.to_ascii_lowercase();
-            match self.host_lookup(&name, &lower, true, true) {
+            let answer = {
+                let lower = lowercase_cow(&name);
+                self.host_lookup(&name, &lower, true, true)
+            };
+            match answer {
                 Some(HostAnswer::Ips(ips)) => return Some(ips),
                 Some(HostAnswer::Alias(next)) => {
                     let next = next.trim_end_matches('.');
@@ -1049,14 +1060,15 @@ impl Resolver {
         if name.is_empty() {
             return Lookup::Failed;
         }
-        let mut lower = if self.hosts.is_empty() {
-            String::new()
-        } else {
-            name.to_ascii_lowercase()
-        };
         let mut followed = 0u8;
         loop {
-            match self.host_lookup(&name, &lower, v4, v6) {
+            let answer = if self.hosts.is_empty() {
+                self.host_lookup(&name, "", v4, v6)
+            } else {
+                let lower = lowercase_cow(&name);
+                self.host_lookup(&name, &lower, v4, v6)
+            };
+            match answer {
                 Some(HostAnswer::Ips(ips)) if ips.is_empty() => return Lookup::Empty,
                 Some(HostAnswer::Ips(ips)) => return Lookup::Records(ips, HOSTS_TTL),
                 Some(HostAnswer::Rcode(0)) => return Lookup::Empty,
@@ -1068,11 +1080,6 @@ impl Resolver {
                     }
                     name = Cow::Owned(next.to_owned());
                     followed += 1;
-                    lower = if self.hosts.is_empty() {
-                        String::new()
-                    } else {
-                        name.to_ascii_lowercase()
-                    };
                 }
                 Some(HostAnswer::Alias(_)) | None => break,
             }
@@ -1080,9 +1087,11 @@ impl Resolver {
         if self.strategy == Strategy::System && !fake_enabled {
             return system_lookup(&name, v4, v6);
         }
-        if lower.is_empty() && self.needs_lower {
-            lower = name.to_ascii_lowercase();
-        }
+        let lower = if self.hosts.is_empty() && !self.needs_lower {
+            Cow::Borrowed("")
+        } else {
+            lowercase_cow(&name)
+        };
         let mut flags = [false; 32];
         let mut spill = Vec::new();
         let used: &mut [bool] = if self.servers.len() <= flags.len() {
@@ -4205,5 +4214,40 @@ mod math_order2_cost {
             strategy_tag(super::parse_strategy(text)),
             strategy_tag(old_parse_strategy(text))
         );
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    fn lower_old(text: &str) -> String {
+        text.to_ascii_lowercase()
+    }
+
+    #[inline(never)]
+    fn lower_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::lowercase_cow(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn lower_old_probe(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(std::hint::black_box(lower_old(std::hint::black_box(text))).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_dns_name_lowercase_costs_no_copy() {
+        for text in ["example.org", "Example.ORG", "münchen.example", "İstanbul"] {
+            assert_eq!(super::lowercase_cow(text).into_owned(), lower_old(text));
+        }
+        let text = "example.org";
+        assert_eq!(lower_fast(text, 3), lower_old_probe(text, 3));
     }
 }

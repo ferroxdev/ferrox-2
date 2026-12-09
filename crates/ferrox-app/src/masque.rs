@@ -4435,26 +4435,31 @@ pub(crate) fn udp_target(path: &[u8]) -> Option<(String, u16)> {
         return None;
     }
     let host = percent_decode(host)?;
-    let host = std::str::from_utf8(&host).ok()?.to_owned();
+    let host = String::from_utf8(host.into_owned()).ok()?;
     let port = std::str::from_utf8(port).ok()?.parse::<u16>().ok()?;
     (port != 0).then_some((host, port))
 }
 
-fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+fn percent_decode(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let Some(first) = ferrox_core::foxy::octet_in(bytes, 0, b'%') else {
+        return Some(Cow::Borrowed(bytes));
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0usize;
-    while at < bytes.len() {
+    out.extend_from_slice(&bytes[..first]);
+    let mut at = first;
+    loop {
+        let high = ferrox_core::hex::digit(*bytes.get(at + 1)?)?;
+        let low = ferrox_core::hex::digit(*bytes.get(at + 2)?)?;
+        out.push((high << 4) | low);
+        at += 3;
         let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
             out.extend_from_slice(&bytes[at..]);
             break;
         };
         out.extend_from_slice(&bytes[at..hit]);
-        let high = ferrox_core::hex::digit(*bytes.get(hit + 1)?)?;
-        let low = ferrox_core::hex::digit(*bytes.get(hit + 2)?)?;
-        out.push((high << 4) | low);
-        at = hit + 3;
+        at = hit;
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 /// One CONNECT-UDP target's socket and the thread draining replies from it: the
@@ -4554,8 +4559,15 @@ fn path_query(bytes: &[u8]) -> (&[u8], &[u8]) {
 pub(crate) fn path_matches(got: &[u8], want: &str) -> bool {
     let (got_path, got_query) = path_query(got);
     let (want_path, want_query) = path_query(want.as_bytes());
+    if got_query != want_query {
+        return false;
+    }
+    if ferrox_core::foxy::octet_in(got_path, 0, b'%').is_none()
+        && ferrox_core::foxy::octet_in(want_path, 0, b'%').is_none()
+    {
+        return got_path == want_path;
+    }
     percent_decode(got_path).as_deref() == percent_decode(want_path).as_deref()
-        && got_query == want_query
 }
 
 fn accept(
@@ -7658,7 +7670,11 @@ mod tests {
                     rest /= alphabet.len();
                 }
                 let bytes = &buf[..len];
-                assert_eq!(percent_decode(bytes), before(bytes), "{bytes:?}");
+                assert_eq!(
+                    percent_decode(bytes).map(Cow::into_owned),
+                    before(bytes),
+                    "{bytes:?}"
+                );
             }
         }
     }
@@ -8188,5 +8204,102 @@ mod math_order2_cost {
         let spec = custom_port_spec();
         assert_eq!(authority_fast(&spec, 4), authority_old(&spec, 4));
         assert_eq!(super::authority(&spec), old_authority(&spec));
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    fn old_percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+                out.extend_from_slice(&bytes[at..]);
+                break;
+            };
+            out.extend_from_slice(&bytes[at..hit]);
+            let high = ferrox_core::hex::digit(*bytes.get(hit + 1)?)?;
+            let low = ferrox_core::hex::digit(*bytes.get(hit + 2)?)?;
+            out.push((high << 4) | low);
+            at = hit + 3;
+        }
+        Some(out)
+    }
+
+    #[inline(never)]
+    fn percent_fast(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::percent_decode(std::hint::black_box(bytes))
+                    .expect("decodes")
+                    .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn percent_old(bytes: &[u8], rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old_percent_decode(std::hint::black_box(bytes))
+                    .expect("decodes")
+                    .len(),
+            );
+        }
+        total
+    }
+
+    fn old_path_matches(got: &[u8], want: &str) -> bool {
+        let (got_path, got_query) = super::path_query(got);
+        let (want_path, want_query) = super::path_query(want.as_bytes());
+        old_percent_decode(got_path).as_deref() == old_percent_decode(want_path).as_deref()
+            && got_query == want_query
+    }
+
+    #[inline(never)]
+    fn path_fast(got: &[u8], want: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(super::path_matches(
+                std::hint::black_box(got),
+                std::hint::black_box(want),
+            )));
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn path_old(got: &[u8], want: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(usize::from(old_path_matches(
+                std::hint::black_box(got),
+                std::hint::black_box(want),
+            )));
+        }
+        total
+    }
+
+    #[test]
+    fn the_masque_clean_path_costs_no_decode() {
+        for bytes in [b"example.com".as_slice(), b"2001%3Adb8%3A%3A42"] {
+            assert_eq!(
+                super::percent_decode(bytes).map(std::borrow::Cow::into_owned),
+                old_percent_decode(bytes)
+            );
+            assert_eq!(percent_fast(bytes, 3), percent_old(bytes, 3));
+        }
+        for (got, want) in [
+            (b"/dns-query".as_slice(), "/dns-query"),
+            (b"/dns-query?x=1", "/dns-query?x=1"),
+            (b"/star", "/%73tar"),
+            (b"/bad%", "/bad%"),
+        ] {
+            assert_eq!(super::path_matches(got, want), old_path_matches(got, want));
+            assert_eq!(path_fast(got, want, 3), path_old(got, want, 3));
+        }
     }
 }

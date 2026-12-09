@@ -324,6 +324,9 @@ impl ScriptRouter {
     /// `targetDomain` becomes `σ`, not the final form `ς` that `str::to_lowercase` produces, and
     /// `İ` becomes `i` without the combining dot.
     fn simple_lowercase(text: &str) -> String {
+        if text.is_ascii() {
+            return text.to_ascii_lowercase();
+        }
         text.chars()
             .filter_map(|c| c.to_lowercase().next())
             .collect()
@@ -2384,5 +2387,50 @@ mod mask_ip_cost {
         }
         assert_eq!(mask_ip_fast(mapped, &[0xff, 0, 0, 0], 64), 64);
         assert_eq!(mask_ip_old(mapped, &[0xff, 0, 0, 0], 64), 64);
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    fn lower_old(text: &str) -> String {
+        text.chars()
+            .filter_map(|c| c.to_lowercase().next())
+            .collect()
+    }
+
+    #[inline(never)]
+    fn lower_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                super::ScriptRouter::simple_lowercase(std::hint::black_box(text)).len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn lower_old_probe(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total
+                .wrapping_add(std::hint::black_box(lower_old(std::hint::black_box(text))).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_script_lowercase_costs_no_char_walk() {
+        for text in [
+            "Example.COM",
+            "example.com",
+            "Σίσυφος",
+            "İstanbul",
+            "münchen",
+        ] {
+            assert_eq!(super::ScriptRouter::simple_lowercase(text), lower_old(text));
+        }
+        let text = "Example.COM";
+        assert_eq!(lower_fast(text, 3), lower_old_probe(text, 3));
     }
 }

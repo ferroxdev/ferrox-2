@@ -2132,7 +2132,10 @@ fn percent_decode(text: &str) -> String {
             at = hit + 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }
 }
 
 fn hex_pair(high: u8, low: u8) -> Option<u8> {
@@ -9356,5 +9359,61 @@ mod bytes_cost {
             );
         }
         assert_eq!(random_bytes("[^a]", 253), random_bytes_chars("[^a]", 253));
+    }
+}
+
+#[cfg(test)]
+mod math_order8_cost {
+    fn percent_copy_old(text: &str) -> String {
+        let bytes = text.as_bytes();
+        if !bytes.contains(&b'%') {
+            return text.to_owned();
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            let Some(hit) = ferrox_core::foxy::octet_in(bytes, at, b'%') else {
+                out.extend_from_slice(&bytes[at..]);
+                break;
+            };
+            out.extend_from_slice(&bytes[at..hit]);
+            if let Some(hex) = bytes.get(hit + 1..hit + 3)
+                && let Some(byte) = super::hex_pair(hex[0], hex[1])
+            {
+                out.push(byte);
+                at = hit + 3;
+            } else {
+                out.push(b'%');
+                at = hit + 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[inline(never)]
+    fn owned_fast(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(super::percent_decode(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn owned_old(text: &str, rounds: usize) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(percent_copy_old(std::hint::black_box(text)).len());
+        }
+        total
+    }
+
+    #[test]
+    fn the_handshake_percent_decode_costs_no_valid_utf8_copy() {
+        for text in ["a%20b%2Fc%3Dd", "a%ffb", "plain"] {
+            assert_eq!(super::percent_decode(text), percent_copy_old(text));
+        }
+        let text = "a%20b%2Fc%3Dd".repeat(16);
+        assert_eq!(owned_fast(&text, 4), owned_old(&text, 4));
     }
 }

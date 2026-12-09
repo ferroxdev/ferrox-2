@@ -817,3 +817,29 @@ carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_
 carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::http_exchange_request_cost::slow
 carrier-hysteria  hysteria_realm::soap_action_cost::the_soap_action_costs_no_formatting  ferrox_app::hysteria_realm::soap_action_cost::fast
 carrier-hysteria  hysteria_realm::soap_action_cost::the_soap_action_costs_no_formatting  ferrox_app::hysteria_realm::soap_action_cost::slow
+
+# math-order8: word masks, borrowed decodes, hoisted scan plans and single-drain batches.
+carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::percent_fast
+carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::percent_old
+carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::path_fast
+carrier-masque  masque::math_order8_cost::the_masque_clean_path_costs_no_decode  ferrox_app::masque::math_order8_cost::path_old
+shadowtls  shadowtls::math_order8_cost::the_record_mask_costs_the_word_width  ferrox_app::shadowtls::math_order8_cost::word_fast
+shadowtls  shadowtls::math_order8_cost::the_record_mask_costs_the_word_width  ferrox_app::shadowtls::math_order8_cost::word_old
+carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::unicast_fast
+carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::unicast_old
+carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::checksum_fast
+carrier-psiphon  psiphon_packet_tunnel::math_order8_cost::the_unicast_check_costs_one_word  ferrox_app::psiphon_packet_tunnel::math_order8_cost::checksum_old
+carrier-psiphon  psiphon_cdn::math_order8_cost::the_scan_plan_costs_one_hash_per_loop  ferrox_app::psiphon_cdn::math_order8_cost::plan_fast
+carrier-psiphon  psiphon_cdn::math_order8_cost::the_scan_plan_costs_one_hash_per_loop  ferrox_app::psiphon_cdn::math_order8_cost::plan_old
+engine-router  router_script::lua::math_order8_cost::the_script_lowercase_costs_no_char_walk  ferrox_app::router_script::lua::math_order8_cost::lower_fast
+engine-router  router_script::lua::math_order8_cost::the_script_lowercase_costs_no_char_walk  ferrox_app::router_script::lua::math_order8_cost::lower_old_probe
+engine-api  accesslog::math_order8_cost::the_access_batch_costs_one_drain  ferrox_app::accesslog::math_order8_cost::flush_fast
+engine-api  accesslog::math_order8_cost::the_access_batch_costs_one_drain  ferrox_app::accesslog::math_order8_cost::flush_old
+dns-outbound  dns::math_more_cost::the_reachable_owner_costs_no_clone  ferrox_core::dns::math_more_cost::clone_fast
+dns-outbound  dns::math_more_cost::the_reachable_owner_costs_no_clone  ferrox_core::dns::math_more_cost::clone_old
+engine-dns  dnsapp::math_order8_cost::the_dns_name_lowercase_costs_no_copy  ferrox_app::dnsapp::math_order8_cost::lower_fast
+engine-dns  dnsapp::math_order8_cost::the_dns_name_lowercase_costs_no_copy  ferrox_app::dnsapp::math_order8_cost::lower_old_probe
+engine-router  router::math_order8_cost::the_reverse_domain_costs_no_char_walk  ferrox_app::router::math_order8_cost::reverse_fast
+engine-router  router::math_order8_cost::the_reverse_domain_costs_no_char_walk  ferrox_app::router::math_order8_cost::reverse_old_probe
+carrier-psiphon  psiphon_ssh::math_order8_cost::the_handshake_percent_decode_costs_no_valid_utf8_copy  ferrox_app::psiphon_ssh::math_order8_cost::owned_fast
+carrier-psiphon  psiphon_ssh::math_order8_cost::the_handshake_percent_decode_costs_no_valid_utf8_copy  ferrox_app::psiphon_ssh::math_order8_cost::owned_old
