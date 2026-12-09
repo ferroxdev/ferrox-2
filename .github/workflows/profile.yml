@@ -154,7 +154,7 @@ jobs:
           {
             for report in profile/*.sched-comm.txt; do
               echo "## $(basename "$report" .sched-comm.txt) sched events per comm"
-              grep -E 'ferrox-app|ferrox-relay|ferrox-dialer|ferrox-bench|sing-box|xray|aether|sched:' "$report" | head -80 || true
+              grep -E 'ferrox-app|ferrox-relay|ferrox-dialer|ferrox-bench|sing-box|xray|aether|context-switches' "$report" | head -80 || true
             done
             for report in profile/*.report.txt; do
               echo "## $(basename "$report" .report.txt)"
