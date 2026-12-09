@@ -26,6 +26,7 @@ pub struct EngineConfig {
     pub kind: EngineKind,
     pub json: String,
     pub protocol: Protocol,
+    pub insecure: bool,
 }
 
 /// Builds the engine document for `profile`. `socks_port` is the loopback port
@@ -58,6 +59,7 @@ pub fn build(
         json: serde_json::to_string_pretty(&document)
             .map_err(|error| format!("config: {error}"))?,
         protocol: profile.protocol,
+        insecure: has_insecure(&document),
     })
 }
 
@@ -133,6 +135,7 @@ pub fn build_lane(
         json: serde_json::to_string_pretty(&document)
             .map_err(|error| format!("config: {error}"))?,
         protocol: Protocol::Unknown,
+        insecure: has_insecure(&document),
     })
 }
 
@@ -882,6 +885,7 @@ fn build_raw(
             json: serde_json::to_string_pretty(&document)
                 .map_err(|error| format!("config: {error}"))?,
             protocol,
+            insecure: has_insecure(&document),
         });
     }
     if value.get("type").is_some() {
@@ -891,6 +895,7 @@ fn build_raw(
             json: serde_json::to_string_pretty(&document)
                 .map_err(|error| format!("config: {error}"))?,
             protocol,
+            insecure: has_insecure(&document),
         });
     }
     if value.get("protocol").is_some() {
@@ -900,6 +905,7 @@ fn build_raw(
             json: serde_json::to_string_pretty(&document)
                 .map_err(|error| format!("config: {error}"))?,
             protocol,
+            insecure: has_insecure(&document),
         });
     }
     Err("raw outbound has neither `protocol` (xray) nor `type` (sing-box)".to_owned())
@@ -980,6 +986,19 @@ fn tagged(mut value: Value, tag: &str) -> Value {
         object.insert("tag".to_owned(), Value::String(tag.to_owned()));
     }
     value
+}
+
+/// A document that switches off certificate verification anywhere is reported
+/// so the app can say the connection is unauthenticated.
+fn has_insecure(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            ((key == "allowInsecure" || key == "insecure") && value == &Value::Bool(true))
+                || has_insecure(value)
+        }),
+        Value::Array(items) => items.iter().any(has_insecure),
+        _ => false,
+    }
 }
 
 fn routing_rules(rules: &[RoutingRule]) -> Vec<Value> {
@@ -1824,6 +1843,43 @@ mod tests {
         assert_eq!(outbound["streamSettings"]["network"], "ws");
         assert_eq!(outbound["streamSettings"]["security"], "tls");
         assert_eq!(value["inbounds"][0]["port"], 12345);
+        assert!(!config.insecure, "a verifying profile is not flagged");
+    }
+
+    #[test]
+    fn a_share_link_that_disables_verification_is_flagged() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&insecure=1#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        assert!(
+            build(&profile, &settings(), 12345)
+                .expect("config")
+                .insecure,
+            "allowInsecure must reach the caller"
+        );
+    }
+
+    #[test]
+    fn a_raw_outbound_that_disables_verification_is_flagged() {
+        let profile = Profile {
+            raw: Some(
+                r#"{"protocol":"vless","settings":{},"streamSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}"#
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        assert!(
+            build(&profile, &settings(), 12345)
+                .expect("config")
+                .insecure,
+            "a raw allowInsecure must reach the caller"
+        );
     }
 
     #[test]

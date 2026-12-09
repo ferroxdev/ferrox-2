@@ -469,6 +469,12 @@ impl Service {
                 return;
             }
         };
+        if built.insecure {
+            self.toast(
+                ToastLevel::Warning,
+                "TLS verification is disabled; this connection is not authenticated",
+            );
+        }
         let engine_binary = crate::engine::resolve_binary(built.kind, &self.store.settings).ok();
         let missing_assets = config::missing_assets(&self.store.settings, engine_binary.as_deref());
         if !missing_assets.is_empty() {
