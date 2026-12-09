@@ -1030,7 +1030,7 @@ PY
         -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
       client_perf_pid=$!
       if command -v strace >/dev/null 2>&1; then
-        strace -f -c -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
+        sudo strace -f -ff -o "$PROFILE_DIR/$cell.cli.strace" -p "$bench_pid" &
         client_strace_pid=$!
       fi
       if wait "$bench_pid"; then code=0; else code=$?; fi
@@ -1062,6 +1062,13 @@ PY
     if [[ -n "$client_strace_pid" ]]; then
       kill -INT "$client_strace_pid" 2>/dev/null || true
       wait "$client_strace_pid" 2>/dev/null || true
+      for trace in "$PROFILE_DIR/$cell.cli.strace".*; do
+        [ -f "$trace" ] || continue
+        {
+          echo "== $trace"
+          awk 'match($0, /^[a-z_][a-z0-9_]*\(/) { name=substr($0, RSTART, RLENGTH - 1); count[name]++ } END { for (n in count) print count[n], n }' "$trace" | sort -rn | head -30
+        } >>"$PROFILE_DIR/$cell.cli.strace.summary.txt"
+      done
     fi
     matrix_stop_server
     {
