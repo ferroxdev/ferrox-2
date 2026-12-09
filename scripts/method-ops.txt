@@ -811,9 +811,9 @@ mux-variants  singmux::tests::the_h2_head_blocks_cost_no_per_open_build  ferrox_
 mux-variants  singmux::tests::the_h2_head_blocks_cost_no_per_open_build  ferrox_app::singmux::tests::headers_old_rounds
 http-proxy  proxy::wire_cost::the_wire_name_scan_costs_the_words  ferrox_app::proxy::wire_cost::wire_fast
 http-proxy  proxy::wire_cost::the_wire_name_scan_costs_the_words  ferrox_app::proxy::wire_cost::wire_old
-http-proxy  proxy::wire_cost::the_constant_time_compare_costs_the_words  ferrox_app::proxy::wire_cost::eq_fast
-http-proxy  proxy::wire_cost::the_constant_time_compare_costs_the_words  ferrox_app::proxy::wire_cost::eq_old
-anytls  anytls::password_cost::the_password_compare_costs_the_words  ferrox_app::anytls::password_cost::fast
-anytls  anytls::password_cost::the_password_compare_costs_the_words  ferrox_app::anytls::password_cost::old
 carrier-psiphon  psiphon::affinity_cost::the_affinity_server_costs_no_host_string  ferrox_app::psiphon::affinity_cost::fast
 carrier-psiphon  psiphon::affinity_cost::the_affinity_server_costs_no_host_string  ferrox_app::psiphon::affinity_cost::slow
+carrier-hysteria  hysteria_realm::exchange_request_cost::the_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::exchange_request_cost::fast
+carrier-hysteria  hysteria_realm::exchange_request_cost::the_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::exchange_request_cost::slow
+carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::http_exchange_request_cost::fast
+carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::http_exchange_request_cost::slow

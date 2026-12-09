@@ -51,6 +51,66 @@ fn napping(duration: Duration, stopped: impl Fn() -> bool) {
     }
 }
 
+fn push_decimal(out: &mut Vec<u8>, mut value: usize) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+fn build_request(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: Option<u16>,
+    token: &str,
+    soap_action: Option<&str>,
+    content_type: &str,
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut request =
+        Vec::with_capacity(256 + host.len() + token.len() + body.map_or(0, <[u8]>::len));
+    request.extend_from_slice(method.as_bytes());
+    request.push(b' ');
+    request.extend_from_slice(path.as_bytes());
+    request.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    request.extend_from_slice(host.as_bytes());
+    if let Some(port) = port {
+        request.push(b':');
+        push_decimal(&mut request, usize::from(port));
+    }
+    request.extend_from_slice(b"\r\n");
+    if !token.is_empty() {
+        request.extend_from_slice(b"Authorization: Bearer ");
+        request.extend_from_slice(token.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    if let Some(action) = soap_action {
+        request.extend_from_slice(b"SOAPAction: ");
+        request.extend_from_slice(action.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    if let Some(body) = body {
+        request.extend_from_slice(b"Content-Type: ");
+        request.extend_from_slice(content_type.as_bytes());
+        request.extend_from_slice(b"\r\nContent-Length: ");
+        push_decimal(&mut request, body.len());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"Connection: close\r\n\r\n");
+    if let Some(body) = body {
+        request.extend_from_slice(body);
+    }
+    request
+}
+
 /// The request sockets one registration session holds, so its replacement can interrupt them without refusing the next session.
 #[derive(Default)]
 struct RequestWatch {
@@ -162,21 +222,16 @@ impl Client {
                 .open_with_timeout(Some(timeout), |_| true)
                 .map(|(stream, _)| stream)?,
         };
-        let host_header = self.host_header();
-        let mut request = Vec::with_capacity(256 + body.map_or(0, str::len));
-        let _ = write!(request, "{method} {path} HTTP/1.1\r\n");
-        let _ = write!(request, "Host: {host_header}\r\n");
-        if !token.is_empty() {
-            let _ = write!(request, "Authorization: Bearer {token}\r\n");
-        }
-        if let Some(body) = body {
-            let _ = write!(request, "Content-Type: application/json\r\n");
-            let _ = write!(request, "Content-Length: {}\r\n", body.len());
-            let _ = write!(request, "Connection: close\r\n\r\n");
-            request.extend_from_slice(body.as_bytes());
-        } else {
-            let _ = write!(request, "Connection: close\r\n\r\n");
-        }
+        let request = build_request(
+            method,
+            path,
+            self.host_header(),
+            None,
+            token,
+            None,
+            "application/json",
+            body.map(str::as_bytes),
+        );
         stream.write_all(&request).ok()?;
         stream.flush().ok()?;
         read_http_body(&mut stream, self.is_https())
@@ -1664,29 +1719,20 @@ fn http_exchange(
     soap_action: Option<&str>,
     body: Option<&[u8]>,
 ) -> Option<String> {
-    let address: SocketAddr = format!("{host}:{port}").to_socket_addrs().ok()?.next()?;
+    let address: SocketAddr = (host, port).to_socket_addrs().ok()?.next()?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let host_header = format!("{host}:{port}");
-    let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
-    let _ = write!(request, "{method} {path} HTTP/1.1\r\n");
-    let _ = write!(request, "Host: {host_header}\r\n");
-    if let Some(action) = soap_action {
-        let _ = write!(request, "SOAPAction: {action}\r\n");
-    }
-    if body.is_some() {
-        let _ = write!(request, "Content-Type: text/xml\r\n");
-        let _ = write!(
-            request,
-            "Content-Length: {}\r\n",
-            body.map_or(0, <[u8]>::len)
-        );
-    }
-    let _ = write!(request, "Connection: close\r\n\r\n");
-    if let Some(body) = body {
-        request.extend_from_slice(body);
-    }
+    let request = build_request(
+        method,
+        path,
+        host,
+        Some(port),
+        "",
+        soap_action,
+        "text/xml",
+        body,
+    );
     stream.write_all(&request).ok()?;
     stream.flush().ok()?;
     read_http_body(&mut stream, false)
@@ -2669,7 +2715,7 @@ mod host_cost {
     fn fast(client: &Client, rounds: usize) -> usize {
         let mut total = 0usize;
         for _ in 0..rounds {
-            total = total.wrapping_add(client.host_header().len());
+            total = total.wrapping_add(std::hint::black_box(client).host_header().len());
         }
         total
     }
@@ -2742,6 +2788,247 @@ mod connect_path_cost {
         ] {
             assert_eq!(connect_path(id, nonce), old(id, nonce));
             assert_eq!(fast(id, nonce, 8), slow(id, nonce, 8));
+        }
+    }
+}
+
+#[cfg(test)]
+mod exchange_request_cost {
+    use super::*;
+    use std::io::Write as _;
+
+    fn old(client: &Client, method: &str, path: &str, token: &str, body: Option<&str>) -> Vec<u8> {
+        let host_header = client.host_header();
+        let mut request = Vec::with_capacity(256 + body.map_or(0, str::len));
+        let _ = write!(request, "{method} {path} HTTP/1.1\r\n");
+        let _ = write!(request, "Host: {host_header}\r\n");
+        if !token.is_empty() {
+            let _ = write!(request, "Authorization: Bearer {token}\r\n");
+        }
+        if let Some(body) = body {
+            let _ = write!(request, "Content-Type: application/json\r\n");
+            let _ = write!(request, "Content-Length: {}\r\n", body.len());
+            let _ = write!(request, "Connection: close\r\n\r\n");
+            request.extend_from_slice(body.as_bytes());
+        } else {
+            let _ = write!(request, "Connection: close\r\n\r\n");
+        }
+        request
+    }
+
+    #[inline(never)]
+    fn fast(
+        client: &Client,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<&str>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                build_request(
+                    std::hint::black_box(method),
+                    std::hint::black_box(path),
+                    std::hint::black_box(client.host_header()),
+                    None,
+                    std::hint::black_box(token),
+                    None,
+                    "application/json",
+                    body.map(str::as_bytes),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn slow(
+        client: &Client,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<&str>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old(
+                    std::hint::black_box(client),
+                    std::hint::black_box(method),
+                    std::hint::black_box(path),
+                    std::hint::black_box(token),
+                    body,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_exchange_request_costs_no_formatting() {
+        let client = Client {
+            scheme: "https".to_owned(),
+            host: "origin.test".to_owned(),
+            port: 443,
+            authority: "origin.test:443".to_owned(),
+            token: "token".to_owned(),
+        };
+        for (method, path, token, body) in [
+            ("GET", "/v1/realm/events", "token", None),
+            (
+                "POST",
+                "/v1/realm/connect",
+                "token",
+                Some("{\"hello\":true}"),
+            ),
+            ("GET", "/v1/realm/events", "", Some("")),
+        ] {
+            assert_eq!(
+                build_request(
+                    method,
+                    path,
+                    client.host_header(),
+                    None,
+                    token,
+                    None,
+                    "application/json",
+                    body.map(str::as_bytes)
+                ),
+                old(&client, method, path, token, body)
+            );
+            assert_eq!(
+                fast(&client, method, path, token, body, 32),
+                slow(&client, method, path, token, body, 32)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod http_exchange_request_cost {
+    use super::*;
+    use std::io::Write as _;
+
+    fn old(
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        soap_action: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let host_header = format!("{host}:{port}");
+        let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
+        let _ = write!(request, "{method} {path} HTTP/1.1\r\n");
+        let _ = write!(request, "Host: {host_header}\r\n");
+        if let Some(action) = soap_action {
+            let _ = write!(request, "SOAPAction: {action}\r\n");
+        }
+        if body.is_some() {
+            let _ = write!(request, "Content-Type: text/xml\r\n");
+            let _ = write!(
+                request,
+                "Content-Length: {}\r\n",
+                body.map_or(0, <[u8]>::len)
+            );
+        }
+        let _ = write!(request, "Connection: close\r\n\r\n");
+        if let Some(body) = body {
+            request.extend_from_slice(body);
+        }
+        request
+    }
+
+    #[inline(never)]
+    fn fast(
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        soap_action: Option<&str>,
+        body: Option<&[u8]>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                build_request(
+                    std::hint::black_box(method),
+                    std::hint::black_box(path),
+                    std::hint::black_box(host),
+                    Some(port),
+                    "",
+                    soap_action,
+                    "text/xml",
+                    body,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn slow(
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        soap_action: Option<&str>,
+        body: Option<&[u8]>,
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old(
+                    std::hint::black_box(host),
+                    port,
+                    std::hint::black_box(method),
+                    std::hint::black_box(path),
+                    soap_action,
+                    body,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_http_exchange_request_costs_no_formatting() {
+        for (method, path, action, body) in [
+            ("GET", "/rootDesc.xml", None, None),
+            (
+                "POST",
+                "/control",
+                Some("\"urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress\""),
+                Some(&b"<xml/>"[..]),
+            ),
+            ("POST", "/control", None, Some(&b""[..])),
+        ] {
+            assert_eq!(
+                build_request(
+                    method,
+                    path,
+                    "192.0.2.1",
+                    Some(1900),
+                    "",
+                    action,
+                    "text/xml",
+                    body
+                ),
+                old("192.0.2.1", 1900, method, path, action, body)
+            );
+            assert_eq!(
+                fast("192.0.2.1", 1900, method, path, action, body, 32),
+                slow("192.0.2.1", 1900, method, path, action, body, 32)
+            );
         }
     }
 }

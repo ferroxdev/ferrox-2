@@ -35240,17 +35240,10 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let (left, left_tail) = left.as_chunks::<8>();
-    let (right, right_tail) = right.as_chunks::<8>();
-    let mut diff = 0u64;
-    for (left, right) in left.iter().zip(right) {
-        diff |= u64::from_ne_bytes(*left) ^ u64::from_ne_bytes(*right);
-    }
-    let mut tail = 0u8;
-    for (left, right) in left_tail.iter().zip(right_tail) {
-        tail |= left ^ right;
-    }
-    (diff | u64::from(tail)) == 0
+    left.iter()
+        .zip(right)
+        .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
+        == 0
 }
 
 /// An authority as a target: a literal address stays one, a name rides the tunnel untouched, no port means 80.
@@ -101245,40 +101238,6 @@ mod wire_cost {
         total
     }
 
-    fn old_eq(left: &[u8], right: &[u8]) -> bool {
-        if left.len() != right.len() {
-            return false;
-        }
-        left.iter()
-            .zip(right)
-            .fold(0u8, |diff, (a, b)| diff | (*a ^ *b))
-            == 0
-    }
-
-    #[inline(never)]
-    fn eq_fast(left: &[u8], right: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(constant_time_eq(
-                std::hint::black_box(left),
-                std::hint::black_box(right),
-            )));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn eq_old(left: &[u8], right: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(old_eq(
-                std::hint::black_box(left),
-                std::hint::black_box(right),
-            )));
-        }
-        total
-    }
-
     #[test]
     fn the_wire_name_scan_costs_the_words() {
         let long = "a".repeat(257);
@@ -101296,18 +101255,6 @@ mod wire_cost {
         ] {
             assert_eq!(wire_name_ok(host), old_wire(host), "{host:?}");
             assert_eq!(wire_fast(host, 8), wire_old(host, 8), "{host:?}");
-        }
-    }
-
-    #[test]
-    fn the_constant_time_compare_costs_the_words() {
-        let left = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let same = left;
-        let mut diff = *left;
-        diff[63] ^= 1;
-        for right in [&same[..], &diff[..], &same[..31], &[]] {
-            assert_eq!(constant_time_eq(left, right), old_eq(left, right));
-            assert_eq!(eq_fast(left, right, 8), eq_old(left, right, 8));
         }
     }
 }

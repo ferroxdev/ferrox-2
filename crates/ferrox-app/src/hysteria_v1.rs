@@ -3208,12 +3208,12 @@ mod initial_route_cost {
             original.insert((dcid, peer), key);
         }
         assert_eq!(
-            fast(&routes, &[42u8; 8], peer, 4),
-            old(&original, &[42u8; 8], peer, 4)
+            fast(&routes, &[42u8; 8], peer, 256),
+            old(&original, &[42u8; 8], peer, 256)
         );
         assert_eq!(
-            fast(&routes, &[7u8; 8], peer, 4),
-            old(&original, &[7u8; 8], peer, 4)
+            fast(&routes, &[7u8; 8], peer, 256),
+            old(&original, &[7u8; 8], peer, 256)
         );
     }
 }

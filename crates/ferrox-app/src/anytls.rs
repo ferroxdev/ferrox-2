@@ -1568,10 +1568,13 @@ fn serve_connection(
     if read_exact_deadline(&mut *reader, &mut prologue, deadline).is_err() {
         return;
     }
-    if !passwords
-        .iter()
-        .any(|password| password_agrees(password, &prologue[..PASSWORD_LEN]))
-    {
+    if !passwords.iter().any(|password| {
+        let mut diff = 0u8;
+        for (left, right) in password.iter().zip(&prologue[..PASSWORD_LEN]) {
+            diff |= left ^ right;
+        }
+        diff == 0
+    }) {
         return;
     }
     let padding_len = usize::from(u16::from_be_bytes([
@@ -2119,21 +2122,6 @@ fn read_address_stream(stream: &AnyTlsStream, deadline: Instant) -> std::io::Res
 #[cfg(test)]
 fn read_address(reader: &mut dyn Read, deadline: Instant) -> std::io::Result<Address> {
     read_address_from(|buf| read_exact_deadline(reader, buf, deadline))
-}
-
-fn password_agrees(password: &[u8; PASSWORD_LEN], given: &[u8]) -> bool {
-    let given = &given[..PASSWORD_LEN];
-    let (left, left_tail) = password.as_chunks::<8>();
-    let (right, right_tail) = given.as_chunks::<8>();
-    let mut diff = 0u64;
-    for (left, right) in left.iter().zip(right) {
-        diff |= u64::from_ne_bytes(*left) ^ u64::from_ne_bytes(*right);
-    }
-    let mut tail = 0u8;
-    for (left, right) in left_tail.iter().zip(right_tail) {
-        tail |= left ^ right;
-    }
-    (diff | u64::from(tail)) == 0
 }
 
 fn password_hash(password: &str) -> [u8; PASSWORD_LEN] {
@@ -3575,57 +3563,5 @@ mod math_order6_cost {
             assert_eq!(fast_key(key), old_key(key), "{key:?}");
         }
         assert_eq!(key_fast("5001000", 64), key_old("5001000", 64));
-    }
-}
-
-#[cfg(test)]
-mod password_cost {
-    use super::*;
-
-    fn old_agrees(password: &[u8; PASSWORD_LEN], given: &[u8]) -> bool {
-        let mut diff = 0u8;
-        for (left, right) in password.iter().zip(&given[..PASSWORD_LEN]) {
-            diff |= left ^ right;
-        }
-        diff == 0
-    }
-
-    #[inline(never)]
-    fn fast(password: &[u8; PASSWORD_LEN], given: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(password_agrees(
-                std::hint::black_box(password),
-                std::hint::black_box(given),
-            )));
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn old(password: &[u8; PASSWORD_LEN], given: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(usize::from(old_agrees(
-                std::hint::black_box(password),
-                std::hint::black_box(given),
-            )));
-        }
-        total
-    }
-
-    #[test]
-    fn the_password_compare_costs_the_words() {
-        let password = [0x5au8; PASSWORD_LEN];
-        let same = [0x5au8; PASSWORD_LEN];
-        let mut diff = same;
-        diff[31] ^= 1;
-        for given in [&same[..], &diff[..]] {
-            assert_eq!(
-                password_agrees(&password, given),
-                old_agrees(&password, given)
-            );
-            assert_eq!(fast(&password, given, 8), old(&password, given, 8));
-        }
     }
 }
