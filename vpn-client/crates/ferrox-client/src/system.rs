@@ -5,6 +5,7 @@
 //! these switches need permissions the app may not have. A failure is reported
 //! in the UI; it never takes the tunnel down.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};

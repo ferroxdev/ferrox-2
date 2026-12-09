@@ -4,10 +4,11 @@
 
 use ferrox_client::config::normalize_tun_mtu;
 use ferrox_client::model::{
-    ConnectionState, FoxyAccount, LaneKind, LaneSettings, Language, LogLevel, Profile, ProxyMode,
-    RouteAction, RouteKind, RoutingRule, Settings, Subscription, SubscriptionFormat, Theme,
-    ToastLevel, now_ms,
+    ConnectionState, FoxyAccount, LaneKind, LaneSettings, Language, LogLevel, Profile, Protocol,
+    ProxyMode, RouteAction, RouteKind, RoutingRule, Settings, Subscription, SubscriptionFormat,
+    Theme, ToastLevel, now_ms,
 };
+use ferrox_client::share::{LinkFields, compose, decompose, default_port};
 use ferrox_client::{
     ClientHandle, Command, Event, LogEntry, format_bytes, format_latency, format_speed,
 };
@@ -177,6 +178,7 @@ struct ControllerIvars {
     profile_filter: RefCell<String>,
     visible_profiles: RefCell<Vec<u64>>,
     copy_link: Retained<NSButton>,
+    add_profile: Retained<NSButton>,
     edit_profile: Retained<NSButton>,
     delete_profile: Retained<NSButton>,
     profile_details: Retained<NSTextField>,
@@ -231,88 +233,12 @@ define_class!(
             let Some(profile) = self.selected_profile() else {
                 return;
             };
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 380.0, 130.0));
-            let name_label = NSTextField::labelWithString(&NSString::from_str("Name"), mtm);
-            name_label.setFrame(rect(0.0, 104.0, 80.0, 18.0));
-            let name = NSTextField::textFieldWithString(&NSString::from_str(&profile.name), mtm);
-            name.setFrame(rect(90.0, 98.0, 290.0, 26.0));
-            let address_label = NSTextField::labelWithString(&NSString::from_str("Server"), mtm);
-            address_label.setFrame(rect(0.0, 70.0, 80.0, 18.0));
-            let address =
-                NSTextField::textFieldWithString(&NSString::from_str(&profile.address), mtm);
-            address.setFrame(rect(90.0, 64.0, 290.0, 26.0));
-            let port_label = NSTextField::labelWithString(&NSString::from_str("Port"), mtm);
-            port_label.setFrame(rect(0.0, 36.0, 80.0, 18.0));
-            let port =
-                NSTextField::textFieldWithString(&NSString::from_str(&profile.port.to_string()), mtm);
-            port.setFrame(rect(90.0, 30.0, 100.0, 26.0));
-            let enabled = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str("Enabled"),
-                    None,
-                    None,
-                    mtm,
-                )
-            };
-            enabled.setButtonType(NSButtonType::Switch);
-            enabled.setFrame(rect(210.0, 32.0, 120.0, 24.0));
-            enabled.setState(if profile.enabled {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-            for view in [
-                &name_label as &NSView,
-                &name,
-                &address_label,
-                &address,
-                &port_label,
-                &port,
-                &enabled,
-            ] {
-                accessory.addSubview(view);
-            }
-            let alert = NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str("Edit profile"));
-            alert.setInformativeText(&NSString::from_str(
-                "Changes apply to the selected profile.",
-            ));
-            alert.addButtonWithTitle(&NSString::from_str("Save"));
-            alert.addButtonWithTitle(&NSString::from_str("Delete"));
-            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-            alert.setAccessoryView(Some(&accessory));
-            let response = alert.runModal();
-            if response == NSAlertSecondButtonReturn {
-                let confirm = NSAlert::new(mtm);
-                confirm.setMessageText(&NSString::from_str(&format!(
-                    "Delete {}?",
-                    profile.name
-                )));
-                confirm.setInformativeText(&NSString::from_str("This cannot be undone."));
-                confirm.addButtonWithTitle(&NSString::from_str("Delete"));
-                confirm.addButtonWithTitle(&NSString::from_str("Cancel"));
-                if confirm.runModal() == NSAlertFirstButtonReturn {
-                    let _ = self.ivars().handle.send(Command::RemoveProfile(profile.id));
-                }
-                return;
-            }
-            if response != NSAlertFirstButtonReturn {
-                return;
-            }
-            let mut updated = profile;
-            updated.name = name.stringValue().to_string();
-            updated.address = address.stringValue().to_string();
-            if let Ok(value) = port.stringValue().to_string().parse() {
-                updated.port = value;
-            }
-            updated.enabled = enabled.state() == NSControlStateValueOn;
-            let _ = self
-                .ivars()
-                .handle
-                .send(Command::UpdateProfile(Box::new(updated)));
+            self.profile_dialog(Some(profile));
+        }
+
+        #[unsafe(method(addProfile:))]
+        fn add_profile(&self, _sender: &AnyObject) {
+            self.profile_dialog(None);
         }
 
         #[unsafe(method(copyLink:))]
@@ -1309,6 +1235,236 @@ define_class!(
 );
 
 impl Controller {
+    #[allow(clippy::too_many_lines)]
+    fn profile_dialog(&self, existing: Option<Profile>) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let profile = existing.as_ref();
+        let fields = profile
+            .and_then(|profile| profile.link.as_deref())
+            .and_then(|link| decompose(link).ok());
+        let default_protocol = profile.map_or(Protocol::Vless, |profile| profile.protocol);
+        let protocol = fields
+            .as_ref()
+            .map_or(default_protocol, |fields| fields.protocol);
+        let name_value = profile.map_or_else(String::new, |profile| profile.name.clone());
+        let address_value = profile.map_or_else(String::new, |profile| {
+            if profile.address.is_empty() {
+                fields
+                    .as_ref()
+                    .map_or_else(String::new, |fields| fields.host.clone())
+            } else {
+                profile.address.clone()
+            }
+        });
+        let port_default = default_port(protocol);
+        let port_value = profile.map_or(443, |profile| {
+            if profile.port == 0 {
+                fields.as_ref().map_or(port_default, |fields| fields.port)
+            } else {
+                profile.port
+            }
+        });
+        let userinfo_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.userinfo.clone());
+        let sni_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("sni").to_owned());
+        let transport_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("type").to_owned());
+        let path_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("path").to_owned());
+        let security_value = fields
+            .as_ref()
+            .map_or_else(String::new, |fields| fields.param("security").to_owned());
+
+        let accessory = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 600.0, 330.0));
+        let name_label = NSTextField::labelWithString(&NSString::from_str("Name"), mtm);
+        name_label.setFrame(rect(0.0, 304.0, 80.0, 18.0));
+        let name = NSTextField::textFieldWithString(&NSString::from_str(&name_value), mtm);
+        name.setFrame(rect(90.0, 298.0, 510.0, 26.0));
+        let protocol_label = NSTextField::labelWithString(&NSString::from_str("Protocol"), mtm);
+        protocol_label.setFrame(rect(0.0, 270.0, 80.0, 18.0));
+        let protocol_box = NSPopUpButton::new(mtm);
+        protocol_box.setFrame(rect(90.0, 262.0, 510.0, 26.0));
+        for candidate in PROTOCOLS {
+            protocol_box.addItemWithTitle(&NSString::from_str(candidate.label()));
+        }
+        protocol_box.selectItemAtIndex(protocol_index(protocol));
+        let address_label = NSTextField::labelWithString(&NSString::from_str("Server"), mtm);
+        address_label.setFrame(rect(0.0, 234.0, 80.0, 18.0));
+        let address = NSTextField::textFieldWithString(&NSString::from_str(&address_value), mtm);
+        address.setFrame(rect(90.0, 228.0, 300.0, 26.0));
+        let port_label = NSTextField::labelWithString(&NSString::from_str("Port"), mtm);
+        port_label.setFrame(rect(410.0, 234.0, 60.0, 18.0));
+        let port =
+            NSTextField::textFieldWithString(&NSString::from_str(&port_value.to_string()), mtm);
+        port.setFrame(rect(470.0, 228.0, 130.0, 26.0));
+        let userinfo_label = NSTextField::labelWithString(&NSString::from_str("Credential"), mtm);
+        userinfo_label.setFrame(rect(0.0, 198.0, 80.0, 18.0));
+        let userinfo = NSTextField::textFieldWithString(&NSString::from_str(&userinfo_value), mtm);
+        userinfo.setFrame(rect(90.0, 192.0, 510.0, 26.0));
+        userinfo.setPlaceholderString(Some(&NSString::from_str(
+            "uuid, password, method:password or PSK",
+        )));
+        let sni_label = NSTextField::labelWithString(&NSString::from_str("SNI"), mtm);
+        sni_label.setFrame(rect(0.0, 162.0, 80.0, 18.0));
+        let sni = NSTextField::textFieldWithString(&NSString::from_str(&sni_value), mtm);
+        sni.setFrame(rect(90.0, 156.0, 200.0, 26.0));
+        let transport_label = NSTextField::labelWithString(&NSString::from_str("Transport"), mtm);
+        transport_label.setFrame(rect(310.0, 162.0, 90.0, 18.0));
+        let transport =
+            NSTextField::textFieldWithString(&NSString::from_str(&transport_value), mtm);
+        transport.setFrame(rect(400.0, 156.0, 200.0, 26.0));
+        transport.setPlaceholderString(Some(&NSString::from_str("ws, grpc, h2, kcp, quic")));
+        let path_label = NSTextField::labelWithString(&NSString::from_str("Path"), mtm);
+        path_label.setFrame(rect(0.0, 126.0, 80.0, 18.0));
+        let path = NSTextField::textFieldWithString(&NSString::from_str(&path_value), mtm);
+        path.setFrame(rect(90.0, 120.0, 200.0, 26.0));
+        path.setPlaceholderString(Some(&NSString::from_str("/ws")));
+        let security_label = NSTextField::labelWithString(&NSString::from_str("Security"), mtm);
+        security_label.setFrame(rect(310.0, 126.0, 90.0, 18.0));
+        let security = NSTextField::textFieldWithString(&NSString::from_str(&security_value), mtm);
+        security.setFrame(rect(400.0, 120.0, 200.0, 26.0));
+        security.setPlaceholderString(Some(&NSString::from_str("tls, reality, none")));
+        let enabled = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Enabled"), None, None, mtm)
+        };
+        enabled.setButtonType(NSButtonType::Switch);
+        enabled.setFrame(rect(90.0, 80.0, 120.0, 24.0));
+        enabled.setState(if profile.is_some_and(|profile| profile.enabled) {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        let hint = NSTextField::labelWithString(
+            &NSString::from_str("Leave transport and security blank for a plain link."),
+            mtm,
+        );
+        hint.setFrame(rect(0.0, 44.0, 510.0, 18.0));
+        hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        for view in [
+            &name_label as &NSView,
+            &name,
+            &protocol_label,
+            &protocol_box,
+            &address_label,
+            &address,
+            &port_label,
+            &port,
+            &userinfo_label,
+            &userinfo,
+            &sni_label,
+            &sni,
+            &transport_label,
+            &transport,
+            &path_label,
+            &path,
+            &security_label,
+            &security,
+            &enabled,
+            &hint,
+        ] {
+            accessory.addSubview(view);
+        }
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(if existing.is_some() {
+            "Edit profile"
+        } else {
+            "Add profile"
+        }));
+        alert.setInformativeText(&NSString::from_str(
+            "The fields build the same share link a paste would import.",
+        ));
+        alert.addButtonWithTitle(&NSString::from_str("Save"));
+        if existing.is_some() {
+            alert.addButtonWithTitle(&NSString::from_str("Delete"));
+        }
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        alert.setAccessoryView(Some(&accessory));
+        let response = alert.runModal();
+        if response != NSAlertFirstButtonReturn {
+            if existing.is_some() && response == NSAlertSecondButtonReturn {
+                let Some(profile) = &existing else {
+                    return;
+                };
+                let confirm = NSAlert::new(mtm);
+                confirm.setMessageText(&NSString::from_str(&format!("Delete {}?", profile.name)));
+                confirm.setInformativeText(&NSString::from_str("This cannot be undone."));
+                confirm.addButtonWithTitle(&NSString::from_str("Delete"));
+                confirm.addButtonWithTitle(&NSString::from_str("Cancel"));
+                if confirm.runModal() == NSAlertFirstButtonReturn {
+                    let _ = self.ivars().handle.send(Command::RemoveProfile(profile.id));
+                }
+            }
+            return;
+        }
+        let new_name = name.stringValue().to_string();
+        let new_enabled = enabled.state() == NSControlStateValueOn;
+        if let Some(profile) = &existing
+            && profile.link.is_none()
+            && profile.raw.is_some()
+        {
+            let mut updated = profile.clone();
+            updated.name = new_name;
+            updated.enabled = new_enabled;
+            let _ = self
+                .ivars()
+                .handle
+                .send(Command::UpdateProfile(Box::new(updated)));
+            return;
+        }
+        let protocol = protocol_at(protocol_box.indexOfSelectedItem());
+        if protocol == Protocol::Wireguard {
+            show_warning(
+                mtm,
+                "WireGuard needs a full link or raw config; paste it with Import.",
+            );
+            return;
+        }
+        let mut fields = existing
+            .as_ref()
+            .and_then(|profile| profile.link.as_deref())
+            .and_then(|link| decompose(link).ok())
+            .filter(|fields| fields.protocol == protocol)
+            .unwrap_or_else(|| LinkFields::new(protocol));
+        fields.name = new_name;
+        fields.host = address.stringValue().to_string();
+        fields.port = port.stringValue().to_string().parse().unwrap_or(0);
+        fields.userinfo = userinfo.stringValue().to_string();
+        fields.set_param("sni", &sni.stringValue().to_string());
+        fields.set_param("type", &transport.stringValue().to_string());
+        fields.set_param("path", &path.stringValue().to_string());
+        fields.set_param("security", &security.stringValue().to_string());
+        let link = match compose(&fields) {
+            Ok(link) => link,
+            Err(error) => {
+                show_warning(mtm, &error);
+                return;
+            }
+        };
+        let is_new = existing.is_none();
+        let mut updated = existing.unwrap_or_else(|| Profile::new(fields.name.clone(), protocol));
+        updated.name = fields.name;
+        updated.protocol = protocol;
+        updated.address = fields.host;
+        updated.port = fields.port;
+        updated.link = Some(link);
+        updated.raw = None;
+        updated.enabled = new_enabled;
+        let command = if is_new {
+            Command::AddProfile(Box::new(updated))
+        } else {
+            Command::UpdateProfile(Box::new(updated))
+        };
+        let _ = self.ivars().handle.send(command);
+    }
+
     fn lane_from_controls(&self) -> LaneSettings {
         let controls = self.ivars();
         LaneSettings {
@@ -1737,6 +1893,14 @@ impl Controller {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Edit"), None, None, mtm)
         };
         edit_profile.setFrame(rect(700.0, 460.0, 70.0, 32.0));
+
+        let add_profile = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Add"), None, None, mtm)
+        };
+        add_profile.setFrame(rect(390.0, 460.0, 90.0, 32.0));
+        add_profile.setToolTip(Some(&NSString::from_str(
+            "Type a profile without pasting a link",
+        )));
 
         let delete_profile = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("Delete"), None, None, mtm)
@@ -2547,6 +2711,7 @@ impl Controller {
         profiles_panel.addSubview(&test_profile);
         profiles_panel.addSubview(&test);
         profiles_panel.addSubview(&copy_link);
+        profiles_panel.addSubview(&add_profile);
         profiles_panel.addSubview(&edit_profile);
         profiles_panel.addSubview(&delete_profile);
         profiles_panel.addSubview(&profile_details);
@@ -2845,6 +3010,7 @@ impl Controller {
             profile_filter: RefCell::new(String::new()),
             visible_profiles: RefCell::new(Vec::new()),
             copy_link,
+            add_profile,
             edit_profile,
             delete_profile,
             profile_details,
@@ -3030,6 +3196,8 @@ impl Controller {
             self.ivars().reset_stats.setAction(Some(sel!(resetStats:)));
             self.ivars().copy_link.setTarget(Some(target));
             self.ivars().copy_link.setAction(Some(sel!(copyLink:)));
+            self.ivars().add_profile.setTarget(Some(target));
+            self.ivars().add_profile.setAction(Some(sel!(addProfile:)));
             self.ivars().edit_profile.setTarget(Some(target));
             self.ivars()
                 .edit_profile
@@ -4362,6 +4530,45 @@ fn route_kind_from_index(index: isize) -> RouteKind {
         8 => RouteKind::Network,
         _ => RouteKind::Domain,
     }
+}
+
+const PROTOCOLS: [Protocol; 15] = [
+    Protocol::Vless,
+    Protocol::Vmess,
+    Protocol::Trojan,
+    Protocol::Shadowsocks,
+    Protocol::Shadowsocks2022,
+    Protocol::Hysteria,
+    Protocol::Hysteria2,
+    Protocol::Tuic,
+    Protocol::AnyTls,
+    Protocol::ShadowTls,
+    Protocol::Snell,
+    Protocol::Naive,
+    Protocol::Wireguard,
+    Protocol::Socks,
+    Protocol::Http,
+];
+
+fn protocol_index(protocol: Protocol) -> isize {
+    PROTOCOLS
+        .iter()
+        .position(|candidate| *candidate == protocol)
+        .map_or(0, |index| isize::try_from(index).unwrap_or(0))
+}
+
+fn protocol_at(index: isize) -> Protocol {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| PROTOCOLS.get(index).copied())
+        .unwrap_or(Protocol::Vless)
+}
+
+fn show_warning(mtm: MainThreadMarker, message: &str) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.addButtonWithTitle(&NSString::from_str("OK"));
+    alert.runModal();
 }
 
 fn route_action_label(action: RouteAction) -> &'static str {

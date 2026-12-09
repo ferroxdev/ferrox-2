@@ -2,10 +2,11 @@ slint::include_modules!();
 
 use ferrox_client::config::normalize_tun_mtu;
 use ferrox_client::model::now_ms;
+use ferrox_client::share::{LinkFields, compose, decompose};
 use ferrox_client::{
     Client, Command, ConnectionState, DnsSettings, Event, FoxyAccount, LaneKind, LaneSettings,
-    Language, LogLevel, Profile, ProxyMode, RouteAction, RouteKind, RoutingRule, Settings,
-    Subscription, SubscriptionFormat, Theme as AppTheme, format_bytes, format_latency,
+    Language, LogLevel, Profile, Protocol, ProxyMode, RouteAction, RouteKind, RoutingRule,
+    Settings, Subscription, SubscriptionFormat, Theme as AppTheme, format_bytes, format_latency,
     format_speed,
 };
 use slint::{Color, ModelRc, VecModel};
@@ -382,25 +383,144 @@ fn wire(ui: &AppWindow, handle: &ferrox_client::ClientHandle, state: &State) {
         }
     });
 
+    let s = state.clone();
+    let weak = ui.as_weak();
+    ui.on_edit_profile(move |id| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(id) = parse_id(&id) else { return };
+        let profile = {
+            let profiles = s.raw_profiles.lock().expect("profiles lock");
+            profiles.iter().find(|profile| profile.id == id).cloned()
+        };
+        let Some(profile) = profile else { return };
+        let fields = profile
+            .link
+            .as_deref()
+            .and_then(|link| decompose(link).ok());
+        let protocol = fields
+            .as_ref()
+            .map_or(profile.protocol, |fields| fields.protocol);
+        ui.set_edit_id(profile.id.to_string().into());
+        ui.set_edit_name(profile.name.clone().into());
+        ui.set_edit_protocol(protocol_index(protocol));
+        let address = if profile.address.is_empty() {
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.host.clone())
+        } else {
+            profile.address.clone()
+        };
+        ui.set_edit_address(address.into());
+        let port = if profile.port == 0 {
+            fields.as_ref().map_or(443, |fields| fields.port)
+        } else {
+            profile.port
+        };
+        ui.set_edit_port(i32::from(port));
+        ui.set_edit_userinfo(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.userinfo.clone())
+                .into(),
+        );
+        ui.set_edit_sni(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("sni").to_owned())
+                .into(),
+        );
+        ui.set_edit_transport(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("type").to_owned())
+                .into(),
+        );
+        ui.set_edit_path(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("path").to_owned())
+                .into(),
+        );
+        ui.set_edit_security(
+            fields
+                .as_ref()
+                .map_or_else(String::new, |fields| fields.param("security").to_owned())
+                .into(),
+        );
+        ui.set_edit_enabled(profile.enabled);
+        ui.set_show_profile(true);
+    });
+
     let h = handle.clone();
     let s = state.clone();
     let weak = ui.as_weak();
     ui.on_save_profile(move |form| {
-        let Some(id) = parse_id(&form.id) else { return };
-        let mut profiles = s.raw_profiles.lock().expect("profiles lock");
-        let Some(profile) = profiles.iter_mut().find(|profile| profile.id == id) else {
-            return;
+        let Some(ui) = weak.upgrade() else { return };
+        let target = if form.id.is_empty() {
+            None
+        } else {
+            parse_id(&form.id)
         };
-        profile.name = form.name.to_string();
-        profile.address = form.address.to_string();
-        profile.port = u16::try_from(form.port).unwrap_or(profile.port);
-        profile.enabled = form.enabled;
-        let updated = profile.clone();
-        drop(profiles);
-        h.post(Command::UpdateProfile(Box::new(updated)));
-        if let Some(ui) = weak.upgrade() {
+        let existing = target.and_then(|id| {
+            let profiles = s.raw_profiles.lock().expect("profiles lock");
+            profiles.iter().find(|profile| profile.id == id).cloned()
+        });
+        if let Some(profile) = &existing
+            && profile.link.is_none()
+            && profile.raw.is_some()
+        {
+            let mut updated = profile.clone();
+            updated.name = form.name.to_string();
+            updated.enabled = form.enabled;
+            h.post(Command::UpdateProfile(Box::new(updated)));
             s.refresh_profiles(&ui);
+            return;
         }
+        let protocol = protocol_at(form.protocol);
+        if protocol == Protocol::Wireguard {
+            show_toast(
+                &ui,
+                "WireGuard needs a full link or raw config; paste it with Import".to_owned(),
+                2,
+                &s.toast_seq,
+            );
+            return;
+        }
+        let mut fields = existing
+            .as_ref()
+            .and_then(|profile| profile.link.as_deref())
+            .and_then(|link| decompose(link).ok())
+            .filter(|fields| fields.protocol == protocol)
+            .unwrap_or_else(|| LinkFields::new(protocol));
+        fields.name = form.name.to_string();
+        fields.host = form.address.to_string();
+        fields.port = u16::try_from(form.port).unwrap_or(0);
+        fields.userinfo = form.userinfo.to_string();
+        fields.set_param("sni", &form.sni);
+        fields.set_param("type", &form.transport);
+        fields.set_param("path", &form.path);
+        fields.set_param("security", &form.security);
+        let link = match compose(&fields) {
+            Ok(link) => link,
+            Err(error) => {
+                show_toast(&ui, error, 2, &s.toast_seq);
+                return;
+            }
+        };
+        let mut updated = existing.unwrap_or_else(|| Profile::new(fields.name.clone(), protocol));
+        updated.name = fields.name;
+        updated.protocol = protocol;
+        updated.address = fields.host;
+        updated.port = fields.port;
+        updated.link = Some(link);
+        updated.raw = None;
+        updated.enabled = form.enabled;
+        if target.is_some() {
+            h.post(Command::UpdateProfile(Box::new(updated)));
+        } else {
+            h.post(Command::AddProfile(Box::new(updated)));
+        }
+        s.refresh_profiles(&ui);
     });
 
     let h = handle.clone();
@@ -1557,6 +1677,38 @@ fn format_duration(ms: u64) -> String {
 
 fn parse_id(value: &str) -> Option<u64> {
     value.parse().ok()
+}
+
+const PROTOCOLS: [Protocol; 15] = [
+    Protocol::Vless,
+    Protocol::Vmess,
+    Protocol::Trojan,
+    Protocol::Shadowsocks,
+    Protocol::Shadowsocks2022,
+    Protocol::Hysteria,
+    Protocol::Hysteria2,
+    Protocol::Tuic,
+    Protocol::AnyTls,
+    Protocol::ShadowTls,
+    Protocol::Snell,
+    Protocol::Naive,
+    Protocol::Wireguard,
+    Protocol::Socks,
+    Protocol::Http,
+];
+
+fn protocol_at(index: i32) -> Protocol {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| PROTOCOLS.get(index).copied())
+        .unwrap_or(Protocol::Vless)
+}
+
+fn protocol_index(protocol: Protocol) -> i32 {
+    PROTOCOLS
+        .iter()
+        .position(|candidate| *candidate == protocol)
+        .map_or(0, |index| i32::try_from(index).unwrap_or(0))
 }
 
 fn optional(value: &str) -> Option<String> {

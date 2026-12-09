@@ -286,6 +286,9 @@ jobs:
             umask 077
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
             echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "FERROX_ANDROID_DEBUG_SIGNING=1" >> "$GITHUB_ENV"
+            echo "::warning title=android signing::ANDROID_KEYSTORE_BASE64 is not set; the release APK will be signed with the debug key"
           fi
       - name: build the release APKs
         working-directory: vpn-client/android
@@ -542,6 +545,14 @@ jobs:
             ## Ferrox VERSION_PLACEHOLDER
 
             Unpack the package for your platform. The engine and launcher are side by side; no cargo, repository, or config is needed.
+
+            ### What is new in this 0.0.1 rerelease
+
+            - **Every lane is named here, including Psiphon CDN.** Foxy, VeePN, Psiphon, **Psiphon CDN** (`--psiphon-cdn`), WARP, and every protocol the engine carries: VLESS, VMess, Trojan, Shadowsocks / SS2022, Hysteria / Hysteria2, TUIC, AnyTLS, ShadowTLS, Snell, Naive, WireGuard, SOCKS / HTTP, or any raw config.
+            - **All of them are one `--link`** in both launchers (`ferrox-cli.sh` and `ferrox-cli.exe`); the per-protocol shortcuts still exist but are no longer the only way.
+            - **The same protocols are now typed into every app, not only pasted.** The Slint, macOS, Linux GTK and Android editors build the share link from protocol, address, port, credential, SNI, transport, path and security. Editing a profile rewrites its link, so changing the address or port actually moves the connection.
+            - **Android adds Snell** and the same manual editor; it dials the shared `ferrox-app` engine.
+            - **The CLI matches the reference:** `--vmess` accepts a `vmess://` link as well as `HOST:PORT --uuid`; `--vless` now also builds h2/h3, KCP and QUIC transports and carries the TLS extras (`cs`, `cp`, `esr`, `vcn`, `pcs`, `ech`, `pqv`).
 
             ### What this build carries
 

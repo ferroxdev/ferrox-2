@@ -83,7 +83,7 @@ fn split(link: &str) -> Result<Share, String> {
         params.insert(percent_decode(key), percent_decode(value));
     }
     Ok(Share {
-        userinfo: userinfo.to_owned(),
+        userinfo: percent_decode(userinfo),
         host: host.to_owned(),
         port,
         params,
@@ -193,7 +193,19 @@ fn stream_from_share(share: &Share) -> Value {
     }
     match network {
         "ws" | "websocket" => {
-            let mut ws = json!({"path": get(share, "path").unwrap_or("/")});
+            let mut path = get(share, "path").unwrap_or("/").to_owned();
+            let mut ws = json!({"path": path.clone()});
+            if let Some(ed) = get(share, "ed").and_then(|ed| ed.parse::<u64>().ok()) {
+                let separator = if path.contains('?') { '&' } else { '?' };
+                path.push(separator);
+                path.push_str("ed=");
+                path.push_str(&ed.to_string());
+                ws["path"] = json!(path);
+                ws["maxEarlyData"] = json!(ed);
+            }
+            if let Some(eh) = get(share, "eh") {
+                ws["earlyDataHeaderName"] = json!(eh);
+            }
             if let Some(host) = get(share, "host") {
                 ws["headers"] = json!({"Host": host});
             }
@@ -216,6 +228,13 @@ fn stream_from_share(share: &Share) -> Value {
                 "host": get(share, "host").unwrap_or(""),
                 "mode": get(share, "mode").unwrap_or("auto")
             });
+        }
+        "http" | "h2" | "h3" => {
+            let mut http = json!({"path": get(share, "path").unwrap_or("/")});
+            if let Some(host) = get(share, "host") {
+                http["host"] = json!([host]);
+            }
+            stream["httpSettings"] = http;
         }
         "kcp" | "mkcp" => {
             stream["kcpSettings"] = json!({
@@ -307,6 +326,18 @@ fn vmess(link: &str) -> Result<Value, String> {
         }
         "httpupgrade" => {
             stream["httpupgradeSettings"] = json!({"path": text("path"), "host": text("host")});
+        }
+        "http" | "h2" | "h3" => {
+            let path = if text("path").is_empty() {
+                "/"
+            } else {
+                text("path")
+            };
+            let mut http = json!({"path": path});
+            if !text("host").is_empty() {
+                http["host"] = json!([text("host")]);
+            }
+            stream["httpSettings"] = http;
         }
         "kcp" => {
             stream["kcpSettings"] = json!({"header": {"type": text("type")}});
