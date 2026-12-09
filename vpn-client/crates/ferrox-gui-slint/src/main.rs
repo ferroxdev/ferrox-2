@@ -33,7 +33,11 @@ fn private_temp_file(name: &str, bytes: &[u8]) -> std::io::Result<std::path::Pat
         set_private_mode(&mut options);
         match options.open(&candidate) {
             Ok(mut file) => {
-                file.write_all(bytes)?;
+                if let Err(error) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
                 return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = error,
