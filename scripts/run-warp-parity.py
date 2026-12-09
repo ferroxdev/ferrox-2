@@ -667,11 +667,12 @@ def main():
             fail("the local MASQUE server exited at startup")
         local_http, local_log, http_port = make_local_target(out / "http", args.bytes)
         local_url = ("127.0.0.1", http_port, f"http://127.0.0.1:{http_port}/target.bin")
+        edge_pin = None
         def measure_pair(provenance, identity, cert, key, cloud_v4, cloud_v6):
             for local in (True, False):
                 v4, v6 = (LOCAL_V4, LOCAL_V6) if local else (cloud_v4, cloud_v6)
                 server = "local" if local else "cloudflare"
-                pin = local_pin if local else ((identity.get("masque") or {}).get("publicKey") or edge_spki(args.edge, args.sni))
+                pin = local_pin if local else ((identity.get("masque") or {}).get("publicKey") or edge_pin or edge_spki(args.edge, args.sni))
                 if not pin:
                     fail("the provenance carries no MASQUE edge pin")
                 run_identity = copy.deepcopy(identity)
@@ -705,6 +706,7 @@ def main():
                     registrations[-1]["note"] = (out / "logs" / "register-ferrox.stderr.log").read_text()[-800:]
                     continue
                 identity = read_json(identities / "identity-masque.json")
+                edge_pin = (identity.get("masque") or {}).get("publicKey")
                 cert, key = aether_identity_from_ferrox(identity, identities)
             else:
                 identity_path = identities / "identity.toml"
