@@ -9413,7 +9413,7 @@ mod math_order8_cost {
         for text in ["a%20b%2Fc%3Dd", "a%ffb", "plain"] {
             assert_eq!(super::percent_decode(text), percent_copy_old(text));
         }
-        let text = "a%20b%2Fc%3Dd".repeat(16);
+        let text = "a%20b%2Fc%3Dd".repeat(64);
         assert_eq!(owned_fast(&text, 4), owned_old(&text, 4));
     }
 }

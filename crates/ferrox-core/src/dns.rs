@@ -1394,12 +1394,10 @@ pub fn reachable_owners(msg: &[u8], queried: &[u8]) -> Option<std::collections::
     let mut reachable = std::collections::HashSet::new();
     let mut pending = vec![queried];
     while let Some(owner) = pending.pop() {
-        if reachable.contains(owner.as_str()) {
+        if !reachable.insert(owner.clone()) {
             continue;
         }
-        let indices = cnames.get(owner.as_str());
-        reachable.insert(owner);
-        if let Some(indices) = indices {
+        if let Some(indices) = cnames.get(owner.as_str()) {
             for &index in indices {
                 let mut cursor = records[index].2;
                 let mut target = read_wire_name(msg, &mut cursor)?;
@@ -1828,104 +1826,6 @@ mod math_more_cost {
         assert_eq!(
             reachable_owners(&msg, b"n0.test"),
             reachable_old(&msg, b"n0.test")
-        );
-    }
-
-    fn reachable_clone_old(
-        msg: &[u8],
-        queried: &[u8],
-    ) -> Option<std::collections::HashSet<String>> {
-        if msg.len() < HEADER {
-            return None;
-        }
-        let questions = usize::from(u16::from_be_bytes([msg[4], msg[5]]));
-        let answers = usize::from(u16::from_be_bytes([msg[6], msg[7]]));
-        let mut at = HEADER;
-        for _ in 0..questions {
-            skip_wire_name(msg, &mut at)?;
-            at = at.checked_add(4).filter(|end| *end <= msg.len())?;
-        }
-        let mut records: Vec<(String, u16, usize)> = Vec::new();
-        for _ in 0..answers {
-            let mut owner = read_wire_name(msg, &mut at)?;
-            owner.make_ascii_lowercase();
-            let kind = read_u16(msg, at)?;
-            let length = usize::from(read_u16(msg, at.checked_add(8)?)?);
-            let start = at.checked_add(10)?;
-            let end = start.checked_add(length).filter(|end| *end <= msg.len())?;
-            records.push((owner, kind, start));
-            at = end;
-        }
-        let mut cnames: std::collections::HashMap<&str, Vec<usize>> =
-            std::collections::HashMap::new();
-        for (index, (owner, kind, _)) in records.iter().enumerate() {
-            if *kind == 5 {
-                cnames.entry(owner.as_str()).or_default().push(index);
-            }
-        }
-        let queried = String::from_utf8_lossy(queried)
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let mut reachable = std::collections::HashSet::new();
-        let mut pending = vec![queried];
-        while let Some(owner) = pending.pop() {
-            if !reachable.insert(owner.clone()) {
-                continue;
-            }
-            if let Some(indices) = cnames.get(owner.as_str()) {
-                for &index in indices {
-                    let mut cursor = records[index].2;
-                    let mut target = read_wire_name(msg, &mut cursor)?;
-                    target.make_ascii_lowercase();
-                    if !reachable.contains(target.as_str()) {
-                        pending.push(target);
-                    }
-                }
-            }
-        }
-        Some(reachable)
-    }
-
-    #[inline(never)]
-    fn clone_fast(msg: &[u8], queried: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                std::hint::black_box(reachable_owners(
-                    std::hint::black_box(msg),
-                    std::hint::black_box(queried),
-                ))
-                .map_or(0, |names| names.len()),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn clone_old(msg: &[u8], queried: &[u8], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                std::hint::black_box(reachable_clone_old(
-                    std::hint::black_box(msg),
-                    std::hint::black_box(queried),
-                ))
-                .map_or(0, |names| names.len()),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_reachable_owner_costs_no_clone() {
-        let msg = fanout(64);
-        assert_eq!(
-            reachable_owners(&msg, b"n0.test"),
-            reachable_clone_old(&msg, b"n0.test")
-        );
-        assert_eq!(
-            clone_fast(&msg, b"n0.test", 4),
-            clone_old(&msg, b"n0.test", 4)
         );
     }
 }

@@ -220,17 +220,13 @@ fn checksum_accumulate(data: &[u8], adding: bool, accumulator: &mut i32) {
     let words = data.as_chunks::<4>().0;
     if adding {
         for word in words {
-            let high = u16::from_be_bytes([word[0], word[1]]);
-            let low = u16::from_be_bytes([word[2], word[3]]);
-            *accumulator -= i32::from(low);
-            *accumulator -= i32::from(high);
+            let word = u32::from_be_bytes(*word);
+            *accumulator -= (word >> 16) as i32 + (word & 0xffff) as i32;
         }
     } else {
         for word in words {
-            let high = u16::from_be_bytes([word[0], word[1]]);
-            let low = u16::from_be_bytes([word[2], word[3]]);
-            *accumulator += i32::from(low);
-            *accumulator += i32::from(high);
+            let word = u32::from_be_bytes(*word);
+            *accumulator += (word >> 16) as i32 + (word & 0xffff) as i32;
         }
     }
 }
@@ -792,8 +788,9 @@ mod math_order8_cost {
         ];
         for address in addresses {
             assert_eq!(super::global_unicast(address), old_global_unicast(address));
-            assert_eq!(unicast_fast(address, 3), unicast_old(address, 3));
         }
+        let global = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(unicast_fast(&global, 16), unicast_old(&global, 16));
         let data = vec![0x5au8; 1500];
         for adding in [false, true] {
             let mut fast = 0i32;

@@ -132,16 +132,10 @@ fn tag(context: &Hmac) -> [u8; 20] {
 }
 
 fn xor(data: &mut [u8], mask: &[u8; 32]) {
-    let mask_words = [
-        u64::from_ne_bytes(mask[0..8].try_into().expect("mask word")),
-        u64::from_ne_bytes(mask[8..16].try_into().expect("mask word")),
-        u64::from_ne_bytes(mask[16..24].try_into().expect("mask word")),
-        u64::from_ne_bytes(mask[24..32].try_into().expect("mask word")),
-    ];
     let mut chunks = data.chunks_exact_mut(mask.len());
     for chunk in &mut chunks {
-        for (word, key) in chunk.as_chunks_mut::<8>().0.iter_mut().zip(mask_words) {
-            *word = (u64::from_ne_bytes(*word) ^ key).to_ne_bytes();
+        for (byte, key) in chunk.iter_mut().zip(mask) {
+            *byte ^= *key;
         }
     }
     for (byte, key) in chunks.into_remainder().iter_mut().zip(mask) {
@@ -3138,59 +3132,6 @@ mod math_order3_cost {
         let mut fast = vec![0xa5u8; 1500];
         let mut old = fast.clone();
         assert_eq!(xor_fast(&mut fast, &mask, 4), xor_old(&mut old, &mask, 4));
-        assert_eq!(fast, old);
-    }
-}
-
-#[cfg(test)]
-mod math_order8_cost {
-    fn chunk_old(data: &mut [u8], mask: &[u8; 32]) {
-        let mut chunks = data.chunks_exact_mut(mask.len());
-        for chunk in &mut chunks {
-            for (byte, key) in chunk.iter_mut().zip(mask) {
-                *byte ^= *key;
-            }
-        }
-        for (byte, key) in chunks.into_remainder().iter_mut().zip(mask) {
-            *byte ^= *key;
-        }
-    }
-
-    #[inline(never)]
-    fn word_fast(data: &mut [u8], mask: &[u8; 32], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let view = std::hint::black_box(&mut data[..]);
-            super::xor(view, mask);
-            total = total.wrapping_add(data[0] as usize);
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn word_old(data: &mut [u8], mask: &[u8; 32], rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            let view = std::hint::black_box(&mut data[..]);
-            chunk_old(view, mask);
-            total = total.wrapping_add(data[0] as usize);
-        }
-        total
-    }
-
-    #[test]
-    fn the_record_mask_costs_the_word_width() {
-        let mask = [0x5au8; 32];
-        for len in 0..=96 {
-            let mut fast = vec![0xa5u8; len];
-            let mut old = fast.clone();
-            super::xor(&mut fast, &mask);
-            chunk_old(&mut old, &mask);
-            assert_eq!(fast, old);
-        }
-        let mut fast = vec![0xa5u8; 1500];
-        let mut old = fast.clone();
-        assert_eq!(word_fast(&mut fast, &mask, 4), word_old(&mut old, &mask, 4));
         assert_eq!(fast, old);
     }
 }
