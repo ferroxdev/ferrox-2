@@ -8,6 +8,7 @@ out="target/benchmark-matrix"
 engines_list=""
 repeats=""
 bench_bin="target/release/ferrox-bench"
+ferrox_bin="target/release/ferrox-app"
 only=()
 exclude=()
 exact=0
@@ -25,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --engines) engines_list="$2"; shift 2 ;;
     --repeats) repeats="$2"; shift 2 ;;
     --bench-bin) bench_bin="$2"; shift 2 ;;
+    --ferrox-bin) ferrox_bin="$2"; shift 2 ;;
     --only) only+=("$2"); shift 2 ;;
     --exact) exact=1; shift ;;
     --exclude) exclude+=("$2"); shift 2 ;;
@@ -380,8 +382,8 @@ else
 fi
 bench_bin="$(built "$bench_bin")" || fail \
   "no executable at $bench_bin(.exe) after the build above"
-ferrox_bin="$(built target/release/ferrox-app)" || fail \
-  "no executable at target/release/ferrox-app(.exe) after the build above"
+ferrox_bin="$(built "$ferrox_bin")" || fail \
+  "no executable at $ferrox_bin(.exe) after the build above"
 
 engine_list="${engines_list//,/ }"
 built=()
