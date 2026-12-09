@@ -1044,7 +1044,7 @@ impl Resolver {
                 IN_LOOKUP.with(|flag| flag.set(false));
             }
         }
-        if IN_LOOKUP.with(|flag| flag.get()) {
+        if IN_LOOKUP.with(std::cell::Cell::get) {
             return Lookup::Failed;
         }
         IN_LOOKUP.with(|flag| flag.set(true));
