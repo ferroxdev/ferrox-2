@@ -753,7 +753,7 @@ fn split_gso(packet: &[u8], gso_size: u16) -> Option<Vec<Vec<u8>>> {
             while sum >> 16 != 0 {
                 sum = (sum & 0xffff) + (sum >> 16);
             }
-            segment[10..12].copy_from_slice(&!(sum as u16).to_be_bytes());
+            segment[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
         }
         let seq = tcp.seq.wrapping_add(at as u32);
         segment[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());

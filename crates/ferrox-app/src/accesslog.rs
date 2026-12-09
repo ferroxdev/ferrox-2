@@ -426,7 +426,7 @@ pub(crate) fn install(root: &Json) -> Result<Config, String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let old = {
         let mut slot = sink_slot();
-        slot.replace(writer.map(spawn_writer))
+        std::mem::replace(&mut *slot, writer.map(spawn_writer))
     };
     *lock() = Some(config.clone());
     if let Some(old) = old {

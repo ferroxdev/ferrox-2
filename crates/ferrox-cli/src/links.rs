@@ -165,11 +165,11 @@ fn stream_from_share(share: &Share) -> Value {
     let security = get(share, "security").map_or_else(
         || {
             if get(share, "pbk").is_some() {
-                "reality"
+                "reality".to_owned()
             } else if truthy(get(share, "tls")) {
-                "tls"
+                "tls".to_owned()
             } else {
-                "none"
+                "none".to_owned()
             }
         },
         str::to_ascii_lowercase,
@@ -213,7 +213,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         _ => {}
     }
-    match network {
+    match network.as_str() {
         "ws" | "websocket" => {
             let mut path = get(share, "path").unwrap_or("/").to_owned();
             let mut ws = json!({"path": path.clone()});
