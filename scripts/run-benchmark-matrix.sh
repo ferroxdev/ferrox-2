@@ -1031,9 +1031,10 @@ PY
       perf record -F 997 -g --call-graph fp -a \
         -o "$PROFILE_DIR/$cell.cli.perf.data" -- sleep 600 &
       client_perf_pid=$!
-      # Where the wall clock goes: per-comm switches and run-queue delay name the relay leg a
-      # lockstep RTT spends its time on, which CPU samples alone cannot show while it is parked.
-      perf sched record -a -o "$PROFILE_DIR/$cell.cli.sched.data" -- sleep 600 &
+      # Per-comm scheduler hops: recorded through `perf record` because `perf sched record`'s
+      # data file is unreadable by this perf; the switch counts name the parked leg.
+      perf record -e sched:sched_switch -e sched:sched_wakeup -a \
+        -o "$PROFILE_DIR/$cell.cli.sched.data" -- sleep 600 &
       client_sched_pid=$!
       if wait "$bench_pid"; then code=0; else code=$?; fi
     else
