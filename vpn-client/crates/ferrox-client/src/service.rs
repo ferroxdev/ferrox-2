@@ -1742,26 +1742,7 @@ fn fetch_exit(
     stream
         .read_exact(&mut sink)
         .map_err(|error| error.to_string())?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(trace_host)
-        .map_err(|error| error.to_string())?
-        .to_owned();
-    let mut connection = rustls::ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|error| error.to_string())?;
-    let mut tls = rustls::Stream::new(&mut connection, &mut stream);
-    tls.write_all(
-        b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n",
-    )
-    .map_err(|error| error.to_string())?;
-    let mut body = String::new();
-    tls.take(16 * 1024)
-        .read_to_string(&mut body)
-        .map_err(|error| error.to_string())?;
+    let body = trace_over_tls(&mut stream, trace_host)?;
     let (mut ip, mut country, mut warp) = (String::new(), String::new(), false);
     for line in body.lines() {
         if let Some(value) = line.strip_prefix("ip=") {
@@ -1777,6 +1758,30 @@ fn fetch_exit(
     }
     let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     Ok((ip, country, warp, latency_ms))
+}
+
+fn trace_over_tls(stream: &mut TcpStream, host: &str) -> Result<String, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|error| error.to_string())?
+        .to_owned();
+    let mut connection = rustls::ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|error| error.to_string())?;
+    let mut tls = rustls::Stream::new(&mut connection, stream);
+    tls.write_all(
+        b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n",
+    )
+    .map_err(|error| error.to_string())?;
+    let mut body = String::new();
+    tls.take(16 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|error| error.to_string())?;
+    Ok(body)
 }
 
 fn front_credentials(settings: &Settings) -> Option<(String, String)> {
