@@ -534,10 +534,8 @@ fn parse_xray(text: &str) -> Result<Vec<Profile>, ImportError> {
 }
 
 fn whole_xray_profile(value: &Value, outbounds: &[&Value]) -> Option<Profile> {
+    // A document with routing runs whole; splitting it to fit the per-outbound cap would drop the rules.
     let serialized = value.to_string();
-    if serialized.len() > MAX_RAW_PROFILE_BYTES {
-        return None;
-    }
     for outbound in outbounds {
         let name = outbound
             .get("protocol")
@@ -798,6 +796,21 @@ mod tests {
         let raw = profiles[0].raw.as_deref().expect("whole config kept");
         assert!(raw.contains("\"routing\""));
         assert!(raw.contains("\"balancers\""));
+    }
+
+    #[test]
+    fn a_large_xray_document_keeps_its_routing() {
+        let rules =
+            r#"{"type":"field","domain":["example.com"],"outboundTag":"proxy"},"#.repeat(3000);
+        let json = format!(
+            r#"{{"inbounds":[{{"protocol":"mixed","port":10808}}],"outbounds":[{{"tag":"proxy","protocol":"vless","settings":{{"address":"edge.example","port":443}}}}],"routing":{{"rules":[{}]}}}}"#,
+            rules.trim_end_matches(',')
+        );
+        assert!(json.len() > MAX_RAW_PROFILE_BYTES);
+        let profiles = parse_subscription(&json, SubscriptionFormat::Xray).expect("xray");
+        assert_eq!(profiles.len(), 1);
+        let raw = profiles[0].raw.as_deref().expect("whole config kept");
+        assert!(raw.contains("\"routing\""));
     }
 
     #[test]

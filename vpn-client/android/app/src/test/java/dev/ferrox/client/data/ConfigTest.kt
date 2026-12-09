@@ -342,7 +342,7 @@ class ConfigTest {
 
     @Test
     fun rawConfigKeepsItsInboundsAndTakesTheTunFd() {
-        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{"name":"xray0","mtu":1500}},{"tag":"mixed-in","protocol":"mixed","port":10808}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"outboundTag":"proxy"}]}}"""
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{"name":"xray0","mtu":1500}},{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"edge.example","port":443}}],"routing":{"rules":[{"type":"field","inboundTag":["tun"],"outboundTag":"proxy"}]}}"""
         val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
         val root = parser.parseToJsonElement(build(profile, Settings(), 1080, 42).json).jsonObject
         val inbounds = root["inbounds"]!!.jsonArray
@@ -358,12 +358,47 @@ class ConfigTest {
 
     @Test
     fun rawConfigWithoutAFdDropsTheDevice() {
-        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}},{"tag":"mixed-in","protocol":"mixed","port":10808}],"outbounds":[{"protocol":"freedom"}]}"""
+        val raw = """{"inbounds":[{"tag":"tun","protocol":"tun","settings":{}},{"tag":"mixed-in","protocol":"mixed","port":10820}],"outbounds":[{"protocol":"freedom"}]}"""
         val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
         val inbounds = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
             .jsonObject["inbounds"]!!.jsonArray
         assertTrue(inbounds.none { it.jsonObject["protocol"]?.jsonPrimitive?.content == "tun" })
         assertTrue(inbounds.any { it.jsonObject["tag"]?.jsonPrimitive?.content == "mixed-in" })
+    }
+
+    @Test
+    fun rawConfigKeepsOneFrontInbound() {
+        val raw = """{"inbounds":[{"tag":"ferrox-client-in","protocol":"socks","port":1111}],"outbounds":[{"protocol":"freedom"}]}"""
+        val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
+        val inbounds = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["inbounds"]!!.jsonArray
+        val front = inbounds.filter { it.jsonObject["tag"]?.jsonPrimitive?.content == "ferrox-client-in" }
+        assertEquals(1, front.size)
+        assertEquals("1080", front.single().jsonObject["port"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun importedListenerOnAFrontPortKeepsTheFront() {
+        val raw = """{"inbounds":[{"tag":"mixed-in","protocol":"mixed","port":10808}],"outbounds":[{"protocol":"freedom"}]}"""
+        val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
+        val inbounds = parser.parseToJsonElement(build(profile, Settings(), 1080, null).json)
+            .jsonObject["inbounds"]!!.jsonArray
+        assertTrue(inbounds.none { it.jsonObject["tag"]?.jsonPrimitive?.content == "mixed-in" })
+        assertTrue(inbounds.any { it.jsonObject["port"]?.jsonPrimitive?.content == "1080" })
+    }
+
+    @Test
+    fun frontTaggedDeviceStillLeavesOneDevice() {
+        val raw = """{"inbounds":[{"tag":"ferrox-client-in","protocol":"tun","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"""
+        val profile = Profile(name = "raw", protocol = Protocol.VLESS, raw = raw)
+        val inbounds = parser.parseToJsonElement(build(profile, Settings(), 1080, 7).json)
+            .jsonObject["inbounds"]!!.jsonArray
+        val tuns = inbounds.filter { it.jsonObject["protocol"]?.jsonPrimitive?.content == "tun" }
+        assertEquals(1, tuns.size)
+        assertEquals(
+            "7",
+            tuns.single().jsonObject["settings"]!!.jsonObject["fd"]!!.jsonPrimitive.content,
+        )
     }
 
     @Test

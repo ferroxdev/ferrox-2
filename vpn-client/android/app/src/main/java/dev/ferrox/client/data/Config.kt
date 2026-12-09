@@ -1345,7 +1345,23 @@ private fun prepareDocument(
     }
     val kept = mutableListOf<JsonElement>()
     var tunSeen = false
-    for (entry in (document["inbounds"] as? JsonArray).orEmpty()) {
+    val frontPorts = mutableSetOf<Int>()
+    if (socksPort in 1..65535) frontPorts += socksPort
+    if (settings.localSocksPort in 1..65535) frontPorts += settings.localSocksPort
+    if (settings.localHttpPort in 1..65535) frontPorts += settings.localHttpPort
+    // The front owns this tag, and its enabled ports, so an imported listener on either fights it.
+    val imported = (document["inbounds"] as? JsonArray).orEmpty().filterNot { entry ->
+        val inbound = entry as? JsonObject
+        if (((inbound?.get("tag") as? JsonPrimitive)?.contentOrNull) == "ferrox-client-in") {
+            return@filterNot true
+        }
+        if (((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull) == "tun") {
+            return@filterNot false
+        }
+        val port = (inbound?.get("port") as? JsonPrimitive)?.content?.toIntOrNull()
+        port != null && port in frontPorts
+    }
+    for (entry in imported) {
         val inbound = entry as? JsonObject
         if ((inbound?.get("protocol") as? JsonPrimitive)?.contentOrNull == "tun") {
             if (tunFd == null || tunSeen) continue
