@@ -453,7 +453,7 @@ pub fn warp_identity_path(options: &Options, paths: &Paths) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
-        std::env::current_dir().map_or(path.clone(), |dir| dir.join(path))
+        paths.conf_dir.join(path)
     }
 }
 
@@ -958,18 +958,26 @@ fn vless_outbound(link: &str) -> Result<Value, String> {
                     sni.as_str()
                 }),
             );
-            let mut allow_insecure = false;
-            for name in ["allowInsecure", "insecure"] {
-                match get(name).to_lowercase().as_str() {
-                    "" | "0" | "false" => {}
-                    "1" | "true" => allow_insecure = true,
-                    other => {
-                        return Err(format!(
-                            "`{name}={other}` wants 0 or 1; nothing was started."
-                        ));
-                    }
+            let insecure = get("insecure");
+            let (name, raw) = if insecure.is_empty() {
+                ("allowInsecure", get("allowInsecure"))
+            } else {
+                ("insecure", insecure)
+            };
+            let allow_insecure = match raw.to_lowercase().as_str() {
+                "" | "0" | "false" => false,
+                "1" | "true" => {
+                    eprintln!(
+                        "ferrox-cli: warning: {host} has TLS verification disabled (insecure); the connection is not authenticated"
+                    );
+                    true
                 }
-            }
+                other => {
+                    return Err(format!(
+                        "`{name}={other}` wants 0 or 1; nothing was started."
+                    ));
+                }
+            };
             tls.insert("allowInsecure".to_owned(), json!(allow_insecure));
             if !get("fp").is_empty() {
                 tls.insert("fingerprint".to_owned(), json!(get("fp")));
@@ -1535,6 +1543,20 @@ mod tests {
             vless_outbound("vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&allowInsecure=maybe")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn vless_tls_prefers_the_insecure_spelling() {
+        let off = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&allowInsecure=1&insecure=0",
+        )
+        .unwrap();
+        assert_eq!(off["streamSettings"]["tlsSettings"]["allowInsecure"], false);
+        let on = vless_outbound(
+            "vless://11111111-1111-1111-1111-111111111111@host.test:443?type=tcp&security=tls&allowInsecure=0&insecure=1",
+        )
+        .unwrap();
+        assert_eq!(on["streamSettings"]["tlsSettings"]["allowInsecure"], true);
     }
 
     #[test]
