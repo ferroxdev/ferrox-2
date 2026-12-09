@@ -85400,26 +85400,57 @@ mod tests {
         };
         thread::spawn(move || crate::hysteria_v1::serve_udp(&relay, &dial, None));
         let client = crate::conn::test_udp_bind("127.0.0.1:0").expect("binds");
-        client
-            .set_read_timeout(Some(QUIC_TEST_TIMEOUT))
-            .expect("timeout");
         let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
         packet.extend_from_slice(&echo_port.to_be_bytes());
         packet.extend_from_slice(b"v1udp");
-        client.send_to(&packet, relay_addr).expect("sends");
-        let mut back = [0u8; 2048];
-        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
-        let (from, payload) = parse_socks_udp(&back[..n]).expect("socks frame");
+        let from = probe_udp_echo(&client, &packet, relay_addr, b"v1udp");
         assert_eq!(from.port(), echo_port);
-        assert_eq!(payload, b"v1udp");
         let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
         packet.extend_from_slice(&other_port.to_be_bytes());
         packet.extend_from_slice(b"second");
-        client.send_to(&packet, relay_addr).expect("sends");
-        let (n, _) = recv_echo_until(&client, &mut back, Duration::from_secs(60));
-        let (from, payload) = parse_socks_udp(&back[..n]).expect("socks frame");
+        let from = probe_udp_echo(&client, &packet, relay_addr, b"second");
         assert_eq!(from.port(), other_port);
-        assert_eq!(payload, b"second");
+    }
+
+    fn probe_udp_echo(
+        sock: &std::net::UdpSocket,
+        packet: &[u8],
+        dest: std::net::SocketAddr,
+        want: &[u8],
+    ) -> std::net::SocketAddr {
+        let start = std::time::Instant::now();
+        let budget = Duration::from_secs(60);
+        sock.set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("timeout");
+        let mut buf = [0u8; 2048];
+        loop {
+            sock.send_to(packet, dest).expect("sends");
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) => {
+                    let Some((from, payload)) = parse_socks_udp(&buf[..n]) else {
+                        continue;
+                    };
+                    if payload == want {
+                        return from;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    assert!(
+                        start.elapsed() < budget,
+                        "echoes: no datagram in {:?}",
+                        start.elapsed()
+                    );
+                }
+                Err(error) => panic!("echoes: {error:?}"),
+            }
+        }
     }
 
     fn hysteria_v1_loop(auth: &str) -> (u16, Vec<Vec<u8>>) {
