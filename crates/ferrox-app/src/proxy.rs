@@ -35189,7 +35189,7 @@ fn origin_head(head: &mut Vec<u8>, line_end: Option<usize>, line: &RequestLine) 
     head.truncate(want + tail);
 }
 
-#[inline(always)]
+#[inline]
 fn wire_byte_ok(byte: u8) -> bool {
     byte > b' '
         && byte != 0x7f
@@ -35198,6 +35198,7 @@ fn wire_byte_ok(byte: u8) -> bool {
 
 /// Whether a name can be spelled in an authority, a CONNECT line or a URL path without changing its shape: no control byte or space, and none of the delimiters those forms read.
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::cast_ptr_alignment)]
 pub(crate) fn wire_name_ok(host: &str) -> bool {
     use std::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
@@ -35210,9 +35211,8 @@ pub(crate) fn wire_name_ok(host: &str) -> bool {
     let mut at = 0usize;
     // SSE2 is baseline on x86_64, and the load is unaligned because the host borrows its caller's bytes.
     unsafe {
-        let space = _mm_set1_epi8(b' ' as i8);
-        let delimiters =
-            [b'/', b'\\', b'?', b'#', b'@', b'[', b']', b':'].map(|byte| _mm_set1_epi8(byte as i8));
+        let space = _mm_set1_epi8(b' '.cast_signed());
+        let delimiters = (*b"/\\?#@[]:").map(|byte| _mm_set1_epi8(byte.cast_signed()));
         let zero = _mm_setzero_si128();
         while at + 16 <= bytes.len() {
             let word = _mm_loadu_si128(bytes.as_ptr().add(at).cast::<__m128i>());
@@ -35240,15 +35240,14 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
+    let (left, left_tail) = left.as_chunks::<8>();
+    let (right, right_tail) = right.as_chunks::<8>();
     let mut diff = 0u64;
-    let mut left_words = left.chunks_exact(8);
-    let mut right_words = right.chunks_exact(8);
-    for (left, right) in left_words.by_ref().zip(right_words.by_ref()) {
-        diff |= u64::from_ne_bytes(left.try_into().expect("eight bytes"))
-            ^ u64::from_ne_bytes(right.try_into().expect("eight bytes"));
+    for (left, right) in left.iter().zip(right) {
+        diff |= u64::from_ne_bytes(*left) ^ u64::from_ne_bytes(*right);
     }
     let mut tail = 0u8;
-    for (left, right) in left_words.remainder().iter().zip(right_words.remainder()) {
+    for (left, right) in left_tail.iter().zip(right_tail) {
         tail |= left ^ right;
     }
     (diff | u64::from(tail)) == 0

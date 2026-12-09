@@ -2123,15 +2123,14 @@ fn read_address(reader: &mut dyn Read, deadline: Instant) -> std::io::Result<Add
 
 fn password_agrees(password: &[u8; PASSWORD_LEN], given: &[u8]) -> bool {
     let given = &given[..PASSWORD_LEN];
-    let mut left = password.chunks_exact(8);
-    let mut right = given.chunks_exact(8);
+    let (left, left_tail) = password.as_chunks::<8>();
+    let (right, right_tail) = given.as_chunks::<8>();
     let mut diff = 0u64;
-    for (left, right) in left.by_ref().zip(right.by_ref()) {
-        diff |= u64::from_ne_bytes(left.try_into().expect("eight bytes"))
-            ^ u64::from_ne_bytes(right.try_into().expect("eight bytes"));
+    for (left, right) in left.iter().zip(right) {
+        diff |= u64::from_ne_bytes(*left) ^ u64::from_ne_bytes(*right);
     }
     let mut tail = 0u8;
-    for (left, right) in left.remainder().iter().zip(right.remainder()) {
+    for (left, right) in left_tail.iter().zip(right_tail) {
         tail |= left ^ right;
     }
     (diff | u64::from(tail)) == 0

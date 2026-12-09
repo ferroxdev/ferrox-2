@@ -580,6 +580,7 @@ fn connect_path(id: &str, nonce: &str) -> String {
     path
 }
 
+#[cfg(test)]
 fn sanitize_id(id: &str) -> String {
     if !id.contains(['%', '?']) {
         return id.to_owned();
