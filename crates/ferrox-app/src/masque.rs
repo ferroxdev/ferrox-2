@@ -30,7 +30,6 @@ use crate::wg_stack::{self, ClientFlow, Packet, ToTunnel, UdpForwarder, UdpRoute
 use crate::wireguard::DeviceConfig;
 
 const TICK: Duration = Duration::from_millis(10);
-const WORKER_POLL: Duration = Duration::from_millis(1);
 const DEMUX_POLL: Duration = Duration::from_millis(100);
 const WARP_ASSIGN_WAIT: Duration = Duration::from_millis(250);
 /// Reconnect schedule: the first dial is immediate, a failure doubles from a second to a
@@ -4194,7 +4193,7 @@ fn worker(
         }
         let sent_bytes_before = conn.stats().sent_bytes;
         // A held datagram waits for the acknowledgement that frees the send queue; it wakes this worker as a datagram of its own, so polling a shorter grain only burns CPU.
-        let wait = conn.timeout().unwrap_or(WORKER_POLL).min(WORKER_POLL);
+        let wait = conn.timeout().unwrap_or(TICK).min(TICK);
         let t_wait = Instant::now();
         match rx.recv_timeout(wait) {
             Ok(Arrival::Datagram(mut bytes, from)) => {
