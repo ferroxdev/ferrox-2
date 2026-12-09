@@ -2993,9 +2993,12 @@ impl Hopper {
         let port = ferrox_core::hysteria::pick_next(&ports, server.port(), entropy() as usize);
         let until = Instant::now()
             + Duration::from_millis(ferrox_core::hysteria::stay_ms(interval_ms, entropy()));
-        let captured = crate::proxy::flow_bind_settings();
-        let source = settings.0.or(captured.0);
-        let sockopts = settings.1.or(captured.1);
+        // Pair-atomic preference: a lane's own (source, sockopts) pair wins as a unit; merging per-field could mix one dial's source with another's sockopts.
+        let (source, sockopts) = if settings.0.is_some() || settings.1.is_some() {
+            settings
+        } else {
+            crate::proxy::flow_bind_settings()
+        };
         Ok(Self {
             server,
             ports,
@@ -3046,9 +3049,12 @@ impl Hopper {
         } else {
             server.port()
         };
-        let captured = crate::proxy::flow_bind_settings();
-        let source = settings.0.or(captured.0);
-        let sockopts = settings.1.or(captured.1);
+        // Pair-atomic preference: a lane's own (source, sockopts) pair wins as a unit; merging per-field could mix one dial's source with another's sockopts.
+        let (source, sockopts) = if settings.0.is_some() || settings.1.is_some() {
+            settings
+        } else {
+            crate::proxy::flow_bind_settings()
+        };
         if first
             .local_addr()
             .is_ok_and(|local| local.is_ipv6() != ip.is_ipv6())
@@ -3187,6 +3193,7 @@ impl Hopper {
                     .then(|| bind_datagram_plain(bind).ok())
                     .flatten()
             });
+            let moved = !rebind || rebound.is_some();
             if rebind && let Some(sock) = rebound {
                 self.apply_timeout(&sock);
                 let linger = now + Duration::from_millis(HOP_LINGER);
@@ -3198,9 +3205,14 @@ impl Hopper {
                 }
                 state.linger.push((left, linger));
             }
-            state.ip = ip;
-            state.port = port;
-            state.until = now + stay;
+            if moved {
+                state.ip = ip;
+                state.port = port;
+                state.until = now + stay;
+            } else {
+                // The rebind failed (pinned source family mismatch, dialer-proxy refusal): keep aiming at the socket we still hold and retry the move shortly instead of advertising the new destination over the old socket for a whole stay.
+                state.until = now + Duration::from_millis(250);
+            }
         }
         (
             Arc::clone(&state.current),

@@ -144,11 +144,8 @@ impl PaddingSender {
         Ok(())
     }
 
-    /// A non-empty payload gets the no-padding prefix; an empty one may be padded or omitted. A payload past the connection's limit is refused instead of emitted past the shaped cap.
+    /// A non-empty payload gets the no-padding prefix (the body itself is never refused for size: the shaped limit caps only an empty poll's drawn padding, and a prefix-only frame is valid at any body length); an empty one may be padded or omitted within that limit.
     fn padded(&mut self, body: &[u8]) -> Result<&[u8], String> {
-        if body.len() > self.limit {
-            return Err("psiphon meek padding: payload exceeds request limit".to_owned());
-        }
         self.padded.clear();
         if body.is_empty() {
             if coin_probability(self.config.omit) || self.limit <= 3 {
@@ -1218,7 +1215,8 @@ impl MeekFailure {
     fn rejected(status: u16) -> Self {
         Self {
             message: format!("psiphon meek status {status}"),
-            rejected: true,
+            // Only front rejections prove the body never reached the origin's padding cipher; a 5xx may have been forwarded (origin advanced), so its identical resend would desync.
+            rejected: matches!(status, 400 | 403 | 407 | 429),
             retry_after: None,
         }
     }
@@ -1525,13 +1523,14 @@ impl MeekHttp {
                             }
                             _ => None,
                         };
+                        let mut repad = false;
                         if let Some(sender) = sender.as_mut() {
                             if let Some(new_cookie) = &renewed {
                                 if sender.rekey(new_cookie).is_err() {
                                     return Err(failure.message);
                                 }
-                                owned = Some(sender.padded(raw_body)?.to_vec());
-                                body = owned.as_deref().unwrap_or(&[]);
+                                // Re-pad only after `open()` succeeds: advancing the fresh cipher for a body that may never be sent would desync every later request.
+                                repad = true;
                             } else if let Some(snapshot) = cipher_snapshot
                                 && sender.restore(snapshot).is_err()
                             {
@@ -1542,6 +1541,10 @@ impl MeekHttp {
                         let backoff = Duration::from_millis(50 * u64::from(attempts));
                         std::thread::sleep(failure.retry_after.unwrap_or_default().max(backoff));
                         self.open()?;
+                        if repad && let Some(sender) = sender.as_mut() {
+                            owned = Some(sender.padded(raw_body)?.to_vec());
+                            body = owned.as_deref().unwrap_or(&[]);
+                        }
                     }
                 }
             }
@@ -2727,9 +2730,9 @@ mod tests {
         }
     }
 
-    /// A payload past the connection limit is refused before any cipher advances; restoring a pre-pad cipher snapshot re-emits identical bytes for a front-rejected retry.
+    /// A payload past the connection limit still pads (prefix only, body verbatim) and round-trips; restoring a pre-pad cipher snapshot re-emits identical bytes for a front-rejected retry.
     #[test]
-    fn an_over_limit_payload_is_refused_and_a_restored_cipher_repeats_identical_bytes() {
+    fn an_over_limit_payload_pads_prefix_only_and_a_restored_cipher_repeats_identical_bytes() {
         let config = PaddingConfig {
             omit: 0.0,
             min: 8,
@@ -2737,10 +2740,13 @@ mod tests {
         };
         let mut sender =
             PaddingSender::new("key", "cookie", b"requests", config, 16).expect("sender");
-        assert_eq!(
-            sender.padded(&[7u8; 17]),
-            Err("psiphon meek padding: payload exceeds request limit".to_owned())
-        );
+        let wire = sender.pad(&[7u8; 17]).expect("pads past the limit");
+        assert_eq!(wire.len(), 18, "one prefix byte plus the body");
+        let mut receiver = PaddingReceiver::new("key", "cookie", b"requests").expect("receiver");
+        let mut sink = Vec::new();
+        receiver.feed(&wire, &mut sink).expect("feeds");
+        receiver.finish().expect("clean");
+        assert_eq!(sink, [7u8; 17], "the body survives verbatim");
         let snapshot = sender.snapshot();
         let first = sender.pad(&[7u8; 16]).expect("pads at the limit");
         assert_eq!(first.len(), 17);

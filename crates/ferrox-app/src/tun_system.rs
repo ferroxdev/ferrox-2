@@ -743,12 +743,18 @@ fn accept_loop(
                     let dial = match &destination {
                         crate::proxy::Destination::Address(asked) if asked.port() == 53 => {
                             let hijacked = match asked {
-                                SocketAddr::V4(_) => {
-                                    dns_hijack.0.map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
-                                }
-                                SocketAddr::V6(_) => {
-                                    dns_hijack.1.map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
-                                }
+                                SocketAddr::V4(_) => dns_hijack
+                                    .0
+                                    .map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                                    .or_else(|| {
+                                        dns_hijack.1.map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                                    }),
+                                SocketAddr::V6(_) => dns_hijack
+                                    .1
+                                    .map(|dns| SocketAddr::new(IpAddr::V6(dns), 53))
+                                    .or_else(|| {
+                                        dns_hijack.0.map(|dns| SocketAddr::new(IpAddr::V4(dns), 53))
+                                    }),
                             };
                             hijacked.map_or_else(
                                 || destination.clone(),

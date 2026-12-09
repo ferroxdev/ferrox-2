@@ -409,9 +409,11 @@ impl Hop {
             }
         }
         let mut sock = sock;
-        if sock
-            .local_addr()
-            .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6())
+        // A connected socket (a dialer-proxy shim) sends without naming a destination, so its family need not match the remote's: rebinding it would plain-bind past the shim. Only unconnected sockets rebind on family mismatch.
+        if !connected
+            && sock
+                .local_addr()
+                .is_ok_and(|local| local.is_ipv6() != remote.is_ipv6())
         {
             sock = bind_socket(&bind_for(&bind, remote.ip()))?;
             if let Some(hook) = &bind_hook {

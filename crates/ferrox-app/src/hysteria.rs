@@ -913,6 +913,35 @@ impl Pacer {
     fn commit(&mut self, n: usize) {
         self.tokens -= n as f64;
     }
+
+    /// Reserve `n` bytes atomically under the lock: concurrent writers cannot all peek the same tokens and drive the bucket negative. `false` means wait and retry.
+    #[allow(clippy::cast_precision_loss)]
+    fn try_reserve(&mut self, n: usize) -> bool {
+        self.refill(Instant::now());
+        if self.rate <= 0.0 {
+            return true;
+        }
+        if self.tokens >= n as f64 {
+            self.tokens -= n as f64;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return bytes a reserved send did not accept.
+    #[allow(clippy::cast_precision_loss)]
+    fn refund(&mut self, n: usize) {
+        self.tokens = (self.tokens + n as f64).min(262_144.0);
+    }
+
+    /// A write quantum sized to the rate (~0.1 s of tokens, clamped), so a low advertised rate still makes progress per slice instead of gating a whole 64 KiB chunk for hours.
+    fn quantum(&self) -> usize {
+        let tenth = (self.rate / 10.0).clamp(1024.0, 65_536.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let quantum = tenth as usize;
+        quantum.max(1)
+    }
 }
 
 #[derive(Clone)]
@@ -1214,39 +1243,43 @@ impl Write for Flow {
             return Ok(0);
         }
         if let Some(pacer) = self.write_pacer.clone() {
-            // Pace in chunks the bucket can satisfy (its burst caps a single wait), committing only bytes the stream accepted; a partial accept returns what landed so the caller's write_all resumes the rest.
+            // Reserve tokens atomically per quantum (shared bucket: peek/commit lets every concurrent writer spend the same tokens), refunding what the stream did not accept; a partial accept returns what landed so the caller's write_all resumes the rest.
+            let quantum = pacer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .quantum();
             let mut total = 0usize;
             while total < buf.len() {
-                let end = (total + 64 * 1024).min(buf.len());
+                let end = (total + quantum).min(buf.len());
                 let chunk = &buf[total..end];
                 loop {
-                    let deficit = {
+                    let reserved = {
                         let mut bucket = pacer
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        bucket.wait_for(Instant::now(), chunk.len())
+                        bucket.try_reserve(chunk.len())
                     };
-                    match deficit {
-                        None => break,
-                        Some(deficit) => {
-                            let closed = self
-                                .session
-                                .shared
-                                .lock()
-                                .map_or(true, |conn| conn.is_closed());
-                            if closed {
-                                return if total > 0 { Ok(total) } else { Err(broken()) };
-                            }
-                            std::thread::sleep(deficit.min(STREAM_POLL));
-                        }
+                    if reserved {
+                        break;
                     }
+                    let closed = self
+                        .session
+                        .shared
+                        .lock()
+                        .map_or(true, |conn| conn.is_closed());
+                    if closed {
+                        return if total > 0 { Ok(total) } else { Err(broken()) };
+                    }
+                    std::thread::sleep(STREAM_POLL.min(Duration::from_millis(5)));
                 }
                 let (_, written) =
                     send_all_metered(&self.session, self.stream, chunk, false, Some(&self.meter));
-                pacer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .commit(written);
+                if written < chunk.len() {
+                    pacer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .refund(chunk.len() - written);
+                }
                 total += written;
                 if written < chunk.len() {
                     break;
@@ -2615,6 +2648,15 @@ fn wire_addr(addr: SocketAddr) -> SocketAddr {
 static RESOLVING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
 
+/// Clears a name's in-flight marker when its background resolution ends, however it ends.
+struct ResolvingGuard(String);
+
+impl Drop for ResolvingGuard {
+    fn drop(&mut self) {
+        resolving().remove(&self.0);
+    }
+}
+
 fn resolving() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
     RESOLVING
         .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
@@ -2639,12 +2681,27 @@ fn target_peer(address: &str) -> Option<SocketAddr> {
     let key = format!("{host}:{port}");
     if resolving().insert(key.clone()) {
         let host = host.to_owned();
-        std::thread::spawn(move || {
-            if let Some(addr) = crate::proxy::resolve_endpoint(&host, port) {
-                crate::proxy::remember_lookup(&host, port, &[addr]);
-            }
+        let guard_key = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ferrox-resolve-peer".to_owned())
+            .spawn(move || {
+                let _guard = ResolvingGuard(guard_key);
+                if let Some(addrs) = crate::proxy::resolve_bounded(
+                    &host,
+                    port,
+                    crate::budgets::dial(),
+                    |host, port| {
+                        (host, port)
+                            .to_socket_addrs()
+                            .map(std::iter::Iterator::collect)
+                    },
+                ) {
+                    crate::proxy::remember_lookup(&host, port, &addrs);
+                }
+            });
+        if spawned.is_err() {
             resolving().remove(&key);
-        });
+        }
     }
     None
 }
@@ -2808,11 +2865,13 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
         source: OnceLock::new(),
     });
     let stop = Arc::new(AtomicBool::new(false));
+    let last_reply = Arc::new(Mutex::new(Instant::now()));
     let reader = std::thread::spawn({
         let session = session.clone();
         let lane = Arc::clone(&lane);
         let stop = Arc::clone(&stop);
-        move || client_reader(&session, &lane, &stop, &reply)
+        let last_reply = Arc::clone(&last_reply);
+        move || client_reader(&session, &lane, &stop, &reply, &last_reply)
     });
     let mut buf = vec![0u8; UDP_TARGET_BUF];
     // One wire buffer and one packet buffer, kept at capacity across the association's life so a steady relay never reallocates. The fragment list is born in the loop because its messages borrow the message's own bytes.
@@ -2822,10 +2881,15 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
     let session_id = 1u32;
     // The flow now relayed, cached off the rotation: the id it stamps, the destination compared per packet, and the string the wire's address field borrows — so no steady packet re-formats the address or takes the flow lock.
     let mut relayed: Option<(u32, SocketAddr, String)> = None;
-    // A quiet uplink window is not a dead association while replies still arrive on the reader: only stop or a finished reader ends the loop, never the relay socket's idle timeout alone.
+    // A quiet uplink window is not a dead association while replies still arrive on the reader; only stop, a finished reader, or a full idle budget with neither uplink nor downlink progress ends the loop.
+    let mut last_uplink = Instant::now();
+    let idle_budget = crate::budgets::udp_idle();
     loop {
         let (n, src) = match relay.recv_from(&mut buf) {
-            Ok(found) => found,
+            Ok(found) => {
+                last_uplink = Instant::now();
+                found
+            }
             Err(ref error)
                 if matches!(
                     error.kind(),
@@ -2833,6 +2897,12 @@ pub(crate) fn serve_udp(relay: &UdpSocket, dial: &Dial, peer: Option<std::net::I
                 ) =>
             {
                 if stop.load(Ordering::Relaxed) || reader.is_finished() {
+                    break;
+                }
+                let reply_quiet = last_reply
+                    .lock()
+                    .map_or(true, |stamp| stamp.elapsed() >= idle_budget);
+                if last_uplink.elapsed() >= idle_budget && reply_quiet {
                     break;
                 }
                 continue;
@@ -2967,7 +3037,13 @@ pub(crate) fn pace_with(pacer: &Arc<Mutex<Pacer>>, n: usize, stop: &AtomicBool) 
 }
 
 /// Drive the connection and hand every whole datagram of the flow being relayed back to the relay socket, re-wrapped in the socks5 UDP frame the client sent its first packet in. The drive stays `drive_once`'s, shared with the TCP pump, so writer and reader take the connection lock in the same one-turn shape and neither holds it across a socket wait; the `UDP_POLL` bound is how long a stop flag outlives the reader, since a UDP socket has no shutdown to wake a blocked read.
-fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpSocket) {
+fn client_reader(
+    session: &Session,
+    lane: &Lane,
+    stop: &AtomicBool,
+    relay: &UdpSocket,
+    last_reply: &Arc<Mutex<Instant>>,
+) {
     let mut reply_head = Vec::with_capacity(22);
     let mut assembled = Vec::new();
     loop {
@@ -2989,6 +3065,9 @@ fn client_reader(session: &Session, lane: &Lane, stop: &AtomicBool, relay: &UdpS
             }
             let (front, tail) =
                 crate::proxy::socks_udp_parts(&mut reply_head, &destination, payload);
+            if let Ok(mut stamp) = last_reply.lock() {
+                *stamp = Instant::now();
+            }
             let _ = crate::proxy::send_to_two(relay, front, tail, src);
         }
     }
@@ -3078,6 +3157,7 @@ fn relay_datagrams(
         let whole = flow.defrag.feed_allow_empty(&message, &mut assembled);
         let forged = whole.is_err();
         let mut retire = false;
+        let mut reopen: Option<(SocketAddr, Vec<u8>)> = None;
         match whole {
             Ok(Some((address, payload))) => {
                 let blocked = inbound.plan.as_ref().is_some_and(|plan| {
@@ -3087,8 +3167,9 @@ fn relay_datagrams(
                 });
                 if !blocked && let Some(peer) = target_peer(address) {
                     if !flow.mapped && peer.is_ipv6() {
-                        // The flow's socket is IPv4-only (single-family fallback): retire it so the next datagram reopens at the destination's family instead of blackholing every retry.
+                        // The flow's socket is IPv4-only (single-family fallback): retire it and reopen at the destination's family, delivering this datagram on the new socket instead of dropping it.
                         retire = true;
+                        reopen = Some((peer, payload.to_vec()));
                     } else if flow
                         .target
                         .send_to(payload, target_addr(flow.mapped, peer))
@@ -3105,6 +3186,20 @@ fn relay_datagrams(
             old.stop.store(true, Ordering::Relaxed);
             if let Some(reader) = old.reader.take() {
                 retired.push(reader);
+            }
+            if let Some((peer, payload)) = reopen
+                && let Some(opened) =
+                    open_udp(shared, sock, session, peer, inbound.peer_pacer.clone())
+            {
+                let mut opened = opened;
+                if opened
+                    .target
+                    .send_to(&payload, target_addr(opened.mapped, peer))
+                    .is_ok()
+                {
+                    opened.last = now;
+                }
+                inbound.udp.insert(session, opened);
             }
         }
         if forged
@@ -3946,6 +4041,32 @@ mod tests {
             target_peer("nonexistent.invalid:443"),
             None,
             "an in-flight name stays a miss, spawned once"
+        );
+    }
+
+    /// Reserves are atomic: a second writer cannot spend tokens the first already took, and a refund returns unaccepted bytes.
+    #[test]
+    fn pacer_reserve_is_atomic_and_refundable() {
+        let mut bucket = Pacer::new(1_000_000);
+        assert!(bucket.try_reserve(200_000));
+        assert!(
+            !bucket.try_reserve(200_000),
+            "the same burst cannot be spent twice"
+        );
+        bucket.refund(150_000);
+        assert!(
+            bucket.try_reserve(200_000),
+            "refunded tokens are spendable again"
+        );
+        assert_eq!(
+            bucket.quantum(),
+            65_536,
+            "a 1 MB/s rate clamps the quantum at 64 KiB"
+        );
+        assert_eq!(
+            Pacer::new(8_000).quantum(),
+            1024,
+            "a tiny rate keeps a small quantum"
         );
     }
 

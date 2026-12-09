@@ -314,6 +314,11 @@ class Engine(
             false
         }
         if (!awaitExit(4)) {
+            if (interrupted) {
+                // Interrupted during the grace wait: never escalate on a shortened fuse — restore the flag and leave the process to its stop file.
+                Thread.currentThread().interrupt()
+                return
+            }
             process.destroy()
             if (!awaitExit(1)) process.destroyForcibly()
         }

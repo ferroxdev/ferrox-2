@@ -144,8 +144,14 @@ fn retired() -> std::sync::MutexGuard<'static, Vec<std::thread::JoinHandle<()>>>
 
 impl SinkWorker {
     fn shutdown(mut self) {
-        // Bounded: a writer parked in a blocked write must not hold process exit or a sink swap hostage.
-        let _ = self.tx.try_send(SinkMsg::Shutdown);
+        // Bounded: a writer parked in a blocked write must not hold process exit or a sink swap hostage. A full channel retries briefly so the shutdown is not lost exactly when the writer is behind.
+        let mut sent = self.tx.try_send(SinkMsg::Shutdown).is_ok();
+        let mut tries = 0;
+        while !sent && tries < 40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            sent = self.tx.try_send(SinkMsg::Shutdown).is_ok();
+            tries += 1;
+        }
         if let Some(handle) = self.handle.take() {
             let mut parked = retired();
             let mut finished = Vec::new();
@@ -409,21 +415,23 @@ fn parse_mask(text: &str) -> Result<(u8, i64), String> {
 }
 
 /// Install the access sink before any inbound opens; a path that cannot be opened stops startup.
+/// Serializes sink swaps so the live writer and `CONFIG` always belong to the same install; records never see an empty slot because the new worker replaces the old atomically.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
 pub(crate) fn install(root: &Json) -> Result<Config, String> {
     let config = parse(root)?;
     let writer = open_access(config.access.as_deref())?;
-    // Take the old worker out under a short lock, then run its (bounded) shutdown with no guard held: records see an empty slot and drop promptly instead of convoying behind a parked writer.
-    let old = sink_slot().take();
+    let _installing = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old = {
+        let mut slot = sink_slot();
+        std::mem::replace(&mut *slot, writer.map(spawn_writer))
+    };
+    *lock() = Some(config.clone());
     if let Some(old) = old {
         old.shutdown();
     }
-    {
-        let mut slot = sink_slot();
-        if slot.is_none() {
-            *slot = writer.map(spawn_writer);
-        }
-    }
-    *lock() = Some(config.clone());
     Ok(config)
 }
 
@@ -454,6 +462,9 @@ pub(crate) fn restart() -> Result<(), String> {
                 let SinkMsg::Swap(next, _) = message else {
                     unreachable!("the swap send owns this message shape");
                 };
+                let _installing = INSTALL_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let old = sink_slot().take();
                 if let Some(old) = old {
                     old.shutdown();
@@ -465,6 +476,9 @@ pub(crate) fn restart() -> Result<(), String> {
             }
         }
     } else {
+        let _installing = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut slot = sink_slot();
         if slot.is_none() {
             *slot = writer.map(spawn_writer);

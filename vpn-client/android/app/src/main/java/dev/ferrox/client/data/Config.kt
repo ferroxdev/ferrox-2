@@ -881,7 +881,7 @@ private fun trojanOutbound(share: Share): JsonObject {
                 })
             })
         })
-        put("streamSettings", streamFromShare(share))
+        put("streamSettings", streamFromShare(share, trojan = true))
     }
 }
 
@@ -1188,7 +1188,7 @@ private fun wireguardOutbound(share: Share): JsonObject {
     }
 }
 
-private fun streamFromShare(share: Share): JsonObject {
+private fun streamFromShare(share: Share, trojan: Boolean = false): JsonObject {
     val network = (get(share, "type") ?: get(share, "network") ?: "tcp").let {
         when (it) {
             "websocket" -> "ws"
@@ -1200,6 +1200,8 @@ private fun streamFromShare(share: Share): JsonObject {
     val security = get(share, "security") ?: when {
         get(share, "pbk") != null -> "reality"
         truthy(get(share, "tls")) -> "tls"
+        // A trojan link without `security` is TLS (the reference default for the scheme); plaintext would leak the password and kill the lane.
+        trojan -> "tls"
         else -> "none"
     }
     val sni = get(share, "sni") ?: get(share, "host") ?: share.host

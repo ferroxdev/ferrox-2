@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+#[derive(Clone)]
 struct Share {
     userinfo: String,
     host: String,
@@ -56,7 +57,7 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 fn split(link: &str) -> Result<Share, String> {
-    let (_scheme, rest) = link
+    let (scheme, rest) = link
         .split_once("://")
         .ok_or_else(|| "a share link needs a scheme; nothing was started.".to_owned())?;
     let before_hash = rest.split_once('#').map_or(rest, |(body, _)| body);
@@ -68,7 +69,18 @@ fn split(link: &str) -> Result<Share, String> {
             text.parse::<u16>()
                 .map_err(|_| format!("`{text}` is not a port; nothing was started."))?,
         ),
-        None => (hostport, 0),
+        None => (
+            hostport,
+            match scheme.to_ascii_lowercase().as_str() {
+                "snell" => 8388,
+                "ss" if !userinfo.is_empty() => 8388,
+                "ss" => 0,
+                "wg" | "wireguard" => 51820,
+                "socks" | "socks5" => 1080,
+                "http" => 80,
+                _ => 443,
+            },
+        ),
     };
     let host = host
         .strip_prefix('[')
@@ -80,7 +92,10 @@ fn split(link: &str) -> Result<Share, String> {
             continue;
         }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        params.insert(percent_decode(key), percent_decode(value));
+        params.insert(
+            percent_decode(key).to_ascii_lowercase(),
+            percent_decode(value),
+        );
     }
     Ok(Share {
         userinfo: percent_decode(userinfo),
@@ -145,25 +160,32 @@ pub fn outbound(link: &str) -> Result<Value, String> {
 fn stream_from_share(share: &Share) -> Value {
     let network = get(share, "type")
         .or_else(|| get(share, "network"))
-        .unwrap_or("tcp");
-    let security = get(share, "security").unwrap_or_else(|| {
-        if get(share, "pbk").is_some() {
-            "reality"
-        } else if truthy(get(share, "tls")) {
-            "tls"
-        } else {
-            "none"
-        }
-    });
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let security = get(share, "security").map_or_else(
+        || {
+            if get(share, "pbk").is_some() {
+                "reality".to_owned()
+            } else if truthy(get(share, "tls")) {
+                "tls".to_owned()
+            } else {
+                "none".to_owned()
+            }
+        },
+        str::to_ascii_lowercase,
+    );
     let sni = get(share, "sni")
         .or_else(|| get(share, "host"))
         .unwrap_or(share.host.as_str());
     let mut stream = json!({"network": network, "security": security});
-    match security {
+    match security.as_str() {
         "tls" => {
             let mut tls = json!({"serverName": sni});
             if truthy(get(share, "allowinsecure").or_else(|| get(share, "insecure"))) {
                 tls["allowInsecure"] = Value::Bool(true);
+            }
+            if let Some(pin) = get(share, "pinnedpeercertsha256") {
+                tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
             }
             if let Some(alpn) = get(share, "alpn") {
                 tls["alpn"] = json!(alpn.split(',').collect::<Vec<_>>());
@@ -191,7 +213,7 @@ fn stream_from_share(share: &Share) -> Value {
         }
         _ => {}
     }
-    match network {
+    match network.as_str() {
         "ws" | "websocket" => {
             let mut path = get(share, "path").unwrap_or("/").to_owned();
             let mut ws = json!({"path": path.clone()});
@@ -283,7 +305,7 @@ fn vless_outbound(share: &Share) -> Value {
 }
 
 fn vmess(link: &str) -> Result<Value, String> {
-    let body = link.trim_start_matches("vmess://");
+    let body = link.split_once("://").map_or(link, |(_, body)| body);
     let body = body.split('#').next().unwrap_or(body);
     let bytes = decode_base64(body.trim())
         .ok_or_else(|| "a vmess link body is not base64; nothing was started.".to_owned())?;
@@ -367,15 +389,22 @@ fn vmess(link: &str) -> Result<Value, String> {
 }
 
 fn trojan_outbound(share: &Share) -> Value {
-    let (password, _) = userinfo(share);
+    // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
+    let mut owned = share.clone();
+    if get(&owned, "security").is_none()
+        && get(&owned, "tls").is_none()
+        && get(&owned, "pbk").is_none()
+    {
+        owned.params.insert("security".to_owned(), "tls".to_owned());
+    }
     json!({
         "protocol": "trojan",
         "settings": {"servers": [{
             "address": &share.host,
             "port": share.port,
-            "password": password
+            "password": share.userinfo.as_str()
         }]},
-        "streamSettings": stream_from_share(share)
+        "streamSettings": stream_from_share(&owned)
     })
 }
 
@@ -444,6 +473,9 @@ fn hysteria_outbound(share: &Share, version: u8) -> Value {
     }
     if let Some(obfs) = get(share, "obfs") {
         tls["obfs"] = Value::String(obfs.to_owned());
+    }
+    if let Some(obfs_password) = get(share, "obfs-password") {
+        tls["obfs-password"] = Value::String(obfs_password.to_owned());
     }
     json!({
         "protocol": "hysteria",
@@ -604,13 +636,39 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
         .or_else(|| get(share, "public-key"))
         .or_else(|| get(share, "peer"))
         .ok_or_else(|| "a wireguard link needs `publickey`; nothing was started.".to_owned())?;
-    let endpoint = get(share, "endpoint")
-        .map_or_else(|| format!("{}:{}", share.host, share.port), str::to_owned);
+    let endpoint = get(share, "endpoint").map_or_else(
+        || {
+            if share.host.contains(':') {
+                format!("[{}]:{}", share.host, share.port)
+            } else {
+                format!("{}:{}", share.host, share.port)
+            }
+        },
+        str::to_owned,
+    );
     let mut settings = json!({
         "secretKey": secret,
         "address": get(share, "address").map_or_else(|| vec!["10.0.0.2/32".to_owned()], |value| value.split(',').map(str::to_owned).collect::<Vec<_>>()),
         "peers": [{"publicKey": public, "endpoint": endpoint}]
     });
+    if let Some(psk) = get(share, "presharedkey")
+        .or_else(|| get(share, "pre-shared-key"))
+        .or_else(|| get(share, "psk"))
+    {
+        settings["peers"][0]["preSharedKey"] = Value::String(psk.to_owned());
+    }
+    if let Some(reserved) = get(share, "reserved") {
+        settings["peers"][0]["reserved"] = json!(
+            reserved
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u64>().ok())
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(allowed) = get(share, "allowedips") {
+        settings["peers"][0]["allowedIPs"] =
+            json!(allowed.split(',').map(str::trim).collect::<Vec<_>>());
+    }
     if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
         settings["mtu"] = json!(mtu);
     }
@@ -690,6 +748,89 @@ mod tests {
             "KEY"
         );
         assert_eq!(value["streamSettings"]["wsSettings"]["path"], "/ws");
+    }
+
+    /// A trojan link without `security` is TLS with the whole decoded userinfo as its password (the reference default): never plaintext, never truncated at an encoded colon.
+    #[test]
+    fn a_trojan_link_without_security_is_tls_with_the_full_password() {
+        let value = outbound("trojan://p%40ss%3Aword@example.com:443#x").expect("parses");
+        assert_eq!(protocol(&value), "trojan");
+        assert_eq!(value["settings"]["servers"][0]["password"], "p@ss:word");
+        assert_eq!(value["streamSettings"]["security"], "tls");
+    }
+
+    /// The pinned-certificate hash survives conversion into tlsSettings instead of silently widening trust to any CA-valid cert.
+    #[test]
+    fn a_tls_pin_survives_share_conversion() {
+        let value = outbound(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&pinnedPeerCertSha256=AB12CD",
+        )
+        .expect("parses");
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+            "AB12CD"
+        );
+    }
+
+    /// Canonical camelCase share parameters (serviceName, allowInsecure) and uppercase values convert the same as their lowercase spellings.
+    #[test]
+    fn camel_case_share_parameters_are_honored() {
+        let value = outbound(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=TLS&type=GRPC&serviceName=svc&allowInsecure=1",
+        )
+        .expect("parses");
+        assert_eq!(value["streamSettings"]["network"], "grpc");
+        assert_eq!(
+            value["streamSettings"]["grpcSettings"]["serviceName"],
+            "svc"
+        );
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["allowInsecure"],
+            true
+        );
+    }
+
+    /// A hysteria2 salamander password reaches tlsSettings, without which the carrier is refused at dial time.
+    #[test]
+    fn a_hysteria2_obfs_password_survives_share_conversion() {
+        let value = outbound(
+            "hysteria2://pw@example.com:443?obfs=salamander&obfs-password=secret&insecure=1",
+        )
+        .expect("parses");
+        assert_eq!(value["streamSettings"]["tlsSettings"]["obfs"], "salamander");
+        assert_eq!(
+            value["streamSettings"]["tlsSettings"]["obfs-password"],
+            "secret"
+        );
+    }
+
+    /// `WireGuard` share fields (preshared key, reserved bytes, allowed IPs) survive, and an IPv6 endpoint is bracketed.
+    #[test]
+    fn a_wireguard_link_keeps_psk_reserved_allowed_and_brackets_ipv6() {
+        let value = outbound(
+            "wg://privkey@[::1]:51820?publickey=PK&presharedkey=PSK&reserved=1,2,3&allowedIPs=10.0.0.0/24",
+        )
+        .expect("parses");
+        let peer = &value["settings"]["peers"][0];
+        assert_eq!(peer["endpoint"], "[::1]:51820");
+        assert_eq!(peer["preSharedKey"], "PSK");
+        assert_eq!(peer["reserved"], json!([1, 2, 3]));
+        assert_eq!(peer["allowedIPs"], json!(["10.0.0.0/24"]));
+    }
+
+    /// An uppercase VMESS scheme strips like the lowercase one.
+    #[test]
+    fn an_uppercase_vmess_scheme_parses() {
+        let json = r#"{"v":"2","add":"example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"tcp","tls":""}"#;
+        let link = format!("VMESS://{}", encode_base64(json.as_bytes()));
+        let value = outbound(&link).expect("parses");
+        assert_eq!(protocol(&value), "vmess");
+    }
+
+    /// An unknown scheme is refused by the builder itself, so `up --link` can reject it before stopping a running lane.
+    #[test]
+    fn an_unknown_scheme_is_refused_by_the_builder() {
+        assert!(outbound("nosuch://u@example.com:443").is_err());
     }
 
     #[test]

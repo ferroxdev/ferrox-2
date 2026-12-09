@@ -305,10 +305,27 @@ fn parse_endpoints(text: &str) -> Result<Vec<SocketAddr>, String> {
     if let Ok(address) = text.parse() {
         return Ok(vec![address]);
     }
-    let addresses: Vec<SocketAddr> = text
-        .to_socket_addrs()
-        .map_err(|error| format!("wireguard endpoint `{text}` does not resolve: {error}"))?
-        .collect();
+    // Bounded resolve (installed resolver first, dial budget): a hostname endpoint must never park startup in an unbounded system lookup or leak to the system resolver past the configured DNS.
+    let Some((host, port_text)) = text.rsplit_once(':') else {
+        return Err(format!(
+            "wireguard endpoint `{text}` resolves to no address"
+        ));
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port: u16 = port_text
+        .parse()
+        .map_err(|_| format!("wireguard endpoint `{text}` does not resolve"))?;
+    let addresses =
+        crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+            (host, port)
+                .to_socket_addrs()
+                .map(std::iter::Iterator::collect)
+        })
+        .filter(|addresses| !addresses.is_empty())
+        .ok_or_else(|| format!("wireguard endpoint `{text}` resolves to no address"))?;
     let addresses = limit_candidates(addresses);
     if addresses.is_empty() {
         return Err(format!(

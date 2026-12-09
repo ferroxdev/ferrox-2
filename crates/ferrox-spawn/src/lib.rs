@@ -379,8 +379,17 @@ pub(crate) mod android {
                 }
                 break;
             }
-            // Slice elapsed with no verdict yet: a finished child closed the write end, so one last read settles it without blocking.
-            if wait_pid(pid, false) != 0 {
+            // Slice elapsed with no verdict yet: a finished child closed the write end, so one last read settles it without blocking. Peek with WNOWAIT: reaping here would discard the exit status the caller's own wait must observe.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let peeked = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if peeked == 0 {
                 loop {
                     let read = unsafe {
                         libc::read(

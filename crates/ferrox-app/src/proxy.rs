@@ -11658,7 +11658,13 @@ impl ResolvePool {
     }
 }
 
+thread_local! {
+    /// Set on resolve-pool workers: a job whose lookup re-enters `resolve_bounded` runs inline instead of queueing behind its own pool (self-starvation under a dead system resolver).
+    static IN_RESOLVE_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn resolve_worker(receiver: &Mutex<Receiver<ResolveJob>>) {
+    IN_RESOLVE_POOL.with(|flag| flag.set(true));
     loop {
         let job = {
             let receiver = receiver
@@ -11740,6 +11746,9 @@ where
         .unwrap_or(host);
     if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
         return Some(vec![SocketAddr::new(ip, port)]);
+    }
+    if IN_RESOLVE_POOL.with(std::cell::Cell::get) {
+        return lookup(host, port).ok().filter(|addrs| !addrs.is_empty());
     }
     let (sender, receiver) = sync_channel(1);
     let job = ResolveJob {

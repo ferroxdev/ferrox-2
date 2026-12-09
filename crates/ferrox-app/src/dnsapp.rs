@@ -481,6 +481,23 @@ fn question_end(msg: &[u8]) -> Option<usize> {
     at.checked_add(4).filter(|end| *end <= msg.len())
 }
 
+thread_local! {
+    /// Depth of `lookup_inner` calls on this thread: a transport dial below that re-enters resolution must not recurse into another network fetch (the resolver's own server name), while hosts/cache/system answers stay available.
+    static IN_LOOKUP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct LookupGuard;
+
+impl Drop for LookupGuard {
+    fn drop(&mut self) {
+        IN_LOOKUP.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn in_lookup() -> bool {
+    IN_LOOKUP.with(|depth| depth.get() > 0)
+}
+
 impl Resolver {
     /// The built resolver a root config names, or `None` when the config has
     /// no `dns` block. A block with no servers is the reference's localhost
@@ -703,7 +720,7 @@ impl Resolver {
         let found = self.lookup_inner(name, false, true).records();
         let from_hosts = found.as_ref().is_some_and(|(_, ttl)| *ttl == HOSTS_TTL);
         Self::prefer_bootstrap(name, found, || {
-            if from_hosts {
+            if from_hosts || in_lookup() {
                 None
             } else {
                 Self::bootstrap_resolve(name)
@@ -1045,20 +1062,8 @@ impl Resolver {
     }
 
     fn lookup_inner(self: &Arc<Self>, name: &str, fake_enabled: bool, force_local: bool) -> Lookup {
-        // Reentrancy guard: a transport dial below may resolve its server through sockopt/conn helpers that consult this resolver again on the same thread. The nested call fails fast (callers fall back to the bounded system resolve) instead of recursing to stack overflow.
-        thread_local! {
-            static IN_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-        struct LookupGuard;
-        impl Drop for LookupGuard {
-            fn drop(&mut self) {
-                IN_LOOKUP.with(|flag| flag.set(false));
-            }
-        }
-        if IN_LOOKUP.with(std::cell::Cell::get) {
-            return Lookup::Failed;
-        }
-        IN_LOOKUP.with(|flag| flag.set(true));
+        // Reentrancy guard: a transport dial below may resolve its server through sockopt/conn helpers that consult this resolver again on the same thread. Hosts, cache and system answers still serve nested calls; only a nested network fetch is refused (see `query_server`), so the cycle breaks without stack overflow.
+        IN_LOOKUP.with(|depth| depth.set(depth.get() + 1));
         let _guard = LookupGuard;
         let (v4, v6) = self.strategy.families();
         self.lookup_with(name, v4, v6, fake_enabled, force_local)
@@ -1496,6 +1501,10 @@ impl Resolver {
                     stale = Some((deadline, record.answer()));
                 }
             }
+        }
+        if IN_LOOKUP.with(|depth| depth.get() >= 2) {
+            // Nested inside an outer lookup on this thread (the primary lookup runs at depth 1): the cache above already answered what it could; a network fetch from here is the resolver resolving its own server — refuse it and let the caller fall back bounded.
+            return Self::stale_answer(stale, Instant::now());
         }
         let fetched = self.fetch(index, name, family, force_local, target);
         let cacheable = match &fetched {

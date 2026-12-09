@@ -1424,6 +1424,7 @@ fn relay_datagrams(
         else {
             continue;
         };
+        pending.stamp = now_nanos();
         let whole = pending.assocs.list[at]
             .defrag
             .feed(&message, &mut assembled);
@@ -1930,7 +1931,14 @@ impl Router<'_> {
             crate::quic::flush_egress(&mut conn, sock);
             inbound.send.bump();
             if let Ok(mut lane) = inbound.udp.lock() {
-                lane.reap_pending(now, idle_nanos);
+                lane.reap_pending(
+                    now,
+                    idle_nanos.max(
+                        u64::try_from(UDP_RESOLVE_BUDGET.as_nanos())
+                            .unwrap_or(u64::MAX)
+                            .saturating_add(1_000_000_000),
+                    ),
+                );
                 lane.flows.retain(|_, flow| {
                     let idle = now.saturating_sub(flow.last.load(Ordering::Relaxed)) > idle_nanos;
                     if idle {

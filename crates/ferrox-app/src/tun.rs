@@ -736,11 +736,25 @@ fn split_gso(packet: &[u8], gso_size: u16) -> Option<Vec<Vec<u8>>> {
         let last = end == payload.len();
         let mut segment = Vec::with_capacity(header_len + (end - at));
         segment.extend_from_slice(&packet[..header_len]);
-        segment[2..4].copy_from_slice(
-            &u16::try_from(header_len + (end - at))
-                .unwrap_or(u16::MAX)
-                .to_be_bytes(),
-        );
+        let seg_len = header_len + (end - at);
+        if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+            // IPv6: payload length at [4..6]; the flow label in [0..4] is not a length.
+            let payload_len = u16::try_from(seg_len.saturating_sub(40)).unwrap_or(u16::MAX);
+            segment[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        } else {
+            segment[2..4]
+                .copy_from_slice(&u16::try_from(seg_len).unwrap_or(u16::MAX).to_be_bytes());
+            // Recompute the IPv4 header checksum over the rewritten length.
+            segment[10..12].copy_from_slice(&[0, 0]);
+            let mut sum: u32 = 0;
+            for pair in segment[..tcp_at].as_chunks::<2>().0 {
+                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            segment[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        }
         let seq = tcp.seq.wrapping_add(at as u32);
         segment[tcp_at + 4..tcp_at + 8].copy_from_slice(&seq.to_be_bytes());
         if !last {
@@ -1392,7 +1406,7 @@ impl Device {
                     None => return Ok(0),
                     Some(0) => {}
                     Some(len) => {
-                        self.gso_size = u16::from_be_bytes([header[4], header[5]]);
+                        self.gso_size = u16::from_le_bytes([header[4], header[5]]);
                         return Ok(len);
                     }
                 }
@@ -1665,10 +1679,10 @@ fn virtio_header(packet: &[u8], gso: Option<u16>) -> [u8; VIRTIO_NET_HDR_LEN] {
     } else {
         VIRTIO_NET_HDR_GSO_TCPV4
     };
-    header[2..4].copy_from_slice(&(ip_header as u16 + 20).to_ne_bytes());
-    header[4..6].copy_from_slice(&mss.to_ne_bytes());
-    header[6..8].copy_from_slice(&(ip_header as u16).to_ne_bytes());
-    header[8..10].copy_from_slice(&16u16.to_ne_bytes());
+    header[2..4].copy_from_slice(&(ip_header as u16 + 20).to_le_bytes());
+    header[4..6].copy_from_slice(&mss.to_le_bytes());
+    header[6..8].copy_from_slice(&(ip_header as u16).to_le_bytes());
+    header[8..10].copy_from_slice(&16u16.to_le_bytes());
     header
 }
 
@@ -3076,11 +3090,9 @@ impl Handler {
                         sent_for_reader,
                     ) {
                         stop.store(true, Relaxed);
-                        let mut table = self.legs.table();
                         if table.get(&key).is_some_and(|leg| leg.id == id) {
                             table.remove(&key);
                         }
-                        drop(table);
                         return Err(error);
                     }
                     break (id, socket);
@@ -3095,11 +3107,8 @@ impl Handler {
                 *heard = Instant::now();
             }
         }
-        let mut frame = std::mem::take(&mut self.frame);
-        let (front, tail) = crate::proxy::socks_udp_parts(&mut frame, &target, payload);
-        let sent = crate::proxy::send_two(&leg, front, tail);
-        self.frame = frame;
-        if sent.is_ok() {
+        // Record before sending: a fast loopback reply can be checked by the reader before a post-send insert lands, and would be dropped as invented.
+        {
             let table = self.legs.table();
             if let Some(entry) = table.get(&key)
                 && let Some(sent_arc) = &entry.sent
@@ -3107,9 +3116,21 @@ impl Handler {
             {
                 record_sent(&mut sent_set, target);
             }
-        } else {
+        }
+        let mut frame = std::mem::take(&mut self.frame);
+        let (front, tail) = crate::proxy::socks_udp_parts(&mut frame, &target, payload);
+        let sent = crate::proxy::send_two(&leg, front, tail);
+        self.frame = frame;
+        if sent.is_err() {
             let mut table = self.legs.table();
-            if table.get(&key).is_some_and(|leg| leg.id == id) {
+            let drop_leg = table.get(&key).is_some_and(|leg| leg.id == id);
+            if let Some(entry) = table.get(&key)
+                && let Some(sent_arc) = &entry.sent
+                && let Ok(mut sent_set) = sent_arc.lock()
+            {
+                sent_set.remove(&target);
+            }
+            if drop_leg {
                 table.remove(&key);
             }
         }
@@ -4363,6 +4384,43 @@ mod tests {
             split_gso(&pkt, 64).is_none(),
             "a packet within one segment stays whole"
         );
+    }
+
+    /// An IPv6 superpacket splits under its payload-length field, with the flow label untouched and FIN only on the last segment.
+    #[test]
+    fn an_ipv6_gso_superpacket_splits_at_its_payload_length() {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0x60, 0, 0, 0]); // version/traffic/flow
+        pkt.extend_from_slice(&30u16.to_be_bytes()); // payload: tcp header + 10 bytes
+        pkt.extend_from_slice(&[6, 64]); // next header TCP, hop limit
+        pkt.extend_from_slice(&[0u8; 15]);
+        pkt.push(2); // source ::2
+        pkt.extend_from_slice(&[0u8; 15]);
+        pkt.push(1); // destination ::1
+        pkt.extend_from_slice(&12345u16.to_be_bytes());
+        pkt.extend_from_slice(&80u16.to_be_bytes());
+        pkt.extend_from_slice(&1000u32.to_be_bytes());
+        pkt.extend_from_slice(&7u32.to_be_bytes());
+        pkt.extend_from_slice(&[5 << 4, FLAG_ACK | FLAG_FIN]);
+        pkt.extend_from_slice(&4096u16.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 0]);
+        pkt.extend_from_slice(b"0123456789");
+        let segments = split_gso(&pkt, 4).expect("splits");
+        assert_eq!(segments.len(), 3);
+        for (index, segment) in segments.iter().enumerate() {
+            assert_eq!(&segment[0..4], &[0x60, 0, 0, 0], "flow label untouched");
+            let payload_len = u16::from_be_bytes([segment[4], segment[5]]) as usize;
+            assert_eq!(payload_len, 20 + [4, 4, 2][index], "segment {index}");
+            let (_ip, body) = ip_head(segment).expect("parses");
+            let (tcp, payload) = tcp_head(body).expect("tcp");
+            assert_eq!(tcp.seq, 1000 + 4 * index as u32, "segment {index}");
+            assert_eq!(payload.len(), [4, 4, 2][index], "segment {index}");
+            if index < 2 {
+                assert_eq!(tcp.flags & FLAG_FIN, 0, "segment {index} carries no FIN");
+            } else {
+                assert_ne!(tcp.flags & FLAG_FIN, 0, "the last segment carries FIN");
+            }
+        }
     }
 
     #[test]

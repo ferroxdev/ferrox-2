@@ -1367,6 +1367,7 @@ pub fn outbound_from_link(link: &str, protocol: Protocol) -> Result<Value, Strin
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn stream_from_share(share: &Share) -> Value {
     let network = get(share, "type")
         .or_else(|| get(share, "network"))
@@ -1395,6 +1396,11 @@ fn stream_from_share(share: &Share) -> Value {
             }
             if let Some(fp) = get(share, "fp").or_else(|| get(share, "fingerprint")) {
                 tls["fingerprint"] = Value::String(fp.to_owned());
+            }
+            if let Some(pin) =
+                get(share, "pinnedPeerCertSha256").or_else(|| get(share, "pinned_peer_cert_sha256"))
+            {
+                tls["pinnedPeerCertSha256"] = Value::String(pin.to_owned());
             }
             stream["tlsSettings"] = tls;
         }
@@ -1559,15 +1565,22 @@ fn vmess_outbound(link: &str) -> Result<Value, String> {
 }
 
 fn trojan_outbound(share: &Share) -> Value {
-    let (password, _) = userinfo(share);
+    // The whole decoded userinfo is the password; a trojan link without `security` is TLS (the reference default), never plaintext.
+    let mut owned = share.clone();
+    if get(&owned, "security").is_none()
+        && get(&owned, "tls").is_none()
+        && get(&owned, "pbk").is_none()
+    {
+        owned.params.insert("security".to_owned(), "tls".to_owned());
+    }
     json!({
         "protocol": "trojan",
         "settings": {"servers": [{
             "address": &share.host,
             "port": share.port,
-            "password": password
+            "password": share.userinfo.as_str()
         }]},
-        "streamSettings": stream_from_share(share)
+        "streamSettings": stream_from_share(&owned)
     })
 }
 
@@ -1639,6 +1652,9 @@ fn hysteria_outbound(share: &Share, protocol: Protocol) -> Value {
     }
     if let Some(obfs) = get(share, "obfs") {
         tls["obfs"] = Value::String(obfs.to_owned());
+    }
+    if let Some(obfs_password) = get(share, "obfs-password") {
+        tls["obfs-password"] = Value::String(obfs_password.to_owned());
     }
     json!({
         "protocol": "hysteria",
@@ -1790,6 +1806,7 @@ fn naive_outbound(share: &Share) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn wireguard_outbound(share: &Share) -> Result<Value, String> {
     let secret = share.userinfo.as_str();
     if secret.is_empty() {
@@ -1799,13 +1816,39 @@ fn wireguard_outbound(share: &Share) -> Result<Value, String> {
         .or_else(|| get(share, "public-key"))
         .or_else(|| get(share, "peer"))
         .ok_or_else(|| "wireguard: `publickey` is required".to_owned())?;
-    let endpoint = get(share, "endpoint")
-        .map_or_else(|| format!("{}:{}", share.host, share.port), str::to_owned);
+    let endpoint = get(share, "endpoint").map_or_else(
+        || {
+            if share.host.contains(':') {
+                format!("[{}]:{}", share.host, share.port)
+            } else {
+                format!("{}:{}", share.host, share.port)
+            }
+        },
+        str::to_owned,
+    );
     let mut settings = json!({
         "secretKey": secret,
         "address": get(share, "address").map_or_else(|| vec!["10.0.0.2/32".to_owned()], |value| value.split(',').map(str::to_owned).collect::<Vec<_>>()),
         "peers": [{"publicKey": public, "endpoint": endpoint}]
     });
+    if let Some(psk) = get(share, "presharedkey")
+        .or_else(|| get(share, "pre-shared-key"))
+        .or_else(|| get(share, "psk"))
+    {
+        settings["peers"][0]["preSharedKey"] = Value::String(psk.to_owned());
+    }
+    if let Some(reserved) = get(share, "reserved") {
+        settings["peers"][0]["reserved"] = json!(
+            reserved
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u64>().ok())
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(allowed) = get(share, "allowedIPs") {
+        settings["peers"][0]["allowedIPs"] =
+            json!(allowed.split(',').map(str::trim).collect::<Vec<_>>());
+    }
     if let Some(mtu) = get(share, "mtu").and_then(|value| value.parse::<u16>().ok()) {
         settings["mtu"] = json!(mtu);
     }
@@ -2135,6 +2178,64 @@ mod tests {
         let value: Value = serde_json::from_str(&config.json).expect("json");
         assert_eq!(
             value["outbounds"][0]["settings"]["servers"][0]["password"],
+            "secret"
+        );
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["security"], "tls",
+            "a trojan link without `security` is TLS, never plaintext"
+        );
+    }
+
+    /// Decoded trojan passwords keep encoded colons: the whole userinfo is the password.
+    #[test]
+    fn a_trojan_password_keeps_its_encoded_colon() {
+        let profile = Profile {
+            link: Some("trojan://p%40ss%3Aword@example.com:443#T".to_owned()),
+            protocol: Protocol::Trojan,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["servers"][0]["password"],
+            "p@ss:word"
+        );
+    }
+
+    /// The certificate pin reaches tlsSettings instead of being silently dropped.
+    #[test]
+    fn a_tls_pin_survives_the_gui_share_conversion() {
+        let profile = Profile {
+            link: Some(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&pinnedPeerCertSha256=AB12CD#N"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Vless,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+            "AB12CD"
+        );
+    }
+
+    /// A hysteria2 salamander password reaches tlsSettings.
+    #[test]
+    fn a_hysteria2_obfs_password_survives_the_gui_share_conversion() {
+        let profile = Profile {
+            link: Some(
+                "hysteria2://pw@example.com:443?obfs=salamander&obfs-password=secret&insecure=1#H"
+                    .to_owned(),
+            ),
+            protocol: Protocol::Hysteria2,
+            ..Profile::default()
+        };
+        let config = build(&profile, &settings(), 1000).expect("config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["streamSettings"]["tlsSettings"]["obfs-password"],
             "secret"
         );
     }
