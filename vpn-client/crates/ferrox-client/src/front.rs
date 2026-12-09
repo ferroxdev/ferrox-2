@@ -598,6 +598,7 @@ fn socks_connect(upstream_port: u16, target: &Target) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_http(
     mut client: TcpStream,
     upstream_port: u16,
@@ -663,23 +664,20 @@ fn serve_http(
             .map(|(_, value)| value.trim().to_owned())
     });
     let (target, path, authority) = if let Some(rest) = uri.strip_prefix("http://") {
-        match rest.split_once('/') {
-            Some((authority, path)) => {
-                let authority = authority_host(authority);
-                (
-                    parse_authority(authority)?,
-                    format!("/{path}"),
-                    authority.to_owned(),
-                )
-            }
-            None => {
-                let authority = authority_host(rest);
-                (
-                    parse_authority(authority)?,
-                    "/".to_owned(),
-                    authority.to_owned(),
-                )
-            }
+        if let Some((authority, path)) = rest.split_once('/') {
+            let authority = authority_host(authority);
+            (
+                parse_authority(authority)?,
+                format!("/{path}"),
+                authority.to_owned(),
+            )
+        } else {
+            let authority = authority_host(rest);
+            (
+                parse_authority(authority)?,
+                "/".to_owned(),
+                authority.to_owned(),
+            )
         }
     } else {
         let authority = host_header.ok_or_else(|| {
@@ -712,7 +710,9 @@ fn serve_http(
         rewritten.push_str("\r\n");
     }
     if !saw_host {
-        rewritten.push_str(&format!("Host: {authority}\r\n"));
+        rewritten.push_str("Host: ");
+        rewritten.push_str(&authority);
+        rewritten.push_str("\r\n");
     }
     rewritten.push_str("\r\n");
     upstream.write_all(rewritten.as_bytes())?;
@@ -899,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn an_http_get_reaches_the_target_with_every_header_but_the_proxy_ones() {
         let echo = TcpListener::bind(("127.0.0.1", 0)).expect("echo");
         let echo_port = echo.local_addr().expect("addr").port();

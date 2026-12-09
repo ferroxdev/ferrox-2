@@ -164,6 +164,7 @@ fn cleanup_run_files(stop_path: &Path, config_path: &Path, helper: Option<&PathB
 }
 
 /// Spawns the engine and waits until its loopback inbound answers.
+#[allow(clippy::too_many_lines)]
 pub fn start(
     kind: EngineKind,
     config_json: &str,
