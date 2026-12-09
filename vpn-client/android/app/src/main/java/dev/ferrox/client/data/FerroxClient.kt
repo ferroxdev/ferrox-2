@@ -38,13 +38,14 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +73,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 private const val LOG_CAPACITY = 1000
 private const val MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -1974,6 +1978,15 @@ class FerroxClient(context: Context) {
         }
     }
 
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .dns(ValidatingDns())
+            .build()
+    }
+
     private fun fetch(url: String): String {
         var parsed = URL(url)
         repeat(6) {
@@ -1981,37 +1994,48 @@ class FerroxClient(context: Context) {
                 throw IOException("Unsupported URL scheme; subscription and update URLs must be https")
             }
             requirePublicHost(parsed.host.orEmpty())
-            val connection = parsed.openConnection() as HttpURLConnection
-            connection.connectTimeout = 20_000
-            connection.readTimeout = 20_000
-            connection.instanceFollowRedirects = false
-            connection.setRequestProperty("User-Agent", "ferrox-android/$versionName")
-            connection.setRequestProperty("Accept", "*/*")
-            val code = try {
-                connection.responseCode
-            } catch (error: Exception) {
-                connection.disconnect()
-                throw error
-            }
-            if (code in 300..399) {
-                val location = connection.getHeaderField("Location")
-                connection.disconnect()
-                if (location.isNullOrBlank()) throw IOException("Redirect without a location")
-                val next = URL(parsed, location)
-                if (parsed.protocol == "https" && next.protocol != "https") {
-                    throw IOException("Refusing an insecure redirect")
+            val request = Request.Builder()
+                .url(parsed.toString())
+                .header("User-Agent", "ferrox-android/$versionName")
+                .header("Accept", "*/*")
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val code = response.code
+                if (code in 300..399) {
+                    val location = response.header("Location")
+                    if (location.isNullOrBlank()) throw IOException("Redirect without a location")
+                    val next = URL(parsed, location)
+                    if (parsed.protocol == "https" && next.protocol != "https") {
+                        throw IOException("Refusing an insecure redirect")
+                    }
+                    parsed = next
+                    return@repeat
                 }
-                parsed = next
-                return@repeat
-            }
-            return try {
                 if (code !in 200..299) throw IOException("HTTP $code")
-                connection.inputStream.use { readLimited(it) }
-            } finally {
-                connection.disconnect()
+                val body = response.body ?: throw IOException("Empty response")
+                return body.byteStream().use { readLimited(it) }
             }
         }
         throw IOException("Too many redirects")
+    }
+
+    /// Validate every address OkHttp may dial, so the guard sees the IP the connection uses instead of a second, unguarded resolution.
+    private inner class ValidatingDns : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val bare = hostname.trim('[', ']')
+            if (bare.equals("localhost", ignoreCase = true) || bare.endsWith(".localhost")) {
+                throw UnknownHostException("Refusing a subscription host on a local address")
+            }
+            val addresses = try {
+                InetAddress.getAllByName(bare)
+            } catch (error: Exception) {
+                throw UnknownHostException("Cannot resolve subscription host: ${error.message}")
+            }
+            if (addresses.isEmpty() || addresses.any { isRefusedAddress(it) }) {
+                throw UnknownHostException("Refusing a subscription host on a local address")
+            }
+            return addresses.toList()
+        }
     }
 
     /// Refuse a subscription hop whose host is, or resolves to, a local address: an auto-polled cleartext-capable fetch must never probe the LAN or loopback services by URL.
@@ -2025,19 +2049,19 @@ class FerroxClient(context: Context) {
         } catch (error: Exception) {
             throw IOException("Cannot resolve subscription host: ${error.message}")
         }
-        if (
-            addresses.any { address ->
-                val bytes = address.address
-                address.isLoopbackAddress ||
-                    address.isSiteLocalAddress ||
-                    address.isLinkLocalAddress ||
-                    address.isAnyLocalAddress ||
-                    (address is Inet6Address && (bytes[0].toInt() and 0xfe) == 0xfc) ||
-                    (address is Inet4Address && isRefusedIpv4(bytes))
-            }
-        ) {
+        if (addresses.isEmpty() || addresses.any { isRefusedAddress(it) }) {
             throw IOException("Refusing a subscription URL on a local address")
         }
+    }
+
+    private fun isRefusedAddress(address: InetAddress): Boolean {
+        val bytes = address.address
+        return address.isLoopbackAddress ||
+            address.isSiteLocalAddress ||
+            address.isLinkLocalAddress ||
+            address.isAnyLocalAddress ||
+            (address is Inet6Address && (bytes[0].toInt() and 0xfe) == 0xfc) ||
+            (address is Inet4Address && isRefusedIpv4(bytes))
     }
 
     /// The IPv4 set the Rust guard refuses: 0/8, broadcast, multicast,
