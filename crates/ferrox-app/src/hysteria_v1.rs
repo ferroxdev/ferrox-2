@@ -1598,8 +1598,6 @@ fn keep_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
     true
 }
 
-type InitialRoutes = HashMap<SocketAddr, HashMap<Vec<u8>, Vec<u8>>>;
-
 struct Router<'a> {
     sock: Arc<crate::quic::Datagram>,
     local: SocketAddr,
@@ -1608,7 +1606,7 @@ struct Router<'a> {
     udp_idle: Duration,
     plan: Option<Arc<crate::proxy::RoutePlan>>,
     routes: HashMap<Vec<u8>, Inbound>,
-    by_initial_dcid: InitialRoutes,
+    by_initial_dcid: HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
 }
 
 impl Router<'_> {
@@ -1664,16 +1662,19 @@ impl Router<'_> {
         if let Some(old) = self.routes.insert(key.clone(), inbound) {
             forget_route(&mut self.by_initial_dcid, &key, &old.initial_dcid, old.peer);
         }
-        remember_initial_route(&mut self.by_initial_dcid, from, initial_dcid, key);
+        if !initial_dcid.is_empty() {
+            self.by_initial_dcid
+                .insert((initial_dcid.to_vec(), from), key);
+        }
     }
 
     /// The route a retransmitted Initial names, if one already carries it: its DCID and the peer
     /// that sent it are the key, so a second client cannot retransmit its way into this one.
     fn initial_route(&self, dcid: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
-        let key = initial_route_key(&self.by_initial_dcid, dcid, from)?;
-        self.routes
-            .contains_key(key.as_slice())
-            .then(|| key.clone())
+        self.by_initial_dcid
+            .get(&(dcid.to_vec(), from))
+            .filter(|key| self.routes.contains_key(key.as_slice()))
+            .cloned()
     }
 
     fn drive(&mut self, dcid: &[u8], packet: &mut [u8], from: SocketAddr) {
@@ -1971,52 +1972,19 @@ fn serve_socket(
     }
 }
 
-fn remember_initial_route(
-    by_initial_dcid: &mut InitialRoutes,
-    peer: SocketAddr,
-    initial_dcid: &[u8],
-    key: Vec<u8>,
-) {
-    if !initial_dcid.is_empty() {
-        by_initial_dcid
-            .entry(peer)
-            .or_default()
-            .insert(initial_dcid.to_vec(), key);
-    }
-}
-
-fn initial_route_key<'a>(
-    by_initial_dcid: &'a InitialRoutes,
-    dcid: &[u8],
-    peer: SocketAddr,
-) -> Option<&'a Vec<u8>> {
-    by_initial_dcid.get(&peer)?.get(dcid)
-}
-
 /// Drop a route's reverse names when they still point at it, so a reaped lane leaves no stale lookup.
 fn forget_route(
-    by_initial_dcid: &mut InitialRoutes,
+    by_initial_dcid: &mut HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
     key: &[u8],
     initial_dcid: &[u8],
     peer: SocketAddr,
 ) {
-    if initial_dcid.is_empty() {
-        return;
-    }
-    let empty = {
-        let Some(by_dcid) = by_initial_dcid.get_mut(&peer) else {
-            return;
-        };
-        if by_dcid
-            .get(initial_dcid)
+    if !initial_dcid.is_empty()
+        && by_initial_dcid
+            .get(&(initial_dcid.to_vec(), peer))
             .is_some_and(|held| held.as_slice() == key)
-        {
-            by_dcid.remove(initial_dcid);
-        }
-        by_dcid.is_empty()
-    };
-    if empty {
-        by_initial_dcid.remove(&peer);
+    {
+        by_initial_dcid.remove(&(initial_dcid.to_vec(), peer));
     }
 }
 
@@ -2450,10 +2418,10 @@ mod tests {
         let mut table = HashMap::new();
         table.insert(first_key.clone(), make_inbound(1, vec![4u8; 8]));
         table.insert(second_key.clone(), make_inbound(2, vec![6u8; 8]));
+        let mut by_original = HashMap::new();
         let peer: SocketAddr = "127.0.0.1:1".parse().expect("peer");
-        let mut by_original = InitialRoutes::new();
-        remember_initial_route(&mut by_original, peer, &[4u8; 8], first_key.clone());
-        remember_initial_route(&mut by_original, peer, &[6u8; 8], second_key.clone());
+        by_original.insert((vec![4u8; 8], peer), first_key.clone());
+        by_original.insert((vec![6u8; 8], peer), second_key.clone());
         let auths: Vec<String> = Vec::new();
         let handler: Serve = Arc::new(|_, _, _| {});
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("binds");
@@ -3155,65 +3123,5 @@ mod tests {
                 "{text}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod initial_route_cost {
-    use super::*;
-
-    #[inline(never)]
-    fn fast(routes: &InitialRoutes, dcid: &[u8], peer: SocketAddr, rounds: usize) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                initial_route_key(
-                    std::hint::black_box(routes),
-                    std::hint::black_box(dcid),
-                    peer,
-                )
-                .map_or(0, Vec::len),
-            );
-        }
-        total
-    }
-
-    #[inline(never)]
-    fn old(
-        routes: &HashMap<(Vec<u8>, SocketAddr), Vec<u8>>,
-        dcid: &[u8],
-        peer: SocketAddr,
-        rounds: usize,
-    ) -> usize {
-        let mut total = 0usize;
-        for _ in 0..rounds {
-            total = total.wrapping_add(
-                std::hint::black_box(routes)
-                    .get(&(std::hint::black_box(dcid).to_vec(), peer))
-                    .map_or(0, Vec::len),
-            );
-        }
-        total
-    }
-
-    #[test]
-    fn the_reverse_lookup_costs_no_copy() {
-        let peer: SocketAddr = "127.0.0.1:1".parse().expect("peer");
-        let mut routes = InitialRoutes::new();
-        let mut original = HashMap::new();
-        for at in 0..64u8 {
-            let dcid = vec![at; 8];
-            let key = vec![at.wrapping_add(1); SCID_LEN];
-            remember_initial_route(&mut routes, peer, &dcid, key.clone());
-            original.insert((dcid, peer), key);
-        }
-        assert_eq!(
-            fast(&routes, &[42u8; 8], peer, 256),
-            old(&original, &[42u8; 8], peer, 256)
-        );
-        assert_eq!(
-            fast(&routes, &[7u8; 8], peer, 256),
-            old(&original, &[7u8; 8], peer, 256)
-        );
     }
 }

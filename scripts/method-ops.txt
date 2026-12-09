@@ -799,8 +799,6 @@ carrier-quic  quic::math_order6_addr_cost::the_noise_address_costs_no_string  fe
 # math-order6: the xdns response keeps only the question.
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_old
 dns-outbound  kcp::xdns::resp::math_order6_cost::the_response_clones_only_the_question_it_answers  ferrox_core::kcp::xdns::resp::math_order6_cost::resp_fast
-carrier-hysteria  hysteria_v1::initial_route_cost::the_reverse_lookup_costs_no_copy  ferrox_app::hysteria_v1::initial_route_cost::fast
-carrier-hysteria  hysteria_v1::initial_route_cost::the_reverse_lookup_costs_no_copy  ferrox_app::hysteria_v1::initial_route_cost::old
 carrier-hysteria  hysteria::origin_dial_cost::the_origin_dial_costs_no_host_string  ferrox_app::hysteria::origin_dial_cost::fast
 carrier-hysteria  hysteria::origin_dial_cost::the_origin_dial_costs_no_host_string  ferrox_app::hysteria::origin_dial_cost::old
 carrier-hysteria  hysteria_realm::host_cost::the_origin_header_costs_no_host_string  ferrox_app::hysteria_realm::host_cost::fast
@@ -817,3 +815,5 @@ carrier-hysteria  hysteria_realm::exchange_request_cost::the_exchange_request_co
 carrier-hysteria  hysteria_realm::exchange_request_cost::the_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::exchange_request_cost::slow
 carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::http_exchange_request_cost::fast
 carrier-hysteria  hysteria_realm::http_exchange_request_cost::the_http_exchange_request_costs_no_formatting  ferrox_app::hysteria_realm::http_exchange_request_cost::slow
+carrier-hysteria  hysteria_realm::soap_action_cost::the_soap_action_costs_no_formatting  ferrox_app::hysteria_realm::soap_action_cost::fast
+carrier-hysteria  hysteria_realm::soap_action_cost::the_soap_action_costs_no_formatting  ferrox_app::hysteria_realm::soap_action_cost::slow

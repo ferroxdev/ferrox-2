@@ -71,7 +71,7 @@ fn build_request(
     host: &str,
     port: Option<u16>,
     token: &str,
-    soap_action: Option<&str>,
+    soap_action: Option<(&str, &str)>,
     content_type: &str,
     body: Option<&[u8]>,
 ) -> Vec<u8> {
@@ -92,10 +92,12 @@ fn build_request(
         request.extend_from_slice(token.as_bytes());
         request.extend_from_slice(b"\r\n");
     }
-    if let Some(action) = soap_action {
-        request.extend_from_slice(b"SOAPAction: ");
+    if let Some((service, action)) = soap_action {
+        request.extend_from_slice(b"SOAPAction: \"");
+        request.extend_from_slice(service.as_bytes());
+        request.push(b'#');
         request.extend_from_slice(action.as_bytes());
-        request.extend_from_slice(b"\r\n");
+        request.extend_from_slice(b"\"\r\n");
     }
     if let Some(body) = body {
         request.extend_from_slice(b"Content-Type: ");
@@ -1707,8 +1709,14 @@ fn soap_call(
     action: &str,
     body: &[u8],
 ) -> Option<String> {
-    let action = format!("\"{service}#{action}\"");
-    http_exchange(host, port, "POST", path, Some(&action), Some(body))
+    http_exchange(
+        host,
+        port,
+        "POST",
+        path,
+        Some((service, action)),
+        Some(body),
+    )
 }
 
 fn http_exchange(
@@ -1716,7 +1724,7 @@ fn http_exchange(
     port: u16,
     method: &str,
     path: &str,
-    soap_action: Option<&str>,
+    soap_action: Option<(&str, &str)>,
     body: Option<&[u8]>,
 ) -> Option<String> {
     let address: SocketAddr = (host, port).to_socket_addrs().ok()?.next()?;
@@ -2914,21 +2922,11 @@ mod http_exchange_request_cost {
     use super::*;
     use std::io::Write as _;
 
-    fn old(
-        host: &str,
-        port: u16,
-        method: &str,
-        path: &str,
-        soap_action: Option<&str>,
-        body: Option<&[u8]>,
-    ) -> Vec<u8> {
+    fn old(host: &str, port: u16, method: &str, path: &str, body: Option<&[u8]>) -> Vec<u8> {
         let host_header = format!("{host}:{port}");
         let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
         let _ = write!(request, "{method} {path} HTTP/1.1\r\n");
         let _ = write!(request, "Host: {host_header}\r\n");
-        if let Some(action) = soap_action {
-            let _ = write!(request, "SOAPAction: {action}\r\n");
-        }
         if body.is_some() {
             let _ = write!(request, "Content-Type: text/xml\r\n");
             let _ = write!(
@@ -2950,7 +2948,6 @@ mod http_exchange_request_cost {
         port: u16,
         method: &str,
         path: &str,
-        soap_action: Option<&str>,
         body: Option<&[u8]>,
         rounds: usize,
     ) -> usize {
@@ -2963,7 +2960,7 @@ mod http_exchange_request_cost {
                     std::hint::black_box(host),
                     Some(port),
                     "",
-                    soap_action,
+                    None,
                     "text/xml",
                     body,
                 )
@@ -2979,7 +2976,6 @@ mod http_exchange_request_cost {
         port: u16,
         method: &str,
         path: &str,
-        soap_action: Option<&str>,
         body: Option<&[u8]>,
         rounds: usize,
     ) -> usize {
@@ -2991,7 +2987,6 @@ mod http_exchange_request_cost {
                     port,
                     std::hint::black_box(method),
                     std::hint::black_box(path),
-                    soap_action,
                     body,
                 )
                 .len(),
@@ -3002,15 +2997,10 @@ mod http_exchange_request_cost {
 
     #[test]
     fn the_http_exchange_request_costs_no_formatting() {
-        for (method, path, action, body) in [
-            ("GET", "/rootDesc.xml", None, None),
-            (
-                "POST",
-                "/control",
-                Some("\"urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress\""),
-                Some(&b"<xml/>"[..]),
-            ),
-            ("POST", "/control", None, Some(&b""[..])),
+        for (method, path, body) in [
+            ("GET", "/rootDesc.xml", None),
+            ("POST", "/control", Some(&b"<xml/>"[..])),
+            ("POST", "/control", Some(&b""[..])),
         ] {
             assert_eq!(
                 build_request(
@@ -3019,16 +3009,113 @@ mod http_exchange_request_cost {
                     "192.0.2.1",
                     Some(1900),
                     "",
-                    action,
+                    None,
                     "text/xml",
                     body
                 ),
-                old("192.0.2.1", 1900, method, path, action, body)
+                old("192.0.2.1", 1900, method, path, body)
             );
             assert_eq!(
-                fast("192.0.2.1", 1900, method, path, action, body, 32),
-                slow("192.0.2.1", 1900, method, path, action, body, 32)
+                fast("192.0.2.1", 1900, method, path, body, 32),
+                slow("192.0.2.1", 1900, method, path, body, 32)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod soap_action_cost {
+    use super::*;
+    use std::io::Write as _;
+
+    fn old(host: &str, port: u16, service: &str, action: &str, body: &[u8]) -> Vec<u8> {
+        let action = format!("\"{service}#{action}\"");
+        let host_header = format!("{host}:{port}");
+        let mut request = Vec::with_capacity(256 + body.len());
+        let _ = write!(request, "POST /control HTTP/1.1\r\n");
+        let _ = write!(request, "Host: {host_header}\r\n");
+        let _ = write!(request, "SOAPAction: {action}\r\n");
+        let _ = write!(request, "Content-Type: text/xml\r\n");
+        let _ = write!(request, "Content-Length: {}\r\n", body.len());
+        let _ = write!(request, "Connection: close\r\n\r\n");
+        request.extend_from_slice(body);
+        request
+    }
+
+    #[inline(never)]
+    fn fast(
+        host: &str,
+        port: u16,
+        service: &str,
+        action: &str,
+        body: &[u8],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                build_request(
+                    "POST",
+                    "/control",
+                    std::hint::black_box(host),
+                    Some(port),
+                    "",
+                    Some((std::hint::black_box(service), std::hint::black_box(action))),
+                    "text/xml",
+                    Some(body),
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[inline(never)]
+    fn slow(
+        host: &str,
+        port: u16,
+        service: &str,
+        action: &str,
+        body: &[u8],
+        rounds: usize,
+    ) -> usize {
+        let mut total = 0usize;
+        for _ in 0..rounds {
+            total = total.wrapping_add(
+                old(
+                    std::hint::black_box(host),
+                    port,
+                    std::hint::black_box(service),
+                    std::hint::black_box(action),
+                    body,
+                )
+                .len(),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn the_soap_action_costs_no_formatting() {
+        let service = "urn:schemas-upnp-org:service:WANIPConnection:1";
+        let action = "GetExternalIPAddress";
+        let body = b"<xml/>";
+        assert_eq!(
+            build_request(
+                "POST",
+                "/control",
+                "192.0.2.1",
+                Some(1900),
+                "",
+                Some((service, action)),
+                "text/xml",
+                Some(body)
+            ),
+            old("192.0.2.1", 1900, service, action, body)
+        );
+        assert_eq!(
+            fast("192.0.2.1", 1900, service, action, body, 32),
+            slow("192.0.2.1", 1900, service, action, body, 32)
+        );
     }
 }
