@@ -240,6 +240,19 @@ pub(crate) fn loopback_pair() -> Option<(Connection, Connection)> {
     Some((client, Connection::from(server)))
 }
 
+/// Two connected streams for a hop's dialerProxy pipe: an `AF_UNIX` socketpair on a Unix host, so
+/// a small round trip pays no IP stack, and the TCP loopback elsewhere.
+#[cfg(unix)]
+pub(crate) fn stream_pair() -> Option<(Connection, Connection)> {
+    let (client, server) = std::os::unix::net::UnixStream::pair().ok()?;
+    Some((Connection::from(client), Connection::from(server)))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stream_pair() -> Option<(Connection, Connection)> {
+    loopback_pair()
+}
+
 /// One mux flow: the queue its downlink bytes land in and the flag a teardown sets so a writer
 /// parked on a full queue unwinds.
 pub(crate) struct Flow {

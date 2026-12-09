@@ -2705,6 +2705,42 @@ pub(crate) fn dial_through_proxy(
     options: &crate::sockopt::SocketOptions,
     deadline: Option<Instant>,
 ) -> std::io::Result<Connection> {
+    dial_through_pipe(
+        target,
+        tag,
+        options,
+        deadline,
+        crate::reverse::loopback_pair,
+        false,
+    )
+}
+
+/// The same hop for a seam that returns a `Connection`: a Unix host rides an `AF_UNIX` socketpair
+/// so a small round trip pays no IP stack, the ends reporting the hop's target as their peer.
+fn dial_through_proxy_stream(
+    target: SocketAddr,
+    tag: &str,
+    options: &crate::sockopt::SocketOptions,
+    deadline: Option<Instant>,
+) -> std::io::Result<Connection> {
+    dial_through_pipe(
+        target,
+        tag,
+        options,
+        deadline,
+        crate::reverse::stream_pair,
+        cfg!(unix),
+    )
+}
+
+fn dial_through_pipe(
+    target: SocketAddr,
+    tag: &str,
+    options: &crate::sockopt::SocketOptions,
+    deadline: Option<Instant>,
+    pair: fn() -> Option<(Connection, Connection)>,
+    frame_peer: bool,
+) -> std::io::Result<Connection> {
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -2739,8 +2775,22 @@ pub(crate) fn dial_through_proxy(
             shared.strategies.get(tag).copied(),
         )
     };
-    let (client, server) = crate::reverse::loopback_pair()
-        .ok_or_else(|| std::io::Error::other("dialerProxy: no loopback pipe"))?;
+    let (client, server) =
+        pair().ok_or_else(|| std::io::Error::other("dialerProxy: no loopback pipe"))?;
+    let (client, server) = if frame_peer {
+        (
+            Connection::Proxied {
+                inner: Box::new(client),
+                peer: target,
+            },
+            Connection::Proxied {
+                inner: Box::new(server),
+                peer: target,
+            },
+        )
+    } else {
+        (client, server)
+    };
     let name = tag.to_owned();
     thread::Builder::new()
         .name("ferrox-dialer-proxy".to_owned())
@@ -3014,7 +3064,7 @@ fn dial_kind_until(
     if let Some(options) = sockopts.as_deref()
         && let Some(tag) = options.dialer_proxy()
     {
-        let stream = dial_through_proxy(*target, tag, options, deadline)
+        let stream = dial_through_proxy_stream(*target, tag, options, deadline)
             .map_err(|e| Failure::new(Stage::SocketConnected, Kind::of(&e)))?;
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Failure::new(Stage::SocketConnected, Kind::Unreachable));
