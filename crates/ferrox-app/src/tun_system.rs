@@ -677,33 +677,51 @@ fn packet_loop(
     use std::sync::atomic::Ordering;
 
     while !failed.load(Ordering::Relaxed) {
-        let Ok(mut packet) = incoming.recv() else {
+        let Ok(packet) = incoming.recv() else {
             return;
         };
+        let peer = packet.peer;
+        let at = packet.at;
+        // The NAT rewrites an IP header in place, so the `Bytes` becomes the `Vec` it already owns on the way in and back on the way out; only a non-unique buffer copies.
+        let mut bytes = Vec::from(packet.bytes);
         let outcome = match nat.lock() {
-            Ok(mut nat) => nat.rewrite(&mut packet.bytes),
+            Ok(mut nat) => nat.rewrite(&mut bytes),
             Err(_) => return,
         };
         match outcome {
             Outcome::Handled => {
-                if outgoing.send(packet.bytes).is_err() {
+                if outgoing.send(bytes).is_err() {
                     return;
                 }
             }
             Outcome::Other => {
-                if to_stack.send(packet).is_err() {
+                if to_stack
+                    .send(crate::wg_stack::Packet {
+                        peer,
+                        bytes: bytes.into(),
+                        at,
+                    })
+                    .is_err()
+                {
                     return;
                 }
                 crate::tun_stack::wake_signal(&wake);
             }
             Outcome::UnhandledTcp if hybrid => {
-                if to_stack.send(packet).is_err() {
+                if to_stack
+                    .send(crate::wg_stack::Packet {
+                        peer,
+                        bytes: bytes.into(),
+                        at,
+                    })
+                    .is_err()
+                {
                     return;
                 }
                 crate::tun_stack::wake_signal(&wake);
             }
             Outcome::UnhandledTcp | Outcome::Drop => {
-                let _ = recycle.try_send(packet.bytes);
+                let _ = recycle.try_send(bytes);
             }
         }
     }

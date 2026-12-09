@@ -6300,7 +6300,11 @@ mod tests {
         let base = bytes.as_ptr();
         let (want, copy_counts) = ferrox_core::alloc_count::measure(|| bytes[16..].to_vec());
         assert_eq!(copy_counts.allocs, 1, "the old shape copied the datagram");
-        assert_eq!(stack.deliver_udp(bytes, 16), None, "the lane takes it");
+        assert_eq!(
+            stack.deliver_udp(bytes::Bytes::from(bytes), 16),
+            None,
+            "the lane takes it"
+        );
         let packet = replies.recv().expect("the lane's packet");
         assert_eq!(packet.bytes.as_ptr(), base, "the reader's own buffer");
         assert_eq!(packet.at, 16, "at the packet's offset");
@@ -6321,7 +6325,9 @@ mod tests {
             &mut bytes,
         ));
         let base = bytes.as_ptr();
-        let back = stack.deliver_udp(bytes, 16).expect("no lane claims it");
+        let back = stack
+            .deliver_udp(bytes::Bytes::from(bytes), 16)
+            .expect("no lane claims it");
         assert_eq!(
             back.as_ptr(),
             base,
