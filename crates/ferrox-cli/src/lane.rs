@@ -48,13 +48,30 @@ fn env_bin() -> Option<PathBuf> {
 
 fn resolve_bin() -> Option<PathBuf> {
     if let Some(path) = env_bin() {
+        if let Some(checked) = crate::paths::checked_binary(&path) {
+            return Some(checked);
+        }
+        eprintln!(
+            "ferrox-cli: warning: FERROX_BIN={} is not a trusted executable; ignoring it",
+            path.display()
+        );
+    }
+    if let Some(path) = beside_bin().and_then(|path| crate::paths::checked_binary(&path)) {
         return Some(path);
     }
-    if let Some(path) = beside_bin().filter(|path| path.exists()) {
-        return Some(path);
-    }
-    let built = candidate_bin();
-    built.exists().then_some(built)
+    crate::paths::checked_binary(&candidate_bin())
+}
+
+#[cfg(debug_assertions)]
+fn cargo_binary() -> Option<PathBuf> {
+    std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .and_then(|path| crate::paths::checked_binary(&path))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".cargo").join("bin").join("cargo"))
+                .and_then(|path| crate::paths::checked_binary(&path))
+        })
 }
 
 pub fn require_bin() -> PathBuf {
@@ -64,13 +81,21 @@ pub fn require_bin() -> PathBuf {
     let built = candidate_bin();
     #[cfg(debug_assertions)]
     if project_root().join("Cargo.toml").exists() {
-        eprintln!("building ferrox-app (release, one time)...");
-        let status = Command::new("cargo")
-            .args(["build", "--locked", "--release", "-p", "ferrox-app"])
-            .current_dir(project_root())
-            .status();
-        if status.is_ok_and(|status| status.success()) && built.exists() {
-            return built;
+        if let Some(cargo) = cargo_binary() {
+            eprintln!("building ferrox-app (release, one time)...");
+            let status = Command::new(cargo)
+                .args(["build", "--locked", "--release", "-p", "ferrox-app"])
+                .current_dir(project_root())
+                .status();
+            if status.is_ok_and(|status| status.success())
+                && let Some(checked) = crate::paths::checked_binary(&built)
+            {
+                return checked;
+            }
+        } else {
+            eprintln!(
+                "ferrox-cli: no trusted cargo to build ferrox-app; set CARGO or install it at ~/.cargo/bin/cargo"
+            );
         }
     }
     die(&format!(
@@ -321,6 +346,16 @@ fn config_dir_is_private(_path: &Path) -> bool {
 }
 
 pub fn lock(paths: &Paths) -> Result<File, String> {
+    if paths
+        .conf_dir
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !config_dir_is_private(&paths.conf_dir))
+    {
+        return Err(format!(
+            "{} is readable by other accounts; point FERROX_CONF_DIR at a private directory instead; nothing was started.",
+            paths.conf_dir.display()
+        ));
+    }
     secure_dir(&paths.conf_dir)
         .map_err(|error| format!("cannot create the config dir: {error}"))?;
     secure_dir(&paths.state_dir)
@@ -539,9 +574,12 @@ pub fn start(bin: &Path, paths: &Paths, debug: bool, vpn: bool) -> Result<u32, S
 
 #[cfg(unix)]
 fn authenticate_sudo() -> Result<(), String> {
-    let status = Command::new("sudo").arg("-v").status().map_err(|error| {
-        format!("--vpn needs root and sudo could not run: {error}; nothing was started.")
-    })?;
+    let status = Command::new(crate::paths::sudo_binary())
+        .arg("-v")
+        .status()
+        .map_err(|error| {
+            format!("--vpn needs root and sudo could not run: {error}; nothing was started.")
+        })?;
     if status.success() {
         Ok(())
     } else {
@@ -586,7 +624,7 @@ fn direct_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
 /// own pid (the app after `exec`) into the user-owned pid file and hands over.
 #[cfg(unix)]
 fn sudo_command(bin: &Path, paths: &Paths, debug: bool) -> Command {
-    let mut command = Command::new("sudo");
+    let mut command = Command::new(crate::paths::sudo_binary());
     command.arg("/usr/bin/env");
     command.arg(format!("FERROX_STOP_FILE={}", paths.stop_file.display()));
     for key in PROXY_ENV {
@@ -677,7 +715,7 @@ fn can_signal(pid: u32) -> bool {
 
 #[cfg(unix)]
 fn sudo_ready() -> bool {
-    Command::new("sudo")
+    Command::new(crate::paths::sudo_binary())
         .args(["-n", "true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -690,7 +728,7 @@ fn sudo_ready() -> bool {
 fn sudo_prompt() -> bool {
     use std::io::IsTerminal;
     (std::io::stdin().is_terminal() || std::io::stderr().is_terminal())
-        && Command::new("sudo")
+        && Command::new(crate::paths::sudo_binary())
             .arg("-v")
             .status()
             .is_ok_and(|status| status.success())
@@ -699,7 +737,7 @@ fn sudo_prompt() -> bool {
 #[cfg(unix)]
 fn sudo_path(args: &[&str]) -> Option<PathBuf> {
     let read = || {
-        let output = Command::new("sudo")
+        let output = Command::new(crate::paths::sudo_binary())
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -745,7 +783,7 @@ fn privileged_is_ferrox(paths: &Paths, pid: u32) -> Option<bool> {
 
 #[cfg(unix)]
 fn sudo_signal(pid: u32, signal: &str) -> bool {
-    Command::new("sudo")
+    Command::new(crate::paths::sudo_binary())
         .args(["-n", "kill", signal, &pid.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

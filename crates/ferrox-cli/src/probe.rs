@@ -23,7 +23,6 @@ fn candidates() -> Vec<PathBuf> {
         vec![
             PathBuf::from("/usr/bin/curl"),
             PathBuf::from("/usr/local/bin/curl"),
-            PathBuf::from("curl"),
         ]
     }
 }
@@ -44,16 +43,15 @@ fn curl_command(binary: &std::path::Path, args: &[String], timeout: u64) -> Comm
     command
 }
 
-/// The first curl candidate that exists: absolute locations only on Windows, where a bare name would search the working directory.
+/// The first curl candidate that exists; every path is absolute, so `PATH`
+/// cannot substitute a different binary.
 pub(crate) fn curl_binary() -> Option<PathBuf> {
-    candidates()
-        .into_iter()
-        .find(|binary| !binary.is_absolute() || binary.is_file())
+    candidates().into_iter().find(|binary| binary.is_file())
 }
 
 fn curl(args: &[String], timeout: u64) -> String {
     for binary in candidates() {
-        if binary.is_absolute() && !binary.exists() {
+        if !binary.exists() {
             continue;
         }
         let output = curl_command(&binary, args, timeout).output();
