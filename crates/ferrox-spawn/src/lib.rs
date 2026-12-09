@@ -497,15 +497,15 @@ pub(crate) mod android {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use android::Java_dev_ferrox_client_data_Engine_nativeIsRunning;
+pub use android::Java_dev_ferrox_client_data_Engine_nativeIsRunning;
 #[cfg(target_os = "android")]
-pub(crate) use android::Java_dev_ferrox_client_data_Engine_nativeRunCommand;
+pub use android::Java_dev_ferrox_client_data_Engine_nativeRunCommand;
 #[cfg(target_os = "android")]
-pub(crate) use android::Java_dev_ferrox_client_data_Engine_nativeSpawn;
+pub use android::Java_dev_ferrox_client_data_Engine_nativeSpawn;
 #[cfg(target_os = "android")]
-pub(crate) use android::Java_dev_ferrox_client_data_Engine_nativeStop;
+pub use android::Java_dev_ferrox_client_data_Engine_nativeStop;
 #[cfg(target_os = "android")]
-pub(crate) use android::Java_dev_ferrox_client_data_Engine_nativeTakeLogFd;
+pub use android::Java_dev_ferrox_client_data_Engine_nativeTakeLogFd;
 
 #[cfg(test)]
 mod tests {
