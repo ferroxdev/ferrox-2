@@ -2632,7 +2632,9 @@ mod tests {
         session.outgoing = Some(outgoing);
         let mut expected = Vec::new();
         for _ in 0..4 {
-            sender.send(udp_packet(53)).expect("a packet");
+            let mut headed = vec![0u8; connectip::DATAGRAM_PREFIX_MAX];
+            headed.extend_from_slice(&udp_packet(53));
+            sender.send(headed).expect("a packet");
             datagram(&udp_packet(53), &mut expected);
         }
         let out = Arc::new(Mutex::new(Vec::new()));
@@ -2672,8 +2674,10 @@ mod tests {
         let (sender, outgoing) = mpsc::sync_channel(masque::QUEUE);
         session.outgoing = Some(outgoing);
         let packet = vec![7u8; 1400];
+        let mut headed = vec![0u8; connectip::DATAGRAM_PREFIX_MAX];
+        headed.extend_from_slice(&packet);
         for _ in 0..QUEUED_CAP {
-            sender.send(packet.clone()).expect("a packet");
+            sender.send(headed.clone()).expect("a packet");
         }
         let out = Arc::new(Mutex::new(Vec::new()));
         let writes = Arc::new(AtomicUsize::new(0));

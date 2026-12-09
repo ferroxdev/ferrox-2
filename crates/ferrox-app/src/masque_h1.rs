@@ -762,25 +762,31 @@ impl Session {
                 if self.end || wire.closed {
                     break;
                 }
-                let packet = if let Some(udp) = &self.udp {
-                    match udp.try_recv() {
+                let (packet, headroom) = if let Some(udp) = &self.udp {
+                    let packet = match udp.try_recv() {
                         Ok(packet) => Some(packet),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             self.end = true;
                             break;
                         }
-                    }
+                    };
+                    (packet, 0)
                 } else {
-                    self.outgoing
-                        .as_ref()
-                        .and_then(|outgoing| outgoing.try_recv().ok())
+                    (
+                        self.outgoing
+                            .as_ref()
+                            .and_then(|outgoing| outgoing.try_recv().ok()),
+                        connectip::DATAGRAM_PREFIX_MAX,
+                    )
                 };
                 let Some(packet) = packet else {
                     break;
                 };
+                // The stack reserved `DATAGRAM_PREFIX_MAX` bytes of headroom before the inner packet; this capsule writes its own prefix.
+                let inner = packet.get(headroom..).unwrap_or_default();
                 capsule.clear();
-                datagram(&packet, &mut capsule);
+                datagram(inner, &mut capsule);
                 wire.send(&capsule);
                 sent = true;
             }

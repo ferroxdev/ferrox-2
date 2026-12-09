@@ -6183,8 +6183,10 @@ mod tests {
         quic::flush_egress(&mut lane.conn, &sock);
         assert_eq!(lane.conn.dgram_send_queue_len(), 0, "the warm packet left");
 
-        let mut datagram = Vec::with_capacity(3 + packet.len());
-        connectip::datagram_prefix(lane.stream, &mut datagram);
+        let mut head = Vec::new();
+        connectip::datagram_prefix(lane.stream, &mut head);
+        let mut datagram = Vec::with_capacity(head.len() + packet.len());
+        datagram.extend_from_slice(&head);
         datagram.extend_from_slice(&packet);
         let ((), new) = ferrox_core::alloc_count::measure(|| {
             lane.conn
