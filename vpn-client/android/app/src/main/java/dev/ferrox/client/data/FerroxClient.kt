@@ -1660,6 +1660,7 @@ class FerroxClient(context: Context) {
     }
 
     private fun fetchExit(port: Int): ExitInfo {
+        val started = System.nanoTime()
         Socket().use { socket ->
             socket.connect(InetSocketAddress("127.0.0.1", port), 10_000)
             socket.soTimeout = 30_000
@@ -1715,7 +1716,8 @@ class FerroxClient(context: Context) {
             if (ip.isEmpty() || !(ip.contains('.') || ip.contains(':'))) {
                 throw IOException("the trace response carried no exit address")
             }
-            return ExitInfo(ip, country.uppercase(), warp)
+            val latencyMs = ((System.nanoTime() - started) / 1_000_000L).toInt()
+            return ExitInfo(ip, country.uppercase(), warp, latencyMs)
         }
     }
 

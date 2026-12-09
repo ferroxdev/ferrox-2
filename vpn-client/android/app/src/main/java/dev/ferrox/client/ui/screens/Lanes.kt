@@ -105,6 +105,20 @@ fun LanesScreen(client: FerroxClient, state: AppState) {
                     onSelect = { persist(draft.copy(carrier = it)) },
                 )
             }
+            if (draft.kind == LaneKind.PSIPHON || draft.kind == LaneKind.PSIPHON_CDN) {
+                OutlinedTextField(
+                    value = draft.psiphonProtocol,
+                    onValueChange = { persist(draft.copy(psiphonProtocol = it)) },
+                    label = { Text("Psiphon protocol") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "Blank keeps the lane default; direct or cdn_fronting selects the Psiphon tunnel protocol.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (draft.kind == LaneKind.WARP) {
                 DropdownField(
                     label = "WARP mode",

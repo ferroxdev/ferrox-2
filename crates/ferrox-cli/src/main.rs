@@ -25,7 +25,7 @@ use std::process::exit;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use args::{Action, Options, Outbound};
 use config::{FoxyAccount, Ports, fronts, port_of};
@@ -103,6 +103,7 @@ fn main() {
         Action::Serve => up(&mut options, &mut paths, true),
         Action::Down => down(&options, &mut paths),
         Action::Status => status(&mut options, &mut paths),
+        Action::Exit => exit_command(&mut options, &mut paths),
         Action::Ports => {
             ports(&mut options, &mut paths);
             0
@@ -1138,6 +1139,34 @@ fn stop_all_lanes(paths: &Paths) -> i32 {
     rc
 }
 
+fn exit_command(options: &mut Options, paths: &mut Paths) -> i32 {
+    adopt_lane_config(options, paths);
+    load_saved_fronts(options, paths);
+    if !lane::running(paths) {
+        eprintln!("lane not running; start it with 'ferrox-cli up' first.");
+        return 1;
+    }
+    let ports = config::plan_ports(options, paths, false).unwrap_or_else(|error| args::die(&error));
+    let front = fronts(&options.fronts)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "socks".to_owned());
+    let port = port_of(&front, ports);
+    let started = Instant::now();
+    let answer = probe::probe_front(&front, &front_host(paths, &front), port, 30);
+    let latency_ms = started.elapsed().as_millis();
+    if probe::carries_trace(&answer) {
+        println!("{}", probe::exit_summary(&answer, latency_ms));
+        0
+    } else {
+        eprintln!(
+            "no answer through the {front} front; see {}",
+            paths.log.display()
+        );
+        1
+    }
+}
+
 fn status(options: &mut Options, paths: &mut Paths) -> i32 {
     adopt_lane_config(options, paths);
     load_saved_fronts(options, paths);
@@ -1230,9 +1259,11 @@ fn status(options: &mut Options, paths: &mut Paths) -> i32 {
         .unwrap_or_else(|| "socks".to_owned());
     let port = port_of(&front, ports);
     println!("exit through {front} ({port}):");
+    let started = Instant::now();
     let answer = probe::probe_front(&front, &front_host(paths, &front), port, 30);
+    let latency_ms = started.elapsed().as_millis();
     if probe::carries_trace(&answer) {
-        println!("{}", probe::exit_line(&answer));
+        println!("{}", probe::exit_summary(&answer, latency_ms));
     } else {
         println!("no answer through the front; see {}", paths.log.display());
     }

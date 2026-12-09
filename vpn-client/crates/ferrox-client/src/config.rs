@@ -89,7 +89,11 @@ pub fn build_lane(
         "settings": {"auth": "noauth", "udp": true}
     })];
     if settings.tun {
-        inbounds.push(tun_inbound(&settings.tun_exclude, tun_mtu(settings)));
+        inbounds.push(tun_inbound(
+            &settings.tun_exclude,
+            tun_mtu(settings),
+            &settings.dns,
+        ));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
     if let Some(port) = hidden_port {
@@ -202,6 +206,9 @@ fn psiphon_lane(lane: &LaneSettings, upstream: Option<&str>, udp: bool) -> Resul
     }
     if lane.kind == LaneKind::PsiphonCdn {
         settings.insert("protocolSelection".to_owned(), json!("cdn_fronting"));
+    }
+    if !lane.psiphon_protocol.is_empty() {
+        settings.insert("protocolSelection".to_owned(), json!(lane.psiphon_protocol));
     }
     if let Some(upstream) = upstream {
         settings.insert("upstreamProxy".to_owned(), json!(upstream));
@@ -914,7 +921,11 @@ fn xray_document(proxy: Value, settings: &Settings, socks_port: u16) -> Value {
         "settings": {"auth": "noauth", "udp": true}
     })];
     if settings.tun {
-        inbounds.push(tun_inbound(&settings.tun_exclude, tun_mtu(settings)));
+        inbounds.push(tun_inbound(
+            &settings.tun_exclude,
+            tun_mtu(settings),
+            &settings.dns,
+        ));
     }
     apply_fake_sniffing(&mut inbounds, &settings.dns);
     let mut document = json!({
@@ -1056,7 +1067,7 @@ fn tun_mtu(settings: &Settings) -> u16 {
     }
 }
 
-fn tun_inbound(exclude: &[String], mtu: u16) -> Value {
+fn tun_inbound(exclude: &[String], mtu: u16, dns: &DnsSettings) -> Value {
     let mut settings = json!({
         "name": "",
         "mtu": mtu,
@@ -1066,6 +1077,11 @@ fn tun_inbound(exclude: &[String], mtu: u16) -> Value {
     });
     if !exclude.is_empty() {
         settings["route_exclude_address"] = json!(exclude);
+    }
+    let hijack_address = dns.tun_dns_hijack_address.trim();
+    if dns.tun_dns_hijack && !hijack_address.is_empty() {
+        settings["dns_mode"] = json!("hijack");
+        settings["dns_address"] = json!([hijack_address]);
     }
     json!({
         "tag": "tun-in",
@@ -1843,6 +1859,25 @@ mod tests {
     }
 
     #[test]
+    fn the_tun_dns_hijack_toggle_reaches_the_tun_inbound() {
+        let mut settings = settings();
+        settings.tun = true;
+        settings.dns.tun_dns_hijack = true;
+        settings.dns.tun_dns_hijack_address = "192.0.2.53".to_owned();
+        let lane = LaneSettings {
+            kind: LaneKind::Warp,
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings, 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(value["inbounds"][1]["settings"]["dns_mode"], "hijack");
+        assert_eq!(
+            value["inbounds"][1]["settings"]["dns_address"][0],
+            "192.0.2.53"
+        );
+    }
+
+    #[test]
     fn the_tun_mtu_is_clamped_to_the_reference_range() {
         let mut settings = settings();
         settings.tun = true;
@@ -2030,6 +2065,21 @@ mod tests {
             "cdn_fronting"
         );
         assert_eq!(value["outbounds"][0]["settings"]["region"], "NL");
+    }
+
+    #[test]
+    fn a_psiphon_protocol_overrides_the_lane_kind() {
+        let lane = LaneSettings {
+            kind: LaneKind::Psiphon,
+            psiphon_protocol: "direct".to_owned(),
+            ..LaneSettings::default()
+        };
+        let config = build_lane(&lane, &settings(), 1000).expect("lane config");
+        let value: Value = serde_json::from_str(&config.json).expect("json");
+        assert_eq!(
+            value["outbounds"][0]["settings"]["protocolSelection"],
+            "direct"
+        );
     }
 
     #[test]

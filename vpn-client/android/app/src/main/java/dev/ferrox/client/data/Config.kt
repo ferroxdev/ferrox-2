@@ -228,6 +228,7 @@ private fun psiphonLane(
         if (udp) put("listen", "127.0.0.1:0")
         if (lane.region.isNotEmpty()) put("region", lane.region.uppercase())
         if (lane.kind == LaneKind.PSIPHON_CDN) put("protocolSelection", "cdn_fronting")
+        if (lane.psiphonProtocol.isNotEmpty()) put("protocolSelection", lane.psiphonProtocol)
         upstream?.let { put("upstreamProxy", it) }
     }
     return buildJsonObject {
@@ -1343,6 +1344,11 @@ private fun tunInbound(settings: Settings, fd: Int): JsonObject {
         put("stack", "hev")
         put("gso", false)
         put("fd", fd)
+        val hijackAddress = settings.dns.tunDnsHijackAddress.trim()
+        if (settings.dns.tunDnsHijack && hijackAddress.isNotEmpty()) {
+            put("dns_mode", "hijack")
+            put("dns_address", buildJsonArray { add(hijackAddress) })
+        }
     }
     return buildJsonObject {
         put("tag", "tun-in")

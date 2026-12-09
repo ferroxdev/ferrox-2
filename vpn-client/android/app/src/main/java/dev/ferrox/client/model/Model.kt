@@ -141,6 +141,8 @@ data class DnsSettings(
     @SerialName("fake_dns") val fakeDns: Boolean = false,
     val cache: Boolean = true,
     val split: Boolean = false,
+    @SerialName("tun_dns_hijack") val tunDnsHijack: Boolean = false,
+    @SerialName("tun_dns_hijack_address") val tunDnsHijackAddress: String = "1.1.1.1",
 )
 
 @Serializable
@@ -245,6 +247,7 @@ data class LaneSettings(
     @SerialName("warp_mode") val warpMode: String = "auto",
     @SerialName("chain_warp") val chainWarp: Boolean = false,
     @SerialName("udp_via") val udpVia: String = "",
+    @SerialName("psiphon_protocol") val psiphonProtocol: String = "",
 )
 
 @Serializable
@@ -393,6 +396,7 @@ data class ExitInfo(
     val ip: String = "",
     val countryCode: String = "",
     val warp: Boolean = false,
+    val latencyMs: Int = 0,
 )
 
 data class AppState(

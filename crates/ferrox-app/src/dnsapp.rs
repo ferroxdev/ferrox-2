@@ -720,6 +720,11 @@ impl Resolver {
         }
     }
 
+    /// Resolve a name through the bootstrap `DoH` set alone, for the no-resolver path.
+    pub(crate) fn bootstrap_lookup(name: &str) -> Option<(Vec<IpAddr>, u32)> {
+        Self::bootstrap_resolve(name)
+    }
+
     fn bootstrap_cache() -> &'static Mutex<BootstrapCache> {
         static CACHE: OnceLock<Mutex<BootstrapCache>> = OnceLock::new();
         CACHE.get_or_init(|| Mutex::new(HashMap::new()))

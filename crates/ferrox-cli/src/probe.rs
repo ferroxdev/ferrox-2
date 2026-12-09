@@ -115,6 +115,26 @@ pub fn carries_trace(answer: &str) -> bool {
         .any(|line| line.starts_with("ip=") || line.starts_with("loc="))
 }
 
+/// The exit summary a `status`/`exit` prints: ip, country, WARP and the measured round-trip.
+pub fn exit_summary(answer: &str, latency_ms: u128) -> String {
+    let (mut ip, mut loc, mut warp) = ("", "", "");
+    for line in answer.lines() {
+        if let Some(value) = line.strip_prefix("ip=") {
+            ip = value.trim();
+        } else if let Some(value) = line.strip_prefix("loc=") {
+            loc = value.trim();
+        } else if let Some(value) = line.strip_prefix("warp=") {
+            warp = value.trim();
+        }
+    }
+    let loc = loc.to_uppercase();
+    if warp.is_empty() {
+        format!("ip={ip} loc={loc} latency_ms={latency_ms}")
+    } else {
+        format!("ip={ip} loc={loc} warp={warp} latency_ms={latency_ms}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +210,22 @@ mod tests {
         assert_eq!(
             exit_line("ip=203.0.113.7\nloc=nl\n"),
             "ip=203.0.113.7 loc=nl"
+        );
+    }
+
+    #[test]
+    fn an_exit_summary_carries_ip_loc_warp_and_latency() {
+        assert_eq!(
+            exit_summary("fl=1\nip=192.0.2.1\nloc=nl\nwarp=on\n", 42),
+            "ip=192.0.2.1 loc=NL warp=on latency_ms=42"
+        );
+    }
+
+    #[test]
+    fn an_exit_summary_omits_an_absent_warp_line() {
+        assert_eq!(
+            exit_summary("ip=192.0.2.1\nloc=de\n", 7),
+            "ip=192.0.2.1 loc=DE latency_ms=7"
         );
     }
 }

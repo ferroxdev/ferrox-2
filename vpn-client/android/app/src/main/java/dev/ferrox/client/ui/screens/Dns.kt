@@ -39,15 +39,26 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
     var fakeDns by remember(dns) { mutableStateOf(dns.fakeDns) }
     var cache by remember(dns) { mutableStateOf(dns.cache) }
     var split by remember(dns) { mutableStateOf(dns.split) }
+    var tunHijack by remember(dns) { mutableStateOf(dns.tunDnsHijack) }
+    var tunHijackAddress by remember(dns) { mutableStateOf(dns.tunDnsHijackAddress) }
 
     fun current(): DnsSettings =
-        DnsSettings(lines(servers), lines(doh), lines(dot), fakeDns, cache, split)
+        DnsSettings(
+            lines(servers),
+            lines(doh),
+            lines(dot),
+            fakeDns,
+            cache,
+            split,
+            tunHijack,
+            tunHijackAddress,
+        )
 
     fun apply() {
         client.updateDns(current())
     }
 
-    LaunchedEffect(servers, doh, dot) {
+    LaunchedEffect(servers, doh, dot, tunHijackAddress) {
         delay(600)
         apply()
     }
@@ -98,6 +109,20 @@ fun DnsScreen(client: FerroxClient, state: AppState) {
                 title = t("split_dns"),
                 checked = split,
                 onCheckedChange = { split = it; apply() },
+            )
+            ToggleRow(
+                title = t("tun_dns_hijack"),
+                checked = tunHijack,
+                onCheckedChange = { tunHijack = it; apply() },
+                subtitle = t("tun_dns_hijack_hint"),
+            )
+            OutlinedTextField(
+                value = tunHijackAddress,
+                onValueChange = { tunHijackAddress = it },
+                label = { Text(t("tun_dns_hijack_address")) },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                enabled = tunHijack,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = {
