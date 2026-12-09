@@ -1171,31 +1171,29 @@ pub(crate) fn resolve_datagram(
     host: &str,
     port: u16,
 ) -> Result<SocketAddr, String> {
-    match options {
-        Some(options) => options.resolve(host, port),
-        // No options: the installed resolver is authoritative when configured, and the system answer is budget-bounded either way (never a bare unbounded getaddrinfo on a session thread).
-        None => {
-            if let Some(resolver) = crate::dnsapp::installed() {
-                return resolver
-                    .lookup_local(host)
-                    .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
-                    .ok_or_else(|| format!("ech: {host} resolved to nothing"));
-            }
-            crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
-                (host, port)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect)
-            })
-            .and_then(|mut addrs| {
-                if addrs.is_empty() {
-                    None
-                } else {
-                    Some(addrs.remove(0))
-                }
-            })
-            .ok_or_else(|| format!("ech: {host} resolved to nothing"))
-        }
+    if let Some(options) = options {
+        return options.resolve(host, port);
     }
+    // No options: the installed resolver is authoritative when configured, and the system answer is budget-bounded either way (never a bare unbounded getaddrinfo on a session thread).
+    if let Some(resolver) = crate::dnsapp::installed() {
+        return resolver
+            .lookup_local(host)
+            .and_then(|(ips, _)| ips.first().map(|ip| SocketAddr::new(*ip, port)))
+            .ok_or_else(|| format!("ech: {host} resolved to nothing"));
+    }
+    crate::proxy::resolve_bounded(host, port, crate::budgets::dial(), |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect)
+    })
+    .and_then(|mut addrs| {
+        if addrs.is_empty() {
+            None
+        } else {
+            Some(addrs.remove(0))
+        }
+    })
+    .ok_or_else(|| format!("ech: {host} resolved to nothing"))
 }
 
 /// The same socket when the caller already resolved the endpoint.

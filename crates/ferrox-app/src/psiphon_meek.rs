@@ -125,7 +125,7 @@ impl PaddingSender {
     /// Re-derive the cipher under a renewed cookie, restarting the stream: the next request presents the new cookie, and the server derives its stream from it afresh.
     fn rekey(&mut self, cookie: &str) -> Result<(), String> {
         self.cipher = padding_cipher(&self.key, cookie, &self.direction)?;
-        self.cookie = cookie.to_owned();
+        cookie.clone_into(&mut self.cookie);
         self.consumed = 0;
         Ok(())
     }
@@ -1494,12 +1494,11 @@ impl MeekHttp {
             let cipher_snapshot = sender.as_ref().map(PaddingSender::snapshot);
             let cookie_snapshot = self.cookie.as_ref().map(|(_, value)| value.clone());
             // Owned for the attempt (bounded by the sender's limit check) so a retry can restore the cipher while the identical bytes are resent.
-            let mut owned: Option<Vec<u8>> = None;
-            let mut body = body;
-            if let Some(sender) = sender.as_mut() {
-                owned = Some(sender.padded(body)?.to_vec());
-                body = owned.as_deref().unwrap_or(&[]);
-            }
+            let mut owned: Option<Vec<u8>> = match sender.as_mut() {
+                Some(sender) => Some(sender.padded(body)?.to_vec()),
+                None => None,
+            };
+            let mut body = owned.as_deref().unwrap_or(raw_body);
             let mut sink = CountingWriter {
                 inner: sink,
                 written: 0,

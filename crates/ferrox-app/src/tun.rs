@@ -3056,7 +3056,7 @@ impl Handler {
                     // Spawn only after the leg is in the table: a reader that exits at once sends its Ended into a table that already holds the leg, so the reap cannot discard it and strand a dead entry.
                     if let Err(error) = spawn_leg_reader(
                         &self.device,
-                        socket.clone(),
+                        &socket,
                         render.or(pinned),
                         expected,
                         (ip.source, udp.source_port),
@@ -3954,7 +3954,7 @@ fn leg_socket(relay: SocketAddr, idle: std::time::Duration) -> io::Result<UdpSoc
 #[allow(clippy::too_many_lines)]
 fn spawn_leg_reader(
     device: &Device,
-    leg: Arc<UdpSocket>,
+    leg: &Arc<UdpSocket>,
     shown: Option<(IpAddr, u16)>,
     expected: Option<(IpAddr, u16)>,
     client: (IpAddr, u16),

@@ -180,6 +180,9 @@ static SINK: Mutex<Option<SinkWorker>> = Mutex::new(None);
 /// A batch flushes mid-drain at this size, so a SIGKILL takes at most the queue, one capped batch and caller-held lines.
 const BATCH_CAP: usize = 8192;
 
+/// The most bytes one queued access line may carry, however large a caller-sized field was.
+const MAX_LINE: usize = 4096;
+
 /// Append one line, flushing at the cap so a flood cannot grow the in-memory batch without bound.
 fn push_line(writer: &mut Option<Box<dyn Write + Send>>, batch: &mut String, line: &str) {
     batch.push_str(line);
@@ -433,37 +436,34 @@ pub(crate) fn restart() -> Result<(), String> {
         let slot = sink_slot();
         slot.as_ref().map(|worker| worker.tx.clone())
     };
-    match tx {
-        Some(tx) => {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            match tx.try_send(SinkMsg::Swap(writer, ack_tx)) {
-                Ok(()) => {
-                    let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+    if let Some(tx) = tx {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        match tx.try_send(SinkMsg::Swap(writer, ack_tx)) {
+            Ok(()) => {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+            Err(error) => {
+                let message = match error {
+                    mpsc::TrySendError::Full(message)
+                    | mpsc::TrySendError::Disconnected(message) => message,
+                };
+                let SinkMsg::Swap(next, _) = message else {
+                    unreachable!("the swap send owns this message shape");
+                };
+                let old = sink_slot().take();
+                if let Some(old) = old {
+                    old.shutdown();
                 }
-                Err(error) => {
-                    let message = match error {
-                        mpsc::TrySendError::Full(message)
-                        | mpsc::TrySendError::Disconnected(message) => message,
-                    };
-                    let SinkMsg::Swap(next, _) = message else {
-                        unreachable!("the swap send owns this message shape");
-                    };
-                    let old = sink_slot().take();
-                    if let Some(old) = old {
-                        old.shutdown();
-                    }
-                    let mut slot = sink_slot();
-                    if slot.is_none() {
-                        *slot = next.map(spawn_writer);
-                    }
+                let mut slot = sink_slot();
+                if slot.is_none() {
+                    *slot = next.map(spawn_writer);
                 }
             }
         }
-        None => {
-            let mut slot = sink_slot();
-            if slot.is_none() {
-                *slot = writer.map(spawn_writer);
-            }
+    } else {
+        let mut slot = sink_slot();
+        if slot.is_none() {
+            *slot = writer.map(spawn_writer);
         }
     }
     Ok(())
@@ -540,7 +540,6 @@ pub(crate) fn record(
         push_escaped(&mut line, email);
     }
     // One queued line is bounded however large a caller-sized field was: the channel's 64 lines plus the writer batch stay within a fixed multiple of this cap.
-    const MAX_LINE: usize = 4096;
     if line.len() > MAX_LINE - 1 {
         let mut end = MAX_LINE - 1;
         while !line.is_char_boundary(end) {
