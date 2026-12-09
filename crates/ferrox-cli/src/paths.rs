@@ -225,18 +225,51 @@ impl Paths {
     }
 }
 
+/// The kernel names its own system directory; `SystemRoot` is caller-controlled and must not choose the binary run later as Administrator.
 #[cfg(windows)]
-fn icacls_exe() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join("icacls.exe")
+fn icacls_exe() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let mut buffer = [0u16; 1024];
+    // SAFETY: the buffer is writable for `buffer.len()` UTF-16 units.
+    let length = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+        )
+    } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length])).join("icacls.exe"))
+}
+
+#[cfg(windows)]
+fn plain_user(name: &str) -> std::io::Result<String> {
+    if name.is_empty() || name.contains([':', '(', ')', ',', '*', '"']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "USERNAME is not a plain account name; refusing to build an ACL grant",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+#[cfg(windows)]
+fn current_user() -> std::io::Result<String> {
+    plain_user(&std::env::var("USERNAME").unwrap_or_default())
 }
 
 #[cfg(windows)]
 fn icacls(path: &Path, grant: &str) -> std::io::Result<()> {
+    let exe = icacls_exe().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cannot locate the Windows system directory for icacls",
+        )
+    })?;
     for args in [vec!["/reset"], vec!["/inheritance:r", "/grant:r", grant]] {
-        let output = std::process::Command::new(icacls_exe())
+        let output = std::process::Command::new(&exe)
             .arg(path)
             .args(&args)
             .output()?;
@@ -362,7 +395,7 @@ pub fn secure_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         std::fs::create_dir_all(path)?;
-        let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
+        let user = current_user()?;
         icacls(path, &format!("{user}:(OI)(CI)F"))?;
     }
     Ok(())
@@ -370,7 +403,7 @@ pub fn secure_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub fn secure_file(path: &Path) -> std::io::Result<()> {
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
+    let user = current_user()?;
     icacls(path, &format!("{user}:F"))?;
     Ok(())
 }
@@ -568,6 +601,27 @@ mod tests {
             credential_path(conf, Some(named.clone().into_os_string())),
             named
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_system_directory_icacls_comes_from_the_kernel() {
+        let exe = icacls_exe().expect("the system directory resolves");
+        assert_eq!(
+            exe.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("icacls.exe")
+        );
+        assert!(exe.is_file(), "{}", exe.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_acl_breaking_username_is_refused() {
+        assert!(plain_user("").is_err());
+        assert!(plain_user("user:name").is_err());
+        assert!(plain_user("user,(x)").is_err());
+        assert!(plain_user("user name").is_ok());
+        assert!(plain_user("DOMAIN\\user").is_ok());
     }
 
     #[test]
