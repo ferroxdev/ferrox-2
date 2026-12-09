@@ -559,9 +559,14 @@ mod tests {
             credential_path(conf, Some(std::ffi::OsString::from("relative"))),
             conf.join("credentials")
         );
-        assert_eq!(
-            credential_path(conf, Some(std::ffi::OsString::from("/tmp/foxy-account"))),
+        let named = if cfg!(windows) {
+            PathBuf::from(r"C:\foxy-account")
+        } else {
             PathBuf::from("/tmp/foxy-account")
+        };
+        assert_eq!(
+            credential_path(conf, Some(named.clone().into_os_string())),
+            named
         );
     }
 
